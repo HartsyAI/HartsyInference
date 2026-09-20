@@ -6,7 +6,7 @@ source of truth is `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props
 [`docs/Checklists/PRODUCTION_RELEASE_CRITERIA.md`](docs/Checklists/ROADMAP.md) for what a
 stable release will require. Dates are UTC.
 
-## alpha.138
+## alpha.140
 
 - **CUDA is on the shared op scope.** `CudaBackend` was still a standalone `IBackend` carrying its own copy of
   everything `GpuBackendBase` exists to hold, so a layer written to be inherited had one inheritor. Two hundred op
