@@ -1,5 +1,8 @@
+using System.Text;
 using System.Text.Json;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
@@ -66,7 +69,15 @@ public static class CompatEndpoints
 
             string model = req.Model; // captured into a definitely-non-null local for the streaming lambda below
             ModelSpec spec = ModelResolver.Resolve(model, modelPathArg: null, Modality.Text);
-            TextRequest textRequest = ToTextRequest(req);
+            TextRequest textRequest;
+            try
+            {
+                textRequest = ToTextRequest(req);
+            }
+            catch (HartsyInferenceException ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
             string id = $"chatcmpl-{Guid.NewGuid():N}";
             long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -100,48 +111,17 @@ public static class CompatEndpoints
                 }
             }
 
+            ChatStreamTranslator translator = new(id, created, model, includeUsage: req.StreamOptions?.IncludeUsage == true);
             await SseHelpers.RunAsync(ctx, queue, async (writer, jsonOptions) =>
             {
-                writer.TryWrite(RawDataFrame(new ChatCompletionChunk
-                {
-                    Id = id, Created = created, Model = model,
-                    Choices = [new ChatCompletionChunkChoice { Delta = new ChatCompletionDelta { Role = "assistant" } }],
-                }, jsonOptions));
-
-                string finishReason = "stop";
+                writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
                 await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, textRequest, ct))
                 {
-                    if (chunk.Kind == TextChunkKind.Chunk && chunk.Text is not null)
-                    {
-                        writer.TryWrite(RawDataFrame(new ChatCompletionChunk
-                        {
-                            Id = id, Created = created, Model = model,
-                            Choices = [new ChatCompletionChunkChoice { Delta = new ChatCompletionDelta { Content = chunk.Text } }],
-                        }, jsonOptions));
-                    }
-                    else if (chunk.Kind == TextChunkKind.NativeToolCall && chunk.ToolCall is { } call)
-                    {
-                        // Emitted as ONE complete delta (full name + arguments already assembled) rather than
-                        // incrementally character-by-character like OpenAI's own servers sometimes do -- the
-                        // native stream hands the whole call over in one chunk, and a single complete delta is
-                        // still spec-valid (most client SDKs just concatenate whatever arrives).
-                        writer.TryWrite(RawDataFrame(new ChatCompletionChunk
-                        {
-                            Id = id, Created = created, Model = model,
-                            Choices = [new ChatCompletionChunkChoice { Delta = new ChatCompletionDelta { ToolCalls = [ToToolCallDto(call, index: 0)] } }],
-                        }, jsonOptions));
-                    }
-                    else if (chunk.Kind == TextChunkKind.StopReason && chunk.Stop is { } stop)
-                    {
-                        finishReason = ToFinishReason(stop);
-                    }
+                    foreach (ChatCompletionChunk frame in translator.Handle(chunk))
+                        writer.TryWrite(RawDataFrame(frame, jsonOptions));
                 }
-
-                writer.TryWrite(RawDataFrame(new ChatCompletionChunk
-                {
-                    Id = id, Created = created, Model = model,
-                    Choices = [new ChatCompletionChunkChoice { Delta = new ChatCompletionDelta(), FinishReason = finishReason }],
-                }, jsonOptions));
+                foreach (ChatCompletionChunk frame in translator.End())
+                    writer.TryWrite(RawDataFrame(frame, jsonOptions));
                 writer.TryWrite("data: [DONE]\n\n");
             }, ct);
             return Results.Empty;
@@ -396,14 +376,49 @@ public static class CompatEndpoints
     };
 
     /// <summary>One OpenAI message → native <see cref="TextMessage"/>, carrying an assistant turn's <c>tool_calls</c> and a tool turn's <c>tool_call_id</c>/<c>name</c>.</summary>
-    internal static TextMessage ToTextMessage(ChatMessageDto m) => new TextMessage
+    internal static TextMessage ToTextMessage(ChatMessageDto m)
     {
-        Role = ParseRole(m.Role),
-        Content = m.Content ?? "",
-        ToolCalls = m.ToolCalls is { Count: > 0 } ? [.. m.ToolCalls.Select(ToNativeToolCall)] : null,
-        ToolCallId = m.ToolCallId,
-        Name = m.Name,
-    };
+        List<HartsyInference.Engine.Requests.ImageData> images = [];
+        StringBuilder text = new();
+        foreach (ChatContentPart part in m.Content?.Parts ?? Array.Empty<ChatContentPart>())
+        {
+            if (part.Type == "text")
+                text.Append(part.Text);
+            else if (part.Type == "image_url")
+                images.Add(DecodeImageUrl(part.ImageUrl));
+            else
+                throw new HartsyInferenceException($"Content part type '{part.Type}' is not supported; use 'text' or 'image_url'.");
+        }
+        return new TextMessage
+        {
+            Role = ParseRole(m.Role),
+            Content = m.Content?.Text ?? text.ToString(),
+            Images = images.Count > 0 ? images : null,
+            ToolCalls = m.ToolCalls is { Count: > 0 } ? [.. m.ToolCalls.Select(ToNativeToolCall)] : null,
+            ToolCallId = m.ToolCallId,
+            Name = m.Name,
+            ReasoningContent = m.ReasoningContent,
+        };
+    }
+
+    /// <summary>Decodes a <c>data:</c> image URI's base64 payload. A remote URL is refused, since the server does not fetch images.</summary>
+    internal static HartsyInference.Engine.Requests.ImageData DecodeImageUrl(string? url)
+    {
+        const string prefix = "data:";
+        if (url is null || !url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            throw new HartsyInferenceException("Image URLs must be data: URIs; the server does not fetch remote images.");
+        int comma = url.IndexOf(',');
+        if (comma < 0 || !url[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+            throw new HartsyInferenceException("Image data URIs must be base64-encoded: data:<type>;base64,<data>.");
+        try
+        {
+            return ImageDataCodec.DecodeBase64(url[(comma + 1)..]);
+        }
+        catch (FormatException ex)
+        {
+            throw new HartsyInferenceException($"Image data is not valid base64: {ex.Message}");
+        }
+    }
 
     internal static NativeToolCall ToNativeToolCall(ChatToolCallDto call) => new NativeToolCall
     {
@@ -421,7 +436,7 @@ public static class CompatEndpoints
 
     // OpenAI's finish_reason vocabulary has no slot for Cancelled/Error — both collapse to "stop" (best-effort
     // compat) rather than inventing a non-standard value a client SDK won't recognize.
-    private static string ToFinishReason(StopReason stop) => stop switch
+    internal static string ToFinishReason(StopReason stop) => stop switch
     {
         StopReason.Length => "length",
         StopReason.ToolCall => "tool_calls",

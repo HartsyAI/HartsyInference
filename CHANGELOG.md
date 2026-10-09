@@ -8,6 +8,10 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+## alpha.303
+
+- **Added: chat messages with content parts, `reasoning_content`, and incremental streamed tool calls.** A message's `content` accepts a string, an array of `text` and `image_url` parts, or null. A `data:` image URI is decoded to a native image; a remote URL is refused, not fetched. `reasoning_content` is read on input and carried on the message. A streamed reply forwards the model's reasoning as `delta.reasoning_content`. Each tool call streams its id and name first, then its argument text, under its own `index`. A call that arrives without streamed fragments is sent once, whole. `stream_options.include_usage` adds a usage frame before `[DONE]`. Two calls in one reply now carry indexes 0 and 1; both used to be 0. Covered by a golden transcript of a two-call tool turn, and by DTO round-trip tests. Not in this change: the non-streamed reply still has no `reasoning_content`, and the prompt builder does not render reasoning passed back in.
+
 ## alpha.302
 
 - **Added: `/admin/packages?root=` and text-model capabilities on `/v1/models`.** `TextPackageDiscovery` lists the text model packages under a directory without loading any of them. It reads file names, `config.json` and the shard index, and no weight. A checkpoint directory is one package whose shards are its parts. A GGUF file is one package. A llama.cpp split (`name-00001-of-000NN.gguf`) is one package, and an incomplete one names its missing parts. An `mmproj` beside a lone model is that model's vision sidecar, and when several models share a directory none takes it. Every package reports DSpark speculation as off, with the reason: GGUF and MLX carry no usable draft head, and the safetensors draft head is not run by serving yet. Text entries on `/v1/models` carry the same `capabilities`. Covered by fixture-tree tests (checkpoints, MLX, complete and incomplete splits, sidecars, the shared-directory case) and by the reason text and the 404 for a missing root. The loader still refuses split GGUF files, and a split is reported with that problem.
