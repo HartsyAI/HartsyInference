@@ -8,6 +8,10 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+## alpha.303
+
+- **Changed: the scheduler admits requests by KV pages, in FIFO order, instead of failing them when the pool is full.** A request reserves its whole prompt-plus-budget footprint at admission, so an admitted sequence never runs out of pages mid-decode. A request that does not fit waits its turn. A request larger than the whole pool is refused with 400. A full waiting queue (64 by default) refuses the next submission with 429 and `Retry-After: 1`. A request that has to wait is told its place in the queue, as a status chunk. A pool-less model (the V4.1 host) decodes at most four sequences at once. With `vram.continuousBatching` on, the API no longer queues text requests itself. Each GPU round of a scheduled request, and each pipeline request, runs through the server's shared queue, so LLM and image work never overlap on a device. A scheduled stream that finds the queue full gets an error event, not a 429; the non-streamed path returns 429. Covered by tests for the queue bound, FIFO waiting under pool pressure (outputs equal to solo runs), the oversized refusal, queue positions, the pool-less cap, and the 429 mapping. Not in this change: the slow-consumer channel and its stop reason, and the status frames on the wire (PR 19d).
+
 ## alpha.302
 
 - **Added: a continuous-batching route for chat, behind `vram.continuousBatching` (off by default).** When on, a batch-capable model's chat requests go through `DynamicBatchScheduler`, so concurrent requests share one decode round instead of queuing on the slot. The slot lock covers the load only; scheduled requests run without it, and a load or unload waits (up to 120 s) for scheduled requests on the old model. Requests with a prefix-cache key, an image, or `AlwaysFreeMemory` stay on the pipeline. Default behavior is unchanged. CPU tests: concurrent V4.1 requests on the scheduler match their solo pipeline runs byte for byte on the synthetic fixture, plus the lease wait and the routing rules. There is no real-generation A/B yet, so the knob stays off.
