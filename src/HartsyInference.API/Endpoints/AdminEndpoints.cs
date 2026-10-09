@@ -28,6 +28,9 @@ public static class AdminEndpoints
             return Results.Ok(ModelCatalog.ForModality(parsed));
         });
 
+        // The text model packages under a directory, discovered from disk; `root` defaults to the models root's llm folder. Nothing is loaded.
+        app.MapGet("/admin/packages", (string? root) => PackageListing.Respond(root));
+
         app.MapGet("/admin/models", (IInferenceEngine engine) =>
             Results.Ok(new { loaded = engine.LoadedPipelineKeys }));
 

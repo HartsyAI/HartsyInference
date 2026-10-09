@@ -8,6 +8,10 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+## alpha.302
+
+- **Added: `/admin/packages?root=` and text-model capabilities on `/v1/models`.** `TextPackageDiscovery` lists the text model packages under a directory without loading any of them. It reads file names, `config.json` and the shard index, and no weight. A checkpoint directory is one package whose shards are its parts. A GGUF file is one package. A llama.cpp split (`name-00001-of-000NN.gguf`) is one package, and an incomplete one names its missing parts. An `mmproj` beside a lone model is that model's vision sidecar, and when several models share a directory none takes it. Every package reports DSpark speculation as off, with the reason: GGUF and MLX carry no usable draft head, and the safetensors draft head is not run by serving yet. Text entries on `/v1/models` carry the same `capabilities`. Covered by fixture-tree tests (checkpoints, MLX, complete and incomplete splits, sidecars, the shared-directory case) and by the reason text and the 404 for a missing root. The loader still refuses split GGUF files, and a split is reported with that problem.
+
 ## alpha.301
 
 - **Added: the DSpark draft head checked on the real checkpoint past the 128-token window (CPU).** `dump_real_dspark.py --max-prompt-tokens N` extends the prompt with seeded random ids and sizes the context to fit. With a 160-token prompt the window wraps: the three draft stages agree with the unmodified upstream at relL2 at most 8e-6, and the draft ids match exactly. The chain from the C# target's own taps reproduces the ids and gives logits at 5.4e-4, but its decode tap is at 1.2e-3, the weakest number, not yet explained. The real-weights tests size their state from the prompt. No change to the model's output.
