@@ -3,6 +3,7 @@ using System.Text.Json;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Features;
+using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
@@ -74,7 +75,7 @@ public static class CompatEndpoints
             {
                 textRequest = ToTextRequest(req);
             }
-            catch (HartsyInferenceException ex)
+            catch (Exception ex) when (ex is HartsyInferenceException or ArgumentException)
             {
                 return GenerationErrors.Map(ex);
             }
@@ -353,6 +354,10 @@ public static class CompatEndpoints
             RepetitionPenalty = req.RepetitionPenalty,
             MaxTokens = req.MaxTokens ?? 4096,
             Seed = req.Seed.HasValue ? (long)req.Seed.Value : -1,
+            ReasoningEffort = ParseReasoningEffort(req.ReasoningEffort),
+            EnableThinking = ParseThinking(req.Thinking),
+            User = req.User,
+            Priority = ParsePriority(req.Priority),
             Greedy = req.Temperature is 0f,
             Tools = (!toolsSuppressed && req.Tools is { Count: > 0 })
                 ? [.. req.Tools.Select(t => new ToolDefinition
@@ -419,6 +424,41 @@ public static class CompatEndpoints
             throw new HartsyInferenceException($"Image data is not valid base64: {ex.Message}");
         }
     }
+
+    /// <summary>OpenAI <c>reasoning_effort</c>: a name the engine defines (<c>low</c>, <c>high</c>, <c>max</c>) or an integer in [1, 100]. Anything else is the caller's error.</summary>
+    internal static int? ParseReasoningEffort(JsonElement? value)
+    {
+        if (value is null || value.Value.ValueKind == JsonValueKind.Null) return null;
+        JsonElement effort = value.Value;
+        if (effort.ValueKind == JsonValueKind.Number && effort.TryGetInt32(out int number))
+        {
+            if (number < 1 || number > EncodeOptions.MaxReasoningEffort)
+                throw new ArgumentException($"reasoning_effort must be within [1, {EncodeOptions.MaxReasoningEffort}].");
+            return number;
+        }
+        if (effort.ValueKind == JsonValueKind.String)
+            return EncodeOptions.ParseReasoningEffort(effort.GetString()!);
+        throw new ArgumentException("reasoning_effort must be a name (low, high, max) or an integer in [1, 100].");
+    }
+
+    /// <summary>OpenAI <c>thinking</c>: <c>enabled</c> or <c>disabled</c>. Unset leaves the template's default.</summary>
+    internal static bool? ParseThinking(ChatThinkingDto? thinking) => thinking?.Type switch
+    {
+        null => null,
+        "enabled" => true,
+        "disabled" => false,
+        _ => throw new ArgumentException($"thinking.type must be 'enabled' or 'disabled', not '{thinking!.Type}'."),
+    };
+
+    /// <summary>OpenAI-style <c>priority</c>: <c>low</c>, <c>normal</c> or <c>high</c>. Unset is normal.</summary>
+    internal static RequestPriority? ParsePriority(string? priority) => priority switch
+    {
+        null => null,
+        "low" => RequestPriority.Low,
+        "normal" => RequestPriority.Normal,
+        "high" => RequestPriority.High,
+        _ => throw new ArgumentException($"priority must be 'low', 'normal' or 'high', not '{priority}'."),
+    };
 
     internal static NativeToolCall ToNativeToolCall(ChatToolCallDto call) => new NativeToolCall
     {

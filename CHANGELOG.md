@@ -8,6 +8,10 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+## alpha.304
+
+- **Added: `reasoning_effort`, `thinking`, `user` and `priority` on chat requests, and `--reasoning-effort` on the CLI.** `reasoning_effort` takes `low`, `high`, `max` or an integer in [1, 100]. The engine does not define `medium`, so it is refused with a 400. The effort reaches the DeepSeek-V4.1 thinking prompt; other templates ignore it. `thinking` sets the existing reasoning flag to `enabled` or `disabled`. `user` is logged only and does not choose the tenant. `priority` is `low`, `normal` or `high`; the queue that acts on it lands with the admission work. The CLI keeps `--thinking` and `--no-thinking` as they were. Covered by mapping tests, and by a check that effort 100 renders a different V4.1 thinking prompt from the default.
+
 ## alpha.303
 
 - **Added: chat messages with content parts, `reasoning_content`, and incremental streamed tool calls.** A message's `content` accepts a string, an array of `text` and `image_url` parts, or null. A `data:` image URI is decoded to a native image; a remote URL is refused, not fetched. `reasoning_content` is read on input and carried on the message. A streamed reply forwards the model's reasoning as `delta.reasoning_content`. Each tool call streams its id and name first, then its argument text, under its own `index`. A call that arrives without streamed fragments is sent once, whole. `stream_options.include_usage` adds a usage frame before `[DONE]`. Two calls in one reply now carry indexes 0 and 1; both used to be 0. Covered by a golden transcript of a two-call tool turn, and by DTO round-trip tests. Not in this change: the non-streamed reply still has no `reasoning_content`, and the prompt builder does not render reasoning passed back in.

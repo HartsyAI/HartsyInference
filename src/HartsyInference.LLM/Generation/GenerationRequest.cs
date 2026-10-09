@@ -24,6 +24,9 @@ public sealed record GenerationRequest
     /// <summary>Sets the chat template's <c>enable_thinking</c> variable (Qwen3-family reasoning toggle); null falls back to the template's own default, and templates without a thinking slot (e.g. ChatML) ignore it.</summary>
     public bool? EnableThinking { get; init; }
 
+    /// <summary>Reasoning effort in [1, 100] for a template that takes one (DeepSeek-V4.1 thinking mode); null uses the template's default. Templates without one ignore it.</summary>
+    public int? ReasoningEffort { get; init; }
+
     /// <summary>Pre-tokenized prompt ids; when set, templating and tokenization are skipped entirely.</summary>
     public IReadOnlyList<int>? RawTokenIds { get; init; }
 
