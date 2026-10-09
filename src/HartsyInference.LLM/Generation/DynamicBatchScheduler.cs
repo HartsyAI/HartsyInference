@@ -44,6 +44,12 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <summary>Pages reserved by the active sequences (each reserves its whole prompt-plus-budget footprint at admission); loop-owned, and always zero on a model with no pool.</summary>
     private int _reservedPages;
 
+    /// <summary>1 once <see cref="CancelQueued"/> has stopped admission; the loop and submissions check it.</summary>
+    private int _draining;
+
+    /// <summary>Sequences decoding now, as the loop last left it; read by <see cref="ActiveCount"/> from other threads.</summary>
+    private int _activeCount;
+
     private sealed class PendingRequest
     {
         public required GenerationRequest Request;
@@ -117,6 +123,23 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <summary>True while the background loop is running; goes false cleanly on <see cref="Dispose"/> or if it faults — callers tracking serving health should treat <c>false</c> after successful construction as "this model's chat traffic is dead and won't recover without reloading the model."</summary>
     public bool IsLoopAlive => !_loopTask.IsCompleted;
 
+    /// <summary>Sequences decoding now (a snapshot the loop refreshes between rounds).</summary>
+    public int ActiveCount => Volatile.Read(ref _activeCount);
+
+    /// <summary>Requests waiting for admission, including those submitted and not yet read by the loop.</summary>
+    public int QueuedCount => Volatile.Read(ref _queued);
+
+    /// <summary>The most sequences this scheduler decodes at once.</summary>
+    public int MaxActive => _maxActive;
+
+    /// <summary>Stops admission and fails every request still waiting, so a draining model takes no new work and its queue empties at once. Sequences already decoding run on
+    /// to their end; the caller decides how long to wait for them before <see cref="Dispose"/>.</summary>
+    public void CancelQueued()
+    {
+        Interlocked.Exchange(ref _draining, 1);
+        FailQueued();
+    }
+
     /// <summary>Test-only fault injection: when set, invoked once per decode round with that round's feeder count; a non-null return is thrown instead of running the round, so fault-isolation behavior can be tested deterministically without reproducing a real backend crash. Null in production.</summary>
     internal Func<int, Exception?>? TestFaultInjector { get; set; }
 
@@ -139,6 +162,11 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     public Task<GenerationResult> SubmitAsync(GenerationRequest request, Action<int>? onToken, CancellationToken ct)
     {
         TaskCompletionSource<GenerationResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Volatile.Read(ref _draining) != 0)
+        {
+            tcs.SetException(new SchedulerStoppedException());
+            return tcs.Task;
+        }
         if (Interlocked.Increment(ref _queued) > _maxQueued)
         {
             Interlocked.Decrement(ref _queued);
@@ -163,6 +191,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             {
                 DrainIncoming();
                 await AdmitWaitingAsync(active).ConfigureAwait(false);
+                Volatile.Write(ref _activeCount, active.Count);
                 // Shutdown requested while this round admitted or waited: no round runs after it, so every
                 // unfinished sequence fails in the finally below instead of producing tokens after Dispose.
                 if (_shutdown.IsCancellationRequested) break;
@@ -200,6 +229,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     }
                     feeders.Add(seq);
                 }
+                Volatile.Write(ref _activeCount, active.Count);
                 if (evicted.Count > 0)
                 {
                     // A sequence's Dispose() may touch real GPU resources (currently a PagedKvCache's gather
@@ -282,8 +312,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     pending.Completion.TrySetCanceled(pending.Ct);
                     continue;
                 }
-                // Read after shutdown was requested: failed, not admitted, since the loop is about to stop.
-                if (_shutdown.IsCancellationRequested)
+                // Read after shutdown was requested, or while draining: failed, not admitted, since the loop is about to stop or take no more work.
+                if (_shutdown.IsCancellationRequested || Volatile.Read(ref _draining) != 0)
                 {
                     Leave();
                     pending.Completion.TrySetException(new SchedulerStoppedException());
@@ -302,6 +332,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     {
         while (true)
         {
+            if (Volatile.Read(ref _draining) != 0) return;
             PendingRequest? head;
             lock (_waitingGate) head = _waiting.Count > 0 ? _waiting.Peek() : null;
             if (head is null) return;
