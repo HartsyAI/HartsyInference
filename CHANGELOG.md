@@ -8,6 +8,10 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+## alpha.305
+
+- **Changed: prefix-cache entries are scoped by tenant and model.** A retained prefix is stored under the request's tenant, the model the device holds, and the caller's prefix key. Each part before the key is length-prefixed, so no two scopes can collide. One tenant's prefix therefore never serves another's, and a different model on the same device is a different scope. The V4.1 host takes no prefix-cache hits in this version, exact-prompt hits included: the plan allowed those, and turning them on is a follow-up that needs the exact-prompt gate. Covered by key tests (tenant, model, and ambiguous names) and by a store test with a live cache, in which alice's entry is never returned to bob. The image-hash part of the key is reserved for vision and is empty for text.
+
 ## alpha.304
 
 - **Added: deployments, and a drain that unloads in order.** `ITextService.DeployAsync` loads a model onto its device as a named deployment, without generating anything. `Deployments` lists them, and `Capacity(id)` reports the device's active and queued sequences and its KV pages (pages, not bytes). A deployment's state moves only along the transitions the state machine allows: Loading, Ready, Degraded, Draining, Failed, Unloaded. Unloading a model now cancels the scheduler's waiting requests first; they fail with `SchedulerStoppedException` (503). Only then does the unload wait for the sequences already decoding, which run to their end. The API sets each request's tenant from the caller's identity (`local` when auth is off), and the client never sets it. Covered by state-machine tests, a drain test (the waiting requests fail, the admitted one finishes, nothing new is admitted), and tenant tests. Not in this change: `ListPackagesAsync`, which needs the package discovery in the 19 stack, and deployments over the wire, which come with PR 19d. One deployment holds a device at a time: deploying onto a device replaces its model.
