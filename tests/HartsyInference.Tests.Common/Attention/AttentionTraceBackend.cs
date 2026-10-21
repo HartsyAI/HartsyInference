@@ -88,13 +88,16 @@ public sealed class AttentionTraceBackend : IBackend
     {
         if (Silent) return;
         Calls.Add(call);
-        Ops.Add(call.Route is AttentionRoute.Flash or AttentionRoute.FlashDevice
-            ? $"Attention {call.Route} heads={call.Heads}/{call.KvHeads} kv={call.ValidKvLength} q@{call.Positions.QueryOffset} "
-                + $"{(call.Mask.Causal ? "causal" : "full")} window={call.Mask.LegacySlidingWindow} softcap={call.Logits.Softcap.ToString(CultureInfo.InvariantCulture)}"
-                + (call.Positions.OnDevice ? $" dev={call.Positions.DeviceHandle}" : "")
-            : $"Attention {call.Route} heads={call.Heads}/{call.KvHeads} bounded={call.Numerics.LegacyAssertedBounded}");
+        Ops.Add(Describe(in call));
         if (FailAttention) throw new OutOfMemoryException("attention failed");
     }
+
+    /// <summary>The trace line of an attention call.</summary>
+    public static string Describe(in AttentionCall call) => call.Route is AttentionRoute.Flash or AttentionRoute.FlashDevice
+        ? $"Attention {call.Route} heads={call.Heads}/{call.KvHeads} kv={call.ValidKvLength} q@{call.Positions.QueryOffset} "
+            + $"{(call.Mask.Causal ? "causal" : "full")} window={call.Mask.LegacySlidingWindow} softcap={call.Logits.Softcap.ToString(CultureInfo.InvariantCulture)}"
+            + (call.Positions.OnDevice ? $" dev={call.Positions.DeviceHandle}" : "")
+        : $"Attention {call.Route} heads={call.Heads}/{call.KvHeads} bounded={call.Numerics.LegacyAssertedBounded}";
 
     /// <summary>The legacy entry the LLM called before the stage; recorded only so a legacy copy can run beside the stage.</summary>
     public void FlashAttention(Tensor output, Tensor query, Tensor key, Tensor value, int kvLen, int kvGroup, bool causal, int qOffset, float scale,
@@ -129,13 +132,13 @@ public sealed class AttentionTraceBackend : IBackend
     public void AdaInstanceNorm1d(Tensor output, Tensor input, Tensor gamma, Tensor beta, float eps) => throw Unused();
     public void ScaledDotProductAttention(Tensor output, Tensor query, Tensor key, Tensor value, Tensor? mask, float scale, bool allowF16 = false) => throw Unused();
     public void Gelu(Tensor output, Tensor input) => throw Unused();
-    public void Silu(Tensor output, Tensor input) => throw Unused();
+    public void Silu(Tensor output, Tensor input) => Ops.Add("Silu");
     public void Tanh(Tensor output, Tensor input) => throw Unused();
     public void Elu(Tensor output, Tensor input, float alpha) => throw Unused();
     public void LeakyRelu(Tensor output, Tensor input, float slope) => throw Unused();
     public void Snake(Tensor output, Tensor input, Tensor alpha, Tensor? beta) => throw Unused();
-    public void Add(Tensor output, Tensor a, Tensor b) => throw Unused();
-    public void Scale(Tensor output, Tensor input, float scalar) => throw Unused();
+    public void Add(Tensor output, Tensor a, Tensor b) => Ops.Add("Add");
+    public void Scale(Tensor output, Tensor input, float scalar) => Ops.Add("Scale");
     public void Clamp(Tensor output, Tensor input, float min, float max) => throw Unused();
     public void Transpose2D(Tensor output, Tensor input, int d1, int d2) => throw Unused();
     public void GeGlu(Tensor output, Tensor input) => throw Unused();
