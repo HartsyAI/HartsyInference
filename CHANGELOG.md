@@ -24,6 +24,10 @@ stable release will require. Dates are UTC.
   injector, the Matrix-Game 3 action module, the SD1.5/SDXL UNet cross-attention (its constant text K/V cache is an
   `ICachedKv`), ControlNet-Union fusion, VAE attention, the Wan 2.2 and Oasis ViT VAEs, the IP-Adapter resampler, SeedVR2's
   windowed attention, MiniMax-H3's dense path and Oasis attend through `AttentionLayer`. Output is bit-identical.
+- **Changed: LLM attention runs on the shared layer.** `GenericTransformer` (eager prefill and decode, batched and dual
+  decode, the graph-decode step, MLA), the tensor-parallel ranks, Looped, Qwen3.5, Mllama cross-attention and Cosmos AR
+  append to and read their KV caches through `AttentionLayer`'s KV stage; `IKvCache` is an `IAttentionKvSource`. Output is
+  bit-identical.
 
 ## alpha.384
 
