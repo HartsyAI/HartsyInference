@@ -8,6 +8,9 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+- **Faster: LTX-2 rotary runs on the GPU under Vulkan.** `Ltx2SplitRope` had no Vulkan kernel, so every LTX-2 attention
+  call copied Q and K to the host, rotated them there and uploaded them again. The new kernel keeps each product unfused,
+  so its output is bit-identical to the host loop.
 - **Fixed: MOSS-Image LoRAs skipped attention on the Comfy checkpoint.** MOSS LoRAs name `layers.N.proj.q/k/v`, while the
   ComfyUI checkpoint fuses them as `proj.qkv`, so every Q/K/V delta was skipped with a "target not present" warning and only
   the output and feed-forward deltas applied. They now merge into their thirds of the fused weight.
