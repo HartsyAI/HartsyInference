@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.MemoryManagement;
@@ -20,6 +21,9 @@ public sealed class AttentionTraceBackend : IBackend
 
     /// <summary>Makes every attention call throw after it is recorded.</summary>
     public bool FailAttention { get; init; }
+
+    /// <summary>Records nothing from <see cref="Permute0213"/>, <see cref="Attention"/> and <see cref="FlashAttention"/>, so an allocation measurement sees only the caller's.</summary>
+    public bool Silent { get; init; }
 
     public void Linear(Tensor output, Tensor input, Tensor weight, Tensor? bias) => Ops.Add($"Linear {Name(weight)}");
 
@@ -69,7 +73,10 @@ public sealed class AttentionTraceBackend : IBackend
 
     public void CastToF16(Tensor output, Tensor input) => Ops.Add($"CastToF16 {input.Shape}");
 
-    public void Permute0213(Tensor output, Tensor input, int s, int h, int d) => Ops.Add($"Permute0213 {s},{h},{d}");
+    public void Permute0213(Tensor output, Tensor input, int s, int h, int d)
+    {
+        if (!Silent) Ops.Add($"Permute0213 {s},{h},{d}");
+    }
 
     public void RepeatKvHeads(Tensor output, Tensor input, int kvHeads, int groupSize) => Ops.Add($"RepeatKvHeads {kvHeads}x{groupSize}");
 
@@ -79,9 +86,21 @@ public sealed class AttentionTraceBackend : IBackend
 
     public void Attention(in AttentionCall call)
     {
+        if (Silent) return;
         Calls.Add(call);
-        Ops.Add($"Attention {call.Route} heads={call.Heads}/{call.KvHeads} bounded={call.Numerics.LegacyAssertedBounded}");
+        Ops.Add(call.Route is AttentionRoute.Flash or AttentionRoute.FlashDevice
+            ? $"Attention {call.Route} heads={call.Heads}/{call.KvHeads} kv={call.ValidKvLength} q@{call.Positions.QueryOffset} "
+                + $"{(call.Mask.Causal ? "causal" : "full")} window={call.Mask.LegacySlidingWindow} softcap={call.Logits.Softcap.ToString(CultureInfo.InvariantCulture)}"
+                + (call.Positions.OnDevice ? $" dev={call.Positions.DeviceHandle}" : "")
+            : $"Attention {call.Route} heads={call.Heads}/{call.KvHeads} bounded={call.Numerics.LegacyAssertedBounded}");
         if (FailAttention) throw new OutOfMemoryException("attention failed");
+    }
+
+    /// <summary>The legacy entry the LLM called before the stage; recorded only so a legacy copy can run beside the stage.</summary>
+    public void FlashAttention(Tensor output, Tensor query, Tensor key, Tensor value, int kvLen, int kvGroup, bool causal, int qOffset, float scale,
+        float softcap = 0f, Tensor? sink = null, int slidingWindow = 0, Tensor? alibiSlopes = null)
+    {
+        if (!Silent) Ops.Add($"FlashAttention group={kvGroup} kv={kvLen} q@{qOffset}");
     }
 
     /// <summary>Weights are named by their first dim so a trace says which projection ran.</summary>
