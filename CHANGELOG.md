@@ -6,6 +6,14 @@ source of truth is `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props
 [`docs/Checklists/ROADMAP.md`](docs/Checklists/ROADMAP.md) for what a
 stable release will require. Dates are UTC.
 
+## Unreleased
+
+- **Changed: video, UNet, VAE and adapter attention runs on the shared layer.** The Wan block (self, cross and I2V image
+  cross-attention, Animate-2's driving capture and frame-local splice, context parallel as a K/V rewrite), the S2V audio
+  injector, the Matrix-Game 3 action module, the SD1.5/SDXL UNet cross-attention (its constant text K/V cache is an
+  `ICachedKv`), ControlNet-Union fusion, VAE attention, the Wan 2.2 and Oasis ViT VAEs, the IP-Adapter resampler, SeedVR2's
+  windowed attention, MiniMax-H3's dense path and Oasis attend through `AttentionLayer`. Output is bit-identical.
+
 ## alpha.384
 
 - **Fixed: MOSS-Image LoRAs skipped attention on the Comfy checkpoint.** MOSS LoRAs name `layers.N.proj.q/k/v`, while the
