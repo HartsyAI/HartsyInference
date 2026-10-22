@@ -8,6 +8,13 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+- **Faster: Wan's self-attention and HiDream's single-stream blocks run token-major.** A full-width RMS QK norm no longer
+  forces the head-major entry, so the self-attention of the Wan-family blocks (Wan 2.1 and 2.2, VACE, S2V, Animate,
+  Matrix-Game) and of HiDream's single-stream blocks reads the normed, rotated `[S, heads·D]` rows where the projections
+  wrote them and drops three permutes in and one out per call at one batch item; their F32 calls take the token-major cuDNN
+  row's cast branch, as the head-major row cast them. The cross-attention and Wan's image branch, the Animate-2 splice and
+  HiDream's batched forward stay head-major, and `AttendFlat` takes the token-major entry for norm-free configs only.
+
 - **Fixed: CUDA head-major attention past 2^32 score elements returns the right rows.** The materialized row's softmax forms
   each row's offset in 32 bits, so a call whose B·H·Sq·Skv score matrix passed 2^32 elements and reached that row (no cuDNN,
   SageAttention or flash row taking it; for F32 only on a card with more than about 34 GB free) normalized the wrong memory
