@@ -242,7 +242,7 @@ public sealed class CheckpointSource : IDisposable
             Dictionary<string, Tensor> folded = Nf4CompanionFold.Apply(weights, owned);
             Dictionary<string, Tensor> normalized =
                 CheckpointConvertUtils.ApplyFp8ScaledDequant(folded, options.Nvfp4ToFp8, options.ResidentNvfp4,
-                    options.KeepNvfp4Companions);
+                    options.KeepNvfp4Companions, options.ResidentNvfp4DenseDType);
             // Against `folded`, not `weights`: the NF4 decodes are already owned, and re-adding them here would
             // dispose each one twice.
             CollectAllocations(folded, normalized, owned);

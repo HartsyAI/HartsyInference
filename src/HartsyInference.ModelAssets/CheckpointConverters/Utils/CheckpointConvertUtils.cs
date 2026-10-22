@@ -781,8 +781,9 @@ public static unsafe class CheckpointConvertUtils
     /// <returns>A new dictionary without companion keys, with <c>Fp8ScaleFactor</c> populated on FP8 weights.</returns>
     /// <param name="residentNvfp4">Keep nvfp4 weights PACKED — relabelled <c>F4E2M1 [N, K]</c> with their scales on <see cref="Tensor.QuantInfo"/> — instead of unpacking them here. Opt-in, unlike int8: the eager path works and is what the CPU/Vulkan backends need, so only a caller that knows a CUDA backend will consume the weights should ask for it. AWQ layers carrying <c>pre_quant_scale</c> refuse and take the eager path regardless.</param>
     /// <param name="keepNvfp4Companions">Leave nvfp4 weights packed AND leave their <c>.weight_scale</c>/<c>.weight_scale_2</c> companions in the dictionary, for a consumer that dequantizes the format itself rather than reading <see cref="Tensor.QuantInfo"/>. Unlike <paramref name="residentNvfp4"/> this also covers AWQ layers, which is the point: <see cref="Tensor.QuantInfo"/> cannot express <c>pre_quant_scale</c>, so those layers have no resident representation and would otherwise be widened. Everything else — fp8, int8, NF4 — folds exactly as it does with this off.</param>
+    /// <param name="nvfp4DenseDType">With <paramref name="residentNvfp4"/>, the <see cref="QuantWeightInfo.DenseDType"/> each resident weight carries — the dtype it stands in for.</param>
     public static unsafe Dictionary<string, Tensor> ApplyFp8ScaledDequant(Dictionary<string, Tensor> source,
-        bool nvfp4ToFp8 = false, bool residentNvfp4 = false, bool keepNvfp4Companions = false)
+        bool nvfp4ToFp8 = false, bool residentNvfp4 = false, bool keepNvfp4Companions = false, DType? nvfp4DenseDType = null)
     {
         // int8_tensorwise uses the same companion suffixes this pass drops, so its scales have to move onto the
         // weight before anything here can strip them.
@@ -930,7 +931,7 @@ public static unsafe class CheckpointConvertUtils
                     // Resident: relabel to F4E2M1 [N, K] and hang the scales off QuantInfo rather than unpacking.
                     // Refuses AWQ pre_quant_scale layers, which fall through to the eager dequant below.
                     if (residentNvfp4 && Nvfp4Codec.TryAttachResident(kvp.Value, blockScales, scale2T,
-                            source.ContainsKey($"{baseKey}.pre_quant_scale"), out Tensor residentWeight))
+                            source.ContainsKey($"{baseKey}.pre_quant_scale"), out Tensor residentWeight, nvfp4DenseDType))
                     {
                         result[key] = residentWeight;
                         nvfp4Resident++;
@@ -1223,6 +1224,16 @@ public static unsafe class CheckpointConvertUtils
         return table;
     }
 
+    /// <summary>Whether a stored block-scale tensor describes a <c>[rows, cols]</c> nvfp4 weight: exactly the logical
+    /// <c>[rows, cols/16]</c>, or the blocked layout's padding of it (block columns to a multiple of 4).</summary>
+    private static bool Nvfp4ScalesDescribe(Tensor blockScales, long rows, long cols)
+    {
+        if (blockScales.Shape.Rank != 2 || cols % 16 != 0) return false;
+        long storedRows = blockScales.Shape[0], storedCols = blockScales.Shape[1];
+        return (storedRows == rows && storedCols == cols / 16)
+            || (storedRows >= rows && storedCols >= cols / 16 && storedCols % 4 == 0);
+    }
+
     /// <summary>Dequantizes an NVFP4 weight to F16. <paramref name="packed"/> is U8 <c>[rows, cols/2]</c> with two e2m1 values per byte — element <c>2j</c> in the HIGH nibble, <c>2j+1</c> in the LOW nibble (comfy_kitchen <c>hi_first=True</c>, its default for both quantize and dequantize; verified against <c>float_utils.unpack_uint4</c>). <paramref name="blockScales"/> is F8-E4M3 <c>[rows, cols/16]</c> — one scale per 16 consecutive input-dim elements. The full value is <c>e2m1 · block_scale · globalScale</c>. Rows are dequantized in parallel (pure per-row writes).</summary>
     public static Tensor DequantNvfp4ToF16(Tensor packed, Tensor blockScales, float globalScale)
     {
@@ -1232,9 +1243,9 @@ public static unsafe class CheckpointConvertUtils
         long packedCols = packed.Shape[1];
         long cols = packedCols * 2;
         long scaleCols = blockScales.Shape[1];
-        if (blockScales.Shape[0] != rows || scaleCols * 16 != cols)
+        if (!Nvfp4ScalesDescribe(blockScales, rows, cols))
             throw new ArgumentException(
-                $"NVFP4 block-scale shape [{blockScales.Shape[0]}, {scaleCols}] does not match packed weight [{rows}, {packedCols}] (expect [rows, cols/16]).");
+                $"NVFP4 block-scale shape [{blockScales.Shape[0]}, {scaleCols}] does not describe packed weight [{rows}, {packedCols}] (expect at least [rows, cols/16], columns a multiple of 4).");
 
         Tensor result = new Tensor(new TensorShape(rows, cols), DType.F16);
         unsafe
@@ -1275,9 +1286,9 @@ public static unsafe class CheckpointConvertUtils
         long packedCols = packed.Shape[1];
         long cols = packedCols * 2;
         long scaleCols = blockScales.Shape[1];
-        if (blockScales.Shape[0] != rows || scaleCols * 16 != cols)
+        if (!Nvfp4ScalesDescribe(blockScales, rows, cols))
             throw new ArgumentException(
-                $"NVFP4 block-scale shape [{blockScales.Shape[0]}, {scaleCols}] does not match packed weight [{rows}, {packedCols}] (expect [rows, cols/16]).");
+                $"NVFP4 block-scale shape [{blockScales.Shape[0]}, {scaleCols}] does not describe packed weight [{rows}, {packedCols}] (expect at least [rows, cols/16], columns a multiple of 4).");
 
         // Build the dequantized values (e2m1 · block_scale) as F32, then cast to fp8 via the engine's TESTED
         // F32→F8E4M3 path (Tensor.CastTo) rather than a hand-rolled quantizer. The F32 intermediate is per-tensor
