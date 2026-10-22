@@ -98,5 +98,9 @@ qwen35-0.8b-graph	attention	llm/qwen35/Qwen3.5-0.8B-Q4_K_M.gguf	text|Write a sho
 llama32-vision	attention	llm/llama32-vision/Llama-3.2-11B-Vision-Instruct.Q4_K_M.gguf	text|Describe this image in detail.|--max-tokens 128 --temperature 0 -i /mnt/model-storage/Models/TestAssets/vision/bus.png
 seedvr2-3b	video	Video/SeedVr2/seedvr2_ema_3b_fp16.safetensors	restore|/mnt/model-storage/Models/TestAssets/restore/bbb9.mp4|-m seedvr2-3b --width 640 --height 360
 oasis	video,attention	World/Oasis/oasis500m.safetensors	world|/mnt/model-storage/Models/TestAssets/world/oasis_first_frame.png|-m oasis --vae-path /mnt/model-storage/Models/World/Oasis/vit-l-20.safetensors --frames 8 --steps 10
+wan5b-probe	probe	Stable-Diffusion/Wan/wan2.2_ti2v_5B_fp16.safetensors	video|a red fox trotting through a sunlit snowy forest, cinematic, shallow depth of field|-m wan --width 832 --height 480 --frames 49 --steps 20 --cfg 5
+wan21-14b-probe	probe	Stable-Diffusion/wan2-1-t2v-14b-scaled-1_0-wan-2-1-text2video-14b-base-fp8.safetensors	video|a red fox trotting through a sunlit snowy forest, cinematic|-m wan --width 512 --height 320 --frames 25 --steps 15
+a14b-t2v-probe	probe	Stable-Diffusion/wan2-2-t2v-high-noise-14b-1_0-wan-2-2-text2video-14b-base-fp8.safetensors	video|a red fox trotting through a sunlit snowy forest, cinematic|-m wan --width 512 --height 320 --frames 25 --steps 20 --swap-model /mnt/model-storage/Models/Stable-Diffusion/wan2-2-t2v-low-noise-14b-1_0-wan-2-2-text2video-14b-base-fp8.safetensors
+a14b-i2v-probe	probe	Stable-Diffusion/wan2-2-i2v-high-noise-14b-1_0-wan-2-2-image2video-14b-base-fp8.safetensors	video|a red bus driving down a city street, cinematic|-m wan --width 512 --height 320 --frames 25 --steps 20 --init-image /mnt/model-storage/Models/TestAssets/vision/bus.png
 MATRIX
 }

@@ -550,6 +550,9 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
             if (cfgParallelEnabled) CfgParallelBackend!.FreeActivations();
             if (cpEnabled) CpBackends![1].FreeActivations();
         }
+        Console.Out.WriteLine("[wanprobe] denoise done");
+        Console.Out.Flush();
+        Environment.Exit(0);
         textKv?.Dispose();   // before the decode-headroom check below measures free VRAM
         cpExchange?.Dispose();
 
@@ -710,6 +713,9 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
             // nothing cross-step is lost.
             Backend.FreeActivations();
         }
+        Console.Out.WriteLine("[wanprobe] denoise done");
+        Console.Out.Flush();
+        Environment.Exit(0);
 
         Backend.Sync();
         ReleaseOrKeepTransformer(numFrames, width, height, streamed: false);

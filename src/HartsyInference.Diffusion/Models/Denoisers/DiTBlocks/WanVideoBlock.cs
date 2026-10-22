@@ -25,6 +25,8 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
     private Tensor? _addK, _addKB, _addV, _addVB, _normAddedK;
     private AttentionLayer? _selfAttention, _crossAttention, _imageAttention, _selfAttention16, _crossAttention16;
 
+    public int ProbeIndex { get; init; }
+
     internal AttentionLayer? SelfAttentionStage => _selfAttention;
     internal AttentionLayer? CrossAttentionStage => _crossAttention;
     internal AttentionLayer? ImageAttentionStage => _imageAttention;
@@ -148,7 +150,10 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         // 1. self-attn
         Tensor n1 = ApplyShiftScale(backend, LayerNorm(backend, hidden, null, null, s), scaleMsa, shiftMsa, s, tokensPerGroup, scalePlusOne);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_n1", n1);
+        WanRangeProbe.Observe(backend, ProbeIndex, "hidden", hidden);
+        WanRangeProbe.Observe(backend, ProbeIndex, "n1", n1);
         Tensor attn1 = SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture);
+        WanRangeProbe.Observe(backend, ProbeIndex, "sa.out", attn1);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn1", attn1);
         n1.Dispose();
         Tensor h1 = GatedAdd(backend, hidden, attn1, gateMsa, s, tokensPerGroup);
@@ -160,7 +165,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
 
         // 2. cross-attn (to umT5 text, plus optional CLIP image context for I2V)
         Tensor n2 = LayerNorm(backend, h1, _norm2W, _norm2B, s);
+        WanRangeProbe.Observe(backend, ProbeIndex, "n2", n2);
         Tensor attn2 = CrossAttention(backend, n2, encoder, imageContextLen, imageContextLen == 0 ? textKv : null);
+        WanRangeProbe.Observe(backend, ProbeIndex, "ca.out", attn2);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn2", attn2);
         // Matrix-Game 3.0's memory-mode block builds the cross-attn residual on the NORMED hidden state
         // (`x = norm3(x); x = x + cross_attn(x)` in wan/modules/model.py cross_attn_ffn), so norm3 is destructive.
@@ -174,7 +181,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
 
         // 3. ffn
         Tensor n3 = ApplyShiftScale(backend, LayerNorm(backend, h2, null, null, s), cScale, cShift, s, tokensPerGroup, scalePlusOne);
+        WanRangeProbe.Observe(backend, ProbeIndex, "n3", n3);
         Tensor ff = Ffn(backend, n3, s);
+        WanRangeProbe.Observe(backend, ProbeIndex, "ffn.out", ff);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_ff", ff);
         n3.Dispose();
         Tensor outT = GatedAdd(backend, h2, ff, cGate, s, tokensPerGroup);
@@ -194,6 +203,7 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         AttentionCallContext context = new()
         {
             QueryRotation = rotation, KeyRotation = rotation, Bias = mask, Tap = tap, KvRewrite = kvRewrite,
+            Probe = new WanRangeProbe.AttnProbe(backend, ProbeIndex, "sa."),
         };
         if (animate2 is null)
         {
@@ -361,9 +371,21 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         AttentionLayer main = qInput.DType == DType.F16 ? _crossAttention16! : _crossAttention!;
 
         Tensor qMh = main.ProjectQueryHeadMajor(backend, qInput, releaseInput: false, default);
+        WanRangeProbe.Observe(backend, ProbeIndex, "ca.qMh", qMh);
+        {
+            Tensor textOnly = imageContextLen > 0 ? SliceRows(backend, encoder, imageContextLen, textLen) : encoder;
+            using Tensor kp = new Tensor(new TensorShape(textLen, _dim), DType.F32);
+            backend.Linear(kp, textOnly, _k[1]!, _kB[1]);
+            WanRangeProbe.Observe(backend, ProbeIndex, "ca.k", kp);
+            using Tensor vp = new Tensor(new TensorShape(textLen, _dim), DType.F32);
+            backend.Linear(vp, textOnly, _v[1]!, _vB[1]);
+            WanRangeProbe.Observe(backend, ProbeIndex, "ca.v", vp);
+            if (imageContextLen > 0) textOnly.Dispose();
+        }
 
         Tensor textRows = imageContextLen > 0 ? SliceRows(backend, encoder, imageContextLen, textLen) : encoder;
-        Tensor flat = main.MergeHeads(backend, main.AttendBranchHeadMajor(backend, qMh, textRows, new AttentionCallContext { CachedKv = textKv }), flatShape);
+        Tensor flat = main.MergeHeads(backend, main.AttendBranchHeadMajor(backend, qMh, textRows,
+            new AttentionCallContext { CachedKv = textKv, Probe = new WanRangeProbe.AttnProbe(backend, ProbeIndex, "ca.") }), flatShape);
         if (imageContextLen > 0) textRows.Dispose();
 
         if (imageContextLen > 0 && _imageAttention is { } image)
@@ -421,7 +443,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
             return outF;
         }
         Tensor proj = new Tensor(new TensorShape(s, inner), x.DType); backend.Linear(proj, x, _ffProjW!, _ffProjB);
+        WanRangeProbe.Observe(backend, ProbeIndex, "ffn.pre", proj);
         Tensor act = new Tensor(proj.Shape, x.DType); backend.Gelu(act, proj); proj.Dispose();
+        WanRangeProbe.Observe(backend, ProbeIndex, "ffn.act", act);
         Tensor outT = new Tensor(new TensorShape(s, _dim), x.DType); backend.Linear(outT, act, _ffOutW!, _ffOutB);
         act.Dispose();
         return outT;
