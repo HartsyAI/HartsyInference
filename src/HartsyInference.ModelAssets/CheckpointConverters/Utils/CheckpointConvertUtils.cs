@@ -533,6 +533,20 @@ public static unsafe class CheckpointConvertUtils
         return result;
     }
 
+    /// <summary>The dense weight a resident nvfp4 weight stands in for (<see cref="QuantWeightInfo.DenseDType"/>), unpacked
+    /// exactly as the eager open would have; the caller owns it.</summary>
+    public static Tensor UnpackResidentNvfp4(Tensor resident, DType denseDType)
+    {
+        QuantWeightInfo info = resident.QuantInfo
+            ?? throw new ArgumentException("The weight carries no nvfp4 companions.", nameof(resident));
+        if (resident.DType != DType.F4E2M1 || resident.Shape.Rank != 2 || info.BlockScale is null || info.GlobalScale is null)
+            throw new ArgumentException($"Expected a resident nvfp4 weight, got {resident.DType} {resident.Shape}.", nameof(resident));
+        using Tensor packed = resident.ReinterpretAs(DType.U8, new TensorShape(resident.Shape[0], resident.Shape[1] / 2));
+        Tensor f16 = DequantNvfp4ToF16(packed, info.BlockScale, ((float*)info.GlobalScale.DataPointer)[0]);
+        if (denseDType == DType.F16) return f16;
+        using (f16) return f16.CastTo(denseDType);
+    }
+
     /// <summary>Swaps the two halves of a tensor along dim 0 — the BFL/Tencent <c>[shift, scale]</c> ↔ diffusers <c>[scale, shift]</c> modulation reorder. Works for 2D weights and 1D biases; quant-aware via <see cref="SliceByteCount"/>. The swap is a row permutation, so the source's per-tensor fp8 scale is carried.</summary>
     /// <param name="castToF32">Returns the swapped tensor as F32 (HunyuanVideo's final Modulate reads F32). The cast folds any fp8 scale into the values, so the result carries no scale factor.</param>
     public static Tensor SwapScaleShiftHalves(Tensor input, bool castToF32 = false)
@@ -540,6 +554,14 @@ public static unsafe class CheckpointConvertUtils
         long firstDim = input.Shape[0];
         if (firstDim % 2 != 0)
             throw new InvalidOperationException($"SwapScaleShiftHalves: first dim must be even, got {firstDim}");
+
+        // A resident nvfp4 weight swaps as the dense twin the eager open would have made.
+        if (input.QuantInfo is { Format: "nvfp4", DenseDType: { } dense, BlockScale: not null, GlobalScale: not null })
+        {
+            using Tensor twin = UnpackResidentNvfp4(input, dense);
+            twin.Fp8ScaleFactor = input.Fp8ScaleFactor;
+            return SwapScaleShiftHalves(twin, castToF32);
+        }
 
         // The swap permutes rows, so a per-row scale would have to be permuted with them. Modulation tables are never
         // shipped int8_tensorwise, and silently keeping the unpermuted scale is worse than a refusal. Checked before
@@ -1225,13 +1247,13 @@ public static unsafe class CheckpointConvertUtils
     }
 
     /// <summary>Whether a stored block-scale tensor describes a <c>[rows, cols]</c> nvfp4 weight: exactly the logical
-    /// <c>[rows, cols/16]</c>, or the blocked layout's padding of it (block columns to a multiple of 4).</summary>
+    /// <c>[rows, cols/16]</c>, or the blocked layout's padding of it (rows to 128, block columns to 4).</summary>
     private static bool Nvfp4ScalesDescribe(Tensor blockScales, long rows, long cols)
     {
         if (blockScales.Shape.Rank != 2 || cols % 16 != 0) return false;
         long storedRows = blockScales.Shape[0], storedCols = blockScales.Shape[1];
         return (storedRows == rows && storedCols == cols / 16)
-            || (storedRows >= rows && storedCols >= cols / 16 && storedCols % 4 == 0);
+            || (storedRows == (rows + 127) / 128 * 128 && storedCols == (cols / 16 + 3) / 4 * 4);
     }
 
     /// <summary>Dequantizes an NVFP4 weight to F16. <paramref name="packed"/> is U8 <c>[rows, cols/2]</c> with two e2m1 values per byte — element <c>2j</c> in the HIGH nibble, <c>2j+1</c> in the LOW nibble (comfy_kitchen <c>hi_first=True</c>, its default for both quantize and dequantize; verified against <c>float_utils.unpack_uint4</c>). <paramref name="blockScales"/> is F8-E4M3 <c>[rows, cols/16]</c> — one scale per 16 consecutive input-dim elements. The full value is <c>e2m1 · block_scale · globalScale</c>. Rows are dequantized in parallel (pure per-row writes).</summary>
