@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.MemoryManagement;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
@@ -132,23 +133,28 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
     public Tensor Forward(IBackend backend, Tensor hidden, Tensor encoder, Tensor temb, WanRope rope, Tensor cos, Tensor sin, int tokensPerGroup,
         Action<Tensor>? postCrossAttnHook = null, Tensor? selfAttnMask = null, int imageContextLen = 0, string? dbg = null,
         Action<Tensor>? postSelfAttnHook = null, IKvRewrite? selfAttnKvRewrite = null,
-        WanAnimate2SelfAttnContext? animate2 = null, WanAnimate2KvCapture? selfAttnKvCapture = null, ICachedKv? textKv = null)
+        WanAnimate2SelfAttnContext? animate2 = null, WanAnimate2KvCapture? selfAttnKvCapture = null, ICachedKv? textKv = null,
+        DType? branchDType = null)
     {
         int s = (int)hidden.Shape[0];
-        if (hidden.DType != DType.F32 && (hidden.DType != DType.F16 || tokensPerGroup != s || temb.Shape[0] != 1 || imageContextLen != 0
+        DType branch = branchDType ?? hidden.DType;
+        if (branch != DType.F32 && (branch != DType.F16 || tokensPerGroup != s || temb.Shape[0] != 1 || imageContextLen != 0
             || postCrossAttnHook is not null || selfAttnMask is not null || postSelfAttnHook is not null || selfAttnKvRewrite is not null
-            || animate2 is not null || selfAttnKvCapture is not null || CrossAttnResidualNormed))
+            || animate2 is not null || selfAttnKvCapture is not null || CrossAttnResidualNormed)
+            || hidden.DType != DType.F32 && hidden.DType != branch)
             throw new NotSupportedException(
-                $"A {hidden.DType} Wan stream runs one timestep group with no image context, mask, hook, K/V rewrite or Animate-2 splice.");
+                $"A {hidden.DType} Wan stream with {branch} branches runs one timestep group with no image context, mask, hook, K/V rewrite or Animate-2 splice.");
         // The dump wants the raw scale rows.
         bool scalePlusOne = tokensPerGroup == s && temb.Shape[0] == 1 && !WanVideoDebugDump.Enabled;
         (Tensor shiftMsa, Tensor scaleMsa, Tensor gateMsa, Tensor cShift, Tensor cScale, Tensor cGate) = Modulation(backend, temb, scalePlusOne);
         if (dbg != null) { WanVideoDebugDump.Dump($"{dbg}_scaleMsa", scaleMsa); WanVideoDebugDump.Dump($"{dbg}_gateMsa", gateMsa); }
 
         // 1. self-attn
-        Tensor n1 = ApplyShiftScale(backend, LayerNorm(backend, hidden, null, null, s), scaleMsa, shiftMsa, s, tokensPerGroup, scalePlusOne);
+        Tensor n1 = DtypeCastHelper.EnsureDtype(backend,
+            ApplyShiftScale(backend, LayerNorm(backend, hidden, null, null, s), scaleMsa, shiftMsa, s, tokensPerGroup, scalePlusOne), branch);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_n1", n1);
-        Tensor attn1 = SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture);
+        Tensor attn1 = DtypeCastHelper.EnsureDtype(backend,
+            SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture), hidden.DType);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn1", attn1);
         n1.Dispose();
         Tensor h1 = GatedAdd(backend, hidden, attn1, gateMsa, s, tokensPerGroup);
@@ -160,7 +166,10 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
 
         // 2. cross-attn (to umT5 text, plus optional CLIP image context for I2V)
         Tensor n2 = LayerNorm(backend, h1, _norm2W, _norm2B, s);
-        Tensor attn2 = CrossAttention(backend, n2, encoder, imageContextLen, imageContextLen == 0 ? textKv : null);
+        Tensor q2 = DtypeCastHelper.EnsureDtype(backend, n2, branch, disposeSourceOnCast: false);
+        Tensor attn2 = DtypeCastHelper.EnsureDtype(backend,
+            CrossAttention(backend, q2, encoder, imageContextLen, imageContextLen == 0 ? textKv : null), hidden.DType);
+        if (!ReferenceEquals(q2, n2)) q2.Dispose();
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn2", attn2);
         // Matrix-Game 3.0's memory-mode block builds the cross-attn residual on the NORMED hidden state
         // (`x = norm3(x); x = x + cross_attn(x)` in wan/modules/model.py cross_attn_ffn), so norm3 is destructive.
@@ -173,8 +182,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         postCrossAttnHook?.Invoke(h2);
 
         // 3. ffn
-        Tensor n3 = ApplyShiftScale(backend, LayerNorm(backend, h2, null, null, s), cScale, cShift, s, tokensPerGroup, scalePlusOne);
-        Tensor ff = Ffn(backend, n3, s);
+        Tensor n3 = DtypeCastHelper.EnsureDtype(backend,
+            ApplyShiftScale(backend, LayerNorm(backend, h2, null, null, s), cScale, cShift, s, tokensPerGroup, scalePlusOne), branch);
+        Tensor ff = DtypeCastHelper.EnsureDtype(backend, Ffn(backend, n3, s), hidden.DType);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_ff", ff);
         n3.Dispose();
         Tensor outT = GatedAdd(backend, h2, ff, cGate, s, tokensPerGroup);

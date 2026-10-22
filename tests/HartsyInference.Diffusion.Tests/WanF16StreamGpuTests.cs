@@ -28,9 +28,11 @@ public sealed unsafe class WanF16StreamGpuTests(ITestOutputHelper output)
     /// already costs, so the arithmetic inside the block adds no more error than the F16 stream itself.</summary>
     [Trait("Category", "GpuIntegration")]
     [Theory]
-    [InlineData(4)]
-    [InlineData(22)]
-    public void AnF16BlockTracksTheF32BlockAtTi2v5bGeometry(int frames)
+    [InlineData(4, false)]
+    [InlineData(22, false)]
+    [InlineData(4, true)]
+    [InlineData(22, true)]
+    public void AnF16BlockTracksTheF32BlockAtTi2v5bGeometry(int frames, bool f32Stream)
     {
         if (!CudaContext.IsAvailable()) { _output.WriteLine("SKIPPED: CUDA unavailable"); return; }
         using IDisposable knobs = KnobProfile.Create("wan-f16-block").With(EngineKnobs.SageAttn, true)
@@ -56,8 +58,9 @@ public sealed unsafe class WanF16StreamGpuTests(ITestOutputHelper output)
             Assert.Equal(0, backend.SageAttentionExecutionCount);
             using Tensor hidden16 = new(hidden.Shape, DType.F16);
             backend.CastToF16(hidden16, hidden);
-            using Tensor out16 = block.Forward(backend, hidden16, context, temb, rope, cos, sin, s);
-            Assert.Equal(DType.F16, out16.DType);
+            using Tensor out16 = f32Stream ? block.Forward(backend, hidden, context, temb, rope, cos, sin, s, branchDType: DType.F16)
+                : block.Forward(backend, hidden16, context, temb, rope, cos, sin, s);
+            Assert.Equal(f32Stream ? DType.F32 : DType.F16, out16.DType);
             // Self-attention alone is long on both sides; the 512 text keys keep cross-attention on cuDNN.
             Assert.Equal(s >= SageKnee ? 1 : 0, backend.SageAttentionExecutionCount);
             using Tensor wide = DtypeCastHelper.EnsureF32(backend, out16, disposeSourceOnCast: false);
@@ -83,11 +86,11 @@ public sealed unsafe class WanF16StreamGpuTests(ITestOutputHelper output)
         }
         double relOut = Math.Sqrt(diff / outNorm), relUpdate = Math.Sqrt(diff / update), floor = Math.Sqrt(rounding / update);
         double cosine = dot / Math.Sqrt(update * update16);
-        _output.WriteLine($"S={s}: max|in|={maxIn:F1} max|out|={maxOut:F1} max|diff|={maxDiff:E3} relL2(out)={relOut:E3} " +
+        _output.WriteLine($"{(f32Stream ? "F32 stream, F16 branches" : "F16 stream")} S={s}: max|in|={maxIn:F1} max|out|={maxOut:F1} max|diff|={maxDiff:E3} relL2(out)={relOut:E3} " +
             $"relL2(out-in)={relUpdate:E3} cos(out-in)={cosine:F6}; rounding the F32 output to F16 alone: relL2(out-in)={floor:E3}");
 
         Assert.True(diff > 0, "The F16 block wrote the F32 block's bits; the F16 path did not run.");
-        Assert.True(relUpdate <= 2 * floor, $"The F16 block's update is {relUpdate:E3} from F32, over twice the {floor:E3} F16 rounding of the output.");
+        Assert.True(relUpdate <= (f32Stream ? 1 : 2) * floor, $"The F16 block's update is {relUpdate:E3} from F32 against the {floor:E3} F16 rounding of the output.");
     }
 
     [Trait("Category", "GpuIntegration")]
