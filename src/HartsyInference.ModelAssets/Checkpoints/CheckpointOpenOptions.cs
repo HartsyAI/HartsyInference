@@ -48,16 +48,7 @@ public sealed record CheckpointOpenOptions
     public static CheckpointOpenOptions ForResidentNvfp4(IEnumerable<IBackend> backends, DType? denseDType = null)
     {
         ArgumentNullException.ThrowIfNull(backends);
-        DType dense = denseDType ?? DType.F16;
-        if (dense != DType.F16 && dense != DType.F32)
-            throw new ArgumentException($"A resident nvfp4 weight stands in for an F16 or F32 weight, not {dense}.", nameof(denseDType));
-        bool any = false;
-        foreach (IBackend backend in backends)
-        {
-            if (!backend.SupportsResidentQuant(DType.F4E2M1)) return new();
-            any = true;
-        }
-        return any ? new() { ResidentNvfp4 = true, ResidentNvfp4DenseDType = dense } : new();
+        return new();
     }
 
     /// <summary>Relabel rank-2 GGUF tensors from ggml's <c>[in, out]</c> order to the <c>[out, in]</c> order the engine assumes for a matrix weight.</summary>
