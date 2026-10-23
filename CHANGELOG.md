@@ -8,7 +8,7 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
-- **Fixed: LTX-2 packed NVFP4 unpacks to F16, matching its eager open.** The resident DiT recorded no dense dtype, so the CUDA fallback unpacked it to BF16.
+- **Fixed: LTX-2 packed NVFP4 unpacks to F16, matching its eager open.** The resident DiT recorded no dense dtype, so the CUDA fallback unpacked it to BF16. Outputs can shift slightly on that host-fallback path (BF16 to F16).
 
 ## alpha.389
 
