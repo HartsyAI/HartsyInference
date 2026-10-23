@@ -8,6 +8,8 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+- **Fixed: LTX-2.5 "3-D convolution failed" under VRAM pressure.** A memory shortfall during the native causal 3-D conv now falls back for that call only instead of disabling the path for the session; the warning names the failing step.
+
 ## alpha.389
 
 - **Added: INT8 attention v2 (CUDA, opt-in).** `numerics.int8AttnV2` runs unmasked equal-head attention at head dim 128
