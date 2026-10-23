@@ -8,6 +8,8 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+- **Changed: Wan context parallelism runs `numerics.wanF16` like one GPU.** The K/V exchange moves F16 rows, and rank 1 projects its own text context instead of reading rank 0's.
+
 ## alpha.389
 
 - **Added: INT8 attention v2 (CUDA, opt-in).** `numerics.int8AttnV2` runs unmasked equal-head attention at head dim 128
