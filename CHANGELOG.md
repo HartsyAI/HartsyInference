@@ -8,6 +8,8 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+- **Fixed: Krea 2 VAE decode runs tiled when VRAM is short.** The decode falls back to overlapping tiles sized to the free VRAM instead of failing on a full-resolution im2col.
+
 ## alpha.389
 
 - **Added: INT8 attention v2 (CUDA, opt-in).** `numerics.int8AttnV2` runs unmasked equal-head attention at head dim 128
