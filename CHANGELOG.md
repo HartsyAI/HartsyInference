@@ -8,6 +8,10 @@ stable release will require. Dates are UTC.
 
 ## Unreleased
 
+- **Fixed: NVFP4 layers marked `full_precision_matrix_mult` take the dense GEMM on CUDA.** A layer's own `.comfy_quant`
+  policy, or the file-level `_quantization_metadata` config where it has no blob, now keeps that layer off the native
+  block-scaled GEMM; every other layer is unchanged.
+
 ## alpha.389
 
 - **Added: INT8 attention v2 (CUDA, opt-in).** `numerics.int8AttnV2` runs unmasked equal-head attention at head dim 128
