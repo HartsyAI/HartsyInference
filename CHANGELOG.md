@@ -11,6 +11,7 @@ stable release will require. Dates are UTC.
 - **Fixed: multi-GPU campaign filters.** `tests/run-multigpu-campaign.sh` now fails before any GPU work if a filter matches zero tests, and its stale class names point at the consolidated DiT-sharding and video placement tests.
 - **Fixed: LTX-2 packed NVFP4 unpacks to F16, matching its eager open.** The resident DiT recorded no dense dtype, so the CUDA fallback unpacked it to BF16.
 - **Fixed: LTX-2 packed NVFP4 unpacks to F16, matching its eager open.** The resident DiT recorded no dense dtype, so the CUDA fallback unpacked it to BF16. Outputs can shift slightly on that host-fallback path (BF16 to F16).
+- **Fixed: LTX-2.5 "3-D convolution failed" under VRAM pressure.** A memory shortfall during the native causal 3-D conv now falls back for that call only instead of disabling the path for the session; the warning names the failing step.
 
 ## alpha.389
 
