@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -190,10 +191,13 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         int[] tokenIds = presentation.TokenIds;
         int seqLen = tokenIds.Length;
         Tensor hidden = LookupEmbeddings(tokenIds);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "te.embed");
         VisionResult[] visionOut = RunVisionTower(backend, presentation, referenceImages);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "te.vision");
         // One buffer for every quantized linear in the tower, instead of a host allocation per projection per layer.
         Tensor? dequantScratch = _dequantScratchElements > 0 ? Nvfp4Linear.CreateDequantScratch(_dequantScratchElements)
             : null;
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "te.scratch");
         try
         {
             bool[] visualMask = new bool[seqLen];
@@ -202,10 +206,12 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
 
             (int[] posT, int[] posH, int[] posW) = BuildRopeIndex(tokenIds, visionOut);
             (float[] cos, float[] sin) = BuildInterleavedMropeTable(posT, posH, posW);
+            if (H3Profile.Enabled) H3Profile.Mark(backend, "te.rope");
 
             for (int i = 0; i < _blocks.Count; i++)
             {
                 Tensor next = _blocks[i].Forward(backend, hidden, cos, sin, seqLen, this, dequantScratch);
+                if (H3Profile.Enabled) H3Profile.Mark(backend, "te.layer|" + i.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 hidden.Dispose();
                 hidden = next;
                 if (visionOut.Length > 0 && i < visionOut[0].Output.DeepstackFeatures.Length)
@@ -215,6 +221,7 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             Tensor states = new Tensor(new TensorShape(seqLen, _hiddenSize), DType.F32);
             long bytes = (long)seqLen * _hiddenSize * sizeof(float);
             Buffer.MemoryCopy((void*)hidden.DataPointer, (void*)states.DataPointer, bytes, bytes);
+            if (H3Profile.Enabled) H3Profile.Mark(backend, "te.final");
             // SwarmUI's CondScale: encode at weight 1, then scale each token's row, right-aligned
             // (SwarmText.py:256-271). Right-alignment is exactly right here because MiniMaxH3TextEncoding appends
             // the user prompt LAST — every condition label and vision block precedes it — so the weights land on

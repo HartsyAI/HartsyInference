@@ -34,6 +34,7 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
     private readonly IReadOnlyList<IDisposable> _loaders;
     private readonly StackedOutputHeads _heads;
     private bool _disposed;
+    private readonly PromptEncodingCache _promptCache = new(8);
 
     internal MiniMaxH3ImageRecipePipeline(MiniMaxH3Transformer transformer, MiniMaxH3Config config,
         MiniMaxH3VideoVaeDecoder decoder, MiniMaxH3TextEncoder encoder, Qwen2Tokenizer tokenizer,
@@ -78,7 +79,9 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
 
         // TODO(gpu): the picture label. The image path uses "Picture N: " with no brackets (nodes_minimax_h3.py); this
         // text-only path has no references, so no label is emitted yet. Phase 5b must add it.
-        MiniMaxH3TextEncoder.Result encoded = EncodePrompt(request.Prompt);
+        H3Profile.Begin(_backend);
+        MiniMaxH3TextEncoder.Result encoded = EncodePromptCached(request.Prompt);
+        if (H3Profile.Enabled) H3Profile.Mark(_textBackend, "pre.encode");
         Tensor? x = null;
         Tensor? noise = null;
         try
@@ -90,14 +93,22 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
             // with the reference image, not just with itself.
             noise = TorchCompatibleNoise.Randn(new TensorShape([1L, _config.LatentsDim, 1L, latentH, latentW]), seed);
             x = MiniMaxH3Latents.PackVideo(noise, _config);
+            if (H3Profile.Enabled) H3Profile.Mark(_backend, "pre.noise");
 
             (Tensor cos, Tensor sin) = RopeTables(layout);
+            if (H3Profile.Enabled) H3Profile.Mark(_backend, "pre.rope");
             try
             {
                 (Tensor stackedWeight, Tensor stackedBias) = StackedHead();
                 // x is passed by ref so this frame always holds the live latent, even if a later step is cancelled.
-                RunSteps(ref x, sigmas, (current, sigma, sigmaNext) => DenoiseStep(current, layout, encoded, cos, sin,
-                    stackedWeight, stackedBias, sigma, sigmaNext), progress, cancel);
+                RunSteps(ref x, sigmas, (current, sigma, sigmaNext) =>
+                {
+                    Tensor velocity = DenoiseStep(current, layout, encoded, cos, sin,
+                        stackedWeight, stackedBias, sigma, sigmaNext);
+                    if (H3Profile.Enabled) H3Profile.Mark(_backend, "step.denoise");
+                    return velocity;
+                }, progress, cancel);
+                if (H3Profile.Enabled) H3Profile.Mark(_backend, "step.euler");
                 // TODO(gpu): live latent previews (LatentArchitecture.MiniMaxH3) are not wired yet; progress ticks are.
             }
             finally
@@ -106,7 +117,13 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
                 sin.Dispose();
             }
 
-            return Decode(x, latentH, latentW, width, height, seed);
+            ImageResult result = Decode(x, latentH, latentW, width, height, seed);
+            string? profile = H3Profile.End(_vaeBackend);
+            if (profile is not null)
+            {
+                Logs.Info(profile);
+            }
+            return result;
         }
         finally
         {
@@ -162,6 +179,19 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
     /// it: the Qwen byte-level BPE of the string as written, with no template and no special tokens.</summary>
     internal static MiniMaxH3TextEncoding.Encoded PresentPrompt(Qwen2Tokenizer tokenizer, string prompt) =>
         MiniMaxH3TextEncoding.Build(tokenizer, prompt, conditions: null, weightedPrompt: false);
+
+    /// <summary>The prompt's encoder states: a cached copy when this prompt was encoded recently, otherwise a fresh encode.</summary>
+    private MiniMaxH3TextEncoder.Result EncodePromptCached(string prompt)
+    {
+        MiniMaxH3TextEncoder.Result? cached = _promptCache.Get(prompt);
+        if (cached is not null)
+        {
+            return cached;
+        }
+        MiniMaxH3TextEncoder.Result fresh = EncodePrompt(prompt);
+        _promptCache.Put(prompt, fresh);
+        return fresh;
+    }
 
     private MiniMaxH3TextEncoder.Result EncodePrompt(string prompt)
     {
@@ -250,10 +280,13 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
     internal ImageResult Decode(Tensor x, int latentH, int latentW, int width, int height, int seed)
     {
         using Tensor latent = MiniMaxH3Latents.UnpackVideo(x, 1, latentH, latentW, _config);
+        if (H3Profile.Enabled) H3Profile.Mark(_vaeBackend, "dec.unpack");
         using Tensor frame = _decoder.Decode(_vaeBackend, latent);
+        if (H3Profile.Enabled) H3Profile.Mark(_vaeBackend, "dec.vae");
         // The 2D decoder returns [1, 3, 1, H, W]; the RGB converter takes [1, 3, H, W].
         using Tensor image = frame.Reshape(new TensorShape(1, 3, height, width));
         byte[] rgb = ImagePostProcessor.TensorToRgbBytes(image);
+        if (H3Profile.Enabled) H3Profile.Mark(_vaeBackend, "dec.rgb");
 
         return new ImageResult
         {

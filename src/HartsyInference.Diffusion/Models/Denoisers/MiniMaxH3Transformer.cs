@@ -313,11 +313,13 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
         }
 
         Tensor h = EmbedSegments(backend, layout, videoRows, audioRows, textStates);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "dit.embed");
         try
         {
             Tensor tEmb = BuildTimeEmbedding(backend, uniqueTimesteps);
             Tensor modIndex = BuildModulationIndex(layout, seq, timestepRowOf, textTagRuns,
                 videoTimestepRows, audioTimestepRows, uniqueTimesteps.Length);
+            if (H3Profile.Enabled) H3Profile.Mark(backend, "dit.temb");
             List<FunControlRuntime>? controlRuntimes = null;
             MiniMaxH3Segment? controlTargetAudio = null;
             try
@@ -333,8 +335,10 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
                     ApplyFunControlAtLayer(backend, ref h, tEmb, modIndex, cos, sin, i, chunkRows,
                         controlRuntimes, controlTargetAudio);
                 }
-                return FinalLayer(backend, h, tEmb, layout, timestepRowOf, pddHeads,
+                (Tensor Video, Tensor? Audio) finalOutput = FinalLayer(backend, h, tEmb, layout, timestepRowOf, pddHeads,
                     videoTimestepRows, audioTimestepRows);
+                if (H3Profile.Enabled) H3Profile.Mark(backend, "dit.final");
+                return finalOutput;
             }
             finally
             {
@@ -602,11 +606,13 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
     {
         int seq = (int)h.Shape[0];
         Tensor[] mod = Adaln(backend, tEmb, $"{p}.adaln_proj", expand: 6, modalities: 3);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.adaln|{p}");
         try
         {
             Tensor normed = Norm(backend, h, $"{p}.norm1.weight", _config.NormEps, BodyDType);
             Tensor modulated = Modulate(backend, normed, mod[0], mod[1], modIndex,
                 Optional($"{p}.attn.qkv_proj.weight"));
+            if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.norm1_mod|{p}");
             normed.Dispose();
             Tensor attn = sparseAttention is not null
                 ? AttentionSparse(backend, modulated, $"{p}.attn", cos, sin, sparseAttention)
@@ -614,17 +620,20 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
                     : Attention(backend, modulated, $"{p}.attn", cos, sin);
             modulated.Dispose();
             Tensor gatedAttn = Gate(backend, h, attn, mod[2], modIndex);
+            if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.gate1|{p}");
             attn.Dispose();
             Swap(ref h, gatedAttn);
 
             Tensor normed2 = Norm(backend, h, $"{p}.norm2.weight", _config.NormEps, BodyDType);
             Tensor modulated2 = Modulate(backend, normed2, mod[3], mod[4], modIndex,
                 Optional($"{p}.mlp.fc1.weight"));
+            if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.norm2_mod|{p}");
             normed2.Dispose();
             Tensor mlp = seq > chunkRows ? MlpChunked(backend, modulated2, $"{p}.mlp", chunkRows)
                 : Mlp(backend, modulated2, $"{p}.mlp");
             modulated2.Dispose();
             Tensor gatedMlp = Gate(backend, h, mlp, mod[5], modIndex);
+            if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.gate2|{p}");
             mlp.Dispose();
             Swap(ref h, gatedMlp);
         }
@@ -829,10 +838,12 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
             using (Tensor qkv = new Tensor(new TensorShape(seq, inner * 3), DType.F32))
             {
                 backend.Linear(qkv, x, Require($"{prefix}.qkv_proj.weight"), Optional($"{prefix}.qkv_proj.bias"));
+                if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.qkv_linear|{prefix}");
                 // One kernel for the 3-way split plus both per-head norms, emitting head-major so SDPA consumes
                 // q/k/v directly — no permute.
                 backend.QkvSplitNormHeadMajor(q, k, v, qkv, Require($"{prefix}.q_norm.weight"),
                     Require($"{prefix}.k_norm.weight"), _config.QkNormEps);
+                if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.qkv_split|{prefix}");
             }
             if (cos is not null && sin is not null)
             {
@@ -841,16 +852,20 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
                 backend.Rotary(RotaryCall.HeadMajor(k, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotary));
             }
 
+            if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.rope|{prefix}");
             ProbeV(v, prefix);
             Tensor attn = _attention.AttendHeadMajorOperands(backend, q, k, v, default, OperandOwnership.None);
+            if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.attn_core|{prefix}");
             try
             {
                 Tensor merged = new Tensor(new TensorShape(seq, inner), DType.F32);
                 backend.Permute0213(merged, attn, heads, seq, hd);
+                if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.permute|{prefix}");
                 // Body dtype, not x's: x may be the fp8 form emitted by the fused modulate, and out_proj's
                 // result feeds the residual stream, not another fp8 Linear.
                 Tensor outT = new Tensor(x.Shape, BodyDType);
                 backend.Linear(outT, merged, Require($"{prefix}.out_proj.weight"), Optional($"{prefix}.out_proj.bias"));
+                if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.out_linear|{prefix}");
                 merged.Dispose();
                 return outT;
             }
@@ -1055,11 +1070,14 @@ public sealed unsafe class MiniMaxH3Transformer : IDisposable
         int seq = (int)x.Shape[0], ffn = _config.FfnHiddenSize;
         Tensor gateUp = new Tensor(new TensorShape(seq, ffn * 2), DType.F32);
         backend.Linear(gateUp, x, Require($"{prefix}.fc1.weight"), Optional($"{prefix}.fc1.bias"));
+        if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.fc1|{prefix}");
         Tensor act = new Tensor(new TensorShape(seq, ffn), DType.F32);
         backend.Glu(act, gateUp, GluSpec.SwiGlu);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.glu|{prefix}");
         gateUp.Dispose();
         Tensor outT = new Tensor(x.Shape, BodyDType);
         backend.Linear(outT, act, Require($"{prefix}.fc2.weight"), Optional($"{prefix}.fc2.bias"));
+        if (H3Profile.Enabled) H3Profile.Mark(backend, $"d.fc2|{prefix}");
         act.Dispose();
         return outT;
     }

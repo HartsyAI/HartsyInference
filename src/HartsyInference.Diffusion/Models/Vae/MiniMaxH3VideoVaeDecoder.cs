@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 
@@ -328,7 +329,9 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
                     int tileH = yLen[i], tileW = xLen[j];
                     using Tensor zTile = VaeTiling.ExtractTile(zView, 1, latentPlanes,
                         ys[i] / ratio, xs[j] / ratio, tileH / ratio, tileW / ratio);
+                    if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.extract");
                     using Tensor tile = DecodePixels(backend, zTile, zt, tileH / ratio, tileW / ratio);
+                    if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.tile_ret");
 
                     if (i < ys.Length - 1)
                     {
@@ -343,8 +346,11 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
                     cropH = i < ys.Length - 1 ? tileH - yOverlap[i] : tileH;
                     int cropW = j < xs.Length - 1 ? tileW - xOverlap[j] : tileW;
+                    if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.blend");
                     Tensor cropped = cropH == tileH && cropW == tileW ? tile : VaeTiling.CropTile(tile, 1, planes, cropH, cropW);
+                    if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.crop");
                     WriteInto(canvas, cropped, planes, height, width, outY, outX, cropH, cropW);
+                    if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.write");
                     if (!ReferenceEquals(cropped, tile)) cropped.Dispose();
                     outX += cropW;
                 }
@@ -392,8 +398,10 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
         using Tensor h = new Tensor(new TensorShape(seq, dim), DType.F32);
         backend.Concat(h, [embedded, _registerTokens!, _clsToken!], 0);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.embed");
 
         (Tensor cos, Tensor sin) = BuildRope(zt, zh, zw);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.rope");
         try
         {
             foreach (MiniMaxH3VideoVaeVitBlock block in _blocks)
@@ -407,6 +415,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
             sin.Dispose();
         }
 
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.blocks");
         using Tensor normed = new Tensor(new TensorShape(seq, dim), DType.F32);
         backend.LayerNorm(normed, h, _normOutW!, _normOutB!, _config.Eps);
         using Tensor projFull = new Tensor(new TensorShape(seq, _config.PatchDim), DType.F32);
@@ -416,7 +425,10 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         backend.Clamp(patches, patches, 0f, 1f);
         backend.Scale(patches, patches, 2f);
         backend.AddScalar(patches, patches, -1f);
-        return Unpatchify(patches, zt, zh, zw);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.head");
+        Tensor unpatched = Unpatchify(patches, zt, zh, zw);
+        if (H3Profile.Enabled) H3Profile.Mark(backend, "vae.unpatch");
+        return unpatched;
     }
 
     /// <summary>Length-normalized coordinates on (t, h, w), pre-scaled by 2π (the reference's <c>use_angle</c>);

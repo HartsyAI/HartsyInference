@@ -77,6 +77,11 @@ public sealed class MiniMaxH3ImageRecipe : IArchitectureRecipe
         }
     }
 
+    /// <summary>The image build decodes the whole latent in one pass, as ComfyUI's H3ImageVAE.decode does. Tiling is the
+    /// video class's path (tile-local attention and one decode per tile), so the image config turns it off.</summary>
+    internal static MiniMaxH3VideoVaeConfig ImageDecoderConfig(MiniMaxH3VideoVaeConfig detected) =>
+        detected with { DecoderTiling = false };
+
     /// <summary>The 2D decoder config is detected from the image VAE's shapes; the constants come from the image
     /// baseline. TODO(gpu): the detection path has not been run on the real file.</summary>
     internal static MiniMaxH3VideoVaeDecoder LoadImageVae(string file, List<IDisposable> loaders)
@@ -84,7 +89,7 @@ public sealed class MiniMaxH3ImageRecipe : IArchitectureRecipe
         CheckpointSource source = CheckpointSource.Open(file);
         loaders.Add(source);
         Dictionary<string, Tensor> weights = new Dictionary<string, Tensor>(source.Weights, StringComparer.Ordinal);
-        MiniMaxH3VideoVaeConfig config = MiniMaxH3VideoVaeConfig.Detect(weights);
+        MiniMaxH3VideoVaeConfig config = ImageDecoderConfig(MiniMaxH3VideoVaeConfig.Detect(weights));
         MiniMaxH3VideoVaeDecoder decoder = new MiniMaxH3VideoVaeDecoder(config);
         decoder.LoadWeights(weights);
         return decoder;

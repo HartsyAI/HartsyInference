@@ -45,6 +45,9 @@ public static class SamplingCapabilities
     /// <summary>A family that samples with its own solver and refuses every named sampler.</summary>
     private static readonly SamplingSupport SolverOwned = new([], []);
 
+    /// <summary>The MiniMax-H3-Image solver: euler over the simple schedule. The image pipeline refuses any other selection by name.</summary>
+    private static readonly SamplingSupport EulerOverSimple = new(["euler"], ["simple"]);
+
     private static readonly Dictionary<string, SamplingSupport> Image = new(StringComparer.OrdinalIgnoreCase)
     {
         ["anima"] = FullSeam,
@@ -72,6 +75,7 @@ public static class SamplingCapabilities
         ["sd3"] = FullSeam,
         ["zeta-chroma"] = FullSeam,
         ["zimage"] = FullSeam,
+        ["minimax-h3-image"] = EulerOverSimple,
         ["sd15"] = SeamPlusLegacy,
         ["sdxl"] = SeamPlusLegacy,
         // The refiner never gained the seam: it runs the legacy scheduler path, which owns its own spacing, so the

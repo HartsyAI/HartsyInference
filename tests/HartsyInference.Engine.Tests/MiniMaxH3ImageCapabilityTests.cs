@@ -69,12 +69,14 @@ public sealed class MiniMaxH3ImageCapabilityTests
     }
 
     [Fact]
-    public void SamplingIsOwnedBySolverSoNoSamplerOrScheduleIsOffered()
+    public void SamplingOffersOnlyTheSolverTheImageBuildRuns()
     {
+        // The engine accepts euler, alone or over the simple schedule, and refuses every other selection by name. An empty
+        // row made SwarmUI refuse every sampler and scheduler selection before the request reached the engine.
         SamplingCapabilities.SamplingSupport support = SamplingCapabilities.ForImage("minimax-h3-image");
 
-        Assert.Empty(support.Samplers);
-        Assert.Empty(support.Schedules);
+        Assert.Equal(new[] { "euler" }, support.Samplers);
+        Assert.Equal(new[] { "simple" }, support.Schedules);
     }
 
     // ---- Settings the recipe refuses by name --------------------------------------------------------------------
