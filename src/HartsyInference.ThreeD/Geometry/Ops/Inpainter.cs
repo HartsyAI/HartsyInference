@@ -163,6 +163,9 @@ public static class Inpainter
         Span<double> sum = big ?? acc;
         sum[..channels].Clear();
         double wsum = 0;
+        Span<float> lo = stackalloc float[channels], hi = stackalloc float[channels];
+        lo.Fill(float.PositiveInfinity);
+        hi.Fill(float.NegativeInfinity);
         int r2 = radius * radius;
         for (int dy = -radius; dy <= radius; dy++)
         {
@@ -181,17 +184,32 @@ public static class Inpainter
                 double w = dir / d2 / (1.0 + Math.Abs(signed[q] - tp));
                 for (int c = 0; c < channels; c++)
                 {
+                    float known = img[q * channels + c];
+                    if (known < lo[c]) lo[c] = known;
+                    if (known > hi[c]) hi[c] = known;
                     double gx = Gradient(img, q * channels + c, channels, qx > 0 && flag[q - 1] != Inside,
-                        qx < width - 1 && flag[q + 1] != Inside, img[q * channels + c]);
+                        qx < width - 1 && flag[q + 1] != Inside, known);
                     double gy = Gradient(img, q * channels + c, width * channels, qy > 0 && flag[q - width] != Inside,
-                        qy < height - 1 && flag[q + width] != Inside, img[q * channels + c]);
-                    sum[c] += w * (img[q * channels + c] + gx * rx + gy * ry);
+                        qy < height - 1 && flag[q + width] != Inside, known);
+                    sum[c] += w * (known + gx * rx + gy * ry);
                 }
                 wsum += w;
             }
         }
         for (int c = 0; c < channels; c++)
-            img[p * channels + c] = wsum > 0 ? (clampToUnit ? Math.Clamp((float)(sum[c] / wsum), 0f, 1f) : (float)(sum[c] / wsum)) : 0f;
+        {
+            if (wsum <= 0)
+            {
+                img[p * channels + c] = 0f;
+                continue;
+            }
+            // The gradient extrapolation can overshoot far outside the colours it was built from (a dark-to-light edge
+            // extended over a wide gap). Hold each channel to the range of the known texels it was estimated from; the
+            // unit clamp then only ever trims values that were already in range.
+            float value = (float)(sum[c] / wsum);
+            value = Math.Clamp(value, lo[c], hi[c]);
+            img[p * channels + c] = clampToUnit ? Math.Clamp(value, 0f, 1f) : value;
+        }
     }
 
     // Central difference when both sides are valid, one-sided when one is, zero otherwise.
