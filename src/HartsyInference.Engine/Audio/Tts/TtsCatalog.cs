@@ -107,7 +107,13 @@ internal static class TtsCatalog
                 return new StreamingTtsRunner(VibeVoiceStreamingPipeline.SampleRate, SynthRt, StreamRt, pipeline);
             }
 
-            VibeVoicePipeline pipeline15 = await VibeVoicePipeline.LoadAsync(cancel).ConfigureAwait(false);
+            // The config is a small companion the loader does not parse; the weights resolve like every other repo's:
+            // the merged single file when it is on disk, else the shard index and its shards.
+            await AudioModelCache.GetAsync("microsoft/VibeVoice-1.5B", "config.json", "tts", ct: cancel).ConfigureAwait(false);
+            (IReadOnlyDictionary<string, Tensor> weights15, IDisposable[] weightLoaders15) = await AudioCheckpoints
+                .LoadAsync("microsoft/VibeVoice-1.5B", "tts", cancel).ConfigureAwait(false);
+            // The pipeline's LM keeps borrowed views into these mappings, so they are not disposed here.
+            VibeVoicePipeline pipeline15 = VibeVoicePipeline.FromWeights(weights15);
             float[] Synth(IBackend backend, TtsJob job)
             {
                 if (job.ReferenceWavPath is null)

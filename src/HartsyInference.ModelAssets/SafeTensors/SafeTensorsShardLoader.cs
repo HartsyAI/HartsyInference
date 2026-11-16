@@ -32,6 +32,58 @@ public sealed class SafeTensorsShardLoader : IDisposable
         }
     }
 
+    /// <summary>Loads a checkpoint folder in its preferred layout: a single <c>model.safetensors</c> when it is present
+    /// (a merged repack, or an upstream single-file checkpoint), else the shards its <c>model.safetensors.index.json</c>
+    /// names, else every <c>*.safetensors</c> in the folder. The single file wins even when an index or stale shards sit
+    /// beside it, so a folder that holds both the merged file and the shards loads each tensor once.</summary>
+    /// <returns>The layout that was loaded: <c>"single"</c>, <c>"index"</c> or <c>"glob"</c>.</returns>
+    public string LoadCheckpoint(string directoryPath)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string single = Path.Combine(directoryPath, SingleFileName);
+        if (File.Exists(single))
+        {
+            LoadShard(single);
+            return "single";
+        }
+
+        string index = Path.Combine(directoryPath, IndexFileName);
+        if (File.Exists(index))
+        {
+            foreach (string shard in ReadIndexShardNames(index))
+            {
+                string path = Path.Combine(directoryPath, shard);
+                if (!File.Exists(path))
+                    throw new FileNotFoundException($"Safetensors index '{index}' names shard '{shard}', which is missing from '{directoryPath}'.", path);
+                LoadShard(path);
+            }
+            return "index";
+        }
+
+        LoadDirectory(directoryPath);
+        return "glob";
+    }
+
+    private const string SingleFileName = "model.safetensors";
+    private const string IndexFileName = "model.safetensors.index.json";
+
+    /// <summary>The distinct shard file names an index's <c>weight_map</c> points at, in ordinal order.</summary>
+    private static IEnumerable<string> ReadIndexShardNames(string indexPath)
+    {
+        using FileStream stream = File.OpenRead(indexPath);
+        using System.Text.Json.JsonDocument document = System.Text.Json.JsonDocument.Parse(stream);
+        if (!document.RootElement.TryGetProperty("weight_map", out System.Text.Json.JsonElement weightMap))
+            throw new InvalidDataException($"Safetensors index '{indexPath}' has no weight_map.");
+        SortedSet<string> shards = new(StringComparer.Ordinal);
+        foreach (System.Text.Json.JsonProperty entry in weightMap.EnumerateObject())
+        {
+            if (entry.Value.GetString() is { Length: > 0 } shard)
+                shards.Add(shard);
+        }
+        return shards;
+    }
+
     /// <summary>Loads a single shard file and merges its tensor index.</summary>
     public void LoadShard(string filePath)
     {

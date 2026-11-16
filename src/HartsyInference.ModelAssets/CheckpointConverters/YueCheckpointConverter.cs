@@ -47,7 +47,9 @@ public sealed class YueCheckpointConverter
             SafeTensorsShardLoader shards = new();
             try
             {
-                shards.LoadDirectory(path);
+                // Single merged file first, then the index's shards, then a glob: a folder holding both the merged
+                // file and its stand-in link must load each tensor once.
+                shards.LoadCheckpoint(path);
                 return (MapLmTensors(shards.TensorNames, shards.GetTensor, castToF32), shards);
             }
             catch

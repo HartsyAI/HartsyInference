@@ -79,9 +79,8 @@ internal static class YueMusicModel
         }
         // Per-stem Vocos vocoders — YuE's real 44.1 kHz output. Optional: falls back to the 16 kHz x-codec draft.
         // Auto-converts the upstream torch checkpoints (decoder_131000/151000.pth) on first use, like EnsureXCodec.
-        EnsureVocoders(folder);
-        string? vocalVocoderPath = FindSibling(folder, "vocal_vocoder.safetensors");
-        string? instrumentalVocoderPath = FindSibling(folder, "inst_vocoder.safetensors");
+        string? vocalVocoderPath = ResolveVocoder(folder, "vocal_vocoder.safetensors", "decoder_131000.pth", "yue-vocoder-decoder-131000_fp32.safetensors");
+        string? instrumentalVocoderPath = ResolveVocoder(folder, "inst_vocoder.safetensors", "decoder_151000.pth", "yue-vocoder-decoder-151000_fp32.safetensors");
         VocosDecoder? vocalVocoder = null;
         VocosDecoder? instrumentalVocoder = null;
         IDisposable? vocalLoader = null;
@@ -353,34 +352,47 @@ internal static class YueMusicModel
         }
     }
 
-    /// <summary>Converts the upstream xcodec_mini_infer Vocos vocoder checkpoints (<c>decoder_131000.pth</c> = vocal, <c>decoder_151000.pth</c> = instrumental) to the safetensors the loader consumes, one time. The torch state dicts already use VocosDecoder's exact key layout (backbone.*/head.out), so this is a pure format conversion — same self-healing pattern as <see cref="EnsureXCodec"/>. No-op when the converted files exist or the sources are absent (16 kHz draft fallback stays available).</summary>
-    private static void EnsureVocoders(string folder)
+    /// <summary>Finds one stem's Vocos decoder as safetensors. In order: the converted export beside the checkpoint, the
+    /// card's own file (the <c>vocoder/</c> name a single-file card ships), then the upstream <c>.pth</c> name. An
+    /// upstream name can already hold safetensors: a Hartsy card's stand-in link sits there, so its header is read and
+    /// it is used as is. Only a real torch pickle reaches the one-time conversion (<see cref="ConvertVocoder"/>). Null
+    /// when none of these exists, and the 16 kHz x-codec draft stays the fallback.</summary>
+    private static string? ResolveVocoder(string folder, string targetName, string sourceName, string cardName)
     {
-        if (FindSibling(folder, "vocal_vocoder.safetensors") is not null
-            && FindSibling(folder, "inst_vocoder.safetensors") is not null)
+        string? existing = FindSibling(folder, targetName) ?? FindSibling(folder, Path.Combine("vocoder", cardName));
+        if (existing is not null)
         {
-            return;
+            return existing;
         }
         string parent = Directory.GetParent(folder)?.FullName ?? folder;
-        ConvertVocoder(folder, parent, "decoder_131000.pth", "vocal_vocoder.safetensors");
-        ConvertVocoder(folder, parent, "decoder_151000.pth", "inst_vocoder.safetensors");
+        string[] sources = VocoderSources(folder, parent, sourceName);
+        string? standIn = sources.FirstOrDefault(p => File.Exists(p) && AnyFormatCheckpointLoader.IsSafeTensors(p));
+        if (standIn is not null)
+        {
+            return standIn;
+        }
+        ConvertVocoder(folder, parent, sourceName, targetName);
+        return FindSibling(folder, targetName);
     }
 
+    private static string[] VocoderSources(string folder, string parent, string sourceName) =>
+    [
+        Path.Combine(parent, "xcodec_vocoder_src", sourceName),
+        Path.Combine(folder, "xcodec_vocoder_src", sourceName),
+        Path.Combine(parent, "decoders", sourceName),
+        Path.Combine(folder, "decoders", sourceName),
+        Path.Combine(parent, sourceName),
+        Path.Combine(folder, sourceName),
+    ];
+
+    /// <summary>Converts the upstream xcodec_mini_infer Vocos vocoder checkpoints (<c>decoder_131000.pth</c> = vocal, <c>decoder_151000.pth</c> = instrumental) to the safetensors the loader consumes, one time. The torch state dicts already use VocosDecoder's exact key layout (backbone.*/head.out), so this is a pure format conversion — same self-healing pattern as <see cref="EnsureXCodec"/>. Reached only when no safetensors export exists under either name; a missing source leaves the 16 kHz draft fallback.</summary>
     private static void ConvertVocoder(string folder, string parent, string sourceName, string targetName)
     {
         if (File.Exists(Path.Combine(parent, targetName)) || File.Exists(Path.Combine(folder, targetName)))
         {
             return;
         }
-        string[] candidates =
-        [
-            Path.Combine(parent, "xcodec_vocoder_src", sourceName),
-            Path.Combine(folder, "xcodec_vocoder_src", sourceName),
-            Path.Combine(parent, "decoders", sourceName),
-            Path.Combine(folder, "decoders", sourceName),
-            Path.Combine(parent, sourceName),
-            Path.Combine(folder, sourceName),
-        ];
+        string[] candidates = VocoderSources(folder, parent, sourceName);
         string? checkpoint = candidates.FirstOrDefault(File.Exists);
         if (checkpoint is null)
         {

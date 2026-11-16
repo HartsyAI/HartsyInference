@@ -124,7 +124,9 @@ public static class ModelAcquisition
     {
         string category = AudioCategoryFor(modality);
         // An asset may override the category so prefetch fetches into the same directory the loader reads from.
-        List<ModelAsset> missing = cat.Assets.Where(a => !File.Exists(AudioAssetPath(a, a.AudioCategory ?? category))).ToList();
+        List<ModelAsset> missing = cat.Assets
+            .Where(a => !IsPresentOrCovered(AudioAssetPath(a, a.AudioCategory ?? category)))
+            .ToList();
         if (missing.Count == 0)
             return true;
 
@@ -199,6 +201,20 @@ public static class ModelAcquisition
     /// <remarks>Audio descriptors call <c>AudioModelCache.GetAsync</c> directly and never read <c>ModelSpec.LocalPath</c>
     /// for HF-backed models, so <c>TargetSubdir</c>/<c>TargetName</c> on these catalog entries are display-only.</remarks>
     private static string AudioAssetPath(ModelAsset a, string category) => Path.Combine(AudioModelCache.GetRepoDirectory(a.Repo, category), a.RepoPath);
+
+    /// <summary>True when an asset is on disk, or it is a shard or shard index that the repo's merged single file replaces:
+    /// a Hartsy repack stands in for <c>model.safetensors</c>, which the engine loads first, so the upstream shards are
+    /// only needed when no single file is present.</summary>
+    internal static bool IsPresentOrCovered(string assetPath) => File.Exists(assetPath) || IsCoveredByMergedFile(assetPath, File.Exists);
+
+    /// <summary>Whether <paramref name="assetPath"/> is a shard or an index whose folder holds a merged <c>model.safetensors</c>
+    /// (per <paramref name="exists"/>). Pure for tests.</summary>
+    internal static bool IsCoveredByMergedFile(string assetPath, Func<string, bool> exists)
+    {
+        string name = Path.GetFileName(assetPath);
+        bool shardOrIndex = name == "model.safetensors.index.json" || System.Text.RegularExpressions.Regex.IsMatch(name, @"^model-\d+-of-\d+\.safetensors$");
+        return shardOrIndex && exists(Path.Combine(Path.GetDirectoryName(assetPath)!, "model.safetensors"));
+    }
 
     /// <summary>Maps a CLI modality to the <see cref="AudioModelCache"/> category folder, mirroring <c>AudioWeights.CategorySubfolder</c> in the SwarmUI extension.</summary>
     private static string AudioCategoryFor(Modality modality) => modality switch
