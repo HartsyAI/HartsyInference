@@ -167,6 +167,57 @@ internal static class AudioCheckpoints
     {
         // diffusers components ship diffusion_pytorch_model.*; transformers ones ship model.*.
         string[] singleFiles = ["diffusion_pytorch_model.safetensors", "model.safetensors"];
+        // Local first, under every name: a placed or stand-in single file must load even when an earlier name is absent,
+        // since that name would otherwise go to the network (the MiniMax language model is model.safetensors, not diffusion_pytorch_model).
+        foreach (string name in singleFiles)
+        {
+            string? local = AudioModelCache.TryGetLocal(repo, $"{subfolder}/{name}", category);
+            if (local is null)
+            {
+                continue;
+            }
+            SafeTensorsLoader localLoader = new SafeTensorsLoader();
+            localLoader.Load(local);
+            return (localLoader.GetAllTensors(), [localLoader]);
+        }
+        // Then a complete local shard set under either index name, for the same reason: a sharded layout on disk must
+        // load without a request for a name that is not there.
+        foreach (string name in singleFiles)
+        {
+            string? localIndex = AudioModelCache.TryGetLocal(repo, $"{subfolder}/{name}.index.json", category);
+            if (localIndex is null)
+            {
+                continue;
+            }
+            List<string> localShards = [];
+            foreach (string shard in ReadShardNames(localIndex))
+            {
+                string? shardPath = AudioModelCache.TryGetLocal(repo, $"{subfolder}/{shard}", category);
+                if (shardPath is null)
+                {
+                    localShards.Clear();
+                    break;
+                }
+                localShards.Add(shardPath);
+            }
+            if (localShards.Count == 0)
+            {
+                continue;
+            }
+            Dictionary<string, Tensor> localMerged = new Dictionary<string, Tensor>(StringComparer.Ordinal);
+            List<IDisposable> localShardLoaders = [];
+            foreach (string shardPath in localShards)
+            {
+                SafeTensorsLoader shardLoader = new SafeTensorsLoader();
+                shardLoader.Load(shardPath);
+                localShardLoaders.Add(shardLoader);
+                foreach (KeyValuePair<string, Tensor> entry in shardLoader.GetAllTensors())
+                {
+                    localMerged[entry.Key] = entry.Value;
+                }
+            }
+            return (localMerged, [.. localShardLoaders]);
+        }
         foreach (string name in singleFiles)
         {
             try
