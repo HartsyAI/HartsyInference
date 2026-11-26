@@ -52,7 +52,7 @@ public sealed class OvbVisionRouteTests : IAsyncLifetime
             new { model, request = new { image = Image(), mode = "Detect", prompt = "car" } });
 
         Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
-        Assert.Contains(model, await response.Content.ReadAsStringAsync());
+        Assert.Contains("Open Vision Banana", await response.Content.ReadAsStringAsync());
     }
 
     [Theory]
@@ -62,6 +62,18 @@ public sealed class OvbVisionRouteTests : IAsyncLifetime
     {
         HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision",
             new { model, request = new { image = Image(), mode = "Segment", prompt = " , " } });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("comma-separated", await response.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData("open-vision-banana-4b")]
+    [InlineData("open-vision-banana-9b")]
+    public async Task ASegmentRequestWithNoPromptIsA400(string model)
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision",
+            new { model, request = new { image = Image(), mode = "Segment" } });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("comma-separated", await response.Content.ReadAsStringAsync());
