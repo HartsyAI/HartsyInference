@@ -253,20 +253,28 @@ public sealed partial class LongCatBlock : IStreamingBlock
     private (Tensor Q, Tensor K, Tensor V) ProjectSelfBf16(IBackend backend, Tensor input)
     {
         int s = (int)input.Shape[0], dim = _config.HiddenSize, heads = _config.NumHeads, headDim = _config.HeadDim;
-        using Tensor qkv = LongCatSplitLinear.Linear(backend, input, _qkv!, _qkvBias, bf16: true);
+        // The projection is row-wise, so it runs over the same row tiles as ProjectSelfTiled: only one tile's 3-wide qkv is alive at a time.
+        int tile = Math.Min(_qkvTileRows, s);
         Tensor? qRaw = null, kRaw = null, v = null;
         try
         {
             qRaw = new(new TensorShape(s, dim), DType.F32);
             kRaw = new(new TensorShape(s, dim), DType.F32);
             v = new(new TensorShape(s, heads, headDim), DType.F32);
-            ReadOnlySpan<float> source = qkv.AsReadOnlySpan<float>();
             Span<float> qs = qRaw.AsSpan<float>(), ks = kRaw.AsSpan<float>(), vs = v.AsSpan<float>();
-            for (int r = 0; r < s; r++)
+            for (int start = 0; start < s; start += tile)
             {
-                source.Slice(r * 3 * dim, dim).CopyTo(qs.Slice(r * dim, dim));
-                source.Slice(r * 3 * dim + dim, dim).CopyTo(ks.Slice(r * dim, dim));
-                source.Slice(r * 3 * dim + 2 * dim, dim).CopyTo(vs.Slice(r * dim, dim));
+                int rows = Math.Min(tile, s - start);
+                using Tensor chunk = SliceRows(backend, input, start, rows, dim);
+                using Tensor qkv = LongCatSplitLinear.Linear(backend, chunk, _qkv!, _qkvBias, bf16: true);
+                ReadOnlySpan<float> source = qkv.AsReadOnlySpan<float>();
+                for (int r = 0; r < rows; r++)
+                {
+                    int at = (start + r) * dim;
+                    source.Slice(r * 3 * dim, dim).CopyTo(qs.Slice(at, dim));
+                    source.Slice(r * 3 * dim + dim, dim).CopyTo(ks.Slice(at, dim));
+                    source.Slice(r * 3 * dim + 2 * dim, dim).CopyTo(vs.Slice(at, dim));
+                }
             }
             Tensor q = LongCatSplitLinear.HeadNorm(qRaw, _qNorm!, heads, LongCatConfig.NormEps);
             Tensor k;
@@ -413,7 +421,9 @@ public sealed partial class LongCatBlock : IStreamingBlock
         try
         {
             _selfAttention!.RotateQk(backend, q, k, in context);
-            // q and k round after the norm (in the projection hook) and again after the rotation: the reference's rope_3d output is BF16.
+            // q and k round after the rotation: the reference's rope_3d output is BF16. Before it, the CPU route (ProjectSelfBf16) has already
+            // rounded the norm in two steps (HeadNorm: the unit vector, then the weight multiply), while the device route (the shared projection)
+            // leaves its norm unrounded, so the rotated values are its only rounding point.
             q = LongCatOps.RoundOwned(backend, q, _bf16Residual);
             k = LongCatOps.RoundOwned(backend, k, _bf16Residual);
             if (probe is not null)

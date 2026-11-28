@@ -82,26 +82,34 @@ internal static class LongCatSplitLinear
     {
         int rows = (int)x.Shape[0], headDim = (int)weight.Shape[0];
         Tensor output = new(new TensorShape(batch, rows / batch, heads, headDim), DType.F32);
-        ReadOnlySpan<float> source = x.AsReadOnlySpan<float>();
-        ReadOnlySpan<float> w = weight.AsReadOnlySpan<float>();
-        Span<float> destination = output.AsSpan<float>();
-        for (int r = 0; r < rows; r++)
+        try
         {
-            for (int h = 0; h < heads; h++)
+            ReadOnlySpan<float> source = x.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> w = weight.AsReadOnlySpan<float>();
+            Span<float> destination = output.AsSpan<float>();
+            for (int r = 0; r < rows; r++)
             {
-                int at = r * heads * headDim + h * headDim;
-                float sum = 0f;
-                for (int d = 0; d < headDim; d++)
-                    sum += source[at + d] * source[at + d];
-                float inv = 1f / MathF.Sqrt(sum / headDim + eps);
-                for (int d = 0; d < headDim; d++)
+                for (int h = 0; h < heads; h++)
                 {
-                    float unit = Bf16(source[at + d] * inv);
-                    destination[at + d] = Bf16(unit * w[d]);
+                    int at = r * heads * headDim + h * headDim;
+                    float sum = 0f;
+                    for (int d = 0; d < headDim; d++)
+                        sum += source[at + d] * source[at + d];
+                    float inv = 1f / MathF.Sqrt(sum / headDim + eps);
+                    for (int d = 0; d < headDim; d++)
+                    {
+                        float unit = Bf16(source[at + d] * inv);
+                        destination[at + d] = Bf16(unit * w[d]);
+                    }
                 }
             }
+            return output;
         }
-        return output;
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Attention on the BF16 route: each of <paramref name="q"/>, <paramref name="k"/> and <paramref name="v"/> (<c>[batch·S, heads·D]</c> F32 on the
@@ -206,48 +214,80 @@ internal static class LongCatSplitLinear
     private static Tensor ToHeadMajor(Tensor tokenMajor, int batch, int s, int heads, int headDim)
     {
         Tensor output = new(new TensorShape(batch, heads, s, headDim), DType.F32);
-        ReadOnlySpan<float> source = tokenMajor.AsReadOnlySpan<float>();
-        Span<float> destination = output.AsSpan<float>();
-        for (int b = 0; b < batch; b++)
-            for (int t = 0; t < s; t++)
-                for (int h = 0; h < heads; h++)
-                    source.Slice(((b * s + t) * heads + h) * headDim, headDim)
-                        .CopyTo(destination.Slice(((b * heads + h) * s + t) * headDim, headDim));
-        return output;
+        try
+        {
+            ReadOnlySpan<float> source = tokenMajor.AsReadOnlySpan<float>();
+            Span<float> destination = output.AsSpan<float>();
+            for (int b = 0; b < batch; b++)
+                for (int t = 0; t < s; t++)
+                    for (int h = 0; h < heads; h++)
+                        source.Slice(((b * s + t) * heads + h) * headDim, headDim)
+                            .CopyTo(destination.Slice(((b * heads + h) * s + t) * headDim, headDim));
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Head-major <c>[batch, heads, S, D]</c> back to token-major <c>[batch·S, heads·D]</c>, on the host.</summary>
     private static Tensor FromHeadMajor(Tensor headMajor, int batch, int s, int heads, int headDim)
     {
         Tensor output = new(new TensorShape(batch * s, heads * headDim), DType.F32);
-        ReadOnlySpan<float> source = headMajor.AsReadOnlySpan<float>();
-        Span<float> destination = output.AsSpan<float>();
-        for (int b = 0; b < batch; b++)
-            for (int t = 0; t < s; t++)
-                for (int h = 0; h < heads; h++)
-                    source.Slice(((b * heads + h) * s + t) * headDim, headDim)
-                        .CopyTo(destination.Slice(((b * s + t) * heads + h) * headDim, headDim));
-        return output;
+        try
+        {
+            ReadOnlySpan<float> source = headMajor.AsReadOnlySpan<float>();
+            Span<float> destination = output.AsSpan<float>();
+            for (int b = 0; b < batch; b++)
+                for (int t = 0; t < s; t++)
+                    for (int h = 0; h < heads; h++)
+                        source.Slice(((b * heads + h) * s + t) * headDim, headDim)
+                            .CopyTo(destination.Slice(((b * s + t) * heads + h) * headDim, headDim));
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     private static Tensor Scale(Tensor source, float factor)
     {
         Tensor output = new(source.Shape, DType.F32);
-        ReadOnlySpan<float> a = source.AsReadOnlySpan<float>();
-        Span<float> o = output.AsSpan<float>();
-        for (int i = 0; i < a.Length; i++)
-            o[i] = Bf16(a[i] * factor);
-        return output;
+        try
+        {
+            ReadOnlySpan<float> a = source.AsReadOnlySpan<float>();
+            Span<float> o = output.AsSpan<float>();
+            for (int i = 0; i < a.Length; i++)
+                o[i] = Bf16(a[i] * factor);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     private static Tensor Add(Tensor a, Tensor b)
     {
         Tensor output = new(a.Shape, DType.F32);
-        ReadOnlySpan<float> x = a.AsReadOnlySpan<float>();
-        ReadOnlySpan<float> y = b.AsReadOnlySpan<float>();
-        Span<float> o = output.AsSpan<float>();
-        for (int i = 0; i < x.Length; i++)
-            o[i] = x[i] + y[i];
-        return output;
+        try
+        {
+            ReadOnlySpan<float> x = a.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> y = b.AsReadOnlySpan<float>();
+            Span<float> o = output.AsSpan<float>();
+            for (int i = 0; i < x.Length; i++)
+                o[i] = x[i] + y[i];
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 }

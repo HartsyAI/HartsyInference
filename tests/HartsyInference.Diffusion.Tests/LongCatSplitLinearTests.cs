@@ -118,6 +118,48 @@ public sealed class LongCatSplitLinearTests
         Assert.Equal(2, baseWindow.Shape[0]);
     }
 
+    [Fact]
+    public void ABlockQuantizedRowWindowStartsAtItsFirstRowsBlock()
+    {
+        // Q8_0: 32 elements per 34-byte block, one block per row here. Each row's block holds a byte value unique to that row, so the window's first
+        // byte names the row it starts at; the old byte-offset arithmetic (element count times SizeInBytes, 0 for a block dtype) starts at row 0.
+        const int quantRows = 4, quantIn = 32, blockBytes = 34;
+        using Tensor weight = new(new TensorShape(quantRows, quantIn), DType.Q8_0);
+        Span<byte> bytes = weight.AsSpan<byte>();
+        for (int r = 0; r < quantRows; r++)
+            bytes.Slice(r * blockBytes, blockBytes).Fill((byte)(10 * (r + 1)));
+        weight.LowRankAdjunct = new LowRankAdjunct { Terms = [new LowRankAdjunctTerm { Down = Make(new long[] { Rank, quantIn }, Values(Rank * quantIn, 41)), Up = Make(new long[] { quantRows, Rank }, Values(quantRows * Rank, 42)), Scale = 1f, Gate = null }] };
+
+        using Tensor window = weight.WithoutLowRankAdjunct(1, 2);
+        Assert.Null(window.LowRankAdjunct);
+        Assert.Equal(2, window.Shape[0]);
+        Assert.Equal(quantIn, window.Shape[1]);
+        ReadOnlySpan<byte> got = window.AsReadOnlySpan<byte>();
+        Assert.Equal(2 * blockBytes, got.Length);
+        Assert.Equal((byte)20, got[0]);
+        Assert.Equal((byte)30, got[blockBytes]);
+        Assert.All(got.Slice(0, blockBytes).ToArray(), b => Assert.Equal((byte)20, b));
+    }
+
+    [Fact]
+    public void TheRoundedHeadNormNeedsNoSecondRoundingAfterTheNorm()
+    {
+        // The removed projection hook rounded q and k again after the norm. On the CPU route HeadNorm already yields values on the BF16 grid, so a
+        // further round is the identity and dropping the hook changes no bits; the device route keeps the unrounded norm and rounds only the rotated values.
+        const int heads = 2, headDim = 4, rows = 3;
+        float[] x = Values(rows * heads * headDim, 51), w = Values(headDim, 52);
+        using Tensor input = Make(new long[] { rows, heads * headDim }, x);
+        using Tensor weight = Make(new long[] { headDim }, w);
+        using CpuBackend backend = new();
+
+        using Tensor normed = LongCatSplitLinear.HeadNorm(input, weight, heads, 1e-6f);
+        using Tensor reRounded = LongCatOps.RoundToBf16(backend, normed);
+        float[] once = normed.AsReadOnlySpan<float>().ToArray();
+        float[] twice = reRounded.AsReadOnlySpan<float>().ToArray();
+        for (int i = 0; i < once.Length; i++)
+            Assert.Equal(BitConverter.SingleToInt32Bits(once[i]), BitConverter.SingleToInt32Bits(twice[i]));
+    }
+
     private static float Bf16(float value) => BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(value));
 
     private static float Dot(float[] a, int aAt, float[] b, int bAt, int length)
