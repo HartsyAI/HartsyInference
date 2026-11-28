@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Guidance;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.FastFrames;
@@ -52,8 +54,8 @@ public sealed class FastFramesKvRefiner : IDisposable
     /// layer count from the stacked head weights, <c>dim</c>-dependent head count from <paramref name="heads"/>.</summary>
     public static FastFramesKvRefinerConfig DetectConfig(IReadOnlyDictionary<string, Tensor> weights, int heads)
     {
-        Tensor stemIn = weights["stem_in.weight"];
-        Tensor dK = weights["heads_grouped.gemms.0.dK_w"];
+        Tensor stemIn = CheckpointTensors.Require(weights, "FastFrames refiner", "stem_in.weight");
+        Tensor dK = CheckpointTensors.Require(weights, "FastFrames refiner", "heads_grouped.gemms.0.dK_w");
         int stemBlocks = 0;
         while (weights.ContainsKey($"stem_blocks.{stemBlocks}.qkv.weight"))
             stemBlocks++;
@@ -108,10 +110,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         foreach ((string name, long[] shape) in ExpectedShapes(_config))
         {
             // Checked before anything is copied, so a checkpoint that fails here can be fixed and loaded again.
-            if (!weights.TryGetValue(name, out Tensor? tensor))
-                throw new ArgumentException($"The refiner checkpoint has no '{name}'.", nameof(weights));
-            if (tensor.Shape.Rank != shape.Length || !Enumerable.Range(0, shape.Length).All(i => tensor.Shape[i] == shape[i]))
-                throw new ArgumentException($"'{name}' is {tensor.Shape}; the refiner expects [{string.Join(", ", shape)}].", nameof(weights));
+            CheckpointTensors.Require(weights, "FastFrames refiner", name, shape);
         }
         int dA = _config.AdapterDim, dim = _config.Dim, layers = _config.Layers;
         _tEmbed0W = Own(F32(weights, "t_embed.mlp.0.weight")); _tEmbed0B = Own(F32(weights, "t_embed.mlp.0.bias"));
@@ -232,7 +231,7 @@ public sealed class FastFramesKvRefiner : IDisposable
 
         using Tensor dK = FastFramesOps.Linear(backend, h, head.DK, head.DKB);
         using Tensor kSum = FastFramesOps.Add(backend, noisyK, dK);
-        Tensor refinedK = RenormPerHead(kSum, noisyK);
+        Tensor refinedK = RenormPerHead(backend, kSum, noisyK);
 
         using Tensor dV = FastFramesOps.Linear(backend, h, head.DV, head.DVB);
         using Tensor vSum = FastFramesOps.Add(backend, noisyV, dV);
@@ -242,31 +241,33 @@ public sealed class FastFramesKvRefiner : IDisposable
     }
 
     /// <summary>Scales each head's <c>HeadDim</c> slice of <paramref name="x"/> to the norm of the same slice of
-    /// <paramref name="reference"/>: <c>x · (‖ref‖ / (‖x‖ + 1e-6))</c>. No backend operation covers this exact form, so it runs on
-    /// the host.</summary>
-    private Tensor RenormPerHead(Tensor x, Tensor reference)
+    /// <paramref name="reference"/>: <c>x · (‖ref‖ / (‖x‖ + 1e-6))</c>, on the device. The guided Euler step's per-row norm does this
+    /// with guidance 0: the guided prediction is then the unguided one (<c>x</c>), rescaled per row against <c>cond</c> (the
+    /// reference). Each head is one row, so both inputs are first copied into <c>[tokens·heads, HeadDim]</c> with strided copies of
+    /// equal element count (no reshape view, which an op cannot read on a device), and the result is copied back.</summary>
+    private Tensor RenormPerHead(IBackend backend, Tensor x, Tensor reference)
     {
         int tokens = (int)x.Shape[0], heads = _config.Heads, headDim = _config.HeadDim;
+        using Tensor xRows = new(new TensorShape(tokens * heads, headDim), DType.F32);
+        using Tensor referenceRows = new(new TensorShape(tokens * heads, headDim), DType.F32);
+        // z is the output: zero-filled, and not sharing storage with either prediction.
+        using Tensor zeros = new(new TensorShape(tokens * heads, headDim), DType.F32);
+        Retype(backend, xRows, x, tokens, heads, headDim);
+        Retype(backend, referenceRows, reference, tokens, heads, headDim);
+        backend.Fill(zeros, 0f);
+        backend.GuidedEulerStep(zeros, referenceRows, xRows, GuidedEulerSpec.RowNorm(guidance: 0f, delta: 1f, eps: RenormEps));
         Tensor output = new(x.Shape, DType.F32);
-        ReadOnlySpan<float> xs = x.AsReadOnlySpan<float>(), rs = reference.AsReadOnlySpan<float>();
-        Span<float> os = output.AsSpan<float>();
-        for (int t = 0; t < tokens; t++)
-        {
-            for (int h = 0; h < heads; h++)
-            {
-                int offset = (t * heads + h) * headDim;
-                double xNorm = 0, rNorm = 0;
-                for (int d = 0; d < headDim; d++)
-                {
-                    xNorm += (double)xs[offset + d] * xs[offset + d];
-                    rNorm += (double)rs[offset + d] * rs[offset + d];
-                }
-                float scale = (float)(Math.Sqrt(rNorm) / (Math.Sqrt(xNorm) + RenormEps));
-                for (int d = 0; d < headDim; d++)
-                    os[offset + d] = xs[offset + d] * scale;
-            }
-        }
+        Retype(backend, output, zeros, tokens, heads, headDim);
         return output;
+    }
+
+    /// <summary>Copies between <c>[tokens, heads·headDim]</c> and <c>[tokens·heads, headDim]</c>. Both shapes hold the elements in the
+    /// same order, so this is one strided copy with the same strides on both sides: a retype, not a permute.</summary>
+    private static void Retype(IBackend backend, Tensor destination, Tensor source, int tokens, int heads, int headDim)
+    {
+        ReadOnlySpan<long> dims = [tokens, heads, headDim];
+        ReadOnlySpan<long> strides = [(long)heads * headDim, headDim, 1];
+        backend.CopyStrided(destination, source, new StridedCopySpec(new StridedView(dims, strides), new StridedView(dims, strides)));
     }
 
     private Tensor RunStemBlock(IBackend backend, StemBlock block, Tensor x, Tensor embedding)
@@ -291,9 +292,9 @@ public sealed class FastFramesKvRefiner : IDisposable
         using Tensor v = HeadMajor(backend, parts[2], tokens, heads, headDim);
         using Tensor attended = new(new TensorShape(1, heads, tokens, headDim), DType.F32);
         backend.ScaledDotProductAttention(attended, q, k, v, null, 1f / MathF.Sqrt(headDim));
-        using Tensor merged = new(new TensorShape(1, tokens, heads, headDim), DType.F32);
-        backend.Permute0213(merged, attended, heads, tokens, headDim);
-        using Tensor flat = merged.Reshape(new TensorShape(tokens, dA));
+        // Written straight into the [S, dA] tensor the projection takes, not a view of a [1, S, heads, headDim] one (see HeadMajor).
+        using Tensor flat = new(new TensorShape(tokens, dA), DType.F32);
+        backend.Permute0213(flat, attended, heads, tokens, headDim);
         using Tensor projected = FastFramesOps.Linear(backend, flat, block.ProjW, block.ProjB);
         using Tensor afterAttention = FastFramesOps.GatedAdd(backend, x, projected, gate1);
 
@@ -309,9 +310,9 @@ public sealed class FastFramesKvRefiner : IDisposable
     {
         using (columns)
         {
-            using Tensor shaped = columns.Reshape(new TensorShape(1, tokens, heads, headDim));
+            // The columns are read as they are: a Reshape view of a device-produced tensor would be read from its stale host copy.
             Tensor output = new(new TensorShape(1, heads, tokens, headDim), DType.F32);
-            backend.Permute0213(output, shaped, tokens, heads, headDim);
+            backend.Permute0213(output, columns, tokens, heads, headDim);
             return output;
         }
     }
@@ -327,8 +328,20 @@ public sealed class FastFramesKvRefiner : IDisposable
         return output;
     }
 
-    private static Tensor F32(IReadOnlyDictionary<string, Tensor> weights, string key) =>
-        FastFramesOps.CopyF32(weights[key], weights[key].Shape);
+    /// <summary>An owned F32 copy of a checkpoint tensor, read through <see cref="CheckpointTensors"/> so a missing key names the family.
+    /// Shapes were checked in <see cref="LoadWeights"/> before any copy.</summary>
+    private static Tensor F32(IReadOnlyDictionary<string, Tensor> weights, string key)
+    {
+        Tensor source = CheckpointTensors.Require(weights, "FastFrames refiner", key);
+        return FastFramesOps.CopyF32(source, source.Shape);
+    }
+
+    /// <summary>The refiner's owned device-uploadable weights, for a caller that places them before a clip.</summary>
+    public IEnumerable<Tensor> EnumerateWeights()
+    {
+        RequireLoaded();
+        return _owned.AsReadOnly();
+    }
 
     private void RequireLoaded()
     {

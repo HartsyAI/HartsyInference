@@ -1,10 +1,22 @@
 using HartsyInference.Audio.Models.Whisper;
+using HartsyInference.Audio.Layers;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Audio.Models.VoiceIsolator;
+
+/// <summary>The tensors one band reads on every call: its encoder projection and its decoder head, resolved by name once at load.</summary>
+internal sealed record BandWeights(Tensor EncoderNormWeight, Tensor EncoderNormBias, Tensor EncoderWeight, Tensor EncoderBias,
+    Tensor HeadNormWeight, Tensor HeadNormBias, Tensor HeadWeight, Tensor HeadBias, Tensor OutWeight, Tensor OutBias)
+{
+    public static BandWeights Resolve(IReadOnlyDictionary<string, Tensor> w, int band) => new(
+        w[$"encoders.{band}.0.weight"], w[$"encoders.{band}.0.bias"], w[$"encoders.{band}.1.weight"], w[$"encoders.{band}.1.bias"],
+        w[$"denoise_decoder.heads.{band}.0.weight"], w[$"denoise_decoder.heads.{band}.0.bias"],
+        w[$"denoise_decoder.heads.{band}.1.weight"], w[$"denoise_decoder.heads.{band}.1.bias"],
+        w[$"denoise_decoder.heads.{band}.3.weight"], w[$"denoise_decoder.heads.{band}.3.bias"]);
+}
 
 /// <summary>The Inworld Voice Isolator network over one clip: STFT, band tokens, dual-path attention and Mamba blocks, per-band
 /// decoder heads, a bounded complex mask plus residual, and the inverse STFT added to the input. Weights stay F32 and borrow the
@@ -17,6 +29,7 @@ public sealed class VoiceIsolatorNetwork : IDisposable
     private readonly object?[] _blocks;
     private readonly Tensor _bandEmbedding;
     private readonly Tensor? _lookaheadEmbedding;
+    private readonly BandWeights[] _bands;
     private readonly float[] _decoderScale;
     private readonly float[] _decoderShift;
     private readonly VoiceIsolatorSpectral _spectral;
@@ -49,6 +62,11 @@ public sealed class VoiceIsolatorNetwork : IDisposable
         if (_lookaheadEmbedding is not null)
         {
             VoiceIsolatorOps.RequireF32(_lookaheadEmbedding, "lookahead_embedding.weight", (long)config.LookaheadChoices.Count * config.Width);
+        }
+        _bands = new BandWeights[_edges.Length];
+        for (int band = 0; band < _bands.Length; band++)
+        {
+            _bands[band] = BandWeights.Resolve(_weights, band);
         }
         _blocks = new object?[config.BlockTypes.Count];
         for (int i = 0; i < _blocks.Length; i++)
@@ -98,6 +116,8 @@ public sealed class VoiceIsolatorNetwork : IDisposable
     /// zeros, as its stream frames the start and end of its input, and reads the look-ahead frames of the decoder.</summary>
     internal float[] Isolate(IBackend backend, float[] audio, int lookahead)
     {
+        // The isolator runs under exact GEMMs: CUDA TF32 GEMMs put the golden error near 1e-4 (2.6e-5 to 8.5e-5); exact GEMMs put it at the CPU level (1.2e-7 to 1.8e-7).
+        using ExactGemmScope _exact = new(backend);
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(audio);
         if (Config.Causal)
@@ -175,6 +195,8 @@ public sealed class VoiceIsolatorNetwork : IDisposable
     /// <summary>The blocks over the new frames' tokens <paramref name="features"/> (not disposed) with <paramref name="lane"/>'s carried state.</summary>
     internal Tensor StreamBlocks(IBackend backend, Tensor features, int frames, VoiceIsolatorLane lane, VoiceIsolatorStreamAttention attention)
     {
+        // The isolator runs under exact GEMMs: CUDA TF32 GEMMs put the golden error near 1e-4 (2.6e-5 to 8.5e-5); exact GEMMs put it at the CPU level (1.2e-7 to 1.8e-7).
+        using ExactGemmScope _exact = new(backend);
         Tensor x = features;
         for (int i = 0; i < _blocks.Length; i++)
         {
@@ -193,6 +215,8 @@ public sealed class VoiceIsolatorNetwork : IDisposable
     /// <summary>Band tokens <c>[bands * frames, width]</c> of the spectra.</summary>
     internal unsafe Tensor Encode(IBackend backend, float[] re, float[] im, int frames, int lookahead)
     {
+        // The isolator runs under exact GEMMs: CUDA TF32 GEMMs put the golden error near 1e-4 (2.6e-5 to 8.5e-5); exact GEMMs put it at the CPU level (1.2e-7 to 1.8e-7).
+        using ExactGemmScope _exact = new(backend);
         int width = Config.Width;
         int bins = _spectral.Bins;
         Tensor tokens = new(new TensorShape(1, (long)_edges.Length * frames, width), DType.F32);
@@ -214,11 +238,12 @@ public sealed class VoiceIsolatorNetwork : IDisposable
                     inP[(long)f * count + 2 * (j - start) + 1] = im[(long)f * bins + j];
                 }
             }
+            BandWeights weights = _bands[band];
             Tensor normed = new(input.Shape, DType.F32);
-            backend.LayerNorm(normed, input, _weights[$"encoders.{band}.0.weight"], _weights[$"encoders.{band}.0.bias"], 1e-5f);
+            backend.LayerNorm(normed, input, weights.EncoderNormWeight, weights.EncoderNormBias, 1e-5f);
             input.Dispose();
-            Tensor projected = WhisperOps.ProjectLinear(backend, normed, _weights[$"encoders.{band}.1.weight"],
-                _weights[$"encoders.{band}.1.bias"], 1, frames, count, width);
+            Tensor projected = WhisperOps.ProjectLinear(backend, normed, weights.EncoderWeight,
+                weights.EncoderBias, 1, frames, count, width);
             normed.Dispose();
             float* projP = (float*)projected.DataPointer;
             float* bandEmbedding = embeddingP + (long)band * width;
@@ -239,6 +264,8 @@ public sealed class VoiceIsolatorNetwork : IDisposable
     /// <summary>The per-band heads over <paramref name="features"/> <c>[bands * frames, width]</c>: <c>[frames, bins, 4]</c>.</summary>
     internal unsafe float[] Decode(IBackend backend, Tensor features, int frames)
     {
+        // The isolator runs under exact GEMMs: CUDA TF32 GEMMs put the golden error near 1e-4 (2.6e-5 to 8.5e-5); exact GEMMs put it at the CPU level (1.2e-7 to 1.8e-7).
+        using ExactGemmScope _exact = new(backend);
         int width = Config.Width;
         int bins = _spectral.Bins;
         float[] raw = new float[(long)frames * bins * 4];
@@ -257,15 +284,16 @@ public sealed class VoiceIsolatorNetwork : IDisposable
                     rowP[(long)f * width + c] = source[(long)f * width + c] * (1f + _decoderScale[c]) + _decoderShift[c];
                 }
             }
+            BandWeights weights = _bands[band];
             Tensor normed = new(rows.Shape, DType.F32);
-            backend.LayerNorm(normed, rows, _weights[$"denoise_decoder.heads.{band}.0.weight"], _weights[$"denoise_decoder.heads.{band}.0.bias"], 1e-5f);
+            backend.LayerNorm(normed, rows, weights.HeadNormWeight, weights.HeadNormBias, 1e-5f);
             rows.Dispose();
-            Tensor hidden = WhisperOps.ProjectLinear(backend, normed, _weights[$"denoise_decoder.heads.{band}.1.weight"],
-                _weights[$"denoise_decoder.heads.{band}.1.bias"], 1, frames, width, width);
+            Tensor hidden = WhisperOps.ProjectLinear(backend, normed, weights.HeadWeight,
+                weights.HeadBias, 1, frames, width, width);
             normed.Dispose();
-            VoiceIsolatorOps.Gelu(hidden);
-            Tensor head = WhisperOps.ProjectLinear(backend, hidden, _weights[$"denoise_decoder.heads.{band}.3.weight"],
-                _weights[$"denoise_decoder.heads.{band}.3.bias"], 1, frames, width, 4 * bandBins);
+            Activations.ErfGelu(hidden);
+            Tensor head = WhisperOps.ProjectLinear(backend, hidden, weights.OutWeight,
+                weights.OutBias, 1, frames, width, 4 * bandBins);
             hidden.Dispose();
             float* headP = (float*)head.DataPointer;
             for (int f = 0; f < frames; f++)

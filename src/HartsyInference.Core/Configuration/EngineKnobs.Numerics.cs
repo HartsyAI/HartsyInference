@@ -76,9 +76,29 @@ public static partial class EngineKnobs
         Bool("numerics.cudnnDeterministic", true, KnobScope.Runtime, KnobDomain.Numerics,
             "Skips cuDNN backend-graph engines marked CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC during heuristic search, falling through to the next candidate or the direct-kernel fallback.");
 
+    /// <summary>Keeps the dense LongCat DiT's weights as BF16 (the reference's <c>torch_dtype=torch.bfloat16</c> load) when the checkpoint is F32:
+    /// the released base DiT is 54.3 GB of F32, which exceeds a 48 GB host cap and halves the bytes a streamed block moves. Off: the F32 weights as stored.</summary>
+    public static readonly Knob<bool> LongCatDitBf16 =
+        Bool("numerics.longcatDitBf16", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Converts a dense F32 LongCat DiT to BF16 at load, as the reference loads it (54.3 GB F32 is more than the host cap); off keeps F32.");
+
     /// <summary>Activation dtype for opted-in DiT block/attention hot paths; 0 forces F32 instead of the default F16.</summary>
     public static readonly Knob<bool> DitF16 =
         Bool("numerics.ditF16", true, KnobScope.Runtime, KnobDomain.Numerics, "Activation dtype for opted-in DiT block/attention hot paths; 0 forces F32 instead of the default F16.");
+
+    /// <summary>Lets the MovieRoll DiT narrow its block attention to F16 on load. Off by default. On the exact GEMM lane (the default of
+    /// <see cref="MovieRollExactGemm"/>) F16 attention fails the upstream parity bound on CUDA (relative RMS 5.8e-3 against 1e-3); F32 attention passes
+    /// (1.124e-4) on that lane.</summary>
+    public static readonly Knob<bool> MovieRollAttentionF16 =
+        Bool("numerics.movieRollAttentionF16", false, KnobScope.Construction, KnobDomain.Numerics,
+            "Narrows the MovieRoll DiT block attention to F16 (the parity-failing path); off keeps F32.");
+
+    /// <summary>Runs every MovieRoll DiT forward (full, per-frame, streamed window and recompute) on exact GEMMs, with CUDA's TF32 off. On by default:
+    /// on the default TF32 lane the F32-attention forward fails the upstream parity bound (relative RMS 6.1e-3 against 1e-3, CUDA, RTX 3060, 334.8 s
+    /// forward); on the exact lane it passes (1.124e-4, 316.0 s). Off runs the backend's default GEMM, which is faster and fails the bound.</summary>
+    public static readonly Knob<bool> MovieRollExactGemm =
+        Bool("numerics.movieRollExactGemm", true, KnobScope.Runtime, KnobDomain.Numerics,
+            "Runs MovieRoll DiT forwards on exact GEMMs (TF32 off on CUDA). On by default; off uses the backend's default GEMM, faster and outside the parity bound.");
 
     /// <summary>Krea 2 honours each layer's <c>full_precision_matrix_mult</c> mark (dense GEMM for marked nvfp4 layers). Off
     /// by default: marked layers run the native block-scaled GEMM, which is about 60% faster per step on Blackwell.</summary>
@@ -149,6 +169,29 @@ public static partial class EngineKnobs
     /// <summary>Uses the query-tiled neighborhood attention kernel (online softmax over the tile's union window) over the per-query one.</summary>
     public static readonly Knob<bool> NeighborhoodAttentionTiled =
         Bool("numerics.neighborhoodAttentionTiled", true, KnobScope.Runtime, KnobDomain.Numerics, "Uses the query-tiled neighborhood attention kernel (online softmax over the tile's union window) over the per-query one.");
+
+    /// <summary>Rounds LongCat's activations to the BF16 grid on a BF16 or INT8 release, as the reference does: the latent input, timestep and text
+    /// states (avatar DiT lines 492-495); the patch embedding; the audio embeddings and the audio projection's linears and norm (line 505,
+    /// blocks.py AudioProjModel); the caption projection (y_embedder, outside autocast, line 497); each modulate_fp32 and LayerNorm_FP32 output
+    /// (they cast back to the input dtype, blocks.py 56-69 and 126-134); each sub-layer output (self-attention, text cross-attention, audio
+    /// cross-attention before its gate, FFN); each residual sum (lines 152-153, 178-179, 185-186 at 58eb336); the final linear's input and output;
+    /// and the velocity. Gate and modulation math stays F32. Read at construction and logged at load. The F32 route is unchanged. Off by default:
+    /// the CUDA avatar parity lanes exceeded the 0.2% bound with the earlier residual-only rounding, and the 4090 comparison at 9998155f6 (LC-CMP8)
+    /// was worse than with the knob off (6 of 8 steps over the 2e-2 bound against 1 with it off). No A/B of this rounding is recorded yet.</summary>
+    public static readonly Knob<bool> LongcatBf16Residual =
+        Bool("numerics.longcatBf16Residual", false, KnobScope.Construction, KnobDomain.Numerics, "Rounds LongCat activations to BF16 on a BF16 or INT8 release, as the reference does (off by default).");
+
+    /// <summary>LongCat's <c>int8_tensorwise</c> linears dequantize the weight and leave the activations as they are, as the release's reference computes
+    /// them, instead of CUDA's resident path, which also quantizes each activation row to int8. On by default for LongCat's INT8 releases (a run
+    /// with it on: step 1 noise relRMS 0.024218, against 0.026643 for weight-only before the rounding change and 0.098540 with it off, on the
+    /// resident route; 4090, reference inputs, engine 1a1946df4, LC-CMP5). At engine b92f66419 with it on by default (LC-CMP7, 4090),
+    /// the step-0 noise relRMS with substituted inputs is 0.025196, slightly worse than 0.024218 at 1a1946df4, so step 0 is over the 2e-2 bound. Every
+    /// weight is dequantized with the reference's rounding for its input dtype (BF16 nearest-even, or the exact float32 product for float32-input
+    /// layers). CUDA only: the device unpacks the weight on every call, a tiled projection once per tile. Where the backend cannot do that it
+    /// dequantizes on the host instead, and that dense linear is eligible for <c>numerics.w8a8</c>, which would quantize the activations again.
+    /// Off is the resident route (activations quantized per row), which is not the reference's arithmetic.</summary>
+    public static readonly Knob<bool> LongcatInt8WeightOnly =
+        Bool("numerics.longcatInt8WeightOnly", true, KnobScope.Construction, KnobDomain.Numerics, "LongCat INT8 linears dequantize the weight and keep the activations unquantized, as the reference does (on by default). CUDA unpacks each weight on the device on every call. Leave numerics.w8a8 off.");
 
     /// <summary>Builds LTX-2.5's diffusion video decoder instead of the ~40x faster conv decoder when the checkpoint has both.</summary>
     public static readonly Knob<bool> Ltx2DiffusionVae =

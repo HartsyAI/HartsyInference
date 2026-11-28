@@ -3,6 +3,18 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.453
+
+- Fixed the Fibo 2.0 int8 loader rejecting ComfyUI's `layers.N.attention.comfy_attention.config` hints (U8 `{"attention": "comfy_kitchen_int8"}`): they are checked, logged (the engine runs float attention by default; INT8 attention is an opt-in knob, numerically unverified against Comfy), and dropped. A malformed hint is refused; any backend name is accepted with a warning. A file at a pinned side-model path whose SHA-256 differs is refused by `ModelFileLocator.RequireOrEnsure`, which also serves Flux3, Krea2, MossImage and the reference adapter.
+
+## alpha.452
+
+- Depth Pro 2 B, L and H+ run on real weights and match the reference on CPU and CUDA, and Depth Pro 2 now computes in plain F32 on CUDA by default (the engine TF32 default was up to 1e-3 off).
+
+## alpha.451
+
+- Added Maxwell-V1.0-Flash (`maxwell-v1-flash`, 35B total / 3B active, Apache-2.0) to the Text path: the official FP8 checkpoint runs through the engine's Text service on CUDA, with a device expert cache, and gave a coherent answer on an RTX 4090; not CLI-drivable yet, and no Vulkan or split-device placement.
+
 ## alpha.450
 
 - Added Apple FastFrames S (1.3B, `fastframes-s`) to the video path: frame-wise causal text-to-video at 832x480, 81 frames at 16 fps, with a KV-cached rollout, a KV refiner and a pixel decoder; L (14B, `fastframes-l`) is wired but not CLI-drivable until block streaming lands.

@@ -52,7 +52,7 @@ public sealed class FastFramesRecipeTests
     {
         FastFramesRecipe recipe = new();
         Assert.Equal(VideoFeatures.None, ((IVideoRecipe)recipe).Supports);
-        Assert.Equal(MemoryCapabilities.None, ((IVideoRecipe)recipe).MemorySupports);
+        Assert.Equal(MemoryCapabilities.BlockStreaming, ((IVideoRecipe)recipe).MemorySupports);
         Assert.Equal("none", recipe.Prompt!.Negative);
         Assert.Equal(["t5"], recipe.Prompt.Encoders);
     }
@@ -119,7 +119,7 @@ public sealed class FastFramesRecipeTests
     {
         CatalogEntry? entry = ModelCatalog.Find(id);
         Assert.NotNull(entry);
-        Assert.Equal(id == "fastframes-s", entry.CliDrivable);
+        Assert.True(entry.CliDrivable, "both FastFrames variants run through the CLI");
         Assert.Equal(3, entry.Assets.Count);
         Assert.Equal(new[] { generator, refiner, decoder }, entry.Assets.Select(a => a.TargetName).ToArray());
         foreach (ModelAsset asset in entry.Assets)

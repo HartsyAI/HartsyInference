@@ -18,9 +18,12 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
 
     private readonly Hy4FlashCheckpoint _checkpoint;
 
-    private Hy4FlashTextModel(Hy4FlashGenerationModel generation, ILlmTokenizer tokenizer, IChatTemplate template, Hy4FlashCheckpoint checkpoint)
+    private Hy4FlashTextModel(Hy4FlashGenerationModel generation, Hy4FlashModel model, Hy4FlashVisionTower vision, ILlmTokenizer tokenizer,
+        IChatTemplate template, Hy4FlashCheckpoint checkpoint)
     {
         Generation = generation;
+        Model = model;
+        Vision = vision;
         Tokenizer = tokenizer;
         Template = template;
         _checkpoint = checkpoint;
@@ -28,6 +31,12 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
 
     /// <summary>The engine-facing model.</summary>
     public Hy4FlashGenerationModel Generation { get; }
+
+    /// <summary>The loaded model, owned by <see cref="Generation"/>; the image route runs it directly, so it is not disposed here.</summary>
+    public Hy4FlashModel Model { get; }
+
+    /// <summary>The vision tower the checkpoint's image weights built; the image route encodes each image through it.</summary>
+    public Hy4FlashVisionTower Vision { get; }
 
     /// <inheritdoc />
     public ILlmTokenizer Tokenizer { get; }
@@ -52,6 +61,13 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
             throw new HartsyInferenceException($"'{directory}' has no tokenizer.json, which the Hy4 Flash Text path needs to build its prompt.");
     }
 
+    // A literal the tokenizer does not know is not checked (a tokenizer without image tokens is a text-only one); one it knows must have the config's id.
+    private static void CheckImageId(ILlmTokenizer tokenizer, string literal, int configId)
+    {
+        if (tokenizer.SpecialId(literal) is not int id || id == configId) return;
+        throw new HartsyInferenceException($"tokenizer.json puts {literal} at {id}, but config.json says {configId}.");
+    }
+
     /// <summary>Loads <paramref name="directory"/>; the result owns everything it opened.</summary>
     /// <exception cref="HartsyInferenceException">The checkpoint is larger than <see cref="MaxHostWeightBytes"/>, the config is not runnable, the tokenizer is missing or
     /// unusable, or its special ids disagree with <c>config.json</c>.</exception>
@@ -67,7 +83,7 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         Hy4FlashConfig config = Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
         string tokenizerPath = Path.Combine(directory, "tokenizer.json"), chatPath = Path.Combine(directory, "chat_template.jinja");
         (string? bosLiteral, string? eosLiteral) = HfChatAssets.SpecialTokenLiterals(directory);
-        List<int> stopIds = StopIds(directory, config);
+        List<int> stopIds = HfStopIds.Read(directory, config.EosTokenId);
         ILlmTokenizer tokenizer;
         IChatTemplate template;
         try
@@ -84,18 +100,29 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
             throw new HartsyInferenceException($"tokenizer.json puts begin-of-sentence at {tokenizer.BosId?.ToString() ?? "no id"}, but config.json says {bos}.");
         if (config.EosTokenId is { } eos && tokenizer.EosId != eos)
             throw new HartsyInferenceException($"tokenizer.json puts end-of-sentence at {tokenizer.EosId?.ToString() ?? "no id"}, but config.json says {eos}.");
+        // The model reads image runs by these ids, so a tokenizer that disagrees would place the features on the wrong tokens.
+        CheckImageId(tokenizer, Hy4FlashChatTemplate.ImagePadLiteral, config.ImageTokenId);
+        CheckImageId(tokenizer, Hy4FlashChatTemplate.ImageStartLiteral, config.ImageStartTokenId);
+        CheckImageId(tokenizer, Hy4FlashChatTemplate.ImageEndLiteral, config.ImageEndTokenId);
 
         Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(directory);
         Hy4FlashModel? model = null;
+        Hy4FlashVisionTower? vision = null;
         try
         {
             model = new Hy4FlashModel(backend, config, checkpoint, maxSequenceTokens);
-            return new Hy4FlashTextModel(new Hy4FlashGenerationModel(model, backend, maxSequenceTokens), tokenizer, template, checkpoint);
+            vision = new Hy4FlashVisionTower(backend, config.Vision, checkpoint);
+            Hy4FlashGenerationModel generation = new(model, backend, maxSequenceTokens);
+            // the generation model owns the model from its constructor on, so it is not released here
+            Hy4FlashModel owned = model;
+            model = null;
+            return new Hy4FlashTextModel(generation, owned, vision, tokenizer, template, checkpoint);
         }
         catch
         {
-            // the generation model did not take ownership, so a model built before the failure is released here
+            // whatever was built and not handed over is released here
             model?.Dispose();
+            vision?.Dispose();
             checkpoint.Dispose();
             throw;
         }
@@ -104,6 +131,7 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     /// <inheritdoc />
     public void Dispose()
     {
+        Vision.Dispose();
         Generation.Dispose();
         _checkpoint.Dispose();
     }
@@ -111,33 +139,4 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     // The bytes of every .safetensors file the directory holds (the shard index is not read; the sizes are the files' own).
     private static long WeightBytes(string directory) =>
         Directory.GetFiles(directory, "*.safetensors").Sum(static f => new FileInfo(f).Length);
-
-    /// <summary>The end-of-sequence ids from <c>config.json</c> and <c>generation_config.json</c> (an int or a list), which end generation alongside the end token.</summary>
-    private static List<int> StopIds(string directory, Hy4FlashConfig config)
-    {
-        List<int> ids = [];
-        if (config.EosTokenId is { } eos) ids.Add(eos);
-        string path = Path.Combine(directory, "generation_config.json");
-        if (!File.Exists(path)) return ids;
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
-            if (!document.RootElement.TryGetProperty("eos_token_id", out JsonElement value)) return ids;
-            if (value.ValueKind == JsonValueKind.Number) ids.Add(StopId(value, path));
-            else if (value.ValueKind == JsonValueKind.Array)
-                foreach (JsonElement item in value.EnumerateArray())
-                    if (item.ValueKind == JsonValueKind.Number) ids.Add(StopId(item, path));
-        }
-        catch (JsonException ex)
-        {
-            throw new HartsyInferenceException($"'{path}' is not valid JSON: {ex.Message}", ex);
-        }
-        return [.. ids.Distinct()];
-    }
-
-    private static int StopId(JsonElement value, string path)
-    {
-        if (value.TryGetInt32(out int id)) return id;
-        throw new HartsyInferenceException($"'{path}' names eos_token_id {value.GetRawText()}, which is not a 32-bit token id.");
-    }
 }

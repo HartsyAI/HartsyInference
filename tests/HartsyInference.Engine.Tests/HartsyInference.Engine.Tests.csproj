@@ -37,4 +37,17 @@
     <None Include="..\HartsyInference.LLM.Tests\Fixtures\Glm5Next\sage-s21-flash-chat_template.jinja" Link="Fixtures\Glm5Next\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The distributed-checkpoint writer the ModelAssets tests use, so the recipe loads the same layout the reader is tested on. -->
+    <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\DcpFixture.cs" Link="Shared\DcpFixture.cs" />
+    <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\PickleBuilder.cs" Link="Shared\PickleBuilder.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
+  </ItemGroup>
 </Project>

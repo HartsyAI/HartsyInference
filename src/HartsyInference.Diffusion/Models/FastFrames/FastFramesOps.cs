@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
 namespace HartsyInference.Diffusion.Models.FastFrames;
 
@@ -103,15 +104,9 @@ internal static class FastFramesOps
     /// <c>t · 10000^(-i/half)</c>, computed in double and stored as float32, as a <c>[1, dim]</c> row.</summary>
     public static Tensor SinusoidalEmbedding(float timestep, int dim)
     {
-        int half = dim / 2;
+        // Double precision to match kv_refinement.py.
         Tensor row = new(new TensorShape(1, dim), DType.F32);
-        Span<float> span = row.AsSpan<float>();
-        for (int i = 0; i < half; i++)
-        {
-            double angle = (double)timestep * Math.Pow(10000.0, -(double)i / half);
-            span[i] = (float)Math.Cos(angle);
-            span[half + i] = (float)Math.Sin(angle);
-        }
+        DiTUtils.SinusoidalTimestepEmbedding(row, timestep, 1, dim, 10000f, doublePrecision: true);
         return row;
     }
 
@@ -121,6 +116,8 @@ internal static class FastFramesOps
     public static Tensor CopyF32(Tensor source, TensorShape shape)
     {
         ArgumentNullException.ThrowIfNull(source);
+        if (source.QuantInfo is not null)
+            throw new NotSupportedException($"A quantized weight ({source.QuantInfo.Format}) cannot be read as plain F32: a plain copy would drop its scales.");
         if (source.ElementCount != shape.ElementCount)
             throw new ArgumentException($"A weight of {source.Shape} cannot be read as {shape}: the element counts differ.", nameof(shape));
         Tensor target = new(shape, DType.F32);
