@@ -76,6 +76,12 @@ public static partial class EngineKnobs
         Bool("numerics.cudnnDeterministic", true, KnobScope.Runtime, KnobDomain.Numerics,
             "Skips cuDNN backend-graph engines marked CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC during heuristic search, falling through to the next candidate or the direct-kernel fallback.");
 
+    /// <summary>Refines a base LongCat-Video generation to 720p at twice the frame rate (the reference's <c>generate_refine</c>):
+    /// text-to-video and image-to-video only. Needs <c>lora/refinement_lora.safetensors</c> beside the checkpoint's folder.</summary>
+    public static readonly Knob<bool> LongCatRefine =
+        Bool("numerics.longcatRefine", false, KnobScope.Construction, KnobDomain.Numerics,
+            "Refines a base LongCat-Video clip to 720p with twice the frames, using lora/refinement_lora.safetensors (text- and image-to-video).");
+
     /// <summary>Keeps the dense LongCat DiT's weights as BF16 (the reference's <c>torch_dtype=torch.bfloat16</c> load) when the checkpoint is F32:
     /// the released base DiT is 54.3 GB of F32, which exceeds a 48 GB host cap and halves the bytes a streamed block moves. Off: the F32 weights as stored.</summary>
     public static readonly Knob<bool> LongCatDitBf16 =
