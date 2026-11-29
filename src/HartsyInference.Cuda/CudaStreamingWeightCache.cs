@@ -394,6 +394,9 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     {
         Enter();
         ReleaseStaging();
+        // Teardown frees the streamed-weight host copies too: a denoise that throws before its scope's EvictAll would otherwise keep them.
+        _hostCopies?.Dispose();
+        _hostCopies = null;
     }
 
     /// <inheritdoc/>
