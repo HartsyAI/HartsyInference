@@ -1,0 +1,12 @@
+{
+  "files": [
+    "image.png",
+    "normals.npy"
+  ],
+  "conventions": {
+    "cameraFrame": "opencv: x right, y down, z forward",
+    "pixelCenter": 0.5,
+    "units": "metres for metric depth, points and camera translation; pixels for boxes, keypoints and intrinsics",
+    "arrays": "float32 .npy, little-endian, C order"
+  }
+}
