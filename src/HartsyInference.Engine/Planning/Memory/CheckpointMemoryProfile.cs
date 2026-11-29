@@ -33,8 +33,9 @@ internal sealed class CheckpointMemoryProfile
     /// <summary>Text-encode working memory beside the encoder weights: one short sequence, dwarfed by the weights.</summary>
     private const long TextEncodeActivationBytes = 512L << 20;
 
-    /// <summary>Blocks resident while streaming: the active block plus the default prefetch window.</summary>
-    private const int StreamWindowBlocks = Core.Memory.Vram.Streaming.BlockStreamingOptions.DefaultPrefetchAhead + 1;
+    /// <summary>Blocks the streaming window holds at once while streaming: the default prefetch depth plus two, the same count
+    /// <see cref="Core.Memory.Vram.Streaming.StreamingWindow"/> reserves. The controller uploads block k + prefetchAhead before it evicts k - 1.</summary>
+    internal const int StreamWindowBlocks = Core.Memory.Vram.Streaming.BlockStreamingOptions.DefaultPrefetchAhead + 2;
 
     private static readonly ConcurrentDictionary<ProfileKey, Lazy<CheckpointMemoryProfile>> Cache = new();
 
