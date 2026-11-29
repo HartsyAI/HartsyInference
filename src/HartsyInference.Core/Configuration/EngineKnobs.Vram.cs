@@ -148,6 +148,11 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> StreamPin =
         Bool("vram.streamPin", true, KnobScope.Runtime, KnobDomain.Vram, "Registers block-streaming host weight sources as pinned memory so H2D uploads overlap compute.");
 
+    /// <summary>Host memory, in MB, for owned copies of the weights a block-streamed denoiser re-uploads each forward.</summary>
+    public static readonly Knob<long> StreamHostCopyMb =
+        Long("vram.streamHostCopyMb", 0L, KnobScope.Runtime, KnobDomain.Vram,
+            "Host memory, in MB, for owned copies of block-streamed weights, read once per denoise; 0 keeps the per-forward file read.");
+
     /// <summary>Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.</summary>
     public static readonly Knob<bool> VaeFullres =
         Bool("vram.vaeFullres", true, KnobScope.Runtime, KnobDomain.Vram, "Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.");

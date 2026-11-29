@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Cuda;
@@ -48,6 +49,25 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     /// registration cost is not amortized. Requires the CPU weight tensors to stay resident (do not dispose them)
     /// for the lifetime of the stream.</remarks>
     public bool PinUploadSource { get; set; }
+
+    private StreamedWeightHostCopies? _hostCopies;
+
+    /// <summary>Host bytes for owned copies of streamed checkpoint weights; 0 (the default) keeps each upload's file read.</summary>
+    /// <remarks>Setting a different value releases the copies held.</remarks>
+    public long HostCopyCapBytes
+    {
+        get => _hostCopies?.CapBytes ?? 0;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            if (value == HostCopyCapBytes) return;
+            _hostCopies?.Dispose();
+            _hostCopies = value > 0 ? new StreamedWeightHostCopies(value) : null;
+        }
+    }
+
+    /// <inheritdoc/>
+    public void ReleaseHostCopies() => _hostCopies?.Clear();
 
     /// <summary>Constructs a streaming cache bound to a compute stream and upload stream. Both streams should be created with <c>CU_STREAM_NON_BLOCKING</c> so they can run independently of the legacy NULL stream and of each other.</summary>
     public CudaStreamingWeightCache(CudaContext context, nint computeStream, nint uploadStream)
@@ -159,15 +179,25 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
 
     private unsafe void UploadOne(Tensor weight, ulong dptr, nuint byteSize, nint staging, ref nuint stagingOffset)
     {
-        // A borrowed mapped view is read with positional reads into the backend's staging buffer, as every other upload of one
-        // is: copying straight from the mapping page-faults inside the copy, which stalled whole runs on a network volume.
-        // That copy is synchronous on the upload stream, so it does not overlap compute.
-        if (_state is not null && Core.Backends.Gpu.MappedUploadStaging.IsMappedView(weight))
+        bool mapped = Core.Backends.Gpu.MappedUploadStaging.IsMappedView(weight);
+        // A mapped weight with a host copy uploads from RAM through the staging path, not from the file.
+        if (mapped && _hostCopies is not null && _hostCopies.TryGetOrCreate(weight, out nint copy))
+        {
+            CopyUpload(copy, dptr, byteSize, staging, ref stagingOffset);
+            return;
+        }
+        // Mapped views are read through the staging buffer: copying from the mapping page-faults inside the driver call.
+        if (_state is not null && mapped)
         {
             GpuTransferHelper.StageMappedUpload(_state, dptr, weight, byteSize, _uploadStream);
             return;
         }
-        nint hostSrc = (nint)weight.DataPointer;
+        CopyUpload((nint)weight.DataPointer, dptr, byteSize, staging, ref stagingOffset);
+    }
+
+    /// <summary>Queues the host-to-device copy of <paramref name="hostSrc"/>, through the pinned staging slot when one is held.</summary>
+    private unsafe void CopyUpload(nint hostSrc, ulong dptr, nuint byteSize, nint staging, ref nuint stagingOffset)
+    {
         if (staging != 0)
         {
             // memcpy into the pinned slot, upload from there: the H2D is then genuinely async and overlaps compute.

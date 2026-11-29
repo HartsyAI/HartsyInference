@@ -22,4 +22,10 @@ public interface IStreamingWeightCache
 
     /// <summary>Opt-in: page-lock weight sources before upload so async H2D overlaps compute; worth it for block-swap re-uploads.</summary>
     bool PinUploadSource { get => false; set { } }
+
+    /// <summary>Opt-in host bytes for owned copies of streamed checkpoint weights; 0 keeps every upload's file read.</summary>
+    long HostCopyCapBytes { get => 0; set { } }
+
+    /// <summary>Frees the host copies held for streamed weights; call after <see cref="DrainAndReleasePool"/>, once uploads have drained.</summary>
+    void ReleaseHostCopies() { }
 }
