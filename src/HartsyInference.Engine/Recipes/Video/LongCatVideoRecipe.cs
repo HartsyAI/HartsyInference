@@ -1,3 +1,4 @@
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Core.Backends;
@@ -9,8 +10,9 @@ using HartsyInference.ModelAssets.Metadata;
 namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>LongCat-Video, the base family: text-to-video and image-to-video on the 13.6B DiT, flow-match Euler with CFG-Zero* guidance
-/// (<see cref="LongCatVideoPipeline"/>). The distilled sibling is <see cref="LongCatVideoDistilledRecipe"/>. Long video, video continuation and
-/// the 720p refinement are not wired here yet.</summary>
+/// (<see cref="LongCatVideoPipeline"/>). The distilled sibling is <see cref="LongCatVideoDistilledRecipe"/>. Long video is not wired here
+/// yet. <c>numerics.longcatRefine</c> adds the 720p refinement to a text- or image-to-video run
+/// (<see cref="LongCatRefineStage"/>).</summary>
 public sealed class LongCatVideoRecipe : IVideoRecipe, IVideoDeviceCheck
 {
     /// <summary>Refuses the CFG-parallel, DiT-shard and context-parallel placements before the memory report (see IArchitectureRecipe).</summary>
@@ -78,7 +80,8 @@ public sealed class LongCatVideoRecipe : IVideoRecipe, IVideoDeviceCheck
         List<IDisposable> loaders = new List<IDisposable>();
         try
         {
-            LongCatParts parts = LongCatRecipeSupport.LoadParts(context, loaders, _sides, attachDmd: false);
+            LongCatParts parts = LongCatRecipeSupport.LoadParts(context, loaders, _sides, attachDmd: false,
+                attachRefinement: EngineKnobs.LongCatRefine.Value);
             LongCatVideoPipeline pipeline = new LongCatVideoPipeline(context.Backend, parts.Dit);
             Logs.Info("[LongCatVideoRecipe] LongCat-Video ready (text and image to video).");
             return new LongCatVideoRecipePipeline(context.Backend, pipeline, parts, loaders);

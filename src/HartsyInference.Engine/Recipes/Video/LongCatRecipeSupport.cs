@@ -25,7 +25,7 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// is the DiT's own <see cref="LongCatConfig.InChannels"/>, so a tiny config and the release (16 channels) share one path.</summary>
 internal sealed record LongCatParts(LongCatTransformer Dit, int Channels, int CaptionChannels, bool HasAudio, IWanVaeDecoder Decoder,
     IWanVaeEncoder Encoder, T5TextEncoder Umt5, T5Tokenizer Tokenizer, AdjunctGate? DmdGate = null, AdjunctGate? OpsdGate = null,
-    AdjunctGate? CfgStepGate = null);
+    AdjunctGate? CfgStepGate = null, AdjunctGate? RefinementGate = null);
 
 /// <summary>Where the umT5 and VAE come from. Null in production (the engine's side-model downloads); a test injects small stand-ins here, so the
 /// recipe path runs end to end without the multi-gigabyte files. Each factory returns objects the caller owns.</summary>
@@ -260,6 +260,10 @@ internal static class LongCatRecipeSupport
     internal static string DmdLoraPath(string checkpointPath) =>
         Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "dmd_lora.safetensors");
 
+    /// <summary>Why a continuation is not refined: refused at planning from the knob, and by a pipeline built with the refinement.</summary>
+    internal const string RefineContinuationRefusal =
+        "The 720p refinement (numerics.longcatRefine) runs on text-to-video and image-to-video, not on a continuation.";
+
     /// <summary>The planning refusals of the base family (the base and the distilled build): no driving speech, and a chain length the base recipe
     /// does not read. Null when the request is one the base family can run.</summary>
     internal static string? BaseRequestRefusal(HartsyInference.Engine.Requests.VideoRequest request,
@@ -269,6 +273,8 @@ internal static class LongCatRecipeSupport
             return "LongCat-Video has no driving audio; speech-driven video is longcat-avatar.";
         if (request.ChainTotalFrames is not null)
             return "Long video on LongCat-Video is not wired yet; the request's chain length would be ignored.";
+        if (request.VideoContinuation is not null && EngineKnobs.LongCatRefine.Value)
+            return RefineContinuationRefusal;
         if (request.VideoContinuation is not null)
         {
             if (request.InitImage is not null)
@@ -304,7 +310,7 @@ internal static class LongCatRecipeSupport
         {
             throw new NotSupportedException($"LoRA '{name}' did not apply in full: {report.Applied} units applied, "
                 + $"{report.SkippedMissing} with no target in this checkpoint, {report.SkippedShape} with a mismatched shape. "
-                + "The distilled base build needs all of them; refusing to run a partly applied LoRA.");
+                + "LongCat needs all of them; refusing to run a partly applied LoRA.");
         }
     }
 
@@ -312,11 +318,26 @@ internal static class LongCatRecipeSupport
     internal static string CfgStepLoraPath(string checkpointPath) =>
         Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "cfg_step_lora.safetensors");
 
+    /// <summary>Where the 720p refinement's LoRA sits: <c>lora/refinement_lora.safetensors</c> beside the checkpoint's folder (the
+    /// reference layout).</summary>
+    internal static string RefinementLoraPath(string checkpointPath) =>
+        Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "refinement_lora.safetensors");
+
+    /// <summary>The refinement LoRA's path, which must exist when the refinement is asked for.</summary>
+    internal static string RequireRefinementLora(string checkpointPath)
+    {
+        string path = RefinementLoraPath(checkpointPath);
+        if (!File.Exists(path))
+            throw new NotSupportedException($"The 720p refinement needs its LoRA at '{path}', which is not there: it is "
+                + "lora/refinement_lora.safetensors of meituan-longcat/LongCat-Video (3.2 GB). Refusing to refine without it.");
+        return path;
+    }
+
     /// <summary>Loads the parts. With <paramref name="attachDmd"/>, the DMD LoRA is attached as a runtime gated term on the DiT's weights (the
     /// INT8 base included), so it is live only while its <see cref="AdjunctGate"/> is enabled. A missing LoRA file is refused here, before any
     /// weight is read, so a distilled request never runs on the bare base.</summary>
     internal static LongCatParts LoadParts(RecipeContext context, List<IDisposable> loaders, LongCatSideModels? sides, bool attachDmd = false,
-        LongCatLoraFiles? mixedLoras = null, bool attachCfgStep = false)
+        LongCatLoraFiles? mixedLoras = null, bool attachCfgStep = false, bool attachRefinement = false)
     {
         // The placements the engine sets that LongCat cannot honour: CFG-parallel, DiT shards and context parallel are refused; a separate text-encoder
         // or VAE backend is warned about by the engine, which checks first (UnhonouredBackends); this second check does not warn again.
@@ -333,6 +354,14 @@ internal static class LongCatRecipeSupport
             if (LongCatWeightFit.Refusal(backend, CheckpointDirectory(context.CheckpointPath)) is { } refusal)
                 throw new NotSupportedException(refusal);
         }
+        // The refinement's own refusals come before any weight is read.
+        if (attachRefinement)
+        {
+            if (!context.Backend.HasBlockSparseAttention)
+                throw new NotSupportedException($"The 720p refinement needs block-sparse attention, which the {context.Backend.Device} "
+                    + "backend does not run.");
+            RequireRefinementLora(context.CheckpointPath);
+        }
         LongCatCheckpoint checkpoint = LongCatCheckpoint.Open(CheckpointDirectory(context.CheckpointPath));
         loaders.Add(checkpoint);
         // numerics.longcatFp8Ffn holds those weights at a byte an element; a cached 16-bit cast of each would add twice that back.
@@ -345,13 +374,16 @@ internal static class LongCatRecipeSupport
         // Before the LoRAs and the DiT, which carry a weight's companions on from here.
         ApplyInt8WeightOnly(weights);
         // The DiT is registered before any LoRA or weight is read, so a failure at any later step disposes it, and the LoRA files and their
-        // stack join the loaders the moment each is built, in the order that disposes the stack after the files it was built from.
+        // stack join the loaders the moment each is built. The stack borrows the files' factors, so it goes in ahead of them and is disposed
+        // first.
         LongCatTransformer dit = new(checkpoint.Config);
         loaders.Add(dit);
         AdjunctGate? dmdGate = null;
         AdjunctGate? opsdGate = null;
         AdjunctGate? cfgStepGate = null;
+        AdjunctGate? refinementGate = null;
         List<GatedLora> gatedLoras = [];
+        int firstLoraFile = loaders.Count;
         if (mixedLoras is { } mixed)
         {
             // The 1.6 pair: the DMD and OPSD LoRAs, each at multiplier 1; the mixed schedule switches their gates per step.
@@ -362,8 +394,8 @@ internal static class LongCatRecipeSupport
             loaders.Add(opsd);
             dmdGate = new AdjunctGate();
             opsdGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(dmd, dmdGate, 1f));
-            gatedLoras.Add(new GatedLora(opsd, opsdGate, 1f));
+            gatedLoras.Add(new GatedLora(dmd, dmdGate, 1f, BorrowFactors: true));
+            gatedLoras.Add(new GatedLora(opsd, opsdGate, 1f, BorrowFactors: true));
         }
         else if (attachDmd)
         {
@@ -373,7 +405,7 @@ internal static class LongCatRecipeSupport
             LoraFile dmd = LoraFile.Load(dmdPath);
             loaders.Add(dmd);
             dmdGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(dmd, dmdGate, DmdMultiplier));
+            gatedLoras.Add(new GatedLora(dmd, dmdGate, DmdMultiplier, BorrowFactors: true));
         }
         if (attachCfgStep)
         {
@@ -381,18 +413,32 @@ internal static class LongCatRecipeSupport
             LoraFile cfgStep = LoraFile.Load(RequireCfgStepLora(context.CheckpointPath));
             loaders.Add(cfgStep);
             cfgStepGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(cfgStep, cfgStepGate, 1f));
+            gatedLoras.Add(new GatedLora(cfgStep, cfgStepGate, 1f, BorrowFactors: true));
+        }
+        if (attachRefinement)
+        {
+            // On only for the refinement's own denoise (LongCatRefineStage).
+            LoraFile refinement = LoraFile.Load(RequireRefinementLora(context.CheckpointPath));
+            loaders.Add(refinement);
+            refinementGate = new AdjunctGate();
+            gatedLoras.Add(new GatedLora(refinement, refinementGate, 1f, BorrowFactors: true));
         }
         if (gatedLoras.Count > 0)
         {
             // The one LoRA path: RecipeLoraMerge merges the gated adapters into the transformer weights before the DiT captures them.
             LoraStack merged = RecipeLoraMerge.Apply((IReadOnlyList<LoraResolver.LoraSpec>?)null, context.Backend,
                 new LoraMergeTargets { Transformer = weights }, "LongCat", gatedLoras)!;
-            if (attachCfgStep)
+            if (attachCfgStep || attachRefinement)
             {
                 try
                 {
-                    RequireFullyApplied(merged.Report, "cfg_step_lora.safetensors");
+                    // The report sums every adapter of the stack, so one that applied in part is caught with either.
+                    List<string> required = [];
+                    if (attachCfgStep)
+                        required.Add("cfg_step_lora.safetensors");
+                    if (attachRefinement)
+                        required.Add("refinement_lora.safetensors");
+                    RequireFullyApplied(merged.Report, string.Join(" and ", required));
                 }
                 catch
                 {
@@ -400,7 +446,7 @@ internal static class LongCatRecipeSupport
                     throw;
                 }
             }
-            loaders.Add(merged);
+            loaders.Insert(firstLoraFile, merged);
         }
         dit.LoadWeights(weights, checkpoint.IsInt8);
 
@@ -420,7 +466,7 @@ internal static class LongCatRecipeSupport
         // The avatar's audio modules are the audio_proj.* weights; a base checkpoint has none.
         bool hasAudio = checkpoint.Weights.Keys.Any(key => key.StartsWith("audio_proj.", StringComparison.Ordinal));
         return new LongCatParts(dit, checkpoint.Config.InChannels, checkpoint.Config.CaptionChannels, hasAudio, decoder, encoder, umt5, tokenizer, dmdGate,
-            opsdGate, cfgStepGate);
+            opsdGate, cfgStepGate, refinementGate);
     }
 
     /// <summary>Under <c>numerics.longcatInt8WeightOnly</c>, marks every packed <c>int8_tensorwise</c> linear for a full-precision GEMM

@@ -13,7 +13,8 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The LongCat paths on CUDA and Vulkan against the CPU backend, on the tiny config: the same weights and inputs, and the same final
 /// latent within <see cref="Bound"/>. Covered: the uncached avatar modes, the row-tiled self-attention projection and FFN, the offloaded
-/// key and value cache, the gated distillation LoRA and the two-LoRA mix, the multi-speaker loops (uncached, cached and offloaded cache), and
+/// key and value cache, the gated distillation LoRA and the two-LoRA mix (factors copied, and borrowed from the file as the recipes
+/// attach them), the multi-speaker loops (uncached, cached and offloaded cache), and
 /// (Vulkan only; CUDA has <see cref="LongCatCudaParityTests"/>) the cached video and avatar loops. CUDA runs under <see cref="ExactGemmScope"/>.
 /// Skipped where the device does not open.</summary>
 [Trait("Category", "GpuIntegration")]
@@ -110,10 +111,10 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
         {
             using LongCatLoraFixture dmd = new(Path.Combine(directory, "dmd.safetensors"), config, 17);
             using LongCatLoraFixture opsd = new(Path.Combine(directory, "opsd.safetensors"), config, 19);
-            foreach (bool mixed in new[] { false, true })
+            foreach ((bool mixed, bool borrow) in new[] { (false, false), (true, false), (false, true), (true, true) })
             {
-                string label = mixed ? "two-LoRA mix" : "gated DMD";
-                Compare(device, label, backend => RunDistilled(backend, config, weights, dmd.Path, mixed ? opsd.Path : null));
+                string label = (mixed ? "two-LoRA mix" : "gated DMD") + (borrow ? ", borrowed factors" : "");
+                Compare(device, label, backend => RunDistilled(backend, config, weights, dmd.Path, mixed ? opsd.Path : null, borrow: borrow));
                 // The adapters reach the result: the same run with nothing attached to the gates differs.
                 using CpuBackend cpu = new();
                 float[] with = RunDistilled(cpu, config, weights, dmd.Path, mixed ? opsd.Path : null);
@@ -209,9 +210,10 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
     }
 
     /// <summary>The distilled run with its LoRA files attached as gated adapters: the DMD gate alone, or the two-LoRA mix when
-    /// <paramref name="opsdPath"/> is given or <paramref name="mixedWithoutFiles"/> is set. A null path attaches nothing to that gate.</summary>
+    /// <paramref name="opsdPath"/> is given or <paramref name="mixedWithoutFiles"/> is set. A null path attaches nothing to that gate.
+    /// <paramref name="borrow"/> attaches the files' factors as views of the files.</summary>
     private static float[] RunDistilled(IBackend backend, LongCatConfig config, Dictionary<string, Tensor> weights, string? dmdPath,
-        string? opsdPath, bool mixedWithoutFiles = false)
+        string? opsdPath, bool mixedWithoutFiles = false, bool borrow = false)
     {
         AdjunctGate dmdGate = new(), opsdGate = new();
         using LoraFile? dmd = dmdPath is null ? null : LoraFile.Load(dmdPath);
@@ -219,9 +221,9 @@ public sealed class LongCatDevicePathsGpuTests(ITestOutputHelper output)
         using LoraStack stack = new();
         Dictionary<string, Tensor> patched = new(weights, StringComparer.Ordinal);
         if (dmd is not null)
-            stack.AddGated(dmd, dmdGate);
+            stack.AddGated(dmd, dmdGate, borrowFactors: borrow);
         if (opsd is not null)
-            stack.AddGated(opsd, opsdGate);
+            stack.AddGated(opsd, opsdGate, borrowFactors: borrow);
         if (dmd is not null || opsd is not null)
             stack.ApplyTo(patched, LoraTarget.Transformer, backend);
         bool mixed = opsdPath is not null || mixedWithoutFiles;

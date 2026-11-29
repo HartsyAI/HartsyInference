@@ -67,7 +67,10 @@ public sealed class LoraStack : IDisposable
     /// term that a GEMM adds only while the gate is enabled, on every weight dtype, never merged into the weights.</summary>
     /// <remarks>Use this for a LoRA that must be live for some calls and absent for others on the same weights. A full-weight
     /// <c>.diff</c> is a dense addition with no way to switch it, so a file carrying one is refused here, by name.</remarks>
-    public void AddGated(LoraFile file, AdjunctGate gate, float strength = 1.0f)
+    /// <param name="borrowFactors">Attach each F32 matrix of the file as a view of the file's own host bytes instead of a copy, so
+    /// that a large adapter is not held on the host twice. The file must then stay open for as long as the weights this stack patches
+    /// are used. A factor of another type or rank is still converted into a copy.</param>
+    public void AddGated(LoraFile file, AdjunctGate gate, float strength = 1.0f, bool borrowFactors = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(file);
@@ -78,7 +81,7 @@ public sealed class LoraStack : IDisposable
                 $"LoRA '{Path.GetFileName(file.FilePath)}' carries {file.FullWeightDiffs.Count} full-weight diffs, which are "
                 + "dense additions and cannot be gated. Gate only low-rank adapters.");
         }
-        _entries.Add(new Entry(file, strength, strength, gate));
+        _entries.Add(new Entry(file, strength, strength, gate, borrowFactors));
     }
 
     /// <summary>Opens a LoRA safetensors file and adds it to the stack in one call. The stack takes ownership of the loaded file and disposes it when the stack itself is disposed.</summary>
@@ -165,7 +168,7 @@ public sealed class LoraStack : IDisposable
         bool IsPresent(string key) =>
             weights.ContainsKey(key) || FusedProjectionLayouts.TryResolve(key, weights.ContainsKey, out _, out _, out _);
         Dictionary<string, List<(LoraLayer layer, float strength)>> grouped = [];
-        Dictionary<string, List<(LoraLayer layer, float strength, AdjunctGate gate)>> gated = [];
+        Dictionary<string, List<(LoraLayer layer, float strength, AdjunctGate gate, bool borrow)>> gated = [];
         KohyaUnderscoreIndex? kohyaIndex = null;
         int zeroStrength = 0;
         foreach (Entry entry in _entries)
@@ -195,12 +198,12 @@ public sealed class LoraStack : IDisposable
                 }
                 if (entry.Gate is { } gate)
                 {
-                    if (!gated.TryGetValue(layer.TargetKey, out List<(LoraLayer, float, AdjunctGate)>? gatedList))
+                    if (!gated.TryGetValue(layer.TargetKey, out List<(LoraLayer, float, AdjunctGate, bool)>? gatedList))
                     {
                         gatedList = [];
                         gated[layer.TargetKey] = gatedList;
                     }
-                    gatedList.Add((layer, strength, gate));
+                    gatedList.Add((layer, strength, gate, entry.BorrowFactors));
                     continue;
                 }
                 if (!grouped.TryGetValue(layer.TargetKey, out List<(LoraLayer, float)>? list))
@@ -454,13 +457,13 @@ public sealed class LoraStack : IDisposable
 
         // Gated layers never merge: each becomes a runtime term switched by its entry's gate, attached alongside any
         // ungated terms of the same key. Their targets were checked before any merge ran, so each one is present here.
-        foreach ((string canonicalKey, List<(LoraLayer layer, float strength, AdjunctGate gate)> deltas) in gated)
+        foreach ((string canonicalKey, List<(LoraLayer layer, float strength, AdjunctGate gate, bool borrow)> deltas) in gated)
         {
             Tensor gatedBase = Current(canonicalKey);
             List<LowRankAdjunctTerm> terms = AdjunctTermsFor(adjuncts, canonicalKey);
-            foreach ((LoraLayer layer, float strength, AdjunctGate gate) in deltas)
+            foreach ((LoraLayer layer, float strength, AdjunctGate gate, bool borrow) in deltas)
             {
-                terms.Add(BuildAdjunctTerm(backend, layer.Delta, strength, canonicalKey, gatedBase, 0, gatedBase.Shape[0], gate));
+                terms.Add(BuildAdjunctTerm(backend, layer.Delta, strength, canonicalKey, gatedBase, 0, gatedBase.Shape[0], gate, borrow));
             }
             units += deltas.Count;
         }
@@ -551,14 +554,14 @@ public sealed class LoraStack : IDisposable
     /// <c>LinearWeightRows</c> narrows the up matrix with the window and takes the down matrix whole, which only works
     /// if the up matrix is indexed by the same rows the weight is. At LoRA ranks the padded rows cost nothing.</remarks>
     private LowRankAdjunctTerm BuildAdjunctTerm(IBackend backend, LoraDelta delta, float strength, string canonicalKey,
-        Tensor baseW, long rowOffset, long rowCount, AdjunctGate? gate = null)
+        Tensor baseW, long rowOffset, long rowCount, AdjunctGate? gate = null, bool borrow = false)
     {
         RequireAdjunctable(delta, baseW, canonicalKey);
         long fullRows = baseW.Shape[0];
         if (delta is StandardLoraDelta standard)
         {
-            Tensor down = OwnF32Flattened(standard.Down);
-            Tensor up = PadRowsToFull(OwnF32Flattened(standard.Up), fullRows, rowOffset, rowCount);
+            Tensor down = OwnF32Flattened(standard.Down, borrow);
+            Tensor up = PadRowsToFull(OwnF32Flattened(standard.Up, borrow), fullRows, rowOffset, rowCount);
             return new LowRankAdjunctTerm { Down = down, Up = up, Scale = strength * delta.Scale, Gate = gate };
         }
         // LoHa/LoKr have no low-rank pair to carry, so their ΔW materializes once here and rides as a rank-full term.
@@ -582,9 +585,18 @@ public sealed class LoraStack : IDisposable
         return patched;
     }
 
-    /// <summary>Returns a stack-owned F32 copy of <paramref name="source"/> with its trailing axes folded into the columns.</summary>
-    private Tensor OwnF32Flattened(Tensor source)
+    /// <summary>Returns a stack-owned F32 matrix of <paramref name="source"/> with its trailing axes folded into the columns: a copy,
+    /// or with <paramref name="borrow"/>, for a source that already is an F32 matrix, a view of its host bytes.</summary>
+    private Tensor OwnF32Flattened(Tensor source, bool borrow)
     {
+        if (borrow && source.DType == DType.F32 && source.Shape.Rank == 2)
+        {
+            // A view, not the source: a backend caches it apart from the file's tensor, as it did the copy, and disposing the stack
+            // leaves the file's bytes alone.
+            Tensor view = source.Reshape(source.Shape);
+            _ownedMerged.Add(view);
+            return view;
+        }
         Tensor f32 = source.CastTo(DType.F32);
         if (f32.Shape.Rank == 2)
         {
@@ -721,10 +733,11 @@ public sealed class LoraStack : IDisposable
     /// <summary>Refuses a gated adapter whose target the dictionary does not hold, or whose delta does not fit it. A gated adapter is
     /// applied whole: a missing target means the wrong checkpoint, and skipping it would leave a partial adapter that generates
     /// without complaint.</summary>
-    private static void RefuseUnmatchedGatedTargets(Dictionary<string, List<(LoraLayer layer, float strength, AdjunctGate gate)>> gated,
+    private static void RefuseUnmatchedGatedTargets(
+        Dictionary<string, List<(LoraLayer layer, float strength, AdjunctGate gate, bool borrow)>> gated,
         IDictionary<string, Tensor> weights, LoraTarget target)
     {
-        foreach ((string canonicalKey, List<(LoraLayer layer, float strength, AdjunctGate gate)> deltas) in gated)
+        foreach ((string canonicalKey, List<(LoraLayer layer, float strength, AdjunctGate gate, bool borrow)> deltas) in gated)
         {
             if (!weights.TryGetValue(canonicalKey, out Tensor? gatedBase))
             {
@@ -732,7 +745,7 @@ public sealed class LoraStack : IDisposable
                     $"Gated LoRA target '{canonicalKey}' is not present in {target} weights. A gated adapter is applied "
                     + "whole, so this checkpoint is not the one it was trained for.");
             }
-            foreach ((LoraLayer layer, float _, AdjunctGate _) in deltas)
+            foreach ((LoraLayer layer, float _, AdjunctGate _, bool _) in deltas)
             {
                 if (!DeltaShapeMatches(layer, gatedBase))
                 {
@@ -833,7 +846,8 @@ public sealed class LoraStack : IDisposable
     }
 
     /// <summary>One stacked LoRA and the strengths it applies at, split the way SwarmUI splits them.</summary>
-    private readonly record struct Entry(LoraFile File, float Strength, float TencStrength, AdjunctGate? Gate = null)
+    private readonly record struct Entry(LoraFile File, float Strength, float TencStrength, AdjunctGate? Gate = null,
+        bool BorrowFactors = false)
     {
         /// <summary>The strength this entry applies to <paramref name="target"/>: the text-encoder strength for every encoder component, the model strength for the diffusion body.</summary>
         public float StrengthFor(LoraTarget target) => target switch
