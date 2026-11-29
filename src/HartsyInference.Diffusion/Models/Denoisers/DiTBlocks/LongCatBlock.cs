@@ -201,7 +201,16 @@ public sealed partial class LongCatBlock : IStreamingBlock
             afterAudio = Residual(backend, speakers is null
                 ? _audio.Apply(backend, afterCross, audio, timeEmbed, inputs.CondFrames, hw, null, probe, $"{stage}.audio_cross_attn", _bf16Residual)
                 : SpeakerAudio(backend, afterCross, audio, timeEmbed, inputs.CondFrames, hw, speakers, speakerMap!, probe, stage));
-            probe?.Invoke($"{stage}.after_audio", afterAudio);
+            try
+            {
+                probe?.Invoke($"{stage}.after_audio", afterAudio);
+            }
+            catch
+            {
+                afterAudio.Dispose();
+                afterAudio = null;
+                throw;
+            }
         }
         Tensor stream = afterAudio ?? afterCross;
         try
