@@ -463,9 +463,8 @@ public sealed partial class LongCatBlock : IStreamingBlock
         if (noisyRows <= 0)
             return LongCatOps.Copy(backend, x);
 
-        Tensor normedRaw = new(x.Shape, DType.F32);
-        backend.LayerNorm(normedRaw, x, _crossNormWeight!, _crossNormBias!, LongCatConfig.NormEps);
-        using Tensor normed = LongCatOps.RoundOwned(backend, normedRaw, _bf16Residual);
+        using Tensor normed = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(x.Shape, DType.F32, o => backend.LayerNorm(o, x, _crossNormWeight!, _crossNormBias!, LongCatConfig.NormEps)), _bf16Residual);
         probe?.Invoke($"{stage}.cross_norm", normed);
         using Tensor? noisyRowsInput = condRows == 0 ? null : SliceRows(backend, normed, condRows, noisyRows, dim);
         using Tensor update = Sub(backend, CrossAttention(backend, noisyRowsInput ?? normed, text));
@@ -586,13 +585,9 @@ public sealed partial class LongCatBlock : IStreamingBlock
         int hidden = _config.FfnHiddenDim;
         // SwiGLU with the reference's BF16 rounding after each op: the gate, its SiLU, the up projection, the product and the output.
         using Tensor gate = LongCatSplitLinear.Linear(backend, x, _w1!, null, _bf16Residual);
-        Tensor activatedRaw = new(gate.Shape, DType.F32);
-        backend.Silu(activatedRaw, gate);
-        using Tensor activated = LongCatOps.RoundOwned(backend, activatedRaw, _bf16Residual);
+        using Tensor activated = LongCatOps.RoundOwned(backend, LongCatOps.Fill(gate.Shape, DType.F32, o => backend.Silu(o, gate)), _bf16Residual);
         using Tensor up = LongCatSplitLinear.Linear(backend, x, _w3!, null, _bf16Residual);
-        Tensor productRaw = new(gate.Shape, DType.F32);
-        backend.Mul(productRaw, activated, up);
-        using Tensor product = LongCatOps.RoundOwned(backend, productRaw, _bf16Residual);
+        using Tensor product = LongCatOps.RoundOwned(backend, LongCatOps.Fill(gate.Shape, DType.F32, o => backend.Mul(o, activated, up)), _bf16Residual);
         return LongCatSplitLinear.Linear(backend, product, _w2!, null, _bf16Residual);
     }
 

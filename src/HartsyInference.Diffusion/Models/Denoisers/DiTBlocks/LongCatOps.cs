@@ -108,7 +108,7 @@ internal static class LongCatOps
         Fill(a.Shape, DType.F32, o => backend.Add(o, a, b));
 
     /// <summary>A new tensor filled by <paramref name="fill"/>. Released when the fill throws, so a caller receives a complete tensor or nothing.</summary>
-    private static Tensor Fill(TensorShape shape, DType dtype, Action<Tensor> fill)
+    internal static Tensor Fill(TensorShape shape, DType dtype, Action<Tensor> fill)
     {
         Tensor output = new(shape, dtype);
         try
