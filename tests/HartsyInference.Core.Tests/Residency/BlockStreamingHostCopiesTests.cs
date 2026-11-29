@@ -29,6 +29,13 @@ public sealed class BlockStreamingHostCopiesTests
         Assert.Equal(EngineKnobs.StreamHostCopyMb.Value << 20, cache.HostCopyCapBytes);
     }
 
+    [Fact]
+    public void HostCopyCapBytesForMb_ConvertsMegabytesToBytes()
+    {
+        Assert.Equal(0L, BlockStreamingController.HostCopyCapBytesForMb(0));
+        Assert.Equal(3L << 20, BlockStreamingController.HostCopyCapBytesForMb(3));
+    }
+
     private sealed class EmptyBlock : IStreamingBlock
     {
         public long EstimatedWeightBytes => 0;

@@ -61,8 +61,10 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
             if (value == HostCopyCapBytes) return;
+            // Pinned copies are DMA sources: drain the upload stream before freeing them.
+            if (_hostCopies is not null) SynchronizeUploads();
             _hostCopies?.Dispose();
-            _hostCopies = value > 0 ? new StreamedWeightHostCopies(value) : null;
+            _hostCopies = value > 0 ? new StreamedWeightHostCopies(value, AllocatePinned, FreePinned) : null;
         }
     }
 
@@ -180,10 +182,13 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     private unsafe void UploadOne(Tensor weight, ulong dptr, nuint byteSize, nint staging, ref nuint stagingOffset)
     {
         bool mapped = Core.Backends.Gpu.MappedUploadStaging.IsMappedView(weight);
-        // A mapped weight with a host copy uploads from RAM through the staging path, not from the file.
-        if (mapped && _hostCopies is not null && _hostCopies.TryGetOrCreate(weight, out nint copy))
+        // A mapped weight with a host copy uploads from RAM, not from the file. A pinned copy is itself the DMA source.
+        if (mapped && _hostCopies is not null && _hostCopies.TryGetOrCreate(weight, out nint copy, out bool pinned))
         {
-            CopyUpload(copy, dptr, byteSize, staging, ref stagingOffset);
+            if (pinned)
+                CudaDriverApi.cuMemcpyHtoDAsync(dptr, copy, byteSize, _uploadStream).ThrowOnError();
+            else
+                CopyUpload(copy, dptr, byteSize, staging, ref stagingOffset);
             return;
         }
         // Mapped views are read through the staging buffer: copying from the mapping page-faults inside the driver call.
@@ -194,6 +199,15 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
         }
         CopyUpload((nint)weight.DataPointer, dptr, byteSize, staging, ref stagingOffset);
     }
+
+    /// <summary>Page-locked host memory for one streamed-weight copy, or 0 when the driver refuses it (the copy then stays pageable).</summary>
+    private static nint AllocatePinned(long bytes)
+    {
+        int rc = CudaDriverApi.cuMemHostAlloc(out nint block, (nuint)bytes, CudaDriverApi.CU_MEMHOSTALLOC_PORTABLE);
+        return rc == 0 ? block : 0;
+    }
+
+    private static void FreePinned(nint block) => CudaDriverApi.cuMemFreeHost(block).ThrowOnError();
 
     /// <summary>Queues the host-to-device copy of <paramref name="hostSrc"/>, through the pinned staging slot when one is held.</summary>
     private unsafe void CopyUpload(nint hostSrc, ulong dptr, nuint byteSize, nint staging, ref nuint stagingOffset)
@@ -395,6 +409,7 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
         Enter();
         ReleaseStaging();
         // Teardown frees the streamed-weight host copies too: a denoise that throws before its scope's EvictAll would otherwise keep them.
+        if (_hostCopies is not null) SynchronizeUploads();
         _hostCopies?.Dispose();
         _hostCopies = null;
     }

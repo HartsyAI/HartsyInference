@@ -151,7 +151,7 @@ public static partial class EngineKnobs
     /// <summary>Host memory, in MB, for owned copies of the weights a block-streamed denoiser re-uploads each forward.</summary>
     public static readonly Knob<long> StreamHostCopyMb =
         Long("vram.streamHostCopyMb", 0L, KnobScope.Runtime, KnobDomain.Vram,
-            "Host memory, in MB, for owned copies of block-streamed weights, read once per denoise; 0 keeps the per-forward file read.");
+            "Host memory, in MB, for copies of block-streamed weights, read once per denoise; 0 keeps the per-forward file read. The cap is per backend, shared by all its streaming controllers; copies are page-locked when the driver allows.");
 
     /// <summary>Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.</summary>
     public static readonly Knob<bool> VaeFullres =

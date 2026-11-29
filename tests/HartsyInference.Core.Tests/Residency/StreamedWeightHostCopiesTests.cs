@@ -30,7 +30,7 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         Tensor weight = MappedTensor(handle, FileBytes);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
 
-        Assert.True(copies.TryGetOrCreate(weight, out nint host));
+        Assert.True(copies.TryGetOrCreate(weight, out nint host, out _));
 
         Assert.Equal(_expected, new ReadOnlySpan<byte>((void*)host, (int)FileBytes).ToArray());
     }
@@ -43,7 +43,7 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         TensorFileExtents.Register(weight, handle, 0);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
 
-        Assert.True(copies.TryGetOrCreate(weight, out nint host));
+        Assert.True(copies.TryGetOrCreate(weight, out nint host, out _));
 
         Assert.Equal(_expected, new ReadOnlySpan<byte>((void*)host, (int)FileBytes).ToArray());
     }
@@ -55,8 +55,8 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         Tensor weight = MappedTensor(handle, FileBytes);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
 
-        Assert.True(copies.TryGetOrCreate(weight, out nint first));
-        Assert.True(copies.TryGetOrCreate(weight, out nint second));
+        Assert.True(copies.TryGetOrCreate(weight, out nint first, out _));
+        Assert.True(copies.TryGetOrCreate(weight, out nint second, out _));
 
         Assert.Equal(first, second);
         Assert.Equal(1, copies.Count);
@@ -69,7 +69,7 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         using Tensor owned = new(new TensorShape(FileBytes), DType.U8);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
 
-        Assert.False(copies.TryGetOrCreate(owned, out nint host));
+        Assert.False(copies.TryGetOrCreate(owned, out nint host, out _));
 
         Assert.Equal(0, host);
         Assert.Equal(0, copies.Count);
@@ -83,7 +83,7 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         Tensor weight = MappedTensor(handle, FileBytes);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes - 1);
 
-        Assert.False(copies.TryGetOrCreate(weight, out _));
+        Assert.False(copies.TryGetOrCreate(weight, out _, out _));
 
         Assert.Equal(0, copies.Count);
         Assert.Equal(0, copies.BytesHeld);
@@ -97,8 +97,8 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         Tensor second = MappedTensor(handle, FileBytes);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes + FileBytes / 2);
 
-        Assert.True(copies.TryGetOrCreate(first, out _));
-        Assert.False(copies.TryGetOrCreate(second, out _));
+        Assert.True(copies.TryGetOrCreate(first, out _, out _));
+        Assert.False(copies.TryGetOrCreate(second, out _, out _));
 
         Assert.Equal(1, copies.Count);
         Assert.Equal(FileBytes, copies.BytesHeld);
@@ -110,13 +110,13 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         using MmapHandle handle = MmapHandle.OpenRead(_path);
         Tensor weight = MappedTensor(handle, FileBytes);
         using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
-        Assert.True(copies.TryGetOrCreate(weight, out _));
+        Assert.True(copies.TryGetOrCreate(weight, out _, out _));
 
         copies.Clear();
 
         Assert.Equal(0, copies.Count);
         Assert.Equal(0, copies.BytesHeld);
-        Assert.True(copies.TryGetOrCreate(weight, out nint host));
+        Assert.True(copies.TryGetOrCreate(weight, out nint host, out _));
         Assert.Equal(_expected, new ReadOnlySpan<byte>((void*)host, (int)FileBytes).ToArray());
     }
 
@@ -127,7 +127,7 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         Tensor weight = MappedTensor(handle, FileBytes);
         using StreamedWeightHostCopies copies = new(capBytes: 0);
 
-        Assert.False(copies.TryGetOrCreate(weight, out _));
+        Assert.False(copies.TryGetOrCreate(weight, out _, out _));
     }
 
     [Fact]
@@ -136,12 +136,12 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
         using MmapHandle handle = MmapHandle.OpenRead(_path);
         Tensor weight = MappedTensor(handle, FileBytes);
         StreamedWeightHostCopies copies = new(capBytes: FileBytes);
-        Assert.True(copies.TryGetOrCreate(weight, out _));
+        Assert.True(copies.TryGetOrCreate(weight, out _, out _));
 
         copies.Dispose();
         copies.Dispose();
 
-        Assert.Throws<ObjectDisposedException>(() => copies.TryGetOrCreate(weight, out _));
+        Assert.Throws<ObjectDisposedException>(() => copies.TryGetOrCreate(weight, out _, out _));
     }
 
     [Fact]
@@ -149,6 +149,50 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new StreamedWeightHostCopies(capBytes: -1));
     }
+
+    [Fact]
+    public void PinnedAllocator_CopyIsPinned_AndClearFreesItThroughTheSameAllocator()
+    {
+        using MmapHandle handle = MmapHandle.OpenRead(_path);
+        Tensor weight = MappedTensor(handle, FileBytes);
+        List<nint> pinnedFreed = [];
+        using StreamedWeightHostCopies copies = new(FileBytes, PinnedAllocate, block =>
+        {
+            pinnedFreed.Add(block);
+            NativeMemory.AlignedFree((void*)block);
+        });
+
+        Assert.True(copies.TryGetOrCreate(weight, out nint host, out bool pinned));
+
+        Assert.True(pinned);
+        Assert.Equal(_expected, new ReadOnlySpan<byte>((void*)host, (int)FileBytes).ToArray());
+        copies.Clear();
+        Assert.Equal(new[] { host }, pinnedFreed);
+    }
+
+    [Fact]
+    public void PinnedAllocator_Refusal_FallsBackToNativeMemory()
+    {
+        using MmapHandle handle = MmapHandle.OpenRead(_path);
+        Tensor weight = MappedTensor(handle, FileBytes);
+        List<nint> pinnedFreed = [];
+        using StreamedWeightHostCopies copies = new(FileBytes, _ => 0, block => pinnedFreed.Add(block));
+
+        Assert.True(copies.TryGetOrCreate(weight, out nint host, out bool pinned));
+
+        Assert.False(pinned);
+        Assert.Equal(_expected, new ReadOnlySpan<byte>((void*)host, (int)FileBytes).ToArray());
+        copies.Clear();
+        Assert.Empty(pinnedFreed);
+    }
+
+    [Fact]
+    public void Constructor_PinnedDelegatesMustComeAsAPair()
+    {
+        Assert.Throws<ArgumentException>(() => new StreamedWeightHostCopies(FileBytes, _ => 0, null));
+    }
+
+    private static nint PinnedAllocate(long bytes) => (nint)NativeMemory.AlignedAlloc((nuint)bytes, 64);
 
     private static Tensor MappedTensor(MmapHandle handle, long byteCount)
     {

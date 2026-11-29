@@ -53,8 +53,11 @@ public sealed class BlockStreamingController : IDisposable
             cache.PinUploadSource = true;
         }
         // Host copies of the streamed weights (vram.streamHostCopyMb, default 0): the per-forward file read becomes a copy from RAM.
-        cache.HostCopyCapBytes = EngineKnobs.StreamHostCopyMb.Value << 20;
+        cache.HostCopyCapBytes = HostCopyCapBytesForMb(EngineKnobs.StreamHostCopyMb.Value);
     }
+
+    /// <summary>The host-copy cap in bytes for a <c>vram.streamHostCopyMb</c> value.</summary>
+    internal static long HostCopyCapBytesForMb(long mb) => mb << 20;
 
     /// <summary>The number of blocks under management.</summary>
     public int BlockCount => _blocks.Count;
@@ -118,7 +121,7 @@ public sealed class BlockStreamingController : IDisposable
             EvictBlock(i);
         }
         _cache.DrainAndReleasePool();
-        // The drain above is what makes the copies safe to free: no upload is still reading them.
+        // Pinned copies are DMA sources, so they are freed only after the drain above.
         _cache.ReleaseHostCopies();
     }
 
