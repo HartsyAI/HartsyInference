@@ -85,6 +85,18 @@ public sealed class LongCatRefinementTests
         });
     }
 
+    /// <summary>A one-frame refinement is accepted by validation and runs, so reverting the frames-greater-than-one check fails here.</summary>
+    [Fact]
+    public void ARefinementOfOneFrameRuns()
+    {
+        WithTiny(sparsity: 0.5, (transformer, backend, config) =>
+        {
+            LongCatResult result = new LongCatVideoPipeline(backend, transformer).Refine(RefineRun(config, cond: 0, frames: 1));
+
+            Assert.Equal(config.InChannels * 1 * Height * Width, result.Latents.Length);
+        });
+    }
+
     [Theory]
     [InlineData(Frames, 1, 8, "query token grids")]
     [InlineData(5, 0, 8, "query token grids")]
@@ -246,12 +258,12 @@ public sealed class LongCatRefinementTests
         return output.AsReadOnlySpan<float>().ToArray();
     }
 
-    private static LongCatRefineRun RefineRun(LongCatConfig config, int cond)
+    private static LongCatRefineRun RefineRun(LongCatConfig config, int cond, int frames = Frames)
     {
-        int values = config.InChannels * Frames * Height * Width;
+        int values = config.InChannels * frames * Height * Width;
         Random random = new(41);
         float[] embeds = LongCatTestData.RandomValues(random, Text * config.CaptionChannels);
-        return new LongCatRefineRun(config.InChannels, Frames, Height, Width, LongCatTestData.RandomValues(random, values),
+        return new LongCatRefineRun(config.InChannels, frames, Height, Width, LongCatTestData.RandomValues(random, values),
             LongCatTestData.RandomValues(random, values), new LongCatPrompt(embeds, Text, Text), cond,
             LongCatTestData.RandomValues(random, config.InChannels * cond * Height * Width), RecordTrace: true);
     }
