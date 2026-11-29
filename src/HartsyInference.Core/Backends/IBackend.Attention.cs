@@ -135,6 +135,13 @@ public partial interface IBackend
         int iters, float eps, float preEps, float postMult) =>
         throw NotSupportedPrimitive(nameof(HcSplitSinkhorn));
 
+    /// <summary>Scales each row of the hyper-connection mixes <c>[tokens,width]</c> by the RMS factor of the matching row of the flattened
+    /// stream <paramref name="x"/>; see <see cref="HcReference.ScaleMixesByRms"/>. With it a device projects the stream with its own GEMM and
+    /// derives the mixes without reading the stream back.</summary>
+    /// <param name="epsOutsideSqrt">ERNIE-5.5's <c>1/(sqrt(mean)+eps)</c>; false is DeepSeek-V4.1's <c>1/sqrt(mean+eps)</c>.</param>
+    void HcScaleMixesByRms(Tensor output, Tensor mixes, Tensor x, float eps, bool epsOutsideSqrt) =>
+        throw NotSupportedPrimitive(nameof(HcScaleMixesByRms));
+
     /// <summary>Collapses the streams of <c>x[tokens,hc,dim]</c> into <c>output[tokens,dim]</c> weighted by <c>pre[tokens,hc]</c>.</summary>
     void HcPreMix(Tensor output, Tensor x, Tensor pre) =>
         throw NotSupportedPrimitive(nameof(HcPreMix));

@@ -77,6 +77,39 @@ public static class HcReference
         }
     }
 
+    /// <summary>Checks the operands of <see cref="ScaleMixesByRms"/>.</summary>
+    public static void ValidateScaleMixes(Tensor output, Tensor mixes, Tensor x, float eps)
+    {
+        if (output.DType != DType.F32 || mixes.DType != DType.F32 || x.DType != DType.F32)
+            throw new NotSupportedException("HcScaleMixesByRms supports F32 only.");
+        if (mixes.Shape.Rank != 2) throw new ArgumentException("mixes must be [tokens, width].", nameof(mixes));
+        long tokens = mixes.Shape[0];
+        if (tokens < 1 || x.ElementCount == 0 || x.ElementCount % tokens != 0)
+            throw new ArgumentException($"x ({x.ElementCount} elements) must hold {tokens} equal rows.", nameof(x));
+        if (output.ElementCount != mixes.ElementCount) throw new ArgumentException("output must match mixes.", nameof(output));
+        if (!(eps >= 0f) || !float.IsFinite(eps)) throw new ArgumentOutOfRangeException(nameof(eps), "eps must be finite and not negative.");
+    }
+
+    /// <summary>Scales each row of <paramref name="mixes"/> by the RMS factor of the matching row of <paramref name="x"/>:
+    /// <c>output[t] = mixes[t] * r(mean(x[t]^2))</c>, with <c>r(m) = 1 / (sqrt(m) + eps)</c> when <paramref name="epsOutsideSqrt"/> (ERNIE-5.5's
+    /// mHC pre) and <c>1 / sqrt(m + eps)</c> otherwise (DeepSeek-V4.1). The squares are summed in order in F32.</summary>
+    /// <remarks>The hyper-connection mixes are the projection of the flattened stream times this factor, so a device can project with its own
+    /// GEMM and apply the factor without reading the stream back.</remarks>
+    public static unsafe void ScaleMixesByRms(Tensor output, Tensor mixes, Tensor x, float eps, bool epsOutsideSqrt)
+    {
+        ValidateScaleMixes(output, mixes, x, eps);
+        long tokens = mixes.Shape[0], width = mixes.Shape[1], n = x.ElementCount / tokens;
+        float* xp = (float*)x.DataPointer, mp = (float*)mixes.DataPointer, o = (float*)output.DataPointer;
+        for (long t = 0; t < tokens; t++)
+        {
+            float sq = 0f;
+            for (long i = 0; i < n; i++) sq += xp[t * n + i] * xp[t * n + i];
+            float mean = sq / n;
+            float scale = epsOutsideSqrt ? 1f / (MathF.Sqrt(mean) + eps) : 1f / MathF.Sqrt(mean + eps);
+            for (long c = 0; c < width; c++) o[t * width + c] = mp[t * width + c] * scale;
+        }
+    }
+
     /// <summary>Checks the operands of <see cref="PreMix"/>.</summary>
     public static void ValidatePreMix(Tensor output, Tensor x, Tensor pre)
     {

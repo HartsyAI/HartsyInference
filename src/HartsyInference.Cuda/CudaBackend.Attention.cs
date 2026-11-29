@@ -155,6 +155,35 @@ public sealed partial class CudaBackend
     }
 
     /// <inheritdoc />
+    public void HcScaleMixesByRms(Tensor output, Tensor mixes, Tensor x, float eps, bool epsOutsideSqrt)
+    {
+        using NvtxRange _nvtx = NvtxRange.Push("HcScaleMixesByRms");
+        HcReference.ValidateScaleMixes(output, mixes, x, eps);
+        using OpScope _op = EnterOp();
+        EnsureKernels();
+        RequireAttentionKernels();
+        long tokens = mixes.Shape[0], n = x.ElementCount / tokens;
+        int width = (int)mixes.Shape[1];
+        ulong pX = 0, pMix = 0, pOut = 0;
+        bool cached = false;
+        try
+        {
+            pX = GpuTransferHelper.CopyToDevice(x);
+            pMix = GpuTransferHelper.CopyToDevice(mixes);
+            nuint bytes = GpuTransferHelper.ByteSize(output);
+            pOut = GpuTransferHelper.AllocateDevice(bytes);
+            _kernels!.LaunchHcScaleMixesByRms(pOut, pMix, pX, tokens, n, width, eps, epsOutsideSqrt, _stream.Handle);
+            GpuTransferHelper.CacheActivation(output, pOut, bytes);
+            cached = true;
+        }
+        finally
+        {
+            if (!cached) GpuTransferHelper.FreeDevice(pOut);
+            FreeAll(pX, pMix);
+        }
+    }
+
+    /// <inheritdoc />
     public void HcPostMix(Tensor output, Tensor x, Tensor residual, Tensor post, Tensor comb)
     {
         using NvtxRange _nvtx = NvtxRange.Push("HcPostMix");

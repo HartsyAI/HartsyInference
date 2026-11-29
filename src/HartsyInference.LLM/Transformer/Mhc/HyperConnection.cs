@@ -89,6 +89,35 @@ public sealed class HyperConnection
         combT.AsReadOnlySpan<float>().CopyTo(comb);
     }
 
+    /// <summary>The same coefficients as <see cref="Mixes"/>, computed on the backend from a stream that stays where the backend holds it:
+    /// the projection is the backend's <c>Linear</c>, the RMS factor is <c>HcScaleMixesByRms</c>, and the split is <c>HcSplitSinkhorn</c>.</summary>
+    /// <param name="backend">Runs the three ops.</param>
+    /// <param name="config">Formula parameters, as the instance's.</param>
+    /// <param name="stream">Stream, <c>[tokens, hc * dim]</c>.</param>
+    /// <param name="fn">Projection weight, <c>[(2 + hc) * hc, hc * dim]</c>.</param>
+    /// <param name="scale">Pre, post and comb scales, <c>[3]</c>.</param>
+    /// <param name="bias">Per-mix bias, <c>[(2 + hc) * hc]</c>.</param>
+    /// <param name="tokens">Row count.</param>
+    /// <param name="pre">Receives <c>[tokens, hc]</c>.</param>
+    /// <param name="post">Receives <c>[tokens, hc]</c>.</param>
+    /// <param name="comb">Receives <c>[tokens, hc, hc]</c>.</param>
+    public static void MixesOn(IBackend backend, HyperConnectionConfig config, Tensor stream, Tensor fn, Tensor scale, Tensor bias, int tokens,
+        Tensor pre, Tensor post, Tensor comb)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        int hc = config.Hc, flat = hc * config.Dim, mix = (2 + hc) * hc;
+        // A reshape view would read the stream's host buffer and pull a device-resident stream back, so the caller shapes it [tokens, flat].
+        if (stream.Shape.Rank != 2 || stream.Shape[0] != tokens || stream.Shape[1] != flat)
+            throw new ArgumentException("stream must be [tokens, hc * dim].", nameof(stream));
+        if (fn.ElementCount != (long)mix * flat) throw new ArgumentException("fn must be [(2 + hc) * hc, hc * dim].", nameof(fn));
+        using Tensor projected = new(new TensorShape(tokens, mix), DType.F32);
+        using Tensor scaled = new(new TensorShape(tokens, mix), DType.F32);
+        backend.Linear(projected, stream, fn, null);
+        backend.HcScaleMixesByRms(scaled, projected, stream, config.NormEps, config.MixRms == RmsEpsPlacement.OutsideSqrt);
+        backend.HcSplitSinkhorn(pre, post, comb, scaled, scale, bias, hc, config.SinkhornIters, config.SinkhornEps, config.PreEps,
+            config.PostMultiplier);
+    }
+
     /// <summary>Collapses the copies into one sublayer input: <c>y[t] = sum_i pre[t,i] * x[t,i]</c>.</summary>
     /// <param name="x">Stream, <c>[tokens, hc, dim]</c>.</param>
     /// <param name="pre">Coefficients, <c>[tokens, hc]</c>.</param>

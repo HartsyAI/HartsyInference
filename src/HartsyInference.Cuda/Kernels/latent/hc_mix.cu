@@ -101,3 +101,35 @@ extern "C" __global__ void hc_post_mix_f32(
         mix = __fadd_rn(mix, __fmul_rn(comb[(t * hc + j) * hc + i], residual[(t * hc + j) * dim + d]));
     output[u] = __fadd_rn(__fmul_rn(post[ti], x[t * dim + d]), mix);
 }
+
+// hc_scale_mixes_by_rms_f32: one block per token. out[t,c] = mixes[t,c] * r(mean(x[t]^2)), r = 1/(sqrt(m)+eps) when outside != 0
+// (ERNIE-5.5) and 1/sqrt(m+eps) otherwise (DeepSeek-V4.1). The squares are reduced in a block tree, so the sum's order differs from the
+// reference's sequential one by rounding only. blockDim.x must be a power of two, at most 1024.
+extern "C" __global__ void hc_scale_mixes_by_rms_f32(
+    float* __restrict__ output,
+    const float* __restrict__ mixes,
+    const float* __restrict__ x,
+    long long n, int width, float eps, int outside)
+{
+    __shared__ float partial[1024];
+    __shared__ float scale;
+    const long long t = blockIdx.x;
+    const float* row = x + t * n;
+    float sq = 0.0f;
+    for (long long i = threadIdx.x; i < n; i += blockDim.x) sq = __fadd_rn(sq, __fmul_rn(row[i], row[i]));
+    partial[threadIdx.x] = sq;
+    __syncthreads();
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) partial[threadIdx.x] = __fadd_rn(partial[threadIdx.x], partial[threadIdx.x + s]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        const float mean = __fdiv_rn(partial[0], (float)n);
+        scale = outside ? __fdiv_rn(1.0f, __fadd_rn(sqrtf(mean), eps)) : __fdiv_rn(1.0f, sqrtf(__fadd_rn(mean, eps)));
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < width; c += blockDim.x)
+        output[t * width + c] = __fmul_rn(mixes[t * width + c], scale);
+}

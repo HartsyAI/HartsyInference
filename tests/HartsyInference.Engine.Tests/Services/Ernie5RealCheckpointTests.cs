@@ -225,6 +225,128 @@ public sealed class Ernie5RealCheckpointTests
         }
     }
 
+    /// <summary>Keeps the checkpoint resident and runs jobs from a directory until it is stopped, so consecutive tests cost a forward pass,
+    /// not a weight load. Enabled by <c>ERNIE_REAL_SERVE_DIR</c>. A job is a <c>job-*.json</c> file with <c>tokens</c> (a comma list),
+    /// optional <c>feed</c> (a comma list, the parity decode), <c>decodeSteps</c>, <c>highPrecision</c> (the reference GEMM pins for that
+    /// forward) and <c>dump</c> (a directory for the per-layer stream and <c>tokens.json</c>). Each job writes <c>result-&lt;id&gt;.json</c>
+    /// and is renamed <c>done-&lt;id&gt;.json</c>. The server stops when <c>STOP</c> appears in the directory or after
+    /// <c>ERNIE_REAL_SERVE_SECONDS</c> (default 21600).</summary>
+    [RealShardsFact]
+    public void Real_ServeResident_RunsJobsUntilStopped()
+    {
+        string? serveDir = Environment.GetEnvironmentVariable("ERNIE_REAL_SERVE_DIR");
+        if (string.IsNullOrWhiteSpace(serveDir)) return;   // only the serve run; without the variable this fact is a no-op
+        string dir = Environment.GetEnvironmentVariable(DirVariable)!;
+        int seconds = int.TryParse(Environment.GetEnvironmentVariable("ERNIE_REAL_SERVE_SECONDS"), out int s) && s > 0 ? s : 21600;
+        int capacity = int.TryParse(Environment.GetEnvironmentVariable("ERNIE_REAL_SERVE_CAPACITY"), out int c) && c > 0 ? c : 2400;
+        int[] stages = ParseIds(Environment.GetEnvironmentVariable("ERNIE_REAL_STAGES") ?? "");
+        bool preloadExperts = Environment.GetEnvironmentVariable("ERNIE_REAL_PRELOAD_EXPERTS") == "1";
+        Directory.CreateDirectory(serveDir);
+
+        CudaBackend OpenCuda(int ordinal) => new(ordinal, Ernie5ModelGpuParityTests.PtxDirectory());
+        using DisposeAll earlierStages = new([.. stages.SkipLast(1).Select(o => (IBackend)OpenCuda(o))]);
+        if (stages.Length > 1)
+            foreach (IBackend stage in earlierStages.Items) stage.CacheWeightCasts = false;
+        using IBackend backend = OpenCuda(stages.Length > 1 ? stages[^1] : 0);
+        if (stages.Length > 1) backend.CacheWeightCasts = false;
+        LlmPlacement? placement = null;
+        if (stages.Length > 1)
+        {
+            int layerCount = Ernie5Config.Load(Path.Combine(dir, "config.json")).NumHiddenLayers;
+            IBackend[] stageBackends = [.. earlierStages.Items, backend];
+            placement = new([.. stageBackends.Select((b, k) => new LlmStage(b, k * layerCount / stages.Length, (k + 1) * layerCount / stages.Length))]);
+        }
+
+        Stopwatch load = Stopwatch.StartNew();
+        using Ernie5Model model = Ernie5Model.Load(dir, backend, new Ernie5LoadOptions
+        {
+            MaxSequenceTokens = capacity, ResidentWeights = true, Placement = placement, PreloadExperts = preloadExperts,
+        });
+        load.Stop();
+        Console.WriteLine($"ERNIE serve: resident, load {load.Elapsed.TotalSeconds:F1}s, stages [{string.Join(",", stages)}], capacity {capacity}.");
+
+        // Production GEMM precision unless a job asks for the reference pins.
+        backend.HighPrecisionGemm = false;
+        string stop = Path.Combine(serveDir, "STOP");
+        Stopwatch alive = Stopwatch.StartNew();
+        while (alive.Elapsed.TotalSeconds < seconds && !File.Exists(stop))
+        {
+            string? job = Directory.EnumerateFiles(serveDir, "job-*.json").OrderBy(p => p, StringComparer.Ordinal).FirstOrDefault();
+            if (job is null)
+            {
+                Thread.Sleep(1000);
+                continue;
+            }
+            RunServeJob(job, serveDir, backend, model, capacity);
+        }
+        Console.WriteLine($"ERNIE serve: stopped after {alive.Elapsed.TotalSeconds:F0}s.");
+    }
+
+    private static void RunServeJob(string jobPath, string serveDir, IBackend backend, Ernie5Model model, int capacity)
+    {
+        string id = Path.GetFileNameWithoutExtension(jobPath)["job-".Length..];
+        Dictionary<string, object?> result = new() { ["id"] = id, ["ok"] = false };
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(jobPath));
+            JsonElement root = doc.RootElement;
+            int[] tokens = ParseIds(root.GetProperty("tokens").GetString()!);
+            string? feedText = root.TryGetProperty("feed", out JsonElement f) ? f.GetString() : null;
+            int[]? feed = string.IsNullOrWhiteSpace(feedText) ? null : ParseIds(feedText);
+            int decodeSteps = feed?.Length ?? (root.TryGetProperty("decodeSteps", out JsonElement d) ? d.GetInt32() : 1);
+            if (tokens.Length + decodeSteps + 1 > capacity)
+                throw new ArgumentException($"job {id} needs {tokens.Length + decodeSteps + 1} positions; the server holds {capacity}.");
+            backend.HighPrecisionGemm = root.TryGetProperty("highPrecision", out JsonElement h) && h.GetBoolean();
+            string? dump = root.TryGetProperty("dump", out JsonElement dm) ? dm.GetString() : null;
+            Environment.SetEnvironmentVariable(Ernie5LayerDump.EnvVar, string.IsNullOrWhiteSpace(dump) ? null : dump);
+
+            using Ernie5SequenceState state = model.CreateState(capacity);
+            Stopwatch prefill = Stopwatch.StartNew();
+            float[] logits = model.Forward(tokens, state);
+            prefill.Stop();
+            AssertHealthy(logits, model.Config.VocabSize, "prefill");
+            int next = Argmax(logits);
+
+            List<double> steps = [];
+            List<int> generated = [];
+            List<int> fed = [.. tokens];
+            int token = feed is null ? next : feed[0];
+            for (int i = 0; i < decodeSteps; i++)
+            {
+                fed.Add(token);
+                Stopwatch decode = Stopwatch.StartNew();
+                float[] step = model.Forward([token], state);
+                decode.Stop();
+                AssertHealthy(step, model.Config.VocabSize, $"decode {i + 1}");
+                steps.Add(decode.Elapsed.TotalSeconds);
+                int argmax = Argmax(step);
+                generated.Add(argmax);
+                token = feed is null || i + 1 >= feed.Length ? argmax : feed[i + 1];
+            }
+            WriteFedTokens(fed, generated[^1]);
+
+            result["ok"] = true;
+            result["promptTokens"] = tokens.Length;
+            result["prefillSeconds"] = prefill.Elapsed.TotalSeconds;
+            result["argmaxAfterPrefill"] = next;
+            result["decodeSeconds"] = steps;
+            result["generated"] = generated;
+            Console.WriteLine($"ERNIE serve job {id}: prefill {tokens.Length} tokens {prefill.Elapsed.TotalSeconds:F2}s, "
+                + $"decode {steps.Count} steps, mean {(steps.Count == 0 ? 0 : steps.Average()):F3}s");
+        }
+        catch (Exception ex)
+        {
+            result["error"] = ex.Message;
+            Console.WriteLine($"ERNIE serve job {id} failed: {ex.Message}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Ernie5LayerDump.EnvVar, null);
+            File.WriteAllText(Path.Combine(serveDir, $"result-{id}.json"), JsonSerializer.Serialize(result));
+            File.Move(jobPath, Path.Combine(serveDir, $"done-{id}.json"), overwrite: true);
+        }
+    }
+
     private sealed class DisposeAll(IReadOnlyList<IBackend> items) : IDisposable
     {
         public IReadOnlyList<IBackend> Items { get; } = items;

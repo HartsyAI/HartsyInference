@@ -11,6 +11,8 @@
 .address_size 64
 
 	// .globl	hc_split_sinkhorn_f32
+// _ZZ25hc_scale_mixes_by_rms_f32E7partial has been demoted
+// _ZZ25hc_scale_mixes_by_rms_f32E5scale has been demoted
 
 .visible .entry hc_split_sinkhorn_f32(
 	.param .u64 hc_split_sinkhorn_f32_param_0,
@@ -1302,6 +1304,146 @@ $L__BB2_14:
 	st.global.f32 	[%rd88], %f33;
 
 $L__BB2_15:
+	ret;
+
+}
+	// .globl	hc_scale_mixes_by_rms_f32
+.visible .entry hc_scale_mixes_by_rms_f32(
+	.param .u64 hc_scale_mixes_by_rms_f32_param_0,
+	.param .u64 hc_scale_mixes_by_rms_f32_param_1,
+	.param .u64 hc_scale_mixes_by_rms_f32_param_2,
+	.param .u64 hc_scale_mixes_by_rms_f32_param_3,
+	.param .u32 hc_scale_mixes_by_rms_f32_param_4,
+	.param .f32 hc_scale_mixes_by_rms_f32_param_5,
+	.param .u32 hc_scale_mixes_by_rms_f32_param_6
+)
+{
+	.reg .pred 	%p<10>;
+	.reg .f32 	%f<30>;
+	.reg .b32 	%r<15>;
+	.reg .b64 	%rd<31>;
+	// demoted variable
+	.shared .align 4 .b8 _ZZ25hc_scale_mixes_by_rms_f32E7partial[4096];
+	// demoted variable
+	.shared .align 4 .f32 _ZZ25hc_scale_mixes_by_rms_f32E5scale;
+
+	ld.param.u64 	%rd12, [hc_scale_mixes_by_rms_f32_param_0];
+	ld.param.u64 	%rd13, [hc_scale_mixes_by_rms_f32_param_1];
+	ld.param.u64 	%rd14, [hc_scale_mixes_by_rms_f32_param_2];
+	ld.param.u64 	%rd15, [hc_scale_mixes_by_rms_f32_param_3];
+	ld.param.u32 	%r8, [hc_scale_mixes_by_rms_f32_param_4];
+	ld.param.f32 	%f9, [hc_scale_mixes_by_rms_f32_param_5];
+	ld.param.u32 	%r9, [hc_scale_mixes_by_rms_f32_param_6];
+	mov.u32 	%r10, %ctaid.x;
+	cvt.u64.u32 	%rd1, %r10;
+	mov.u32 	%r14, %tid.x;
+	cvt.u64.u32 	%rd2, %r14;
+	setp.lt.s64 	%p1, %rd2, %rd15;
+	@%p1 bra 	$L__BB3_2;
+	bra.uni 	$L__BB3_1;
+
+$L__BB3_2:
+	mov.u32 	%r11, %ntid.x;
+	cvt.u64.u32 	%rd3, %r11;
+	mul.lo.s64 	%rd4, %rd1, %rd15;
+	cvta.to.global.u64 	%rd5, %rd14;
+	mov.f32 	%f28, 0f00000000;
+	mov.u64 	%rd30, %rd2;
+
+$L__BB3_3:
+	add.s64 	%rd16, %rd30, %rd4;
+	shl.b64 	%rd17, %rd16, 2;
+	add.s64 	%rd18, %rd5, %rd17;
+	ld.global.nc.f32 	%f12, [%rd18];
+	mul.rn.f32 	%f13, %f12, %f12;
+	add.rn.f32 	%f28, %f28, %f13;
+	add.s64 	%rd30, %rd30, %rd3;
+	setp.lt.s64 	%p2, %rd30, %rd15;
+	@%p2 bra 	$L__BB3_3;
+	bra.uni 	$L__BB3_4;
+
+$L__BB3_1:
+	mov.f32 	%f28, 0f00000000;
+
+$L__BB3_4:
+	shl.b64 	%rd19, %rd2, 2;
+	mov.u64 	%rd20, _ZZ25hc_scale_mixes_by_rms_f32E7partial;
+	add.s64 	%rd8, %rd20, %rd19;
+	st.shared.f32 	[%rd8], %f28;
+	bar.sync 	0;
+	mov.u32 	%r2, %ntid.x;
+	shr.u32 	%r13, %r2, 1;
+	setp.eq.s32 	%p3, %r13, 0;
+	@%p3 bra 	$L__BB3_8;
+
+$L__BB3_5:
+	setp.ge.u32 	%p4, %r14, %r13;
+	@%p4 bra 	$L__BB3_7;
+
+	ld.shared.f32 	%f14, [%rd8];
+	add.s32 	%r12, %r13, %r14;
+	mul.wide.u32 	%rd21, %r12, 4;
+	add.s64 	%rd23, %rd20, %rd21;
+	ld.shared.f32 	%f15, [%rd23];
+	add.rn.f32 	%f16, %f14, %f15;
+	st.shared.f32 	[%rd8], %f16;
+
+$L__BB3_7:
+	bar.sync 	0;
+	shr.u32 	%r13, %r13, 1;
+	setp.ne.s32 	%p5, %r13, 0;
+	@%p5 bra 	$L__BB3_5;
+
+$L__BB3_8:
+	setp.ne.s32 	%p6, %r14, 0;
+	@%p6 bra 	$L__BB3_13;
+
+	ld.shared.f32 	%f17, [_ZZ25hc_scale_mixes_by_rms_f32E7partial];
+	cvt.rn.f32.s64 	%f18, %rd15;
+	div.rn.f32 	%f4, %f17, %f18;
+	setp.eq.s32 	%p7, %r9, 0;
+	@%p7 bra 	$L__BB3_11;
+
+	sqrt.rn.f32 	%f19, %f4;
+	add.rn.f32 	%f20, %f19, %f9;
+	mov.f32 	%f21, 0f3F800000;
+	div.rn.f32 	%f29, %f21, %f20;
+	bra.uni 	$L__BB3_12;
+
+$L__BB3_11:
+	add.rn.f32 	%f22, %f4, %f9;
+	sqrt.rn.f32 	%f23, %f22;
+	mov.f32 	%f24, 0f3F800000;
+	div.rn.f32 	%f29, %f24, %f23;
+
+$L__BB3_12:
+	st.shared.f32 	[_ZZ25hc_scale_mixes_by_rms_f32E5scale], %f29;
+
+$L__BB3_13:
+	bar.sync 	0;
+	setp.ge.s32 	%p8, %r14, %r8;
+	@%p8 bra 	$L__BB3_16;
+
+	cvt.s64.s32 	%rd24, %r8;
+	mul.lo.s64 	%rd9, %rd24, %rd1;
+	ld.shared.f32 	%f8, [_ZZ25hc_scale_mixes_by_rms_f32E5scale];
+	cvta.to.global.u64 	%rd10, %rd12;
+	cvta.to.global.u64 	%rd11, %rd13;
+
+$L__BB3_15:
+	cvt.s64.s32 	%rd25, %r14;
+	add.s64 	%rd26, %rd9, %rd25;
+	shl.b64 	%rd27, %rd26, 2;
+	add.s64 	%rd28, %rd11, %rd27;
+	ld.global.nc.f32 	%f25, [%rd28];
+	mul.rn.f32 	%f26, %f25, %f8;
+	add.s64 	%rd29, %rd10, %rd27;
+	st.global.f32 	[%rd29], %f26;
+	add.s32 	%r14, %r14, %r2;
+	setp.lt.s32 	%p9, %r14, %r8;
+	@%p9 bra 	$L__BB3_15;
+
+$L__BB3_16:
 	ret;
 
 }

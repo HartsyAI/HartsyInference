@@ -24,13 +24,14 @@ public sealed partial class CudaKernels
     private nint _hcSplitSinkhornF32;
     private nint _hcPreMixF32;
     private nint _hcPostMixF32;
+    private nint _hcScaleMixesByRmsF32;
     private CudaModule? _latentPositionsModule;
     private nint _windowIndicesI32;
 
     /// <summary>True when all four latent PTX modules loaded, so every attention primitive can run on this device.</summary>
     public bool HasAttentionKernels => _sparseLatentAttentionF32 != 0 && _indexerScoresF32 != 0 &&
         _actQuantDequantInplaceF32 != 0 && _hcSplitSinkhornF32 != 0 && _hcPreMixF32 != 0 && _hcPostMixF32 != 0 &&
-        _windowIndicesI32 != 0;
+        _hcScaleMixesByRmsF32 != 0 && _windowIndicesI32 != 0;
 
     // Optional modules: absence leaves the primitives unsupported on this backend instead of failing construction.
     private void LoadAttentionKernels()
@@ -57,6 +58,7 @@ public sealed partial class CudaKernels
             _hcSplitSinkhornF32 = _hcMixModule.GetFunction("hc_split_sinkhorn_f32");
             _hcPreMixF32 = _hcMixModule.GetFunction("hc_pre_mix_f32");
             _hcPostMixF32 = _hcMixModule.GetFunction("hc_post_mix_f32");
+            _hcScaleMixesByRmsF32 = _hcMixModule.GetFunction("hc_scale_mixes_by_rms_f32");
         }
         string positionsPath = Ptx("latent_positions");
         if (CanLoad(positionsPath))
@@ -152,6 +154,20 @@ public sealed partial class CudaKernels
         a[0] = &oA; a[1] = &xA; a[2] = &rA; a[3] = &pA; a[4] = &cA; a[5] = &tA; a[6] = &hA; a[7] = &dA;
         CudaDriverApi.cuLaunchKernel(_hcPostMixF32, Blocks(tokens * hc * dim), 1, 1, BlockSize, 1, 1, 0, stream, (nint)a, 0)
             .ThrowOnError();
+    }
+
+    /// <summary>Scales each mixes row by the RMS factor of the matching stream row; one block (BlockSize threads, a power of two) per token.</summary>
+    public unsafe void LaunchHcScaleMixesByRms(ulong output, ulong mixes, ulong x, long tokens, long n, int width, float eps,
+        bool outside, nint stream)
+    {
+        if (_hcScaleMixesByRmsF32 == 0) throw new InvalidOperationException("hc_mix.ptx not present in the Ptx folder.");
+        ulong oA = output, mA = mixes, xA = x;
+        long nA = n;
+        int wA = width, outA = outside ? 1 : 0;
+        float eA = eps;
+        void** a = stackalloc void*[7];
+        a[0] = &oA; a[1] = &mA; a[2] = &xA; a[3] = &nA; a[4] = &wA; a[5] = &eA; a[6] = &outA;
+        CudaDriverApi.cuLaunchKernel(_hcScaleMixesByRmsF32, (uint)tokens, 1, 1, BlockSize, 1, 1, 0, stream, (nint)a, 0).ThrowOnError();
     }
 
     /// <summary>Fills the [rows, cols] sliding-window ring slots; one thread per entry.</summary>

@@ -31,6 +31,13 @@ public sealed partial class CpuBackend
     }
 
     /// <inheritdoc />
+    public void HcScaleMixesByRms(Tensor output, Tensor mixes, Tensor x, float eps, bool epsOutsideSqrt)
+    {
+        ThrowIfDisposed();
+        HcReference.ScaleMixesByRms(output, mixes, x, eps, epsOutsideSqrt);
+    }
+
+    /// <inheritdoc />
     public void HcPreMix(Tensor output, Tensor x, Tensor pre)
     {
         ThrowIfDisposed();

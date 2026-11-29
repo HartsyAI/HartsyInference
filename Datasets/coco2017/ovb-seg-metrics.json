@@ -1,0 +1,474 @@
+{
+ "summary": {
+  "sample_images": 40,
+  "classes": [
+   "person",
+   "car",
+   "bus",
+   "bicycle",
+   "dog"
+  ],
+  "iou": {
+   "person": 0.8776069921496434,
+   "car": 0.6549393837401916,
+   "bus": 0.7556144778455739,
+   "bicycle": 0.7123455113404862,
+   "dog": 0.8921115468027777,
+   "background": 0.9570102703624459
+  },
+  "mIoU_5_objects": 0.7785235823757346,
+  "mIoU_6_with_background": 0.8082713637068532,
+  "gt_pixels_per_class": {
+   "person": 1974128,
+   "car": 139081,
+   "bus": 28768,
+   "bicycle": 24086,
+   "dog": 43593
+  },
+  "pixel_accuracy": 0.965589183589197,
+  "baseline_all_background_mIoU_6": 0.12758313803561216,
+  "pixels_evaluated": 9422793
+ },
+ "per_image": [
+  {
+   "file": "000000032887.jpg",
+   "pixels_valid": 305454,
+   "pred_fraction": {
+    "person": 0.08357068494765169,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000054931.jpg",
+   "pixels_valid": 256952,
+   "pred_fraction": {
+    "person": 0.12348220679348672,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000065350.jpg",
+   "pixels_valid": 266385,
+   "pred_fraction": {
+    "person": 0.1724008483961184,
+    "car": 0.04850498338870432,
+    "bus": 1.1261895376991948e-05,
+    "bicycle": 0.08193779679786775,
+    "dog": 5.6309476884959736e-05
+   }
+  },
+  {
+   "file": "000000084362.jpg",
+   "pixels_valid": 139509,
+   "pred_fraction": {
+    "person": 0.03973220365711173,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0008959995412482349
+   }
+  },
+  {
+   "file": "000000088345.jpg",
+   "pixels_valid": 257497,
+   "pred_fraction": {
+    "person": 0.13730257051538464,
+    "car": 0.0007650574569800814,
+    "bus": 2.7184782735332837e-05,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000089556.jpg",
+   "pixels_valid": 254057,
+   "pred_fraction": {
+    "person": 0.0011847734957115923,
+    "car": 0.09299881522650429,
+    "bus": 0.002440397233691652,
+    "bicycle": 3.936124570470406e-06,
+    "dog": 0.00020467847766446112
+   }
+  },
+  {
+   "file": "000000128748.jpg",
+   "pixels_valid": 311095,
+   "pred_fraction": {
+    "person": 0.5506260145614683,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000129492.jpg",
+   "pixels_valid": 295533,
+   "pred_fraction": {
+    "person": 0.33571885373207055,
+    "car": 3.383716877641414e-06,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000136334.jpg",
+   "pixels_valid": 306153,
+   "pred_fraction": {
+    "person": 0.014130189807057256,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.000150251671549846
+   }
+  },
+  {
+   "file": "000000183716.jpg",
+   "pixels_valid": 161587,
+   "pred_fraction": {
+    "person": 0.8059064157388899,
+    "car": 6.188616658518321e-06,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000194716.jpg",
+   "pixels_valid": 272523,
+   "pred_fraction": {
+    "person": 0.3770727608311959,
+    "car": 0.005423395456530275,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000227399.jpg",
+   "pixels_valid": 243049,
+   "pred_fraction": {
+    "person": 0.09686524116536172,
+    "car": 0.004291315742916037,
+    "bus": 0.0013371789227686597,
+    "bicycle": 0.01846541232426383,
+    "dog": 0.00012754629724870295
+   }
+  },
+  {
+   "file": "000000233771.jpg",
+   "pixels_valid": 381824,
+   "pred_fraction": {
+    "person": 0.2720232358364063,
+    "car": 0.009912944183707677,
+    "bus": 0.0659937562856185,
+    "bicycle": 7.595122360040228e-05,
+    "dog": 1.5714046262152196e-05
+   }
+  },
+  {
+   "file": "000000235784.jpg",
+   "pixels_valid": 290711,
+   "pred_fraction": {
+    "person": 0.048931756968260576,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000257896.jpg",
+   "pixels_valid": 305813,
+   "pred_fraction": {
+    "person": 0.4598431067351617,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000276434.jpg",
+   "pixels_valid": 127381,
+   "pred_fraction": {
+    "person": 0.41394713497303365,
+    "car": 7.850464354966596e-06,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000282298.jpg",
+   "pixels_valid": 295170,
+   "pred_fraction": {
+    "person": 0.2249618863705661,
+    "car": 6.775756343801877e-06,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000288685.jpg",
+   "pixels_valid": 248122,
+   "pred_fraction": {
+    "person": 0.15793440323711722,
+    "car": 0.0010760835395490927,
+    "bus": 4.03027542902282e-06,
+    "bicycle": 0.0,
+    "dog": 0.008141156366626096
+   }
+  },
+  {
+   "file": "000000300039.jpg",
+   "pixels_valid": 82088,
+   "pred_fraction": {
+    "person": 0.3791297144527824,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000323496.jpg",
+   "pixels_valid": 189381,
+   "pred_fraction": {
+    "person": 0.10976813935928102,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000327306.jpg",
+   "pixels_valid": 253958,
+   "pred_fraction": {
+    "person": 0.04174706053756921,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000352582.jpg",
+   "pixels_valid": 269373,
+   "pred_fraction": {
+    "person": 0.23737345613702932,
+    "car": 0.004703515200112854,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000368335.jpg",
+   "pixels_valid": 245278,
+   "pred_fraction": {
+    "person": 0.0013861822095744421,
+    "car": 0.27345705689054867,
+    "bus": 4.077006498748359e-06,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000379332.jpg",
+   "pixels_valid": 156521,
+   "pred_fraction": {
+    "person": 0.3730873173567764,
+    "car": 3.194459529392222e-05,
+    "bus": 6.388919058784444e-06,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000393569.jpg",
+   "pixels_valid": 246801,
+   "pred_fraction": {
+    "person": 0.04922184269917869,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000400161.jpg",
+   "pixels_valid": 273856,
+   "pred_fraction": {
+    "person": 0.04571380579574667,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000427034.jpg",
+   "pixels_valid": 202971,
+   "pred_fraction": {
+    "person": 0.05002685112651561,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.19414596173837642
+   }
+  },
+  {
+   "file": "000000431693.jpg",
+   "pixels_valid": 270065,
+   "pred_fraction": {
+    "person": 0.07066076685242442,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000431848.jpg",
+   "pixels_valid": 235710,
+   "pred_fraction": {
+    "person": 0.1715540282550592,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000439994.jpg",
+   "pixels_valid": 128447,
+   "pred_fraction": {
+    "person": 0.21189284296246702,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000455555.jpg",
+   "pixels_valid": 344867,
+   "pred_fraction": {
+    "person": 0.20130949032525583,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000460333.jpg",
+   "pixels_valid": 259758,
+   "pred_fraction": {
+    "person": 0.019533565857451935,
+    "car": 0.0,
+    "bus": 3.8497370629586e-06,
+    "bicycle": 3.8497370629586e-06,
+    "dog": 0.004153866290932329
+   }
+  },
+  {
+   "file": "000000468501.jpg",
+   "pixels_valid": 177146,
+   "pred_fraction": {
+    "person": 0.16232373296602803,
+    "car": 2.2580244544048413e-05,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000477689.jpg",
+   "pixels_valid": 288499,
+   "pred_fraction": {
+    "person": 0.4654574192631517,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000496854.jpg",
+   "pixels_valid": 280519,
+   "pred_fraction": {
+    "person": 0.3499085623433707,
+    "car": 7.129641842442045e-06,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000504389.jpg",
+   "pixels_valid": 159209,
+   "pred_fraction": {
+    "person": 0.04502258038176234,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000529122.jpg",
+   "pixels_valid": 130823,
+   "pred_fraction": {
+    "person": 0.2628207578178149,
+    "car": 9.937090572758613e-05,
+    "bus": 0.0002369613905811669,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000550714.jpg",
+   "pixels_valid": 219128,
+   "pred_fraction": {
+    "person": 0.8122558504618306,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000559543.jpg",
+   "pixels_valid": 131228,
+   "pred_fraction": {
+    "person": 0.10823147499009357,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  },
+  {
+   "file": "000000565853.jpg",
+   "pixels_valid": 158352,
+   "pred_fraction": {
+    "person": 0.07062114782257249,
+    "car": 0.0,
+    "bus": 0.0,
+    "bicycle": 0.0,
+    "dog": 0.0
+   }
+  }
+ ]
+}
