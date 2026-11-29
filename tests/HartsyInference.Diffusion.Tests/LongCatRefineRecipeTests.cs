@@ -39,6 +39,34 @@ public sealed class LongCatRefineRecipeTests
         Assert.All(decoded[1], static value => Assert.True(float.IsFinite(value)));
     }
 
+    /// <summary>The released LoRAs are gigabytes: the recipe attaches their factors as views of the files, and the parts dispose in
+    /// the loaders' order.</summary>
+    [Fact]
+    public void TheRecipesLorasAreAttachedWithoutASecondHostCopy()
+    {
+        using Release release = new(refinementLora: true, cfgStepLora: true);
+        using LongCatRecipeStandIns standIns = new(LongCatTestData.Tiny.CaptionChannels, LongCatTestData.Tiny.InChannels);
+        using CpuBackend backend = new();
+        List<IDisposable> loaders = [];
+        try
+        {
+            LongCatParts parts = LongCatRecipeSupport.LoadParts(release.Context(backend), loaders, standIns.Sides, attachCfgStep: true,
+                attachRefinement: true);
+
+            LowRankAdjunctTerm[] terms = [.. parts.Dit.EnumerateWeights()
+                .Where(static w => w.LowRankAdjunct is not null)
+                .SelectMany(static w => w.LowRankAdjunct!.Terms)];
+
+            Assert.NotEmpty(terms);
+            Assert.All(terms, static term => Assert.False(term.Down.OwnsMemory || term.Up!.OwnsMemory));
+        }
+        finally
+        {
+            foreach (IDisposable loader in loaders)
+                loader.Dispose();
+        }
+    }
+
     [Fact]
     public void ARefinementWithoutItsLoraIsRefusedAtConstruction()
     {
@@ -90,16 +118,15 @@ public sealed class LongCatRefineRecipeTests
                 new LongCatLoraFixture(Path.Combine(lora, "cfg_step_lora.safetensors"), LongCatTestData.Tiny, 9).Dispose();
         }
 
+        public RecipeContext Context(CpuBackend backend) => new() { CheckpointPath = Path.Combine(_root, "dit"), Backend = backend };
+
         public (VideoGenerationResult Result, List<int> Encoded, List<float[]> Decoded) Generate(bool distilled, bool image, bool refine)
         {
             using LongCatRecipeStandIns standIns = new(LongCatTestData.Tiny.CaptionChannels, LongCatTestData.Tiny.InChannels);
             using IDisposable scope = KnobProfile.Create("longcat-refine").With(EngineKnobs.LongCatRefine, refine).Push();
             using CpuBackend backend = new();
             IVideoRecipe recipe = distilled ? new LongCatVideoDistilledRecipe(standIns.Sides) : new LongCatVideoRecipe(standIns.Sides);
-            using IVideoRecipePipeline pipeline = recipe.Construct(new RecipeContext
-            {
-                CheckpointPath = Path.Combine(_root, "dit"), Backend = backend,
-            });
+            using IVideoRecipePipeline pipeline = recipe.Construct(Context(backend));
             byte[] rgb = Enumerable.Range(0, 16 * 16 * 3).Select(static i => (byte)(i % 251)).ToArray();
             VideoRequest request = new()
             {

@@ -159,14 +159,16 @@ public sealed class LongCatLoraTests : IDisposable
             LongCatLoraMapper.TargetKeyOf("lora___lorahyphen___blocks___lorahyphen___12___lorahyphen___cross_attn___lorahyphen___kv_linear"));
     }
 
-    [Fact]
-    public void AGateOffForwardIsTheBaseAndAGateOnForwardIsTheMergedWeight()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGateOffForwardIsTheBaseAndAGateOnForwardIsTheMergedWeight(bool borrow)
     {
         using LongCatLoraFixture fixture = new(PathOf("a.safetensors"), _config, 7);
         using LoraFile file = LoraFile.Load(fixture.Path);
         using LoraStack stack = new();
         AdjunctGate gate = new();
-        stack.AddGated(file, gate);
+        stack.AddGated(file, gate, borrowFactors: borrow);
         Dictionary<string, Tensor> patched = new(_dense, StringComparer.Ordinal);
         stack.ApplyTo(patched, LoraTarget.Transformer, _backend);
 
@@ -185,6 +187,43 @@ public sealed class LongCatLoraTests : IDisposable
         Assert.True(LongCatTestData.RelRms(on, baseline) > 1e-3, "the LoRA must change the output");
         Dispose(merged, _dense);
         Dispose(mergedHalf, _dense);
+    }
+
+    /// <summary>A copied adapter holds every factor on the host a second time; a borrowed one reads the file's own bytes, the
+    /// block-diagonal up matrices the mapper built included, and disposing its stack leaves the file usable.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGatedLoraCopiesTheFilesFactorsUnlessItBorrowsThem(bool borrow)
+    {
+        using LongCatLoraFixture fixture = new(PathOf("a.safetensors"), _config, 7);
+        using LoraFile file = LoraFile.Load(fixture.Path);
+        float[][] before = Ups(file);
+        using (LoraStack stack = new())
+        {
+            stack.AddGated(file, new AdjunctGate(), borrowFactors: borrow);
+            Dictionary<string, Tensor> patched = new(_dense, StringComparer.Ordinal);
+            stack.ApplyTo(patched, LoraTarget.Transformer, _backend);
+
+            foreach (LoraLayer layer in file.Layers)
+            {
+                StandardLoraDelta delta = (StandardLoraDelta)layer.Delta;
+                LowRankAdjunctTerm term = Assert.Single(patched[layer.TargetKey].LowRankAdjunct!.Terms);
+                foreach ((Tensor source, Tensor attached) in new[] { (delta.Down, term.Down), (delta.Up, term.Up!) })
+                {
+                    bool sameBytes = attached.AsReadOnlySpan<float>().Overlaps(source.AsReadOnlySpan<float>(), out int offset)
+                        && offset == 0;
+                    Assert.Equal(borrow, sameBytes);
+                    Assert.Equal(!borrow, attached.OwnsMemory);
+                    // Its own tensor either way: the device copy belongs to the stack, not to the file.
+                    Assert.NotSame(source, attached);
+                }
+            }
+        }
+        Assert.Equal(before, Ups(file));
+
+        static float[][] Ups(LoraFile file) =>
+            [.. file.Layers.Select(static l => ((StandardLoraDelta)l.Delta).Up.AsReadOnlySpan<float>().ToArray())];
     }
 
     /// <summary>The refinement LoRA also adapts the modulation projections, the cross-attention output and the final layer.</summary>

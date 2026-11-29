@@ -370,7 +370,8 @@ internal static class LongCatRecipeSupport
         // Before the LoRAs and the DiT, which carry a weight's companions on from here.
         ApplyInt8WeightOnly(weights);
         // The DiT is registered before any LoRA or weight is read, so a failure at any later step disposes it, and the LoRA files and their
-        // stack join the loaders the moment each is built, in the order that disposes the stack after the files it was built from.
+        // stack join the loaders the moment each is built. The stack borrows the files' factors, so it goes in ahead of them and is disposed
+        // first.
         LongCatTransformer dit = new(checkpoint.Config);
         loaders.Add(dit);
         AdjunctGate? dmdGate = null;
@@ -378,6 +379,7 @@ internal static class LongCatRecipeSupport
         AdjunctGate? cfgStepGate = null;
         AdjunctGate? refinementGate = null;
         List<GatedLora> gatedLoras = [];
+        int firstLoraFile = loaders.Count;
         if (mixedLoras is { } mixed)
         {
             // The 1.6 pair: the DMD and OPSD LoRAs, each at multiplier 1; the mixed schedule switches their gates per step.
@@ -388,8 +390,8 @@ internal static class LongCatRecipeSupport
             loaders.Add(opsd);
             dmdGate = new AdjunctGate();
             opsdGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(dmd, dmdGate, 1f));
-            gatedLoras.Add(new GatedLora(opsd, opsdGate, 1f));
+            gatedLoras.Add(new GatedLora(dmd, dmdGate, 1f, BorrowFactors: true));
+            gatedLoras.Add(new GatedLora(opsd, opsdGate, 1f, BorrowFactors: true));
         }
         else if (attachDmd)
         {
@@ -399,7 +401,7 @@ internal static class LongCatRecipeSupport
             LoraFile dmd = LoraFile.Load(dmdPath);
             loaders.Add(dmd);
             dmdGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(dmd, dmdGate, DmdMultiplier));
+            gatedLoras.Add(new GatedLora(dmd, dmdGate, DmdMultiplier, BorrowFactors: true));
         }
         if (attachCfgStep)
         {
@@ -407,7 +409,7 @@ internal static class LongCatRecipeSupport
             LoraFile cfgStep = LoraFile.Load(RequireCfgStepLora(context.CheckpointPath));
             loaders.Add(cfgStep);
             cfgStepGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(cfgStep, cfgStepGate, 1f));
+            gatedLoras.Add(new GatedLora(cfgStep, cfgStepGate, 1f, BorrowFactors: true));
         }
         if (attachRefinement)
         {
@@ -415,7 +417,7 @@ internal static class LongCatRecipeSupport
             LoraFile refinement = LoraFile.Load(RequireRefinementLora(context.CheckpointPath));
             loaders.Add(refinement);
             refinementGate = new AdjunctGate();
-            gatedLoras.Add(new GatedLora(refinement, refinementGate, 1f));
+            gatedLoras.Add(new GatedLora(refinement, refinementGate, 1f, BorrowFactors: true));
         }
         if (gatedLoras.Count > 0)
         {
@@ -438,7 +440,7 @@ internal static class LongCatRecipeSupport
                     throw;
                 }
             }
-            loaders.Add(merged);
+            loaders.Insert(firstLoraFile, merged);
         }
         dit.LoadWeights(weights, checkpoint.IsInt8);
 
