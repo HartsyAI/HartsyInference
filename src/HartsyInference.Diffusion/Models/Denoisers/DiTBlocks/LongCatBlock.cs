@@ -476,9 +476,7 @@ public sealed partial class LongCatBlock : IStreamingBlock
         using Tensor conditioning = SliceRows(backend, x, 0, condRows, dim);
         using Tensor noisy = SliceRows(backend, x, condRows, noisyRows, dim);
         using Tensor updatedNoisy = LongCatOps.Add(backend, noisy, update);
-        Tensor joined = new(new TensorShape(s, dim), DType.F32);
-        backend.Concat(joined, [conditioning, updatedNoisy], 0);
-        return joined;
+        return LongCatOps.Fill(new TensorShape(s, dim), DType.F32, o => backend.Concat(o, [conditioning, updatedNoisy], 0));
     }
 
     /// <summary>The text cross-attention on the BF16 route: the query and the key and value (each with its LoRA branch rounded apart), the two-step
@@ -536,9 +534,7 @@ public sealed partial class LongCatBlock : IStreamingBlock
         Tensor flat = LongCatOps.RoundOwned(backend, _crossAttention!.Attend(backend, q, k, v, new TensorShape(rows, dim), default), _bf16Residual);
         using (flat)
         {
-            Tensor projected = new(new TensorShape(rows, dim), DType.F32);
-            backend.Linear(projected, flat, _crossProj!, _crossProjBias);
-            return projected;
+            return LongCatOps.Fill(new TensorShape(rows, dim), DType.F32, o => backend.Linear(o, flat, _crossProj!, _crossProjBias));
         }
     }
 
@@ -593,8 +589,6 @@ public sealed partial class LongCatBlock : IStreamingBlock
 
     private static Tensor SliceRows(IBackend backend, Tensor source, int start, int count, int dim)
     {
-        Tensor rows = new(new TensorShape(count, dim), DType.F32);
-        backend.SliceRows(rows, source, start);
-        return rows;
+        return LongCatOps.Fill(new TensorShape(count, dim), DType.F32, o => backend.SliceRows(o, source, start));
     }
 }

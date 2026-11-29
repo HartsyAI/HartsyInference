@@ -123,9 +123,7 @@ internal sealed class LongCatAvatarAudioStep : IDisposable
         {
             using Tensor conditioning = new(new TensorShape(condRows, _dim), DType.F32);
             backend.SliceRows(conditioning, x, 0);
-            Tensor joined = new(new TensorShape(frames * tokensPerFrame, _dim), DType.F32);
-            backend.Concat(joined, [conditioning, updated], 0);
-            return joined;
+            return LongCatOps.Fill(new TensorShape(frames * tokensPerFrame, _dim), DType.F32, o => backend.Concat(o, [conditioning, updated], 0));
         }
     }
 

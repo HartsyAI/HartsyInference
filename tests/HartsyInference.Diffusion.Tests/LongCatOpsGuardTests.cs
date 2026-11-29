@@ -37,10 +37,10 @@ public sealed class LongCatOpsGuardTests
         using CpuBackend backend = new();
         Tensor input = new(new TensorShape(4), DType.F32);
         input.AsSpan<float>().Fill(1.0039f);
-        Tensor rounded = LongCatOps.RoundOwned(backend, input, on: true);
+        using Tensor rounded = LongCatOps.RoundOwned(backend, input, on: true);
         Assert.Throws<ObjectDisposedException>(() => input.AsReadOnlySpan<float>().ToArray());
-        Assert.Equal(BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(1.0039f)), rounded.AsReadOnlySpan<float>()[0]);
-        rounded.Dispose();
+        float expected = BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(1.0039f));
+        Assert.All(rounded.AsReadOnlySpan<float>().ToArray(), v => Assert.Equal(expected, v));
     }
 
     [Fact]
