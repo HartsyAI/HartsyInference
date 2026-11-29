@@ -296,7 +296,9 @@ public sealed class LongCatVideoPipeline
         int gridH = run.Height / patchH, gridW = run.Width / patchW;
         if (run.NumCondLatents > 0)
             _ = _dit.Config.SparseAttention.Options(run.NumCondLatents, run.NumCondLatents, gridH, gridW);
-        _ = _dit.Config.SparseAttention.Options(run.Frames - run.NumCondLatents, run.Frames, gridH, gridW);
+        // A one-frame latent runs dense (the forward keeps frames == 1 dense), so it has no sparse grid to check.
+        if (run.Frames > 1)
+            _ = _dit.Config.SparseAttention.Options(run.Frames - run.NumCondLatents, run.Frames, gridH, gridW);
         run.Prompt.Validate(_dit.Config.CaptionChannels);
     }
 
