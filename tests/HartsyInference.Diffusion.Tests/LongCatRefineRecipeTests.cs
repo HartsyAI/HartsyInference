@@ -78,6 +78,31 @@ public sealed class LongCatRefineRecipeTests
         Assert.Contains("refinement_lora.safetensors", refused.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void APipelineBuiltWithTheRefinementRefusesAContinuationWhateverTheKnobSaysNow()
+    {
+        using Release release = new(refinementLora: true, cfgStepLora: false);
+        using LongCatRecipeStandIns standIns = new(LongCatTestData.Tiny.CaptionChannels, LongCatTestData.Tiny.InChannels);
+        using CpuBackend backend = new();
+        IVideoRecipePipeline built;
+        using (KnobProfile.Create("longcat-refine").With(EngineKnobs.LongCatRefine, true).Push())
+            built = new LongCatVideoRecipe(standIns.Sides).Construct(release.Context(backend));
+        using IVideoRecipePipeline pipeline = built;
+        VideoRequest request = new() { Prompt = "x" };
+        VideoEffectiveSettings settings = new()
+        {
+            Width = 16, Height = 16, Frames = 17, Fps = 15, Steps = 2, CfgScale = 1f, Seed = 3,
+            ReferenceSizing = VideoReferenceSizing.Native, LockedFields = default,
+        };
+        LongCatContinuation.Source source = new([], [], 16, 16, 16, 16);
+
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => ((LongCatVideoRecipePipeline)pipeline)
+            .GenerateFrom(request, settings, source, progress: null, CancellationToken.None));
+
+        Assert.Contains("numerics.longcatRefine", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(standIns.Vae.EncodedClipFrames);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

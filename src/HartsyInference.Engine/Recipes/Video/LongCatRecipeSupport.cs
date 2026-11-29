@@ -260,6 +260,10 @@ internal static class LongCatRecipeSupport
     internal static string DmdLoraPath(string checkpointPath) =>
         Path.Combine(Path.GetDirectoryName(CheckpointDirectory(checkpointPath)) ?? ".", "lora", "dmd_lora.safetensors");
 
+    /// <summary>Why a continuation is not refined: refused at planning from the knob, and by a pipeline built with the refinement.</summary>
+    internal const string RefineContinuationRefusal =
+        "The 720p refinement (numerics.longcatRefine) runs on text-to-video and image-to-video, not on a continuation.";
+
     /// <summary>The planning refusals of the base family (the base and the distilled build): no driving speech, and a chain length the base recipe
     /// does not read. Null when the request is one the base family can run.</summary>
     internal static string? BaseRequestRefusal(HartsyInference.Engine.Requests.VideoRequest request,
@@ -270,7 +274,7 @@ internal static class LongCatRecipeSupport
         if (request.ChainTotalFrames is not null)
             return "Long video on LongCat-Video is not wired yet; the request's chain length would be ignored.";
         if (request.VideoContinuation is not null && EngineKnobs.LongCatRefine.Value)
-            return "The 720p refinement (numerics.longcatRefine) runs on text-to-video and image-to-video, not on a continuation.";
+            return RefineContinuationRefusal;
         if (request.VideoContinuation is not null)
         {
             if (request.InitImage is not null)
@@ -429,10 +433,12 @@ internal static class LongCatRecipeSupport
                 try
                 {
                     // The report sums every adapter of the stack, so one that applied in part is caught with either.
-                    RequireFullyApplied(merged.Report, string.Join(" and ", new[]
-                    {
-                        attachCfgStep ? "cfg_step_lora.safetensors" : null, attachRefinement ? "refinement_lora.safetensors" : null,
-                    }.OfType<string>()));
+                    List<string> required = [];
+                    if (attachCfgStep)
+                        required.Add("cfg_step_lora.safetensors");
+                    if (attachRefinement)
+                        required.Add("refinement_lora.safetensors");
+                    RequireFullyApplied(merged.Report, string.Join(" and ", required));
                 }
                 catch
                 {

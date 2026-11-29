@@ -56,6 +56,9 @@ public sealed class LongCatVideoRecipePipeline : IVideoRecipePipeline
     internal VideoGenerationResult GenerateFrom(VideoRequest request, VideoEffectiveSettings settings, LongCatContinuation.Source? continuation,
         IProgress<StepPreview>? progress, CancellationToken cancel)
     {
+        // Planning reads the knob as it is now; this pipeline may have been built under another value.
+        if (continuation is not null && _parts.RefinementGate is not null)
+            throw new NotSupportedException(LongCatRecipeSupport.RefineContinuationRefusal);
         // The distilled build's cfg_step LoRA is live for the generation only, not for the refinement after it; the undistilled runs see the
         // base weights.
         using IDisposable? cfgStepScope = _distilled ? _parts.CfgStepGate?.Enable(1f) : null;
@@ -116,7 +119,7 @@ public sealed class LongCatVideoRecipePipeline : IVideoRecipePipeline
 
         byte[][] decoded = LongCatRecipeSupport.DecodeFrames(_backend, _parts.Decoder, latents, _parts.Channels, latentFrames, latentHeight, latentWidth);
         Logs.Info($"[LongCatVideoRecipePipeline] Decoded {decoded.Length} frames {width}x{height}.");
-        if (continuation is null && _parts.RefinementGate is not null)
+        if (_parts.RefinementGate is not null)
         {
             cfgStepScope?.Dispose();
             (byte[][] refined, int refinedWidth, int refinedHeight) = LongCatRefineStage.Run(_backend, _pipeline, _parts, decoded, width,
