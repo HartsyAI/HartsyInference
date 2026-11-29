@@ -212,7 +212,15 @@ public sealed partial class LongCatBlock : IStreamingBlock
             using Tensor ffn = Sub(backend, FeedForward(backend, normed3));
             probe?.Invoke($"{stage}.ffn", ffn);
             Tensor output = Residual(backend, LongCatOps.GatedResidual(backend, stream, ffn, modulation, 5 * dim, dim, inputs.FrameRowIndex));
-            probe?.Invoke($"{stage}.out", output);
+            try
+            {
+                probe?.Invoke($"{stage}.out", output);
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
             return output;
         }
         finally
@@ -232,11 +240,8 @@ public sealed partial class LongCatBlock : IStreamingBlock
     /// otherwise it is returned unchanged. The sum is disposed when it is rounded.</summary>
     private Tensor Residual(IBackend backend, Tensor sum)
     {
-        if (!_bf16Residual)
-            return sum;
-        Tensor rounded = LongCatOps.RoundToBf16(backend, sum);
-        sum.Dispose();
-        return rounded;
+        // RoundOwned releases the sum on every path: a throwing rounding no longer leaks it, as the old dispose-after-round did.
+        return LongCatOps.RoundOwned(backend, sum, _bf16Residual);
     }
 
     private int _qkvTileRows = DefaultTileRows;
@@ -509,29 +514,29 @@ public sealed partial class LongCatBlock : IStreamingBlock
             return CrossAttentionBf16(backend, queryInput, text);
         int heads = _config.NumHeads, headDim = _config.HeadDim, dim = _config.HiddenSize;
         int rows = (int)queryInput.Shape[0], textRows = (int)text.Shape[0];
-        Tensor q = new(new TensorShape(1, rows, heads, headDim), DType.F32);
-        Tensor k = new(new TensorShape(1, textRows, heads, headDim), DType.F32);
-        Tensor v = new(new TensorShape(1, textRows, heads, headDim), DType.F32);
+        Tensor q = LongCatOps.Fill(new TensorShape(1, rows, heads, headDim), DType.F32, o => backend.Linear(o, queryInput, _crossQ!, _crossQBias));
+        Tensor? k = null, v = null;
         try
         {
-            backend.Linear(q, queryInput, _crossQ!, _crossQBias);
             // kv_linear is one [2·dim, dim] weight: k is its first dim rows, v the next; windowed so a LoRA adjunct on it applies per part.
-            backend.LinearWeightRows(k, text, _crossKv!, _crossKvBias, 0, dim);
-            backend.LinearWeightRows(v, text, _crossKv!, _crossKvBias, dim, dim);
+            k = LongCatOps.Fill(new TensorShape(1, textRows, heads, headDim), DType.F32,
+                o => backend.LinearWeightRows(o, text, _crossKv!, _crossKvBias, 0, dim));
+            v = LongCatOps.Fill(new TensorShape(1, textRows, heads, headDim), DType.F32,
+                o => backend.LinearWeightRows(o, text, _crossKv!, _crossKvBias, dim, dim));
             // The query, key and value projections round to BF16, as the reference's nn.Linear outputs do.
             q = LongCatOps.RoundOwned(backend, q, _bf16Residual);
-            k = LongCatOps.RoundOwned(backend, k, _bf16Residual);
-            v = LongCatOps.RoundOwned(backend, v, _bf16Residual);
+            k = LongCatOps.RoundOwned(backend, k!, _bf16Residual);
+            v = LongCatOps.RoundOwned(backend, v!, _bf16Residual);
         }
         catch
         {
             q.Dispose();
-            k.Dispose();
-            v.Dispose();
+            k?.Dispose();
+            v?.Dispose();
             throw;
         }
         // Once its argument checks pass, Attend owns q, k and v and disposes them, even if it throws later; so it sits outside the catch above.
-        Tensor flat = LongCatOps.RoundOwned(backend, _crossAttention!.Attend(backend, q, k, v, new TensorShape(rows, dim), default), _bf16Residual);
+        Tensor flat = LongCatOps.RoundOwned(backend, _crossAttention!.Attend(backend, q, k!, v!, new TensorShape(rows, dim), default), _bf16Residual);
         using (flat)
         {
             return LongCatOps.Fill(new TensorShape(rows, dim), DType.F32, o => backend.Linear(o, flat, _crossProj!, _crossProjBias));
