@@ -215,7 +215,7 @@ public sealed class LongCatLoraTests : IDisposable
                         && offset == 0;
                     Assert.Equal(borrow, sameBytes);
                     Assert.Equal(!borrow, attached.OwnsMemory);
-                    // Its own tensor either way: the device copy belongs to the stack, not to the file.
+                    // Its own tensor either way, so a backend caches it apart from the file's.
                     Assert.NotSame(source, attached);
                 }
             }

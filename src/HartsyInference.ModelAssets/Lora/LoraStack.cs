@@ -591,7 +591,8 @@ public sealed class LoraStack : IDisposable
     {
         if (borrow && source.DType == DType.F32 && source.Shape.Rank == 2)
         {
-            // A view, not the source: its device copy is the stack's own, freed when the stack is disposed, and the file's bytes stay.
+            // A view, not the source: a backend caches it apart from the file's tensor, as it did the copy, and disposing the stack
+            // leaves the file's bytes alone.
             Tensor view = source.Reshape(source.Shape);
             _ownedMerged.Add(view);
             return view;
