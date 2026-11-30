@@ -100,15 +100,13 @@ internal sealed class LongCatAvatarAudioStep : IDisposable
         backend.Linear(modulation, activated, _adaW!, _adaB);
 
         // Audio cross-attention over the full stream after the affine video pre-norm; the conditioning rows come back as zeros.
-        Tensor preNormedRaw = new(x.Shape, DType.F32);
-        backend.LayerNorm(preNormedRaw, x, _preW!, _preB!, NormEps);
-        using Tensor preNormed = LongCatOps.RoundOwned(backend, preNormedRaw, roundSubLayer);
+        using Tensor preNormed = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(x.Shape, DType.F32, o => backend.LayerNorm(o, x, _preW!, _preB!, NormEps)), roundSubLayer);
         if (probeName.Length > 0) probe?.Invoke(probeName + "_norm", preNormed);
         using Tensor audioOut = _attention.Forward(backend, preNormed, audioTokens, frames, numCond, rotation);
-        Tensor noiseSlice = new(new TensorShape(noisyRows, _dim), DType.F32);
-        backend.SliceRows(noiseSlice, audioOut, condRows);
         // The attention output rounds before its probe and its modulate and gate, as the reference's audio_cross_attn does on the BF16 route.
-        using Tensor noiseOut = LongCatOps.RoundOwned(backend, noiseSlice, roundSubLayer);
+        using Tensor noiseOut = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(new TensorShape(noisyRows, _dim), DType.F32, o => backend.SliceRows(o, audioOut, condRows)), roundSubLayer);
         probe?.Invoke(probeName, noiseOut);
 
         // Output norm with shift and scale of the noisy frames (1 + scale, then + shift), then the gated residual on the noisy rows.
@@ -125,9 +123,7 @@ internal sealed class LongCatAvatarAudioStep : IDisposable
         {
             using Tensor conditioning = new(new TensorShape(condRows, _dim), DType.F32);
             backend.SliceRows(conditioning, x, 0);
-            Tensor joined = new(new TensorShape(frames * tokensPerFrame, _dim), DType.F32);
-            backend.Concat(joined, [conditioning, updated], 0);
-            return joined;
+            return LongCatOps.Fill(new TensorShape(frames * tokensPerFrame, _dim), DType.F32, o => backend.Concat(o, [conditioning, updated], 0));
         }
     }
 
