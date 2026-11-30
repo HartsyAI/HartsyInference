@@ -70,7 +70,8 @@ def main():
         return 1
 
     masks = result.get('masks') or []
-    write_json(os.path.join(args.out, 'response.json'), {'status': status, 'mask_count': len(masks)})
+    write_json(os.path.join(args.out, 'response.json'),
+               {'status': status, 'mask_count': len(masks), 'expected': len(classes)})
     for i, png_b64 in enumerate(masks):
         with open(os.path.join(args.out, f'mask_{i + 1:02d}.png'), 'wb') as f:
             f.write(base64.b64decode(png_b64))

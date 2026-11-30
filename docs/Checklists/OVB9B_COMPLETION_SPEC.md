@@ -82,7 +82,7 @@ These come from the completion bar in `finish-rules` and from the OVB audit, not
 
 Run on the branch head, `CUDA_VISIBLE_DEVICES=-1`, no weights, no network:
 
-- `python tools/ovb/test_ovb_harness.py`: **7 of 7 pass** (eval: perfect prediction scores 1.0 and absent classes give IoU None; one false pixel gives the hand-computed 5/6; wrong mask count fails. Blank rule: prompts list only visible classes; visible targets painted with absent classes blank passes; a blank visible target fails. API body: raw RGB base64, dimensions, prompt).
+- `python tools/ovb/test_ovb_harness.py`: **10 of 10 pass** (eval: perfect prediction scores 1.0 and absent classes give IoU None; one false pixel gives the hand-computed 5/6; wrong mask count fails. Blank rule: prompts list only visible classes; visible targets painted with absent classes blank passes; a blank visible target fails. API body: raw RGB base64, dimensions, prompt; `--only-present` skips a stem with no folder and a missing mask fails without it; an HTTP 400 is returned with its status and body).
 - `dotnet build tests/HartsyInference.API.Tests/HartsyInference.API.Tests.csproj --no-dependencies`: **failed** with CS0246 and CS0122 errors in `tests/HartsyInference.Engine.Tests` and `tests/HartsyInference.Diffusion.Tests` (referenced projects with stale outputs). Not a change in this PR.
 - `dotnet build tests/HartsyInference.API.Tests/HartsyInference.API.Tests.csproj` (with dependencies): **succeeded**, 0 warnings, 0 errors, about 60 s.
 - `dotnet test ... --no-build --filter "FullyQualifiedName~OvbVisionRouteTests"`: **8 of 8 pass** (the 501, no-class-names, too-many-classes and no-checkpoint theories, each for 4B and 9B).

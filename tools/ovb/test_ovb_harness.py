@@ -133,12 +133,21 @@ class BlankRuleTest(unittest.TestCase):
         self.assertIn('FAIL (blank on a visible target)', out)
 
     def test_only_present_skips_stems_without_a_folder(self):
-        # the prediction folder holds only this one image; without the flag the check would FAIL the others as missing
+        # two images in the sample, but only image 1 has a prediction folder
+        with open(os.path.join(self.data, 'sample40.json'), 'w') as f:
+            json.dump({'classes': CLASSES, 'image_ids': [1, 2], 'file_names': ['000000000001.jpg', '000000000002.jpg']}, f)
+        Image.fromarray(GT, mode='L').save(os.path.join(self.data, 'gt', '000000000002.png'))
         labels = np.where(GT == 0, 0, np.where(GT == 1, 1, 5))
         self.write(labels)
         proc = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'blank_rule.py'), 'check', self.data, self.pred,
                                '--only-present'], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn('000000000002', proc.stdout)
+        # without the flag the folderless image must fail as missing
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn('000000000002', out)
+        self.assertIn('FAIL (mask missing)', out)
         # the same folder with a second run folder for one class: that class must fail, not pick one of the two
         write_mask(os.path.join(self.pred, '000000000001', 'run2', 'frame_0001.png'), np.zeros((2, 2)))
         code, out = self.run_check()
