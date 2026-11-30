@@ -32,7 +32,7 @@ public sealed unsafe class MappedUploadStaging : IDisposable
     public long Capacity => _buffer.Length;
 
     /// <summary>Whether the tensor's bytes lie inside a memory-mapped file, directly or through a chain of borrowed views.</summary>
-    public static bool IsMappedView(Tensor tensor) => !tensor.OwnsMemory && FindMapping(tensor) is not null;
+    public static bool IsMappedView(Tensor tensor) => MappedTensorReads.IsMappedView(tensor);
 
     /// <summary>Copies the next chunk of <paramref name="source"/> into the staging buffer. The previous chunk must have
     /// been reported complete with <see cref="MarkCopyComplete"/>.</summary>
@@ -52,18 +52,9 @@ public sealed unsafe class MappedUploadStaging : IDisposable
 
         int count = (int)Math.Min(remaining, _chunkBytes);
         Grow(count);
-        if (TensorFileExtents.TryGet(source, out MmapHandle? owner, out long fileStart))
-        {
-            owner.ReadAt(fileStart + offset, _buffer.AsSpan(0, count));
-        }
-        else
-        {
-            byte* src = (byte*)source.DataPointer + offset;
-            AdviseWillNeed(source, src, count);
-            fixed (byte* dst = _buffer)
-                Buffer.MemoryCopy(src, dst, count, count);
-        }
-        host = Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_buffer));
+        fixed (byte* dst = _buffer)
+            MappedTensorReads.Read(source, offset, dst, count);
+        host =Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_buffer));
         _copyPending = true;
         return count;
     }
@@ -88,25 +79,5 @@ public sealed unsafe class MappedUploadStaging : IDisposable
         // Pinned on the object heap so the pointer StageChunk returns cannot move under the caller.
         long size = Math.Min(_chunkBytes, Math.Max(count, (long)_buffer.Length * 2));
         _buffer = GC.AllocateUninitializedArray<byte>((int)size, pinned: true);
-    }
-
-    private static void AdviseWillNeed(Tensor source, byte* src, int count)
-    {
-        MmapHandle? mapping = FindMapping(source);
-        if (mapping is null)
-            return;
-        long start = (long)(src - mapping.BasePointer);
-        if (start < 0 || start > mapping.ByteLength - count)
-            return;
-        mapping.Advise(start, count, MmapAdvice.WillNeed);
-    }
-
-    private static MmapHandle? FindMapping(Tensor tensor)
-    {
-        object? owner = tensor.KeepAliveOwner;
-        // A view roots its parent tensor, which roots the mapping, so follow the chain to the mapping itself.
-        for (int depth = 0; depth < 8 && owner is Tensor parent; depth++)
-            owner = parent.KeepAliveOwner;
-        return owner as MmapHandle;
     }
 }
