@@ -17,6 +17,7 @@ git preserves removed history.
 | Cross-cutting open work | [Checklists/ROADMAP.md](Checklists/ROADMAP.md) |
 | Comfy-Org repo rollout: pinned inventory, phases, target and current state per repo | [Checklists/COMFY_ORG_ROLLOUT.md](Checklists/COMFY_ORG_ROLLOUT.md) |
 | Real-weight numerical evidence | [Checklists/PARITY_VERIFICATION.md](Checklists/PARITY_VERIFICATION.md) |
+| Open Vision Banana 9B completion: the tasks, owners and pass rules; the GPU run list is in `tools/ovb/GPU_JOB.md` | [Checklists/OVB9B_COMPLETION_SPEC.md](Checklists/OVB9B_COMPLETION_SPEC.md) |
 | DeepSeek-V4.1-Flash rented-GPU runbook and frozen gates | [Checklists/DSV41_RENTAL_RUNBOOK.md](Checklists/DSV41_RENTAL_RUNBOOK.md) |
 | ERNIE-5.5-Flash-Base one-pod real-weight run: pod, volume, pinned download, checks, expected output | [Checklists/ERNIE55_POD_RUNBOOK.md](Checklists/ERNIE55_POD_RUNBOOK.md) |
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
