@@ -132,6 +132,57 @@ class BlankRuleTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('FAIL (blank on a visible target)', out)
 
+    def test_only_present_skips_stems_without_a_folder(self):
+        # the prediction folder holds only this one image; without the flag the check would FAIL the others as missing
+        labels = np.where(GT == 0, 0, np.where(GT == 1, 1, 5))
+        self.write(labels)
+        proc = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'blank_rule.py'), 'check', self.data, self.pred,
+                               '--only-present'], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        # the same folder with a second run folder for one class: that class must fail, not pick one of the two
+        write_mask(os.path.join(self.pred, '000000000001', 'run2', 'frame_0001.png'), np.zeros((2, 2)))
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL (more than one run folder)', out)
+
+    def test_without_the_flag_a_missing_image_fails(self):
+        os.makedirs(self.pred)
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL (mask missing)', out)
+
+
+class ApiPostTest(unittest.TestCase):
+    def test_an_http_error_is_returned_with_its_status_and_body(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                payload = b'{"error":"No checkpoint found for model"}'
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_address[1]}{api_segment.ROUTE}'
+            status, result, text = api_segment.post(url, {'model': 'x', 'request': {}})
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(status, 400)
+        self.assertIsNone(result)
+        self.assertIn('No checkpoint found', text)
+
 
 class ApiRequestTest(unittest.TestCase):
     def test_body_carries_the_photo_as_raw_rgb_and_the_class_list(self):

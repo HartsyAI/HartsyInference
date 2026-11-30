@@ -71,22 +71,24 @@ python -I tools/ovb/blank_rule.py present "$DATA" > "$DATA/present-classes.tsv"
 Only for classes with no rerun image yet (from `present-classes.tsv`, pick one image with GT pixels for each of car, bus, bicycle and dog). Keep the 5-class prompt. Stems chosen from the TSV; one line each.
 
 ```bash
+mkdir -p "$DATA/ovb-seg-9b-visible"
 for STEM in <STEM_FOR_CAR> <STEM_FOR_BUS> <STEM_FOR_BICYCLE> <STEM_FOR_DOG>; do
   nvidia-smi --query-gpu=memory.used --format=csv
   timeout 900 "$CLI" vision -m open-vision-banana-9b --mode segment -p "person,car,bus,bicycle,dog" \
     -o "$DATA/ovb-seg-9b-visible/$STEM" --set "paths.modelsRoot=$MODELS" --set paths.sideModelAutofetch=false \
     "$DATA/images_png/$STEM.png" < /dev/null > "$DATA/ovb-seg-9b-visible/$STEM.log" 2>&1; echo "$STEM rc=$?"
 done
-python -I tools/ovb/blank_rule.py check "$DATA" "$DATA/ovb-seg-9b-visible"
+python -I tools/ovb/blank_rule.py check "$DATA" "$DATA/ovb-seg-9b-visible" --only-present
 ```
 
-- **Pass:** every rerun image has rc 0. `blank_rule.py check` shows **no FAIL**: each class with GT pixels is painted, and each class without GT pixels is blank. The `check` only reads the stems in `$DATA/ovb-seg-9b-visible`, so the folder must hold just these images.
+- **Pass:** every rerun image has rc 0. `blank_rule.py check` shows **no FAIL**: each class with GT pixels is painted, and each class without GT pixels is blank. `--only-present` checks only the stems that have a folder in `$DATA/ovb-seg-9b-visible`, so the rerun folder does not need all 40 images.
 
 ## Run G4: determinism (task c)
 
 Same image twice, same command, two folders. Image: `000000032887.png` (the first image of sample40). Budget 1 h.
 
 ```bash
+mkdir -p "$DATA/determinism"
 for RUN in a b; do
   "$CLI" vision -m open-vision-banana-9b --mode segment -p "person,car,bus,bicycle,dog" \
     -o "$DATA/determinism/$RUN" --set "paths.modelsRoot=$MODELS" --set paths.sideModelAutofetch=false \
@@ -95,7 +97,7 @@ done
 ( cd "$DATA/determinism" && sha256sum a/*/*.png b/*/*.png ) > "$DATA/determinism/sha256.txt"
 ```
 
-- **Pass:** each `a/` file's sha256 equals its `b/` file's sha256, for every mask and the painted image. If not: report the max absolute pixel difference per file and the `mIoU` of each run against GT. The tolerance decision goes to the manager; do not pick one.
+- **Pass:** each `a/` file's sha256 equals its `b/` file's sha256, for every `frame_NNNN.png`. The CLI's mask branch writes only the frame files; there is no painted image on this path. If not: report the max absolute pixel difference per file and the `mIoU` of each run against GT. The tolerance decision goes to the manager; do not pick one.
 
 ## Run G5: a second image, all three modes (task d)
 
@@ -103,6 +105,7 @@ The manager picks the image: a COCO val2017 photo not in sample40 that has a per
 
 ```bash
 SECOND="<PATH_TO_SECOND_IMAGE_PNG>"   # TO FILL
+mkdir -p "$DATA/second"
 for MODE in segment depth normal; do
   P=""; [ "$MODE" = segment ] && P="-p person,car,bus,bicycle,dog"
   "$CLI" vision -m open-vision-banana-9b --mode "$MODE" $P -o "$DATA/second/$MODE" \
@@ -127,7 +130,8 @@ python -I tools/ovb/api_segment.py --url "$SERVER" --image "$DATA/images_png/000
 ```
 
 - Optional dry run first (no server needed): `python -I tools/ovb/api_segment.py --url http://unused --image <png> --classes "person,car" --out <dir> --dry-run` writes `request.json` only.
-- **Pass:** the response status is 200; `mask_01.png` … `mask_05.png` exist (one per class, in class order); each decodes to the same pixels as `$DATA/determinism/a/*/frame_000N.png` from G4 (compare decoded arrays, not the file bytes, because the API and CLI encoders may differ). Record the engine commit that served the request.
+- On a failure `response.json` holds the status and the body, and the script exits 1. Record both.
+- **Pass:** the response status is 200; `mask_01.png` … `mask_05.png` exist (one per class, in class order); `painted.png` is written when the server returns the picture; each decodes to the same pixels as `$DATA/determinism/a/*/frame_000N.png` from G4 (compare decoded arrays, not the file bytes, because the API and CLI encoders may differ). Record the engine commit that served the request.
 - Refusals are already covered by CPU tests in this PR and need no GPU.
 
 ## Return to the manager

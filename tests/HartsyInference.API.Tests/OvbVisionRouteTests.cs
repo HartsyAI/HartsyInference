@@ -90,7 +90,7 @@ public sealed class OvbVisionRouteTests : IAsyncLifetime
             new { model, request = new { image = Image(), mode = "Segment", prompt } });
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Contains("classes", await response.Content.ReadAsStringAsync());
+        Assert.Contains("Name between 1 and", await response.Content.ReadAsStringAsync());
     }
 
     [Theory]

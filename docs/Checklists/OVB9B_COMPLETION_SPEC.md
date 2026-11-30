@@ -31,13 +31,13 @@ Owner key: **GPU** = the GPU test session (needs the user's typed yes in its own
 
 - **Owner:** rule decided here (this PR). Run: GPU.
 - **Inputs:** the 9B fixed-prompt run on the 40 images (task b's run, same folder); the GT; `tools/ovb/blank_rule.py`.
-- **Steps:** (1) `blank_rule.py check` on the 9B fixed-prompt run gives R1/R2 verdicts for all 40 images, including the blank frames 0002 to 0005; (2) for each class with no image yet showing it, pick an image with GT pixels for it (`blank_rule.py present`) and rerun with the 5-class prompt; (3) `blank_rule.py check` on the rerun folder.
+- **Steps:** (1) `blank_rule.py check` on the 9B fixed-prompt run gives R1/R2 verdicts for all 40 images, including the blank frames 0002 to 0005; (2) for each class with no image yet showing it, pick an image with GT pixels for it (`blank_rule.py present`) and rerun with the 5-class prompt; (3) `blank_rule.py check --only-present` on the rerun folder.
 - **Pass:** every class has at least one rerun image with GT pixels, and that image passes R2 for that class. No class with no GT pixels is painted (R1) in any image. Each blank frame from the 9B run has a recorded verdict (correct under R1, or a failure). Any FAIL is reported with its numbers, not fixed in the docs.
 
 ### b. 9B COCO segmentation on the 4B protocol
 
 - **Owner:** harness change in **this PR** (done, CPU-tested). Runs: GPU, both the 4B control and the 9B.
-- **Inputs:** `sample40.json`, `gt/`, `images_png/` (all **missing on this PC**, to be located on the GPU server or the 3060 PC: the 4B run used the layout in `tools/ovb/run_segment_sample.sh`). Harness: `tools/ovb/eval_coco_sample.py DATA PRED_DIR OUT_JSON` (same metric code, only the paths are arguments) and `tools/ovb/run_segment_sample.sh` (`OVB_MODEL`, `OVB_OUT`, `OVB_LOG`, `OVB_PROMPT`, defaults unchanged for the 4B).
+- **Inputs:** `sample40.json`, `gt/`, `images_png/` (all **missing on this PC**, to be located on the GPU server or the 3060 PC: the 4B run used the layout in `tools/ovb/run_segment_sample.sh`). Harness: `tools/ovb/eval_coco_sample.py DATA PRED_DIR OUT_JSON` (same metric code, only the paths are arguments) and `tools/ovb/run_segment_sample.sh` (overridable: `OVB_ROOT`, `OVB_CLI`, `OVB_MODELS`, `OVB_MODEL`, `OVB_OUT`, `OVB_LOG`; defaults are the 4B run; the prompt is fixed).
 - **Protocol:** fixed prompt `person,car,bus,bicycle,dog` on every image, one legend, 28 steps, CFG 3.5, seed 0, as the 4B run.
 - **Gate:** the 4B control is rerun on the same commit. It must reproduce **0.779** (`mIoU_5_objects`, three decimals). If it does not, stop: the GT or the harness differs, and the 9B number cannot be compared.
 - **Pass:** a table with the 4B and 9B values **side by side**: `mIoU_5_objects`, `mIoU_6_with_background`, `pixel_accuracy`, per-class IoU, the engine commit and the harness commit. No threshold is set here. The manager decides what gap counts as a regression.
@@ -46,7 +46,7 @@ Owner key: **GPU** = the GPU test session (needs the user's typed yes in its own
 
 - **Owner:** GPU.
 - **Inputs:** one image from sample40 (`000000032887.jpg`), the 9B, the same command run twice into two folders on the same engine commit.
-- **Pass:** every output file (the mask PNGs, the painted image, `frames.json` if written) is **byte-identical** (sha256 equal) between the two runs. If not, the report gives the max pixel difference per file and the `mIoU` of each run. **The tolerance is the manager's decision**; none is set here.
+- **Pass:** every `frame_NNNN.png` has an equal sha256 between the two runs (the CLI's mask branch writes only these files; no painted image is written on this path). If not, the report gives the max pixel difference per file and the `mIoU` of each run. **The tolerance is the manager's decision**; none is set here.
 
 ### d. A second image
 
@@ -92,4 +92,4 @@ Run on the branch head, `CUDA_VISIBLE_DEVICES=-1`, no weights, no network:
 
 - The 9B result and the determinism result cannot be produced here. Nothing in this PR is a GPU result.
 - The C# success path is not tested on CPU; only refusals are.
-- `run_segment_sample.sh` still hardcodes the 3060 PC paths; only its model, output, log and prompt are overridable.
+- `run_segment_sample.sh` still hardcodes the 3060 PC paths; only its root, CLI, models root, model, output and log are overridable; the prompt is fixed at the 5-class list.
