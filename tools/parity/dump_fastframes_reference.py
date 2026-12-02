@@ -120,9 +120,11 @@ def randomize(module, torch, seed: int, scale: float = 0.5):
 
 
 def save(tensors: dict, path: Path):
-    from safetensors.torch import save_file
+    # Written through numpy: the torch path of safetensors resolves dtype names through the fp32 alias and failed on every tensor
+    # in the reference run, while a numpy float32 array is written with the right width.
+    from safetensors.numpy import save_file
 
-    save_file({k: v.detach().contiguous().cpu().float() for k, v in tensors.items()}, str(path))
+    save_file({k: v.detach().contiguous().cpu().float().numpy() for k, v in tensors.items()}, str(path))
 
 
 def place_dit(dit, device: str, offload: bool, log=print):
