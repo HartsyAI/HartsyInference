@@ -95,7 +95,8 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--ref", required=True)
     p.add_argument("--floor", default=None, help="the fp32 floor dump (--inputs-from <ref> --dtype fp32, and --text-floor)")
-    p.add_argument("--vae", required=True, help="FLUX.2 VAE safetensors with bn.running_mean / bn.running_var")
+    p.add_argument("--vae", required=True, help="the ENGINE's FLUX.2 VAE file: its BatchNorm stats (F32) undo its own per-step un-normalize "
+                   "exactly; the diffusers repo stores them in bf16, 0.36%% apart")
     p.add_argument("--release", required=True, help="OpenVisionBanana checkout @ d457d3f")
     p.add_argument("--legend", required=True, help="segment_legend.json the engine wrote with the prompts")
     args = p.parse_args()

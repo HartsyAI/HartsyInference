@@ -12,12 +12,14 @@ README quickstart). Three pieces, run in this order:
 
 ## Environment
 
-A venv with torch and torchvision pinned together and diffusers 0.43.0 (the version the tiny parity used). The 3060 run used
-torch 2.15.0+cu132, torchvision 0.29.2+cu132, diffusers 0.43.0, transformers 5.25.0, accelerate 1.16.0, safetensors 0.8.0:
+The reference venv uses the release's own pins (OpenVisionBanana `requirements.txt` @ d457d3f): torch 2.11.0+cu128,
+torchvision 0.26.0+cu128, diffusers 0.39.0, transformers 4.57.6, accelerate 1.14.0, tokenizers 0.22.2, safetensors 0.8.0. A second
+venv with torch 2.15.0+cu132, torchvision 0.29.2+cu132, diffusers 0.43.0 and transformers 5.25.0 gives bit-identical fp32 text
+features and ran 16% faster per step on the 3060; time both and compare the engine with the faster one.
 
 ```bash
-python -m venv $VENV && $VENV/bin/python -m pip install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --index-url https://download.pytorch.org/whl/cu132
-$VENV/bin/python -m pip install diffusers==0.43.0 transformers==5.25.0 accelerate==1.16.0 safetensors numpy pillow
+python -m venv $VENV && $VENV/bin/python -m pip install torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+$VENV/bin/python -m pip install diffusers==0.39.0 transformers==4.57.6 accelerate==1.14.0 tokenizers==0.22.2 safetensors==0.8.0 numpy pillow
 ```
 
 The release checkout (for its decoders): `git clone https://github.com/OpenVisionBanana/OpenVisionBanana $OVB_SRC && git -C $OVB_SRC checkout d457d3f7fe3a871d757956167ed552a1b4762ad8`.
@@ -26,7 +28,8 @@ The release checkout (for its decoders): `git clone https://github.com/OpenVisio
 
 Base components from `black-forest-labs/FLUX.2-klein-base-4B` @ `a3b4f4849157f664bdbc776fd7453c2783562f4d` (ungated): every
 file except `transformer/diffusion_pytorch_model.safetensors` and the BFL single file. diffusers needs model offload here: the
-bf16 text encoder (8.0 GB) and DiT (7.75 GB) do not fit together.
+bf16 text encoder (8.0 GB) and DiT (7.75 GB) do not fit together (`--offload none` only runs by spilling into Windows shared
+memory: three steps did not finish in 10 minutes).
 
 ```bash
 ROOT=/data/ovb-parity; PROMPTS=$ROOT/prompts; IMG=/data/coco2017/jpg/000000032887.jpg
@@ -49,10 +52,11 @@ $VENV/bin/python -u tests/python-reference/dump_ovb_reference.py --base $BASE --
 $VENV/bin/python -u tests/python-reference/dump_ovb_reference.py --base $BASE --text-floor $TASKS --out $ROOT/fp32   # CPU, ~16 GB RAM
 # 5. Score.
 $VENV/bin/python tests/python-reference/compare_ovb_reference.py --ref $ROOT/bf16 --floor $ROOT/fp32 \
-  --legend $PROMPTS/segment_legend.json --vae $BASE/vae/diffusion_pytorch_model.safetensors --release $OVB_SRC
+  --legend $PROMPTS/segment_legend.json --vae $MODELS_ROOT/VAE/Flux/flux2-vae.safetensors --release $OVB_SRC
 ```
 
-`$MODELS_ROOT` holds the engine's side models (`text_encoders/qwen_3_4b.safetensors`, `VAE/Flux/flux2-vae.safetensors`); the
+`--vae` is the engine's VAE file, not the diffusers one: the scorer undoes the engine's per-step un-normalize with its own
+BatchNorm stats (F32 there, bf16 in the diffusers repo, up to 0.36% apart). `$MODELS_ROOT` holds the engine's side models (`text_encoders/qwen_3_4b.safetensors`, `VAE/Flux/flux2-vae.safetensors`); the
 test turns side-model downloads off. Run an `nvidia-smi` sampler beside step 3 for the engine's whole-card peak; the dumper
 records diffusers' own (nvidia-smi and torch).
 
@@ -85,7 +89,7 @@ OVB_PARITY_REF=$ROOT/bf16/index.json OVB_PARITY_MODELS_ROOT=$MODELS_ROOT OVB_PAR
 $VENV/bin/python -u tests/python-reference/dump_ovb_reference.py --base $BASE --transformer $DIT --image $IMG $TASKS \
   --out $ROOT/fp32 --dtype fp32 --offload group --inputs-from $ROOT/bf16
 $VENV/bin/python tests/python-reference/compare_ovb_reference.py --ref $ROOT/bf16 --floor $ROOT/fp32 \
-  --legend $PROMPTS/segment_legend.json --vae $BASE/vae/diffusion_pytorch_model.safetensors --release $OVB_SRC
+  --legend $PROMPTS/segment_legend.json --vae $MODELS_ROOT/VAE/Flux/flux2-vae.safetensors --release $OVB_SRC
 ```
 
 ## Reading the numbers
