@@ -183,7 +183,228 @@ public sealed unsafe class Flux2LoraMapperTests : IDisposable
             Assert.Same(untouched[key], weights[key]);
     }
 
+    /// <summary>A BFL or kohya LoKr / LoHa file with no FLUX.2-only module name is recognized by its factor shapes (LoKr: the
+    /// products of the two factors' rows and columns; LoHa: the first factor's rows and columns). Its unfused modules merge onto
+    /// their FLUX.2 names (where the FLUX.1 reading named <c>mlp.2</c>, <c>linear2</c> and <c>time_in</c> otherwise), and the
+    /// adapter on a fused weight, which a Kronecker or Hadamard factor cannot be cut for, is reported in SkippedMissing.</summary>
+    [Theory]
+    [InlineData(Spelling.ComfyBfl, "lokr")]
+    [InlineData(Spelling.Kohya, "lokr")]
+    [InlineData(Spelling.ComfyBfl, "loha")]
+    [InlineData(Spelling.Kohya, "loha")]
+    public void ALyCorisBflFileIsRecognizedByItsFactorShapes(Spelling spelling, string kind)
+    {
+        Dictionary<string, Tensor> fused = FusedCheckpoint(spelling);
+        (string Module, bool Fused)[] modules = kind == "lokr"
+            ? [("double_blocks.0.img_mlp.2", false), ("time_in.in_layer", false), ("single_blocks.1.linear1", true)]
+            : [("single_blocks.0.linear2", false), ("double_blocks.0.txt_mlp.2", false), ("double_blocks.0.img_attn.qkv", true)];
+        Dictionary<string, Tensor> tensors = [];
+        List<(string Key, float[] Delta)> expected = [];
+        foreach ((string module, bool isFused) in modules)
+        {
+            Tensor weight = fused[module + ".weight"];
+            string root = Root(spelling, module);
+            float[] delta = kind == "lokr" ? AddLokr(tensors, root, weight.Shape) : AddLoha(tensors, root, weight.Shape);
+            if (!isFused)
+                expected.Add((module + ".weight", delta));
+        }
+        string path = Path.Combine(_dir, $"{spelling}_{kind}.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+
+        using LoraFile file = LoraFile.Load(path);
+        Assert.Equal(LoraFormat.Flux2, file.Format);
+        Dictionary<string, Tensor> merged = IrisZTestData.Converted(zeroModality: true);
+        using MergedLoraStack? stack = Merge(path, merged);
+
+        Assert.Equal(2, stack!.Report.Applied);
+        Assert.Equal(1, stack.Report.SkippedMissing);
+        AssertEqualWeights(ConvertedWithAdded(fused, expected), merged);
+    }
+
+    /// <summary>Full-weight diffs are cut by the same rows as the low-rank adapters (<c>linear1</c> / <c>to_qkv_mlp_proj</c> into
+    /// five, <c>mlp.0</c> / <c>linear_in</c> and <c>qkv</c> by their splits, BFL's final adaLN half-swapped) and a norm diff lands on
+    /// its converted name; the result equals the converter's split of the fused checkpoint plus <c>strength · diff</c>.</summary>
+    [Theory]
+    [InlineData(Spelling.ComfyBfl)]
+    [InlineData(Spelling.Kohya)]
+    [InlineData(Spelling.Diffusers)]
+    public void FullWeightDiffsAreCutByTheConvertersRows(Spelling spelling)
+    {
+        Dictionary<string, Tensor> fused = FusedCheckpoint(spelling);
+        string[] diffKeys = spelling == Spelling.Diffusers
+            ?
+            [
+                "single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight", "transformer_blocks.0.ff.linear_in.weight",
+                "transformer_blocks.0.attn.add_k_proj.weight", "norm_out.linear.weight", "transformer_blocks.0.attn.norm_added_q.weight",
+            ]
+            :
+            [
+                "single_blocks.0.linear1.weight", "double_blocks.0.img_mlp.0.weight", "double_blocks.0.txt_attn.qkv.weight",
+                "final_layer.adaLN_modulation.1.weight", "single_blocks.1.norm.query_norm.scale",
+            ];
+        Dictionary<string, Tensor> tensors = [];
+        List<(string Key, float[] Delta)> expected = [];
+        // A low-rank pair on a stream modulation, so that the file reads as FLUX.2 by name.
+        string modulation = spelling == Spelling.Diffusers ? "double_stream_modulation_img.linear" : "double_stream_modulation_img.lin";
+        expected.Add((modulation + ".weight", AddStandard(tensors, spelling, modulation, fused[modulation + ".weight"].Shape)));
+        foreach (string key in diffKeys)
+        {
+            Tensor diff = RandomTensor(fused[key].Shape);
+            tensors[Root(spelling, key[..key.LastIndexOf('.')]) + ".diff"] = diff;
+            expected.Add((key, Read(diff).Select(v => v * Strength).ToArray()));
+        }
+        string path = Path.Combine(_dir, $"{spelling}_diffs.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+
+        using LoraFile file = LoraFile.Load(path);
+        Assert.Equal(LoraFormat.Flux2, file.Format);
+        Dictionary<string, Tensor> merged = IrisZTestData.Converted(zeroModality: true);
+        using MergedLoraStack? stack = Merge(path, merged);
+
+        Assert.Equal(0, stack!.Report.SkippedMissing + stack.Report.SkippedShape);
+        // The modulation pair, then linear1 / to_qkv_mlp_proj (5), mlp.0 / linear_in (2), BFL qkv (3) or add_k_proj (1), adaLN, norm.
+        Assert.Equal(spelling == Spelling.Diffusers ? 11 : 13, stack.Report.Applied);
+        AssertEqualWeights(ConvertedWithAdded(fused, expected), merged);
+    }
+
+    /// <summary>A diff that cannot be cut (a bias diff on a single block's fused projection, whose q/k/v width a bias does not carry;
+    /// a <c>mlp.0</c> diff with odd rows) or whose split target the checkpoint lacks (Klein has no biases) is counted in
+    /// SkippedMissing under <c>allow</c>, and <c>lora.partialApplication=refuse</c> rejects the file before any weight is written.</summary>
+    [Theory]
+    [InlineData("allow")]
+    [InlineData("refuse")]
+    public void DiffsThatCannotLandAreCountedAndRefusedUnderRefuse(string policy)
+    {
+        Dictionary<string, Tensor> tensors = [];
+        AddPair(tensors, "diffusion_model.double_stream_modulation_img.lin", ".lora_A.weight", ".lora_B.weight", 6 * Hidden, Hidden);
+        tensors["diffusion_model.single_blocks.0.linear1.diff_b"] = RandomTensor(new TensorShape(3 * Hidden + 2 * Mlp));
+        tensors["diffusion_model.double_blocks.0.img_mlp.0.diff"] = RandomTensor(new TensorShape(2 * Mlp + 1, Hidden));
+        tensors["diffusion_model.double_blocks.0.txt_attn.qkv.diff_b"] = RandomTensor(new TensorShape(3 * Hidden));
+        string path = Path.Combine(_dir, $"uncut_diffs_{policy}.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+        Dictionary<string, Tensor> weights = IrisZTestData.Converted(zeroModality: true);
+        Dictionary<string, Tensor> untouched = new(weights);
+        using IDisposable knob = KnobProfile.Create("flux2-lora-partial").With(EngineKnobs.LoraPartialApplication, policy).Push();
+
+        if (policy == "refuse")
+        {
+            Assert.Throws<NotSupportedException>(() => Merge(path, weights));
+            foreach (KeyValuePair<string, Tensor> kv in untouched) Assert.Same(kv.Value, weights[kv.Key]);
+            return;
+        }
+        using MergedLoraStack? stack = Merge(path, weights);
+        Assert.Equal(1, stack!.Report.Applied);
+        Assert.Equal(1 + 1 + 3, stack.Report.SkippedMissing);
+    }
+
+    /// <summary>An incomplete group on a fused weight (an up matrix without its down) is skipped by the shared missing-matrix rule,
+    /// not called a non-low-rank adapter, and the rest still merges.</summary>
+    [Fact]
+    public void AnIncompleteFusedGroupIsSkippedAndTheRestMerges()
+    {
+        Dictionary<string, Tensor> tensors = [];
+        AddPair(tensors, "transformer.transformer_blocks.0.ff.linear_out", ".lora_A.weight", ".lora_B.weight", Hidden, Mlp);
+        tensors["transformer.transformer_blocks.0.ff.linear_in.lora_B.weight"] = RandomMatrix(2 * Mlp, 2);
+        string path = Path.Combine(_dir, "incomplete.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+
+        using LoraFile file = LoraFile.Load(path);
+
+        LoraLayer layer = Assert.Single(file.Layers);
+        Assert.Equal("transformer_blocks.0.ff.linear_out.weight", layer.TargetKey);
+    }
+
     // ---- the fused checkpoints, the adapters and the independent merge --------------------------------------------------------
+
+    /// <summary>A module's root in <paramref name="spelling"/>'s wrapper.</summary>
+    private static string Root(Spelling spelling, string module) => spelling switch
+    {
+        Spelling.Diffusers => "transformer." + module,
+        Spelling.ComfyBfl => "diffusion_model." + module,
+        Spelling.BareBfl => module,
+        _ => "lora_unet_" + module.Replace('.', '_'),
+    };
+
+    /// <summary>A low-rank pair at alpha = rank, returning its <c>strength · B·A</c>.</summary>
+    private float[] AddStandard(Dictionary<string, Tensor> tensors, Spelling spelling, string module, TensorShape shape)
+    {
+        const int rank = 2;
+        Tensor down = RandomMatrix(rank, (int)shape[1]), up = RandomMatrix((int)shape[0], rank);
+        tensors[Root(spelling, module) + ".lora_down.weight"] = down;
+        tensors[Root(spelling, module) + ".lora_up.weight"] = up;
+        float[] a = Read(down), b = Read(up);
+        return Product(b, a, (int)shape[0], rank, (int)shape[1], (o, i, s) => (float)(Strength * s));
+    }
+
+    /// <summary>A LoKr with both factors whole (scale 1): <c>ΔW = W1 ⊗ W2</c> with a 4×4 left factor. Returns <c>strength · ΔW</c>.</summary>
+    private float[] AddLokr(Dictionary<string, Tensor> tensors, string root, TensorShape shape)
+    {
+        int outF = (int)shape[0], inF = (int)shape[1], r2 = outF / 4, c2 = inF / 4;
+        Tensor w1 = RandomMatrix(4, 4), w2 = RandomMatrix(r2, c2);
+        tensors[root + ".lokr_w1"] = w1;
+        tensors[root + ".lokr_w2"] = w2;
+        float[] left = Read(w1), right = Read(w2);
+        float[] delta = new float[outF * inF];
+        for (int o = 0; o < outF; o++)
+        {
+            for (int i = 0; i < inF; i++)
+                delta[o * inF + i] = (float)(Strength * (double)left[o / r2 * 4 + i / c2] * right[o % r2 * c2 + i % c2]);
+        }
+        return delta;
+    }
+
+    /// <summary>A LoHa at alpha = rank (scale 1): <c>ΔW = (W1a·W1b) ⊙ (W2a·W2b)</c>. Returns <c>strength · ΔW</c>.</summary>
+    private float[] AddLoha(Dictionary<string, Tensor> tensors, string root, TensorShape shape)
+    {
+        const int rank = 2;
+        int outF = (int)shape[0], inF = (int)shape[1];
+        Tensor w1a = RandomMatrix(outF, rank), w1b = RandomMatrix(rank, inF), w2a = RandomMatrix(outF, rank), w2b = RandomMatrix(rank, inF);
+        tensors[root + ".hada_w1_a"] = w1a;
+        tensors[root + ".hada_w1_b"] = w1b;
+        tensors[root + ".hada_w2_a"] = w2a;
+        tensors[root + ".hada_w2_b"] = w2b;
+        float[] first = Product(Read(w1a), Read(w1b), outF, rank, inF, (o, i, s) => (float)s);
+        float[] second = Product(Read(w2a), Read(w2b), outF, rank, inF, (o, i, s) => (float)s);
+        return [.. first.Zip(second, (x, y) => (float)(Strength * (double)x * y))];
+    }
+
+    /// <summary><c>left [rows, rank] · right [rank, cols]</c> in double, each element passed through <paramref name="finish"/>.</summary>
+    private static float[] Product(float[] left, float[] right, int rows, int rank, int cols, Func<int, int, double, float> finish)
+    {
+        float[] result = new float[rows * cols];
+        for (int o = 0; o < rows; o++)
+        {
+            for (int i = 0; i < cols; i++)
+            {
+                double sum = 0;
+                for (int r = 0; r < rank; r++) sum += left[o * rank + r] * (double)right[r * cols + i];
+                result[o * cols + i] = finish(o, i, sum);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>The fused checkpoint with each dense delta added to its fused weight, then converted.</summary>
+    private Dictionary<string, Tensor> ConvertedWithAdded(Dictionary<string, Tensor> fused, List<(string Key, float[] Delta)> deltas)
+    {
+        Dictionary<string, Tensor> merged = new(fused, StringComparer.Ordinal);
+        foreach ((string key, float[] delta) in deltas)
+        {
+            float[] values = Read(merged[key]);
+            for (int i = 0; i < values.Length; i++) values[i] += delta[i];
+            merged[key] = FromFloats(fused[key].Shape, values);
+        }
+        return new Flux2CheckpointConverter(Hidden, Mlp).ConvertTransformer(merged);
+    }
+
+    private Tensor RandomTensor(TensorShape shape)
+    {
+        Tensor tensor = new(shape, DType.F32);
+        _owned.Add(tensor);
+        Span<float> values = tensor.AsSpan<float>();
+        for (int i = 0; i < values.Length; i++) values[i] = (float)(_rng.NextDouble() * 0.2 - 0.1);
+        return tensor;
+    }
 
     /// <summary>The checkpoint an adapter of <paramref name="spelling"/> was trained on: BFL names for the BFL and kohya spellings, and for
     /// the diffusers one the converted names with the two weights diffusers keeps fused (<c>ff*.linear_in</c>, <c>attn.to_qkv_mlp_proj</c>)
