@@ -12,6 +12,10 @@ public sealed record ModelAsset
     /// <summary>Path of the file within the repo, e.g. "diffusion_models/krea2_turbo_fp8_scaled.safetensors".</summary>
     public required string RepoPath { get; init; }
 
+    /// <summary>Commit of <see cref="Repo"/> the file is fetched at, so a later push to the repository cannot change or remove it.
+    /// Null fetches the default branch.</summary>
+    public string? Revision { get; init; }
+
     /// <summary>Destination folder relative to the models root, e.g. "Stable-Diffusion/Krea2" or "VAE/QwenImage".</summary>
     public required string TargetSubdir { get; init; }
 

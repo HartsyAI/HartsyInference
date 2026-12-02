@@ -20,7 +20,7 @@ using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>Flux.2 recipe (BFL; Klein 4B / Klein 9B / Dev). Variant comes from <see cref="Flux2Variants"/>, which reads the transformer's hidden size (3072 → Klein 4B, 4096 → Klein 9B, 6144 → Dev). Lifted from the SwarmUI backend's <c>Flux2Loader</c>: the checkpoint is the transformer; the matching text encoder — Qwen3-4B (<see cref="SideModels.Qwen3_4B"/>), Qwen3-8B (<see cref="SideModels.Qwen3_8B_Fp4Mixed"/>), or Mistral-Small-3 (<see cref="SideModels.MistralSmallFlux2"/>) — and the Flux.2 VAE (<see cref="SideModels.Flux2Vae"/>, 32-channel latent + BatchNorm stats) resolve as side models. Constructs and drives through <see cref="Flux2RecipePipeline"/>.</summary>
+/// <summary>Flux.2 recipe (BFL; Klein 4B / Klein 9B / Dev). Variant comes from <see cref="Flux2Variants"/>, which reads the transformer's hidden size (3072 → Klein 4B, 4096 → Klein 9B, 6144 → Dev). Lifted from the SwarmUI backend's <c>Flux2Loader</c>: the checkpoint is the transformer; the matching text encoder — Qwen3-4B (<see cref="SideModels.Qwen3_4B"/>), Qwen3-8B (<see cref="SideModels.Qwen3_8B"/>), or Mistral-Small-3 (<see cref="SideModels.MistralSmallFlux2"/>) — and the Flux.2 VAE (<see cref="SideModels.Flux2Vae"/>, 32-channel latent + BatchNorm stats) resolve as side models. Constructs and drives through <see cref="Flux2RecipePipeline"/>.</summary>
 public sealed class Flux2Recipe : IArchitectureRecipe
 {
     /// <summary>Refuses the CFG-parallel, DiT-shard and context-parallel placements before the memory report (see IArchitectureRecipe).</summary>
@@ -212,15 +212,21 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             transformer.LoadWeights(converted);
             converted.Clear();
 
-            // Resolve + load the variant's text encoder. Opened through the container so the nvfp4 groups land where
-            // the backend can use them — packed on a card that multiplies them natively, at fp8 elsewhere (Klein 9B's
-            // encoder is 173 nvfp4 groups plus 76 fp8; the F16 expansion costs ~3 GB more for no accuracy the fp8
-            // GEMM path does not already give). The container also OWNS what it allocates, which the raw loader route
+            // Resolve + load the variant's text encoder. Opened through the container so any nvfp4 groups land where
+            // the backend can use them — packed on a card that multiplies them natively, at fp8 elsewhere (the
+            // fp4-mixed Qwen3-8B is 173 nvfp4 groups plus 76 fp8; the F16 expansion costs ~3 GB more for no accuracy the
+            // fp8 GEMM path does not already give). The container also OWNS what it allocates, which the raw loader route
             // did not: LlamaStyleEncoder.Dispose never frees projection tensors, so every dequantized weight leaked.
-            (LlamaStyleEncoderConfig encoderConfig, ModelAsset encoderAsset, string encoderLabel) = ResolveTextEncoderForVariant(config);
-            string encoderPath = ModelDownloader.EnsureSideModelAsync(encoderAsset, onProgress: null, context.Cancel).GetAwaiter().GetResult();
-            CheckpointSource encoderSource = CheckpointSource.Open(
-                encoderPath, CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
+            (LlamaStyleEncoderConfig encoderConfig, SideModelSet encoderFiles, SideModelChoice? encoderChoice) = TextEncoderFor(config, variant);
+            // A side model with a second build uses that build when it alone is on disk, rather than fetch the default unasked.
+            IReadOnlyList<string> encoderPaths = encoderChoice is null
+                ? ModelDownloader.EnsureSideModelSetAsync(encoderFiles, onProgress: null, context.Cancel).GetAwaiter().GetResult()
+                : ModelDownloader.EnsureSideModelSetAsync(encoderChoice, onProgress: null, context.Cancel).GetAwaiter().GetResult().Paths;
+            Logs.Info($"[Flux2Recipe] Text encoder: {Path.GetFileName(encoderPaths[0])}"
+                + (encoderPaths.Count > 1 ? $" and {encoderPaths.Count - 1} more shard(s)." : "."));
+            // A shard set folds its companions once over the whole: a weight and its scale may sit in different shards.
+            CheckpointSource encoderSource = CheckpointSource.OpenShards(
+                encoderPaths, CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
             loaders.Add(encoderSource);
             Dictionary<string, Tensor> qwenRaw = new Dictionary<string, Tensor>(encoderSource.Weights, StringComparer.Ordinal);
 
@@ -304,14 +310,20 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         return target == tensor.DType ? tensor : tensor.CastTo(target);
     }
 
-    /// <summary>Picks the LlamaStyleEncoder preset + side-model asset for the variant. Klein 4B → Qwen3-4B; Klein 9B → Qwen3-8B (nvfp4-mixed, dequantized at load); Dev → Mistral-Small-3.</summary>
-    private static (LlamaStyleEncoderConfig encoder, ModelAsset sideModel, string label) ResolveTextEncoderForVariant(Flux2Config config)
+    /// <summary>The LlamaStyleEncoder preset and the side model for the variant, with the choice of builds when it has one.
+    /// Klein 4B: Qwen3-4B. Klein 9B and Open Vision Banana 9B: Qwen3-8B, in FP8 unless <c>numerics.flux2Qwen8bEncoder</c> names the
+    /// fp4-mixed build or that build alone is on disk. Iris-Z-small: the fp4-mixed Qwen3-8B. Dev and Iris-Z-big: Mistral-Small-3.</summary>
+    internal static (LlamaStyleEncoderConfig Encoder, SideModelSet Files, SideModelChoice? Choice) TextEncoderFor(
+        Flux2Config config, ResolvedModelVariant variant)
     {
         return config.HiddenSize switch
         {
-            3072 => (LlamaStyleEncoderConfig.Qwen3_4B, SideModels.Qwen3_4B, "Qwen3-4B encoder"),
-            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B_Fp4Mixed, "Qwen3-8B encoder (Klein 9B)"),
-            6144 => (LlamaStyleEncoderConfig.MistralSmall3, SideModels.MistralSmallFlux2, "Mistral-Small-3 encoder (Flux.2 Dev)"),
+            3072 => (LlamaStyleEncoderConfig.Qwen3_4B, SideModelSet.Of(SideModels.Qwen3_4B), null),
+            // Iris-Z-small keeps the build it was wired with until its reference's encoder has been compared.
+            4096 when Flux2Variants.IsIrisZ(variant) =>
+                (LlamaStyleEncoderConfig.Qwen3_8B, SideModelSet.Of(SideModels.Qwen3_8B_Fp4Mixed), null),
+            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B.Named ?? SideModels.Qwen3_8B.Default, SideModels.Qwen3_8B),
+            6144 => (LlamaStyleEncoderConfig.MistralSmall3, SideModelSet.Of(SideModels.MistralSmallFlux2), null),
             _ => throw new NotSupportedException(
                 $"Flux.2 {DescribeConfig(config)} (hidden={config.HiddenSize}) is not a recognized variant. Expected hidden ∈ {{3072, 4096, 6144}}."),
         };

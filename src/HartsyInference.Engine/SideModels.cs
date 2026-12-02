@@ -1,3 +1,5 @@
+using HartsyInference.Core.Configuration;
+
 namespace HartsyInference.Engine;
 
 /// <summary>Central registry of every text-encoder / VAE / shared side-model the per-architecture loaders may fetch on demand: one source of truth for canonical filename, download source, SHA-256, and target folder, so architectures that share a component reuse the same file instead of re-downloading.</summary>
@@ -151,7 +153,8 @@ public static class SideModels
         Sha256 = "72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15"
     };
 
-    /// <summary>Qwen3-8B (fp4 mixed) for Flux.2 Klein 9B. "fp4 mixed" is 173 nvfp4 groups plus 76 fp8 and 149 BF16 tensors — no FP4-typed tensor, so it needs no FP4 GEMM: the nvfp4 groups dequantize at load like every other ComfyUI nvfp4 checkpoint. The repo's fp8mixed sibling is larger on disk and still 85 nvfp4 groups, so it is not an improvement.</summary>
+    /// <summary>Qwen3-8B (fp4 mixed): Iris-Z-small's text encoder, and the smaller build of FLUX.2 Klein 9B's and Open Vision Banana 9B's
+    /// that <see cref="Qwen3_8B"/> offers. "fp4 mixed" is 173 nvfp4 groups plus 76 fp8 and 149 BF16 tensors — no FP4-typed tensor, so it needs no FP4 GEMM: the nvfp4 groups dequantize at load like every other ComfyUI nvfp4 checkpoint. The repo's fp8mixed sibling is larger on disk and still 85 nvfp4 groups, so it is not an improvement.</summary>
     public static readonly ModelAsset Qwen3_8B_Fp4Mixed = new ModelAsset
     {
         Repo = "Comfy-Org/flux2-klein-9B",
@@ -161,6 +164,31 @@ public static class SideModels
         Role = "text encoder",
         Sha256 = "bbf16f981d98e16d080c566134814c4e9f6aadd0d0e1383c60bc44ba939d760d"
     };
+
+    /// <summary>Qwen3-8B with every projection in per-tensor FP8 (NVIDIA's ModelOpt build of the official Apache-2.0 <c>Qwen/Qwen3-8B</c>,
+    /// ungated): the text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B. Two shards and their index, pinned to one commit. Its
+    /// activation and KV-cache scales are for a quantized-activation runtime and are not used (TextEncoderQuantNormalizer).</summary>
+    public static readonly SideModelSet Qwen3_8B_Fp8 = SideModelSet.Sharded(
+        "nvidia/Qwen3-8B-FP8", "2cebc4c89e25abc17668c81b01dceaf3d8b914d5", "text_encoders", "Qwen3-8B-FP8", "text encoder",
+        ("model.safetensors.index.json", "0b9c5982764ccb3c22ab47822b113d3be4d5e31a9ce4bf1ecd9f03d4b61fd3fb"),
+        ("model-00001-of-00002.safetensors", "03c026459da42bd970a6c4de97a14eb11f1d43919385d3e6fed4f184d4fc01af"),
+        ("model-00002-of-00002.safetensors", "ced8702ab6910fbef00ace38d8aa756b7511e5863cf48d5aa3e23213c34fe04b"));
+
+    /// <summary>The Qwen3-8B text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B: <see cref="Qwen3_8B_Fp8"/>, or
+    /// <see cref="Qwen3_8B_Fp4Mixed"/> when <c>numerics.flux2Qwen8bEncoder</c> names it or it is the only build on disk.</summary>
+    public static readonly SideModelChoice Qwen3_8B = new SideModelChoice
+    {
+        Name = "Qwen3-8B text encoder",
+        Default = Qwen3_8B_Fp8,
+        OptIn = SideModelSet.Of(Qwen3_8B_Fp4Mixed),
+        Setting = EngineKnobs.Flux2Qwen8bEncoder,
+        DefaultValue = "fp8",
+        OptInValue = "fp4mixed",
+        OptInCost = "its NVFP4 projections are less precise than FP8 ones, and the prompt features move with them.",
+    };
+
+    /// <summary>Every side model that has a second build a setting selects.</summary>
+    public static readonly IReadOnlyList<SideModelChoice> Choices = [Qwen3_8B];
 
     /// <summary>Qwen3-VL-8B-Instruct (fp8_scaled) — Ideogram 4's sole text encoder (taps 13 decoder layers, rope θ=5e6); distinct from the base Qwen3-8B Flux.2 Klein uses, saved under Ideogram4/ to sit apart.</summary>
     public static readonly ModelAsset Qwen3VL_8B = new ModelAsset
@@ -803,4 +831,15 @@ public static class SideModels
         Role = "clip vision",
         Sha256 = "1fee501deabac72f0ed17610307d7131e3e9d1e838d0363aa3c2b97a6e03fb33"
     };
+
+    /// <summary><paramref name="assets"/> as the settings select them: each of <see cref="Choices"/> whose setting names its other
+    /// build has its default build's files replaced by that build's.</summary>
+    public static IReadOnlyList<ModelAsset> Selected(IReadOnlyList<ModelAsset> assets)
+    {
+        foreach (SideModelChoice choice in Choices)
+        {
+            assets = choice.Apply(assets);
+        }
+        return assets;
+    }
 }

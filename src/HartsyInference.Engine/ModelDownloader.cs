@@ -65,7 +65,8 @@ public static class ModelDownloader
         return null;
     }
 
-    /// <summary>The subset of <paramref name="entry"/>'s assets not already present on disk.</summary>
+    /// <summary>The subset of <paramref name="entry"/>'s assets not already present on disk, with each side model whose setting
+    /// names its other build (<see cref="SideModels.Choices"/>) listed as that build.</summary>
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry) => MissingAssets(entry, null);
 
     /// <summary>
@@ -77,7 +78,7 @@ public static class ModelDownloader
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry, string? checkpointFolder)
     {
         string? folder = entry.LoadsFromFolder && checkpointFolder is not null && Directory.Exists(checkpointFolder) ? checkpointFolder : null;
-        return entry.Assets
+        return SideModels.Selected(entry.Assets)
             .Where(a => !(folder is not null && File.Exists(Path.Combine(folder, a.FileName))) && !File.Exists(TargetPath(a)) && FindRepacked(a) is null)
             .ToList();
     }
@@ -123,6 +124,46 @@ public static class ModelDownloader
         await EnsureAsync(client, asset, downloadIfMissing, onProgress, ct).ConfigureAwait(false);
         return TargetPath(asset);
     }
+
+    /// <summary>Ensures every file of a side model is on disk and returns its weight files in load order, which open as one
+    /// checkpoint. A missing file is fetched as <see cref="EnsureSideModelAsync(ModelAsset, Action{ModelAsset, double}?, CancellationToken)"/> fetches one.</summary>
+    public static async Task<IReadOnlyList<string>> EnsureSideModelSetAsync(SideModelSet set, Action<ModelAsset, double>? onProgress, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        using HuggingFaceClient client = new HuggingFaceClient();
+        foreach (ModelAsset file in set.Files)
+            await EnsureAsync(client, file, EngineKnobs.SideModelAutofetch.Value, onProgress, ct).ConfigureAwait(false);
+        return WeightPaths(set);
+    }
+
+    /// <summary>Ensures the build of a side model its setting names, and returns it with its weight files. With the setting unset that
+    /// is the default build, fetched when missing, unless the other build is the only one on disk: then that one is used as it is, with
+    /// a warning, and nothing is fetched. An install that predates the default keeps running and is not handed a download it did not ask for.</summary>
+    public static async Task<(SideModelSet Used, IReadOnlyList<string> Paths)> EnsureSideModelSetAsync(SideModelChoice choice,
+        Action<ModelAsset, double>? onProgress, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(choice);
+        SideModelSet? named = choice.Named;
+        if (named is null && !IsOnDisk(choice.Default) && IsOnDisk(choice.OptIn))
+        {
+            IReadOnlyList<string> paths = WeightPaths(choice.OptIn);
+            Logs.Warning($"[Download] {choice.Name}: using '{paths[0]}', the build already on disk, in place of the default one, which is not: "
+                + $"{choice.OptInCost} Set {choice.Setting.Id}={choice.DefaultValue} to download and use the default, or "
+                + $"{choice.Setting.Id}={choice.OptInValue} to keep this build without this warning.");
+            return (choice.OptIn, paths);
+        }
+        SideModelSet set = named ?? choice.Default;
+        return (set, await EnsureSideModelSetAsync(set, onProgress, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>True when every file of <paramref name="set"/> is on disk.</summary>
+    public static bool IsOnDisk(SideModelSet set)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        return set.Files.All(file => File.Exists(TargetPath(file)));
+    }
+
+    private static IReadOnlyList<string> WeightPaths(SideModelSet set) => [.. set.Weights.Select(TargetPath)];
 
     /// <summary>Ensures a single <paramref name="asset"/> is present, downloading it if needed under a per-target lock. An asset that lists a repack is satisfied by the repack, and fetches it from the mirror
     /// (<c>paths.weightsMirrorUrl</c>) before its upstream file; an asset with a <see cref="ModelAsset.Url"/> is fetched from that URL.</summary>
@@ -189,7 +230,8 @@ public static class ModelDownloader
                 }
                 else
                 {
-                    await client.DownloadFileAsync(asset.Repo, asset.RepoPath, target, progress, asset.Sha256, ct).ConfigureAwait(false);
+                    await client.DownloadRevisionAsync(asset.Repo, asset.RepoPath, asset.Revision ?? "main", target, progress, asset.Sha256, ct)
+                        .ConfigureAwait(false);
                 }
             }
             finally
