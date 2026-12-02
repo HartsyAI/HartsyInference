@@ -881,23 +881,26 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
         // reference `timestep = timestep * 1000` before sinusoidal embedding.
         TensorShape sinShape = new TensorShape(batch, inCh);
         Tensor? ownSin = null;
-        if (timestepSinusoid is null)
-        {
-            ownSin = new Tensor(sinShape, DType.F32);
-            DiTUtils.SinusoidalTimestepEmbedding(ownSin, sigma * 1000.0f, batch, inCh);
-        }
-
         Tensor? guidanceSin = null;
-        if (_config.GuidanceEmbed && _guidanceLinear1Weight != null)
+        try
         {
-            guidanceSin = new Tensor(sinShape, DType.F32);
-            DiTUtils.SinusoidalTimestepEmbedding(guidanceSin, guidanceScale * 1000.0f, batch, inCh);
+            if (timestepSinusoid is null)
+            {
+                ownSin = new Tensor(sinShape, DType.F32);
+                DiTUtils.SinusoidalTimestepEmbedding(ownSin, sigma * 1000.0f, batch, inCh);
+            }
+            if (_config.GuidanceEmbed && _guidanceLinear1Weight != null)
+            {
+                guidanceSin = new Tensor(sinShape, DType.F32);
+                DiTUtils.SinusoidalTimestepEmbedding(guidanceSin, guidanceScale * 1000.0f, batch, inCh);
+            }
+            return ComputeTembFromSin(backend, timestepSinusoid ?? ownSin!, guidanceSin, batch);
         }
-
-        Tensor temb = ComputeTembFromSin(backend, timestepSinusoid ?? ownSin!, guidanceSin, batch);
-        ownSin?.Dispose();
-        guidanceSin?.Dispose();
-        return temb;
+        finally
+        {
+            ownSin?.Dispose();
+            guidanceSin?.Dispose();
+        }
     }
 
     /// <summary>temb MLP core from (already-built) sinusoidal embeddings — all device ops, so the step-graph
