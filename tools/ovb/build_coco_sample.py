@@ -9,6 +9,7 @@ Writes under DATA, the layout eval_coco_sample.py, blank_rule.py and run_segment
   gt/<id:012d>.png     mode L label map: 0..4 = the classes in sample order, 5 = background, 255 = ignore
   images_png/<stem>.png  the photo as RGB PNG (decoded from images-dir/<stem>.jpg; --download fetches missing jpgs first)
   SHA256SUMS.txt       sha256sum of sample40.json and every file in gt/ and images_png/ (sorted, `hash *path`)
+  PIXEL_SHA256.txt     the same list for the PNGs only, hashing the decoded pixels (see pixel_sha256), since PNG bytes differ across Pillow builds
 
 GT protocol (docs/Checklists/MODEL_STATUS_IMAGE.md, Open Vision Banana): classes person, car, bus, bicycle, dog.
   - Instance polygons are filled; the object classes are the COCO categories of the same names.
@@ -78,6 +79,14 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def pixel_sha256(path):
+    """sha256 of the decoded image: `<mode> <W>x<H>\n` then the raw pixel bytes. Stable across Pillow/zlib builds, unlike the PNG bytes."""
+    with Image.open(path) as im:
+        h = hashlib.sha256((f'{im.mode} {im.size[0]}x{im.size[1]}' + chr(10)).encode())
+        h.update(im.tobytes())
+    return h.hexdigest()
+
+
 def write_sums(out):
     paths = ['sample40.json']
     for sub in ('gt', 'images_png'):
@@ -85,6 +94,9 @@ def write_sums(out):
     with open(os.path.join(out, 'SHA256SUMS.txt'), 'w', newline='\n') as f:
         for p in paths:
             f.write(f'{sha256_of(os.path.join(out, p))} *{p}\n')
+    with open(os.path.join(out, 'PIXEL_SHA256.txt'), 'w', newline='\n') as f:
+        for p in paths[1:]:
+            f.write(f'{pixel_sha256(os.path.join(out, p))} *{p}\n')
     return len(paths)
 
 

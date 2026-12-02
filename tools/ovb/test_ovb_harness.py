@@ -309,6 +309,21 @@ class BuildCocoSampleTest(unittest.TestCase):
             for line in lines:
                 digest, path = line.split(' *')
                 self.assertEqual(digest, build_coco_sample.sha256_of(os.path.join(out, path)))
+            # the pixel list covers the PNGs only and survives a re-encode of the same pixels
+            with open(os.path.join(out, 'PIXEL_SHA256.txt')) as f:
+                plines = f.read().splitlines()
+            self.assertEqual([l.split(' *')[1] for l in plines], ['gt/000000000007.png', 'images_png/000000000007.png'])
+            gt_path = os.path.join(out, 'gt', '000000000007.png')
+            before = build_coco_sample.pixel_sha256(gt_path)
+            self.assertEqual(plines[0].split(' *')[0], before)
+            Image.fromarray(gt, mode='L').save(gt_path, compress_level=0)
+            self.assertNotEqual(build_coco_sample.sha256_of(gt_path), lines[1].split(' *')[0])
+            self.assertEqual(build_coco_sample.pixel_sha256(gt_path), before)
+            changed = gt.copy()
+            changed[0, 0] = 5 if changed[0, 0] != 5 else 0
+            Image.fromarray(changed, mode='L').save(gt_path)
+            self.assertNotEqual(build_coco_sample.pixel_sha256(gt_path), before)
+            Image.fromarray(gt, mode='L').save(gt_path)
             # the eval script accepts the layout: a perfect prediction scores 1.0 on the classes present
             pred = os.path.join(tmp, 'pred')
             for i, plane in enumerate(class_masks(gt)):
