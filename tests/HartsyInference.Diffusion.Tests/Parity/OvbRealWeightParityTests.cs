@@ -29,7 +29,7 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <para>Environment: <c>OVB_PARITY_DIT</c> (the transformer's <c>diffusion_pytorch_model.safetensors.index.json</c>),
 /// <c>OVB_PARITY_REF</c> (the reference root's <c>index.json</c>, which lists the task folders), <c>OVB_PARITY_MODELS_ROOT</c>
 /// (optional, the models root holding the Qwen3-4B encoder and the FLUX.2 VAE; side-model downloads stay off),
-/// <c>OVB_PARITY_TIMED_RUNS</c> (optional, default 0), and <c>OVB_PARITY_VARIANT</c> (optional, default <c>open-vision-banana-4b</c>).</para></summary>
+/// <c>OVB_PARITY_TIMED_RUNS</c> (optional, default 0), <c>OVB_PARITY_VARIANT</c> (optional, default <c>open-vision-banana-4b</c>) and <c>OVB_PARITY_LOG</c> (<c>debug</c> for the engine's debug lines).</para></summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
 {
@@ -47,6 +47,11 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         if (!string.IsNullOrWhiteSpace(modelsRoot))
             knobs = knobs.With(EngineKnobs.ModelsRoot, modelsRoot);
         using IDisposable pushed = knobs.Push();
+        // OVB_PARITY_LOG=debug turns on the engine's debug lines ([VRAM], per-step and load timings) for profiling.
+        Core.Logging.LogLevel previousLevel = Core.Logging.Logs.MinLevel;
+        if (Environment.GetEnvironmentVariable("OVB_PARITY_LOG") == "debug")
+            Core.Logging.Logs.MinLevel = Core.Logging.LogLevel.Debug;
+        using IDisposable restoreLevel = new Restore(() => Core.Logging.Logs.MinLevel = previousLevel);
         using IBackend backend = GpuDevices.OpenCuda();
 
         Stopwatch load = Stopwatch.StartNew();
@@ -322,6 +327,11 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         int width = (int)features.Shape[2];
         saved.AsReadOnlySpan<float>()[(validLength * width)..].CopyTo(mixed.AsSpan<float>()[(validLength * width)..]);
         return mixed;
+    }
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
     }
 
     private static ReferenceLatentTokens Grid(Tensor tokens, ImageData photo) => new(tokens, photo.Height / 16, photo.Width / 16);
