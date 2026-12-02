@@ -5,8 +5,11 @@ Decodes each weight of the quantized file exactly in float64:
     value = e2m1 * block_scale * global_scale. The nibble order and the block-scale layout (row-major, or cuBLAS's 128x4 swizzle)
     are not assumed: every combination is decoded and the one closest to the bf16 weight is reported, with the runner-up, so a
     wrong decode cannot pass silently.
-  - FP8 (F8_E4M3 `weight`, F32 scalar `weight_scale`): value = fp8 * scale.
-  - Anything else: compared as stored.
+  - FP8 (F8_E4M3 `weight`): times its scalar `weight_scale` (per tensor), its `[rows, 1]` `weight_scale` (per channel), or its
+    `[rows/128, cols/128]` `weight_scale_inv` (128x128 blocks); with no scale companion, as stored.
+  - Anything else (BF16, F16): compared as stored, and whether it is bit-identical to the original is reported.
+--simulate-fp8-scaled also reports what the engine's own converter (CheckpointQuantizer, QuantizationTargetKind.Fp8Scaled:
+per-tensor absmax/448, round to nearest E4M3) would lose on the bf16 weights.
 and reports ||decoded - bf16|| / ||bf16|| per tensor, summarised per projection kind.
 
     python compare_text_encoder_weights.py --quantized qwen_3_8b.safetensors --bf16 <text_encoder shard folder> [--layers 0,9,18,27,35]
@@ -55,6 +58,7 @@ def main() -> None:
     p.add_argument("--quantized", required=True)
     p.add_argument("--bf16", required=True, help="folder with model.safetensors.index.json")
     p.add_argument("--layers", default="0,9,18,27,35")
+    p.add_argument("--simulate-fp8-scaled", action="store_true")
     args = p.parse_args()
     index = json.loads((Path(args.bf16) / "model.safetensors.index.json").read_text())["weight_map"]
     layers = [int(x) for x in args.layers.split(",")]
@@ -80,12 +84,28 @@ def main() -> None:
                 err = tries[best]
                 note = f"low_first={best[0]} swizzled={best[1]} runner-up {runner:.2e}"
             elif w.dtype == torch.float8_e4m3fn:
-                scale = float(q.get_tensor(name + "_scale")) if name + "_scale" in keys else 1.0
-                err = rel(fp8_e4m3(w) * scale, ref)
-                kind, note = "fp8", f"scale {scale:.3e}"
+                vals = fp8_e4m3(w)
+                if name + "_scale_inv" in keys:
+                    inv = q.get_tensor(name + "_scale_inv").double().numpy()
+                    block = np.kron(inv, np.ones((128, 128)))[: vals.shape[0], : vals.shape[1]]
+                    err, kind, note = rel(vals * block, ref), "fp8-block128", f"scale_inv {inv.shape}"
+                elif name + "_scale" in keys:
+                    scale = q.get_tensor(name + "_scale").double().numpy()
+                    per_channel = scale.size > 1
+                    err = rel(vals * (scale.reshape(-1, 1) if per_channel else float(scale)), ref)
+                    kind, note = ("fp8-channel", f"scale {scale.shape}") if per_channel else ("fp8", f"scale {float(scale):.3e}")
+                else:
+                    err, kind, note = rel(vals, ref), "fp8-noscale", ""
             else:
-                err = rel(w.double().numpy(), ref)
-                kind, note = str(w.dtype), ""
+                stored = w.double().numpy()
+                err = rel(stored, ref)
+                kind = str(w.dtype).replace("torch.", "")
+                note = "bit-identical" if torch.equal(w, shards[shard].get_tensor(name).to(w.dtype)) and w.dtype == torch.bfloat16 else ""
+            if args.simulate_fp8_scaled:
+                r32 = torch.from_numpy(ref).float()
+                scale = r32.abs().max().item() / 448.0
+                sim = (r32 / scale).to(torch.float8_e4m3fn).double().numpy() * scale
+                by_kind[(proj, "engine-fp8-scaled")].append(rel(sim, ref))
             by_kind[(proj, kind)].append(err)
             print(f"layer {layer:2d} {proj:16s} {kind:6s} {err:.3e}  {note}", flush=True)
     print("\nper projection, mean over the layers checked:")
