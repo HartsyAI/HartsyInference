@@ -73,4 +73,10 @@ public enum LoraFormat
 
     /// <summary>Kohya/musubi-tuner <c>lora_unet_&lt;module path with '.' written as '_'&gt;</c> keys no specific kohya layout claims (Krea 2: <c>lora_unet_blocks_0_attn_wq</c>). The module names are resolved against the target model's own weight names when the LoRA is applied, as ComfyUI does, so any DiT works without a per-family table. Detected after every other format.</summary>
     KohyaGeneric,
+
+    /// <summary>FLUX.2 (Klein, Dev, Open Vision Banana) in any of its spellings — diffusers/PEFT
+    /// (<c>transformer.single_transformer_blocks.N.attn.to_qkv_mlp_proj</c>), BFL names under <c>diffusion_model.</c> or bare, or kohya
+    /// <c>lora_unet_</c> — recognized by the modules only FLUX.2 has or by the MLP-ratio-3 shapes of the BFL block modules it shares with
+    /// FLUX.1. Adapters on the weights the converter splits are cut by the same rows.</summary>
+    Flux2,
 }

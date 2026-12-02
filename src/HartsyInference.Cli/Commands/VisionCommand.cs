@@ -41,7 +41,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Vision operation; inferred from the model id when omitted.</summary>
         [CommandOption("--mode")]
-        [Description("Operation: embed, detect, segment, depth, edge, lineart, normal, segmap, removebg, upscale, metric-depth, geometry, pose, matting, face, intrinsic, track, or interpolate. Inferred from the model id when omitted. Structured results write .npy arrays, PNG previews and a result.json.")]
+        [Description("Operation: embed, detect, segment, instance (Open Vision Banana: one mask per instance of the -p phrase), depth, edge, lineart, normal, segmap, removebg, upscale, metric-depth, geometry, pose, matting, face, intrinsic, track, or interpolate. Inferred from the model id when omitted. Structured results write .npy arrays, PNG previews and a result.json.")]
         public string? Mode { get; init; }
 
         /// <summary>Frame modes: the input folder's frame rate.</summary>

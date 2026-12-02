@@ -1,0 +1,38 @@
+Third-party code transcribed into this folder
+
+The files below were transcribed from the upstream sources named here and modified (rewritten in C#, restructured,
+specialised for the cases the engine uses). No upstream file is copied verbatim. The licence texts are in this folder,
+copied verbatim from the upstream sources.
+
+1. OpenCV 4.10.0, https://github.com/opencv/opencv, tag 4.10.0
+
+   OpenCvGrabCut.cs      modules/imgproc/src/grabcut.cpp
+   OpenCvMaxFlowGraph.cs modules/imgproc/include/opencv2/imgproc/detail/gcgraph.hpp
+   OpenCvKMeans.cs       modules/core/src/kmeans.cpp (with hal::normL2Sqr_ from modules/core/src/norm.cpp)
+   OpenCvRng.cs          modules/core/include/opencv2/core/operations.hpp (cv::RNG) and modules/core/src/rand.cpp
+                         (cv::setRNGSeed)
+   BinaryMasks.cs        the default border values of cv::erode and cv::dilate, modules/imgproc/src/morph.dispatch.cpp
+
+   Copyright (C) 2000, Intel Corporation, all rights reserved. (grabcut.cpp, gcgraph.hpp)
+   Copyright (C) 2000-2018, Intel Corporation, all rights reserved. (kmeans.cpp)
+   Copyright (C) 2000-2008, Intel Corporation, all rights reserved. (operations.hpp, rand.cpp)
+   Copyright (C) 2009, Willow Garage Inc., all rights reserved.
+   Copyright (C) 2013, OpenCV Foundation, all rights reserved.
+   Copyright (C) 2015, Itseez Inc., all rights reserved.
+   Third party copyrights are property of their respective owners.
+
+   OpenCV 4.x is licensed under the Apache License, Version 2.0: OPENCV-LICENSE-Apache-2.0.txt (the repository's LICENSE,
+   sha256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30). The transcribed files also carry the
+   licence headers reproduced in OPENCV-HEADER-grabcut-gcgraph.txt (grabcut.cpp and gcgraph.hpp, identical),
+   OPENCV-HEADER-kmeans.txt and OPENCV-HEADER-operations.txt.
+
+2. SciPy 1.15.3, https://github.com/scipy/scipy, tag v1.15.3
+
+   BinaryMasks.cs        the exact Euclidean feature transform (_VoronoiFT, _ComputeFT) of
+                         scipy/ndimage/src/ni_morphology.c, and the label order of scipy.ndimage.label
+
+   Copyright (C) 2003-2005 Peter J. Verveer (ni_morphology.c)
+   Copyright (c) 2001-2002 Enthought, Inc. 2003-2024, SciPy Developers.
+
+   BSD-style licences: SCIPY-HEADER-ni_morphology.txt (the file's own header) and SCIPY-LICENSE.txt (the repository's
+   LICENSE.txt, sha256 c29fb8e5936f33237a8b15256b4c6e93037f05bbf58c3d7b5755aede4c200173).

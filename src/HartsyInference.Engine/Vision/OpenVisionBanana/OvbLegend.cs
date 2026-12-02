@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0); see NOTICE in this folder.
 namespace HartsyInference.Engine.Vision.OpenVisionBanana;
 
 /// <summary>Colour draws for a segmentation legend, after the release's <c>p200_randomnegdraw</c> mode (the one the evaluation

@@ -203,6 +203,8 @@ public static class LoraFormatDetector
 
         if (hasLongCat) return LoraFormat.LongCat;
         if (hasFlux3) return LoraFormat.Flux3;
+        // FLUX.2 shares FLUX.1's wrappers and most of its names; the Flux arms below would cut its 9·H linear1 as FLUX.1's 7·H.
+        if (Flux2LoraMapper.IsFlux2(descriptors)) return LoraFormat.Flux2;
         if (hasMossImage) return LoraFormat.MossImage;
         if (hasFibo2) return LoraFormat.Fibo2;
         if (hasAnima) return LoraFormat.Anima;

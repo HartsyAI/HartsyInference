@@ -66,4 +66,9 @@ public enum VisionMode
     /// <summary>Frame interpolation. Takes a <see cref="VisionBatchRequest"/> with <see cref="VisionSequenceKind.Frames"/>
     /// and streams the output frames, originals included, each with its exact timestamp.</summary>
     Interpolate,
+
+    /// <summary>Instance segmentation of one noun phrase (<see cref="VisionRequest.Prompt"/>): one mask per instance in
+    /// <see cref="VisionResult.Masks"/> and, index-aligned, one <see cref="VisionResult.Detections"/> entry per instance carrying
+    /// its class and box.</summary>
+    Instance,
 }
