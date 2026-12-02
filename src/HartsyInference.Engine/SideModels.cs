@@ -832,8 +832,8 @@ public static class SideModels
         Sha256 = "1fee501deabac72f0ed17610307d7131e3e9d1e838d0363aa3c2b97a6e03fb33"
     };
 
-    /// <summary><paramref name="assets"/> as the settings select them: each of <see cref="Choices"/> whose setting names its other
-    /// build has its default build's files replaced by that build's.</summary>
+    /// <summary><paramref name="assets"/> with each of <see cref="Choices"/> listed as the build in use
+    /// (<see cref="SideModelChoice.Selected"/>): the default build's files are replaced by the other build's when that one is.</summary>
     public static IReadOnlyList<ModelAsset> Selected(IReadOnlyList<ModelAsset> assets)
     {
         foreach (SideModelChoice choice in Choices)

@@ -3,10 +3,9 @@ using HartsyInference.Core.Configuration;
 namespace HartsyInference.Engine;
 
 /// <summary>A side model with two builds: the default, and another that a setting selects in its place (a smaller download at a
-/// precision cost, say). Unset, the setting means the default, except that an install holding only the other build keeps using it
-/// (<see cref="ModelDownloader.EnsureSideModelSetAsync(SideModelChoice, Action{ModelAsset, double}?, CancellationToken)"/>) rather than
-/// start a download nobody asked for. A catalog entry lists the default build's files; <see cref="SideModels.Selected"/> swaps them for
-/// the other build's while the setting names it, so what is offered for download and what the recipe loads are the same build.</summary>
+/// precision cost, say). <see cref="Selected"/> is the one rule for which build is in use, and both sides read it: the recipe loads it
+/// (<see cref="ModelDownloader.EnsureSideModelSetAsync(SideModelChoice, Action{ModelAsset, double}?, CancellationToken)"/>) and a
+/// catalog entry, which lists the default build's files, is offered for download as it (<see cref="SideModels.Selected"/>).</summary>
 public sealed record SideModelChoice
 {
     /// <summary>What the side model is, for messages.</summary>
@@ -15,7 +14,7 @@ public sealed record SideModelChoice
     /// <summary>The build a new install fetches and uses.</summary>
     public required SideModelSet Default { get; init; }
 
-    /// <summary>The build used only when <see cref="Setting"/> names it, or when it alone is on disk and the setting is unset.</summary>
+    /// <summary>The build used when <see cref="Setting"/> names it, or when <see cref="OptInStandsIn"/>.</summary>
     public required SideModelSet OptIn { get; init; }
 
     /// <summary>The setting that names a build: <see cref="DefaultValue"/>, <see cref="OptInValue"/>, or unset.</summary>
@@ -48,13 +47,21 @@ public sealed record SideModelChoice
         }
     }
 
+    /// <summary>True when the setting is unset and <see cref="OptIn"/> is on disk while <see cref="Default"/> is not: an install
+    /// that predates the default. It keeps the build it has rather than be handed a download nobody asked for.</summary>
+    public bool OptInStandsIn => Named is null && !ModelDownloader.IsOnDisk(Default) && ModelDownloader.IsOnDisk(OptIn);
+
+    /// <summary>The build in use: the one <see cref="Setting"/> names; unset, <see cref="OptIn"/> when
+    /// <see cref="OptInStandsIn"/> and <see cref="Default"/> otherwise.</summary>
+    public SideModelSet Selected => Named ?? (OptInStandsIn ? OptIn : Default);
+
     /// <summary><paramref name="assets"/> with <see cref="Default"/>'s files replaced by <see cref="OptIn"/>'s, at the position of the
-    /// first, when the setting names the other build and the list holds every file of the default; otherwise
+    /// first, when <see cref="Selected"/> is the other build and the list holds every file of the default; otherwise
     /// <paramref name="assets"/> itself.</summary>
     public IReadOnlyList<ModelAsset> Apply(IReadOnlyList<ModelAsset> assets)
     {
         ArgumentNullException.ThrowIfNull(assets);
-        if (!ReferenceEquals(Named, OptIn) || !Default.Files.All(assets.Contains))
+        if (!Default.Files.All(assets.Contains) || !ReferenceEquals(Selected, OptIn))
             return assets;
         List<ModelAsset> selected = new(assets.Count);
         bool placed = false;

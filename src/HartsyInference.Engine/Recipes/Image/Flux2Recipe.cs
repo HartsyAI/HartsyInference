@@ -322,7 +322,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             // Iris-Z-small keeps the build it was wired with until its reference's encoder has been compared.
             4096 when Flux2Variants.IsIrisZ(variant) =>
                 (LlamaStyleEncoderConfig.Qwen3_8B, SideModelSet.Of(SideModels.Qwen3_8B_Fp4Mixed), null),
-            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B.Named ?? SideModels.Qwen3_8B.Default, SideModels.Qwen3_8B),
+            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B.Selected, SideModels.Qwen3_8B),
             6144 => (LlamaStyleEncoderConfig.MistralSmall3, SideModelSet.Of(SideModels.MistralSmallFlux2), null),
             _ => throw new NotSupportedException(
                 $"Flux.2 {DescribeConfig(config)} (hidden={config.HiddenSize}) is not a recognized variant. Expected hidden ∈ {{3072, 4096, 6144}}."),

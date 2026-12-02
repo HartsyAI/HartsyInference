@@ -50,7 +50,7 @@ public static partial class EngineKnobs
             "The Qwen3-8B text encoder build FLUX.2 Klein 9B and Open Vision Banana 9B load. fp8: NVIDIA's per-tensor FP8 build (9.44 GB to "
             + "download). fp4mixed: Comfy's fp4-mixed build (6.80 GB), which is less precise: its NVFP4 projections are 9.5% (relative RMS) "
             + "from the bf16 weights against 2.7% for FP8. Both hold about 8.3 GB once loaded. Unset, the FP8 build is used and fetched "
-            + "when missing, unless only the fp4-mixed file is on disk: that file is then used, with a warning, and nothing is fetched. "
+            + "when missing, unless only the fp4-mixed file is on disk: that file is then used, with a warning, and nothing is fetched or offered. "
             + "Read when the model loads.");
 
     /// <summary>Logs per-stage Anima tensor statistics.</summary>

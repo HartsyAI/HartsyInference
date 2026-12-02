@@ -1414,7 +1414,7 @@ public static class ModelCatalog
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 3, 4, "c68b36de4303583c63f6f9f5a0e8ad72e5d8c6e2399de00277afbc7b5fcfd078"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 4, 4, "f6cb6c2128fd06a8ad8aadd8c66bce362d387c61cb904097730a9743dd3a435a"),
                     OvbIndex("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25"),
-                    // The default build of SideModels.Qwen3_8B; ModelDownloader.MissingAssets lists the fp4-mixed one while its setting names it.
+                    // The default build of SideModels.Qwen3_8B; ModelDownloader.MissingAssets lists the fp4-mixed one while that is the build in use.
                     .. SideModels.Qwen3_8B_Fp8.Files,
                     SideModels.Flux2Vae,
                 ],

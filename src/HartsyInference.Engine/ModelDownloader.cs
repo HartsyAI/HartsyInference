@@ -65,8 +65,8 @@ public static class ModelDownloader
         return null;
     }
 
-    /// <summary>The subset of <paramref name="entry"/>'s assets not already present on disk, with each side model whose setting
-    /// names its other build (<see cref="SideModels.Choices"/>) listed as that build.</summary>
+    /// <summary>The subset of <paramref name="entry"/>'s assets not already present on disk, with each side model that has a second
+    /// build (<see cref="SideModels.Choices"/>) listed as the build in use.</summary>
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry) => MissingAssets(entry, null);
 
     /// <summary>
@@ -136,24 +136,22 @@ public static class ModelDownloader
         return WeightPaths(set);
     }
 
-    /// <summary>Ensures the build of a side model its setting names, and returns it with its weight files. With the setting unset that
-    /// is the default build, fetched when missing, unless the other build is the only one on disk: then that one is used as it is, with
-    /// a warning, and nothing is fetched. An install that predates the default keeps running and is not handed a download it did not ask for.</summary>
+    /// <summary>Ensures the build of a side model that is in use (<see cref="SideModelChoice.Selected"/>) and returns it with its weight
+    /// files. A build that stands in for the default because it alone is on disk is used as it is, with a warning, and nothing is fetched.</summary>
     public static async Task<(SideModelSet Used, IReadOnlyList<string> Paths)> EnsureSideModelSetAsync(SideModelChoice choice,
         Action<ModelAsset, double>? onProgress, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(choice);
-        SideModelSet? named = choice.Named;
-        if (named is null && !IsOnDisk(choice.Default) && IsOnDisk(choice.OptIn))
+        bool standsIn = choice.OptInStandsIn;
+        SideModelSet set = standsIn ? choice.OptIn : choice.Selected;
+        IReadOnlyList<string> paths = await EnsureSideModelSetAsync(set, onProgress, ct).ConfigureAwait(false);
+        if (standsIn)
         {
-            IReadOnlyList<string> paths = WeightPaths(choice.OptIn);
             Logs.Warning($"[Download] {choice.Name}: using '{paths[0]}', the build already on disk, in place of the default one, which is not: "
                 + $"{choice.OptInCost} Set {choice.Setting.Id}={choice.DefaultValue} to download and use the default, or "
                 + $"{choice.Setting.Id}={choice.OptInValue} to keep this build without this warning.");
-            return (choice.OptIn, paths);
         }
-        SideModelSet set = named ?? choice.Default;
-        return (set, await EnsureSideModelSetAsync(set, onProgress, ct).ConfigureAwait(false));
+        return (set, paths);
     }
 
     /// <summary>True when every file of <paramref name="set"/> is on disk.</summary>

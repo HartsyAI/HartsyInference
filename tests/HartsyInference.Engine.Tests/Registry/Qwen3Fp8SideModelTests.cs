@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
@@ -126,13 +127,45 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
     public async Task AnInstallHoldingOnlyTheFp4MixedFileKeepsUsingItAndFetchesNothing()
     {
         string old = Place(SideModels.Qwen3_8B_Fp4Mixed);
+        ResolvedModelVariant variant = Resolved("open-vision-banana-9b");
 
         (SideModelSet used, IReadOnlyList<string> paths) =
             await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
 
+        Assert.True(SideModels.Qwen3_8B.OptInStandsIn);
         Assert.Same(SideModels.Qwen3_8B.OptIn, used);
         Assert.Equal([old], paths);
+        Assert.Same(used, Flux2Recipe.TextEncoderFor(Flux2Variants.ConfigFor(variant), variant).Files);
         Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.False(File.Exists(ModelDownloader.TargetPath(file))));
+    }
+
+    /// <summary>What is offered for download is the build the load uses: an install with only the fp4-mixed file is offered no
+    /// encoder at all (so the CLI does not ask), until the setting names the FP8 build.</summary>
+    [Fact]
+    public void AnInstallHoldingOnlyTheFp4MixedFileIsOfferedNoEncoderUntilTheFp8BuildIsNamed()
+    {
+        CatalogEntry ovb = ModelCatalog.Find("open-vision-banana-9b")!;
+        Place(SideModels.Qwen3_8B_Fp4Mixed);
+
+        IReadOnlyList<ModelAsset> unset = ModelDownloader.MissingAssets(ovb);
+        KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp8");
+        IReadOnlyList<ModelAsset> named = ModelDownloader.MissingAssets(ovb);
+
+        Assert.DoesNotContain(unset, asset => asset.Role == "text encoder" || asset.Repo == "nvidia/Qwen3-8B-FP8");
+        Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.Contains(file, named));
+    }
+
+    /// <summary>The set's smallest file (the 82 KB shard index) fetched through the downloader: the pinned commit resolves and the
+    /// bytes match the pinned SHA-256. Network=Real: excluded from the CPU lane; run with <c>--filter "Network=Real"</c>.</summary>
+    [Fact]
+    [Trait("Network", "Real")]
+    public async Task TheShardIndexDownloadsAtThePinnedCommitAndMatchesItsHash()
+    {
+        ModelAsset index = SideModels.Qwen3_8B_Fp8.Files.Single(file => file.Role == SideModelSet.IndexRole);
+
+        string path = await ModelDownloader.EnsureSideModelAsync(index, downloadIfMissing: true, onProgress: null, CancellationToken.None);
+
+        Assert.Equal(index.Sha256, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant());
     }
 
     [Fact]
