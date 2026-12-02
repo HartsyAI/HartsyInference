@@ -1,6 +1,7 @@
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -218,15 +219,15 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             int mlpInner = (int)(config.HiddenSize * config.MlpRatio);
             Flux2CheckpointConverter converter = new Flux2CheckpointConverter(config.HiddenSize, mlpInner);
             Dictionary<string, Tensor> converted = converter.ConvertTransformer(castWeights);
-            castWeights.Clear();
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
             // first GEMM, minutes into a generation.
             QuantizedWeightPolicy.PreparedWeights prepared =
                 QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends);
-            // Tracked immediately so a failure further down frees the widened copies rather than
-            // leaving them to the finalizer.
+            // Tracked before the source can be released, so a failure there or further down frees the widened copies.
             checkpoint = new CompositeDisposable(source, prepared);
+            checkpoint = ReleaseUnborrowedSource(source, castWeights, prepared);
+            castWeights.Clear();
 
             // The release's empty-prompt tensor loads first: it can need a download, and nothing heavier exists yet to strand.
             Tensor? irisEmptyPrompt = Flux2Variants.IsIrisZ(variant) ? LoadIrisZEmptyPrompt(context, variant, loaders) : null;
@@ -334,7 +335,32 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     internal static DType LoadedDType(ResolvedModelVariant variant, DType stored) =>
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
 
-    private static Tensor NarrowOnLoad(ResolvedModelVariant variant, Tensor tensor)
+    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no cast weight borrows from the source.</summary>
+    /// <remarks>Call with every weight of <paramref name="source"/> cast, before the dictionary is cleared. A weight borrows when it
+    /// is the source's own tensor (which catches the source-owned decodes) or any view of a file mapping.</remarks>
+    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyDictionary<string, Tensor> castWeights,
+        IDisposable prepared)
+    {
+        if (castWeights.Count != source.Weights.Count)
+        {
+            throw new InvalidOperationException(
+                $"{castWeights.Count} cast weights for a checkpoint of {source.Weights.Count}: the borrow check needs every weight.");
+        }
+        foreach (KeyValuePair<string, Tensor> kvp in castWeights)
+        {
+            if (ReferenceEquals(kvp.Value, source.Weights[kvp.Key]) || MappedTensorReads.IsMappedView(kvp.Value))
+            {
+                return new CompositeDisposable(source, prepared);
+            }
+        }
+        // Every weight was narrowed into a copy; a held mapping would crowd the text encoder's file out of the page cache.
+        source.Dispose();
+        return prepared;
+    }
+
+    /// <summary>The tensor as <see cref="LoadedDType"/> holds it: <paramref name="tensor"/> itself when its dtype is kept,
+    /// otherwise a fresh owned allocation, never a view of it.</summary>
+    internal static Tensor NarrowOnLoad(ResolvedModelVariant variant, Tensor tensor)
     {
         DType target = LoadedDType(variant, tensor.DType);
         return target == tensor.DType ? tensor : tensor.CastTo(target);
