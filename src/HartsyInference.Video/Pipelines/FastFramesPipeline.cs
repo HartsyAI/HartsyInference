@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
@@ -191,23 +192,34 @@ public sealed class FastFramesPipeline : IDisposable
             return false;
         if (_generatorPin.Resident && PlacementReleasesPin(latentFrames))
             freeBytes += PinnedPrefixBytes();
-        long window = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead);
-        return !ResidentCacheFits(freeBytes, window, ClipKvNeedBytes(latentFrames));
+        return !ResidentCacheFits(freeBytes, WindowBytes, MarginBytes, ClipKvNeedBytes(latentFrames));
     }
+
+    /// <summary>The streaming window the placement reserves: <c>prefetchAhead + 2</c> of the generator's widest block.</summary>
+    private long WindowBytes => StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead);
+
+    /// <summary>The placement's safety margin: one of the generator's widest blocks (<see cref="PlacementMarginBytes"/>).</summary>
+    private long MarginBytes => PlacementMarginBytes(StreamingWindow.WidestBlockBytes(_transformer));
 
     /// <summary>The activation allowance the block placement keeps free beyond the clip's frame cache. The refiner and the decoder are not in it:
     /// they are uploaded before the placement, so the planner counts them as used.</summary>
     public const long DefaultStreamingHeadroomBytes = 1L << 30;
 
-    /// <summary>The bytes the block placement keeps free: the chosen mode's frame-cache need, <see cref="DefaultStreamingHeadroomBytes"/> and the
-    /// streaming window, which is uploaded right after the placement. An override replaces the sum.</summary>
-    public static long PlacementHeadroomBytes(long kvNeedBytes, long windowBytes, long? overrideBytes) =>
-        overrideBytes ?? kvNeedBytes + DefaultStreamingHeadroomBytes + windowBytes;
+    /// <summary>The safety margin the placement keeps beside the terms it itemizes: one widest block. The device also holds allocations made after
+    /// the placement that no term names: per-GEMM transient casts of BF16 weights to the F16 branch dtype (135 MiB for one L FFN weight), cuBLAS
+    /// workspace, and stream-ordered pool slack between the upload and compute streams. Without it a 24 GB card ran FastFrames-L with 546 MB
+    /// (3 latent frames) and 336 MB (21) left beyond the plan, and the 3-frame clip ran out of memory mid-denoise.</summary>
+    public static long PlacementMarginBytes(long widestBlockBytes) => widestBlockBytes;
+
+    /// <summary>The bytes the block placement keeps free: the chosen mode's frame-cache need, <see cref="DefaultStreamingHeadroomBytes"/>, the
+    /// streaming window, which is uploaded right after the placement, and the safety margin. An override replaces the sum.</summary>
+    public static long PlacementHeadroomBytes(long kvNeedBytes, long windowBytes, long marginBytes, long? overrideBytes) =>
+        overrideBytes ?? kvNeedBytes + DefaultStreamingHeadroomBytes + windowBytes + marginBytes;
 
     /// <summary>The check for a resident cache in the auto mode, in the same terms as the placement's headroom: the cache must fit beside the
-    /// window and the activation allowance, so a resident choice never leaves less than the placement reserves.</summary>
-    public static bool ResidentCacheFits(long freeBytes, long windowBytes, long kvNeedBytes) =>
-        freeBytes - windowBytes - DefaultStreamingHeadroomBytes >= kvNeedBytes;
+    /// window, the activation allowance and the margin, so a resident choice never leaves less than the placement reserves.</summary>
+    public static bool ResidentCacheFits(long freeBytes, long windowBytes, long marginBytes, long kvNeedBytes) =>
+        freeBytes - windowBytes - DefaultStreamingHeadroomBytes - marginBytes >= kvNeedBytes;
 
     /// <summary>The placement releases a pinned prefix when the clip is longer than the prefix was sized for, or streaming is forced; mirrors the
     /// release in BlockStreamingScope.</summary>
@@ -259,6 +271,44 @@ public sealed class FastFramesPipeline : IDisposable
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
         DType slot = _transformer.BranchActivation(_backend, singleGroup: true);
         CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, slot, freeBytes, totalBytes);
+    }
+
+    /// <summary>The check after the placement, in the placement's terms: the free VRAM must still hold the frame cache, the activation allowance and
+    /// the part of the window the prime has not uploaded yet. A prefix sized by the placement always passes; this refuses the clip the placement
+    /// could not make room for even at prefix 0, before a frame runs, instead of running it into an out-of-memory mid-denoise. With a headroom
+    /// override the caller replaced those terms, so only the cache is checked.</summary>
+    private void CheckPlacedFitsNow(int latentFrames, bool offload, int streamedBlocks)
+    {
+        if (StreamingHeadroomOverride is not null)
+        {
+            CheckKvFitsNow(latentFrames, offload);
+            return;
+        }
+        (long freeBytes, long totalBytes) = _backend.GetVramInfo();
+        long kvNeed = KvNeedFor(latentFrames, offload);
+        long unprimed = UnprimedWindowBytes(streamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer));
+        CheckPlacedFits(_config.Name, kvNeed, unprimed, latentFrames, freeBytes, totalBytes);
+    }
+
+    /// <summary>The window bytes still to be uploaded after the prime: the window holds <c>prefetchAhead + 2</c> streamed blocks at its peak and the
+    /// prime uploads <c>prefetchAhead + 1</c>, each capped at the streamed count. Zero when nothing streams.</summary>
+    internal static long UnprimedWindowBytes(int streamedBlocks, int prefetchAhead, long widestBlockBytes) =>
+        (Math.Min(prefetchAhead + 2, streamedBlocks) - Math.Min(prefetchAhead + 1, streamedBlocks)) * widestBlockBytes;
+
+    /// <summary>Throws when the free VRAM after the placement cannot hold the frame cache, the activation allowance and the unprimed window. A backend
+    /// that reports no VRAM is not checked.</summary>
+    /// <exception cref="InvalidOperationException">The clip does not fit beside the placed generator.</exception>
+    internal static void CheckPlacedFits(string name, long kvNeedBytes, long unprimedWindowBytes, int latentFrames, long freeBytes, long totalBytes)
+    {
+        if (totalBytes <= 0)
+            return;
+        long need = kvNeedBytes + DefaultStreamingHeadroomBytes + unprimedWindowBytes;
+        if (need <= freeBytes)
+            return;
+        throw new InvalidOperationException(
+            $"{name} needs {need >> 20} MiB free after placing the generator for {latentFrames} latent frames (frame cache {kvNeedBytes >> 20} MiB, "
+            + $"activations {DefaultStreamingHeadroomBytes >> 20} MiB, streaming window {unprimedWindowBytes >> 20} MiB still to upload); the device has "
+            + $"{freeBytes >> 20} MiB free of {totalBytes >> 20} MiB. Generate fewer frames, or free VRAM first.");
     }
 
     /// <summary>Refuses a clip whose frame-wise cache cannot fit in the free VRAM, before any frame is denoised. The cache keeps every
@@ -316,22 +366,29 @@ public sealed class FastFramesPipeline : IDisposable
             // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
             // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
             // prefix is sized again then; a shorter or equal one reuses it. TokenLoad is the clip's token count, as Wan's pin takes it.
+            // The headroom is the chosen mode's frame-cache need, the activation allowance, the window (prefetchAhead + 2 streamed blocks), which
+            // is uploaded right after the placement, and the safety margin. The window is folded in here, so the scope's own plan line prints
+            // "window if streamed 0 MB"; this line names each term.
+            long window = WindowBytes, margin = MarginBytes;
+            long headroom = PlacementHeadroomBytes(kvNeed, window, margin, StreamingHeadroomOverride);
+            Logs.Info($"[VRAM] {_config.Name}/denoise headroom {ByteFormat.Mb(headroom)}"
+                + (StreamingHeadroomOverride is null
+                    ? $": frame cache {ByteFormat.Mb(kvNeed)} ({(offload ? "offloaded" : "resident")}, {latentFrames} latent frames), "
+                        + $"activations {ByteFormat.Mb(DefaultStreamingHeadroomBytes)}, window {ByteFormat.Mb(window)}, margin {ByteFormat.Mb(margin)}."
+                    : " (override)."));
             placed = BlockStreamingScope.Open(new BlockStreamingOptions
             {
                 Backend = _backend,
                 Denoiser = _transformer,
                 ModelName = _config.Name,
-                // The headroom is the chosen mode's frame-cache need, the activation allowance and the window (prefetchAhead + 1 streamed blocks),
-                // which is uploaded right after the placement.
-                HeadroomBytes = PlacementHeadroomBytes(kvNeed, StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
-                    StreamingHeadroomOverride),
+                HeadroomBytes = headroom,
                 Mode = StreamingMode,
                 Pin = _generatorPin,
                 TokenLoad = (long)latentFrames * _gridHeight * _gridWidth,
             });
             LastStreamedBlocks = placed.StreamedBlocks;
-            // Free VRAM is read again now that the placement has uploaded its prefix; the admission check ran before that upload.
-            CheckKvFitsNow(latentFrames, offload);
+            // Free VRAM is read again now that the placement has uploaded its prefix and primed the window; the admission check ran before that.
+            CheckPlacedFitsNow(latentFrames, offload, placed.StreamedBlocks);
         }
         catch
         {

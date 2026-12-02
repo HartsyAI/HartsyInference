@@ -85,7 +85,8 @@ public sealed class BlockStreamingController : IDisposable
 
     /// <summary>Call before block <paramref name="blockIdx"/>'s forward pass: awaits it, prefetches ahead, evicts past retain window.</summary>
     /// <remarks>Kicks off prefetch for <c>blockIdx + prefetchAhead</c> and evicts <c>blockIdx - retainBehind - 1</c> if outside the retain
-    /// window. Indexes outside <c>[0, BlockCount)</c> are no-ops.</remarks>
+    /// window. Indexes outside <c>[0, BlockCount)</c> are no-ops. Block 0 starts a pass: every block past the prefetch window is evicted
+    /// first, so the previous pass's tail does not stay on the device beside this pass's window.</remarks>
     public void BeforeBlockForward(int blockIdx)
     {
         ThrowIfDisposed();
@@ -93,6 +94,17 @@ public sealed class BlockStreamingController : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(blockIdx),
                 $"Block index {blockIdx} out of range [0, {_blocks.Count}).");
+        }
+
+        // A pass starts again at block 0. The previous pass's last block was never evicted (no later block's call reaches it), so without
+        // this it stayed on the device through the whole next pass: prefetchAhead + 3 blocks at the peak, one more than the window the
+        // placement reserves (StreamingWindow.Bytes).
+        if (blockIdx == 0)
+        {
+            for (int i = _prefetchAhead + 1; i < _blocks.Count; i++)
+            {
+                EvictBlock(i);
+            }
         }
 
         EnsureResident(blockIdx);

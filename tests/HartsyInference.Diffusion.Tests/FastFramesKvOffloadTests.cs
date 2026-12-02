@@ -78,21 +78,27 @@ public sealed class FastFramesOffloadBoundaryTests
     private const long Mb = 1L << 20;
 
     [Fact]
-    public void AResidentCacheFitsExactlyBesideTheWindowAndTheActivationAllowanceAndNotOneByteLess()
+    public void AResidentCacheFitsExactlyBesideTheWindowTheActivationAllowanceAndTheMarginAndNotOneByteLess()
     {
-        long need = 100 * Mb, window = 50 * Mb, room = need + window + FastFramesPipeline.DefaultStreamingHeadroomBytes;
-        Assert.True(FastFramesPipeline.ResidentCacheFits(freeBytes: room, windowBytes: window, kvNeedBytes: need));
-        Assert.False(FastFramesPipeline.ResidentCacheFits(freeBytes: room - 1, windowBytes: window, kvNeedBytes: need));
+        long need = 100 * Mb, window = 50 * Mb, margin = 25 * Mb, room = need + window + margin + FastFramesPipeline.DefaultStreamingHeadroomBytes;
+        Assert.True(FastFramesPipeline.ResidentCacheFits(freeBytes: room, windowBytes: window, marginBytes: margin, kvNeedBytes: need));
+        Assert.False(FastFramesPipeline.ResidentCacheFits(freeBytes: room - 1, windowBytes: window, marginBytes: margin, kvNeedBytes: need));
     }
 
     [Fact]
-    public void ThePlacementHeadroomIsTheCacheNeedPlusTheActivationAllowancePlusTheWindowUnlessOverridden()
+    public void ThePlacementHeadroomIsTheCacheNeedPlusTheActivationAllowancePlusTheWindowPlusTheMarginUnlessOverridden()
     {
-        const long need = 100 * Mb, window = 50 * Mb;
-        Assert.Equal(need + FastFramesPipeline.DefaultStreamingHeadroomBytes + window,
-            FastFramesPipeline.PlacementHeadroomBytes(need, window, overrideBytes: null));
+        const long need = 100 * Mb, window = 50 * Mb, margin = 25 * Mb;
+        Assert.Equal(need + FastFramesPipeline.DefaultStreamingHeadroomBytes + window + margin,
+            FastFramesPipeline.PlacementHeadroomBytes(need, window, margin, overrideBytes: null));
         Assert.Equal(1L << 30, FastFramesPipeline.DefaultStreamingHeadroomBytes);
-        Assert.Equal(7 * Mb, FastFramesPipeline.PlacementHeadroomBytes(kvNeedBytes: 1, windowBytes: 0, overrideBytes: 7 * Mb));
+        Assert.Equal(7 * Mb, FastFramesPipeline.PlacementHeadroomBytes(kvNeedBytes: 1, windowBytes: 0, marginBytes: 1, overrideBytes: 7 * Mb));
+    }
+
+    [Fact]
+    public void TheMarginIsOneWidestBlock()
+    {
+        Assert.Equal(670 * Mb, FastFramesPipeline.PlacementMarginBytes(widestBlockBytes: 670 * Mb));
     }
 
     [Fact]
@@ -108,14 +114,14 @@ public sealed class FastFramesOffloadBoundaryTests
     public void AutoChoosesOffloadWhenOnlyTheCacheAndWindowWouldFitWithoutTheAllowance()
     {
         // The cache and the window fit the free VRAM, but not the activation allowance the placement keeps as well.
-        Assert.False(FastFramesPipeline.ResidentCacheFits(freeBytes: 150 * Mb, windowBytes: 50 * Mb, kvNeedBytes: 100 * Mb));
+        Assert.False(FastFramesPipeline.ResidentCacheFits(freeBytes: 150 * Mb, windowBytes: 50 * Mb, marginBytes: 0, kvNeedBytes: 100 * Mb));
     }
 
     [Fact]
     public void AFreeAmountThatFitsTheCacheButNotTheWindowForcesOffload()
     {
         // The cache fits the free VRAM on its own, but the window the placement uploads after it does not: a resident choice would then fail the check.
-        Assert.False(FastFramesPipeline.ResidentCacheFits(freeBytes: 6000 * Mb, windowBytes: 3000 * Mb, kvNeedBytes: 5000 * Mb));
+        Assert.False(FastFramesPipeline.ResidentCacheFits(freeBytes: 6000 * Mb, windowBytes: 3000 * Mb, marginBytes: 0, kvNeedBytes: 5000 * Mb));
     }
 
     [Fact]

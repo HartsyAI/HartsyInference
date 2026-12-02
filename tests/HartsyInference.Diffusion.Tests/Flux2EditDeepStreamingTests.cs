@@ -19,7 +19,7 @@ public sealed class Flux2EditDeepStreamingTests
     private const int PrefetchAhead = BlockStreamingOptions.DefaultPrefetchAhead;
 
     [Fact]
-    public void AStreamDeeperThanTheWindowLoadsAllButTheLastBlockEachForwardAndReleasesEveryLoad()
+    public void AStreamDeeperThanTheWindowLoadsEveryBlockEachForwardAndReleasesEveryLoad()
     {
         using Flux2EditStreamingFixture fixture = new(deep: true);
         int blocks = fixture.Transformer.BlockCount;
@@ -29,9 +29,9 @@ public sealed class Flux2EditDeepStreamingTests
         Run streamed = fixture.Edit(LowVramMode.ForceOn);
 
         Assert.Equal(blocks, fixture.Pipeline.LastStreamedBlocks);
-        // The first forward loads every block; the last block of a forward is still held when the next one starts, so each later forward
-        // loads all but that one.
-        Assert.Equal(blocks + (Forwards - 1) * (blocks - 1), fixture.Cache.Loads);
+        // Every forward loads every block: a forward that starts at block 0 evicts the previous forward's last block, so the device never
+        // holds it beside the new forward's window.
+        Assert.Equal(Forwards * blocks, fixture.Cache.Loads);
         Assert.Equal(fixture.Cache.Loads, fixture.Cache.Releases);
         Assert.Empty(fixture.Cache.Held);
         Assert.Null(fixture.Transformer.BeforeBlockForward);
