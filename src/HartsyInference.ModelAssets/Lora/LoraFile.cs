@@ -78,6 +78,7 @@ public sealed class LoraFile : IDisposable
                     LoraFormat.ComfyZImageDit => ZImageLoraMapper.ParseLayers(loader),
                     LoraFormat.KohyaWan or LoraFormat.DiffusersWan => WanLoraMapper.ParseLayers(loader, format, out fullWeightDiffs),
                     LoraFormat.Flux3 => Flux3LoraMapper.ParseLayers(loader, ownedTensors),
+                    LoraFormat.Flux2 => Flux2LoraMapper.ParseLayers(loader, ownedTensors),
                     LoraFormat.MossImage => MossImageLoraMapper.ParseLayers(loader),
                     LoraFormat.Anima => AnimaLoraMapper.ParseLayers(loader),
                     LoraFormat.Krea2 => Krea2LoraMapper.ParseLayers(loader),

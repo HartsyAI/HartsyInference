@@ -59,12 +59,13 @@ public sealed unsafe class Flux2EditLoraTests : IDisposable
     ];
 
     [Fact]
-    public void AKleinNamedLoraIsDetectedAsDiffusersAndEveryModuleLandsOnAConvertedWeight()
+    public void AKleinNamedLoraIsDetectedAsFlux2AndEveryModuleLandsOnAConvertedWeight()
     {
         string path = SaveKlein("klein", KleinModules);
 
         using LoraFile file = LoraFile.Load(path);
-        Assert.Equal(LoraFormat.DiffusersFlux, file.Format);
+        // ff.linear_out is a FLUX.2-only module, so the file is read by the FLUX.2 mapper.
+        Assert.Equal(LoraFormat.Flux2, file.Format);
         Assert.Equal(KleinModules.Length, file.Layers.Count);
 
         Dictionary<string, Tensor> converted = IrisZTestData.Converted(zeroModality: true);
