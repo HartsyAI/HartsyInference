@@ -12,8 +12,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <summary>Everything about a model's memory that does not depend on the request or the device, read once from its
 /// checkpoint header(s) and cached for the life of the process.</summary>
 /// <remarks><para>Keyed by the spec's identity plus the checkpoint's size and modification time, so replacing a file on
-/// disk is picked up on the next call while every other call is a dictionary hit. Values are <see cref="Lazy{T}"/> so
-/// concurrent first requests for one model read its header once, not once each.</para>
+/// disk is picked up on the next call while every other call is a dictionary hit. The key also holds the build each side
+/// model with several builds has in use (<see cref="SideModels.Choices"/>), so the encoder a setting selects is the one
+/// sized. Values are <see cref="Lazy{T}"/> so concurrent first requests for one model read its header once, not once each.</para>
 /// <para>Unbounded by design: one entry per distinct checkpoint a process has been asked about, each a few dtype
 /// buckets — the model library, not the request volume, sets the size.</para></remarks>
 internal sealed class CheckpointMemoryProfile
@@ -38,12 +39,17 @@ internal sealed class CheckpointMemoryProfile
     /// <see cref="Core.Memory.Vram.Streaming.StreamingWindow"/> reserves. The controller uploads block k + prefetchAhead before it evicts k - 1.</summary>
     internal const int StreamWindowBlocks = Core.Memory.Vram.Streaming.BlockStreamingOptions.DefaultPrefetchAhead + 2;
 
+    /// <summary>Host memory a GPU run holds beside its weights: the CUDA context and the cuBLAS and cuDNN libraries with their host buffers.</summary>
+    internal const long HostRuntimeBytes = 1536L << 20;
+
     private static readonly ConcurrentDictionary<ProfileKey, Lazy<CheckpointMemoryProfile>> Cache = new();
 
     private CheckpointMemoryProfile(string familyId, int defaultFrames, MemoryCapabilities capabilities,
         CheckpointWeightInventory checkpoint, CheckpointWeightInventory? textEncoder, CheckpointWeightInventory? vae,
-        RecipeMemoryModel? model)
+        RecipeMemoryModel? model, HostMemoryModel? hostModel, CheckpointWeightInventory hostCheckpoint)
     {
+        HostModel = hostModel;
+        HostCheckpoint = hostCheckpoint;
         FamilyId = familyId;
         DefaultFrames = defaultFrames;
         Capabilities = capabilities;
@@ -69,6 +75,12 @@ internal sealed class CheckpointMemoryProfile
     private CheckpointWeightInventory? Vae { get; }
 
     private RecipeMemoryModel? Model { get; }
+
+    private HostMemoryModel? HostModel { get; }
+
+    /// <summary>The checkpoint as the recipe loads it: every shard when the spec names one shard file, which <see cref="Checkpoint"/>
+    /// reads alone.</summary>
+    private CheckpointWeightInventory HostCheckpoint { get; }
 
     /// <summary>The cached profile for <paramref name="spec"/>, reading its header(s) on first use only.</summary>
     /// <exception cref="FileNotFoundException">The spec names no readable checkpoint.</exception>
@@ -129,6 +141,47 @@ internal sealed class CheckpointMemoryProfile
         };
     }
 
+    /// <summary>The host memory a run holds: the weight copies the load makes, the weights it reads as file views, the runtime, and
+    /// when <paramref name="streamed"/> the streaming window's host staging.</summary>
+    /// <remarks>Each text encoder's token embedding is counted as an F32 copy, which the encoder loaders make. The denoiser's copies
+    /// come from the recipe's <see cref="HostMemoryModel"/>; a family that declares none is counted with its denoiser mapped.</remarks>
+    /// <param name="keepsNvfp4Packed">Whether the device multiplies NVFP4 natively, so the text encoder's groups stay packed file views.</param>
+    public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false)
+    {
+        List<HostMemoryPart> parts = [];
+        (long ditOwned, long ditMapped) = HostCheckpoint.HostBytes(MemoryComponent.Denoiser, HostModel?.DenoiserCopiedAs,
+            HostModel?.DenoiserNvfp4As, embeddingToF32: false);
+        bool firm = HostModel?.Refuses == true;
+        parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped, firm));
+        CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
+        if (encoder is not null)
+        {
+            (long owned, long mapped) = encoder.HostBytes(MemoryComponent.TextEncoder, null,
+                keepsNvfp4Packed ? null : HostModel?.TextEncoderNvfp4As, embeddingToF32: true);
+            parts.Add(new HostMemoryPart("text encoder", owned, mapped, firm));
+        }
+        CheckpointWeightInventory? vae = HostCheckpoint.Has(MemoryComponent.Vae) ? HostCheckpoint : Vae;
+        if (vae is not null)
+        {
+            (long owned, long mapped) = vae.HostBytes(MemoryComponent.Vae, null, null, embeddingToF32: false);
+            parts.Add(new HostMemoryPart("VAE", owned, mapped));
+        }
+        parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
+        if (streamed && HostCheckpoint.DenoiserBlockCount > 0 && HostCheckpoint.StoredBytes(MemoryComponent.Denoiser) is > 0 and long stored)
+        {
+            // The streaming window's blocks staged on the host, at the size the denoiser holds them.
+            long window = HostCheckpoint.DenoiserWidestBlockBytes * Math.Min(StreamWindowBlocks, HostCheckpoint.DenoiserBlockCount);
+            parts.Add(new HostMemoryPart("streaming staging", (long)((Int128)window * (ditOwned + ditMapped) / stored), 0));
+        }
+        return new HostMemoryEstimate
+        {
+            OwnedBytes = parts.Sum(part => part.OwnedBytes),
+            MappedBytes = parts.Sum(part => part.MappedBytes),
+            Declared = HostModel is not null,
+            Parts = parts,
+        };
+    }
+
     /// <summary>A component's bytes: bundled in the checkpoint when it carries one, else the recipe's side model.</summary>
     private long ComponentBytes(MemoryComponent component, CheckpointWeightInventory? side, Func<DType, bool> quant) =>
         Checkpoint.Has(component) ? Checkpoint.ResidentBytes(component, quant) : side?.ResidentBytes(component, quant) ?? 0;
@@ -144,6 +197,7 @@ internal sealed class CheckpointMemoryProfile
 
         MemoryCapabilities capabilities;
         RecipeMemoryModel? model;
+        HostMemoryModel? hostModel;
         int defaultFrames = 1;
         if (video)
         {
@@ -152,6 +206,7 @@ internal sealed class CheckpointMemoryProfile
                 ?? throw new RecipeNotRegisteredException(Modality.Video, familyId, VideoRecipeRegistry.RegisteredNames);
             capabilities = recipe.MemorySupports;
             model = recipe.DescribeMemory(representative);
+            hostModel = recipe.DescribeHostMemory;
             defaultFrames = recipe.DefaultsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec)).Frames;
         }
         else
@@ -161,10 +216,32 @@ internal sealed class CheckpointMemoryProfile
             ResolvedModelVariant? variant = recipe is null ? null : RecipeResolution.ResolveVariant(recipe.Variants, spec);
             capabilities = recipe?.MemorySupportsFor(variant) ?? MemoryCapabilities.None;
             model = recipe?.DescribeMemoryFor(variant, representative);
+            hostModel = recipe?.DescribeHostMemoryFor(variant);
         }
         return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
-            SideInventory(model?.Vae is null ? null : SideModelSet.Of(model.Vae), MemoryComponent.Vae), model);
+            SideInventory(model?.Vae is null ? null : SideModelSet.Of(model.Vae), MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint);
+    }
+
+    /// <summary>Every shard of the set a single-file spec names one of, as the recipes load it; null when the file stands alone or a
+    /// sibling cannot be read.</summary>
+    private static CheckpointWeightInventory? ShardSet(ModelLayout layout)
+    {
+        if (layout.Kind != ModelLayoutKind.SingleFile)
+            return null;
+        try
+        {
+            IReadOnlyList<string> shards = HfCheckpointDirectory.CheckpointFiles(layout.RepresentativeFile);
+            return shards.Count > 1
+                ? CheckpointWeightInventory.FromFiles(shards.Select(shard =>
+                    ((IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor>)CheckpointHeader.Read(shard).Descriptors.Values, MemoryComponent.Denoiser)))
+                : null;
+        }
+        catch (Exception unreadable) when (unreadable is IOException or UnauthorizedAccessException or InvalidDataException
+            or FormatException or ArgumentException or NotSupportedException or System.Text.Json.JsonException or OverflowException)
+        {
+            return null;
+        }
     }
 
     /// <summary>One file's descriptors, reusing the representative header already read.</summary>
@@ -209,9 +286,11 @@ internal sealed class CheckpointMemoryProfile
         return CheckpointWeightInventory.FromDescriptors(tensors.Values, component);
     }
 
-    /// <summary>A spec's identity plus its checkpoint's stamp, so an edited or replaced file re-profiles.</summary>
+    /// <summary>A spec's identity plus its checkpoint's stamp, so an edited or replaced file re-profiles, plus the build each
+    /// side model with several builds has in use and whether it is on disk, so a changed setting or a newly landed build
+    /// re-profiles too.</summary>
     private readonly record struct ProfileKey(Modality Modality, string Requested, string? CatalogId, string FullPath,
-        long Length, DateTime LastWriteUtc)
+        long Length, DateTime LastWriteUtc, string SideBuilds)
     {
         public static ProfileKey For(ModelSpec spec)
         {
@@ -220,7 +299,22 @@ internal sealed class CheckpointMemoryProfile
             (long length, DateTime written) = file.Exists
                 ? (file.Length, file.LastWriteTimeUtc)
                 : (0L, Directory.GetLastWriteTimeUtc(path));
-            return new ProfileKey(spec.Modality, spec.Requested ?? "", spec.Catalog?.Id, path, length, written);
+            return new ProfileKey(spec.Modality, spec.Requested ?? "", spec.Catalog?.Id, path, length, written, SideBuildsInUse());
         }
+
+        /// <summary>Each choice's build and whether it is on disk; a setting that names no build, or a file that cannot be checked, is
+        /// keyed as unreadable rather than thrown, so one bad value never breaks the estimate of a model that does not use it.</summary>
+        private static string SideBuildsInUse() => string.Join(",", SideModels.Choices.Select(choice =>
+        {
+            try
+            {
+                SideModelBuild build = choice.Selected;
+                return $"{build.Value}:{(ModelDownloader.IsOnDisk(build.Set) ? 1 : 0)}";
+            }
+            catch (Exception unreadable) when (unreadable is ArgumentException or IOException or UnauthorizedAccessException)
+            {
+                return "unreadable";
+            }
+        }));
     }
 }

@@ -329,8 +329,8 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     private const long LowHostMemoryBytes = 2L << 30;
 
     /// <summary>One line on host memory when blocks stream. A streamed DiT is not smaller on the host: every block stays in host RAM for
-    /// the whole loop and is copied to the device each forward, so a host short of RAM pages and every step slows. Nothing plans for
-    /// this yet (the 9B measured 36.5 GB of process commit), so the run says what it holds and what the machine has left.</summary>
+    /// the whole loop and is copied to the device each forward, so a host short of RAM pages and every step slows. The engine's host
+    /// check refuses a run whose copies cannot fit before it loads; this line says what this run holds and what the machine has left.</summary>
     private void LogStreamedHostMemory(int streamedBlocks)
     {
         try

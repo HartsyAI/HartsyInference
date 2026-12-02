@@ -21,6 +21,21 @@ public sealed class HostMemoryInfoTests : IDisposable
     }
 
     [Fact]
+    public void MemTotal_IsReadInBytes()
+    {
+        Assert.Equal(8L * 1024, HostMemoryInfo.MemTotalBytes("MemTotal:  8 kB\nMemFree:  1 kB\nMemAvailable:  3 kB\n"));
+        Assert.Null(HostMemoryInfo.MemTotalBytes("MemFree:  1 kB\n"));
+    }
+
+    [Fact]
+    public void TotalIsAtLeastWhatIsAvailable()
+    {
+        // Both read live: on a platform that answers, the machine's total can never be below what is free on it.
+        if (HostMemoryInfo.TotalBytes() is long total && HostMemoryInfo.AvailableBytes() is long available)
+            Assert.True(total >= available, $"total {total} below available {available}");
+    }
+
+    [Fact]
     public void V2_LimitLessWorkingSet_CountsInactiveFileCacheAsFree()
     {
         // A 46 GiB pod with 40 GiB charged, 10 GiB of it inactive file cache: 46 - (40 - 10) = 16 GiB.
@@ -177,6 +192,39 @@ public sealed class HostMemoryInfoTests : IDisposable
 
     [Fact]
     public void NoCgroupFiles_IsNull() => Assert.Null(HostMemoryInfo.CgroupAvailableBytes(_root, "0::/\n"));
+
+    [Fact]
+    public void Total_IsTheCgroupLimitNotWhatIsLeft()
+    {
+        // A 46 GiB pod with 8 GiB held by a sibling and 15 GiB of active cache: the total is the limit, whatever is charged now.
+        WriteV2(_root, $"{46 * GiB}", 23 * GiB, 0);
+        long? limit = HostMemoryInfo.CgroupLimitBytes(_root, "0::/\n");
+        Assert.Equal(46 * GiB, limit);
+        Assert.Equal(46 * GiB, HostMemoryInfo.TotalOf(251 * GiB, limit));
+        // A machine smaller than the limit keeps its own total.
+        Assert.Equal(32 * GiB, HostMemoryInfo.TotalOf(32 * GiB, limit));
+    }
+
+    [Fact]
+    public void Total_TheTightestLimitWins_AndNoLimitLeavesMemTotal()
+    {
+        WriteV2(_root, $"{64 * GiB}", 44 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice"), $"{12 * GiB}", 8 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice", "app"), "max", 8 * GiB, 0);
+        Assert.Equal(12 * GiB, HostMemoryInfo.CgroupLimitBytes(_root, "0::/slice/app\n"));
+        WriteV1(Path.Combine(_root, "v1", "memory"), 9223372036854771712, 30 * GiB, "");
+        Assert.Null(HostMemoryInfo.CgroupLimitBytes(Path.Combine(_root, "v1"), "12:memory:/\n"));
+        Assert.Equal(64 * GiB, HostMemoryInfo.TotalOf(64 * GiB, null));
+    }
+
+    [Fact]
+    public void Total_AZeroFigureIsUnread()
+    {
+        Assert.Equal(64 * GiB, HostMemoryInfo.TotalOf(64 * GiB, 0));
+        Assert.Equal(16 * GiB, HostMemoryInfo.TotalOf(0, 16 * GiB));
+        Assert.Null(HostMemoryInfo.TotalOf(0, 0));
+        Assert.Null(HostMemoryInfo.TotalOf(null, null));
+    }
 
     // mountinfo escapes a backslash, space and tab in a path as three octal digits.
     private static string Escaped(string path) => path.Replace("\\", "\\134").Replace(" ", "\\040").Replace("\t", "\\011");

@@ -1,0 +1,17 @@
+namespace HartsyInference.Engine.Planning.Memory;
+
+/// <summary>Whether a generation's host memory fits this machine, and why.</summary>
+public sealed record HostMemoryFit
+{
+    /// <summary>The verdict.</summary>
+    public required HostMemoryVerdict Verdict { get; init; }
+
+    /// <summary>The estimate the verdict was judged from.</summary>
+    public required HostMemoryEstimate Estimate { get; init; }
+
+    /// <summary>The machine's host RAM, as <c>HostMemoryInfo.TotalBytes</c> read it; null when unknown.</summary>
+    public long? TotalBytes { get; init; }
+
+    /// <summary>A one-line, user-facing explanation that names the requirement.</summary>
+    public required string Reason { get; init; }
+}

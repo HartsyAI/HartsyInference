@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
@@ -36,6 +37,13 @@ internal sealed record LongCatSideModels(Func<(T5TextEncoder Encoder, T5Tokenize
 /// first-frame conditioning, latent decode) that the base and avatar families run in common.</summary>
 internal static class LongCatRecipeSupport
 {
+    /// <summary>The host copies a LongCat load makes: an F32 DiT is copied to BF16 while <c>numerics.longcatDitBf16</c> is on (the default);
+    /// BF16, F16 and INT8 releases stay mapped.</summary>
+    internal static HostMemoryModel HostMemory => new()
+    {
+        DenoiserCopiedAs = stored => stored == DType.F32 && EngineKnobs.LongCatDitBf16.Value ? DType.BF16 : stored,
+    };
+
     /// <summary>Temporal compression of the Wan 2.1 VAE: a clip of <c>1 + 4·(latentFrames − 1)</c> frames.</summary>
     internal const int TemporalCompressionFactor = 4;
 

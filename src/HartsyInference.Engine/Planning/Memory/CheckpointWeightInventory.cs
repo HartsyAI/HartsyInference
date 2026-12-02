@@ -33,7 +33,18 @@ internal sealed class CheckpointWeightInventory
         @"(?:^|\.)(blocks|transformer_blocks|double_blocks|single_blocks|single_transformer_blocks|joint_blocks|layers)\.(\d+)\.",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    /// <summary>Token-embedding tables the text-encoder loaders copy to F32, by the key suffixes their checkpoints use.</summary>
+    private static readonly string[] EmbeddingSuffixes =
+        ["embed_tokens.weight", "shared.weight", "token_embedding.weight", "wte.weight", "word_embeddings.weight"];
+
     private readonly Dictionary<MemoryComponent, Dictionary<DType, DTypeBucket>> _buckets = [];
+
+    /// <summary>Packed U8 <c>.weight</c> tensors and the <c>.weight_scale</c> names seen, to tell NVFP4 groups from plain U8.</summary>
+    private readonly Dictionary<MemoryComponent, Dictionary<string, long>> _packedCandidates = [];
+
+    private readonly HashSet<string> _blockScaleNames = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<MemoryComponent, long> _embeddingElements = [];
 
     private CheckpointWeightInventory()
     {
@@ -125,6 +136,44 @@ internal sealed class CheckpointWeightInventory
         return total;
     }
 
+    /// <summary>Bytes of NVFP4 groups (a U8 <c>.weight</c> with a <c>.weight_scale</c> companion) in <paramref name="component"/>, as stored.</summary>
+    public long Nvfp4PackedBytes(MemoryComponent component) =>
+        _packedCandidates.TryGetValue(component, out Dictionary<string, long>? packed)
+            ? packed.Where(kv => _blockScaleNames.Contains(kv.Key + "_scale")).Sum(kv => kv.Value)
+            : 0;
+
+    /// <summary>The host memory <paramref name="component"/> takes once loaded: owned copies (process commit) and bytes left as views of
+    /// the file (page cache).</summary>
+    /// <param name="copiedAs">The dtype a stored float tensor is copied to at load; a tensor whose dtype it keeps stays mapped. Null copies nothing.</param>
+    /// <param name="nvfp4As">The dtype NVFP4 groups are unpacked to (two values per stored byte); null keeps them packed and mapped.</param>
+    /// <param name="embeddingToF32">Whether a non-F32 token-embedding table is copied to F32, as the text-encoder loaders do.</param>
+    public (long Owned, long Mapped) HostBytes(MemoryComponent component, Func<DType, DType>? copiedAs, DType? nvfp4As, bool embeddingToF32)
+    {
+        if (!_buckets.TryGetValue(component, out Dictionary<DType, DTypeBucket>? byDtype))
+        {
+            return (0, 0);
+        }
+        long owned = 0, mapped = 0;
+        foreach ((DType dtype, DTypeBucket bucket) in byDtype)
+        {
+            DType copied = dtype.IsQuantized ? dtype : copiedAs?.Invoke(dtype) ?? dtype;
+            if (copied == dtype)
+                mapped += bucket.StoredBytes;
+            else
+                owned += copied.ComputeByteCount(bucket.MatrixElements + bucket.NonMatrixElements);
+        }
+        if (nvfp4As is DType unpacked && Nvfp4PackedBytes(component) is > 0 and long packed)
+        {
+            mapped -= packed;
+            owned += unpacked.ComputeByteCount(2 * packed);
+        }
+        if (embeddingToF32)
+        {
+            owned += 4 * _embeddingElements.GetValueOrDefault(component);
+        }
+        return (owned, Math.Max(0, mapped));
+    }
+
     /// <summary>Denoiser bytes that must stay resident while its blocks stream: the shared (non-block) weights plus
     /// <paramref name="windowBlocks"/> blocks at the widest block's size, scaled by the same stored-to-resident ratio as the whole
     /// denoiser. The widest block, not the average, because that is what the streaming window holds (<c>StreamingWindow.Bytes</c>): a
@@ -180,6 +229,21 @@ internal sealed class CheckpointWeightInventory
             byDtype[descriptor.DType] = bucket;
         }
         bucket.StoredBytes += descriptor.ByteLength;
+        if (descriptor.DType == DType.U8 && descriptor.Name.EndsWith(".weight", StringComparison.Ordinal))
+        {
+            if (!_packedCandidates.TryGetValue(component, out Dictionary<string, long>? packed))
+                _packedCandidates[component] = packed = new Dictionary<string, long>(StringComparer.Ordinal);
+            packed[descriptor.Name] = descriptor.ByteLength;
+        }
+        else if (descriptor.Name.EndsWith(".weight_scale", StringComparison.Ordinal))
+        {
+            _blockScaleNames.Add(descriptor.Name);
+        }
+        if (descriptor.DType != DType.F32 && !descriptor.DType.IsQuantized
+            && EmbeddingSuffixes.Any(suffix => descriptor.Name.EndsWith(suffix, StringComparison.Ordinal)))
+        {
+            _embeddingElements[component] = _embeddingElements.GetValueOrDefault(component) + descriptor.Shape.ElementCount;
+        }
         if (descriptor.Shape.Rank == 2)
         {
             bucket.MatrixBytes += descriptor.ByteLength;
