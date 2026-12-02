@@ -139,6 +139,7 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
 
         for (int i = 0; i < _config.NumLayers; i++)
             _blocks[i].LoadWeights(weights, $"{prefix}layers.{i}");
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(EnumerateWeights());
 
         Logs.Verbose($"LlamaStyleEncoder loaded: {_config.NumLayers} layers, hidden={_config.HiddenSize}, " +
                   $"q_heads={_config.NumQueryHeads}, kv_heads={_config.NumKvHeads}, head_dim={_config.HeadDim}");

@@ -35,6 +35,8 @@ public sealed class Qwen35TextEncoder : IMultimodalFinalHiddenStateEncoder, IDis
         _owner = owner;
         _widened = widened;
         EmbeddedTokenizer = tokenizer;
+        // An fp8-scaled single file keeps its linears FP8 through QuantizedWeightPolicy, so they are marked here like every text encoder's.
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(model.EnumerateWeights());
     }
 
     /// <inheritdoc/>

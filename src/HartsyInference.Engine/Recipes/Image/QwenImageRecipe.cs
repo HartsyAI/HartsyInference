@@ -147,8 +147,10 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
 
             // fp8 single-file checkpoints (the Edit-2511 fp8mixed) on hardware without native FP8 GEMM cast each
             // fp8 weight to F16 on first use; caching those casts roughly doubles VRAM — fatal for the sharded
-            // 3060 half. Same rule as Flux1Recipe: native-FP8 cards keep the cache. GGUF-quantized checkpoints
-            // (the usual Qwen-Image path) never hit this — quantized GEMM reads blocks directly.
+            // 3060 half. Same rule as Flux1Recipe: native-FP8 cards keep the cache, since the DiT casts nothing there.
+            // The FP8 text encoder is marked off the native GEMM and does cast on those cards, behind LinearImpl's
+            // headroom gate. GGUF-quantized checkpoints (the usual Qwen-Image path) never hit this — quantized GEMM
+            // reads blocks directly.
             bool hasFp8 = false;
             foreach (Tensor t in converted.Transformer.Values)
             {

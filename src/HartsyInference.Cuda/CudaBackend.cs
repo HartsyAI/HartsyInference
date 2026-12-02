@@ -330,10 +330,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>The cuBLAS handle for GEMM operations.</summary>
     public nint CublasHandle => _cublasHandle;
 
-    /// <summary>Opt-in flag for the native cuBLASLt FP8 GEMM path on Ada+ (SM 8.9+) GPUs. Defaults to <c>false</c>.</summary>
-    /// <remarks>On Ampere and below the path is unsupported and the existing cast-to-F16 fallback is correct. Gated
-    /// on this flag because it has not been end-to-end validated on Ada hardware in CI; flip on after benchmarking
-    /// against the F16 fallback.</remarks>
+    /// <summary>Whether fp8 weights run on the native cuBLASLt FP8 GEMM. Follows <c>numerics.fp8Native</c>; unset, it is on for SM 8.9+
+    /// and off below.</summary>
+    /// <remarks>Below SM 8.9 the path is unsupported and the 16-bit cast route runs. The native GEMM quantizes each activation to e4m3,
+    /// so a weight marked <see cref="Tensor.SkipNativeFp8Gemm"/> keeps the cast route on every card.</remarks>
     public bool EnableNativeFp8Gemm { get; set; }
 
     /// <summary>Native block-scaled GEMM (NVFP4 today) on Blackwell: the packed weight and its scale tensor are the operands and the activation is block-quantized per call. Off until validated on a card (<c>numerics.fp4Native</c>).</summary>
@@ -1396,7 +1396,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         EnableDp4aGemv = EngineKnobs.Dp4aOn.Value;
         EnableTensorCoreGemm = EngineKnobs.TensorcoreGemm.Value;
         // fp8 tensor-core GEMM (activation-quant e4m3) requires SM 8.9+ (Ada); older parts default to the
-        // F16-cast path. Verified quality-clean fleet-wide in the standard Swarm config.
+        // 16-bit cast path. It is not clean for every weight: one marked SkipNativeFp8Gemm (a text encoder's) stays off it.
         bool fp8TensorCores = CudaArch.HasFp8TensorCores(_context.Sm);
         EnableNativeFp8Gemm = EngineKnobs.Fp8Native.Value ?? fp8TensorCores;
         EnableNativeFp4Gemm = EngineKnobs.Fp4Native.Value ?? false;
@@ -2448,18 +2448,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             float alpha = weight.Fp8ScaleFactor;
             float beta = 0.0f;
 
-            // Native FP8 GEMM path (Ada/Hopper, opt-in). The fp8 weight is consumed directly by fp8 tensor cores
+            // Native FP8 GEMM path (SM 8.9+, see EnableNativeFp8Gemm). The fp8 weight is consumed directly by fp8 tensor cores
             // (no per-call fp8→F16 weight cast — the dominant fp8-fallback cost) and an F32 activation is
             // quantized transiently to e4m3 with a per-tensor dynamic scale (absmax → x·448/amax), consumed by
             // the GEMM as a device-side B_SCALE_POINTER so the whole chain stays async. Alignment: cuBLASLt fp8
             // needs 16-byte leading dims (lda/ldb = k fp8 bytes; ldc = n · output element bytes); non-conforming
             // shapes fall through to the cast-to-F16 path below.
-            if (EnableNativeFp8Gemm && !weight.SkipNativeFp8Gemm && weight.DType.IsFp8 && Fp8Executor.IsSupported
-                && weight.QuantInfo?.BlockScale is null   // an MXFP8 weight is not per-tensor fp8
-                && !(weight.DType == DType.F8E5M2 && input.DType == DType.F8E5M2)   // no E5M2 × E5M2 kernel exists
-                && (input.DType.IsFp8 || input.DType == DType.F32 || input.DType == DType.F16)
-                && (output.DType == DType.F16 || output.DType == DType.F32) && k % 16 == 0
-                && (n * output.DType.SizeInBytes) % 16 == 0)
+            if (EnableNativeFp8Gemm && NativeFp8GemmGate.Takes(weight, input.DType, output.DType, n, k) && Fp8Executor.IsSupported)
             {
                 ulong inputFp8Ptr;
                 ulong inputScaleDev = 0;

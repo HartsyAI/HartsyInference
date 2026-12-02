@@ -15,6 +15,13 @@ internal static unsafe class TextEncoderTensorHelpers
         catch (Exception error) { Logs.Error($"Failed to release text encoder {description}.", error); }
     }
 
+    /// <summary>Marks an encoder's weights <see cref="Tensor.SkipNativeFp8Gemm"/>. A native fp8 GEMM rounds each activation to E4M3's three mantissa
+    /// bits; through a language model's layers that rounding compounds into the features every denoising step reads.</summary>
+    internal static void KeepOffNativeFp8Gemm(IEnumerable<Tensor> weights)
+    {
+        foreach (Tensor weight in weights) weight.SkipNativeFp8Gemm = true;
+    }
+
     /// <summary>Copies a small request constant through the backend once so every layer reuses its device-resident activation. A reshape/view is deliberately not used: views have a different tensor identity and therefore cannot find the producer's activation-cache entry.</summary>
     internal static Tensor MakeResidentCopy(IBackend backend, Tensor host)
     {
