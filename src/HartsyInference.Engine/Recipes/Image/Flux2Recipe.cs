@@ -182,7 +182,6 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             int mlpInner = (int)(config.HiddenSize * config.MlpRatio);
             Flux2CheckpointConverter converter = new Flux2CheckpointConverter(config.HiddenSize, mlpInner);
             Dictionary<string, Tensor> converted = converter.ConvertTransformer(castWeights);
-            castWeights.Clear();
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
             // first GEMM, minutes into a generation.
@@ -190,7 +189,8 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                 QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends);
             // Tracked immediately so a failure further down frees the widened copies rather than
             // leaving them to the finalizer.
-            checkpoint = new CompositeDisposable(source, prepared);
+            checkpoint = ReleaseUnborrowedSource(source, castWeights, prepared);
+            castWeights.Clear();
 
             // The release's empty-prompt tensor loads first: it can need a download, and nothing heavier exists yet to strand.
             Tensor? irisEmptyPrompt = Flux2Variants.IsIrisZ(variant) ? LoadIrisZEmptyPrompt(context, variant, loaders) : null;
@@ -297,6 +297,22 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     /// DiT stays 7.75 GB resident instead of 15.5 GB. Everything else, quantized tensors included, is kept as read.</summary>
     internal static DType LoadedDType(ResolvedModelVariant variant, DType stored) =>
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
+
+    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no cast weight borrows from the source.</summary>
+    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyDictionary<string, Tensor> castWeights,
+        IDisposable prepared)
+    {
+        foreach (KeyValuePair<string, Tensor> kvp in castWeights)
+        {
+            if (ReferenceEquals(kvp.Value, source.Weights[kvp.Key]))
+            {
+                return new CompositeDisposable(source, prepared);
+            }
+        }
+        // Every weight was narrowed into a copy; a held mapping would crowd the text encoder's file out of the page cache.
+        source.Dispose();
+        return prepared;
+    }
 
     private static Tensor NarrowOnLoad(ResolvedModelVariant variant, Tensor tensor)
     {
