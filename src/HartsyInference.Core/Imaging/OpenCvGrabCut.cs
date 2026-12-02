@@ -1,3 +1,4 @@
+// Transcribed and modified from OpenCV 4.10.0 (Apache-2.0 and the Intel licence header); see NOTICE in this folder.
 using System.Runtime.CompilerServices;
 
 namespace HartsyInference.Core.Imaging;
@@ -54,7 +55,8 @@ public static class OpenCvGrabCut
         if (iterations > 0)
         {
             double beta = Beta(image, width, height);
-            double[] left = new double[mask.Length], upLeft = new double[mask.Length], up = new double[mask.Length], upRight = new double[mask.Length];
+            double[] left = new double[mask.Length], upLeft = new double[mask.Length];
+            double[] up = new double[mask.Length], upRight = new double[mask.Length];
             NeighbourWeights(image, width, height, beta, left, upLeft, up, upRight);
             int[] components = new int[mask.Length];
             OpenCvMaxFlowGraph graph = new();
@@ -100,7 +102,7 @@ public static class OpenCvGrabCut
         }
         if (beta <= DoubleEpsilon)
             return 0;
-        return 1.0 / (2 * beta / (4 * width * height - 3 * width - 3 * height + 2));
+        return 1.0 / (2 * beta / (4L * width * height - 3L * width - 3L * height + 2));
     }
 
     private static void NeighbourWeights(ReadOnlySpan<byte> image, int width, int height, double beta, double[] left, double[] upLeft,
@@ -189,7 +191,10 @@ public static class OpenCvGrabCut
     private static bool BuildGraph(ReadOnlySpan<byte> image, int width, int height, ReadOnlySpan<byte> mask, Gmm background, Gmm foreground,
         double[] left, double[] upLeft, double[] up, double[] upRight, OpenCvMaxFlowGraph graph)
     {
-        graph.Reset(width * height, 4 * width * height - 3 * (width + height) + 2);
+        long edgePairs = 4L * width * height - 3L * (width + height) + 2;
+        if (edgePairs > (int.MaxValue - 2) / 2)
+            throw new ArgumentException($"A {width}x{height} GrabCut graph has more edges than an array holds.");
+        graph.Reset(width * height, (int)edgePairs);
         for (int y = 0; y < height; y++)
         {
             for (int x = 0; x < width; x++)

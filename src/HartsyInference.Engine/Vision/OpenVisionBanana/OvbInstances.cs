@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0); see NOTICE in this folder.
 using HartsyInference.Core.Imaging;
 
 namespace HartsyInference.Engine.Vision.OpenVisionBanana;
@@ -17,6 +18,7 @@ public static class OvbInstances
         int height, IReadOnlyList<(byte R, byte G, byte B)> colors, int seed, OvbInstanceSettings? settings = null)
     {
         settings ??= OvbInstanceSettings.Release;
+        settings.Validate();
         CheckRgb(photo, width, height);
         byte[] decodedSource = settings.Snapping ? Snap(painted, paintedWidth, paintedHeight, colors) : painted.ToArray();
         byte[] decodedUp = OvbDecoder.NearestResize(decodedSource, paintedWidth, paintedHeight, width, height);
@@ -70,6 +72,7 @@ public static class OvbInstances
     public static List<byte[]> Decode(ReadOnlySpan<byte> rgb, int width, int height, OvbInstanceSettings? settings = null)
     {
         settings ??= OvbInstanceSettings.Release;
+        settings.Validate();
         CheckRgb(rgb, width, height);
         int n = width * height;
         double tau2 = settings.Tau * settings.Tau, minArea = settings.ThetaSize * height * width, binWidth = Math.Max(1.0, settings.Tau);
@@ -222,6 +225,7 @@ public static class OvbInstances
     {
         ArgumentNullException.ThrowIfNull(masks);
         settings ??= OvbInstanceSettings.Release;
+        settings.Validate();
         CheckRgb(raw, width, height);
         int n = width * height;
         if (masks.Count == 0)
@@ -279,6 +283,7 @@ public static class OvbInstances
         ArgumentNullException.ThrowIfNull(masks);
         ArgumentNullException.ThrowIfNull(rng);
         settings ??= OvbInstanceSettings.Release;
+        settings.Validate();
         CheckRgb(photo, width, height);
         List<byte[]> output = new(masks.Count);
         foreach (byte[] mask in masks)
@@ -295,6 +300,7 @@ public static class OvbInstances
         OvbInstanceSettings? settings = null)
     {
         settings ??= OvbInstanceSettings.Release;
+        settings.Validate();
         if (mask.Length != width * height)
             throw new ArgumentException($"The mask is not {width}x{height}.", nameof(mask));
         int area = 0, yMin = int.MaxValue, yMax = -1, xMin = int.MaxValue, xMax = -1;

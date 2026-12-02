@@ -1,3 +1,4 @@
+// Transcribed and modified in part from SciPy 1.15.3 (BSD-3) and OpenCV 4.10.0 (Apache-2.0); see NOTICE in this folder.
 namespace HartsyInference.Core.Imaging;
 
 /// <summary>Binary-mask operators on row-major <c>height x width</c> planes (non-zero is set): square erosion and dilation with

@@ -1,3 +1,4 @@
+// Transcribed and modified from OpenCV 4.10.0 (Apache-2.0 and the Intel licence header); see NOTICE in this folder.
 using System.Runtime.CompilerServices;
 
 namespace HartsyInference.Core.Imaging;
@@ -217,7 +218,7 @@ public static class OpenCvKMeans
             if (counters[biggest] < counters[c])
                 biggest = c;
         }
-        Span<float> normalized = stackalloc float[dims];
+        float[] normalized = new float[dims];
         float scale = 1f / counters[biggest];
         for (int j = 0; j < dims; j++)
             normalized[j] = centers[biggest * dims + j] * scale;

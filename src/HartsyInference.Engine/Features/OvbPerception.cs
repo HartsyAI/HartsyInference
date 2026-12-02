@@ -277,7 +277,8 @@ public static class OvbPerception
     {
         if (picture.Width == width && picture.Height == height)
             return new ImageData { Rgb = picture.Rgb, Width = width, Height = height };
-        return new ImageData { Rgb = OvbDecoder.NearestResize(picture.Rgb, picture.Width, picture.Height, width, height), Width = width, Height = height };
+        byte[] resized = OvbDecoder.NearestResize(picture.Rgb, picture.Width, picture.Height, width, height);
+        return new ImageData { Rgb = resized, Width = width, Height = height };
     }
 
     /// <summary>The generated picture at <paramref name="width"/>×<paramref name="height"/> by bilinear interpolation.</summary>

@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0); see NOTICE in this folder.
 using System.Globalization;
 using System.Text;
 

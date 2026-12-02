@@ -256,6 +256,35 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
         }
     }
 
+    public static TheoryData<OvbInstanceSettings> InvalidSettings => new()
+    {
+        new OvbInstanceSettings { Tau = 0.5 },
+        new OvbInstanceSettings { Tau = double.PositiveInfinity },
+        new OvbInstanceSettings { ThetaSize = 1.5 },
+        new OvbInstanceSettings { ThetaErosion = -0.1 },
+        new OvbInstanceSettings { Gamma = 0 },
+        new OvbInstanceSettings { Gamma = double.NaN },
+        new OvbInstanceSettings { GapFillRadius = -1 },
+        new OvbInstanceSettings { GapFillThreshold = double.NaN },
+        new OvbInstanceSettings { GrabCutIterations = 0 },
+        new OvbInstanceSettings { GrabCutRadius = 0 },
+        new OvbInstanceSettings { GrabCutCropMargin = -1 },
+        new OvbInstanceSettings { GrabCutRingScale = 0 },
+        new OvbInstanceSettings { GrabCutMinAreaRatio = 1.1 },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidSettings))]
+    public void SettingsOutsideTheReleaseRangesAreRefused(OvbInstanceSettings settings)
+    {
+        byte[] black = new byte[8 * 8 * 3];
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => OvbInstances.Run(black, 8, 8, black, 8, 8, Pool, 0, settings));
+        Assert.Throws<ArgumentOutOfRangeException>(() => OvbInstances.Decode(black, 8, 8, settings));
+        OvbInstanceSettings.Release.Validate();
+        Assert.Empty(OvbInstances.Run(black, 8, 8, black, 8, 8, Pool, 0, new OvbInstanceSettings { Gamma = double.PositiveInfinity }));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("a{b")]
@@ -270,7 +299,7 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
     public void TheLargeCaseMatchesOpenCvAndIsTimed()
     {
         using SafeTensorsLoader reference = new();
-        reference.Load(OvbReferenceFactAttribute.Find("ovb_instances_large")!);
+        reference.Load(OvbReferenceFactAttribute.Require("ovb_instances_large"));
         (byte[] photo, byte[] raw) = LargeCase(1024, 768);
         List<byte[]> masks = OvbInstances.Run(raw, 1024, 768, photo, 1024, 768, Pool, 0);
         List<byte[]> expected = Stack(reference, "final_seed0");
@@ -321,15 +350,15 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
     public void RandomScenesMatchOpenCv() => RandomScenes("ovb_instances_sweep", 0);
 
     /// <summary>The same scenes with the generated pixels that sit exactly between two snap targets left in place (the dumper's
-    /// <c>--sweep-keep-ties</c>; 50 such pixels over the 60 scenes). Those snap to the earlier target here and to cKDTree's pick
-    /// in the reference. Measured: no final mask pixel differs, so the bound stays 0.</summary>
+    /// <c>--sweep-keep-ties</c>). Those snap to the earlier target here and to cKDTree's pick in the reference; the bound is
+    /// the measured difference (recorded in the PR).</summary>
     [OvbReferenceFact("ovb_instances_sweep_ties")]
     [Trait("Category", "Integration")]
     public void RandomScenesWithSnapTiesStillMatch() => RandomScenes("ovb_instances_sweep_ties", 0);
 
     private void RandomScenes(string folder, long allowedDiffering)
     {
-        string path = OvbReferenceFactAttribute.Find(folder)!;
+        string path = OvbReferenceFactAttribute.Require(folder);
         using SafeTensorsLoader reference = new();
         reference.Load(path);
         using JsonDocument meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(path)!, "meta.json")));
@@ -371,6 +400,11 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
         }
         output.WriteLine($"{cases} scenes, {instances} instances: {countMismatches} instance-count mismatches, {differing} differing pixels, "
             + $"worst IoU {worstIou:F6}");
+        int listed = meta.RootElement.GetProperty("cases").GetArrayLength();
+        Assert.True(listed > 0, $"{folder}/meta.json lists no scenes.");
+        Assert.Equal(listed, cases);
+        Assert.Equal(listed, reference.Descriptors.Keys.Count(name => name.EndsWith("_final", StringComparison.Ordinal)));
+        Assert.Equal(meta.RootElement.GetProperty("cases").EnumerateArray().Sum(c => c.GetProperty("instances").GetInt32()), instances);
         Assert.Equal(0, countMismatches);
         Assert.True(differing <= allowedDiffering, $"{differing} differing pixels, measured bound {allowedDiffering}");
     }
@@ -460,7 +494,10 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
         List<byte[]> expected = Stack(reference, name);
         Assert.Equal(expected.Count, masks.Count);
         for (int k = 0; k < expected.Count; k++)
-            Assert.True(expected[k].SequenceEqual(masks[k]), $"{name}: instance {k} differs in {expected[k].Zip(masks[k]).Count(z => z.First != z.Second)} pixels");
+        {
+            int differing = expected[k].Zip(masks[k]).Count(z => z.First != z.Second);
+            Assert.True(differing == 0, $"{name}: instance {k} differs in {differing} pixels");
+        }
     }
 
     private static List<byte[]> Stack(SafeTensorsLoader reference, string name)
@@ -506,14 +543,22 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
 }
 
 /// <summary>Runs only where one of the dumper's gitignored references exists (<c>tests/python-reference/&lt;folder&gt;</c>, written by
-/// <c>dump_ovb_instances.py --large</c> or <c>--sweep</c>).</summary>
+/// <c>dump_ovb_instances.py --large</c> or <c>--sweep</c>). With <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> it runs anyway, so a
+/// missing reference fails the test instead of skipping it.</summary>
 internal sealed class OvbReferenceFactAttribute : FactAttribute
 {
     public OvbReferenceFactAttribute(string folder)
     {
+        if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1")
+            return;
         if (Find(folder) is null)
             Skip = $"SKIPPED: tests/python-reference/{folder}/reference.safetensors is missing; run dump_ovb_instances.py.";
     }
+
+    /// <summary>The reference's path, or a failure naming the missing file.</summary>
+    public static string Require(string folder) =>
+        Find(folder) ?? throw new FileNotFoundException(
+            $"tests/python-reference/{folder}/reference.safetensors is missing; run dump_ovb_instances.py (HARTSY_REQUIRE_REAL_WEIGHTS=1).");
 
     public static string? Find(string folder)
     {

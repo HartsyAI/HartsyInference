@@ -14,6 +14,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Attribution for the Open Vision Banana and Pillow material in Vision/OpenVisionBanana/: shipped inside the package. -->
+    <None Include="Vision\OpenVisionBanana\NOTICE;Vision\OpenVisionBanana\*LICENSE*.txt" Pack="true"
+          PackagePath="licenses\OpenVisionBanana\" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\HartsyInference.Core\HartsyInference.Core.csproj" />
     <ProjectReference Include="..\HartsyInference.ModelAssets\HartsyInference.ModelAssets.csproj" />
     <ProjectReference Include="..\HartsyInference.Cuda\HartsyInference.Cuda.csproj" />

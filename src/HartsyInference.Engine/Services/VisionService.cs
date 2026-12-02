@@ -555,14 +555,20 @@ public sealed class VisionService : IVisionService, IDisposable
             case VisionMode.Instance:
                 string phrase = (request.Prompt ?? "").Trim();
                 if (phrase.Length == 0 || phrase.Contains(','))
-                    throw new ArgumentException("Open Vision Banana segments the instances of one noun phrase: pass it as the prompt, e.g. -p \"car\".", nameof(request));
-                return OvbPerception.ToVisionResult(await OvbPerception.InstancesAsync(_engine, spec, request.Image, phrase, cancel).ConfigureAwait(false));
+                {
+                    throw new ArgumentException(
+                        "Open Vision Banana segments the instances of one noun phrase: pass it as the prompt, e.g. -p \"car\".", nameof(request));
+                }
+                OvbInstanceSegmentation instances = await OvbPerception.InstancesAsync(_engine, spec, request.Image, phrase, cancel)
+                    .ConfigureAwait(false);
+                return OvbPerception.ToVisionResult(instances);
             case VisionMode.Depth:
                 return OvbPerception.ToVisionResult(await OvbPerception.DepthAsync(_engine, spec, request.Image, cancel).ConfigureAwait(false));
             case VisionMode.Normal:
                 return OvbPerception.ToVisionResult(await OvbPerception.NormalsAsync(_engine, spec, request.Image, cancel).ConfigureAwait(false));
             default:
-                throw new NotSupportedException($"Open Vision Banana ('{spec.Requested}') answers segment, instance, depth and normal tasks, not {request.Mode}.");
+                throw new NotSupportedException(
+                    $"Open Vision Banana ('{spec.Requested}') answers segment, instance, depth and normal tasks, not {request.Mode}.");
         }
     }
 

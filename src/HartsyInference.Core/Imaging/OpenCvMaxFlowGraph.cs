@@ -1,3 +1,4 @@
+// Transcribed and modified from OpenCV 4.10.0 (Apache-2.0 and the Intel licence header); see NOTICE in this folder.
 namespace HartsyInference.Core.Imaging;
 
 /// <summary>OpenCV's <c>GCGraph&lt;double&gt;</c> (<c>imgproc/detail/gcgraph.hpp</c> @ 4.10.0): the Boykov-Kolmogorov max-flow

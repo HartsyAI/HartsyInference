@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0) and Pillow 13.0.0 (MIT-CMU); see NOTICE in this folder.
 namespace HartsyInference.Engine.Vision.OpenVisionBanana;
 
 /// <summary>Turns Open Vision Banana's painted answer into labels, depth and normals, after the release's evaluation code

@@ -1,3 +1,4 @@
+// Transcribed and modified from OpenCV 4.10.0 (Apache-2.0 and the Intel licence header); see NOTICE in this folder.
 using System.Runtime.CompilerServices;
 
 namespace HartsyInference.Core.Imaging;
