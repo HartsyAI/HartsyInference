@@ -31,6 +31,9 @@ from PIL import Image
 from safetensors.numpy import load_file
 
 BN_EPS = 1e-4
+# engine: all its own stages; pad: engine with diffusers' padding rows of the prompt features; dit: diffusers' embeddings and
+# reference tokens.
+LANES = ("engine", "pad", "dit")
 
 
 def rel_rms(a: np.ndarray, b: np.ndarray) -> float:
@@ -98,8 +101,11 @@ def main() -> None:
     args = p.parse_args()
 
     ref_root = Path(args.ref)
-    vae = load_file(args.vae)
-    mean, var = vae["bn.running_mean"].astype(np.float64), vae["bn.running_var"].astype(np.float64)
+    from safetensors import safe_open  # the VAE file is bf16, which numpy cannot read
+
+    with safe_open(args.vae, framework="pt") as vae:
+        mean = vae.get_tensor("bn.running_mean").double().numpy()
+        var = vae.get_tensor("bn.running_var").double().numpy()
     trainids, normals_rgb, depth_signal = release_decoders(Path(args.release))
     legend = json.loads(Path(args.legend).read_text())
     tasks = json.loads((ref_root / "index.json").read_text())["tasks"]
@@ -140,13 +146,13 @@ def main() -> None:
         # Steps: latents after each step, and each step's guided velocity.
         sigmas = py["sigmas"].astype(np.float64)
         steps = len([k for k in py if k.startswith("latents_step_")])
-        prev = {lane: pack_noise(py["noise"]) for lane in ("engine", "dit")}
+        prev = {lane: pack_noise(py["noise"]) for lane in LANES}
         rows = []
         for i in range(steps):
             row = {"step": i, "sigma": float(sigmas[i])}
             v_py = guided(py, i, g)
             v_fl = guided(fl, i, g) if fl is not None else None
-            for lane in ("engine", "dit"):
+            for lane in LANES:
                 x = to_packed(en[f"{lane}_latents_step_{i:02d}"].astype(np.float64), mean, var)
                 v = (x - prev[lane]) / (sigmas[i + 1] - sigmas[i])
                 prev[lane] = x
@@ -162,7 +168,7 @@ def main() -> None:
         r["steps"] = rows
 
         # Pictures.
-        r["image"] = {lane: image_stats(en[f"{lane}_image"], py["image"]) for lane in ("engine", "dit")}
+        r["image"] = {lane: image_stats(en[f"{lane}_image"], py["image"]) for lane in LANES}
         r["image"]["decode"] = image_stats(en["decode_image"], py["image"])
         if fl is not None:
             r["image"]["bf16_vs_fp32"] = image_stats(py["image"], fl["image"])
@@ -185,7 +191,9 @@ def main() -> None:
                            "classPixels_engine": {c["name"]: int(np.sum(b == i)) for i, c in enumerate(legend)},
                            # Person is [65,2,0] under this legend: pixels almost as near black as person are where a small
                            # colour shift flips the label.
-                           "py_pixels_person_black_margin_lt_20pct": int(np.sum(np.abs(d_person - d_black) < 0.2 * np.maximum(d_person, d_black)) )}
+                           "py_pixels_person_black_margin_lt_20pct": int(np.sum(np.abs(d_person - d_black) < 0.2 * np.maximum(d_person, d_black)))}
+            for lane in ("pad", "dit"):
+                r["decode"][f"iou_{lane}_vs_py"] = seg_iou(trainids(en[f"{lane}_image"].astype(np.uint8), colors), a, len(colors))
             if fl_img is not None:
                 c = trainids(fl_img, colors)
                 r["decode"]["iou_bf16_vs_fp32"] = seg_iou(a, c, len(colors))
@@ -196,6 +204,8 @@ def main() -> None:
                            "pearson": float(np.corrcoef(a.ravel(), b.ravel())[0, 1]),
                            "ovbdec_vs_release_py_maxAbs": float(np.abs(en["ovbdec_py_depth"] - a).max()),
                            "ovbdec_vs_release_engine_maxAbs": float(np.abs(en["ovbdec_engine_depth"] - b).max())}
+            for lane in ("pad", "dit"):
+                r["decode"][f"{lane}_vs_py_mae"] = float(np.mean(np.abs(depth_signal(Image.fromarray(en[f"{lane}_image"].astype(np.uint8))) - a)))
             if fl_img is not None:
                 c = depth_signal(Image.fromarray(fl_img))
                 r["decode"]["bf16_vs_fp32_mae"] = float(np.mean(np.abs(a - c)))
@@ -208,6 +218,9 @@ def main() -> None:
                            "ovbdec_vs_release_py_maxAbs": float(np.abs(en["ovbdec_py_normals"] - na).max()),
                            "ovbdec_vs_release_py_validMismatch": int(np.sum((en["ovbdec_py_valid"] > 0.5) != va)),
                            "ovbdec_vs_release_engine_maxAbs": float(np.abs(en["ovbdec_engine_normals"] - nb).max())}
+            for lane in ("pad", "dit"):
+                nl, vl = normals_rgb(en[f"{lane}_image"].astype(np.uint8))
+                r["decode"][f"{lane}_vs_py_meanAngleDeg"] = float(angle(nl, na, vl & va).mean())
             if fl_img is not None:
                 nc, vc = normals_rgb(fl_img)
                 nd, vd = normals_rgb(en["dit_image"].astype(np.uint8))

@@ -23,7 +23,7 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// reference latents, every step's latents and the decoded image), runs the engine's own pipeline, built by <see cref="Flux2Recipe"/>
 /// as the service builds it, stage by stage on the same inputs, and writes each stage to <c>engine.safetensors</c> beside the
 /// reference. <c>tests/python-reference/compare_ovb_reference.py</c> scores the stages; this test asserts only that every stage was
-/// written. Lanes: <b>engine</b> (its own text encoder and VAE encode, the saved noise), <b>dit</b> (the saved embeddings and
+/// written. Lanes: <b>engine</b> (its own text encoder and VAE encode, the saved noise), <b>pad</b> (the engine lane with diffusers' padding rows of the prompt features, a bisect of the text encoder), <b>dit</b> (the saved embeddings and
 /// reference tokens, so only the denoise loop and the VAE decode are the engine's) and <b>decode</b> (diffusers' final latent through
 /// the engine's VAE decoder). Optional timed runs repeat the engine lane for the speed table.
 /// <para>Environment: <c>OVB_PARITY_DIT</c> (the transformer's <c>diffusion_pytorch_model.safetensors.index.json</c>),
@@ -103,6 +103,13 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                         + $"vae encode {vae.Elapsed.TotalSeconds:F2} s, {run}");
                     if (firstTask)
                         timings.Add(run.Timing("parity", text.Elapsed.TotalSeconds, vae.Elapsed.TotalSeconds, task.GetString()!, cold: true));
+
+                    // Pad lane (bisect): the engine's own features for the real tokens, diffusers' for the padding rows past them,
+                    // the engine's reference tokens. The DiT reads all 512 rows, so this splits the text gap into real and padding.
+                    using Tensor padCond = WithPaddingRows(written["cond"], reference, "cond", cond.ValidLength);
+                    using Tensor padUncond = WithPaddingRows(written["uncond"], reference, "uncond", uncond.ValidLength);
+                    Run pad = Denoise(backend, pipeline, padCond, padUncond, engineTokens, reference, photo, steps, guidance, "pad", written);
+                    output.WriteLine($"{task.GetString()} pad lane: {pad}");
                 }
                 finally
                 {
@@ -156,7 +163,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
 
                 SafeTensorsWriter.Save(Path.Combine(dir, "engine.safetensors"), written);
                 Assert.True(File.Exists(Path.Combine(dir, "engine.safetensors")));
-                Assert.Equal(2 * steps, written.Keys.Count(k => k.Contains("_latents_step_", StringComparison.Ordinal)));
+                Assert.Equal(3 * steps, written.Keys.Count(k => k.Contains("_latents_step_", StringComparison.Ordinal)));
             }
             finally
             {
@@ -301,6 +308,20 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         byte[] rgb = new byte[values.Length];
         for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)values[i];
         return rgb;
+    }
+
+    /// <summary>A copy of the engine's <c>[1, L, context]</c> <paramref name="features"/> whose rows from <paramref name="validLength"/>
+    /// on (the padding) are diffusers' saved <paramref name="name"/> rows. A valid length of 0 means an unpadded prompt.</summary>
+    private static Tensor WithPaddingRows(Tensor features, SafeTensorsLoader reference, string name, int validLength)
+    {
+        Tensor mixed = HostF32(features);
+        if (validLength <= 0)
+            return mixed;
+        using Tensor saved = reference.GetTensor(name);
+        Assert.Equal(features.Shape, saved.Shape);
+        int width = (int)features.Shape[2];
+        saved.AsReadOnlySpan<float>()[(validLength * width)..].CopyTo(mixed.AsSpan<float>()[(validLength * width)..]);
+        return mixed;
     }
 
     private static ReferenceLatentTokens Grid(Tensor tokens, ImageData photo) => new(tokens, photo.Height / 16, photo.Width / 16);
