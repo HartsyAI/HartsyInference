@@ -271,21 +271,19 @@ public sealed class FastFramesPipeline : IDisposable
         CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, slot, freeBytes, totalBytes);
     }
 
-    /// <summary>The check after the placement, in the placement's terms: the free VRAM must still hold the frame cache, the activation allowance and
-    /// the part of the window the prime has not uploaded yet. A prefix sized by the placement always passes; this refuses the clip the placement
-    /// could not make room for even at prefix 0, before a frame runs, instead of running it into an out-of-memory mid-denoise. With a headroom
-    /// override the caller replaced those terms, so only the cache is checked.</summary>
-    private void CheckPlacedFitsNow(int latentFrames, bool offload, int streamedBlocks)
+    /// <summary>The check after the placement. Where this placement sized the prefix from free memory and the cache mode is automatic, it uses the
+    /// placement's terms: the frame cache, the activation allowance and the window block the prime has not uploaded. Every other path (forced
+    /// streaming, a pinned prefix reused while resident, a diagnostics-pinned prefix, a forced cache mode, a headroom override) checks the cache only,
+    /// as before, so nothing that ran before is refused.</summary>
+    private void CheckPlacedFitsNow(int latentFrames, bool offload, BlockStreamingScope placed)
     {
-        if (StreamingHeadroomOverride is not null)
-        {
-            CheckKvFitsNow(latentFrames, offload);
-            return;
-        }
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
-        long kvNeed = KvNeedFor(latentFrames, offload);
-        long unprimed = UnprimedWindowBytes(streamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer));
-        CheckPlacedFits(_config.Name, kvNeed, unprimed, latentFrames, freeBytes, totalBytes);
+        bool placementTerms = placed.PrefixSized && OffloadFrameCache is null && StreamingHeadroomOverride is null;
+        long unprimed = placementTerms
+            ? UnprimedWindowBytes(placed.StreamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer))
+            : 0;
+        CheckPlacedFits(_config.Name, KvNeedFor(latentFrames, offload), placementTerms ? DefaultStreamingHeadroomBytes : 0, unprimed, latentFrames,
+            cacheForcedResident: OffloadFrameCache == false, freeBytes, totalBytes);
     }
 
     /// <summary>The window bytes still to be uploaded after the prime: the window holds <c>prefetchAhead + 2</c> streamed blocks at its peak and the
@@ -296,17 +294,23 @@ public sealed class FastFramesPipeline : IDisposable
     /// <summary>Throws when the free VRAM after the placement cannot hold the frame cache, the activation allowance and the unprimed window. A backend
     /// that reports no VRAM is not checked.</summary>
     /// <exception cref="InvalidOperationException">The clip does not fit beside the placed generator.</exception>
-    internal static void CheckPlacedFits(string name, long kvNeedBytes, long unprimedWindowBytes, int latentFrames, long freeBytes, long totalBytes)
+    internal static void CheckPlacedFits(string name, long kvNeedBytes, long allowanceBytes, long unprimedWindowBytes, int latentFrames,
+        bool cacheForcedResident, long freeBytes, long totalBytes)
     {
         if (totalBytes <= 0)
             return;
-        long need = kvNeedBytes + DefaultStreamingHeadroomBytes + unprimedWindowBytes;
+        long need = kvNeedBytes + allowanceBytes + unprimedWindowBytes;
         if (need <= freeBytes)
             return;
+        string terms = $"frame cache {ByteFormat.Mb(kvNeedBytes)}" + (allowanceBytes + unprimedWindowBytes > 0
+            ? $", activations {ByteFormat.Mb(allowanceBytes)}, streaming window {ByteFormat.Mb(unprimedWindowBytes)} still to upload"
+            : "");
+        string offloadHint = cacheForcedResident
+            ? "Let the frame cache offload to host memory (it is forced resident), generate fewer frames, "
+            : "Generate fewer frames, ";
         throw new InvalidOperationException(
-            $"{name} needs {need >> 20} MiB free after placing the generator for {latentFrames} latent frames (frame cache {kvNeedBytes >> 20} MiB, "
-            + $"activations {DefaultStreamingHeadroomBytes >> 20} MiB, streaming window {unprimedWindowBytes >> 20} MiB still to upload); the device has "
-            + $"{freeBytes >> 20} MiB free of {totalBytes >> 20} MiB. Generate fewer frames, or free VRAM first.");
+            $"{name} needs {ByteFormat.Mb(need)} free after placing the generator for {latentFrames} latent frames ({terms}); the device has "
+            + $"{ByteFormat.Mb(freeBytes)} free of {ByteFormat.Mb(totalBytes)}. {offloadHint}or free VRAM and retry: a retry places the generator again.");
     }
 
     /// <summary>Refuses a clip whose frame-wise cache cannot fit in the free VRAM, before any frame is denoised. The cache keeps every
@@ -384,7 +388,7 @@ public sealed class FastFramesPipeline : IDisposable
             });
             LastStreamedBlocks = placed.StreamedBlocks;
             // Free VRAM is read again now that the placement has uploaded its prefix and primed the window; the admission check ran before that.
-            CheckPlacedFitsNow(latentFrames, offload, placed.StreamedBlocks);
+            CheckPlacedFitsNow(latentFrames, offload, placed);
         }
         catch
         {

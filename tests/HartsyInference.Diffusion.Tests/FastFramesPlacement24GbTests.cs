@@ -86,16 +86,32 @@ public sealed class FastFramesPlacement24GbTests
     public void AClipThePlacementCannotMakeRoomForIsRefusedBeforeAFrameRuns()
     {
         long kv = 3748 * Mb, unprimed = 670 * Mb;
-        long need = kv + FastFramesPipeline.DefaultStreamingHeadroomBytes + unprimed;
-        FastFramesPipeline.CheckPlacedFits("FF-L", kv, unprimed, latentFrames: 3, freeBytes: need, totalBytes: 24082 * Mb);
+        long allowance = FastFramesPipeline.DefaultStreamingHeadroomBytes;
+        long need = kv + allowance + unprimed;
+        FastFramesPipeline.CheckPlacedFits("FF-L", kv, allowance, unprimed, 3, cacheForcedResident: false, freeBytes: need, totalBytes: 24082 * Mb);
 
-        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() =>
-            FastFramesPipeline.CheckPlacedFits("FF-L", kv, unprimed, latentFrames: 3, freeBytes: need - 1, totalBytes: 24082 * Mb));
-        Assert.Contains("frame cache 3748 MiB", refused.Message);
-        Assert.Contains("streaming window 670 MiB", refused.Message);
+        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() => FastFramesPipeline.CheckPlacedFits(
+            "FF-L", kv, allowance, unprimed, 3, cacheForcedResident: false, freeBytes: need - 1, totalBytes: 24082 * Mb));
+        Assert.Contains("frame cache 3748 MB", refused.Message);
+        Assert.Contains("streaming window 670 MB", refused.Message);
+        Assert.Contains("a retry places the generator again", refused.Message);
+        Assert.DoesNotContain("offload", refused.Message);
 
         // A backend that reports no VRAM is not checked.
-        FastFramesPipeline.CheckPlacedFits("FF-L", kv, unprimed, latentFrames: 3, freeBytes: 0, totalBytes: 0);
+        FastFramesPipeline.CheckPlacedFits("FF-L", kv, allowance, unprimed, 3, cacheForcedResident: false, freeBytes: 0, totalBytes: 0);
+    }
+
+    [Fact]
+    public void ACacheForcedResidentIsCheckedAloneAndItsRefusalNamesOffloading()
+    {
+        long kv = 3748 * Mb;
+        FastFramesPipeline.CheckPlacedFits("FF-L", kv, 0, 0, 3, cacheForcedResident: true, freeBytes: kv, totalBytes: 24082 * Mb);
+
+        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() => FastFramesPipeline.CheckPlacedFits(
+            "FF-L", kv, 0, 0, 3, cacheForcedResident: true, freeBytes: kv - 1, totalBytes: 24082 * Mb));
+        Assert.Contains("needs 3748 MB free after placing the generator", refused.Message);
+        Assert.Contains("offload to host memory", refused.Message);
+        Assert.Contains("a retry places the generator again", refused.Message);
     }
 
     private static long KvNeed(int latentFrames, bool offload) =>

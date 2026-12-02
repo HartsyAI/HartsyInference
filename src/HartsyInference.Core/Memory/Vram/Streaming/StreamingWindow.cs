@@ -5,7 +5,8 @@ namespace HartsyInference.Core.Memory.Vram.Streaming;
 /// so during that call the device holds <c>k - 1</c>, <c>k</c> and the <c>prefetchAhead</c> blocks ahead of <c>k</c>. The eviction frees on the
 /// compute stream, and the upload's allocation is on the upload stream, so the freed bytes are not reusable for it in time. <see cref="BlockStreamingController.Prime"/>
 /// uploads the first blocks right after the placement, so a caller's headroom has to include these bytes; the widest block bounds them.
-/// The bound holds across passes because the controller evicts the previous pass's tail when a pass starts at block 0.</summary>
+/// Across passes the bound holds for passes that start at block 0 and run in order, where the controller evicts the previous pass's tail. A
+/// pass that skips a block (WanAnimate2's <c>UncondSkipBlockIndex</c>) or runs only a range of blocks is not covered.</summary>
 public static class StreamingWindow
 {
     /// <summary>The window's bytes for <paramref name="denoiser"/> at <paramref name="prefetchAhead"/>, sized at its largest block.</summary>
