@@ -25,14 +25,37 @@ from safetensors.numpy import save_file
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 
 
+def default_inv_freq(config) -> torch.Tensor:
+    """Qwen3's rotary frequencies in fp32 (default rope only; transformers 4.x and 5.x spell the parameters differently)."""
+    params = getattr(config, "rope_parameters", None) or {}
+    scaling = getattr(config, "rope_scaling", None) or {}
+    rope_type = params.get("rope_type") or scaling.get("rope_type") or "default"
+    if rope_type != "default":
+        raise SystemExit(f"rope type {rope_type!r}: only the default rope is recomputed here")
+    theta = params.get("rope_theta") or getattr(config, "rope_theta")
+    dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    return 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
+
+
 def upcast_per_layer(model: Qwen3ForCausalLM) -> None:
     """fp32 compute with bf16 storage: embeddings and final norm in fp32, each decoder layer upcast for its own forward."""
     model.model.embed_tokens.float()
     model.model.norm.float()
-    model.model.rotary_emb.float()
+    rotary = model.model.rotary_emb
+    # Recomputed, not upcast: a bf16-loaded buffer would carry bf16-rounded frequencies into the fp32 floor.
+    rotary.inv_freq = default_inv_freq(model.config)
+    rotary.original_inv_freq = rotary.inv_freq
+    def upcast(module: torch.nn.Module, *_) -> None:
+        module.float()  # a hook's return value would replace the layer's input, so return nothing
+
+    def restore(module: torch.nn.Module, *_) -> None:
+        module.to(torch.bfloat16)  # exact: the weights were bf16 before the upcast
+
     for layer in model.model.layers:
-        layer.register_forward_pre_hook(lambda m, *_: m.float())
-        layer.register_forward_hook(lambda m, *_: m.to(torch.bfloat16))
+        layer.register_forward_pre_hook(upcast)
+        layer.register_forward_hook(restore)
+    # The logits are not used; the fp32 hidden state only has to reach the bf16 head without a dtype error.
+    model.lm_head.register_forward_pre_hook(lambda m, args: (args[0].to(m.weight.dtype),) + args[1:])
 
 
 def main() -> None:

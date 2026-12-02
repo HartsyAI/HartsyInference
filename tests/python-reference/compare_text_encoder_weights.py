@@ -5,12 +5,13 @@ Decodes each weight of the quantized file exactly in float64:
     value = e2m1 * block_scale * global_scale. The nibble order and the block-scale layout (row-major, or cuBLAS's 128x4 swizzle)
     are not assumed: every combination is decoded and the one closest to the bf16 weight is reported, with the runner-up, so a
     wrong decode cannot pass silently.
-  - FP8 (F8_E4M3 `weight`): times its scalar `weight_scale` (per tensor), its `[rows, 1]` `weight_scale` (per channel), or its
-    `[rows/128, cols/128]` `weight_scale_inv` (128x128 blocks); with no scale companion, as stored.
-  - Anything else (BF16, F16): compared as stored, and whether it is bit-identical to the original is reported.
---simulate-fp8-scaled also reports what the engine's own converter (CheckpointQuantizer, QuantizationTargetKind.Fp8Scaled:
-per-tensor absmax/448, round to nearest E4M3) would lose on the bf16 weights.
-and reports ||decoded - bf16|| / ||bf16|| per tensor, summarised per projection kind.
+  - FP8 (F8_E4M3 `weight`): times its scalar `weight_scale` or ComfyUI's `scale_weight` (per tensor), its `[rows, 1]`
+    `weight_scale` (per channel), or its `[rows/128, cols/128]` `weight_scale_inv` (128x128 blocks). With no scale companion it
+    is compared as stored, and a warning says so.
+  - Anything else (BF16, F16, F32): compared as stored, with whether it is bit-identical to the original.
+Reports ||decoded - bf16|| / ||bf16|| per tensor, summarised per projection kind. --simulate-fp8-scaled also reports what the
+engine's own converter (CheckpointQuantizer, QuantizationTargetKind.Fp8Scaled: per-tensor absmax/448, round to nearest E4M3)
+would lose on the bf16 weights.
 
     python compare_text_encoder_weights.py --quantized qwen_3_8b.safetensors --bf16 <text_encoder shard folder> [--layers 0,9,18,27,35]
 """
@@ -74,6 +75,7 @@ def main() -> None:
                 shards[shard] = safe_open(str(Path(args.bf16) / shard), framework="pt")
             ref = shards[shard].get_tensor(name).double().numpy()
             w = q.get_tensor(name)
+            comfy_scale = name.removesuffix(".weight") + ".scale_weight"
             if w.dtype == torch.uint8:
                 scales = fp8_e4m3(q.get_tensor(name + "_scale"))
                 g = float(q.get_tensor(name + "_scale_2"))
@@ -89,18 +91,20 @@ def main() -> None:
                     inv = q.get_tensor(name + "_scale_inv").double().numpy()
                     block = np.kron(inv, np.ones((128, 128)))[: vals.shape[0], : vals.shape[1]]
                     err, kind, note = rel(vals * block, ref), "fp8-block128", f"scale_inv {inv.shape}"
-                elif name + "_scale" in keys:
-                    scale = q.get_tensor(name + "_scale").double().numpy()
+                elif name + "_scale" in keys or comfy_scale in keys:
+                    scale = q.get_tensor(name + "_scale" if name + "_scale" in keys else comfy_scale).double().numpy()
                     per_channel = scale.size > 1
                     err = rel(vals * (scale.reshape(-1, 1) if per_channel else float(scale)), ref)
                     kind, note = ("fp8-channel", f"scale {scale.shape}") if per_channel else ("fp8", f"scale {float(scale):.3e}")
                 else:
-                    err, kind, note = rel(vals, ref), "fp8-noscale", ""
+                    err, kind, note = rel(vals, ref), "fp8-noscale", "WARNING: no scale companion found, compared as stored"
             else:
                 stored = w.double().numpy()
                 err = rel(stored, ref)
                 kind = str(w.dtype).replace("torch.", "")
-                note = "bit-identical" if torch.equal(w, shards[shard].get_tensor(name).to(w.dtype)) and w.dtype == torch.bfloat16 else ""
+                original = shards[shard].get_tensor(name)
+                same = w.dtype == original.dtype and torch.equal(w, original)
+                note = "bit-identical" if same else f"not bit-identical ({w.dtype} against {original.dtype})"
             if args.simulate_fp8_scaled:
                 r32 = torch.from_numpy(ref).float()
                 scale = r32.abs().max().item() / 448.0

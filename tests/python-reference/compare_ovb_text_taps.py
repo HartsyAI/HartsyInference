@@ -15,7 +15,6 @@ import argparse
 import numpy as np
 from safetensors.numpy import load_file
 
-TAPS = (9, 18, 27)
 SINK_ROWS = 3
 
 
@@ -29,7 +28,8 @@ def main() -> None:
     p.add_argument("--ref-bf16", required=True)
     p.add_argument("--ref-fp32", default=None)
     p.add_argument("--engine", action="append", default=[], help="name=path, repeatable")
-    p.add_argument("--hidden", type=int, default=4096)
+    p.add_argument("--hidden", type=int, default=4096, help="4096 for Qwen3-8B (Klein 9B), 2560 for Qwen3-4B")
+    p.add_argument("--taps", default="9,18,27", help="layers to print without --all-layers")
     p.add_argument("--all-layers", action="store_true")
     args = p.parse_args()
 
@@ -37,10 +37,14 @@ def main() -> None:
     fp = load_file(args.ref_fp32) if args.ref_fp32 else None
     engines = {n: load_file(f) for n, f in (e.split("=", 1) for e in args.engine)}
     h = args.hidden
+    taps = {int(x) for x in args.taps.split(",")}
     for prompt in ("cond", "uncond"):
         ids = bf[f"{prompt}_ids"]
         pad = bf["uncond_ids"][-1]
         real = int(np.sum(ids != pad))
+        # Right padding: every real token first, then only padding. A left-padded or interleaved dump would score the wrong rows.
+        if np.any(ids[:real] == pad) or np.any(ids[real:] != pad):
+            raise SystemExit(f"{prompt}: the ids are not right-padded with {pad}")
         for name, en in engines.items():
             mism = int(np.sum(en[f"{prompt}_ids"] != ids))
             print(f"{prompt}: engine {name} ids mismatches {mism}")
@@ -54,11 +58,14 @@ def main() -> None:
         print("| layer | rows | " + " | ".join(cols) + " |")
         print("|---|---|" + "---|" * len(cols))
         for layer in layers:
-            if not args.all_layers and layer not in TAPS:
+            if not args.all_layers and layer not in taps:
                 continue
             sl = slice((layer - 1) * h, layer * h)
             # "content" leaves out the first three template rows, where Qwen3's massive activations sit and dominate the norm.
-            for rows_name, rows in (("real", slice(0, real)), ("content", slice(SINK_ROWS, real)), ("padding", slice(real, None))):
+            row_sets = [("real", slice(0, real)), ("content", slice(SINK_ROWS, real))]
+            if real < len(ids):
+                row_sets.append(("padding", slice(real, None)))
+            for rows_name, rows in row_sets:
                 vals = []
                 ref_b = bf[prompt].reshape(-1, bf[prompt].shape[-1])[rows, sl]
                 ref_f = fp[prompt].reshape(-1, fp[prompt].shape[-1])[rows, sl] if fp is not None else None

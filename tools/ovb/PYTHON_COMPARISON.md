@@ -167,7 +167,7 @@ $PY tests/python-reference/compare_ovb_reference.py --ref $ROOT/bf16 --floor $RO
 
 ## Text-encoder diagnostics
 
-Four tools isolate the prompt encoder from the rest of the pipeline. All run on the CPU (the engine test on the card too).
+These tools isolate the prompt encoder from the rest of the pipeline. All run on the CPU; the engine test also has a CUDA fact.
 
 1. `compare_text_encoder_weights.py`: per-weight error of a quantized Qwen3 file against the bf16 weights.
 2. `dump_klein_text_taps.py`: diffusers' features at every layer.
@@ -175,34 +175,51 @@ Four tools isolate the prompt encoder from the rest of the pipeline. All run on 
 4. `compare_ovb_text_taps.py`: the per-layer score.
 
 `fetch_safetensors_subset.py` fetches a few layers of a remote checkpoint so (1) can check a candidate without downloading it.
+`compare_checkpoint_identity.py` checks that two shard folders hold the same weights bit for bit.
+
 The Klein 9B text encoder is bit-identical to `Qwen/Qwen3-8B` @ `b968826d9c46dd6066d109eabc6255188de91218` (Apache-2.0,
-ungated). Either folder serves as the bf16 reference. The runs below used the ungated `Runware/BFL-FLUX.2-klein-base-9B` repack
-of BFL's `text_encoder`.
+ungated), as step 0 checks. Either folder serves as the bf16 reference. The runs below used the ungated
+`Runware/BFL-FLUX.2-klein-base-9B` repack of BFL's `text_encoder`.
+
+The padding rows these tools score describe the edit path (`Flux2EditPipeline`: Open Vision Banana and Iris-Z), whose DiT
+reads all 512 prompt rows. The FLUX.2 text-to-image pipeline is not measured here.
 
 | Variable | Meaning | Run |
 |---|---|---|
 | `TE` | the bf16 encoder shard folder (`model.safetensors.index.json`) | `E:/Models/hf/Runware-BFL-FLUX.2-klein-base-9B/text_encoder` |
+| `QWEN` | the official `Qwen/Qwen3-8B` folder at the revision above | `E:/Models/hf/Qwen3-8B` |
 | `TOK` | the Qwen3 tokenizer folder (the same for 4B and 8B) | `E:/Models/hf/FLUX.2-klein-base-4B/tokenizer` |
 | `OUT` | output folder | `E:/Datasets/ovb-parity/text9b` |
 
 `PY`, `T`, `MODELS_ROOT` and `PROMPTS` are as in the 4B steps above.
 
 ```bash
+# 0. The Klein 9B encoder against the official Qwen3-8B: every tensor bit for bit (reads about 33 GB), the config keys, the
+#    tokenizer files. Exit status 1 when a tensor differs.
+$PY tests/python-reference/compare_checkpoint_identity.py --a $QWEN --b $TE --tokenizer-a $QWEN --tokenizer-b $TOK
 # 1. Weight error of the engine's 9B side model (Comfy fp4-mixed: NVFP4 and FP8) on layers 0, 9 and 27; a few GB of RAM.
 $PY tests/python-reference/compare_text_encoder_weights.py --quantized $MODELS_ROOT/text_encoders/qwen_3_8b.safetensors \
   --bf16 $TE --layers 0,9,27
-# 1b. A remote candidate without downloading it: fetch layers 0, 9, 27 by byte range, then check them. Pin the revision.
-#     The candidates checked: nvidia/Qwen3-8B-FP8 @ 2cebc4c89e25abc17668c81b01dceaf3d8b914d5 (per-tensor FP8),
-#     Qwen/Qwen3-8B-FP8 @ 220b46e3b2180893580a4454f21f22d3ebb187d3 (128x128 blocks, weight_scale_inv),
-#     RedHatAI/Qwen3-8B-FP8-dynamic @ 05233ce1e0565b5fdc9cfa000ab840152ed30c70 (per channel), and
-#     Comfy-Org/Flux-2-Klein-9B @ 1138ce884c8e977cdacacbe779784fec4426bb3f with
-#     --file split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors or .../qwen_3_8b.safetensors.
+# 1b. Remote candidates without downloading them: layers 0, 9 and 27 of each, fetched by byte range at a pinned commit, then
+#     checked. fetch_safetensors_subset.py creates the output folder.
+C=$OUT/candidates
 $PY tests/python-reference/fetch_safetensors_subset.py --repo nvidia/Qwen3-8B-FP8 \
-  --rev 2cebc4c89e25abc17668c81b01dceaf3d8b914d5 --layers 0,9,27 --out $OUT/candidates/nvidia_fp8_tensor.safetensors
-$PY tests/python-reference/compare_text_encoder_weights.py --quantized $OUT/candidates/nvidia_fp8_tensor.safetensors \
-  --bf16 $TE --layers 0,9,27
-# 1c. What the engine's own Fp8Scaled converter (per-tensor absmax/448) would lose, on a bf16 file.
-$PY tests/python-reference/compare_text_encoder_weights.py --quantized $OUT/candidates/comfy_bf16.safetensors \
+  --rev 2cebc4c89e25abc17668c81b01dceaf3d8b914d5 --layers 0,9,27 --out $C/nvidia_fp8_tensor.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo Qwen/Qwen3-8B-FP8 \
+  --rev 220b46e3b2180893580a4454f21f22d3ebb187d3 --layers 0,9,27 --out $C/qwen_fp8_block.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo RedHatAI/Qwen3-8B-FP8-dynamic \
+  --rev 05233ce1e0565b5fdc9cfa000ab840152ed30c70 --layers 0,9,27 --out $C/redhat_fp8_channel.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo Comfy-Org/Flux-2-Klein-9B \
+  --rev 1138ce884c8e977cdacacbe779784fec4426bb3f --file split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors \
+  --layers 0,9,27 --out $C/comfy_fp8mixed.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo Comfy-Org/Flux-2-Klein-9B \
+  --rev 1138ce884c8e977cdacacbe779784fec4426bb3f --file split_files/text_encoders/qwen_3_8b.safetensors \
+  --layers 0,9,27 --out $C/comfy_bf16.safetensors
+for n in nvidia_fp8_tensor qwen_fp8_block redhat_fp8_channel comfy_fp8mixed comfy_bf16; do
+  $PY tests/python-reference/compare_text_encoder_weights.py --quantized $C/$n.safetensors --bf16 $TE --layers 0,9,27
+done
+# 1c. What the engine's own Fp8Scaled converter (per-tensor absmax/448) would lose, on the bf16 candidate from 1b.
+$PY tests/python-reference/compare_text_encoder_weights.py --quantized $C/comfy_bf16.safetensors \
   --bf16 $TE --layers 0,9,27 --simulate-fp8-scaled
 # 2. diffusers' features at layers 1-35 for the segment prompt and the empty prompt. --max-cpu-gib caps resident RAM with
 #    accelerate disk offload (about 6 GB resident; 5-6 min per prompt for the 8B in bf16). --compute fp32 is the floor.
@@ -210,12 +227,12 @@ $PY tests/python-reference/dump_klein_text_taps.py --encoder $TE --tokenizer $TO
   --compute bf16 --out $OUT/py_bf16.safetensors --max-cpu-gib 6 --offload-folder $OUT/offload
 $PY tests/python-reference/dump_klein_text_taps.py --encoder $TE --tokenizer $TOK --prompt-file $PROMPTS/segment.txt \
   --compute fp32 --out $OUT/py_fp32.safetensors --max-cpu-gib 6 --offload-folder $OUT/offload32
-# 3. The engine's features at layers 1-35 (about 10 min for the 8B). OVB_TEXT_SIZE: 4b or 9b. OVB_TEXT_ENCODER: a file or a
-#    transformers shard folder. OVB_TEXT_LANE: shipped (the recipe's options), nvfp4-f16 (NVFP4 unpacked to F16, not FP8) or
-#    f16 (every weight dequantized to F16). OVB_TEXT_BACKEND=cuda runs it on the card (default cpu).
+# 3. The engine's features at layers 1-35 (about 10 min for the 8B on the CPU). OVB_TEXT_SIZE: 4b or 9b. OVB_TEXT_ENCODER: a
+#    file or a transformers shard folder. OVB_TEXT_LANE: shipped (the recipe's options), nvfp4-f16 (NVFP4 unpacked to F16, not
+#    FP8) or f16 (every weight dequantized to F16). OVB_TEXT_REF makes the token ids equal diffusers'. ...OnCuda runs the card.
 CUDA_VISIBLE_DEVICES=-1 OVB_TEXT_ENCODER=$MODELS_ROOT/text_encoders/qwen_3_8b.safetensors OVB_TEXT_PROMPT=$PROMPTS/segment.txt \
-OVB_TEXT_OUT=$OUT/engine_shipped.safetensors OVB_TEXT_SIZE=9b OVB_TEXT_LANE=shipped \
-  dotnet test $T -c Release --no-build --filter "FullyQualifiedName~TheEncoderFeaturesAreWrittenAtEveryLayer"
+OVB_TEXT_OUT=$OUT/engine_shipped.safetensors OVB_TEXT_SIZE=9b OVB_TEXT_LANE=shipped OVB_TEXT_REF=$OUT/py_bf16.safetensors \
+  dotnet test $T -c Release --no-build --filter "FullyQualifiedName~TheEncoderFeaturesAreWrittenAtEveryLayerOnCpu"
 # 4. Score each engine lane per tap: real, content (the first three template rows left out) and padding rows.
 #    --all-layers prints every layer, to bisect where a lane leaves the floor; --hidden 2560 for the 4B.
 $PY tests/python-reference/compare_ovb_text_taps.py --ref-bf16 $OUT/py_bf16.safetensors --ref-fp32 $OUT/py_fp32.safetensors \
