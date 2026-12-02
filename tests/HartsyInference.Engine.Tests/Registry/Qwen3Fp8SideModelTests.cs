@@ -6,6 +6,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.HuggingFace;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Image;
@@ -377,6 +378,49 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         // A build that is not all on disk is not guessed at.
         File.Delete(shards[1]);
         Assert.Null(CheckpointMemoryProfile.SideInventory(SideModels.Qwen3_8B_Fp8, MemoryComponent.TextEncoder));
+    }
+
+    /// <summary>The host memory plan of Open Vision Banana 9B holds the encoder build the setting selects, as its loader holds it:
+    /// the FP8 builds keep every projection a file view and copy only the token embedding to F32; the fp4-mixed file also unpacks
+    /// its NVFP4 groups to fp8 copies. One spec, the setting flipped between calls: the cached profile follows it.</summary>
+    [Fact]
+    public void TheHostMemoryPlanHoldsTheEncoderBuildTheSettingSelects()
+    {
+        const string embedding = "model.embed_tokens.weight", mlp = "model.layers.6.mlp.gate_proj.weight";
+        string[] shards = [.. SideModels.Qwen3_8B_Fp8.Files.Select(ModelDownloader.TargetPath)];
+        // FP8 shards: a 1024-byte bf16 embedding, two 128-byte fp8 projections with a 4-byte scale, a 32-byte norm; a 2048-byte lm_head.
+        SaveTensors(shards[0], (embedding, DType.BF16, [32, 16]), ("model.layers.0.self_attn.q_proj.weight", DType.F8E4M3, [8, 16]),
+            ("model.layers.0.self_attn.q_proj.weight_scale", DType.F32, [1]), (mlp, DType.F8E4M3, [8, 16]), ("model.norm.weight", DType.BF16, [16]));
+        SaveTensors(shards[1], ("lm_head.weight", DType.BF16, [64, 16]));
+        // The cut-out file: layer 6's projection in bf16, 256 bytes in place of the shard's 128.
+        SaveTensors(ModelDownloader.TargetPath(SideModels.Qwen3_8B_Layer6MlpBf16), (mlp, DType.BF16, [8, 16]));
+        // The fp4-mixed file: the embedding and one 64-byte NVFP4 group with its 8-byte block scale.
+        SaveTensors(ModelDownloader.TargetPath(SideModels.Qwen3_8B_Fp4Mixed), (embedding, DType.BF16, [32, 16]),
+            ("model.layers.0.mlp.up_proj.weight", DType.U8, [8, 8]), ("model.layers.0.mlp.up_proj.weight_scale", DType.F8E4M3, [8, 1]));
+        string transformer = Path.Combine(_root, "diffusion_models", "ovb-9b.safetensors");
+        SaveTensors(transformer, ("x_embedder.weight", DType.F32, [8, 8]), ("transformer_blocks.0.attn.to_q.weight", DType.F32, [8, 8]),
+            ("single_transformer_blocks.0.attn.to_out.weight", DType.F32, [8, 8]));
+        ModelSpec spec = new() { Requested = "flux2:open-vision-banana-9b", Modality = Modality.Image, LocalPath = transformer };
+        const long embeddingF32 = 32 * 16 * 4;
+
+        HostMemoryPart Encoder(string? value)
+        {
+            if (value is null) KnobStore.Clear(EngineKnobs.Flux2Qwen8bEncoder);
+            else KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, value);
+            return CheckpointMemoryProfile.For(spec).HostEstimate(streamed: false).Parts.Single(part => part.Name == "text encoder");
+        }
+
+        HostMemoryPart fp8 = Encoder(null);
+        Assert.Equal(embeddingF32, fp8.OwnedBytes);
+        Assert.Equal(1024 + 128 + 4 + 128 + 32, fp8.MappedBytes);
+        Assert.True(fp8.Firm);
+        HostMemoryPart layerSix = Encoder("fp8-l6bf16");
+        Assert.Equal(embeddingF32, layerSix.OwnedBytes);
+        Assert.Equal(1024 + 128 + 4 + 256 + 32, layerSix.MappedBytes);
+        HostMemoryPart fp4Mixed = Encoder("fp4mixed");
+        Assert.Equal(embeddingF32 + 2 * 64, fp4Mixed.OwnedBytes);
+        Assert.Equal(1024 + 8, fp4Mixed.MappedBytes);
+        Assert.Equal(fp8, Encoder("fp8"));
     }
 
     /// <summary>The shard download with a stand-in for Hugging Face: each file is asked for at the set's pinned commit, lands
