@@ -17,7 +17,9 @@ GT protocol (docs/Checklists/MODEL_STATUS_IMAGE.md, Open Vision Banana): classes
   - COCO things that are not in the class list are painted 255 (ignore), first.
   - Listed classes are painted over them, in annotation file order, so a later annotation wins an overlap.
   - Every other pixel is background (5).
-Polygons are rasterised with PIL ImageDraw.polygon (not pycocotools), so an edge pixel can differ from a pycocotools mask."""
+Polygons are rasterised with pycocotools (frPyObjects + merge + decode), the COCO reference rasteriser. Pinned: pycocotools==2.0.11
+(pip install pycocotools==2.0.11). The recorded all-background baseline (0.128) is matched by it (0.1276) and not by PIL's
+ImageDraw.polygon (0.1270), so PIL is not used on the GT path."""
 import argparse
 import hashlib
 import json
@@ -27,22 +29,24 @@ import sys
 import urllib.request
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
+
+try:
+    from pycocotools import mask as mask_utils
+except ImportError:
+    raise SystemExit('pycocotools is required: pip install pycocotools==2.0.11')
+PYCOCOTOOLS_PINNED = '2.0.11'
 
 IGNORE = 255
 IMAGE_URL = 'http://images.cocodataset.org/val2017/{}'
 
 
 def rasterise(segmentation, height, width):
-    """Boolean HxW mask of a COCO polygon list (several rings are OR-ed). A non-polygon segmentation (RLE) is rejected."""
+    """Boolean HxW mask of a COCO polygon list (several rings are merged, as COCO does). RLE is rejected."""
     if not isinstance(segmentation, list):
         raise ValueError('RLE segmentation: only polygons are supported')
-    canvas = Image.new('L', (width, height), 0)
-    draw = ImageDraw.Draw(canvas)
-    for ring in segmentation:
-        if len(ring) >= 6:
-            draw.polygon([float(v) for v in ring], fill=1, outline=1)
-    return np.asarray(canvas, np.uint8) > 0
+    rles = mask_utils.frPyObjects(segmentation, height, width)
+    return mask_utils.decode(mask_utils.merge(rles)).astype(bool)
 
 
 def build_gt(annotations, height, width, class_ids, ignore_crowd_regions=False):
@@ -85,6 +89,9 @@ def write_sums(out):
 
 
 def build(annotations_path, sample_path, out, images_dir, download=False, ignore_crowd_regions=False):
+    import pycocotools
+    if getattr(pycocotools, '__version__', PYCOCOTOOLS_PINNED) != PYCOCOTOOLS_PINNED:
+        print(f'warning: pycocotools {pycocotools.__version__}, the script pins {PYCOCOTOOLS_PINNED}', file=sys.stderr)
     with open(sample_path) as f:
         sample = json.load(f)
     with open(annotations_path) as f:

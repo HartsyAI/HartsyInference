@@ -213,15 +213,15 @@ class ApiRequestTest(unittest.TestCase):
 
 
 class BuildCocoSampleTest(unittest.TestCase):
-    """A 8x6 synthetic annotation file. PIL fills a polygon including its outline, so the rectangle
-    [x0,y0, x1,y0, x1,y1, x0,y1] covers x0..x1 and y0..y1 inclusive."""
+    """A 8x6 synthetic annotation file. pycocotools fills the pixels whose centres lie inside the polygon, so the
+    polygon [x0,y0, x1+1,y0, x1+1,y1+1, x0,y1+1] covers pixels x0..x1 and y0..y1 inclusive; rect() takes those pixels."""
     CATS = [{'id': 1, 'name': 'person'}, {'id': 3, 'name': 'car'}, {'id': 6, 'name': 'bus'},
             {'id': 2, 'name': 'bicycle'}, {'id': 18, 'name': 'dog'}, {'id': 17, 'name': 'cat'}]
     IDS = [1, 3, 6, 2, 18]
 
     @staticmethod
     def rect(x0, y0, x1, y1):
-        return [[x0, y0, x1, y0, x1, y1, x0, y1]]
+        return [[x0, y0, x1 + 1, y0, x1 + 1, y1 + 1, x0, y1 + 1]]
 
     def ann(self, cat, seg, crowd=0):
         return {'category_id': cat, 'segmentation': seg, 'iscrowd': crowd}
