@@ -12,9 +12,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <summary>Everything about a model's memory that does not depend on the request or the device, read once from its
 /// checkpoint header(s) and cached for the life of the process.</summary>
 /// <remarks><para>Keyed by the spec's identity plus the checkpoint's size and modification time, so replacing a file on
-/// disk is picked up on the next call while every other call is a dictionary hit. The key also holds the build each side model
-/// with several builds has in use (<see cref="SideModels.Choices"/>), so the encoder a setting selects is the one sized. Values are <see cref="Lazy{T}"/> so
-/// concurrent first requests for one model read its header once, not once each.</para>
+/// disk is picked up on the next call while every other call is a dictionary hit. The key also holds the build each side
+/// model with several builds has in use (<see cref="SideModels.Choices"/>), so the encoder a setting selects is the one
+/// sized. Values are <see cref="Lazy{T}"/> so concurrent first requests for one model read its header once, not once each.</para>
 /// <para>Unbounded by design: one entry per distinct checkpoint a process has been asked about, each a few dtype
 /// buckets — the model library, not the request volume, sets the size.</para></remarks>
 internal sealed class CheckpointMemoryProfile
@@ -283,8 +283,9 @@ internal sealed class CheckpointMemoryProfile
         return CheckpointWeightInventory.FromDescriptors(tensors.Values, component);
     }
 
-    /// <summary>A spec's identity plus its checkpoint's stamp, so an edited or replaced file re-profiles, plus the build each side
-    /// model with several builds has in use and whether it is on disk, so a changed setting or a build that has just landed re-profiles too.</summary>
+    /// <summary>A spec's identity plus its checkpoint's stamp, so an edited or replaced file re-profiles, plus the build each
+    /// side model with several builds has in use and whether it is on disk, so a changed setting or a newly landed build
+    /// re-profiles too.</summary>
     private readonly record struct ProfileKey(Modality Modality, string Requested, string? CatalogId, string FullPath,
         long Length, DateTime LastWriteUtc, string SideBuilds)
     {
