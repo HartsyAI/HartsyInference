@@ -200,8 +200,8 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
                 latent = Flux2LatentOps.PackHost(noise);
 
             // An explicit shift is the schedule's mu, as for FLUX.2; otherwise diffusers' empirical mu on the TARGET tokens.
-            float mu = request.SigmaShift ?? FlowMatchEulerDiscreteScheduler.EmpiricalMu(gridTokens, steps);
-            FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(MathF.Exp(mu));
+            double mu = request.SigmaShift ?? FlowMatchEulerDiscreteScheduler.EmpiricalMu(gridTokens, steps);
+            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
             scheduler.SetTimesteps(steps);
             ISampler sampler = FlowMatchSampling.Resolve(request.Scheduler, scheduler, seed, Family);
 

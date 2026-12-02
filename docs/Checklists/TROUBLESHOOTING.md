@@ -400,6 +400,14 @@ no bug, any more than one bad seed was proof there was one.
 - **Timestep embedding:** SD1.5 uses `flip_sin_to_cos=True` → `[cos, sin]` layout (not `[sin,cos]`), and
   frequency divisor `/(half_dim - 1)` not `/half_dim`. Hunyuan3D `max_period = time_factor = 1000`, not
   10000. F5-TTS uses a **×1000 timestep sinusoid scale**.
+- **diffusers' flow-match sigmas are float32 arithmetic, not float64 cast at the end**, whenever the pipeline
+  passes `sigmas = np.linspace(1.0, 1/N, N)` with a mu (checked for the FLUX.1-dev, FLUX.2 klein and Qwen-Image
+  configs and Krea 2's pipeline defaults): the grid is cast to float32 first, then `e / (e + (1/t - 1))` with `e = float32(exp(mu))` and a float64
+  mu. The algebraically equal `s*t / (1 + (s-1)*t)` on `1 - i/N` with `exp((float)mu)` differs on about half of all
+  sigmas (up to 32 ulp), and one ulp of timestep moves every high-frequency phase of the timestep sinusoid (5e-5 on
+  a tiny DiT under CFG). Build a dynamic-shift schedule with `FlowMatchEulerDiscreteScheduler.FromMu` and a float64
+  mu; it is bit-equal to diffusers (`FlowMatchSigmaParityTests`). When the pipeline passes no sigmas, diffusers'
+  scheduler uses another grid, `linspace(sigma_max, sigma_min)`: a different schedule, not a rounding matter.
 - **Position IDs for DiT caption vs image tokens:** caption gets per-token frame indices `1..capPaddedLen`
   (h=w=0); image tokens share one frame `capPaddedLen+1` with varying h/w; pad slots stay (0,0,0). Use
   padded length, not real length (synthetic tests with real==padded mask the diff).
