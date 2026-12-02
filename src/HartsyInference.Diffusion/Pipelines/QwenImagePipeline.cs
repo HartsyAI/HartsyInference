@@ -448,7 +448,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         FlowMatchEulerDiscreteScheduler scheduler =
             FlowMatchEulerDiscreteScheduler.FromMu(
                 FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen, baseSeqLen: 256, maxSeqLen: 8192, baseShift: 0.5, maxShift: 0.9),
-                shiftTerminal: 0.02f)
+                shiftTerminal: 0.02)
                 .WithShift(request.SigmaShift);
         scheduler.SetTimesteps(steps);
 

@@ -13,10 +13,12 @@ public sealed class FlowMatchSigmaParityTests
     private static readonly string Fixture = Path.Combine(AppContext.BaseDirectory, "Fixtures", "flow_match_sigmas_diffusers.json");
 
     [Theory]
-    [InlineData("flux_dev")]
-    [InlineData("flux2_klein")]
-    [InlineData("qwen_image")]
-    public void DynamicShiftSigmasAndTimestepsAreBitEqualToDiffusers(string family)
+    [InlineData("flux_dev", 35)]
+    [InlineData("flux2_klein", 42)]
+    [InlineData("qwen_image", 30)]
+    [InlineData("krea2", 30)]
+    [InlineData("krea2_distilled", 8)]
+    public void DynamicShiftSigmasAndTimestepsAreBitEqualToDiffusers(string family, int expectedCases)
     {
         using JsonDocument document = JsonDocument.Parse(File.ReadAllText(Fixture));
         List<string> failures = [];
@@ -33,12 +35,14 @@ public sealed class FlowMatchSigmaParityTests
             double expectedMu = entry.GetProperty("mu").GetDouble();
             if (BitConverter.DoubleToInt64Bits(mu) != BitConverter.DoubleToInt64Bits(expectedMu))
                 failures.Add($"{label} mu {mu:R}, diffusers {expectedMu:R}");
-            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu, family == "qwen_image" ? 0.02f : null);
+            JsonElement terminal = entry.GetProperty("shiftTerminal");
+            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu,
+                terminal.ValueKind == JsonValueKind.Null ? null : terminal.GetDouble());
             scheduler.SetTimesteps(steps);
             Compare($"{label} sigma", Bits(entry, "sigmaBits"), scheduler.Sigmas(), failures);
             Compare($"{label} timestep", Bits(entry, "timestepBits"), scheduler.Timesteps.ToArray(), failures);
         }
-        Assert.True(cases > 0, $"The fixture has no {family} case.");
+        Assert.Equal(expectedCases, cases);
         Assert.True(failures.Count == 0, $"{failures.Count} differences in {cases} schedules, first: {string.Join("; ", failures.Take(5))}");
     }
 
@@ -60,12 +64,14 @@ public sealed class FlowMatchSigmaParityTests
         }
     }
 
-    /// <summary>mu as FluxPipeline, QwenImagePipeline and the FLUX.2 edit, Iris-Z and Lens pipelines compute it.</summary>
+    /// <summary>mu as FluxPipeline, QwenImagePipeline, Krea2Pipeline and the FLUX.2 edit, Iris-Z and Lens pipelines compute it.</summary>
     private static double Mu(string family, int tokens, int steps) => family switch
     {
         "flux_dev" => FlowMatchEulerDiscreteScheduler.DynamicShiftMu(tokens),
         "qwen_image" => FlowMatchEulerDiscreteScheduler.DynamicShiftMu(tokens, baseSeqLen: 256, maxSeqLen: 8192, baseShift: 0.5, maxShift: 0.9),
         "flux2_klein" => FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps),
+        "krea2" => FlowMatchEulerDiscreteScheduler.DynamicShiftMu(tokens, baseSeqLen: 256, maxSeqLen: 6400, baseShift: 0.5, maxShift: 1.15),
+        "krea2_distilled" => 1.15,
         _ => throw new ArgumentOutOfRangeException(nameof(family), family, "Unknown fixture family."),
     };
 

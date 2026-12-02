@@ -39,6 +39,7 @@ public sealed class Flux2EditParityTests
 
     // Loop after steps 0, 1, 2: 6.5e-6, 1.7e-5, 1.1e-5, with sigmas and timesteps bit-equal to diffusers'. That is the
     // sinusoid alone under CFG 3.5: against a diffusers loop given a correctly rounded sinusoid it is 5.2e-7, 1.4e-6, 1.1e-6.
+    private const double FirstStepTolerance = 2e-5;
     private const double LoopTolerance = 5e-5;
 
     private static Flux2Config Tiny => IrisZTestData.Config(modalities: 0);
@@ -171,7 +172,7 @@ public sealed class Flux2EditParityTests
             {
                 using Tensor diffusersPacked = reference.GetTensor($"latents_step_{i}");
                 using Tensor diffusers = Flux2LatentOps.FromPackedTokens(backend, diffusersPacked, 2, 3, bnMean, bnVar, 1e-4f, IrisZTestData.LatentChannels, 2);
-                AssertRelRms($"latents after step {i}", latents[i], diffusers, LoopTolerance);
+                AssertRelRms($"latents after step {i}", latents[i], diffusers, i == 0 ? FirstStepTolerance : LoopTolerance);
             }
         }
         finally

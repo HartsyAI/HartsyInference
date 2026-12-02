@@ -8,6 +8,8 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
     private readonly float _shift;
     private readonly float? _shiftTerminal;
     private readonly bool _dynamicShift;
+    // diffusers' shift_terminal as the float64 it is configured in; the static path keeps the float.
+    private readonly double? _dynamicShiftTerminal;
     private float[] _sigmas;
     private float[] _timesteps;
     private int _numInferenceSteps;
@@ -45,18 +47,21 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
         _timesteps = Array.Empty<float>();
     }
 
-    private FlowMatchEulerDiscreteScheduler(float shift, float? shiftTerminal, bool dynamicShift)
-        : this(shift, shiftTerminal)
+    private FlowMatchEulerDiscreteScheduler(float shift, double? shiftTerminal, bool dynamicShift)
+        : this(shift, (float?)shiftTerminal)
     {
         _dynamicShift = dynamicShift;
+        _dynamicShiftTerminal = shiftTerminal;
     }
 
     /// <summary>diffusers' dynamic shifting for a pipeline that passes <c>sigmas = np.linspace(1, 1/N, N)</c> and
     /// <paramref name="mu"/> to <c>set_timesteps</c>: sigmas and timesteps bit-equal to diffusers' float32 results.</summary>
     /// <param name="mu">The exponential time shift, as the float64 the reference pipeline computes
     /// (<see cref="DynamicShiftMu"/>, <see cref="EmpiricalMu"/>); the static shift it stands for is <c>exp(mu)</c>.</param>
+    /// <param name="shiftTerminal">diffusers' <c>shift_terminal</c> as the config's float64 (Qwen-Image: 0.02); null for no
+    /// stretch.</param>
     /// <exception cref="ArgumentOutOfRangeException"><c>exp(mu)</c> is not a positive finite float.</exception>
-    public static FlowMatchEulerDiscreteScheduler FromMu(double mu, float? shiftTerminal = null)
+    public static FlowMatchEulerDiscreteScheduler FromMu(double mu, double? shiftTerminal = null)
     {
         float shift = (float)Math.Exp(mu);
         if (!float.IsFinite(shift) || shift <= 0f)
@@ -173,7 +178,7 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
             float denominator = _shift + (inverse - 1.0f);
             sigmas[i] = _shift / denominator;
         }
-        if (_shiftTerminal is float terminal && numInferenceSteps > 0)
+        if (_dynamicShiftTerminal is double terminal && numInferenceSteps > 0)
         {
             float oneMinusLast = 1.0f - sigmas[numInferenceSteps - 1];
             float scale = oneMinusLast / (float)(1.0 - terminal);

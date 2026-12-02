@@ -3,8 +3,8 @@
 Each case is run the way its diffusers pipeline runs the scheduler: `sigmas = np.linspace(1.0, 1 / N, N)` passed to
 `set_timesteps` together with the pipeline's own mu (`calculate_shift` or `compute_empirical_mu`). On that path
 diffusers casts the grid to float32 first and shifts in float32, so the result depends on the order of the float32
-operations, and the test asserts bit equality. Needs torch, numpy and diffusers with the Flux, Flux2 and Qwen-Image
-pipelines (`pip install 'diffusers>=0.37' transformers`):
+operations, and the test asserts bit equality. Needs torch, numpy and diffusers with the Flux, Flux2, Qwen-Image and
+Krea 2 pipelines (`pip install 'diffusers>=0.43' transformers`):
 
     python tests/python-reference/dump_flow_match_sigmas.py --out tests/HartsyInference.Diffusion.Tests/Fixtures/flow_match_sigmas_diffusers.json
 
@@ -26,6 +26,7 @@ import diffusers
 from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.pipelines.flux.pipeline_flux import calculate_shift
 from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
+from diffusers.pipelines.krea2.pipeline_krea2 import calculate_shift as krea2_calculate_shift
 
 COMMON = {"num_train_timesteps": 1000, "invert_sigmas": False, "stochastic_sampling": False,
           "time_shift_type": "exponential", "use_beta_sigmas": False, "use_exponential_sigmas": False,
@@ -38,10 +39,17 @@ FAMILIES = {
                     "shift": 3.0, "shift_terminal": None, "use_dynamic_shifting": True},
     "qwen_image": {**COMMON, "base_image_seq_len": 256, "base_shift": 0.5, "max_image_seq_len": 8192, "max_shift": 0.9,
                    "shift": 1.0, "shift_terminal": 0.02, "use_dynamic_shifting": True},
+    # diffusers names no hub repo for Krea 2, so no scheduler config was read: these are the fallbacks pipeline_krea2.py
+    # reads, and dynamic shifting with no shift terminal is assumed.
+    "krea2": {**COMMON, "base_image_seq_len": 256, "base_shift": 0.5, "max_image_seq_len": 6400, "max_shift": 1.15,
+              "shift": 1.0, "shift_terminal": None, "use_dynamic_shifting": True},
+    "krea2_distilled": {**COMMON, "base_image_seq_len": 256, "base_shift": 0.5, "max_image_seq_len": 6400, "max_shift": 1.15,
+                        "shift": 1.0, "shift_terminal": None, "use_dynamic_shifting": True},
 }
 TOKENS = {"flux_dev": [256, 1024, 2304, 4096, 9216], "flux2_klein": [6, 256, 1024, 2025, 4096, 4300, 16384],
-          "qwen_image": [256, 1024, 4096, 8192, 16384]}
-STEPS = {"flux_dev": [1, 2, 4, 8, 20, 28, 50], "flux2_klein": [1, 3, 4, 20, 28, 50], "qwen_image": [2, 4, 8, 20, 40, 50]}
+          "qwen_image": [256, 1024, 4096, 8192, 16384], "krea2": [256, 1024, 4096, 6400, 9216], "krea2_distilled": [4096]}
+STEPS = {"flux_dev": [1, 2, 4, 8, 20, 28, 50], "flux2_klein": [1, 3, 4, 20, 28, 50], "qwen_image": [2, 4, 8, 20, 40, 50],
+         "krea2": [1, 4, 8, 20, 28, 50], "krea2_distilled": [1, 2, 3, 4, 6, 8, 12, 28]}
 
 
 def bits(values) -> list[int]:
@@ -52,6 +60,11 @@ def mu_for(family: str, tokens: int, steps: int) -> float:
     config = FAMILIES[family]
     if family == "flux2_klein":
         return float(compute_empirical_mu(image_seq_len=tokens, num_steps=steps))
+    if family == "krea2_distilled":
+        return 1.15  # pipeline_krea2.py: `if self.config.is_distilled: mu = 1.15`, whatever the token count
+    if family == "krea2":
+        return float(krea2_calculate_shift(tokens, config["base_image_seq_len"], config["max_image_seq_len"],
+                                           config["base_shift"], config["max_shift"]))
     return float(calculate_shift(tokens, config["base_image_seq_len"], config["max_image_seq_len"], config["base_shift"],
                                  config["max_shift"]))
 

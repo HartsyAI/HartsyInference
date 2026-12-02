@@ -363,7 +363,7 @@ no bug, any more than one bad seed was proof there was one.
   10000. F5-TTS uses a **×1000 timestep sinusoid scale**.
 - **diffusers' flow-match sigmas are float32 arithmetic, not float64 cast at the end**, whenever the pipeline
   passes `sigmas = np.linspace(1.0, 1/N, N)` with a mu (checked for the FLUX.1-dev, FLUX.2 klein and Qwen-Image
-  configs): the grid is cast to float32 first, then `e / (e + (1/t - 1))` with `e = float32(exp(mu))` and a float64
+  configs and Krea 2's pipeline defaults): the grid is cast to float32 first, then `e / (e + (1/t - 1))` with `e = float32(exp(mu))` and a float64
   mu. The algebraically equal `s*t / (1 + (s-1)*t)` on `1 - i/N` with `exp((float)mu)` differs on about half of all
   sigmas (up to 32 ulp), and one ulp of timestep moves every high-frequency phase of the timestep sinusoid (5e-5 on
   a tiny DiT under CFG). Build a dynamic-shift schedule with `FlowMatchEulerDiscreteScheduler.FromMu` and a float64
