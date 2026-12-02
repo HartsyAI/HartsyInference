@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.455
+
+- FLUX.2 Klein 9B and Open Vision Banana 9B default to an FP8 Qwen3-8B text encoder (`nvidia/Qwen3-8B-FP8`, Apache-2.0, two shards, 9.44 GB) in place of the fp4-mixed file, whose NVFP4 weights are 9.5% from bf16: on 40 COCO images the 9B's mIoU rises from 0.683 to 0.736 (diffusers with the bf16 encoder: 0.725). `numerics.flux2Qwen8bEncoder` selects `fp8`, `fp8-l6bf16` or `fp4mixed`; an install that already has the fp4-mixed file keeps using it, with a notice, until the setting names another build. An FP8 text-encoder weight with a scale companion the loader does not recognise is now refused instead of loaded unscaled.
+
 ## alpha.454
 
 - Open Vision Banana 4B and 9B (FLUX.2 Klein fine-tunes that answer a task prompt with a painted segmentation, depth or normal map) are verified on real weights and fixed: LLM-style text encoders no longer take the native FP8 GEMM on SM 8.9+ cards, where rounding every activation to E4M3 corrupted the prompt features (wrong output on RTX 40-series for any model with an FP8 Qwen3, Mistral, Llama or Gemma text encoder); prompt padding rows take their reference's rotary positions on the FLUX.2 Klein edit path and Iris-Z small; the edit path streams DiT blocks so the 9B runs on a 12 GB card; instance segmentation (GrabCut), a FLUX.2 LoRA mapper, release-folder detection by merge manifest, flow-match sigmas bit-equal to diffusers, and release of the source checkpoint mapping after a cast load are added. The 9B still runs on its fp4-mixed text encoder, whose precision limits it; a replacement follows.
