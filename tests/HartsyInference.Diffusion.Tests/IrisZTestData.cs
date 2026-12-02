@@ -44,7 +44,11 @@ internal static class IrisZTestData
     };
 
     /// <summary>A random tiny checkpoint in BFL key names, run through the converter the recipe uses.</summary>
-    public static Dictionary<string, Tensor> Converted(bool zeroModality)
+    public static Dictionary<string, Tensor> Converted(bool zeroModality) =>
+        new Flux2CheckpointConverter(Hidden, Mlp).ConvertTransformer(Bfl(zeroModality));
+
+    /// <summary>The same random tiny checkpoint in BFL key names, before conversion.</summary>
+    public static Dictionary<string, Tensor> Bfl(bool zeroModality)
     {
         Random rng = new(7);
         Dictionary<string, Tensor> bfl = new(StringComparer.Ordinal)
@@ -76,7 +80,7 @@ internal static class IrisZTestData
             bfl[$"single_blocks.{block}.norm.query_norm.scale"] = Scale(rng, 16);
             bfl[$"single_blocks.{block}.norm.key_norm.scale"] = Scale(rng, 16);
         }
-        return new Flux2CheckpointConverter(Hidden, Mlp).ConvertTransformer(bfl);
+        return bfl;
     }
 
     public static Tensor Random(Random rng, params long[] dims)
