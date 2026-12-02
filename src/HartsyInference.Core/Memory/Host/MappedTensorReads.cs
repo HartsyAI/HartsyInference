@@ -32,7 +32,7 @@ public static unsafe class MappedTensorReads
         mapping.Advise(start, checked((int)count), MmapAdvice.WillNeed);
     }
 
-    /// <summary>Whether the tensor was a view of a mapping that has since been released.</summary>
+    /// <summary>Whether the tensor was a view of an <see cref="MmapHandle"/> (a safetensors mapping) that has since been released.</summary>
     public static bool IsMappingClosed(Tensor tensor) => FindMapping(tensor) is { IsDisposed: true };
 
     private static MmapHandle? FindMapping(Tensor tensor)
