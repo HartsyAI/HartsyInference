@@ -502,9 +502,9 @@ public sealed class FastFramesPipeline : IDisposable
             FastFramesStageTimer.Mark stepStart = timer?.Begin() ?? default;
             using (Tensor input = FrameTensor(x))
                 forward = _transformer.ForwardFrame(_backend, input, promptEmbeds, schedule[step], frame, cache);
-            timer?.EndStep(stepStart);
             try
             {
+                timer?.EndStep(stepStart);
                 double sigma = _schedule.Sigma(schedule[step]);
                 using (forward.Velocity)
                 {
@@ -516,7 +516,15 @@ public sealed class FastFramesPipeline : IDisposable
                 {
                     FastFramesStageTimer.Mark decodeStart = timer?.Begin() ?? default;
                     Tensor pixels = _decoder.DecodeFrame(_backend, forward.Hidden, forward.Temb, _gridHeight, _gridWidth, decoderState);
-                    timer?.EndDecode(decodeStart);
+                    try
+                    {
+                        timer?.EndDecode(decodeStart);
+                    }
+                    catch
+                    {
+                        pixels.Dispose();
+                        throw;
+                    }
                     return (x0, pixels);
                 }
                 double next = _schedule.Sigma(schedule[step + 1]);
@@ -526,6 +534,8 @@ public sealed class FastFramesPipeline : IDisposable
             }
             finally
             {
+                // A no-op after the using above; frees the velocity when the step timer throws before it.
+                forward.Velocity.Dispose();
                 forward.Hidden.Dispose();
                 forward.Temb.Dispose();
             }

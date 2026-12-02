@@ -11,7 +11,11 @@ namespace HartsyInference.Video.Pipelines;
 /// line. Each span is wall time between two device syncs; the split inside a denoising step comes from the
 /// <see cref="StageProfiler"/> scopes of the Wan block and the frame cache. Created only when the profiler is on, so a rollout with it
 /// off holds no timer and runs no sync.</summary>
-/// <remarks>The syncs serialize host and device, so the profiled times are a split of where the time goes, not the unprofiled wall.</remarks>
+/// <remarks>The syncs serialize host and device, so the profiled times are a split of where the time goes, not the unprofiled wall.
+/// The profiler's stats are process-global and the split is a difference of two snapshots, so turn the profiler on for a clip with a scoped
+/// <c>KnobProfile</c> rather than a global setting (a global one also records every concurrent generation, whose stages would land in
+/// this clip's deltas), and do not call
+/// <see cref="StageProfiler.Reset"/> during a clip: a reset between two snapshots gives negative deltas.</remarks>
 internal sealed class FastFramesStageTimer
 {
     private static readonly string SelfAttentionLabel = WanStageLabels.Label(WanStageLabels.Block, WanStageLabels.SelfAttention);

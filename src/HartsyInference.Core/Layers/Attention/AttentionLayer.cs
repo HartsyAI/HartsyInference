@@ -14,6 +14,15 @@ namespace HartsyInference.Core.Layers.Attention;
 /// (docs/ATTENTION_CONTRACT.md), output gate and projection; each intermediate is disposed after its last use.</summary>
 public sealed partial class AttentionLayer
 {
+    /// <summary>The <see cref="StageProfiler"/> prefix the attention call is recorded under (<c>diagnostics.stageProfile</c>).</summary>
+    public const string ProfilePrefix = "attention";
+
+    /// <summary>The stage of an attention call on the token-major route.</summary>
+    public const string ProfileSdpaTokenMajor = "sdpaTokenMajor";
+
+    /// <summary>The stage of an attention call on the head-major route.</summary>
+    public const string ProfileSdpaHeadMajor = "sdpaHeadMajor";
+
     private readonly AttentionLayerConfig _config;
     private readonly AttentionLayerWeights? _weights;
     private readonly AttentionNormWeights? _norms;
@@ -746,7 +755,7 @@ public sealed partial class AttentionLayer
         try
         {
             AttentionCall call = TokenMajorCall(flat, q, k, v, batch, in context);
-            using (StageProfiler.Begin(backend, "attention", "sdpaTokenMajor"))
+            using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaTokenMajor))
                 backend.Attention(in call);
             context.Probe?.Observe("attention", flat);
         }
@@ -816,7 +825,7 @@ public sealed partial class AttentionLayer
         {
             AttentionCall call = AttentionCall.FromScaledDotProductAttention(attn, qMh, kMh, vMh, context.Bias, _config.EffectiveScale,
                 allowF16: false) with { Numerics = _config.Numerics };
-            using (StageProfiler.Begin(backend, "attention", "sdpaHeadMajor"))
+            using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaHeadMajor))
                 backend.Attention(in call);
             context.Probe?.Observe("attention", attn);
         }

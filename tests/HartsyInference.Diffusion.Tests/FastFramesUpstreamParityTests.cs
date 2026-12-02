@@ -125,8 +125,12 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         using CpuBackend backend = new();
         FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
 
+        Dictionary<string, long> beforeOff = StageCalls();
         List<FastFramesFrame> off = pipeline.Rollout(prompt, noise, Frames).ToList();
         Assert.Null(pipeline.LastStageTimer);
+        // Off, no scope records: every stage's call count is where it was.
+        Dictionary<string, long> afterOff = StageCalls();
+        Assert.Empty(afterOff.Where(stage => stage.Value != beforeOff.GetValueOrDefault(stage.Key)).Select(stage => stage.Key));
         List<FastFramesFrame> on;
         Dictionary<string, long> before = StageCalls();
         using (KnobProfile.Create("fastframes-stage-timer").With(EngineKnobs.StageProfile, true).Push())

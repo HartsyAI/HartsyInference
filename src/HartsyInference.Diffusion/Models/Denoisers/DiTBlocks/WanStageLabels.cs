@@ -1,3 +1,5 @@
+using HartsyInference.Core.Layers.Attention;
+
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
 /// <summary>The <see cref="Core.Backends.StageProfiler"/> labels the Wan block and the frame-wise forward record under
@@ -25,11 +27,13 @@ internal static class WanStageLabels
     /// <summary>The projected text context of a frame-wise forward (built once per prompt, then a cache hit).</summary>
     public const string TextContext = "textContext";
 
-    /// <summary>The attention call of a token-major attention (<c>AttentionLayer</c> records it; on CUDA, Wan's self-attention).</summary>
-    public const string SdpaTokenMajor = "attention.sdpaTokenMajor";
+    /// <summary>The attention call on the token-major route, as <see cref="AttentionLayer"/> records it: on a backend that serves that
+    /// route (CUDA), Wan's self-attention.</summary>
+    public const string SdpaTokenMajor = AttentionLayer.ProfilePrefix + "." + AttentionLayer.ProfileSdpaTokenMajor;
 
-    /// <summary>The attention call of a head-major attention (<c>AttentionLayer</c> records it; Wan's text cross-attention).</summary>
-    public const string SdpaHeadMajor = "attention.sdpaHeadMajor";
+    /// <summary>The attention call on the head-major route, as <see cref="AttentionLayer"/> records it: Wan's text cross-attention, and its
+    /// self-attention too on a backend without the token-major route (the CPU).</summary>
+    public const string SdpaHeadMajor = AttentionLayer.ProfilePrefix + "." + AttentionLayer.ProfileSdpaHeadMajor;
 
     /// <summary>The full label of <paramref name="prefix"/> and <paramref name="stage"/>, as the profiler records it.</summary>
     public static string Label(string prefix, string stage) => string.Concat(prefix, ".", stage);
