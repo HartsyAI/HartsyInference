@@ -22,6 +22,7 @@ public sealed class LlamaEncoderNativeFp8RouteTests(ITestOutputHelper output)
 {
     internal const string Qwen3_4B = "text_encoders/qwen_3_4b.safetensors";
     internal const string Qwen3_8B = "text_encoders/qwen_3_8b.safetensors";
+    internal const string Qwen3_8B_Fp8 = "text_encoders/Qwen3-8B-FP8/model-00001-of-00002.safetensors";
 
     /// <summary>Most the features may move between two encodes that should share the cast route (mean per-token relative L2). The two
     /// run the same kernels, so the distance should be zero; one Linear on the native route moves its own output by about a percent.
@@ -39,6 +40,11 @@ public sealed class LlamaEncoderNativeFp8RouteTests(ITestOutputHelper output)
     [Qwen3NativeFp8Fact(Qwen3_8B)]
     public void Qwen3_8BEncodesTheSameWithTheNativeFp8GemmOnAndOff() => Check(Qwen3_8B, LlamaStyleEncoderConfig.Qwen3_8B);
 
+    /// <summary>The FP8 shard set (<c>SideModels.Qwen3_8B_Fp8</c>): every projection is FP8 and carries the file's static activation
+    /// scale, so this is the build the native route would move most.</summary>
+    [Qwen3NativeFp8Fact(Qwen3_8B_Fp8)]
+    public void Qwen3_8BFp8ShardsEncodeTheSameWithTheNativeFp8GemmOnAndOff() => Check(Qwen3_8B_Fp8, LlamaStyleEncoderConfig.Qwen3_8B);
+
     private void Check(string relativePath, LlamaStyleEncoderConfig config)
     {
         string path = Qwen3NativeFp8FactAttribute.EncoderPath(relativePath);
@@ -50,7 +56,9 @@ public sealed class LlamaEncoderNativeFp8RouteTests(ITestOutputHelper output)
         (int[] ids, int realLength) = tokenizer.EncodeChatWithLength(OvbPrompts.SemanticSegmentation(legend, OvbSemsegStyle.Quickstart));
         TextEncoderPadding? padding = new IrisZPrompt(ids, realLength < ids.Length ? realLength : 0).Padding;
 
-        using CheckpointSource source = CheckpointSource.Open(path, CheckpointOpenOptions.ForNvfp4Consumer(cuda));
+        // One shard names its whole set; a single file stands alone.
+        using CheckpointSource source = CheckpointSource.OpenShards(
+            HfCheckpointDirectory.CheckpointFiles(path), CheckpointOpenOptions.ForNvfp4Consumer(cuda));
         using LlamaStyleEncoder encoder = new(config);
         encoder.LoadWeights(new Dictionary<string, Tensor>(source.Weights, StringComparer.Ordinal));
         Tensor[] fp8 = encoder.EnumerateWeights().Where(weight => weight.DType.IsFp8).ToArray();

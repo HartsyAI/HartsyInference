@@ -32,6 +32,10 @@ public static partial class EngineKnobs
     private static Knob<string?> Str(string id, string? defaultValue, KnobScope scope, KnobDomain domain, string summary)
         => new(id, defaultValue, scope, domain, summary);
 
+    /// <summary>A text setting that is unset by default and otherwise takes one of <paramref name="choices"/>.</summary>
+    private static Knob<string?> Choice(string id, KnobScope scope, KnobDomain domain, string summary, params string[] choices)
+        => new(id, null, scope, domain, summary, coerce: null, choices);
+
     /// <summary>A knob whose default is not a constant — the call site computes it from hardware or model config.</summary>
     /// <remarks><c>null</c> means "no opinion": the caller keeps its own default. So a legacy tri-state read of
     /// <c>numerics.fp8Native</c> whose default argument was <c>fp8TensorCores</c> becomes

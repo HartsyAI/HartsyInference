@@ -1419,17 +1419,18 @@ public static class ModelCatalog
                 Id = "open-vision-banana-9b", Modality = img, DisplayName = "Open Vision Banana 9B", Architecture = "FLUX.2 Klein DiT, reference edit, flow-matching",
                 Status = vp,
                 CliDrivable = false,
-                Assets = new ModelAsset[]
-                {
+                Assets =
+                [
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 1, 4, "88eba535a98b57af3196ff325cfaacb029e24cf6083dd6fe839cf6bdd7a65ae3"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 2, 4, "139c6462cbdd4d6b23728bb3dcc8f6ce8a53e610471160d3104daf986dc7c7c2"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 3, 4, "c68b36de4303583c63f6f9f5a0e8ad72e5d8c6e2399de00277afbc7b5fcfd078"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 4, 4, "f6cb6c2128fd06a8ad8aadd8c66bce362d387c61cb904097730a9743dd3a435a"),
                     OvbIndex("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25"),
                     OvbManifest("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", "96deb0b2434892733ab7f3c19c0543611fe4606bc49e355b6738750e52c7b479"),
-                    SideModels.Qwen3_8B_Fp4Mixed,
+                    // The default build of SideModels.Qwen3_8B; ModelDownloader.MissingAssets lists another build while that one is in use.
+                    .. SideModels.Qwen3_8B_Fp8.Files,
                     SideModels.Flux2Vae,
-                },
+                ],
             },
             new CatalogEntry
             {

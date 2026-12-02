@@ -144,7 +144,10 @@ Not run. The same steps with these changes:
 - **diffusers memory.** Use model offload: the bf16 DiT (about 18 GB) and the encoder (about 16 GB) do not fit 24 GB together.
   Record whether `--offload none` fails (it should) and use `--offload model`, as the release README does.
 - **Engine.** Set `OVB_PARITY_VARIANT=open-vision-banana-9b` and `OVB_PARITY_DIT=$DIT/diffusion_pytorch_model.safetensors.index.json`.
-  - The engine's 9B side model is `text_encoders/qwen_3_8b.safetensors` (Comfy-Org fp4-mixed Qwen3-8B).
+  - The engine's 9B side model is the FP8 Qwen3-8B, `text_encoders/Qwen3-8B-FP8/` (two shards from
+    `nvidia/Qwen3-8B-FP8`). With only `text_encoders/qwen_3_8b.safetensors` (Comfy-Org fp4-mixed) under the models root it
+    loads that file and logs a warning. `numerics.flux2Qwen8bEncoder` names the build (`fp8`, `fp8-l6bf16` or `fp4mixed`):
+    set it for every 9B run and record it. The load logs `[SideModel] Qwen3-8B text encoder: build '…'` with the reason.
   - The 9B DiT is about 18 GB at F16 and `Flux2EditPipeline` preloads it whole. On 24 GB it needs the block-streaming work
     for FLUX.2, or must be shown to fit; the harness logs the engine's `[VRAM]` lines.
 - **Bounds.** The 4B bounds are not established for the 9B: read the numbers first and set the 9B's own.
@@ -197,7 +200,8 @@ reads all 512 prompt rows. The FLUX.2 text-to-image pipeline is not measured her
 # 0. The Klein 9B encoder against the official Qwen3-8B: every tensor bit for bit (reads about 33 GB), the config keys, the
 #    tokenizer files. Exit status 1 when a tensor differs.
 $PY tests/python-reference/compare_checkpoint_identity.py --a $QWEN --b $TE --tokenizer-a $QWEN --tokenizer-b $TOK
-# 1. Weight error of the engine's 9B side model (Comfy fp4-mixed: NVFP4 and FP8) on layers 0, 9 and 27; a few GB of RAM.
+# 1. Weight error of the fp4-mixed 9B encoder (Comfy: NVFP4 and FP8; `numerics.flux2Qwen8bEncoder=fp4mixed`) on layers 0, 9
+#    and 27; a few GB of RAM.
 $PY tests/python-reference/compare_text_encoder_weights.py --quantized $MODELS_ROOT/text_encoders/qwen_3_8b.safetensors \
   --bf16 $TE --layers 0,9,27
 # 1b. Remote candidates without downloading them: layers 0, 9 and 27 of each, fetched by byte range at a pinned commit, then
