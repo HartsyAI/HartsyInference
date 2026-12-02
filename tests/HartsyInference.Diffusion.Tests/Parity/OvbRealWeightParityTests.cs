@@ -39,9 +39,10 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <para>Bounds, against diffusers bf16 at the release pins, measured on the RTX 3060 (4B, F16 DiT) for COCO 000000032887
 /// segment / depth / normal and 000000065350 segment. Final latent relative RMS: dit lane 0.022 / 0.033 / 0.035 / 0.063,
 /// pad lane 0.022 / 0.041 / 0.058 / 0.042, and diffusers' own bf16 sits 0.022-0.035 from fp32; the bound is 0.10. The engine
-/// lane as shipped measured 0.25 / 0.55 / 0.66 / 0.44, which is the prompt features' padding rows; its bound is the same 0.10,
-/// in <see cref="TheEngineLaneReachesThePadLane"/>. Decode lane PSNR 61.4 / 53.7 / 50.2 / 58.9 dB; the bound is 45 dB.
-/// Token ids must be equal.</para></remarks>
+/// lane measured 0.25 / 0.55 / 0.66 / 0.44 with every padding row of the prompt features at rotary position 1, and measures
+/// 0.038 / 0.118 / 0.170 / 0.131 with each at its own index; its bound is the same 0.10, in
+/// <see cref="TheEngineLaneReachesThePadLane"/>, which stays skipped for the reasons given there. Decode lane PSNR
+/// 61.4 / 53.7 / 50.2 / 58.9 dB; the bound is 45 dB. Token ids must be equal.</para></remarks>
 [Trait("Category", "GpuIntegration")]
 public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
 {
@@ -225,12 +226,18 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    /// <summary>The engine lane as shipped against the pad-lane bound, from the files the GPU fact wrote.</summary>
-    /// <remarks>It fails today (0.25-0.66 against 0.10): the engine's Qwen3 padding rows sit at one rotary position where
-    /// transformers places each at its own. The padding fix (branch <c>fix/text-encoder-padding-positions</c>) removes the
-    /// skip.</remarks>
-    [OvbParityFact(Skip = "Known failure until the text-encoder padding-position fix (branch fix/text-encoder-padding-positions) "
-        + "merges; that fix removes this skip.")]
+    /// <summary>The engine lane against the pad-lane bound, from the files the GPU fact wrote.</summary>
+    /// <remarks>Skipped because it is not met. With the padding rows at their reference positions the engine lane measures
+    /// 0.038 / 0.118 / 0.170 (000000032887 segment / depth / normal) and 0.131 (000000065350): three of four above 0.10. What
+    /// is left sits in the padding rows too, which the DiT reads and which amplify small encoder differences:
+    /// <list type="bullet">
+    /// <item>The shipped Qwen3-4B file is fp8-mixed. With diffusers' own bf16 encoder weights the same engine measures
+    /// 0.032 / 0.081 / 0.120.</item>
+    /// <item>The dump's bf16 prompt features are 0.04-0.16 from fp32 on those rows. diffusers given the fp32 features lands
+    /// 0.034 / 0.080 / 0.123 from this dump, so no exact encoder reaches 0.10 against it on the normal task.</item>
+    /// </list></remarks>
+    [OvbParityFact(Skip = "Not met after the padding-position fix: 0.038 / 0.118 / 0.170 / 0.131 against 0.10. The rest is the "
+        + "fp8-mixed encoder file and the bf16 reference's own padding rows; see the remarks.")]
     public void TheEngineLaneReachesThePadLane()
     {
         string refIndex = RequiredFile("OVB_PARITY_REF");
