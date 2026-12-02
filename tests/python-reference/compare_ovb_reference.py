@@ -9,10 +9,17 @@ functions. Prints markdown tables and writes <ref>/comparison.json.
         --vae E:/Models/hf/FLUX.2-klein-base-4B/vae/diffusion_pytorch_model.safetensors --release E:/Models/hf/OpenVisionBanana-src
 
 Every relative RMS is ||a - b|| / ||b|| with b the reference named second. Latents are compared in the space the DiT reads
-(packed, BatchNorm-normalized [1, N, 128]); the engine's per-step latents arrive un-normalized and unpacked and are mapped back.
-Velocities: diffusers' are the transformer outputs it saved (guided here in f32); the engine's are derived from its consecutive
-F32 latents, v_i = (x_i - x_(i-1)) / (sigma_(i+1) - sigma_i). Step 0 of the dit lane has identical inputs on both sides, so it
-is a single real-weight forward comparison; later steps also carry each side's own trajectory.
+(packed, BatchNorm-normalized [1, N, 128]); the engine's per-step latents arrive un-normalized and unpacked and are mapped back
+with the engine VAE's own BatchNorm stats. Velocities: diffusers' are the transformer outputs it saved (guided here in f32); the
+engine's are derived from its consecutive F32 latents, v_i = (x_i - x_(i-1)) / (sigma_(i+1) - sigma_i), using diffusers' saved
+sigmas. That assumes the engine steps the same schedule: Flux2EditParityTests checks the engine's schedule against diffusers', and
+a least-squares fit of the engine's step-0 update to the fp32 velocity gives a scale of 1.002. Step 0 of the dit lane has
+identical inputs on both sides, so it is a single real-weight forward comparison; later steps also carry each side's trajectory.
+The decode lane is diffusers' final latent through the engine's un-normalize (F32 BatchNorm stats; diffusers' are bf16, up to
+0.36% apart) and VAE decoder.
+
+Gate: --max-final-relrms / --min-decode-psnr with --gate-lanes make the exit status non-zero when a task's token ids differ, a
+gated lane's final latent is further from diffusers' than the bound, or the decode lane is below the PSNR floor.
 
 The release decoders are imported from its checkout (common/semseg/diversify.py and common/surface_normal_encoding.py, which
 define functions and constants only) and the depth read is the evaluator's decode_depth_signal, taken from its source with ast
@@ -67,6 +74,7 @@ def image_stats(a: np.ndarray, b: np.ndarray) -> dict:
 
 
 def release_decoders(root: Path):
+    sys.dont_write_bytecode = True  # no __pycache__ inside the release checkout
     sys.path.insert(0, str(root))
     from common.semseg.diversify import rgb_to_trainids_via_legend  # noqa: E402
     from common.surface_normal_encoding import decode_surface_normals_rgb  # noqa: E402
@@ -99,6 +107,9 @@ def main() -> None:
                    "exactly; the diffusers repo stores them in bf16, 0.36%% apart")
     p.add_argument("--release", required=True, help="OpenVisionBanana checkout @ d457d3f")
     p.add_argument("--legend", required=True, help="segment_legend.json the engine wrote with the prompts")
+    p.add_argument("--gate-lanes", default="", help="comma-separated lanes to gate, e.g. dit,pad (engine once the padding fix lands)")
+    p.add_argument("--max-final-relrms", type=float, default=None, help="bound on a gated lane's final latent relRMS vs diffusers bf16")
+    p.add_argument("--min-decode-psnr", type=float, default=None, help="floor on the decode lane's PSNR in dB")
     args = p.parse_args()
 
     ref_root = Path(args.ref)
@@ -206,9 +217,11 @@ def main() -> None:
                     "generated": {c["name"]: int(np.sum(ids == i)) for i, c in enumerate(legend)},
                     "photoSize": {c["name"]: int(np.sum(ids_back == i)) for i, c in enumerate(legend)}}
             if fl_img is not None:
+                # The floor runs on diffusers' features, so the engine and pad lanes' fp32 numbers include their own text features.
                 c = trainids(fl_img, colors)
                 r["decode"]["iou_bf16_vs_fp32"] = seg_iou(a, c, len(colors))
-                r["decode"]["iou_dit_vs_fp32"] = seg_iou(trainids(en["dit_image"].astype(np.uint8), colors), c, len(colors))
+                for lane in LANES:
+                    r["decode"][f"iou_{lane}_vs_fp32"] = seg_iou(trainids(en[f"{lane}_image"].astype(np.uint8), colors), c, len(colors))
         elif task == "depth":
             a, b = depth_signal(Image.fromarray(py_img)), depth_signal(Image.fromarray(en_img))
             r["decode"] = {"mae": float(np.mean(np.abs(a - b))), "rmse": float(np.sqrt(np.mean((a - b) ** 2))),
@@ -220,7 +233,9 @@ def main() -> None:
             if fl_img is not None:
                 c = depth_signal(Image.fromarray(fl_img))
                 r["decode"]["bf16_vs_fp32_mae"] = float(np.mean(np.abs(a - c)))
-                r["decode"]["dit_vs_fp32_mae"] = float(np.mean(np.abs(depth_signal(Image.fromarray(en["dit_image"].astype(np.uint8))) - c)))
+                for lane in LANES:
+                    lane_depth = depth_signal(Image.fromarray(en[f"{lane}_image"].astype(np.uint8)))
+                    r["decode"][f"{lane}_vs_fp32_mae"] = float(np.mean(np.abs(lane_depth - c)))
         elif task == "normal":
             (na, va), (nb, vb) = normals_rgb(py_img), normals_rgb(en_img)
             ang = angle(na, nb, va & vb)
@@ -234,13 +249,31 @@ def main() -> None:
                 r["decode"][f"{lane}_vs_py_meanAngleDeg"] = float(angle(nl, na, vl & va).mean())
             if fl_img is not None:
                 nc, vc = normals_rgb(fl_img)
-                nd, vd = normals_rgb(en["dit_image"].astype(np.uint8))
                 r["decode"]["bf16_vs_fp32_meanAngleDeg"] = float(angle(na, nc, va & vc).mean())
-                r["decode"]["dit_vs_fp32_meanAngleDeg"] = float(angle(nd, nc, vd & vc).mean())
+                for lane in LANES:
+                    nd, vd = normals_rgb(en[f"{lane}_image"].astype(np.uint8))
+                    r["decode"][f"{lane}_vs_fp32_meanAngleDeg"] = float(angle(nd, nc, vd & vc).mean())
         report[task] = r
 
+    failures = []
+    for task, r in report.items():
+        for k, n in r["ids"].items():
+            if n:
+                failures.append(f"{task}: {n} {k} differ")
+        last = r["steps"][-1]
+        for lane in [x for x in args.gate_lanes.split(",") if x]:
+            value = last[f"x_{lane}_vs_bf16"]
+            if args.max_final_relrms is not None and value > args.max_final_relrms:
+                failures.append(f"{task}: {lane} lane final latent relRMS {value:.3e} > {args.max_final_relrms}")
+        psnr = r["image"]["decode"]["psnr"]
+        if args.min_decode_psnr is not None and psnr < args.min_decode_psnr:
+            failures.append(f"{task}: decode lane PSNR {psnr:.1f} dB < {args.min_decode_psnr}")
+    report["gate"] = {"lanes": args.gate_lanes, "maxFinalRelRms": args.max_final_relrms, "minDecodePsnr": args.min_decode_psnr,
+                      "failures": failures}
     (ref_root / "comparison.json").write_text(json.dumps(report, indent=2))
     for task, r in report.items():
+        if task == "gate":
+            continue
         print(f"\n## {task}\n")
         print(f"ids mismatches {r['ids']}, valid tokens {r['validTokens']}")
         for k in ("cond", "uncond", "ref_image", "ref_tokens"):
@@ -253,6 +286,9 @@ def main() -> None:
         for lane, s in r["image"].items():
             print(f"- image {lane}: " + ", ".join(f"{n} {v:.4g}" for n, v in s.items()))
         print(f"- decode: {json.dumps(r['decode'])}")
+    print("\nGATE " + ("FAILED:\n  " + "\n  ".join(failures) if failures else "passed"))
+    if failures:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

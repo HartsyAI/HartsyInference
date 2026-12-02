@@ -11,7 +11,7 @@ verbatim. This script makes that same call once per task and captures, from insi
         noise           [1, 128, H/16, W/16] f32 the initial latents, drawn once on the CPU, rounded to the run dtype (the
                                                 pipeline rounds them so on entry) and passed as `latents=`
         cond, uncond    [1, 512, ctx] f32       the prompt embeddings the call used (uncond is the empty prompt)
-        cond_ids, uncond_ids [512] f32          the token ids behind them (Qwen3 chat template, enable_thinking=False)
+        cond_ids, uncond_ids [512] f32          the input_ids the text encoder received, captured by a forward hook
         ref_image       [1, 3, H, W] f32        the preprocessed photo in [-1, 1]
         ref_tokens      [1, N, 128] f32         the packed, BatchNorm-normalized reference latents (posterior mode)
         ref_tokens_sample [1, N, 128] f32       the same with a posterior sample instead of the mode (for the mode check)
@@ -30,7 +30,8 @@ tokens injected (no text encoder is loaded), so it is the C# side's second lane 
 tokens are kept as ref_tokens_computed. `--text-floor` encodes the prompts with the fp32 text encoder on the CPU and writes
 <task>/text_fp32.safetensors (cond, uncond).
 
-Needs torch, diffusers (0.43.0 is what the tiny parity used), transformers, safetensors, numpy, pillow.
+Needs torch, diffusers, transformers, safetensors, numpy and pillow; the reference uses the release's own pins (see
+tools/ovb/PYTHON_COMPARISON.md: diffusers 0.39.0, transformers 4.57.6, torch 2.11.0).
 
     python dump_ovb_reference.py --base E:/Models/hf/FLUX.2-klein-base-4B \\
         --transformer E:/Models/HartsyInference/Stable-Diffusion/OpenVisionBanana/OVB-4B-zeroshot \\
@@ -94,18 +95,11 @@ def f32(t: torch.Tensor) -> np.ndarray:
     return np.ascontiguousarray(t.detach().float().cpu().numpy())
 
 
-def token_ids(pipe, prompt: str, max_len: int = 512) -> np.ndarray:
-    """The ids _get_qwen3_prompt_embeds feeds the encoder, rebuilt with the same template call."""
-    text = pipe.tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=False
-    )
-    ids = pipe.tokenizer(text, padding="max_length", truncation=True, max_length=max_len)["input_ids"]
-    return np.asarray(ids, dtype=np.float32)
-
-
 def fed_image(pipe, path: str) -> tuple[Image.Image, int, int]:
     """The photo as the pipeline holds it before preprocess (area-capped at 1 MP) and the 16-floored size it generates at.
     The pipeline's own preprocess resizes and centre-crops it to that size, so it is passed uncropped, as the release does."""
+    if not Path(path).is_file():
+        raise SystemExit(f"--image must be a local file; {path!r} is not one")
     image = load_image(path)
     w, h = image.size
     if w * h > 1024 * 1024:
@@ -162,6 +156,10 @@ def run_once(pipe, image: Image.Image, prompt: str, noise: torch.Tensor, args, c
     def on_forward(_module, _inputs, output):
         record["velocity"].append(f32(output[0][:, :target_tokens]))
 
+    def on_encoder_input(_module, args, kwargs):
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        record.setdefault("ids", []).append(np.asarray(ids.detach().cpu().numpy()[0], dtype=np.float32))
+
     text = {"prompt": prompt}
     if injected is not None:
         device, dtype = pipe._execution_device, pipe.transformer.dtype
@@ -170,6 +168,8 @@ def run_once(pipe, image: Image.Image, prompt: str, noise: torch.Tensor, args, c
                 "negative_prompt_embeds": torch.from_numpy(injected["uncond"]).to(device=device, dtype=dtype)}
     pipe.encode_prompt, pipe.prepare_image_latents, pipe.vae.decode = encode_prompt, prepare_image_latents, decode
     hook = pipe.transformer.register_forward_hook(on_forward) if capture else None
+    ids_hook = (pipe.text_encoder.register_forward_pre_hook(on_encoder_input, with_kwargs=True)
+                if capture and pipe.text_encoder is not None else None)
     try:
         torch.cuda.reset_peak_memory_stats()
         with GpuSampler() as sampler:
@@ -184,6 +184,8 @@ def run_once(pipe, image: Image.Image, prompt: str, noise: torch.Tensor, args, c
         del pipe.encode_prompt, pipe.prepare_image_latents, pipe.vae.decode
         if hook is not None:
             hook.remove()
+        if ids_hook is not None:
+            ids_hook.remove()
     steps = record["steps"]
     record["sigmas"] = pipe.scheduler.sigmas.float().cpu().numpy()
     record["times"].update({
@@ -218,11 +220,17 @@ def text_floor(args) -> None:
         name, prompt_file = spec.split("=", 1)
         prompt = Path(prompt_file).read_text(encoding="utf-8").rstrip("\n")
         start = time.perf_counter()
+        ids = []
+        hook = pipe.text_encoder.register_forward_pre_hook(
+            lambda _m, a, k: ids.append(np.asarray(k.get("input_ids", a[0] if a else None).numpy()[0], dtype=np.float32)),
+            with_kwargs=True)
         with torch.no_grad():
             cond, _ = pipe.encode_prompt(prompt=prompt, device=torch.device("cpu"))
             uncond, _ = pipe.encode_prompt(prompt="", device=torch.device("cpu"))
+        hook.remove()
         (Path(args.out) / name).mkdir(parents=True, exist_ok=True)
-        save_file({"cond": f32(cond), "uncond": f32(uncond)}, str(Path(args.out) / name / "text_fp32.safetensors"))
+        save_file({"cond": f32(cond), "uncond": f32(uncond), "cond_ids": ids[0], "uncond_ids": ids[1]},
+                  str(Path(args.out) / name / "text_fp32.safetensors"))
         print(f"{name}: text floor written in {time.perf_counter() - start:.1f} s")
 
 
@@ -297,14 +305,15 @@ def main() -> None:
         record = run_once(pipe, image, prompt, task_noise, args, capture=True, injected=injected)
         if injected is not None:
             record["encode"] = [injected["cond"], injected["uncond"]]
+            record["ids"] = [injected["cond_ids"], injected["uncond_ids"]]
         velocities = record["velocity"]
         tensors = {
             "image_in": np.asarray(image.convert("RGB"), dtype=np.float32),
             "noise": task_noise.numpy(),
             "cond": record["encode"][0],
             "uncond": record["encode"][1],
-            "cond_ids": token_ids(pipe, prompt),
-            "uncond_ids": token_ids(pipe, ""),
+            "cond_ids": record["ids"][0],
+            "uncond_ids": record["ids"][1],
             "ref_image": record["ref_image"],
             "ref_tokens": record["ref_tokens"],
             "ref_tokens_sample": posterior_sample_tokens(pipe, record["ref_image"], args.seed),

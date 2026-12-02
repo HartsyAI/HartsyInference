@@ -1,11 +1,14 @@
 using System.Diagnostics;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
+using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
@@ -22,7 +25,7 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <remarks>It reads what <c>tests/python-reference/dump_ovb_reference.py</c> saved (noise, prompt embeddings, packed
 /// reference latents, every step's latents, the decoded image), runs the pipeline <see cref="Flux2Recipe"/> builds for the
 /// service stage by stage on the same inputs, and writes each stage to <c>engine.safetensors</c> beside the reference for
-/// <c>tests/python-reference/compare_ovb_reference.py</c> to score; it asserts only that every stage was written. Lanes:
+/// <c>tests/python-reference/compare_ovb_reference.py</c> to score, and asserts the bounds below on every task. Lanes:
 /// <b>engine</b> (its own text encoder and VAE encode, the saved noise), <b>pad</b> (the engine lane with diffusers' padding
 /// rows of the prompt features), <b>dit</b> (diffusers' embeddings and reference tokens, so only the denoise loop and the
 /// decode are the engine's) and <b>decode</b> (diffusers' final latent through the engine's VAE decoder). Optional timed runs
@@ -30,25 +33,35 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <para>Environment: <c>OVB_PARITY_DIT</c> (the transformer's <c>diffusion_pytorch_model.safetensors.index.json</c>),
 /// <c>OVB_PARITY_REF</c> (the reference root's <c>index.json</c>, which lists the task folders), and optionally
 /// <c>OVB_PARITY_MODELS_ROOT</c> (holds the text encoder and the FLUX.2 VAE; side-model downloads stay off),
-/// <c>OVB_PARITY_TIMED_RUNS</c> (default 0), <c>OVB_PARITY_VARIANT</c> (default <c>open-vision-banana-4b</c>) and
-/// <c>OVB_PARITY_LOG</c> (<c>debug</c> for the engine's debug lines).</para></remarks>
+/// <c>OVB_PARITY_TIMED_RUNS</c> (default 0), <c>OVB_PARITY_COLD_ENCODE</c> (<c>1</c>: each timed run misses the prompt cache, as
+/// diffusers always does), <c>OVB_PARITY_VARIANT</c> (default <c>open-vision-banana-4b</c>) and <c>OVB_PARITY_LOG</c>
+/// (<c>debug</c> for the engine's debug lines). <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> turns a missing input into a failure.</para>
+/// <para>Bounds, against diffusers bf16 at the release pins, measured on the RTX 3060 (4B, F16 DiT) for COCO 000000032887
+/// segment / depth / normal and 000000065350 segment. Final latent relative RMS: dit lane 0.022 / 0.033 / 0.035 / 0.063,
+/// pad lane 0.022 / 0.041 / 0.058 / 0.042, and diffusers' own bf16 sits 0.022-0.035 from fp32; the bound is 0.10. The engine
+/// lane as shipped measured 0.25 / 0.55 / 0.66 / 0.44, which is the prompt features' padding rows; its bound is the same 0.10,
+/// in <see cref="TheEngineLaneReachesThePadLane"/>. Decode lane PSNR 61.4 / 53.7 / 50.2 / 58.9 dB; the bound is 45 dB.
+/// Token ids must be equal.</para></remarks>
 [Trait("Category", "GpuIntegration")]
 public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
 {
-    [CudaRealWeightsFact("OVB_PARITY_DIT", "OVB_PARITY_REF")]
+    /// <summary>Final-latent relative RMS bound for the dit and pad lanes, and for the engine lane once its padding rows match.</summary>
+    private const double FinalLatentRelRms = 0.10;
+
+    /// <summary>Decode-lane PSNR floor in dB.</summary>
+    private const double DecodePsnrDb = 45.0;
+
+    [OvbParityFact(Cuda = true)]
     public void TheEngineStagesAreWrittenBesideTheDiffusersReference()
     {
-        string ditIndex = Environment.GetEnvironmentVariable("OVB_PARITY_DIT")!;
-        string refIndex = Environment.GetEnvironmentVariable("OVB_PARITY_REF")!;
+        string ditIndex = RequiredFile("OVB_PARITY_DIT");
+        string refIndex = RequiredFile("OVB_PARITY_REF");
         string refRoot = Path.GetDirectoryName(Path.GetFullPath(refIndex))!;
         int timedRuns = int.TryParse(Environment.GetEnvironmentVariable("OVB_PARITY_TIMED_RUNS"), out int n) ? n : 0;
-        string? modelsRoot = Environment.GetEnvironmentVariable("OVB_PARITY_MODELS_ROOT");
+        bool coldEncode = Environment.GetEnvironmentVariable("OVB_PARITY_COLD_ENCODE") == "1";
         string variant = Environment.GetEnvironmentVariable("OVB_PARITY_VARIANT") is { Length: > 0 } v ? v : "open-vision-banana-4b";
 
-        KnobProfile knobs = KnobProfile.Create("ovb-real-parity").With(EngineKnobs.SideModelAutofetch, false);
-        if (!string.IsNullOrWhiteSpace(modelsRoot))
-            knobs = knobs.With(EngineKnobs.ModelsRoot, modelsRoot);
-        using IDisposable pushed = knobs.Push();
+        using IDisposable pushed = PushKnobs();
         // OVB_PARITY_LOG=debug turns on the engine's debug lines ([VRAM], per-step and load timings) for profiling.
         Core.Logging.LogLevel previousLevel = Core.Logging.Logs.MinLevel;
         if (Environment.GetEnvironmentVariable("OVB_PARITY_LOG") == "debug")
@@ -82,6 +95,10 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
             string prompt = meta.RootElement.GetProperty("prompt").GetString()!;
             int steps = meta.RootElement.GetProperty("steps").GetInt32();
             float guidance = (float)meta.RootElement.GetProperty("guidance").GetDouble();
+            if (task.GetString() == "depth")
+                Assert.Equal(OvbPrompts.Depth, prompt);
+            else if (task.GetString() == "normal")
+                Assert.Equal(OvbPrompts.Normals, prompt);
 
             using SafeTensorsLoader reference = new();
             reference.Load(Path.Combine(dir, "reference.safetensors"));
@@ -159,6 +176,13 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                     for (int r = 0; r < timedRuns; r++)
                     {
                         Mark($"timed run {r + 1}");
+                        if (coldEncode)
+                        {
+                            // Another prompt in both slots, untimed, so the timed encode misses the cache as diffusers' always does.
+                            IrisZPrompt other = recipe.Tokenize("cold cache");
+                            pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, other);
+                            pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, other);
+                        }
                         Stopwatch warmText = Stopwatch.StartNew();
                         Tensor c = pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, cond);
                         Tensor u = pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, uncond);
@@ -183,8 +207,8 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                 }
 
                 SafeTensorsWriter.Save(Path.Combine(dir, "engine.safetensors"), written);
-                Assert.True(File.Exists(Path.Combine(dir, "engine.safetensors")));
                 Assert.Equal(3 * steps, written.Keys.Count(k => k.Contains("_latents_step_", StringComparison.Ordinal)));
+                AssertWithinBounds(task.GetString()!, steps, reference, written, ["pad", "dit"]);
             }
             finally
             {
@@ -199,6 +223,141 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
             ["runs"] = timings,
             ["marks"] = marks,
         }, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>The engine lane as shipped against the pad-lane bound, from the files the GPU fact wrote.</summary>
+    /// <remarks>It fails today (0.25-0.66 against 0.10): the engine's Qwen3 padding rows sit at one rotary position where
+    /// transformers places each at its own. The padding fix (branch <c>fix/text-encoder-padding-positions</c>) removes the
+    /// skip.</remarks>
+    [OvbParityFact(Skip = "Known failure until the text-encoder padding-position fix (branch fix/text-encoder-padding-positions) "
+        + "merges; that fix removes this skip.")]
+    public void TheEngineLaneReachesThePadLane()
+    {
+        string refIndex = RequiredFile("OVB_PARITY_REF");
+        string refRoot = Path.GetDirectoryName(Path.GetFullPath(refIndex))!;
+        using IDisposable pushed = PushKnobs();
+        using JsonDocument index = JsonDocument.Parse(File.ReadAllText(refIndex));
+        foreach (JsonElement task in index.RootElement.GetProperty("tasks").EnumerateArray())
+        {
+            string dir = Path.Combine(refRoot, task.GetString()!);
+            using JsonDocument meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "meta.json")));
+            using SafeTensorsLoader reference = new();
+            reference.Load(Path.Combine(dir, "reference.safetensors"));
+            using SafeTensorsLoader engine = new();
+            engine.Load(Path.Combine(dir, "engine.safetensors"));
+            AssertWithinBounds(task.GetString()!, meta.RootElement.GetProperty("steps").GetInt32(), reference,
+                engine.GetAllTensors(), ["engine"]);
+        }
+    }
+
+    /// <summary>Token ids equal, each named lane's final latent within <see cref="FinalLatentRelRms"/> of diffusers', and the
+    /// decode lane above <see cref="DecodePsnrDb"/>.</summary>
+    private void AssertWithinBounds(string task, int steps, SafeTensorsLoader reference, IReadOnlyDictionary<string, Tensor> engine,
+        string[] lanes)
+    {
+        foreach (string ids in new[] { "cond_ids", "uncond_ids" })
+        {
+            using Tensor expected = reference.GetTensor(ids);
+            Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(engine[ids].AsReadOnlySpan<float>()), $"{task}: {ids} differ from diffusers'");
+        }
+        using Tensor final = reference.GetTensor("final_latents");
+        using Tensor noise = reference.GetTensor("noise");
+        using Tensor diffusers = Unpacked(final, (int)noise.Shape[2], (int)noise.Shape[3]);
+        foreach (string lane in lanes)
+        {
+            double rel = RelRms(engine[$"{lane}_latents_step_{steps - 1:D2}"], diffusers);
+            output.WriteLine($"{task} {lane} lane final latent relRMS {rel:E3} (bound {FinalLatentRelRms})");
+            Assert.True(rel <= FinalLatentRelRms, $"{task}: {lane} lane final latent is {rel:E3} from diffusers', above {FinalLatentRelRms}");
+        }
+        if (lanes.Contains("dit"))
+        {
+            using Tensor image = reference.GetTensor("image");
+            double psnr = Psnr(engine["decode_image"], image);
+            output.WriteLine($"{task} decode lane PSNR {psnr:F1} dB (floor {DecodePsnrDb})");
+            Assert.True(psnr >= DecodePsnrDb, $"{task}: decode lane PSNR {psnr:F1} dB, below {DecodePsnrDb}");
+        }
+    }
+
+    /// <summary>diffusers' packed latent as the engine's per-step latents are kept: un-normalized with the engine VAE's own
+    /// BatchNorm stats and unpacked to <c>[1, 32, 2h, 2w]</c>.</summary>
+    private static Tensor Unpacked(Tensor packed, int h, int w)
+    {
+        using SafeTensorsLoader vae = new();
+        vae.Load(ModelDownloader.TargetPath(SideModels.Flux2Vae));
+        using Tensor mean = TensorCasts.EnsureF32(vae.GetTensor("bn.running_mean"));
+        using Tensor var = TensorCasts.EnsureF32(vae.GetTensor("bn.running_var"));
+        using CpuBackend cpu = new();
+        return Flux2LatentOps.FromPackedTokens(cpu, packed, h, w, mean, var, 1e-4f, (int)packed.Shape[2] / 4, 2);
+    }
+
+    private static double RelRms(Tensor actual, Tensor expected)
+    {
+        ReadOnlySpan<float> a = actual.AsReadOnlySpan<float>(), e = expected.AsReadOnlySpan<float>();
+        Assert.Equal(e.Length, a.Length);
+        double diff = 0, norm = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            diff += (a[i] - (double)e[i]) * (a[i] - (double)e[i]);
+            norm += (double)e[i] * e[i];
+        }
+        return Math.Sqrt(diff / Math.Max(norm, 1e-30));
+    }
+
+    private static double Psnr(Tensor actual, Tensor expected)
+    {
+        ReadOnlySpan<float> a = actual.AsReadOnlySpan<float>(), e = expected.AsReadOnlySpan<float>();
+        Assert.Equal(e.Length, a.Length);
+        double sum = 0;
+        for (int i = 0; i < a.Length; i++) sum += (a[i] - (double)e[i]) * (a[i] - (double)e[i]);
+        return 20 * Math.Log10(255.0 / Math.Max(Math.Sqrt(sum / a.Length), 1e-9));
+    }
+
+    /// <summary>The file a variable names; with <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> an unset or missing one fails here by name.</summary>
+    private static string RequiredFile(string variable) =>
+        Environment.GetEnvironmentVariable(variable) is { Length: > 0 } path && File.Exists(path)
+            ? path
+            : throw new InvalidOperationException($"{variable} must name an existing file; the real-weight check cannot run.");
+
+    /// <summary>Side-model downloads off, and the models root from <c>OVB_PARITY_MODELS_ROOT</c> when it is set.</summary>
+    private static IDisposable PushKnobs()
+    {
+        KnobProfile knobs = KnobProfile.Create("ovb-real-parity").With(EngineKnobs.SideModelAutofetch, false);
+        string? modelsRoot = Environment.GetEnvironmentVariable("OVB_PARITY_MODELS_ROOT");
+        if (!string.IsNullOrWhiteSpace(modelsRoot))
+            knobs = knobs.With(EngineKnobs.ModelsRoot, modelsRoot);
+        return knobs.Push();
+    }
+
+    /// <summary>Skipped when <c>OVB_PARITY_DIT</c> or <c>OVB_PARITY_REF</c> is not an existing file (or, with <see cref="Cuda"/>,
+    /// no CUDA device opens); with <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> it runs regardless, so a missing input fails.</summary>
+    private sealed class OvbParityFactAttribute : FactAttribute
+    {
+        private bool _cuda;
+
+        public OvbParityFactAttribute()
+        {
+            Evaluate();
+        }
+
+        /// <summary>Also skipped without a usable CUDA device.</summary>
+        public bool Cuda
+        {
+            get => _cuda;
+            set
+            {
+                _cuda = value;
+                Evaluate();
+            }
+        }
+
+        private void Evaluate()
+        {
+            if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1")
+                return;
+            Skip = _cuda && GpuDevices.CudaFailure is { } failure
+                ? $"SKIPPED: no usable CUDA device ({failure})."
+                : RealWeightsFactAttribute.MissingFileSkip(["OVB_PARITY_DIT", "OVB_PARITY_REF"]);
+        }
     }
 
     /// <summary>Writes the three task prompts as the vision route builds them to <c>OVB_PARITY_PROMPTS_OUT</c>, for the reference.</summary>
