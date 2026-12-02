@@ -53,7 +53,9 @@ public static unsafe class DiTUtils
         }
     }
 
-    /// <summary>Sinusoidal timestep embedding with flip_sin_to_cos=True. Output: [cos_0..cos_halfDim, sin_0..sin_halfDim]. Standard for SD3, Flux, and most DiT models.</summary>
+    /// <summary>Sinusoidal timestep embedding with flip_sin_to_cos=True. Output: [cos_0..cos_halfDim, sin_0..sin_halfDim]. Standard for SD3, Flux, and most DiT models.
+    /// Not bit-reproducible across float32 <c>exp</c> implementations: an F32 parity run compares the later stages from the
+    /// reference's own table (TROUBLESHOOTING.md, parity methodology).</summary>
     /// <param name="output">Output tensor [batch, embDim].</param>
     /// <param name="timestep">Scalar timestep value.</param>
     /// <param name="batch">Batch size.</param>
