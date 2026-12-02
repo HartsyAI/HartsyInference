@@ -294,6 +294,23 @@ no bug, any more than one bad seed was proof there was one.
   `To` and the LoRA adjunct views; a dtype cast or a requantized copy is a new weight and starts unmarked. A DiT keeps
   the native route only on its own measured parity: Qwen-Image's fp8 DiT is the open case
   ([MULTI_GPU.md](../MULTI_GPU.md)).
+- **An fp8 file's scale companions are not all weight scales, and one the fold does not know loads unscaled with no
+  error.** `ApplyFp8ScaledDequant` folds a scalar `.weight_scale` / `.scale_weight` and reads `.input_scale` /
+  `.scale_input`; any other companion passes through it untouched. Read the header's leaf names before trusting an fp8
+  file from a new producer:
+  - `nvidia/Qwen3-8B-FP8` (ModelOpt, per-tensor): `weight` F8_E4M3 with a rank-0 F32 `weight_scale` that is exactly
+    absmax / 448, an `input_scale` (a calibrated activation scale, 7.6e-4 to 15.1 across the 252 Linears) and, on
+    `k_proj` / `v_proj`, a `k_scale` / `v_scale` (KV-cache scales, exactly 1.0 on all 36 layers). Only `weight_scale`
+    belongs to the weight: `weight * weight_scale` is 2.67e-2 relative RMS from `Qwen/Qwen3-8B` bf16 on every
+    projection class, where the raw values are 2e2 to 3e3 off and `* input_scale` 0.5 to 14. The engine keeps
+    activations in float, so the other three are for a runtime that quantizes activations: `TextEncoderQuantNormalizer`
+    drops `k_scale` / `v_scale`, and `input_scale` lands in `Fp8InputScaleFactor`, which only the native fp8 GEMM reads
+    and a text encoder's weights never reach (the entry above).
+  - `Qwen/Qwen3-8B-FP8` (128x128 blocks): the only scale is `weight_scale_inv`, shape `[rows/128, cols/128]`. Nothing
+    folds it, so the E4M3 values would run as the weight. `TextEncoderQuantNormalizer` refuses an fp8 weight that
+    still has a scale-named companion after the fold, naming the companion. The refusal covers text encoders only: a
+    DiT opened through `CheckpointSource` with such a companion still loads unscaled.
+  - A per-channel `weight_scale` (`RedHatAI/Qwen3-8B-FP8-dynamic`) is refused by the fold itself.
 - **W8A8 real-checkpoint activations are 3–5× uglier than synthetic** (relL2 3–5.5e-3 synthetic →
   1.35–2.52e-2 real). **Local per-layer relL2 improvement does NOT predict e2e SSIM** — SmoothQuant
   dropped aggregate local relL2 29% yet **regressed** SSIM 0.9210→0.9144. Error terms add in

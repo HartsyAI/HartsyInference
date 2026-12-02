@@ -63,12 +63,14 @@ public sealed class TextEncoderQuantNormalizerCompanionTests : IDisposable
     [Fact]
     public void ABlockScaleNothingFoldsIsRefusedByName()
     {
-        // Qwen/Qwen3-8B-FP8: the fp8 weight's only scale is weight_scale_inv, one value per 128x128 block.
+        // Qwen/Qwen3-8B-FP8: the fp8 weight's only scale is weight_scale_inv, one BF16 value per 128x128 block.
         Dictionary<string, Tensor> file = new(StringComparer.Ordinal);
         AddModelOptLinear(file, Query, rows: 128, cols: 256, seed: 4);
         file.Remove(Query + ".weight_scale");
         file.Remove(Query + ".input_scale");
-        file[Query + ".weight_scale_inv"] = Filled(new TensorShape(1, 2), 0.002f);
+        Tensor blockScale = Filled(new TensorShape(1, 2), 0.002f).CastTo(DType.BF16);
+        _owned.Add(blockScale);
+        file[Query + ".weight_scale_inv"] = blockScale;
 
         NotSupportedException refusal = Assert.Throws<NotSupportedException>(() => TextEncoderQuantNormalizer.Normalize(file));
 
