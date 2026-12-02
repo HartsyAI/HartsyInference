@@ -490,9 +490,12 @@ no bug, any more than one bad seed was proof there was one.
   host will thrash or fail to commit. `Flux2EditPipeline` logs one `[VRAM] FLUX.2 reference edit: N blocks stream
   from host memory. Host RAM: ...` line when it places a streamed DiT (the DiT's bytes, the process commit and the
   machine's available RAM), and makes it a warning under 2 GB available. The planner has no host-RAM term.
-- **Compare streamed and resident step times over a full loop, not two steps.** A resident loop does not sync the
-  device each step, so a two-step run logged 2.4 s for an OVB-4B step that takes 4.8 s (28 steps, loop wall over
-  steps). A streamed loop trims the pool every step, which syncs, so its step lines are real.
+- **Compare streamed and resident step times over a full loop, not two steps (cause OPEN, not diagnosed).** The
+  first steps of a resident OVB-4B loop log about half the steady step time: a two-step run logged 2.4 s for its
+  second step, and 28-step runs logged 2.7 to 2.9 s for step 1 and 3.4 s for step 3, then a steady 4.8 s, which
+  the loop wall over steps confirms (4.7 to 4.8 s). In the parity harness the first loop after load logged 0.22 s
+  a step and every later loop 0.95 s. Streamed loops did not show it (6.1 s in both two-step and 28-step runs).
+  Until the cause is known, take a step time from the loop's wall clock over a full run.
 
 - **OPEN, not diagnosed: CUDA graph decode and eager decode produce different text for the same greedy request.**
   Qwen3-4B Q4_K_M, 8,192 prompt tokens, 128 generated, seed 42, RTX 4090: the eager lanes give one text (SHA-256
