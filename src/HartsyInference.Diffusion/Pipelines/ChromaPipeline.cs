@@ -19,7 +19,7 @@ namespace HartsyInference.Diffusion.Pipelines;
 ///   <item><b>T5-only encode</b> — no CLIP. Caller passes already-tokenized T5 IDs and an attention mask.</item>
 ///   <item><b>"First padding token unmasked"</b> — Chroma propagates a per-token attention mask through every transformer block. The mask is built from the tokenizer mask via <c>(arange(seq_len) &lt;= text_lens)</c> i.e. all real tokens plus exactly one extra unmasked padding slot at the EOS position.</item>
 ///   <item><b>True CFG</b> — dual transformer pass. Default cfg=5.0, steps=35.</item>
-///   <item><b>Dynamic flow-match shift</b> via <see cref="FlowMatchEulerDiscreteScheduler.CreateWithDynamicShift"/> (Flux-style; same base/max constants).</item>
+///   <item><b>Dynamic flow-match shift</b> via <see cref="FlowMatchEulerDiscreteScheduler.FromMu"/> (Flux-style; same base/max constants).</item>
 ///   <item><b>Latent packing</b> identical to Flux (2x2 patchify into channel dim, 16ch → 64dim).</item>
 /// </list>
 /// VRAM eviction at the transformer→VAE boundary mirrors <see cref="Sd3Pipeline"/> / <see cref="FluxPipeline"/>. Img2img / inpaint follows the Flux pattern (packed AddNoise at sigma[startStep], per-step packed mask blend, final pixel recomposite) — pass an <see cref="ImageToImageRequest"/> and construct with a <see cref="VaeEncoder"/>.</summary>
@@ -286,7 +286,7 @@ public sealed unsafe class ChromaPipeline : DiffusionPipelineBase
         TensorShape packedShape = new TensorShape(1, imgSeqLen, 64);
 
         FlowMatchEulerDiscreteScheduler scheduler =
-            FlowMatchEulerDiscreteScheduler.CreateWithDynamicShift(imgSeqLen).WithShift(request.SigmaShift);
+            FlowMatchEulerDiscreteScheduler.FromMu(FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen)).WithShift(request.SigmaShift);
         // Touch the fallback shift field so the field isn't unused on builds that don't reach the dynamic path.
         _ = _schedulerShiftFallback;
         scheduler.SetTimesteps(steps);

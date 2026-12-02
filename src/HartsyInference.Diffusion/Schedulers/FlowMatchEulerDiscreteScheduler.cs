@@ -7,6 +7,7 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
 {
     private readonly float _shift;
     private readonly float? _shiftTerminal;
+    private readonly bool _dynamicShift;
     private float[] _sigmas;
     private float[] _timesteps;
     private int _numInferenceSteps;
@@ -42,6 +43,27 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
         _shiftTerminal = shiftTerminal;
         _sigmas = Array.Empty<float>();
         _timesteps = Array.Empty<float>();
+    }
+
+    private FlowMatchEulerDiscreteScheduler(float shift, float? shiftTerminal, bool dynamicShift)
+        : this(shift, shiftTerminal)
+    {
+        _dynamicShift = dynamicShift;
+    }
+
+    /// <summary>diffusers' dynamic shifting for a pipeline that passes <c>sigmas = np.linspace(1, 1/N, N)</c> and
+    /// <paramref name="mu"/> to <c>set_timesteps</c>: sigmas and timesteps bit-equal to diffusers' float32 results.</summary>
+    /// <param name="mu">The exponential time shift, as the float64 the reference pipeline computes
+    /// (<see cref="DynamicShiftMu"/>, <see cref="EmpiricalMu"/>); the static shift it stands for is <c>exp(mu)</c>.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><c>exp(mu)</c> is not a positive finite float.</exception>
+    public static FlowMatchEulerDiscreteScheduler FromMu(double mu, float? shiftTerminal = null)
+    {
+        float shift = (float)Math.Exp(mu);
+        if (!float.IsFinite(shift) || shift <= 0f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(mu), mu, $"Dynamic shift resolved to {shift}; exp(mu) must be a positive finite float.");
+        }
+        return new FlowMatchEulerDiscreteScheduler(shift, shiftTerminal, dynamicShift: true);
     }
 
     /// <summary>This scheduler with <paramref name="shift"/> as a static shift in place of its own (static or dynamic),
@@ -107,6 +129,10 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
     /// changing this scheduler.</summary>
     public float[] SigmasFor(int numInferenceSteps)
     {
+        if (_dynamicShift)
+        {
+            return DynamicShiftSigmas(numInferenceSteps);
+        }
         // Compute sigma schedule: linearly spaced from 1.0 to 0.0 (N+1 points, includes terminal 0)
         // Then apply shift: sigma = shift * t / (1 + (shift - 1) * t)
         float[] sigmas = new float[numInferenceSteps + 1];
@@ -127,6 +153,34 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
             for (int i = 0; i < numInferenceSteps; i++)
             {
                 sigmas[i] = 1.0f - (1.0f - sigmas[i]) / scale;
+            }
+        }
+        return sigmas;
+    }
+
+    /// <summary>diffusers' arithmetic for explicit sigmas under dynamic shifting. The grid is a float64 <c>np.linspace</c>
+    /// cast to float32, and every later operation is float32 in numpy's order, so the order here is load-bearing.</summary>
+    private float[] DynamicShiftSigmas(int numInferenceSteps)
+    {
+        float[] sigmas = new float[numInferenceSteps + 1];
+        double stop = 1.0 / numInferenceSteps;
+        double step = numInferenceSteps > 1 ? (stop - 1.0) / (numInferenceSteps - 1) : 0.0;
+        for (int i = 0; i < numInferenceSteps; i++)
+        {
+            // np.linspace writes its last point as the stop value itself.
+            float t = (float)(i > 0 && i == numInferenceSteps - 1 ? stop : i * step + 1.0);
+            float inverse = 1.0f / t;
+            float denominator = _shift + (inverse - 1.0f);
+            sigmas[i] = _shift / denominator;
+        }
+        if (_shiftTerminal is float terminal && numInferenceSteps > 0)
+        {
+            float oneMinusLast = 1.0f - sigmas[numInferenceSteps - 1];
+            float scale = oneMinusLast / (float)(1.0 - terminal);
+            for (int i = 0; i < numInferenceSteps; i++)
+            {
+                float oneMinus = 1.0f - sigmas[i];
+                sigmas[i] = 1.0f - oneMinus / scale;
             }
         }
         return sigmas;
@@ -200,48 +254,30 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
         }
     }
 
-    /// <summary>Creates a FlowMatchEulerDiscreteScheduler with dynamic shift based on image resolution. Used by Flux models where shift varies with image size.</summary>
-    /// <param name="imageSeqLen">Number of image tokens (H/patch * W/patch).</param>
-    /// <param name="baseSeqLen">Base sequence length for shift calculation. Default: 256.</param>
-    /// <param name="maxSeqLen">Max sequence length for shift calculation. Default: 4096.</param>
-    /// <param name="baseShift">Base shift value. Default: 0.5.</param>
-    /// <param name="maxShift">Max shift value. Default: 1.15.</param>
-    /// <param name="shiftTerminal">Optional diffusers <c>shift_terminal</c> (Qwen-Image 0.02); null for Flux.</param>
-    public static FlowMatchEulerDiscreteScheduler CreateWithDynamicShift(
-        int imageSeqLen,
-        int baseSeqLen = 256,
-        int maxSeqLen = 4096,
-        float baseShift = 0.5f,
-        float maxShift = 1.15f,
-        float? shiftTerminal = null)
+    /// <summary>diffusers' <c>calculate_shift</c>: the mu of a dynamic-shifting scheduler config, linear in the image token
+    /// count, in the float64 the reference computes. Pass it to <see cref="FromMu"/>.</summary>
+    public static double DynamicShiftMu(int imageSeqLen, int baseSeqLen = 256, int maxSeqLen = 4096, double baseShift = 0.5,
+        double maxShift = 1.15)
     {
-        float m = (maxShift - baseShift) / (maxSeqLen - baseSeqLen);
-        float b = baseShift - m * baseSeqLen;
-        float mu = m * imageSeqLen + b;
-
-        // Flux uses exponential shift: shift = exp(mu)
-        float shift = MathF.Exp(mu);
-        if (!float.IsFinite(shift) || shift <= 0f)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxShift), maxShift, $"Dynamic shift resolved to {shift}; the shift line must be finite.");
-        }
-
-        return new FlowMatchEulerDiscreteScheduler(shift, shiftTerminal);
+        double m = (maxShift - baseShift) / (maxSeqLen - baseSeqLen);
+        double b = baseShift - m * baseSeqLen;
+        return imageSeqLen * m + b;
     }
 
     /// <summary>The step-count-dependent mu of BFL's FLUX.2 schedule (<c>compute_empirical_mu</c>; Lens and Iris-Z use it):
-    /// piecewise linear in the image token count up to 4300 tokens, one line above. The scheduler shift is <c>exp(mu)</c>.</summary>
-    public static float EmpiricalMu(int imageSeqLen, int numSteps)
+    /// piecewise linear in the image token count up to 4300 tokens, one line above, in the float64 the reference computes.
+    /// Pass it to <see cref="FromMu"/>.</summary>
+    public static double EmpiricalMu(int imageSeqLen, int numSteps)
     {
         const double a1 = 8.73809524e-05, b1 = 1.89833333;
         const double a2 = 0.00016927, b2 = 0.45666666;
         if (imageSeqLen > 4300)
-            return (float)(a2 * imageSeqLen + b2);
+            return a2 * imageSeqLen + b2;
 
         double m200 = a2 * imageSeqLen + b2;
         double m10 = a1 * imageSeqLen + b1;
         double a = (m200 - m10) / 190.0;
         double b = m200 - 200.0 * a;
-        return (float)(a * numSteps + b);
+        return a * numSteps + b;
     }
 }

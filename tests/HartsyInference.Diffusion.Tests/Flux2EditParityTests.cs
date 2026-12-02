@@ -142,18 +142,19 @@ public sealed class Flux2EditParityTests
         {
             string[] parts = entry.Name.Split('_');
             int tokens = int.Parse(parts[0]), steps = int.Parse(parts[1]);
-            float mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps);
-            FlowMatchEulerDiscreteScheduler scheduler = new(MathF.Exp(mu));
+            // The schedule as Flux2EditPipeline builds it; diffusers' float32 sigmas and timesteps, bit for bit.
+            double mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps);
+            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
             scheduler.SetTimesteps(steps);
 
-            Assert.True(Math.Abs(mu - entry.Value.GetProperty("mu").GetDouble()) < 1e-5, $"{entry.Name}: mu {mu}");
-            float[] expectedSigmas = entry.Value.GetProperty("sigmas").EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
-            float[] sigmas = scheduler.Sigmas();
-            Assert.Equal(expectedSigmas.Length, sigmas.Length);
-            for (int i = 0; i < sigmas.Length; i++)
-                Assert.True(Math.Abs(sigmas[i] - expectedSigmas[i]) < 2e-6f, $"{entry.Name}: sigma {i} is {sigmas[i]}, diffusers {expectedSigmas[i]}");
+            Assert.Equal(entry.Value.GetProperty("mu").GetDouble(), mu);
+            Assert.Equal(Floats(entry.Value, "sigmas"), scheduler.Sigmas());
+            Assert.Equal(Floats(entry.Value, "timesteps"), scheduler.Timesteps.ToArray());
         }
     }
+
+    private static float[] Floats(JsonElement schedule, string name) =>
+        schedule.GetProperty(name).EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
 
     private static SafeTensorsLoader Weights()
     {

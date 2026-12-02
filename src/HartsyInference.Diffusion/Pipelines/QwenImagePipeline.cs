@@ -446,8 +446,9 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         // max_image_seq_len 8192 (Flux 4096), max_shift 0.9 (Flux 1.15); base 256 / 0.5 match.
         // shift_terminal 0.02 is applied inside SetTimesteps below.
         FlowMatchEulerDiscreteScheduler scheduler =
-            FlowMatchEulerDiscreteScheduler.CreateWithDynamicShift(
-                imgSeqLen, baseSeqLen: 256, maxSeqLen: 8192, baseShift: 0.5f, maxShift: 0.9f, shiftTerminal: 0.02f)
+            FlowMatchEulerDiscreteScheduler.FromMu(
+                FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen, baseSeqLen: 256, maxSeqLen: 8192, baseShift: 0.5, maxShift: 0.9),
+                shiftTerminal: 0.02f)
                 .WithShift(request.SigmaShift);
         scheduler.SetTimesteps(steps);
 

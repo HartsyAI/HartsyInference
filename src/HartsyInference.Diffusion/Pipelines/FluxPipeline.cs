@@ -404,7 +404,7 @@ public sealed unsafe class FluxPipeline : DiffusionPipelineBase
 
         // Schnell's scheduler config is unshifted (use_dynamic_shifting=false, shift 1.0); dev shifts by sequence length.
         FlowMatchEulerDiscreteScheduler scheduler = _config.GuidanceEmbed
-            ? FlowMatchEulerDiscreteScheduler.CreateWithDynamicShift(imgSeqLen)
+            ? FlowMatchEulerDiscreteScheduler.FromMu(FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen))
             : new FlowMatchEulerDiscreteScheduler(shift: 1.0f);
         scheduler.SetTimesteps(steps);
 

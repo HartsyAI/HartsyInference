@@ -202,10 +202,9 @@ public sealed unsafe class LensPipeline : DiffusionPipelineBase
         Stopwatch sw = Stopwatch.StartNew();
 
         // ── 1. Empirical-mu schedule ──────────────────────────────
-        float mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(imgSeqLen, steps);
-        float shift = MathF.Exp(mu);
-        Logs.Info($"Lens empirical_mu={mu:F4} → shift={shift:F4} (seq_len={imgSeqLen}, steps={steps})");
-        FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(shift);
+        double mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(imgSeqLen, steps);
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
+        Logs.Info($"Lens empirical_mu={mu:F4} → shift={scheduler.Shift:F4} (seq_len={imgSeqLen}, steps={steps})");
         scheduler.SetTimesteps(steps);
 
         // ── 2. Initial noise in packed token form ─────────────────
