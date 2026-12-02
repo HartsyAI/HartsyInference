@@ -1,7 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
-using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 
@@ -11,13 +10,13 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// the machine, warn when it will page.</summary>
 internal static class HostMemoryPreflight
 {
-    /// <summary>Checks <paramref name="spec"/> against this machine; throws when it cannot fit, logs a warning when it is tight.</summary>
-    /// <exception cref="HartsyInferenceException">The run's host copies exceed the machine's RAM less the reserve.</exception>
-    public static void Check(ModelSpec spec, IBackend backend, long deviceBytes) =>
+    /// <summary>Checks <paramref name="spec"/> against <paramref name="machine"/>; throws when it cannot fit, logs a warning when it is tight.</summary>
+    /// <exception cref="HartsyInferenceException">The run's firm host copies exceed the machine's RAM less the reserve.</exception>
+    public static void Check(ModelSpec spec, IBackend backend, long deviceBytes, HostMemoryReading machine) =>
         Check(spec, backend.StreamingCache is not null, deviceBytes, backend.SupportsResidentQuant,
-            HostMemoryInfo.TotalBytes(), HostMemoryInfo.AvailableBytes(), HostMemoryInfo.AvailableCommitBytes());
+            machine.TotalBytes, machine.AvailableBytes, machine.AvailableCommitBytes);
 
-    /// <summary><see cref="Check(ModelSpec, IBackend, long)"/> with the machine's figures given, so a test can judge any machine. Returns
+    /// <summary><see cref="Check(ModelSpec, IBackend, long, HostMemoryReading)"/> with the machine's figures given, so a test can judge any machine. Returns
     /// the fit, or null when the model's headers could not be read (the check is then skipped, never the generation).</summary>
     internal static HostMemoryFit? Check(ModelSpec spec, bool backendStreams, long deviceBytes, Func<Core.Tensors.DType, bool> residentQuant,
         long? totalBytes, long? availableBytes, long? availableCommitBytes)
@@ -25,7 +24,7 @@ internal static class HostMemoryPreflight
         CheckpointMemoryProfile profile;
         try
         {
-            profile = CheckpointMemoryProfile.For(spec);
+            profile = CheckpointMemoryProfile.For(ShardSetSpec(spec));
         }
         catch (Exception unreadable) when (unreadable is not OperationCanceledException)
         {
@@ -46,6 +45,14 @@ internal static class HostMemoryPreflight
         }
         return fit;
     }
+
+    /// <summary><paramref name="spec"/> naming its folder when it names a sharded checkpoint's index file, which the header reader cannot
+    /// open, so the check sees every shard.</summary>
+    internal static ModelSpec ShardSetSpec(ModelSpec spec) =>
+        spec.LocalPath is { } path && path.EndsWith(".safetensors.index.json", StringComparison.OrdinalIgnoreCase)
+            && Path.GetDirectoryName(path) is { Length: > 0 } folder
+            ? spec with { LocalPath = folder }
+            : spec;
 
     /// <summary>The host fit of <paramref name="profile"/> on one machine.</summary>
     /// <param name="backendStreams">Whether the backend has a streaming cache; with a model that streams, the window's staging is counted.</param>

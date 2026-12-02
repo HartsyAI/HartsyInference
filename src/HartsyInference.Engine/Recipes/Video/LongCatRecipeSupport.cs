@@ -41,7 +41,7 @@ internal static class LongCatRecipeSupport
     /// BF16, F16 and INT8 releases stay mapped.</summary>
     internal static HostMemoryModel HostMemory => new()
     {
-        DenoiserCopiedAs = EngineKnobs.LongCatDitBf16.Value ? stored => stored == DType.F32 ? DType.BF16 : stored : null,
+        DenoiserCopiedAs = stored => stored == DType.F32 && EngineKnobs.LongCatDitBf16.Value ? DType.BF16 : stored,
     };
 
     /// <summary>Temporal compression of the Wan 2.1 VAE: a clip of <c>1 + 4·(latentFrames − 1)</c> frames.</summary>

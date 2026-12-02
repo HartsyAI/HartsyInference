@@ -126,6 +126,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         DenoiserCopiedAs = stored => LoadedDType(variant, stored),
         DenoiserNvfp4As = DType.F16,
         TextEncoderNvfp4As = DType.F8E4M3,
+        Refuses = true,
     };
 
     /// <summary>The length the Qwen3 tokenizer pads every prompt to (diffusers' <c>max_sequence_length</c>).</summary>

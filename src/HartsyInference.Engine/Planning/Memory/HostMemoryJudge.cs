@@ -5,8 +5,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <summary>The host half of a fit decision: given a host-memory estimate and what the machine has, the verdict.</summary>
 /// <remarks><para>Pure, with every machine figure a parameter, so a test can judge any machine.</para>
 /// <para>Refuses only against the machine's total RAM, never against what is free at the moment: a free figure moves with every other
-/// process, and a system-managed page file grows past the free commit on demand. Only owned copies can refuse; mapped weights are
-/// re-read from disk when RAM is short, which slows a run but does not stop it, so they warn.</para></remarks>
+/// process, and a system-managed page file grows past the free commit on demand. Only firm copies can refuse (see
+/// <see cref="HostMemoryEstimate.FirmBytes"/>); mapped weights are re-read from disk when RAM is short, which slows a run but does not
+/// stop it, so they warn with the allowances.</para></remarks>
 internal static class HostMemoryJudge
 {
     /// <summary>RAM left to the operating system and other programs beyond a run's own copies.</summary>
@@ -27,10 +28,10 @@ internal static class HostMemoryJudge
             return Fit(HostMemoryVerdict.Unknown, estimate, null, $"Host memory is not readable; the run holds about {need}.");
         }
         long capacity = Math.Max(0, total - ReserveBytes);
-        if (estimate.OwnedBytes > capacity)
+        if (estimate.FirmBytes > capacity)
         {
             return Fit(HostMemoryVerdict.Infeasible, estimate, total,
-                $"Needs about {ByteFormat.GbF1(estimate.OwnedBytes)} of host RAM for the copies it holds ({need}), and this machine has "
+                $"Needs at least {ByteFormat.GbF1(estimate.FirmBytes)} of host RAM for the weight copies it holds ({need}), and this machine has "
                 + $"{ByteFormat.GbF1(total)}, of which {ByteFormat.GbF1(ReserveBytes)} is left to the system: the run would page for its "
                 + "whole length or fail to commit. Use a machine with more RAM.");
         }

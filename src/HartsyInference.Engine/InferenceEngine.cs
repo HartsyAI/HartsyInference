@@ -372,6 +372,8 @@ public sealed class InferenceEngine : IInferenceEngine
         // operator's memory settings this family was never going to act on.
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupportsFor(variant), recipe.RefusesUnhonouredPlacements);
+        // Before the construction turn, so a refused request evicts no cached pipeline and loads no weight.
+        CheckHostMemory(spec, backend);
         // Victims leave the cache before the device gate is taken. A leased pipeline must never be disposed, and that
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
@@ -402,8 +404,6 @@ public sealed class InferenceEngine : IInferenceEngine
                         return raced;
                     }
                 }
-                // After the victims left, so the memory they held counts as free; before any of this model's weights load.
-                CheckHostMemory(spec, backend);
                 long freeBeforeBuild = FreeAfterTrim(backend);
                 IRecipePipeline constructed = recipe.Construct(context);
                 residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
@@ -650,6 +650,7 @@ public sealed class InferenceEngine : IInferenceEngine
         };
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
+        CheckHostMemory(spec, backend);
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath: null, cancel,
             () => _videoRecipePipelines.ContainsKey(key), out EvictedPipelines victims);
         lock (_pipelineCacheLock)
@@ -676,7 +677,6 @@ public sealed class InferenceEngine : IInferenceEngine
                         return raced;
                     }
                 }
-                CheckHostMemory(spec, backend);
                 long freeBeforeBuild = FreeAfterTrim(backend);
                 IVideoRecipePipeline constructed = recipe.Construct(context);
                 residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
@@ -1098,12 +1098,15 @@ public sealed class InferenceEngine : IInferenceEngine
         return !fits;
     }
 
+    /// <summary>Reads the machine's host memory for the check before construction; a test replaces it to judge any machine.</summary>
+    internal Func<Planning.Memory.HostMemoryReading> HostMemoryProbe { get; set; } = Planning.Memory.HostMemoryReading.Read;
+
     /// <summary>Refuses a generation whose host copies cannot fit this machine, and warns when it will page, before any of its weights
     /// load (<see cref="Planning.Memory.HostMemoryPreflight"/>).</summary>
-    private static void CheckHostMemory(ModelSpec spec, IBackend backend)
+    private void CheckHostMemory(ModelSpec spec, IBackend backend)
     {
         long device = backend.GetVramInfo().TotalBytes;
-        Planning.Memory.HostMemoryPreflight.Check(spec, backend, Math.Max(0, device - PlacementPlanner.PerDeviceReserveBytes));
+        Planning.Memory.HostMemoryPreflight.Check(spec, backend, Math.Max(0, device - PlacementPlanner.PerDeviceReserveBytes), HostMemoryProbe());
     }
 
     /// <summary>Free device memory after the pool hands back its cached blocks, so a reading shows what is actually held.</summary>

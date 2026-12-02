@@ -114,8 +114,54 @@ public sealed class HostMemoryPlanningTests : IDisposable
         HostMemoryFit fit = HostMemoryJudge.Judge(need, totalBytes: 24 * GiB, availableBytes: 20 * GiB, availableCommitBytes: null, 0);
 
         Assert.Equal(HostMemoryVerdict.Infeasible, fit.Verdict);
-        Assert.Contains("27.0 GB of host RAM", fit.Reason);
+        Assert.Contains("at least 27.0 GB of host RAM", fit.Reason);
         Assert.Contains("24.0 GB", fit.Reason);
+    }
+
+    [Fact]
+    public void CopiesThatAreNotFirmOnlyWarn()
+    {
+        // An undeclared family, an unmeasured declaration, the runtime and the staging are allowances: they never refuse.
+        HostMemoryFit fit = HostMemoryJudge.Judge(Estimate(owned: 27 * GiB, mapped: 0, firm: false), 24 * GiB, 20 * GiB, null, 0);
+
+        Assert.Equal(HostMemoryVerdict.Tight, fit.Verdict);
+    }
+
+    [Fact]
+    public void OnlyTheMeasuredDeclarationIsFirmNotTheRuntimeOrTheStaging()
+    {
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(OvbSpec(WriteTinyTransformer(DType.F32, out long stored)));
+
+        HostMemoryEstimate streamed = profile.HostEstimate(streamed: true);
+
+        Assert.Equal(stored / 2, streamed.FirmBytes);
+        Assert.True(streamed.OwnedBytes > streamed.FirmBytes + CheckpointMemoryProfile.HostRuntimeBytes);
+        Assert.False(((IVideoRecipe)new HunyuanVideoRecipe()).DescribeHostMemory!.Refuses);
+        Assert.False(((IVideoRecipe)new MovieRollRecipe()).DescribeHostMemory!.Refuses);
+        Assert.False(((IVideoRecipe)new LongCatVideoRecipe()).DescribeHostMemory!.Refuses);
+    }
+
+    [Fact]
+    public void TheEngineRefusesBeforeConstructionWhenTheMachineCannotHoldTheCopies()
+    {
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(TotalBytes: 1 * GiB, AvailableBytes: 1 * GiB, AvailableCommitBytes: null);
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+
+        // The tiny checkpoint cannot be constructed; only a check that runs first gives this message.
+        HartsyInferenceException refused = Assert.Throws<HartsyInferenceException>(() => engine.GetOrConstructRecipe(spec));
+
+        Assert.Contains("of host RAM for the weight copies it holds", refused.Message);
+    }
+
+    [Fact]
+    public void AnIndexFilePathIsCheckedAsItsShardFolder()
+    {
+        ModelSpec index = OvbSpec(Path.Combine(_dir, "diffusion_pytorch_model.safetensors.index.json"));
+        ModelSpec shard = OvbSpec(Path.Combine(_dir, "diffusion_pytorch_model-00001-of-00002.safetensors"));
+
+        Assert.Equal(_dir, HostMemoryPreflight.ShardSetSpec(index).LocalPath);
+        Assert.Same(shard, HostMemoryPreflight.ShardSetSpec(shard));
     }
 
     [Fact]
@@ -164,7 +210,7 @@ public sealed class HostMemoryPlanningTests : IDisposable
         HartsyInferenceException refused = Assert.Throws<HartsyInferenceException>(() =>
             HostMemoryPreflight.Check(spec, backendStreams: true, deviceBytes: 0, _ => true, totalBytes: 4 * GiB, availableBytes: 3 * GiB, null));
 
-        Assert.Contains("of host RAM for the copies it holds", refused.Message);
+        Assert.Contains("of host RAM for the weight copies it holds", refused.Message);
         Assert.Contains("runtime", refused.Message);
     }
 
@@ -204,12 +250,12 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Assert.Same(fits, kept.Host);
     }
 
-    private static HostMemoryEstimate Estimate(long owned, long mapped) => new()
+    private static HostMemoryEstimate Estimate(long owned, long mapped, bool firm = true) => new()
     {
         OwnedBytes = owned,
         MappedBytes = mapped,
         Declared = true,
-        Parts = [new HostMemoryPart("denoiser", owned, mapped)],
+        Parts = [new HostMemoryPart("denoiser", owned, mapped, firm)],
     };
 
     private static ModelSpec OvbSpec(string path) =>

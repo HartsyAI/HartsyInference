@@ -18,4 +18,8 @@ public sealed record HostMemoryModel
 
     /// <summary>The dtype the text encoder's NVFP4 groups are unpacked to at open; null keeps them packed.</summary>
     public DType? TextEncoderNvfp4As { get; init; }
+
+    /// <summary>Whether a shortfall of these copies refuses the run. Set only where the declaration was checked against a measured run;
+    /// otherwise the copies are planned and warned about but never refuse.</summary>
+    public bool Refuses { get; init; }
 }

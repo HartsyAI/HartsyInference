@@ -149,12 +149,13 @@ internal sealed class CheckpointMemoryProfile
         List<HostMemoryPart> parts = [];
         (long ditOwned, long ditMapped) = HostCheckpoint.HostBytes(MemoryComponent.Denoiser, HostModel?.DenoiserCopiedAs,
             HostModel?.DenoiserNvfp4As, embeddingToF32: false);
-        parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped));
+        bool firm = HostModel?.Refuses == true;
+        parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped, firm));
         CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
         if (encoder is not null)
         {
             (long owned, long mapped) = encoder.HostBytes(MemoryComponent.TextEncoder, null, HostModel?.TextEncoderNvfp4As, embeddingToF32: true);
-            parts.Add(new HostMemoryPart("text encoder", owned, mapped));
+            parts.Add(new HostMemoryPart("text encoder", owned, mapped, firm));
         }
         CheckpointWeightInventory? vae = HostCheckpoint.Has(MemoryComponent.Vae) ? HostCheckpoint : Vae;
         if (vae is not null)
