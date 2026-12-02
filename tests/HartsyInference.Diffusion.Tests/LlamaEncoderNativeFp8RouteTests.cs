@@ -22,9 +22,10 @@ public sealed class LlamaEncoderNativeFp8RouteTests(ITestOutputHelper output)
     internal const string Qwen3_4B = "text_encoders/qwen_3_4b.safetensors";
     internal const string Qwen3_8B = "text_encoders/qwen_3_8b.safetensors";
 
-    /// <summary>Most the features may move between two encodes that should share the 16-bit route (mean per-token relative L2); the F16
-    /// rounding of every Linear input moves them this much. The measured distances are in TROUBLESHOOTING.md, "Quant / FP8".</summary>
-    private const double SameRouteBound = 1e-3;
+    /// <summary>Most the features may move between two encodes that should share the cast route (mean per-token relative L2). The two
+    /// run the same kernels, so the distance should be zero; one Linear on the native route moves its own output by about a percent.
+    /// The measured distances are in TROUBLESHOOTING.md, "Quant / FP8".</summary>
+    private const double SameRouteBound = 1e-5;
 
     /// <summary>Least the native route must move the features for the control to count, well above the 16-bit route's own rounding.</summary>
     private const double NativeRouteFloor = 5e-2;

@@ -39,6 +39,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The tiny Qwen3.5 trunk the LLM tests carry; the text-encoder test requantizes its projections to FP8 and loads the result as a folder. -->
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Clef\qwen35_tiny.safetensors" Link="Fixtures\Clef\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Clef\qwen35_tiny_config.json" Link="Fixtures\Clef\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- The distributed-checkpoint writer the ModelAssets tests use, so the recipe loads the same layout the reader is tested on. -->
     <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\DcpFixture.cs" Link="Shared\DcpFixture.cs" />
     <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\PickleBuilder.cs" Link="Shared\PickleBuilder.cs" />

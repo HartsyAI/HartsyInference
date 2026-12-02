@@ -1396,7 +1396,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         EnableDp4aGemv = EngineKnobs.Dp4aOn.Value;
         EnableTensorCoreGemm = EngineKnobs.TensorcoreGemm.Value;
         // fp8 tensor-core GEMM (activation-quant e4m3) requires SM 8.9+ (Ada); older parts default to the
-        // F16-cast path. Verified quality-clean fleet-wide in the standard Swarm config.
+        // 16-bit cast path. It is not clean for every weight: one marked SkipNativeFp8Gemm (a text encoder's) stays off it.
         bool fp8TensorCores = CudaArch.HasFp8TensorCores(_context.Sm);
         EnableNativeFp8Gemm = EngineKnobs.Fp8Native.Value ?? fp8TensorCores;
         EnableNativeFp4Gemm = EngineKnobs.Fp4Native.Value ?? false;
