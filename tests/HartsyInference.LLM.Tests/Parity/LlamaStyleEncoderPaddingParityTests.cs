@@ -8,11 +8,13 @@ namespace HartsyInference.LLM.Tests.Parity;
 /// <summary>The padding rows of a right-padded prompt against a tiny random transformers <c>Qwen3Model</c>
 /// (<c>tests/python-reference/dump_llama_padding_tiny.py</c>), for both rotary conventions of <see cref="TextEncoderPadding"/>.</summary>
 /// <remarks>The transformer that reads these features attends to every row without a text mask, so a padding row at the
-/// wrong position is as wrong as a real token at the wrong position.</remarks>
+/// wrong position is as wrong as a real token at the wrong position. Four prompts of 12 tokens, valid 5, 1, 11 and 12. Only
+/// 5 and 11 tell the conventions apart: with one real token every padding row attends it with weight 1 whatever its
+/// position, and with 12 there is no padding.</remarks>
 public sealed unsafe class LlamaStyleEncoderPaddingParityTests
 {
     private const int Hidden = 32, Layers = 3, QueryHeads = 4, KvHeads = 2, HeadDim = 8, Intermediate = 48, Vocab = 64;
-    private const int SeqLen = 12, Cases = 3;
+    private const int SeqLen = 12, Cases = 4;
     private const float RowRelativeRmsGate = 1e-5f;
     private static readonly int[] Taps = [1, 2];
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "LlamaPadding");
@@ -78,6 +80,22 @@ public sealed unsafe class LlamaStyleEncoderPaddingParityTests
         {
             fixture.Encoder.EncodeMultiLayer(backend, [ids], Taps, false, new TextEncoderPadding(3, -2));
         });
+    }
+
+    /// <summary>A prompt that fills its length is the unpadded encode under either convention.</summary>
+    [Fact]
+    public void AFullLengthPromptIsTheUnpaddedEncode()
+    {
+        using Fixture fixture = new();
+        using CpuBackend backend = new();
+        (int[] ids, int valid) = fixture.Case(3);
+        Assert.Equal(SeqLen, valid);
+        Assert.Equal(fixture.Expected(3, "sequential"), fixture.Expected(3, "mask_derived"));
+        using Tensor unpadded = fixture.Encoder.EncodeMultiLayer(backend, [ids], Taps);
+        float[] actual = unpadded.AsSpan<float>().ToArray();
+        float[] want = fixture.Expected(3, "sequential");
+        for (int row = 0; row < SeqLen; row++)
+            Assert.True(RelativeRms(Row(actual, row), Row(want, row)) <= RowRelativeRmsGate, $"row {row} of the unpadded encode");
     }
 
     private static TextEncoderPadding Layout(string convention, int valid) => convention == "sequential"

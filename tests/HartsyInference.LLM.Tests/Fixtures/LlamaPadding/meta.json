@@ -18,7 +18,8 @@
   "valid_lengths": [
     5,
     1,
-    11
+    11,
+    12
   ],
   "padding_rows_max_abs_between_conventions": 2.6550791263580322
 }

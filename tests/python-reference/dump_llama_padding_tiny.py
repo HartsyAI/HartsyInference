@@ -13,6 +13,13 @@ attends to a padding key; they differ in the rotary position of the padding rows
 Saved: the model's weights under their own names, and per case the ids, the valid length and the two tap-major `[L, K*H]`
 feature blocks for hidden states 1 and 2 (intermediate states, before the final norm). Everything is float32 on the CPU.
 
+Cases, by valid length of 12. Only the first and third tell the conventions apart:
+
+  5   seven padding rows, each at its own index or all at position 1.
+  1   cannot discriminate: every padding row attends the one real key with weight 1, whatever its rotary position.
+  11  one padding row, at index 11 or at position 1.
+  12  no padding: both conventions and the unmasked encode are the same thing.
+
     python tests/python-reference/dump_llama_padding_tiny.py --out tests/HartsyInference.LLM.Tests/Fixtures/LlamaPadding
 
 Needs torch, safetensors and transformers with Qwen3 (4.57.6 was used; meta.json records the versions).
@@ -30,7 +37,7 @@ from transformers import Qwen3Config, Qwen3Model
 
 HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM, INTERMEDIATE, VOCAB = 32, 3, 4, 2, 8, 48, 64
 SEQ_LEN, PAD_ID, TAPS = 12, 0, (1, 2)
-VALID_LENGTHS = (5, 1, 11)
+VALID_LENGTHS = (5, 1, 11, 12)
 
 
 def randomize(model: torch.nn.Module, generator: torch.Generator) -> None:

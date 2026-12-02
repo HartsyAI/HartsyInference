@@ -35,8 +35,8 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
     private const int GivenDepthModality = 3;
     private const float DepthTimeCoordinate = 1f;
     private const int DepthNoiseSalt = 0x3D0F1A2B;
-    private const int CondSlot = 0;
-    private const int UncondSlot = 1;
+    internal const int CondSlot = 0;
+    internal const int UncondSlot = 1;
 
     private readonly Flux2Transformer _transformer;
     private readonly VaeDecoder _vaeDecoder;
@@ -302,6 +302,9 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
     /// <inheritdoc/>
     protected override void DisposeCore() => _prompts.Dispose();
 
+    /// <summary>The <c>[1, L, context]</c> features of <paramref name="prompt"/> in cache <paramref name="slot"/>, owned by the cache.</summary>
+    internal Tensor EncodePrompt(int slot, IrisZPrompt prompt) => _prompts.Encode(slot, prompt.Tokens, prompt.Padding, _denoiser);
+
     /// <summary>Denoises <paramref name="latent"/> in place: the RGB grid alone when <paramref name="fixedDepth"/> holds
     /// the depth grid's tokens (at <paramref name="fixedDepthSigma"/>, never stepped), or both grids when it is null.</summary>
     private void SampleRgb(Tensor latent, Tensor? fixedDepth, float fixedDepthSigma, int depthModality, IrisZPrompt? prompt,
@@ -317,9 +320,9 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
         ISampler sampler = FlowMatchSampling.Resolve(request.Scheduler, scheduler, seed, Family);
 
         bool guided = prompt is not null && CfgHelper.IsGuidanceActive(cfg);
-        Tensor cond = prompt is null ? _emptyPrompt : _prompts.Encode(CondSlot, prompt.Tokens, prompt.Padding, _denoiser);
+        Tensor cond = prompt is null ? _emptyPrompt : EncodePrompt(CondSlot, prompt);
         Tensor? uncond = !guided ? null
-            : emptyPrompt is null ? _emptyPrompt : _prompts.Encode(UncondSlot, emptyPrompt.Tokens, emptyPrompt.Padding, _denoiser);
+            : emptyPrompt is null ? _emptyPrompt : EncodePrompt(UncondSlot, emptyPrompt);
         Tensor? weighted = null;
         try
         {

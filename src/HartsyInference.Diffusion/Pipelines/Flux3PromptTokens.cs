@@ -12,6 +12,7 @@ public sealed record Flux3PromptTokens(WeightedTokenSequence Tokens, int ValidLe
 
     /// <summary>The encoder's padding mask for <see cref="ValidLength"/>.</summary>
     /// <remarks>Padding rows share rotary position 1: ComfyUI a5e95e6 <c>comfy/text_encoders/flux.py:218-222</c>
-    /// (<c>Flux3Qwen3VL.forward</c>) passes <c>position_ids = cumsum(mask) − 1</c> masked to 1.</remarks>
+    /// (<c>Flux3Qwen3VL.forward</c>) passes <c>position_ids = cumsum(mask) − 1</c> masked to 1, and diffusers 0.43.0
+    /// <c>modular_pipelines/flux3/encoders.py:279</c> passes <c>arange(L)</c> masked to 1, the same rows for right padding.</remarks>
     public TextEncoderPadding Padding => TextEncoderPadding.MaskDerivedPositions(ValidLength);
 }
