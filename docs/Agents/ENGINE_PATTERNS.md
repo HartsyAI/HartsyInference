@@ -126,6 +126,11 @@ filename or metadata in a recipe. `ModelVariantResolver` weighs the evidence in 
    that genuinely have nothing else.
 5. **Default**: the catalog default, with the evidence "no variant signal found".
 
+A fine-tune its base's weights cannot tell apart declares `FineTuneOf`. When structure matches the base and no hint
+picks another variant, the base's children are tried by `ManifestFormats` (the `format` of a `merge_manifest.json`
+beside the shards, `CheckpointProbe.ManifestFormats`), then by `FilenameTokenSets`. Open Vision Banana's release
+folders (`final_models/4B/zeroshot/checkpoint-.../transformer/`) carry no build name, only that manifest.
+
 Each step scans the whole catalog, so every structure rule runs before any metadata rule whatever the catalog order.
 A structure rule whose shape a metadata-identified variant also has must exclude that metadata itself: Wan 2.2
 I2V-14B's rule excludes Animate-2's config, because a repacked Animate-2 without its image branch has the same shape.

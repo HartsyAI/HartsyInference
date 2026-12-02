@@ -22,6 +22,17 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
 {
     private const long MaxHeaderBytes = 64L * 1024 * 1024;
 
+    /// <summary>The manifest a diffusers merge script writes into the transformer folder it produces.</summary>
+    public const string MergeManifestFileName = "merge_manifest.json";
+
+    /// <summary>Largest manifest read; anything bigger is not a merge manifest.</summary>
+    private const long MaxManifestBytes = 64L * 1024;
+
+    /// <summary>The <c>format</c> of each <see cref="MergeManifestFileName"/> beside the checkpoint: in its folder for a file,
+    /// anywhere under it for a directory. It names a build when neither a tensor nor a file name does: Open Vision Banana's
+    /// release keeps its shards in <c>final_models/4B/zeroshot/checkpoint-.../transformer/</c>, whose only signature is this file.</summary>
+    public IReadOnlyList<string> ManifestFormats { get; init; } = [];
+
     /// <summary>A probe with no keys, metadata or names.</summary>
     public static CheckpointProbe Empty { get; } = new CheckpointProbe(new HashSet<string>(StringComparer.Ordinal),
         new Dictionary<string, TensorShape>(StringComparer.Ordinal), new Dictionary<string, string>(StringComparer.Ordinal), []);
@@ -45,7 +56,11 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
                 AddContainerNames(path, fileNames);
             foreach (string file in files)
                 ReadFileInto(file, keys, shapes, metadata);
-            return new CheckpointProbe(keys, shapes, metadata, fileNames);
+            string? folder = Path.GetDirectoryName(Path.GetFullPath(path));
+            return new CheckpointProbe(keys, shapes, metadata, fileNames)
+            {
+                ManifestFormats = folder is null ? [] : ManifestFormatsOf([Path.Combine(folder, MergeManifestFileName)]),
+            };
         }
         if (!Directory.Exists(path))
         {
@@ -64,7 +79,42 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
         {
             Logs.Warning($"[CheckpointProbe] Could not scan '{path}': {ex.Message}");
         }
-        return new CheckpointProbe(keys, shapes, metadata, fileNames);
+        IReadOnlyList<string> manifests;
+        try
+        {
+            manifests = Directory.EnumerateFiles(path, MergeManifestFileName, SearchOption.AllDirectories).ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            manifests = [];
+        }
+        return new CheckpointProbe(keys, shapes, metadata, fileNames) { ManifestFormats = ManifestFormatsOf(manifests) };
+    }
+
+    /// <summary>The <c>format</c> string of each readable manifest in <paramref name="manifests"/>, in order; a missing, oversized or
+    /// malformed file, or one without a string <c>format</c>, adds nothing.</summary>
+    private static IReadOnlyList<string> ManifestFormatsOf(IEnumerable<string> manifests)
+    {
+        List<string> formats = [];
+        foreach (string manifest in manifests)
+        {
+            try
+            {
+                FileInfo info = new FileInfo(manifest);
+                if (!info.Exists || info.Length > MaxManifestBytes)
+                    continue;
+                using JsonDocument document = JsonDocument.Parse(File.ReadAllBytes(manifest));
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty("format", out JsonElement format) && format.ValueKind == JsonValueKind.String
+                    && format.GetString() is { Length: > 0 } value)
+                    formats.Add(value);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                Logs.Warning($"[CheckpointProbe] Could not read '{manifest}': {ex.Message}");
+            }
+        }
+        return formats;
     }
 
     /// <summary>The whole shard set <paramref name="file"/> belongs to (<see cref="HfCheckpointDirectory.CheckpointFiles"/>),

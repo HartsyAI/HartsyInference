@@ -41,6 +41,11 @@ public sealed record ModelVariant
     /// catalog entry), e.g. LTX-2.5's <c>ltx-2.5-distilled</c>; null when the declaring recipe serves it.</summary>
     public string? RoutesToFamily { get; init; }
 
+    /// <summary><see cref="CheckpointProbe.ManifestFormats"/> values that name this variant. Read for a <see cref="FineTuneOf"/> child
+    /// beside weights its base's structure matched, before <see cref="FilenameTokenSets"/>: a release's own manifest outranks a
+    /// file name.</summary>
+    public IReadOnlyList<string> ManifestFormats { get; init; } = [];
+
     /// <summary>The variant whose weight structure this one shares, for a fine-tune the weights cannot tell from its base.
     /// A caller hint naming this variant then selects it over the base's structural match.</summary>
     public string? FineTuneOf { get; init; }

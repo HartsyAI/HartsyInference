@@ -55,11 +55,12 @@ public static class ModelVariantResolver
                 {
                     return new ResolvedModelVariant(catalog.FamilyId, hinted, ModelVariantSource.CallerHint, $"hint '{hint}'");
                 }
-                // A fine-tune the weights cannot tell from this base is named by its file or folder when no hint picked a
-                // different variant: a host that only knows the base's class (or a local path) would otherwise run the base.
+                // A fine-tune the weights cannot tell from this base is named by its release's manifest, then its file or
+                // folder, when no hint picked a different variant: a host that only knows the base's class (or a local path)
+                // would otherwise run the base.
                 if (hinted is null || ReferenceEquals(hinted, variant))
                 {
-                    ResolvedModelVariant? byName = FineTuneByFilename(catalog, variant, probe);
+                    ResolvedModelVariant? byName = FineTuneByManifest(catalog, variant, probe) ?? FineTuneByFilename(catalog, variant, probe);
                     if (byName is not null)
                     {
                         return byName;
@@ -116,6 +117,32 @@ public static class ModelVariantResolver
             }
         }
         return new ResolvedModelVariant(catalog.FamilyId, catalog.Default, ModelVariantSource.Default, "no variant signal found");
+    }
+
+    /// <summary>The <see cref="ModelVariant.FineTuneOf"/> child of <paramref name="baseVariant"/> whose
+    /// <see cref="ModelVariant.ManifestFormats"/> the checkpoint's merge manifest carries; null when none does.</summary>
+    private static ResolvedModelVariant? FineTuneByManifest(ModelVariantCatalog catalog, ModelVariant baseVariant, CheckpointProbe probe)
+    {
+        if (probe.ManifestFormats.Count == 0)
+        {
+            return null;
+        }
+        foreach (ModelVariant child in catalog.Variants)
+        {
+            if (child.StructureRequired || !string.Equals(child.FineTuneOf, baseVariant.Id, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            foreach (string format in probe.ManifestFormats)
+            {
+                if (child.ManifestFormats.Contains(format, StringComparer.OrdinalIgnoreCase))
+                {
+                    return new ResolvedModelVariant(catalog.FamilyId, child, ModelVariantSource.Metadata,
+                        $"{CheckpointProbe.MergeManifestFileName} format '{format}', and the weights are {baseVariant.DisplayName}'s");
+                }
+            }
+        }
+        return null;
     }
 
     /// <summary>The <see cref="ModelVariant.FineTuneOf"/> child of <paramref name="baseVariant"/> whose file-name tokens one of

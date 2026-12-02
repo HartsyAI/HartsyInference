@@ -71,6 +71,10 @@ public static class Flux2Variants
         FineTuneOf = "dev",
     };
 
+    /// <summary>The <c>format</c> of the <c>merge_manifest.json</c> in every Open Vision Banana release checkpoint's
+    /// <c>transformer/</c> folder (<c>final_models/{4B,9B}/zeroshot/checkpoint-.../transformer/</c>). The weights pick the size.</summary>
+    public const string OpenVisionBananaManifestFormat = "open_visionbanana.diffusers_transformer_merge.v1";
+
     /// <summary>Open Vision Banana 4B (FunAILab/Open-Vision-Banana): the FLUX.2 [klein] Base 4B transformer fine-tuned to answer a
     /// task prompt about an input photo with a painted image. The weights are Klein 4B's shape exactly, so no tensor tells it from
     /// its base: a caller hint (the catalog id) selects it, and it then runs the reference-edit pipeline with true CFG.</summary>
@@ -80,6 +84,7 @@ public static class Flux2Variants
         DisplayName = "Open Vision Banana 4B",
         HintAliases = ["ovb-4b"],
         FilenameTokenSets = [["ovb", "4b"]],
+        ManifestFormats = [OpenVisionBananaManifestFormat],
         FineTuneOf = "klein-4b",
     };
 
@@ -90,6 +95,7 @@ public static class Flux2Variants
         DisplayName = "Open Vision Banana 9B",
         HintAliases = ["ovb-9b"],
         FilenameTokenSets = [["ovb", "9b"]],
+        ManifestFormats = [OpenVisionBananaManifestFormat],
         FineTuneOf = "klein-9b",
     };
 
