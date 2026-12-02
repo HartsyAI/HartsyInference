@@ -128,7 +128,8 @@ internal sealed class FastFramesStageTimer
     private static void AppendSplit(StringBuilder text, StepSplit s)
     {
         text.Append(CultureInfo.InvariantCulture, $"{s.WallMs:F1} ms (self-attn {s.SelfAttentionMs:F1} [kv-append {s.KvAppendMs:F1}], ");
-        text.Append(CultureInfo.InvariantCulture, $"cross-attn {s.CrossAttentionMs:F1}, ffn {s.FfnMs:F1}, text {s.TextMs:F1}, rest {s.RestMs:F1})");
+        text.Append(CultureInfo.InvariantCulture, $"cross-attn {s.CrossAttentionMs:F1}, ffn {s.FfnMs:F1}, text {s.TextMs:F1}, rest {s.RestMs:F1}; ");
+        text.Append(CultureInfo.InvariantCulture, $"sdpa token-major {s.SdpaTokenMajorMs:F1}, head-major {s.SdpaHeadMajorMs:F1})");
     }
 
     private void Log(string line)
@@ -142,7 +143,8 @@ internal sealed class FastFramesStageTimer
         double wall = ElapsedMs(start);
         Dictionary<string, double> now = ReadStages();
         return new StepSplit(wall, Delta(now, start.Stages, SelfAttentionLabel), Delta(now, start.Stages, KvAppendLabel),
-            Delta(now, start.Stages, CrossAttentionLabel), Delta(now, start.Stages, FfnLabel), Delta(now, start.Stages, TextLabel));
+            Delta(now, start.Stages, CrossAttentionLabel), Delta(now, start.Stages, FfnLabel), Delta(now, start.Stages, TextLabel),
+            Delta(now, start.Stages, WanStageLabels.SdpaTokenMajor), Delta(now, start.Stages, WanStageLabels.SdpaHeadMajor));
     }
 
     private double ElapsedMs(Mark start)
@@ -165,15 +167,17 @@ internal sealed class FastFramesStageTimer
     /// <summary>The start of a span: its timestamp and the profiler's totals then.</summary>
     internal readonly record struct Mark(long Timestamp, Dictionary<string, double> Stages);
 
-    /// <summary>One denoising step: its wall and the profiler's stages inside it. Self-attention includes the K/V append.</summary>
+    /// <summary>One denoising step: its wall and the profiler's stages inside it. Self-attention includes the K/V append; the attention
+    /// calls (token-major and head-major) sit inside the self- and cross-attention they belong to.</summary>
     internal readonly record struct StepSplit(double WallMs, double SelfAttentionMs, double KvAppendMs, double CrossAttentionMs, double FfnMs,
-        double TextMs)
+        double TextMs, double SdpaTokenMajorMs = 0, double SdpaHeadMajorMs = 0)
     {
         /// <summary>The step's wall less the timed stages: norms, modulation, residuals, patch embed, time embedding, final layer.</summary>
         public double RestMs => WallMs - SelfAttentionMs - CrossAttentionMs - FfnMs - TextMs;
 
         public static StepSplit operator +(StepSplit a, StepSplit b) => new(a.WallMs + b.WallMs, a.SelfAttentionMs + b.SelfAttentionMs,
-            a.KvAppendMs + b.KvAppendMs, a.CrossAttentionMs + b.CrossAttentionMs, a.FfnMs + b.FfnMs, a.TextMs + b.TextMs);
+            a.KvAppendMs + b.KvAppendMs, a.CrossAttentionMs + b.CrossAttentionMs, a.FfnMs + b.FfnMs, a.TextMs + b.TextMs,
+            a.SdpaTokenMajorMs + b.SdpaTokenMajorMs, a.SdpaHeadMajorMs + b.SdpaHeadMajorMs);
     }
 
     /// <summary>One latent frame's timings.</summary>

@@ -746,7 +746,8 @@ public sealed partial class AttentionLayer
         try
         {
             AttentionCall call = TokenMajorCall(flat, q, k, v, batch, in context);
-            backend.Attention(in call);
+            using (StageProfiler.Begin(backend, "attention", "sdpaTokenMajor"))
+                backend.Attention(in call);
             context.Probe?.Observe("attention", flat);
         }
         catch
@@ -815,7 +816,8 @@ public sealed partial class AttentionLayer
         {
             AttentionCall call = AttentionCall.FromScaledDotProductAttention(attn, qMh, kMh, vMh, context.Bias, _config.EffectiveScale,
                 allowF16: false) with { Numerics = _config.Numerics };
-            backend.Attention(in call);
+            using (StageProfiler.Begin(backend, "attention", "sdpaHeadMajor"))
+                backend.Attention(in call);
             context.Probe?.Observe("attention", attn);
         }
         catch

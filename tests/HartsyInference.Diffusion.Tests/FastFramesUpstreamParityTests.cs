@@ -128,8 +128,20 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         List<FastFramesFrame> off = pipeline.Rollout(prompt, noise, Frames).ToList();
         Assert.Null(pipeline.LastStageTimer);
         List<FastFramesFrame> on;
+        Dictionary<string, long> before = StageCalls();
         using (KnobProfile.Create("fastframes-stage-timer").With(EngineKnobs.StageProfile, true).Push())
             on = pipeline.Rollout(prompt, noise, Frames).ToList();
+        Dictionary<string, long> after = StageCalls();
+        long Calls(string label) => after.GetValueOrDefault(label) - before.GetValueOrDefault(label);
+
+        // Nine forwards (four steps and the clean pass of frame 0, two steps of each later frame) over two blocks.
+        const int forwards = 9, blockCalls = forwards * 2;
+        Assert.Equal(blockCalls, Calls("wan.selfAttn"));
+        Assert.Equal(blockCalls, Calls("wan.crossAttn"));
+        Assert.Equal(blockCalls, Calls("wan.ffn"));
+        Assert.Equal(blockCalls, Calls("frameWise.kvAppend"));
+        Assert.Equal(forwards, Calls("frameWise.textContext"));
+        Assert.Equal(2 * blockCalls, Calls("attention.sdpaTokenMajor") + Calls("attention.sdpaHeadMajor"));
 
         for (int f = 0; f < Frames; f++)
         {
@@ -146,6 +158,9 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
             StringComparison.Ordinal);
         output.WriteLine(string.Join(Environment.NewLine, lines));
     }
+
+    private static Dictionary<string, long> StageCalls() =>
+        StageProfiler.Snapshot().ToDictionary(stage => stage.Label, stage => stage.Calls, StringComparer.Ordinal);
 
     /// <summary>A resident clip, then a streamed clip, on one CUDA pipeline. The residency query is the check. After the resident clip the
     /// generator's weights are on the device and the pin is marked resident. After the streamed clip no generator weight is still on the

@@ -25,6 +25,12 @@ internal static class WanStageLabels
     /// <summary>The projected text context of a frame-wise forward (built once per prompt, then a cache hit).</summary>
     public const string TextContext = "textContext";
 
+    /// <summary>The attention call of a token-major attention (<c>AttentionLayer</c> records it; on CUDA, Wan's self-attention).</summary>
+    public const string SdpaTokenMajor = "attention.sdpaTokenMajor";
+
+    /// <summary>The attention call of a head-major attention (<c>AttentionLayer</c> records it; Wan's text cross-attention).</summary>
+    public const string SdpaHeadMajor = "attention.sdpaHeadMajor";
+
     /// <summary>The full label of <paramref name="prefix"/> and <paramref name="stage"/>, as the profiler records it.</summary>
     public static string Label(string prefix, string stage) => string.Concat(prefix, ".", stage);
 }
