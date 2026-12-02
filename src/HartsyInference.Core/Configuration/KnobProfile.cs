@@ -67,6 +67,11 @@ public sealed class KnobProfile
         {
             return false;
         }
+        error = KnobRegistry.Rejection(knob, parsed);
+        if (error is not null)
+        {
+            return false;
+        }
         updated = new KnobProfile(Name, Values.SetItem(id, parsed));
         return true;
     }

@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using HartsyInference.Core.Configuration;
@@ -144,10 +146,8 @@ public sealed class HuggingFaceClient : IDisposable
         IProgress<double>? progress, string? sha256, CancellationToken ct)
     {
         ThrowIfDisposed();
-        if (string.IsNullOrEmpty(revision) || revision.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
-            throw new ArgumentException("Invalid repository revision.", nameof(revision));
+        string url = ResolveUrl(repoId, fileName, revision);
         DownloadPermission.Demand($"{repoId}/{fileName}");
-        string url = $"{BaseUrl}/{repoId}/resolve/{revision}/{fileName}";
         Logs.Info($"HuggingFace: downloading \"{repoId}/{fileName}\" -> \"{destinationPath}\"");
 
         using HttpResponseMessage response = await _httpClient
@@ -211,6 +211,131 @@ public sealed class HuggingFaceClient : IDisposable
 
         File.Move(tempPath, destinationPath, overwrite: true);
         Logs.Info($"HuggingFace: download complete \"{repoId}/{fileName}\" ({new FileInfo(destinationPath).Length} bytes)");
+    }
+
+    /// <summary>Downloads only the named tensors of a safetensors file at a pinned revision, by HTTP byte range, into a safetensors
+    /// file that holds them in the order given (<see cref="SafeTensorsSubset"/> fixes its bytes). Stages to a <c>.tmp</c> file,
+    /// verifies its SHA-256 and moves it into place, as <see cref="DownloadRevisionAsync"/> does.</summary>
+    /// <exception cref="InvalidDataException">The file holds no such tensor, or the server did not answer a byte range with that range.</exception>
+    public async Task DownloadTensorsAsync(string repoId, string fileName, string revision, IReadOnlyList<string> tensorNames,
+        string destinationPath, IProgress<double>? progress, string sha256, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(tensorNames);
+        ArgumentException.ThrowIfNullOrEmpty(sha256);
+        string url = ResolveUrl(repoId, fileName, revision);
+        string label = $"{repoId}/{fileName} ({tensorNames.Count} tensor(s))";
+        DownloadPermission.Demand(label);
+        Logs.Info($"HuggingFace: downloading {tensorNames.Count} tensor(s) of \"{repoId}/{fileName}\" by byte range -> \"{destinationPath}\"");
+
+        byte[] prefix = await ReadRangeAsync(url, 0, 8, label, ct).ConfigureAwait(false);
+        ulong declared = BinaryPrimitives.ReadUInt64LittleEndian(prefix);
+        if (declared == 0 || declared > (ulong)SafeTensorsSubset.MaxHeaderBytes)
+            throw new InvalidDataException($"\"{repoId}/{fileName}\" does not start with a safetensors header (declared length {declared}).");
+        long headerLength = (long)declared;
+        byte[] header = await ReadRangeAsync(url, 8, headerLength, label, ct).ConfigureAwait(false);
+        IReadOnlyList<SafeTensorsSubset.Slice> slices = SafeTensorsSubset.Plan(header, tensorNames, $"{repoId}/{fileName}");
+        long dataStart = 8 + headerLength;
+        long totalBytes = slices.Sum(slice => slice.Length);
+
+        string? directory = Path.GetDirectoryName(destinationPath);
+        if (directory is not null)
+        {
+            Directory.CreateDirectory(directory);
+        }
+        string tempPath = destinationPath + ".tmp";
+        try
+        {
+            // Closed before the verify below reopens the file, as in DownloadRevisionAsync.
+            {
+                await using FileStream destinationStream = new FileStream(
+                    tempPath, FileMode.Create, FileAccess.Write, FileShare.None, DownloadBufferSize, useAsync: true);
+                await destinationStream.WriteAsync(SafeTensorsSubset.BuildPrologue(slices), ct).ConfigureAwait(false);
+                byte[] buffer = new byte[DownloadBufferSize];
+                long received = 0L;
+                foreach (SafeTensorsSubset.Slice slice in slices)
+                {
+                    if (slice.Length == 0)
+                        continue;
+                    using HttpResponseMessage response =
+                        await GetRangeAsync(url, dataStart + slice.SourceBegin, slice.Length, label, ct).ConfigureAwait(false);
+                    await using Stream sourceStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    long copied = 0L;
+                    int read;
+                    while (copied <= slice.Length && (read = await sourceStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                    {
+                        copied += read;
+                        if (copied > slice.Length)
+                            break;
+                        await destinationStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        received += read;
+                        progress?.Report((double)received / totalBytes);
+                    }
+                    if (copied != slice.Length)
+                    {
+                        throw new InvalidDataException(
+                            $"Tensor '{slice.Name}' of \"{repoId}/{fileName}\" is {slice.Length} bytes; the server sent "
+                            + (copied > slice.Length ? "more." : $"{copied}."));
+                    }
+                }
+            }
+
+            progress?.Report(1.0);
+            await VerifySha256Async(tempPath, sha256, label, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
+
+        File.Move(tempPath, destinationPath, overwrite: true);
+        Logs.Info($"HuggingFace: download complete {label} ({new FileInfo(destinationPath).Length} bytes)");
+    }
+
+    /// <summary>The download URL of a repository file at a revision (a commit or branch name: letters, digits, <c>-</c>,
+    /// <c>_</c>, <c>.</c>).</summary>
+    private static string ResolveUrl(string repoId, string fileName, string revision)
+    {
+        if (string.IsNullOrEmpty(revision) || revision.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
+            throw new ArgumentException("Invalid repository revision.", nameof(revision));
+        return $"{BaseUrl}/{repoId}/resolve/{revision}/{fileName}";
+    }
+
+    /// <summary>Requests <paramref name="length"/> bytes at <paramref name="offset"/> and returns the response once it is known
+    /// to be that range.</summary>
+    /// <remarks>A server that ignores the Range header answers 200 with the whole file: gigabytes the caller did not ask for.</remarks>
+    private async Task<HttpResponseMessage> GetRangeAsync(string url, long offset, long length, string label, CancellationToken ct)
+    {
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
+        HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        try
+        {
+            await EnsureSuccessAsync(response, $"download {label}").ConfigureAwait(false);
+            if (response.StatusCode != HttpStatusCode.PartialContent
+                || (response.Content.Headers.ContentLength is long sent && sent != length))
+            {
+                throw new InvalidDataException(
+                    $"The server did not answer bytes {offset}-{offset + length - 1} of {label} with that range "
+                    + $"(HTTP {(int)response.StatusCode}, {response.Content.Headers.ContentLength?.ToString() ?? "unknown"} bytes).");
+            }
+            return response;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<byte[]> ReadRangeAsync(string url, long offset, long length, string label, CancellationToken ct)
+    {
+        using HttpResponseMessage response = await GetRangeAsync(url, offset, length, label, ct).ConfigureAwait(false);
+        byte[] bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        if (bytes.Length != length)
+            throw new InvalidDataException($"Asked for {length} bytes of {label} at {offset}; the server sent {bytes.Length}.");
+        return bytes;
     }
 
     /// <summary>Computes the SHA-256 of <paramref name="path"/> and throws when it does not match <paramref name="expected"/>.</summary>

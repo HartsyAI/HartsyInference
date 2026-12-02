@@ -17,8 +17,9 @@ public sealed record RecipeMemoryModel
     /// null sizes every tensor as stored.</summary>
     public Func<Core.Tensors.DType, Core.Tensors.DType>? DenoiserLoadedDType { get; init; }
 
-    /// <summary>The text encoder the recipe loads when the checkpoint does not bundle one.</summary>
-    public ModelAsset? TextEncoder { get; init; }
+    /// <summary>The text encoder the recipe loads when the checkpoint does not bundle one: the files of the build in use, in load
+    /// order (a later file's tensor replaces an earlier one of the same name, as when the set is opened).</summary>
+    public SideModelSet? TextEncoder { get; init; }
 
     /// <summary>The VAE the recipe loads when the checkpoint does not bundle one.</summary>
     public ModelAsset? Vae { get; init; }

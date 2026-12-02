@@ -312,6 +312,32 @@ no bug, any more than one bad seed was proof there was one.
   `To` and the LoRA adjunct views; a dtype cast or a requantized copy is a new weight and starts unmarked. A DiT keeps
   the native route only on its own measured parity: Qwen-Image's fp8 DiT is the open case
   ([MULTI_GPU.md](../MULTI_GPU.md)).
+- **An fp8 file's scale companions are not all weight scales, and one the fold does not know loads unscaled with no
+  error.** `ApplyFp8ScaledDequant` folds a scalar `.weight_scale` / `.scale_weight` and reads `.input_scale` /
+  `.scale_input`; any other companion passes through it untouched. Read the header's leaf names before trusting an fp8
+  file from a new producer:
+  - `nvidia/Qwen3-8B-FP8` (ModelOpt, per-tensor): `weight` F8_E4M3 with a rank-0 F32 `weight_scale` that is exactly
+    absmax / 448, an `input_scale` (a calibrated activation scale, 7.6e-4 to 15.1 across the 252 Linears) and, on
+    `k_proj` / `v_proj`, a `k_scale` / `v_scale` (KV-cache scales, exactly 1.0 on all 36 layers). Only `weight_scale`
+    belongs to the weight: `weight * weight_scale` is 2.67e-2 relative RMS from `Qwen/Qwen3-8B` bf16 on every
+    projection class, where the raw values are 2e2 to 3e3 off and `* input_scale` 0.5 to 14. The engine keeps
+    activations in float, so the other three are for a runtime that quantizes activations: `TextEncoderQuantNormalizer`
+    drops `k_scale` / `v_scale`, and `input_scale` lands in `Fp8InputScaleFactor`. Its readers are the native fp8 GEMMs
+    (CUDA, Vulkan) and MiniMax-H3's modulate-to-fp8 step for a DiT weight; a text encoder's weights reach neither (the
+    entry above).
+  - `Qwen/Qwen3-8B-FP8` (128x128 blocks): the only scale is `weight_scale_inv`, shape `[rows/128, cols/128]`. Nothing
+    folds it, so the E4M3 values would run as the weight. `TextEncoderQuantNormalizer` refuses an fp8 weight that
+    still has a scale-named companion after the fold, naming the companion. The refusal covers text encoders only: a
+    DiT opened through `CheckpointSource` with such a companion still loads unscaled.
+  - A per-channel `weight_scale` (`RedHatAI/Qwen3-8B-FP8-dynamic`) is refused by the fold itself.
+- **Qwen3-8B's massive activation is written by layer 6's MLP, and quantizing those three projections moves it.** Row 0
+  of every prompt (the `<|im_start|>` token) has an RMS of about 355 where every other row has 1 to 5, so a flat error
+  over the real rows is the error of row 0. An all-FP8 build (`nvidia/Qwen3-8B-FP8`) puts row 0 at 1.6e-2 to 1.8e-2 from
+  diffusers bf16 at taps 9 / 18 / 27; the same build with `model.layers.6.mlp.{gate,up,down}_proj` in bf16 puts it at
+  1.2e-3 to 3.3e-3 and leaves the other rows where they were (3.1e-2 / 4.7e-2 / 4.6e-2 on the prompt's own rows).
+  Comfy's `qwen_3_8b_fp4mixed` keeps exactly those three projections in BF16, which is why its row 0 is 2e-3 to 3e-3
+  while its other rows are 5.5e-2 to 1.2e-1 (173 NVFP4 projections). The tell in a ModelOpt file is the largest
+  `input_scale`: 15.07 on `model.layers.6.mlp.down_proj`. Read a text encoder's error per row, never flat.
 - **W8A8 real-checkpoint activations are 3–5× uglier than synthetic** (relL2 3–5.5e-3 synthetic →
   1.35–2.52e-2 real). **Local per-layer relL2 improvement does NOT predict e2e SSIM** — SmoothQuant
   dropped aggregate local relL2 29% yet **regressed** SSIM 0.9210→0.9144. Error terms add in
