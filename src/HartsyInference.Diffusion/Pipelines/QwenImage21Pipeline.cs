@@ -38,7 +38,7 @@ public sealed unsafe class QwenImage21Pipeline : DiffusionPipelineBase
     public const int VaeScale = 16;
 
     /// <summary>ComfyUI <c>QwenImage21.sampling_settings["shift"]</c>, its mu at 1024×1024.</summary>
-    public const float SchedulerMu = 0.69f;
+    public const double SchedulerMu = 0.69;
 
     public QwenImage21Pipeline(IBackend backend, LlamaStyleEncoder textEncoder, QwenImage21Transformer transformer,
         Wan22VaeDecoder vaeDecoder, QwenImage21Config config)
@@ -128,7 +128,7 @@ public sealed unsafe class QwenImage21Pipeline : DiffusionPipelineBase
                 VariationNoise.BlendInPlace(latent, latent.Shape, variationSeed, variationSeedStrength);
             }
 
-            FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(MathF.Exp(SchedulerMu));
+            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(SchedulerMu);
             if (explicitSigmas is not null)
             {
                 scheduler.SetSigmas(explicitSigmas);

@@ -13,6 +13,10 @@ public sealed record RecipeMemoryModel
     /// <summary>The decode phase's working memory beside the VAE weights, per geometry; null uses the generic allowance.</summary>
     public Func<MemoryEstimateRequest, long>? VaeActivationBytes { get; init; }
 
+    /// <summary>The dtype a stored denoiser tensor is held in once loaded, for a recipe that narrows on load (an FP32 release run at F16);
+    /// null sizes every tensor as stored.</summary>
+    public Func<Core.Tensors.DType, Core.Tensors.DType>? DenoiserLoadedDType { get; init; }
+
     /// <summary>The text encoder the recipe loads when the checkpoint does not bundle one.</summary>
     public ModelAsset? TextEncoder { get; init; }
 

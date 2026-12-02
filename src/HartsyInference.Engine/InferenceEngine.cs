@@ -371,7 +371,7 @@ public sealed class InferenceEngine : IInferenceEngine
         // Reported BEFORE construction, so a request that then runs out of VRAM has already said which of the
         // operator's memory settings this family was never going to act on.
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
-        MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
+        MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupportsFor(variant), recipe.RefusesUnhonouredPlacements);
         // Victims leave the cache before the device gate is taken. A leased pipeline must never be disposed, and that
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
