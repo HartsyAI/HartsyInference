@@ -23,6 +23,10 @@ namespace HartsyInference.Engine.Recipes.Image;
 public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tokenizer tokenizer, string variantId,
     LlamaStyleEncoder encoder, List<IDisposable> loaders, IDisposable? checkpoint = null, MergedLoraStack? loraStack = null) : IRecipePipeline
 {
+    /// <summary>The text encoder build this pipeline was loaded with and why (<see cref="SideModelSelection.Describe"/>), written to
+    /// each result's <c>text_encoder_build</c> metadata; null for a variant whose encoder has one build.</summary>
+    public string? TextEncoderBuild { get; init; }
+
     /// <summary>One reference photo. Only the count is a policy here: the size and crop follow diffusers' Klein pipeline in
     /// <see cref="ReferenceSize"/> and <see cref="ToReferenceTensor"/>, not <see cref="ReferenceImageResolver"/>'s rounding.</summary>
     public static ReferenceImagePolicy ReferencePolicy { get; } = new()
@@ -175,7 +179,7 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
                 Width = outW,
                 Height = outH,
                 Seed = usedSeed,
-                Meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                Meta = Flux2Recipe.WithTextEncoderBuild(TextEncoderBuild, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["arch"] = "flux2",
                     ["variant"] = _variantId,
@@ -184,7 +188,7 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
                     ["steps"] = settings.Steps.ToString(CultureInfo.InvariantCulture),
                     ["cfg"] = settings.CfgScale.ToString(CultureInfo.InvariantCulture),
                     ["references"] = references.Count.ToString(CultureInfo.InvariantCulture),
-                },
+                }),
             };
         }
         finally

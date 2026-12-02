@@ -153,8 +153,9 @@ public static class SideModels
         Sha256 = "72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15"
     };
 
-    /// <summary>Qwen3-8B (fp4 mixed): Iris-Z-small's text encoder, and the smaller build of FLUX.2 Klein 9B's and Open Vision Banana 9B's
-    /// that <see cref="Qwen3_8B"/> offers. "fp4 mixed" is 173 nvfp4 groups plus 76 fp8 and 149 BF16 tensors — no FP4-typed tensor, so it needs no FP4 GEMM: the nvfp4 groups dequantize at load like every other ComfyUI nvfp4 checkpoint. The repo's fp8mixed sibling is larger on disk and still 85 nvfp4 groups, so it is not an improvement.</summary>
+    /// <summary>Qwen3-8B (fp4 mixed): Iris-Z-small's text encoder, and the smallest build of FLUX.2 Klein 9B's and Open Vision Banana 9B's
+    /// that <see cref="Qwen3_8B"/> offers.
+    /// "fp4 mixed" is 173 nvfp4 groups plus 76 fp8 and 149 BF16 tensors — no FP4-typed tensor, so it needs no FP4 GEMM: the nvfp4 groups dequantize at load like every other ComfyUI nvfp4 checkpoint. The repo's fp8mixed sibling is larger on disk and still 85 nvfp4 groups, so it is not an improvement.</summary>
     public static readonly ModelAsset Qwen3_8B_Fp4Mixed = new ModelAsset
     {
         Repo = "Comfy-Org/flux2-klein-9B",
@@ -166,28 +167,55 @@ public static class SideModels
     };
 
     /// <summary>Qwen3-8B with every projection in per-tensor FP8 (NVIDIA's ModelOpt build of the official Apache-2.0 <c>Qwen/Qwen3-8B</c>,
-    /// ungated): the text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B. Two shards and their index, pinned to one commit. Its
+    /// ungated): the text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B. Two shards, pinned to one commit. Its
     /// activation and KV-cache scales are for a quantized-activation runtime and are not used (TextEncoderQuantNormalizer).</summary>
     public static readonly SideModelSet Qwen3_8B_Fp8 = SideModelSet.Sharded(
         "nvidia/Qwen3-8B-FP8", "2cebc4c89e25abc17668c81b01dceaf3d8b914d5", "text_encoders", "Qwen3-8B-FP8", "text encoder",
-        ("model.safetensors.index.json", "0b9c5982764ccb3c22ab47822b113d3be4d5e31a9ce4bf1ecd9f03d4b61fd3fb"),
         ("model-00001-of-00002.safetensors", "03c026459da42bd970a6c4de97a14eb11f1d43919385d3e6fed4f184d4fc01af"),
         ("model-00002-of-00002.safetensors", "ced8702ab6910fbef00ace38d8aa756b7511e5863cf48d5aa3e23213c34fe04b"));
 
-    /// <summary>The Qwen3-8B text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B: <see cref="Qwen3_8B_Fp8"/>, or
-    /// <see cref="Qwen3_8B_Fp4Mixed"/> when <c>numerics.flux2Qwen8bEncoder</c> names it or it is the only build on disk.</summary>
+    /// <summary>Layer 6's three MLP projections of Qwen3-8B in bf16, cut out of the official <c>Qwen/Qwen3-8B</c> (Apache-2.0, ungated) by
+    /// byte range. That MLP writes the massive activation of the first token; in bf16 it keeps that row as the reference has it.</summary>
+    public static readonly ModelAsset Qwen3_8B_Layer6MlpBf16 = new ModelAsset
+    {
+        Repo = "Qwen/Qwen3-8B",
+        RepoPath = "model-00001-of-00005.safetensors",
+        Revision = "b968826d9c46dd6066d109eabc6255188de91218",
+        Tensors =
+        [
+            "model.layers.6.mlp.gate_proj.weight",
+            "model.layers.6.mlp.up_proj.weight",
+            "model.layers.6.mlp.down_proj.weight",
+        ],
+        TargetSubdir = "text_encoders",
+        TargetName = "Qwen3-8B-FP8/qwen3-8b-layer6-mlp-bf16.safetensors",
+        Role = "text encoder",
+        Sha256 = "8ab8ae8526710d2f4e1debf956f2b196e6d8ffb785ef6d4f5cedee6b5e191986"
+    };
+
+    /// <summary><see cref="Qwen3_8B_Fp8"/> with <see cref="Qwen3_8B_Layer6MlpBf16"/> loaded over it: the same two shards, and layer
+    /// 6's MLP in bf16 in place of their FP8 one.</summary>
+    public static readonly SideModelSet Qwen3_8B_Fp8Layer6Bf16 = Qwen3_8B_Fp8.WithOverride(Qwen3_8B_Layer6MlpBf16);
+
+    /// <summary>The Qwen3-8B text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B, by the value of
+    /// <c>numerics.flux2Qwen8bEncoder</c>: <c>fp8</c> (<see cref="Qwen3_8B_Fp8"/>, the default), <c>fp8-l6bf16</c>
+    /// (<see cref="Qwen3_8B_Fp8Layer6Bf16"/>) or <c>fp4mixed</c> (<see cref="Qwen3_8B_Fp4Mixed"/>, which an install that holds
+    /// only it keeps).</summary>
     public static readonly SideModelChoice Qwen3_8B = new SideModelChoice
     {
         Name = "Qwen3-8B text encoder",
-        Default = Qwen3_8B_Fp8,
-        OptIn = SideModelSet.Of(Qwen3_8B_Fp4Mixed),
         Setting = EngineKnobs.Flux2Qwen8bEncoder,
-        DefaultValue = "fp8",
-        OptInValue = "fp4mixed",
-        OptInCost = "its NVFP4 projections are less precise than FP8 ones, and the prompt features move with them.",
+        Builds =
+        [
+            new SideModelBuild("fp8", Qwen3_8B_Fp8),
+            new SideModelBuild("fp8-l6bf16", Qwen3_8B_Fp8Layer6Bf16),
+            new SideModelBuild("fp4mixed", SideModelSet.Of(Qwen3_8B_Fp4Mixed)),
+        ],
+        LegacyValue = "fp4mixed",
+        LegacyCost = "Its NVFP4 projections are less precise than FP8 ones, and the prompt features move with them.",
     };
 
-    /// <summary>Every side model that has a second build a setting selects.</summary>
+    /// <summary>Every side model that has more than one build.</summary>
     public static readonly IReadOnlyList<SideModelChoice> Choices = [Qwen3_8B];
 
     /// <summary>Qwen3-VL-8B-Instruct (fp8_scaled) — Ideogram 4's sole text encoder (taps 13 decoder layers, rope θ=5e6); distinct from the base Qwen3-8B Flux.2 Klein uses, saved under Ideogram4/ to sit apart.</summary>
@@ -833,7 +861,7 @@ public static class SideModels
     };
 
     /// <summary><paramref name="assets"/> with each of <see cref="Choices"/> listed as the build in use
-    /// (<see cref="SideModelChoice.Selected"/>): the default build's files are replaced by the other build's when that one is.</summary>
+    /// (<see cref="SideModelChoice.Selected"/>): the default build's files are replaced by another build's when that one is.</summary>
     public static IReadOnlyList<ModelAsset> Selected(IReadOnlyList<ModelAsset> assets)
     {
         foreach (SideModelChoice choice in Choices)

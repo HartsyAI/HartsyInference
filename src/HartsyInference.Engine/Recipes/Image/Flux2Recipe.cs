@@ -218,12 +218,14 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             // fp8 GEMM path does not already give). The container also OWNS what it allocates, which the raw loader route
             // did not: LlamaStyleEncoder.Dispose never frees projection tensors, so every dequantized weight leaked.
             (LlamaStyleEncoderConfig encoderConfig, SideModelSet encoderFiles, SideModelChoice? encoderChoice) = TextEncoderFor(config, variant);
-            // A side model with a second build uses that build when it alone is on disk, rather than fetch the default unasked.
-            IReadOnlyList<string> encoderPaths = encoderChoice is null
-                ? ModelDownloader.EnsureSideModelSetAsync(encoderFiles, onProgress: null, context.Cancel).GetAwaiter().GetResult()
-                : ModelDownloader.EnsureSideModelSetAsync(encoderChoice, onProgress: null, context.Cancel).GetAwaiter().GetResult().Paths;
-            Logs.Info($"[Flux2Recipe] Text encoder: {Path.GetFileName(encoderPaths[0])}"
-                + (encoderPaths.Count > 1 ? $" and {encoderPaths.Count - 1} more shard(s)." : "."));
+            // A side model with several builds loads the one in use; an install that holds only the older build keeps it.
+            SideModelSelection? encoderBuild = encoderChoice is null
+                ? null
+                : ModelDownloader.EnsureSideModelSetAsync(encoderChoice, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+            IReadOnlyList<string> encoderPaths = encoderBuild?.Paths
+                ?? ModelDownloader.EnsureSideModelSetAsync(encoderFiles, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+            Logs.Info($"[Flux2Recipe] Text encoder: {string.Join(" + ", encoderPaths.Select(Path.GetFileName))}"
+                + (encoderBuild is null ? "." : $", build {encoderBuild.Describe()}."));
             // A shard set folds its companions once over the whole: a weight and its scale may sit in different shards.
             CheckpointSource encoderSource = CheckpointSource.OpenShards(
                 encoderPaths, CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
@@ -278,7 +280,10 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                     context.Backend, encoder, transformer, vae.Decoder, vae.Encoder, vae.BnMean, vae.BnVar, config,
                     TextEncoderLayers(config), bnEps: 1e-4f);
                 Logs.Info($"[Flux2Recipe] Open Vision Banana ready ({DescribeConfig(config)}, {variant.Id}).");
-                return new Flux2EditRecipePipeline(editPipeline, qwenTokenizer!, variant.Id, encoder, loaders, checkpoint, loraStack);
+                return new Flux2EditRecipePipeline(editPipeline, qwenTokenizer!, variant.Id, encoder, loaders, checkpoint, loraStack)
+                {
+                    TextEncoderBuild = encoderBuild?.Describe(),
+                };
             }
 
             Flux2Pipeline pipeline = new Flux2Pipeline(
@@ -287,7 +292,11 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                 hiddenLayers: null,
                 bnEps: 1e-5f);
             Logs.Info($"[Flux2Recipe] Flux.2 ready ({DescribeConfig(config)}).");
-            return new Flux2RecipePipeline(pipeline, config, qwenTokenizer, mistralTokenizer, MistralDevSystemPrompt, encoder, loaders, checkpoint, loraStack);
+            return new Flux2RecipePipeline(
+                pipeline, config, qwenTokenizer, mistralTokenizer, MistralDevSystemPrompt, encoder, loaders, checkpoint, loraStack)
+            {
+                TextEncoderBuild = encoderBuild?.Describe(),
+            };
         }
         catch (Exception ex)
         {
@@ -311,8 +320,9 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     }
 
     /// <summary>The LlamaStyleEncoder preset and the side model for the variant, with the choice of builds when it has one.
-    /// Klein 4B: Qwen3-4B. Klein 9B and Open Vision Banana 9B: Qwen3-8B, in FP8 unless <c>numerics.flux2Qwen8bEncoder</c> names the
-    /// fp4-mixed build or that build alone is on disk. Iris-Z-small: the fp4-mixed Qwen3-8B. Dev and Iris-Z-big: Mistral-Small-3.</summary>
+    /// Klein 4B: Qwen3-4B. Klein 9B and Open Vision Banana 9B: Qwen3-8B, the build <see cref="SideModels.Qwen3_8B"/> has in use
+    /// (FP8 unless <c>numerics.flux2Qwen8bEncoder</c> names another, or only the fp4-mixed file is on disk). Iris-Z-small: the
+    /// fp4-mixed Qwen3-8B. Dev and Iris-Z-big: Mistral-Small-3.</summary>
     internal static (LlamaStyleEncoderConfig Encoder, SideModelSet Files, SideModelChoice? Choice) TextEncoderFor(
         Flux2Config config, ResolvedModelVariant variant)
     {
@@ -322,11 +332,22 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             // Iris-Z-small keeps the build it was wired with until its reference's encoder has been compared.
             4096 when Flux2Variants.IsIrisZ(variant) =>
                 (LlamaStyleEncoderConfig.Qwen3_8B, SideModelSet.Of(SideModels.Qwen3_8B_Fp4Mixed), null),
-            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B.Selected, SideModels.Qwen3_8B),
+            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B.Selected.Set, SideModels.Qwen3_8B),
             6144 => (LlamaStyleEncoderConfig.MistralSmall3, SideModelSet.Of(SideModels.MistralSmallFlux2), null),
             _ => throw new NotSupportedException(
                 $"Flux.2 {DescribeConfig(config)} (hidden={config.HiddenSize}) is not a recognized variant. Expected hidden ∈ {{3072, 4096, 6144}}."),
         };
+    }
+
+    /// <summary><paramref name="meta"/> with the text encoder build recorded under <c>text_encoder_build</c> when there is one to
+    /// record, so two results made with different builds can be told apart.</summary>
+    internal static Dictionary<string, string> WithTextEncoderBuild(string? build, Dictionary<string, string> meta)
+    {
+        if (build is not null)
+        {
+            meta["text_encoder_build"] = build;
+        }
+        return meta;
     }
 
     /// <summary>The sky ceiling each Iris-Z build was trained with (its <c>config.json</c>): Iris-Z-big keeps the top of

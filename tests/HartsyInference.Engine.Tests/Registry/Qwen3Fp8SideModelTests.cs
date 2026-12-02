@@ -1,9 +1,11 @@
+using System.Net;
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Engine.HuggingFace;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Variants;
@@ -13,8 +15,9 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Tests.Registry;
 
-/// <summary>The FP8 Qwen3-8B text encoder as a sharded side model: what the catalog and the FLUX.2 recipe name, which build an install
-/// ends up with, and a two-shard file in the release's layout loading as one checkpoint. The models root is a temp folder and side-model
+/// <summary>The Qwen3-8B text encoder builds of FLUX.2 Klein 9B and Open Vision Banana 9B as side models: what the catalog and the
+/// recipe name, which build an install ends up with and what it is told, and a two-shard file in the release's layout loading
+/// as one checkpoint. The models root is a temp folder and side-model
 /// fetching is off, so a test that would reach the network fails with the missing file instead.</summary>
 [Collection("ModelsRootKnob")]
 public sealed class Qwen3Fp8SideModelTests : IDisposable
@@ -41,13 +44,11 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
     }
 
     [Fact]
-    public void TheFp8SetIsTwoPinnedShardsAndTheirIndexInOneFolder()
+    public void TheFp8SetIsTwoShardsPinnedByCommitAndHashInOneFolder()
     {
         SideModelSet set = SideModels.Qwen3_8B_Fp8;
 
-        Assert.Equal(["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"],
-            set.Files.Select(file => file.RepoPath));
-        Assert.Equal(2, set.Weights.Count);
+        Assert.Equal(["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"], set.Files.Select(file => file.RepoPath));
         Assert.All(set.Files, file =>
         {
             Assert.Equal("nvidia/Qwen3-8B-FP8", file.Repo);
@@ -55,7 +56,66 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
             Assert.Matches("^[0-9a-f]{64}$", file.Sha256);
             Assert.Equal(Path.Combine(_root, "text_encoders", "Qwen3-8B-FP8", file.RepoPath), Path.GetFullPath(ModelDownloader.TargetPath(file)));
         });
-        Assert.Equal(SideModelSet.IndexRole, set.Files[2].Role);
+    }
+
+    /// <summary>The <c>fp8-l6bf16</c> build is the FP8 build's own two files with one more after them: three tensors cut out of
+    /// <c>Qwen/Qwen3-8B</c> at a pinned commit, saved in the same folder under a pinned hash.</summary>
+    [Fact]
+    public void TheLayerSixBuildIsTheFp8ShardsPlusThreePinnedBf16TensorsLoadedLast()
+    {
+        ModelAsset extra = SideModels.Qwen3_8B_Layer6MlpBf16;
+        ModelAsset[] files = [.. SideModels.Qwen3_8B_Fp8.Files, extra];
+
+        Assert.Equal(files, SideModels.Qwen3_8B_Fp8Layer6Bf16.Files);
+        Assert.Equal(("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218"), (extra.Repo, extra.Revision));
+        Assert.Equal(
+            ["model.layers.6.mlp.gate_proj.weight", "model.layers.6.mlp.up_proj.weight", "model.layers.6.mlp.down_proj.weight"], extra.Tensors);
+        Assert.Matches("^[0-9a-f]{64}$", extra.Sha256);
+        Assert.Equal(Path.Combine(_root, "text_encoders", "Qwen3-8B-FP8", "qwen3-8b-layer6-mlp-bf16.safetensors"),
+            Path.GetFullPath(ModelDownloader.TargetPath(extra)));
+    }
+
+    [Fact]
+    public void TheSettingListsExactlyTheBuildsAndBindsWhenTheModelLoads()
+    {
+        Knob<string?> setting = EngineKnobs.Flux2Qwen8bEncoder;
+
+        Assert.Equal(["fp8", "fp8-l6bf16", "fp4mixed"], SideModels.Qwen3_8B.Builds.Select(build => build.Value));
+        Assert.Equal(SideModels.Qwen3_8B.Builds.Select(build => build.Value), setting.Choices);
+        Assert.Equal("fp8", SideModels.Qwen3_8B.Default.Value);
+        Assert.Equal("fp4mixed", SideModels.Qwen3_8B.Legacy!.Value);
+        Assert.Equal(KnobScope.Construction, setting.Scope);
+    }
+
+    /// <summary>The encoder is chosen when a pipeline is built and built pipelines are cached without it in their key, so a
+    /// request that asked for another build would be served by whichever pipeline is cached. Such a request is refused instead.</summary>
+    [Fact]
+    public void ARequestCannotNameABuild()
+    {
+        RequestSettings request = new() { Set = new Dictionary<string, string> { ["numerics.flux2Qwen8bEncoder"] = "fp4mixed" } };
+
+        ArgumentException refusal = Assert.Throws<ArgumentException>(() => request.Resolve());
+
+        Assert.Contains("numerics.flux2Qwen8bEncoder", refusal.Message);
+        Assert.Contains("cannot be changed per request", refusal.Message);
+    }
+
+    /// <summary>A value that names no build is refused where it is set (the settings file, <c>--set</c>, a host), not at the first
+    /// load or listing that reads it.</summary>
+    [Fact]
+    public void AValueThatNamesNoBuildIsRefusedWhereItIsSet()
+    {
+        ArgumentException host = Assert.Throws<ArgumentException>(() => KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "bf16"));
+        bool accepted = KnobProfiles.Default.TrySet("numerics.flux2Qwen8bEncoder", "bf16", out _, out string? error);
+        InvalidOperationException file = Assert.Throws<InvalidOperationException>(() => KnobFile.Save("numerics.flux2Qwen8bEncoder", "bf16"));
+
+        Assert.Contains("takes one of 'fp8', 'fp8-l6bf16', 'fp4mixed', or no value; got 'bf16'", host.Message);
+        Assert.False(accepted);
+        Assert.Contains("got 'bf16'", error);
+        Assert.Contains("got 'bf16'", file.Message);
+        Assert.Null(SideModels.Qwen3_8B.Named);
+        // Case and surrounding space are not what is refused.
+        Assert.True(KnobProfiles.Default.TrySet("numerics.flux2Qwen8bEncoder", " FP8-L6BF16 ", out _, out _));
     }
 
     [Fact]
@@ -66,6 +126,7 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
 
         Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.Contains(file, ovb));
         Assert.DoesNotContain(SideModels.Qwen3_8B_Fp4Mixed, ovb);
+        Assert.DoesNotContain(SideModels.Qwen3_8B_Layer6MlpBf16, ovb);
         Assert.Contains(SideModels.Qwen3_8B_Fp4Mixed, iris);
         Assert.DoesNotContain(iris, asset => asset.Repo == "nvidia/Qwen3-8B-FP8");
     }
@@ -77,35 +138,42 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
 
         IReadOnlyList<ModelAsset> unset = ModelDownloader.MissingAssets(ovb);
         KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp4mixed");
-        IReadOnlyList<ModelAsset> optedIn = ModelDownloader.MissingAssets(ovb);
+        IReadOnlyList<ModelAsset> legacy = ModelDownloader.MissingAssets(ovb);
+        KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp8-l6bf16");
+        IReadOnlyList<ModelAsset> layerSix = ModelDownloader.MissingAssets(ovb);
         KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp8");
         IReadOnlyList<ModelAsset> named = ModelDownloader.MissingAssets(ovb);
 
         Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.Contains(file, unset));
         Assert.DoesNotContain(SideModels.Qwen3_8B_Fp4Mixed, unset);
-        Assert.Contains(SideModels.Qwen3_8B_Fp4Mixed, optedIn);
-        Assert.DoesNotContain(optedIn, asset => asset.Repo == "nvidia/Qwen3-8B-FP8");
+        Assert.Contains(SideModels.Qwen3_8B_Fp4Mixed, legacy);
+        Assert.DoesNotContain(legacy, asset => asset.Repo == "nvidia/Qwen3-8B-FP8");
         Assert.Equal(unset, named);
         // Everything else the entry needs is still listed, once.
-        Assert.Equal(unset.Count - SideModels.Qwen3_8B_Fp8.Files.Count + 1, optedIn.Count);
+        Assert.Equal(unset.Count - 1, legacy.Count);
+        Assert.Equal(unset.Count + 1, layerSix.Count);
+        Assert.All(SideModels.Qwen3_8B_Fp8Layer6Bf16.Files, file => Assert.Contains(file, layerSix));
     }
 
     [Theory]
     [InlineData("klein-9b")]
     [InlineData("open-vision-banana-9b")]
-    public void TheRecipeGivesTheNineBillionBuildsTheFp8EncoderUnlessTheSettingNamesTheOther(string variantId)
+    public void TheRecipeGivesTheNineBillionBuildsTheFp8EncoderUnlessTheSettingNamesAnother(string variantId)
     {
         ResolvedModelVariant variant = Resolved(variantId);
         Flux2Config config = Flux2Variants.ConfigFor(variant);
 
         (LlamaStyleEncoderConfig encoder, SideModelSet files, SideModelChoice? choice) = Flux2Recipe.TextEncoderFor(config, variant);
         KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "FP4Mixed");
-        SideModelSet optedIn = Flux2Recipe.TextEncoderFor(config, variant).Files;
+        SideModelSet legacy = Flux2Recipe.TextEncoderFor(config, variant).Files;
+        KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp8-l6bf16");
+        SideModelSet layerSix = Flux2Recipe.TextEncoderFor(config, variant).Files;
 
         Assert.Equal(4096, encoder.HiddenSize);
         Assert.Same(SideModels.Qwen3_8B, choice);
         Assert.Same(SideModels.Qwen3_8B_Fp8, files);
-        Assert.Equal([SideModels.Qwen3_8B_Fp4Mixed], optedIn.Files);
+        Assert.Equal([SideModels.Qwen3_8B_Fp4Mixed], legacy.Files);
+        Assert.Same(SideModels.Qwen3_8B_Fp8Layer6Bf16, layerSix);
     }
 
     [Theory]
@@ -123,19 +191,25 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         Assert.Equal(fileName, Assert.Single(files.Files).FileName);
     }
 
+    /// <summary>The stand-in: nothing is fetched, the load says which build it used and why in one warning, and that line names
+    /// both settings that end it.</summary>
     [Fact]
-    public async Task AnInstallHoldingOnlyTheFp4MixedFileKeepsUsingItAndFetchesNothing()
+    public async Task AnInstallHoldingOnlyTheFp4MixedFileKeepsUsingItAndSaysSoOnce()
     {
         string old = Place(SideModels.Qwen3_8B_Fp4Mixed);
         ResolvedModelVariant variant = Resolved("open-vision-banana-9b");
 
-        (SideModelSet used, IReadOnlyList<string> paths) =
-            await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
+        SideModelSelection used = await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
 
-        Assert.True(SideModels.Qwen3_8B.OptInStandsIn);
-        Assert.Same(SideModels.Qwen3_8B.OptIn, used);
-        Assert.Equal([old], paths);
-        Assert.Same(used, Flux2Recipe.TextEncoderFor(Flux2Variants.ConfigFor(variant), variant).Files);
+        Assert.Equal(("fp4mixed", SideModelPick.LegacyOnDisk), (used.Build.Value, used.Why));
+        Assert.Equal([old], used.Paths);
+        Assert.Equal("fp4mixed (on disk, default absent)", used.Describe());
+        Assert.Equal(
+            $"[SideModel] Qwen3-8B text encoder: build 'fp4mixed' ({old}). It is on disk and the default build 'fp8' is not, so it is "
+            + "used and nothing is fetched. Its NVFP4 projections are less precise than FP8 ones, and the prompt features move with them. "
+            + "numerics.flux2Qwen8bEncoder=fp8 fetches and uses the default; numerics.flux2Qwen8bEncoder=fp4mixed keeps this build and "
+            + "ends this warning.", used.Notice);
+        Assert.Same(used.Build.Set, Flux2Recipe.TextEncoderFor(Flux2Variants.ConfigFor(variant), variant).Files);
         Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.False(File.Exists(ModelDownloader.TargetPath(file))));
     }
 
@@ -151,23 +225,12 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp8");
         IReadOnlyList<ModelAsset> named = ModelDownloader.MissingAssets(ovb);
 
-        Assert.DoesNotContain(unset, asset => asset.Role == "text encoder" || asset.Repo == "nvidia/Qwen3-8B-FP8");
+        Assert.DoesNotContain(unset, asset => asset.Role == "text encoder");
         Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.Contains(file, named));
     }
 
-    /// <summary>The set's smallest file (the 82 KB shard index) fetched through the downloader: the pinned commit resolves and the
-    /// bytes match the pinned SHA-256. Network=Real: excluded from the CPU lane; run with <c>--filter "Network=Real"</c>.</summary>
-    [Fact]
-    [Trait("Network", "Real")]
-    public async Task TheShardIndexDownloadsAtThePinnedCommitAndMatchesItsHash()
-    {
-        ModelAsset index = SideModels.Qwen3_8B_Fp8.Files.Single(file => file.Role == SideModelSet.IndexRole);
-
-        string path = await ModelDownloader.EnsureSideModelAsync(index, downloadIfMissing: true, onProgress: null, CancellationToken.None);
-
-        Assert.Equal(index.Sha256, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant());
-    }
-
+    /// <summary>The two shards are the whole FP8 build: placed by hand with no index beside them, they are the build in use.
+    /// Once they are there the older file is no longer used, and the load's one line says so.</summary>
     [Fact]
     public async Task ANewInstallAndAnInstallHoldingBothGetTheFp8Build()
     {
@@ -178,11 +241,13 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
 
         Place(SideModels.Qwen3_8B_Fp4Mixed);
         string[] shards = [.. SideModels.Qwen3_8B_Fp8.Files.Select(Place)];
-        (SideModelSet used, IReadOnlyList<string> paths) =
-            await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
+        SideModelSelection used = await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
 
-        Assert.Same(SideModels.Qwen3_8B_Fp8, used);
-        Assert.Equal(shards[..2], paths);
+        Assert.Equal(("fp8", SideModelPick.Default), (used.Build.Value, used.Why));
+        Assert.Equal(shards, used.Paths);
+        Assert.Equal("fp8 (default)", used.Describe());
+        Assert.Equal("[SideModel] Qwen3-8B text encoder: build 'fp8', the default (numerics.flux2Qwen8bEncoder is unset). "
+            + "The older build 'fp4mixed' on disk is not used.", used.Notice);
     }
 
     [Fact]
@@ -199,21 +264,98 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         // fp4mixed named with both present: the fp4-mixed file is used.
         foreach (ModelAsset file in SideModels.Qwen3_8B_Fp8.Files) Place(file);
         KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp4mixed");
-        (SideModelSet used, IReadOnlyList<string> paths) =
-            await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
-        Assert.Same(SideModels.Qwen3_8B.OptIn, used);
-        Assert.Equal([old], paths);
+        SideModelSelection used = await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
+        Assert.Equal(("fp4mixed", SideModelPick.Named), (used.Build.Value, used.Why));
+        Assert.Equal([old], used.Paths);
+        Assert.Equal("[SideModel] Qwen3-8B text encoder: build 'fp4mixed', named by numerics.flux2Qwen8bEncoder.", used.Notice);
     }
 
     [Fact]
-    public void AValueThatNamesNoBuildIsRefused()
+    public async Task NamingTheLayerSixBuildOffersItsFilesAndLoadsThemInOrder()
     {
-        KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "bf16");
+        CatalogEntry ovb = ModelCatalog.Find("open-vision-banana-9b")!;
+        KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, "fp8-l6bf16");
 
-        ArgumentException refusal = Assert.Throws<ArgumentException>(() => SideModels.Qwen3_8B.Named);
+        // Nothing on disk: all three files are offered. With the FP8 build already there, only the three tensors are.
+        IReadOnlyList<ModelAsset> fresh = ModelDownloader.MissingAssets(ovb);
+        string[] shards = [.. SideModels.Qwen3_8B_Fp8.Files.Select(Place)];
+        IReadOnlyList<ModelAsset> afterFp8 = ModelDownloader.MissingAssets(ovb);
+        Assert.All(SideModels.Qwen3_8B_Fp8Layer6Bf16.Files, file => Assert.Contains(file, fresh));
+        Assert.Equal([SideModels.Qwen3_8B_Layer6MlpBf16], afterFp8.Where(asset => asset.TargetSubdir == "text_encoders"));
 
-        Assert.Contains("numerics.flux2Qwen8bEncoder='bf16'", refusal.Message);
-        Assert.Contains("'fp8' or 'fp4mixed'", refusal.Message);
+        string extra = Place(SideModels.Qwen3_8B_Layer6MlpBf16);
+        SideModelSelection used = await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
+
+        Assert.Equal(("fp8-l6bf16", SideModelPick.Named), (used.Build.Value, used.Why));
+        Assert.Equal([shards[0], shards[1], extra], used.Paths);
+        // Unset, the same disk is the plain FP8 build: the extra file is not picked up by its presence.
+        KnobStore.Clear(EngineKnobs.Flux2Qwen8bEncoder);
+        Assert.Same(SideModels.Qwen3_8B_Fp8, SideModels.Qwen3_8B.Selected.Set);
+    }
+
+    /// <summary>A result records the build it was made with and why, so two outputs from different encoders can be told apart;
+    /// a variant whose encoder has one build records nothing.</summary>
+    [Fact]
+    public void AResultRecordsTheEncoderBuildItWasMadeWith()
+    {
+        Dictionary<string, string> recorded = Flux2Recipe.WithTextEncoderBuild("fp8-l6bf16 (named)", new() { ["arch"] = "flux2" });
+        Dictionary<string, string> single = Flux2Recipe.WithTextEncoderBuild(null, new() { ["arch"] = "flux2" });
+
+        Assert.Equal("fp8-l6bf16 (named)", recorded["text_encoder_build"]);
+        Assert.DoesNotContain("text_encoder_build", single.Keys);
+    }
+
+    /// <summary>The shard download with a stand-in for Hugging Face: each file is asked for at the set's pinned commit, lands
+    /// under its own name, and a shard whose bytes miss its hash is discarded while the one before it stays.</summary>
+    [Fact]
+    public async Task EachShardIsFetchedAtThePinnedCommitAndCheckedAgainstItsOwnHash()
+    {
+        byte[] first = [1, 2, 3, 4], second = [5, 6, 7];
+        SideModelSet set = SideModelSet.Sharded("acme/encoder-fp8", "0123abc", "text_encoders", "Acme-FP8", "text encoder",
+            ("model-00001-of-00002.safetensors", Sha(first)), ("model-00002-of-00002.safetensors", Sha(second)));
+        StandInHub hub = new(new Dictionary<string, byte[]>
+        {
+            ["https://huggingface.co/acme/encoder-fp8/resolve/0123abc/model-00001-of-00002.safetensors"] = first,
+            ["https://huggingface.co/acme/encoder-fp8/resolve/0123abc/model-00002-of-00002.safetensors"] = second,
+        });
+        using HuggingFaceClient client = new(null, new HttpClient(hub));
+
+        IReadOnlyList<string> paths = await ModelDownloader.EnsureSideModelSetAsync(client, set, allowDownload: true, null, CancellationToken.None);
+
+        Assert.Equal(2, hub.Requests.Count);
+        Assert.Equal(first, File.ReadAllBytes(paths[0]));
+        Assert.Equal(second, File.ReadAllBytes(paths[1]));
+        Assert.Equal(Path.Combine(_root, "text_encoders", "Acme-FP8", "model-00002-of-00002.safetensors"), Path.GetFullPath(paths[1]));
+
+        // A second set whose second shard is pinned to other bytes: the first shard lands, the second is refused and leaves nothing.
+        SideModelSet corrupt = SideModelSet.Sharded("acme/encoder-fp8", "0123abc", "text_encoders", "Acme-FP8-bad", "text encoder",
+            ("model-00001-of-00002.safetensors", Sha(first)), ("model-00002-of-00002.safetensors", Sha([9, 9, 9])));
+        InvalidOperationException mismatch = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ModelDownloader.EnsureSideModelSetAsync(client, corrupt, allowDownload: true, null, CancellationToken.None));
+        Assert.Contains("SHA-256 mismatch", mismatch.Message);
+        Assert.Contains("model-00002-of-00002.safetensors", mismatch.Message);
+        Assert.True(File.Exists(ModelDownloader.TargetPath(corrupt.Files[0])));
+        Assert.False(File.Exists(ModelDownloader.TargetPath(corrupt.Files[1])));
+        Assert.False(File.Exists(ModelDownloader.TargetPath(corrupt.Files[1]) + ".tmp"));
+    }
+
+    /// <summary>The real FP8 set against the stand-in: both requests carry NVIDIA's pinned commit, and bytes that are not the
+    /// pinned shard are refused.</summary>
+    [Fact]
+    public async Task TheFp8SetAsksForNvidiasPinnedCommitAndRefusesOtherBytes()
+    {
+        StandInHub hub = new(new Dictionary<string, byte[]>
+        {
+            ["https://huggingface.co/nvidia/Qwen3-8B-FP8/resolve/2cebc4c89e25abc17668c81b01dceaf3d8b914d5/model-00001-of-00002.safetensors"] = [0],
+        });
+        using HuggingFaceClient client = new(null, new HttpClient(hub));
+
+        InvalidOperationException mismatch = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ModelDownloader.EnsureSideModelSetAsync(client, SideModels.Qwen3_8B_Fp8, allowDownload: true, null, CancellationToken.None));
+
+        Assert.Contains("expected 03c026459da42bd970a6c4de97a14eb11f1d43919385d3e6fed4f184d4fc01af", mismatch.Message);
+        Assert.Single(hub.Requests);
+        Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.False(File.Exists(ModelDownloader.TargetPath(file))));
     }
 
     /// <summary>A tiny Qwen3 in the release's layout, split so that a projection and its <c>weight_scale</c> sit in different shards.
@@ -226,12 +368,11 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         LlamaStyleEncoderConfig config = TinyQwen3;
         Dictionary<string, Tensor> dense = TinyWeights(config, seed: 21);
         SideModelSet set = SideModelSet.Sharded("test/tiny-qwen3-fp8", "0123abc", "text_encoders", "Tiny-Qwen3-FP8", "text encoder",
-            ("model.safetensors.index.json", new string('0', 64)),
             ("model-00001-of-00002.safetensors", new string('1', 64)), ("model-00002-of-00002.safetensors", new string('2', 64)));
         Dictionary<string, float> scales = WriteModelOptShards(set, dense);
 
         IReadOnlyList<string> paths = await ModelDownloader.EnsureSideModelSetAsync(set, onProgress: null, CancellationToken.None);
-        Assert.Equal(set.Weights.Select(ModelDownloader.TargetPath), paths);
+        Assert.Equal(set.Files.Select(ModelDownloader.TargetPath), paths);
 
         using CheckpointSource source = CheckpointSource.OpenShards(paths);
         using LlamaStyleEncoder encoder = new(config);
@@ -259,6 +400,76 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         using Tensor got = encoder.EncodeMultiLayer(backend, [ids], taps);
         using Tensor want = reference.EncodeMultiLayer(backend, [ids], taps);
 
+        Assert.InRange(RelativeDifference(got, want), 0.0, 1e-5);
+    }
+
+    /// <summary>The same tiny file with a third weight file loaded over it, as <c>fp8-l6bf16</c> is built: layer 0's three MLP
+    /// projections in bf16. Those three reach the encoder in bf16 (the FP8 ones and their scales are gone), every other projection
+    /// stays FP8, and the features are those of the bf16 values there and the decoded FP8 weights everywhere else.</summary>
+    [Fact]
+    public async Task AWeightFileLoadedAfterTheShardsReplacesTheTensorsItNames()
+    {
+        LlamaStyleEncoderConfig config = TinyQwen3;
+        Dictionary<string, Tensor> dense = TinyWeights(config, seed: 22);
+        SideModelSet shards = SideModelSet.Sharded("test/tiny-qwen3-fp8", "0123abc", "text_encoders", "Tiny-Qwen3-L0", "text encoder",
+            ("model-00001-of-00002.safetensors", new string('1', 64)), ("model-00002-of-00002.safetensors", new string('2', 64)));
+        string[] replaced = [.. new[] { "gate", "up", "down" }.Select(name => $"model.layers.0.mlp.{name}_proj.weight")];
+        ModelAsset extra = new()
+        {
+            Repo = "test/tiny-qwen3", RepoPath = "model-00001-of-00005.safetensors", Revision = "0123abc", Tensors = replaced,
+            TargetSubdir = "text_encoders", TargetName = "Tiny-Qwen3-L0/layer0-mlp-bf16.safetensors", Role = "text encoder",
+            Sha256 = new string('3', 64),
+        };
+        SideModelSet set = shards.WithOverride(extra);
+        Dictionary<string, float> scales = WriteModelOptShards(shards, dense);
+        Dictionary<string, Tensor> bf16 = new(StringComparer.Ordinal);
+        foreach (string key in replaced)
+        {
+            Tensor narrow = dense[key].CastTo(DType.BF16);
+            _owned.Add(narrow);
+            bf16[key] = narrow;
+        }
+        SafeTensorsWriter.Save(ModelDownloader.TargetPath(extra), bf16);
+
+        IReadOnlyList<string> paths = await ModelDownloader.EnsureSideModelSetAsync(set, onProgress: null, CancellationToken.None);
+        Assert.Equal(3, paths.Count);
+        Assert.Equal(ModelDownloader.TargetPath(extra), paths[2]);
+
+        using CheckpointSource source = CheckpointSource.OpenShards(paths);
+        using LlamaStyleEncoder encoder = new(config);
+        encoder.LoadWeights(new Dictionary<string, Tensor>(source.Weights, StringComparer.Ordinal));
+
+        Assert.All(replaced, key => Assert.Equal(DType.BF16, source.Weights[key].DType));
+        Assert.Equal(config.NumLayers * 7 - 3, encoder.EnumerateWeights().Count(weight => weight.DType.IsFp8));
+        Assert.DoesNotContain(source.Weights.Keys, key => key.EndsWith(".weight_scale", StringComparison.Ordinal));
+
+        Dictionary<string, Tensor> expected = new(dense, StringComparer.Ordinal);
+        foreach (string key in scales.Keys)
+        {
+            Tensor wide = source.Weights[key].CastTo(DType.F32);
+            _owned.Add(wide);
+            expected[key] = wide;
+        }
+        using LlamaStyleEncoder reference = new(config);
+        reference.LoadWeights(expected);
+
+        using CpuBackend backend = new();
+        int[] ids = [3, 17, 5, 29, 11, 2];
+        int[] taps = [1, config.NumLayers];
+        using Tensor got = encoder.EncodeMultiLayer(backend, [ids], taps);
+        using Tensor want = reference.EncodeMultiLayer(backend, [ids], taps);
+        Assert.InRange(RelativeDifference(got, want), 0.0, 1e-5);
+
+        // The control: without the third file the same encode differs, so the replacement is what was measured.
+        using CheckpointSource plain = CheckpointSource.OpenShards(paths.Take(2).ToArray());
+        using LlamaStyleEncoder unreplaced = new(config);
+        unreplaced.LoadWeights(new Dictionary<string, Tensor>(plain.Weights, StringComparer.Ordinal));
+        using Tensor other = unreplaced.EncodeMultiLayer(backend, [ids], taps);
+        Assert.True(RelativeDifference(other, want) > 1e-3);
+    }
+
+    private static double RelativeDifference(Tensor got, Tensor want)
+    {
         ReadOnlySpan<float> g = got.AsReadOnlySpan<float>(), w = want.AsReadOnlySpan<float>();
         double difference = 0, norm = 0;
         for (int i = 0; i < w.Length; i++)
@@ -267,7 +478,7 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
             norm += (double)w[i] * w[i];
         }
         Assert.True(norm > 0);
-        Assert.InRange(Math.Sqrt(difference / norm), 0.0, 1e-5);
+        return Math.Sqrt(difference / norm);
     }
 
     private static LlamaStyleEncoderConfig TinyQwen3 => new()
@@ -363,10 +574,24 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(paths[0])!);
         SafeTensorsWriter.Save(paths[0], first);
         SafeTensorsWriter.Save(paths[1], second);
-        IEnumerable<string> entries = first.Keys.Select(key => $"\"{key}\":\"{Path.GetFileName(paths[0])}\"")
-            .Concat(second.Keys.Select(key => $"\"{key}\":\"{Path.GetFileName(paths[1])}\""));
-        File.WriteAllText(paths[2], "{\"weight_map\":{" + string.Join(",", entries) + "}}");
         return scales;
+    }
+
+    private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    /// <summary>Hugging Face as a table of URL to bytes; any other URL is a 404. Remembers what was asked.</summary>
+    private sealed class StandInHub(IReadOnlyDictionary<string, byte[]> files) : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            Requests.Add(url);
+            return Task.FromResult(files.TryGetValue(url, out byte[]? body)
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) }
+                : new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("not found: " + url) });
+        }
     }
 
     private Tensor Scalar(float value)

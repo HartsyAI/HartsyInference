@@ -322,8 +322,9 @@ no bug, any more than one bad seed was proof there was one.
     belongs to the weight: `weight * weight_scale` is 2.67e-2 relative RMS from `Qwen/Qwen3-8B` bf16 on every
     projection class, where the raw values are 2e2 to 3e3 off and `* input_scale` 0.5 to 14. The engine keeps
     activations in float, so the other three are for a runtime that quantizes activations: `TextEncoderQuantNormalizer`
-    drops `k_scale` / `v_scale`, and `input_scale` lands in `Fp8InputScaleFactor`, which only the native fp8 GEMM reads
-    and a text encoder's weights never reach (the entry above).
+    drops `k_scale` / `v_scale`, and `input_scale` lands in `Fp8InputScaleFactor`. Its readers are the native fp8 GEMMs
+    (CUDA, Vulkan) and MiniMax-H3's modulate-to-fp8 step for a DiT weight; a text encoder's weights reach neither (the
+    entry above).
   - `Qwen/Qwen3-8B-FP8` (128x128 blocks): the only scale is `weight_scale_inv`, shape `[rows/128, cols/128]`. Nothing
     folds it, so the E4M3 values would run as the weight. `TextEncoderQuantNormalizer` refuses an fp8 weight that
     still has a scale-named companion after the fold, naming the companion. The refusal covers text encoders only: a

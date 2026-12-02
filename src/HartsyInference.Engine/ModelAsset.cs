@@ -16,6 +16,12 @@ public sealed record ModelAsset
     /// Null fetches the default branch.</summary>
     public string? Revision { get; init; }
 
+    /// <summary>Names of the only tensors to fetch from the safetensors file at <see cref="RepoPath"/>, by HTTP byte range, when a
+    /// model needs a few tensors of a multi-gigabyte file. The saved file is a safetensors file holding them in this order
+    /// (<see cref="HuggingFace.SafeTensorsSubset"/> fixes its layout), <see cref="Sha256"/> is that file's hash, and it,
+    /// <see cref="Revision"/> and <see cref="TargetName"/> are required. Empty fetches the whole file.</summary>
+    public IReadOnlyList<string> Tensors { get; init; } = [];
+
     /// <summary>Destination folder relative to the models root, e.g. "Stable-Diffusion/Krea2" or "VAE/QwenImage".</summary>
     public required string TargetSubdir { get; init; }
 

@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
+using HartsyInference.ModelAssets.Nvfp4;
 using HartsyInference.ModelAssets.TextEncoders;
 using Xunit;
 
@@ -33,6 +34,8 @@ public sealed class TextEncoderQuantNormalizerCompanionTests : IDisposable
         Tensor weight = normalized[Query + ".weight"];
         Assert.Equal(DType.F8E4M3, weight.DType);
         Assert.Equal(scale, weight.Fp8ScaleFactor);
+        // The activation scale is read onto the weight. Nothing an encoder runs uses it: its weights stay off the native fp8 GEMM.
+        Assert.Equal(11f, weight.Fp8InputScaleFactor);
         Assert.DoesNotContain(Query + ".weight_scale", normalized.Keys);
         Assert.DoesNotContain(Query + ".input_scale", normalized.Keys);
         using Tensor decoded = weight.CastTo(DType.F32);
@@ -103,6 +106,55 @@ public sealed class TextEncoderQuantNormalizerCompanionTests : IDisposable
 
         Assert.Equal(2, normalized.Count);
         Assert.Same(file[Query + ".layer_scale"], normalized[Query + ".layer_scale"]);
+    }
+
+    /// <summary>ComfyUI's <c>fp8_scaled</c> layout, which encoders ship in today (<c>umt5_xxl_fp8_e4m3fn_scaled</c>,
+    /// <c>qwen_2.5_vl_7b_fp8_scaled</c>): <c>scale_weight</c>, <c>scale_input</c> and the <c>scaled_fp8</c> marker all fold or drop,
+    /// so nothing is left to refuse.</summary>
+    [Fact]
+    public void ComfysFp8ScaledLayoutStillLoads()
+    {
+        Dictionary<string, Tensor> file = new(StringComparer.Ordinal);
+        AddModelOptLinear(file, Query, rows: 8, cols: 16, seed: 6);
+        float scale = Scalar(file[Query + ".weight_scale"]);
+        file[Query + ".scale_weight"] = Filled(new TensorShape(1), scale);
+        file[Query + ".scale_input"] = Filled(new TensorShape(1), 3f);
+        file["scaled_fp8"] = Filled(new TensorShape(1), 0f);
+        file.Remove(Query + ".weight_scale");
+        file.Remove(Query + ".input_scale");
+
+        Dictionary<string, Tensor> normalized = TextEncoderQuantNormalizer.Normalize(file);
+
+        Assert.Equal([Query + ".weight"], normalized.Keys);
+        Assert.Equal(scale, normalized[Query + ".weight"].Fp8ScaleFactor);
+        Assert.Equal(3f, normalized[Query + ".weight"].Fp8InputScaleFactor);
+    }
+
+    /// <summary>A ComfyUI NVFP4 group as the FLUX.2 recipe opens it off Blackwell: unpacked to fp8 by the shared fold before the
+    /// encoder's own pass. The fold consumes both of its scales, so the fp8 weight that results has no companion left and loads.</summary>
+    [Fact]
+    public void AComfyNvfp4GroupUnpackedToFp8StillLoads()
+    {
+        const int rows = 128, cols = 64;
+        Random random = new(8);
+        float[] source = new float[rows * cols];
+        for (int i = 0; i < source.Length; i++) source[i] = (float)(random.NextDouble() * 2 - 1) * 0.3f;
+        Dictionary<string, Tensor> file = new(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, Tensor> entry in Nvfp4Codec.QuantizeToComfyCompanions(Query + ".weight", source, rows, cols))
+        {
+            file[entry.Key] = entry.Value;
+            _owned.Add(entry.Value);
+        }
+        Assert.Equal([Query + ".weight", Query + ".weight_scale", Query + ".weight_scale_2"], file.Keys.Order(StringComparer.Ordinal));
+
+        Dictionary<string, Tensor> opened = CheckpointConvertUtils.ApplyFp8ScaledDequant(file, nvfp4ToFp8: true);
+        _owned.AddRange(opened.Values.Except(_owned));
+        Dictionary<string, Tensor> normalized = TextEncoderQuantNormalizer.Normalize(opened);
+
+        Tensor weight = Assert.Single(normalized).Value;
+        Assert.Equal(DType.F8E4M3, weight.DType);
+        using Tensor decoded = weight.CastTo(DType.F32);
+        Assert.InRange(RelativeRms(decoded.AsReadOnlySpan<float>(), source), 0.0, 0.2);
     }
 
     /// <summary>One Linear as ModelOpt writes it: an E4M3 <c>weight</c>, its scalar <c>weight_scale</c> (absmax / 448) and a scalar

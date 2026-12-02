@@ -22,8 +22,13 @@ public static class KnobStore
     /// <summary>Sets an explicit value. Beats the settings file; beaten by a scoped profile.</summary>
     /// <remarks>Loads the settings file first if nothing has yet. Otherwise a Set made before the first read would be
     /// overwritten by that read's load of the file, and a host had to remember to read a knob before setting one.</remarks>
+    /// <exception cref="ArgumentException">The setting lists its values and <paramref name="value"/> is not one of them.</exception>
     public static void Set<T>(Knob<T> knob, T value)
     {
+        if (KnobRegistry.Rejection(knob, value) is { } rejection)
+        {
+            throw new ArgumentException(rejection, nameof(value));
+        }
         KnobFile.EnsureLoaded();
         _overrides[knob.Id] = (value, "host");
     }
