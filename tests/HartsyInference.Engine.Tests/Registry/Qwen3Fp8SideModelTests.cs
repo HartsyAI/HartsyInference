@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -212,6 +213,38 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
             + "ends this warning.", used.Notice);
         Assert.Same(used.Build.Set, Flux2Recipe.TextEncoderFor(Flux2Variants.ConfigFor(variant), variant).Files);
         Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.False(File.Exists(ModelDownloader.TargetPath(file))));
+    }
+
+    /// <summary>One load writes one line about the build: a single warning for a stand-in, a single information line for the
+    /// default, each the text the load returns. The log sink is process-wide; this collection runs apart from every other, so
+    /// installing one here cannot take lines from another test.</summary>
+    [Fact]
+    public async Task EachLoadLogsItsBuildOnce()
+    {
+        List<(LogLevel Level, string Message)> lines = [];
+        Logs.SetLogger((level, message) =>
+        {
+            if (message.StartsWith("[SideModel]", StringComparison.Ordinal))
+            {
+                lock (lines) lines.Add((level, message));
+            }
+        });
+        try
+        {
+            Place(SideModels.Qwen3_8B_Fp4Mixed);
+            SideModelSelection standIn = await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
+            Assert.Equal([(LogLevel.Warning, standIn.Notice)], lines);
+
+            lines.Clear();
+            foreach (ModelAsset file in SideModels.Qwen3_8B_Fp8.Files) Place(file);
+            SideModelSelection byDefault = await ModelDownloader.EnsureSideModelSetAsync(SideModels.Qwen3_8B, onProgress: null, CancellationToken.None);
+            Assert.Equal([(LogLevel.Info, byDefault.Notice)], lines);
+            Assert.Contains("The older build 'fp4mixed' on disk is not used.", byDefault.Notice);
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
     }
 
     /// <summary>What is offered for download is the build the load uses: an install with only the fp4-mixed file is offered no
