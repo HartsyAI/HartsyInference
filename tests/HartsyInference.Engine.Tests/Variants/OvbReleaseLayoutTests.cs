@@ -356,6 +356,21 @@ public sealed class OvbReleaseLayoutTests : IDisposable
     }
 
     [Fact]
+    public void ResolveSeesAManifestAddedUnderADirectoryCheckpoint()
+    {
+        string shard = Layout("Dir/checkpoint-87500-95000-w25/transformer", 3072, 2, manifest: null);
+        string checkpoint = Path.Combine(_root, "Dir", "checkpoint-87500-95000-w25");
+        string manifest = Path.Combine(Path.GetDirectoryName(shard)!, CheckpointProbe.MergeManifestFileName);
+        ModelVariantEvidence evidence = new(checkpoint, []);
+
+        Assert.Equal("klein-4b", ModelVariantResolver.Resolve(Flux2Variants.Catalog, evidence).Id);
+        File.WriteAllText(manifest, ReleaseManifest4B);
+        Assert.Equal(Flux2Variants.OpenVisionBanana4B.Id, ModelVariantResolver.Resolve(Flux2Variants.Catalog, evidence).Id);
+        File.Delete(manifest);
+        Assert.Equal("klein-4b", ModelVariantResolver.Resolve(Flux2Variants.Catalog, evidence).Id);
+    }
+
+    [Fact]
     public void TheProbeReadsTheManifestBesideAFileAndUnderADirectory()
     {
         string shard = Layout(Release4BFolder, 3072, 2, ReleaseManifest4B);
@@ -368,23 +383,56 @@ public sealed class OvbReleaseLayoutTests : IDisposable
 
     // ── Vision routing ──
 
+    /// <summary>The spec <c>hartsy vision --model-path ...</c> builds: <c>-m</c> keeps its default (<c>clip</c>, a catalog entry) and
+    /// the modality is Vision, as in <c>VisionCommand</c> and the API's vision endpoints.</summary>
+    private static global::HartsyInference.Engine.Dispatch.ModelSpec VisionSpec(string path) =>
+        global::HartsyInference.Engine.Registry.ModelResolver.Resolve("clip", path, Modality.Vision);
+
     [Fact]
-    public void AReleaseFolderGivenByPathIsRoutedToThePerceptionTasks()
+    public void AReleaseFolderGivenToHartsyVisionByPathRunsThePerceptionTasks()
     {
         string release = Layout(Release4BFolder, 3072, 2, ReleaseManifest4B, detectable: true);
+        global::HartsyInference.Engine.Dispatch.ModelSpec spec = VisionSpec(release);
+
+        Assert.Equal(Modality.Vision, spec.Modality);
+        Assert.Equal("clip", spec.Catalog?.Id);
+        Assert.True(global::HartsyInference.Engine.Features.OvbPerception.Handles(spec));
+        // It generates as the release's catalog entry, with its weights.
+        global::HartsyInference.Engine.Dispatch.ModelSpec image = global::HartsyInference.Engine.Features.OvbPerception.ImageSpecFor(spec);
+        Assert.Equal(Modality.Image, image.Modality);
+        Assert.Equal("open-vision-banana-4b", image.Catalog?.Id);
+        Assert.Equal(spec.LocalPath, image.LocalPath);
+    }
+
+    [Fact]
+    public void APlainKleinGivenByPathIsNotOvbAndTheCatalogEntryStillIs()
+    {
         string klein = Layout("Klein/plain/transformer", 3072, 2, manifest: null, detectable: true);
 
-        Assert.True(global::HartsyInference.Engine.Features.OvbPerception.Handles(PathSpec(release)));
-        Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(PathSpec(klein)));
+        Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(klein)));
         Assert.True(global::HartsyInference.Engine.Features.OvbPerception.Handles(new global::HartsyInference.Engine.Dispatch.ModelSpec
         {
             Requested = "open-vision-banana-4b",
-            Modality = Modality.Image,
+            Modality = Modality.Vision,
             Catalog = global::HartsyInference.Engine.Registry.ModelCatalog.Find("open-vision-banana-4b"),
         }));
     }
 
-    private static global::HartsyInference.Engine.Dispatch.ModelSpec PathSpec(string path) => new() { Requested = path, Modality = Modality.Image, LocalPath = path };
+    [Fact]
+    public void AnotherAnnotatorGivenByPathStillRoutesAsBefore()
+    {
+        // A .pth annotator (the architecture sniff would refuse it) and a plain safetensors file that is no diffusion model.
+        string dir = Path.Combine(_root, "annotators");
+        Directory.CreateDirectory(dir);
+        string pth = Path.Combine(dir, "dpt_hybrid-midas-501f0c75.pt");
+        File.WriteAllBytes(pth, [0x80, 0x02, 0x7D, 0x71, 0x00, 0x2E]);
+        string safetensors = Path.Combine(dir, "depth_anything_v2_vits.safetensors");
+        WriteSafetensors(safetensors, [("pretrained.patch_embed.proj.weight", [384, 3, 14, 14])]);
+
+        Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(pth)));
+        Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(safetensors)));
+        Assert.False(global::HartsyInference.Engine.Features.OvbPerception.Handles(VisionSpec(Path.Combine(dir, "missing.safetensors"))));
+    }
 
     private static ResolvedModelVariant Resolve(string shard) =>
         ModelVariantResolver.Classify(Flux2Variants.Catalog, CheckpointProbe.Read(shard), []);

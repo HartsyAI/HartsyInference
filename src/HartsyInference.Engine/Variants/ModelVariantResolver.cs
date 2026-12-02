@@ -214,28 +214,35 @@ public static class ModelVariantResolver
     {
         string path = evidence.CheckpointPath ?? "";
         string state = "";
+        // Only a catalog that reads merge manifests (a variant with ManifestFormats) pays for looking at them, so every other
+        // family's key, cache hits included, stays the file's own state.
+        bool readsManifests = catalog.Variants.Any(variant => variant.ManifestFormats.Count > 0);
         if (File.Exists(path))
         {
             FileInfo info = new FileInfo(path);
             string? folder = Path.GetDirectoryName(Path.GetFullPath(path));
             state = $"{info.Length}@{info.LastWriteTimeUtc.Ticks}";
             // The merge manifest beside the file can name its build, so adding, removing or editing it is a new answer.
-            state += folder is null ? "|no-manifest" : "|" + FileState(Path.Combine(folder, CheckpointProbe.MergeManifestFileName));
+            if (readsManifests)
+                state += folder is null ? "|no-manifest" : "|" + FileState(Path.Combine(folder, CheckpointProbe.MergeManifestFileName));
         }
         else if (Directory.Exists(path))
         {
             state = $"dir@{Directory.GetLastWriteTimeUtc(path).Ticks}";
-            try
+            if (readsManifests)
             {
-                foreach (string manifest in Directory.EnumerateFiles(path, CheckpointProbe.MergeManifestFileName, SearchOption.AllDirectories)
-                    .Order(StringComparer.Ordinal))
+                try
                 {
-                    state += $"|{manifest}={FileState(manifest)}";
+                    foreach (string manifest in Directory.EnumerateFiles(path, CheckpointProbe.MergeManifestFileName, SearchOption.AllDirectories)
+                        .Order(StringComparer.Ordinal))
+                    {
+                        state += $"|{manifest}={FileState(manifest)}";
+                    }
                 }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                state += "|manifests-unreadable";
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    state += "|manifests-unreadable";
+                }
             }
         }
         return $"{catalog.FamilyId}|{path}|{state}|{string.Join("|", evidence.Hints)}";
