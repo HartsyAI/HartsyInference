@@ -34,6 +34,19 @@ backend and model.
 element-wise `<1e-7`; GroupNorm/LayerNorm `<1e-6`; Linear/Conv GEMM `<1e-5`; full attention block
 `<1e-4`; full UNet/DiT pass `<1e-3`.
 
+**The timestep sinusoid is off the FP32 floor by itself, and a float64 reference does not show it.** Its phases
+reach hundreds of radians (timestep × frequency), where one float32 ulp is 6e-5 rad, so one frequency that rounds
+an ulp apart moves its `(cos, sin)` pair by 6e-5. Float32 `exp` is not the same in every library: at 256 channels
+`MathF.Exp` is correctly rounded on all 128 frequencies (Windows), torch's CPU `exp` on 122, numpy's on 75. That
+alone puts `DiTUtils.SinusoidalTimestepEmbedding` 5e-6 relative RMS from diffusers and the velocity of a tiny DiT
+about 1e-5 from it. diffusers builds the sinusoid in float32 even in a `.double()` model
+(`get_timestep_embedding`: float32 `arange`, `timesteps.float()`), so its float64 run carries the same table and
+the gap looks like an engine error against both. Neither table is the more accurate one (each is 5e-6 to 6e-6 from
+the exact table). To bisect past it, feed the reference's own sinusoid and compare the stages after it; a timestep
+that differs by one ulp (a scheduler sigma) has the same effect on every high-frequency phase. (FLUX.2,
+2026-12-01: an unexplained 8e-6 was this; from diffusers' sinusoid the forward is 4.8e-7. Dumper:
+`tests/python-reference/dump_flux2_edit_tiny.py --stages`.)
+
 **Vision bisect variant:** write a Python forward using the **same folded weights** (isolates C# impl
 vs weights/converter); dump the preprocessed input to disk so C# reads identical bytes; run C#
 layer-by-layer; **check actual checkpoint tensor shapes against assumed shapes** before debugging

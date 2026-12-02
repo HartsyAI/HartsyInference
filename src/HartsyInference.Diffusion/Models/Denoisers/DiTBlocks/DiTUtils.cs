@@ -53,7 +53,13 @@ public static unsafe class DiTUtils
         }
     }
 
-    /// <summary>Sinusoidal timestep embedding with flip_sin_to_cos=True. Output: [cos_0..cos_halfDim, sin_0..sin_halfDim]. Standard for SD3, Flux, and most DiT models.</summary>
+    /// <summary>Sinusoidal timestep embedding with flip_sin_to_cos=True. Output: [cos_0..cos_halfDim, sin_0..sin_halfDim]. Standard for SD3, Flux, and most DiT models.
+    /// <para>Parity scale: this table is the least reproducible stage of an F32 DiT forward. The phase reaches hundreds of
+    /// radians (timestep 600 at frequency 1), where one float32 ulp is 6e-5 rad, so a frequency that rounds one ulp apart
+    /// moves that <c>(cos, sin)</c> pair by 6e-5. Float32 <c>exp</c> is not the same in every library: at 256 channels this
+    /// code is correctly rounded on all 128 frequencies (measured on Windows), torch's CPU <c>exp</c> on 122 and numpy's on
+    /// 75, which puts this table 5e-6 relative RMS from diffusers and both of them 5e-6 to 6e-6 from the exact float64
+    /// table. Neither is the more accurate one. Compare the stages after it from the reference's own sinusoid.</para></summary>
     /// <param name="output">Output tensor [batch, embDim].</param>
     /// <param name="timestep">Scalar timestep value.</param>
     /// <param name="batch">Batch size.</param>
