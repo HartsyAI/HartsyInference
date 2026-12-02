@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
@@ -88,15 +89,28 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         bool canStream = profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is not null;
         MemoryFit onDevice = MemoryFitJudge.Judge(estimate, policy, canStream, primary,
             primary + PooledShardBytes(placement, profile.Capabilities), OnPrimary(placement, profile.Capabilities));
-        HostMemoryFit host = HostMemoryPreflight.Assess(profile, backend.StreamingCache is not null, primary, backend.SupportsResidentQuant,
-            HostMemoryInfo.TotalBytes(), HostMemoryInfo.AvailableBytes(), HostMemoryInfo.AvailableCommitBytes());
-        return Task.FromResult(WithHost(onDevice, host));
+        return Task.FromResult(WithHost(onDevice, HostFit(profile, HostMemoryDevice.Of(backend, primary, policy))));
+    }
+
+    /// <summary>The host fit on this machine, or null when it could not be worked out: the device verdict then stands alone.</summary>
+    private static HostMemoryFit? HostFit(CheckpointMemoryProfile profile, HostMemoryDevice device)
+    {
+        try
+        {
+            return HostMemoryPreflight.Assess(profile, device, HostMemoryReading.Read(), EngineKnobs.HostRamRefuse.Value);
+        }
+        catch (Exception unread) when (unread is not OperationCanceledException)
+        {
+            Logs.Debug($"[HostMemory] No host fit for {profile.FamilyId}: {unread.Message}");
+            return null;
+        }
     }
 
     /// <summary><paramref name="device"/> with the host fit attached: a host that cannot hold the run's copies makes it infeasible, as a
     /// device that cannot hold its weights does.</summary>
-    internal static MemoryFit WithHost(MemoryFit device, HostMemoryFit host) =>
-        host.Verdict == HostMemoryVerdict.Infeasible
+    internal static MemoryFit WithHost(MemoryFit device, HostMemoryFit? host) =>
+        host is null ? device
+        : host.Verdict == HostMemoryVerdict.Infeasible
             ? device with { Verdict = MemoryFitVerdict.Infeasible, Reason = host.Reason, Host = host }
             : device with { Host = host };
 

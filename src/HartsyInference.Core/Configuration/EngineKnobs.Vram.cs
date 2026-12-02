@@ -114,6 +114,12 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> NoAutopromote =
         Bool("vram.noAutopromote", false, KnobScope.Runtime, KnobDomain.Vram, "=1 disables promoting repeatedly-uploaded weights to resident device copies, restoring re-upload per use.");
 
+    /// <summary>Refuses a streamed run, before it loads, whose measured host weight copies exceed the machine's RAM less a 4 GiB reserve.</summary>
+    public static readonly Knob<bool> HostRamRefuse =
+        Bool("vram.hostRamRefuse", true, KnobScope.Runtime, KnobDomain.Vram,
+            "Refuses a streamed run, before it loads, whose measured host weight copies exceed the machine's RAM less a 4 GiB reserve. "
+            + "Off, the shortfall is a warning and the run pages.");
+
     /// <summary>Kill-switch for freeing activation buffers displaced by a cache rebind; 0 restores the pre-fix leak.</summary>
     public static readonly Knob<bool> OrphanSweep =
         Bool("vram.orphanSweep", true, KnobScope.Runtime, KnobDomain.Vram, "Kill-switch for freeing activation buffers displaced by a cache rebind; 0 restores the pre-fix leak.");

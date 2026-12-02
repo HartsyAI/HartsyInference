@@ -1,41 +1,35 @@
-using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
-/// <summary>The host-memory check a generation runs before any of its weights load: refuse when the copies it would hold cannot fit
+/// <summary>The host-memory check a generation runs before any of its weights load: refuse a streamed run whose copies cannot fit
 /// the machine, warn when it will page.</summary>
 internal static class HostMemoryPreflight
 {
-    /// <summary>Checks <paramref name="spec"/> against <paramref name="machine"/>; throws when it cannot fit, logs a warning when it is tight.</summary>
-    /// <exception cref="HartsyInferenceException">The run's firm host copies exceed the machine's RAM less the reserve.</exception>
-    public static void Check(ModelSpec spec, IBackend backend, long deviceBytes, HostMemoryReading machine) =>
-        Check(spec, backend.StreamingCache is not null, deviceBytes, backend.SupportsResidentQuant,
-            machine.TotalBytes, machine.AvailableBytes, machine.AvailableCommitBytes);
-
-    /// <summary><see cref="Check(ModelSpec, IBackend, long, HostMemoryReading)"/> with the machine's figures given, so a test can judge any machine. Returns
-    /// the fit, or null when the model's headers could not be read (the check is then skipped, never the generation).</summary>
-    internal static HostMemoryFit? Check(ModelSpec spec, bool backendStreams, long deviceBytes, Func<Core.Tensors.DType, bool> residentQuant,
-        long? totalBytes, long? availableBytes, long? availableCommitBytes)
+    /// <summary>Checks <paramref name="spec"/> placed on <paramref name="device"/> against <paramref name="machine"/>: throws when a streamed
+    /// run cannot fit and <paramref name="refusalOn"/>, logs a warning when it is tight. Returns the fit, or null when it could not be
+    /// worked out (the check is then skipped, never the generation).</summary>
+    /// <exception cref="OutOfHostMemoryException">A streamed run's firm host copies exceed the machine's RAM less the reserve.</exception>
+    internal static HostMemoryFit? Check(ModelSpec spec, HostMemoryDevice device, HostMemoryReading machine, bool refusalOn)
     {
-        CheckpointMemoryProfile profile;
+        HostMemoryFit fit;
         try
         {
-            profile = CheckpointMemoryProfile.For(ShardSetSpec(spec));
+            fit = Assess(CheckpointMemoryProfile.For(ShardSetSpec(spec)), device, machine, refusalOn);
         }
         catch (Exception unreadable) when (unreadable is not OperationCanceledException)
         {
-            Logs.Debug($"[HostMemory] {spec.Requested}: no host-memory check, the headers could not be read: {unreadable.Message}");
+            Logs.Debug($"[HostMemory] {spec.Requested}: no host-memory check, the model could not be assessed: {unreadable.Message}");
             return null;
         }
-        HostMemoryFit fit = Assess(profile, backendStreams, deviceBytes, residentQuant, totalBytes, availableBytes, availableCommitBytes);
         switch (fit.Verdict)
         {
             case HostMemoryVerdict.Infeasible:
-                throw new HartsyInferenceException($"{spec.Requested}: {fit.Reason}");
+                throw new OutOfHostMemoryException($"{spec.Requested}: {fit.Reason}", fit.Estimate.FirmBytes, fit.TotalBytes ?? 0);
             case HostMemoryVerdict.Tight:
                 Logs.Warning($"[HostMemory] {spec.Requested}: {fit.Reason}");
                 break;
@@ -54,18 +48,30 @@ internal static class HostMemoryPreflight
             ? spec with { LocalPath = folder }
             : spec;
 
-    /// <summary>The host fit of <paramref name="profile"/> on one machine.</summary>
-    /// <param name="backendStreams">Whether the backend has a streaming cache; with a model that streams, the window's staging is counted.</param>
-    /// <param name="deviceBytes">The device's usable memory, zero for none: what Windows charges the process's commit for at most.</param>
-    internal static HostMemoryFit Assess(CheckpointMemoryProfile profile, bool backendStreams, long deviceBytes,
-        Func<Core.Tensors.DType, bool> residentQuant, long? totalBytes, long? availableBytes, long? availableCommitBytes)
+    /// <summary>The host fit of <paramref name="profile"/> placed on <paramref name="device"/> on one machine.</summary>
+    internal static HostMemoryFit Assess(CheckpointMemoryProfile profile, HostMemoryDevice device, HostMemoryReading machine, bool refusalOn)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        bool streams = backendStreams && profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming);
-        HostMemoryEstimate estimate = profile.HostEstimate(streams);
-        long deviceCharge = OperatingSystem.IsWindows() && deviceBytes > 0
-            ? Math.Min(deviceBytes, profile.Estimate(new MemoryEstimateRequest(1024, 1024), residentQuant).PeakResidentBytes)
+        MemoryEstimate onDevice = profile.Estimate(new MemoryEstimateRequest(1024, 1024), device.ResidentQuant);
+        bool streamed = Streams(profile, device, onDevice);
+        HostMemoryEstimate estimate = profile.HostEstimate(streamed, device.NativeNvfp4);
+        long deviceCharge = OperatingSystem.IsWindows() && device.UsableBytes > 0
+            ? Math.Min(device.UsableBytes, onDevice.PeakResidentBytes)
             : 0;
-        return HostMemoryJudge.Judge(estimate, totalBytes, availableBytes, availableCommitBytes, deviceCharge);
+        return HostMemoryJudge.Judge(estimate, machine.TotalBytes, machine.AvailableBytes, machine.AvailableCommitBytes, deviceCharge,
+            streamed, refusalOn);
+    }
+
+    /// <summary>Whether the placement streams the denoiser: the policy forces it, or the model fits the device only by streaming. A device
+    /// whose memory is unknown is taken as resident unless the policy forces streaming.</summary>
+    private static bool Streams(CheckpointMemoryProfile profile, HostMemoryDevice device, MemoryEstimate onDevice)
+    {
+        bool canStream = device.CanStream && profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming);
+        if (!canStream || device.Policy.WeightStreaming == LeverState.Off)
+            return false;
+        if (device.Policy.WeightStreaming == LeverState.On)
+            return true;
+        return device.UsableBytes > 0 && MemoryFitJudge.Judge(onDevice, device.Policy, canStream, device.UsableBytes, device.UsableBytes,
+            static _ => true).Verdict != MemoryFitVerdict.Resident;
     }
 }

@@ -7,6 +7,8 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Variants;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -146,12 +148,130 @@ public sealed class HostMemoryPlanningTests : IDisposable
     {
         using InferenceEngine engine = new("cpu");
         engine.HostMemoryProbe = () => new HostMemoryReading(TotalBytes: 1 * GiB, AvailableBytes: 1 * GiB, AvailableCommitBytes: null);
+        engine.HostDeviceProbe = (_, _) => Streaming;
         ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
 
-        // The tiny checkpoint cannot be constructed; only a check that runs first gives this message.
-        HartsyInferenceException refused = Assert.Throws<HartsyInferenceException>(() => engine.GetOrConstructRecipe(spec));
+        // The tiny checkpoint cannot be constructed; only a check that runs first gives this exception.
+        OutOfHostMemoryException refused = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec));
 
+        Assert.IsAssignableFrom<HartsyInferenceException>(refused);
         Assert.Contains("of host RAM for the weight copies it holds", refused.Message);
+        Assert.Contains("vram.hostRamRefuse=false", refused.Message);
+        Assert.Contains("numerics.flux2Qwen8bEncoder=fp8", refused.Message);
+        Assert.Equal(1 * GiB, refused.TotalBytes);
+        Assert.True(refused.RequiredBytes > 0);
+    }
+
+    [Fact]
+    public void ARefusedRequestEvictsNoCachedPipeline()
+    {
+        const string family = "host-memory-cached-probe";
+        if (RecipeRegistry.Resolve(family) is null)
+            RecipeRegistry.Register(new FakeRecipe(family));
+        string checkpoint = Path.Combine(_dir, "cached.safetensors");
+        File.WriteAllBytes(checkpoint, []);
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(TotalBytes: 1 * GiB, AvailableBytes: 1 * GiB, AvailableCommitBytes: null);
+        engine.HostDeviceProbe = (_, _) => Streaming;
+        IRecipePipeline cached = engine.GetOrConstructRecipe(new ModelSpec { Requested = family, Modality = Modality.Image, LocalPath = checkpoint });
+        string[] before = [.. engine.LoadedPipelineKeys];
+
+        Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(OvbSpec(WriteTinyTransformer(DType.F32, out _))));
+
+        Assert.Single(before);
+        Assert.Equal(before, engine.LoadedPipelineKeys);
+        Assert.False(((FakePipeline)cached).Disposed);
+    }
+
+    [Fact]
+    public void AResidentPlacementIsWarnedNotRefused()
+    {
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        HostMemoryReading small = new(TotalBytes: 4 * GiB, AvailableBytes: 3 * GiB, AvailableCommitBytes: null);
+
+        HostMemoryFit? resident = HostMemoryPreflight.Check(spec, Resident, small, refusalOn: true);
+        HostMemoryFit? noStreamingCache = HostMemoryPreflight.Check(spec, Streaming with { CanStream = false }, small, refusalOn: true);
+
+        Assert.Equal(HostMemoryVerdict.Tight, resident!.Verdict);
+        Assert.Contains("the placement is resident", resident.Reason);
+        Assert.DoesNotContain(resident.Estimate.Parts, part => part.Name == "streaming staging");
+        Assert.Equal(HostMemoryVerdict.Tight, noStreamingCache!.Verdict);
+    }
+
+    [Fact]
+    public void APolicyThatForcesStreamingIsJudgedAsStreamed()
+    {
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        HostMemoryDevice forced = Resident with { Policy = VramPolicy.For(VramTier.Aggressive) };
+
+        Assert.Throws<OutOfHostMemoryException>(() =>
+            HostMemoryPreflight.Check(spec, forced, new HostMemoryReading(4 * GiB, 3 * GiB, null), refusalOn: true));
+    }
+
+    [Fact]
+    public void TheSettingTurnsTheRefusalIntoAWarning()
+    {
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        HostMemoryReading small = new(TotalBytes: 4 * GiB, AvailableBytes: 3 * GiB, AvailableCommitBytes: null);
+
+        HostMemoryFit? warned = HostMemoryPreflight.Check(spec, Streaming, small, refusalOn: false);
+
+        Assert.Equal(HostMemoryVerdict.Tight, warned!.Verdict);
+        Assert.Contains("vram.hostRamRefuse is off", warned.Reason);
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => small;
+        engine.HostDeviceProbe = (_, _) => Streaming;
+        using (KnobProfile.Create("host-memory-off").With(EngineKnobs.HostRamRefuse, false).Push())
+        {
+            // The check now only warns, so the tiny checkpoint reaches construction and fails there instead.
+            Exception? failed = Record.Exception(() => engine.GetOrConstructRecipe(spec));
+            Assert.NotNull(failed);
+            Assert.IsNotType<OutOfHostMemoryException>(failed);
+        }
+    }
+
+    [Fact]
+    public void OnlyOpenVisionBananaRefusesOtherFlux2BuildsWarn()
+    {
+        IArchitectureRecipe flux2 = new Flux2Recipe();
+        foreach (ModelVariant variant in Flux2Variants.Catalog.Variants)
+        {
+            ResolvedModelVariant resolved = new("flux2", variant, ModelVariantSource.Structure, "test");
+            Assert.Equal(Flux2Variants.IsOpenVisionBanana(resolved), flux2.DescribeHostMemoryFor(resolved)!.Refuses);
+        }
+        ModelSpec klein = new() { Requested = "flux2:klein-4b", Modality = Modality.Image, LocalPath = WriteTinyTransformer(DType.BF16, out _) };
+
+        HostMemoryFit? warned = HostMemoryPreflight.Check(klein, Streaming, new HostMemoryReading(2 * GiB, 1 * GiB, null), refusalOn: true);
+
+        Assert.Equal(HostMemoryVerdict.Tight, warned!.Verdict);
+        Assert.Equal(0, warned.Estimate.FirmBytes);
+    }
+
+    [Fact]
+    public void ANativeNvfp4DeviceKeepsTheEncoderGroupsPacked()
+    {
+        CheckpointWeightInventory inventory = CheckpointWeightInventory.FromDescriptors(
+        [
+            Descriptor("model.layers.0.mlp.up_proj.weight", DType.U8, 256, 32),
+            Descriptor("model.layers.0.mlp.up_proj.weight_scale", DType.F8E4M3, 256, 4),
+        ], MemoryComponent.TextEncoder);
+
+        (long unpacked, _) = inventory.HostBytes(MemoryComponent.TextEncoder, null, DType.F8E4M3, embeddingToF32: false);
+        (long packed, long mapped) = inventory.HostBytes(MemoryComponent.TextEncoder, null, null, embeddingToF32: false);
+
+        Assert.Equal(2L * 256 * 32, unpacked);
+        Assert.Equal(0, packed);
+        Assert.Equal(256L * 32 + 256L * 4, mapped);
+    }
+
+    [Fact]
+    public void ATotalOfZeroOrATinyTotalIsUnknown()
+    {
+        HostMemoryEstimate need = Estimate(owned: 27 * GiB, mapped: 0);
+
+        Assert.Equal(HostMemoryVerdict.Unknown, HostMemoryJudge.Judge(need, totalBytes: 0, availableBytes: 0, null, 0).Verdict);
+        Assert.Equal(HostMemoryVerdict.Unknown, HostMemoryJudge.Judge(need, totalBytes: 64L << 20, availableBytes: 0, null, 0).Verdict);
+        Assert.Equal(HostMemoryVerdict.Infeasible, HostMemoryJudge.Judge(need, totalBytes: 16 * GiB, availableBytes: 8 * GiB, null, 0).Verdict);
     }
 
     [Fact]
@@ -207,8 +327,8 @@ public sealed class HostMemoryPlanningTests : IDisposable
     {
         ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
 
-        HartsyInferenceException refused = Assert.Throws<HartsyInferenceException>(() =>
-            HostMemoryPreflight.Check(spec, backendStreams: true, deviceBytes: 0, _ => true, totalBytes: 4 * GiB, availableBytes: 3 * GiB, null));
+        OutOfHostMemoryException refused = Assert.Throws<OutOfHostMemoryException>(() =>
+            HostMemoryPreflight.Check(spec, Streaming, new HostMemoryReading(TotalBytes: 4 * GiB, AvailableBytes: 3 * GiB, null), refusalOn: true));
 
         Assert.Contains("of host RAM for the weight copies it holds", refused.Message);
         Assert.Contains("runtime", refused.Message);
@@ -219,8 +339,8 @@ public sealed class HostMemoryPlanningTests : IDisposable
     {
         ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
 
-        HostMemoryFit? tight = HostMemoryPreflight.Check(spec, true, 0, _ => true, totalBytes: 64 * GiB, availableBytes: 1 * GiB, null);
-        HostMemoryFit? unknown = HostMemoryPreflight.Check(spec, true, 0, _ => true, totalBytes: null, availableBytes: null, null);
+        HostMemoryFit? tight = HostMemoryPreflight.Check(spec, Streaming, new HostMemoryReading(64 * GiB, 1 * GiB, null), refusalOn: true);
+        HostMemoryFit? unknown = HostMemoryPreflight.Check(spec, Streaming, new HostMemoryReading(null, null, null), refusalOn: true);
 
         Assert.Equal(HostMemoryVerdict.Tight, tight!.Verdict);
         Assert.Equal(HostMemoryVerdict.Unknown, unknown!.Verdict);
@@ -231,7 +351,7 @@ public sealed class HostMemoryPlanningTests : IDisposable
     {
         ModelSpec missing = OvbSpec(Path.Combine(_dir, "absent.safetensors"));
 
-        Assert.Null(HostMemoryPreflight.Check(missing, true, 0, _ => true, totalBytes: 1, availableBytes: 1, null));
+        Assert.Null(HostMemoryPreflight.Check(missing, Streaming, new HostMemoryReading(1, 1, null), refusalOn: true));
     }
 
     [Fact]
@@ -249,6 +369,13 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Assert.Equal(MemoryFitVerdict.Resident, kept.Verdict);
         Assert.Same(fits, kept.Host);
     }
+
+    /// <summary>A device too small to hold the tiny model resident, so its placement streams.</summary>
+    private static HostMemoryDevice Streaming =>
+        new(CanStream: true, UsableBytes: 1L << 20, _ => true, VramPolicy.For(VramTier.Auto), NativeNvfp4: false);
+
+    /// <summary>A device that holds the tiny model resident.</summary>
+    private static HostMemoryDevice Resident => Streaming with { UsableBytes = 1024 * GiB };
 
     private static HostMemoryEstimate Estimate(long owned, long mapped, bool firm = true) => new()
     {
@@ -269,6 +396,27 @@ public sealed class HostMemoryPlanningTests : IDisposable
         DataOffset = 0,
         ByteLength = dtype.ComputeByteCount(rows * cols),
     };
+
+    private sealed class FakePipeline : IRecipePipeline
+    {
+        public bool Disposed { get; private set; }
+
+        public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
+            CancellationToken cancel) => throw new NotSupportedException();
+
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class FakeRecipe(string name) : IArchitectureRecipe
+    {
+        public string Name => name;
+
+        public ImageDefaults Defaults { get; } = new() { Steps = 1, CfgScale = 1f, Width = 64, Height = 64 };
+
+        public bool Matches(string familyId) => familyId == name;
+
+        public IRecipePipeline Construct(RecipeContext context) => new FakePipeline();
+    }
 
     /// <summary>A file with FLUX.2's diffusers block names in <paramref name="dtype"/>: two double blocks, six single blocks, one shared tensor.</summary>
     private string WriteTinyTransformer(DType dtype, out long storedBytes)

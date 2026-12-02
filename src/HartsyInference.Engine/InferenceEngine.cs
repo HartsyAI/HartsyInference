@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Features;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
@@ -373,7 +374,7 @@ public sealed class InferenceEngine : IInferenceEngine
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupportsFor(variant), recipe.RefusesUnhonouredPlacements);
         // Before the construction turn, so a refused request evicts no cached pipeline and loads no weight.
-        CheckHostMemory(spec, backend);
+        CheckHostMemory(spec, backend, context.VramPolicy);
         // Victims leave the cache before the device gate is taken. A leased pipeline must never be disposed, and that
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
@@ -650,7 +651,7 @@ public sealed class InferenceEngine : IInferenceEngine
         };
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
-        CheckHostMemory(spec, backend);
+        CheckHostMemory(spec, backend, context.VramPolicy);
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath: null, cancel,
             () => _videoRecipePipelines.ContainsKey(key), out EvictedPipelines victims);
         lock (_pipelineCacheLock)
@@ -1101,12 +1102,29 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Reads the machine's host memory for the check before construction; a test replaces it to judge any machine.</summary>
     internal Func<Planning.Memory.HostMemoryReading> HostMemoryProbe { get; set; } = Planning.Memory.HostMemoryReading.Read;
 
-    /// <summary>Refuses a generation whose host copies cannot fit this machine, and warns when it will page, before any of its weights
-    /// load (<see cref="Planning.Memory.HostMemoryPreflight"/>).</summary>
-    private void CheckHostMemory(ModelSpec spec, IBackend backend)
+    /// <summary>Describes the device for the check before construction; a test replaces it to place a run as streamed or resident.</summary>
+    internal Func<IBackend, VramPolicy, Planning.Memory.HostMemoryDevice> HostDeviceProbe { get; set; } = HostDevice;
+
+    /// <summary>Refuses a streamed generation whose host copies cannot fit this machine, and warns when it will page, before any of its
+    /// weights load (<see cref="Planning.Memory.HostMemoryPreflight"/>).</summary>
+    private void CheckHostMemory(ModelSpec spec, IBackend backend, VramPolicy policy) =>
+        Planning.Memory.HostMemoryPreflight.Check(spec, HostDeviceProbe(backend, policy), HostMemoryProbe(), EngineKnobs.HostRamRefuse.Value);
+
+    /// <summary><paramref name="backend"/>'s device with its usable memory; a device that does not report its memory reads as zero,
+    /// which the check takes as resident.</summary>
+    private static Planning.Memory.HostMemoryDevice HostDevice(IBackend backend, VramPolicy policy)
     {
-        long device = backend.GetVramInfo().TotalBytes;
-        Planning.Memory.HostMemoryPreflight.Check(spec, backend, Math.Max(0, device - PlacementPlanner.PerDeviceReserveBytes), HostMemoryProbe());
+        long device;
+        try
+        {
+            device = backend.GetVramInfo().TotalBytes;
+        }
+        catch (Exception unread) when (unread is not OperationCanceledException)
+        {
+            Logs.Debug($"[HostMemory] The device memory is not readable ({unread.Message}); the placement is taken as resident.");
+            device = 0;
+        }
+        return Planning.Memory.HostMemoryDevice.Of(backend, Math.Max(0, device - PlacementPlanner.PerDeviceReserveBytes), policy);
     }
 
     /// <summary>Free device memory after the pool hands back its cached blocks, so a reading shows what is actually held.</summary>

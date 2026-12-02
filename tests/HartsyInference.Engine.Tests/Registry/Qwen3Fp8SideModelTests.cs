@@ -423,6 +423,25 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         Assert.Equal(fp8, Encoder("fp8"));
     }
 
+    /// <summary>A setting value that names no build must not break the memory profile of a model that does not use the encoder, and
+    /// the host check of one that does is skipped rather than thrown.</summary>
+    [Fact]
+    public void ABadEncoderSettingLeavesOtherMemoryProfilesAndSkipsTheHostCheck()
+    {
+        string transformer = Path.Combine(_root, "diffusion_models", "bad-setting.safetensors");
+        SaveTensors(transformer, ("x_embedder.weight", DType.F32, [8, 8]), ("transformer_blocks.0.attn.to_q.weight", DType.F32, [8, 8]));
+        ModelSpec fourB = new() { Requested = "flux2:open-vision-banana-4b", Modality = Modality.Image, LocalPath = transformer };
+        ModelSpec nineB = fourB with { Requested = "flux2:open-vision-banana-9b" };
+        // As a settings file stores a value: unchecked, which KnobStore.Set would refuse.
+        typeof(KnobStore).GetMethod("SetByIdRaw", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .Invoke(null, [EngineKnobs.Flux2Qwen8bEncoder.Id, "no-such-build", "test"]);
+        Assert.Throws<ArgumentException>(() => SideModels.Qwen3_8B.Selected);
+
+        Assert.NotNull(CheckpointMemoryProfile.For(fourB).HostEstimate(streamed: false));
+        HostMemoryDevice device = new(true, 1L << 20, _ => true, Core.Memory.Vram.VramPolicy.For(Core.Memory.Vram.VramTier.Auto), false);
+        Assert.Null(HostMemoryPreflight.Check(nineB, device, new HostMemoryReading(1L << 32, 1L << 32, null), refusalOn: true));
+    }
+
     /// <summary>The shard download with a stand-in for Hugging Face: each file is asked for at the set's pinned commit, lands
     /// under its own name, and a shard whose bytes miss its hash is discarded while the one before it stays.</summary>
     [Fact]

@@ -145,7 +145,8 @@ internal sealed class CheckpointMemoryProfile
     /// when <paramref name="streamed"/> the streaming window's host staging.</summary>
     /// <remarks>Each text encoder's token embedding is counted as an F32 copy, which the encoder loaders make. The denoiser's copies
     /// come from the recipe's <see cref="HostMemoryModel"/>; a family that declares none is counted with its denoiser mapped.</remarks>
-    public HostMemoryEstimate HostEstimate(bool streamed)
+    /// <param name="keepsNvfp4Packed">Whether the device multiplies NVFP4 natively, so the text encoder's groups stay packed file views.</param>
+    public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false)
     {
         List<HostMemoryPart> parts = [];
         (long ditOwned, long ditMapped) = HostCheckpoint.HostBytes(MemoryComponent.Denoiser, HostModel?.DenoiserCopiedAs,
@@ -155,7 +156,8 @@ internal sealed class CheckpointMemoryProfile
         CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
         if (encoder is not null)
         {
-            (long owned, long mapped) = encoder.HostBytes(MemoryComponent.TextEncoder, null, HostModel?.TextEncoderNvfp4As, embeddingToF32: true);
+            (long owned, long mapped) = encoder.HostBytes(MemoryComponent.TextEncoder, null,
+                keepsNvfp4Packed ? null : HostModel?.TextEncoderNvfp4As, embeddingToF32: true);
             parts.Add(new HostMemoryPart("text encoder", owned, mapped, firm));
         }
         CheckpointWeightInventory? vae = HostCheckpoint.Has(MemoryComponent.Vae) ? HostCheckpoint : Vae;
@@ -235,7 +237,8 @@ internal sealed class CheckpointMemoryProfile
                     ((IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor>)CheckpointHeader.Read(shard).Descriptors.Values, MemoryComponent.Denoiser)))
                 : null;
         }
-        catch (Exception unreadable) when (unreadable is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception unreadable) when (unreadable is IOException or UnauthorizedAccessException or InvalidDataException
+            or FormatException or ArgumentException or NotSupportedException or System.Text.Json.JsonException or OverflowException)
         {
             return null;
         }
@@ -299,10 +302,19 @@ internal sealed class CheckpointMemoryProfile
             return new ProfileKey(spec.Modality, spec.Requested ?? "", spec.Catalog?.Id, path, length, written, SideBuildsInUse());
         }
 
+        /// <summary>Each choice's build and whether it is on disk; a setting that names no build, or a file that cannot be checked, is
+        /// keyed as unreadable rather than thrown, so one bad value never breaks the estimate of a model that does not use it.</summary>
         private static string SideBuildsInUse() => string.Join(",", SideModels.Choices.Select(choice =>
         {
-            SideModelBuild build = choice.Selected;
-            return $"{build.Value}:{(ModelDownloader.IsOnDisk(build.Set) ? 1 : 0)}";
+            try
+            {
+                SideModelBuild build = choice.Selected;
+                return $"{build.Value}:{(ModelDownloader.IsOnDisk(build.Set) ? 1 : 0)}";
+            }
+            catch (Exception unreadable) when (unreadable is ArgumentException or IOException or UnauthorizedAccessException)
+            {
+                return "unreadable";
+            }
         }));
     }
 }

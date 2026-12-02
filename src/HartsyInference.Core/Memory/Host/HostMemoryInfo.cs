@@ -49,7 +49,7 @@ public static partial class HostMemoryInfo
     /// <summary>The host RAM this process could ever hold, in bytes, or <c>null</c> if it couldn't be determined.</summary>
     /// <remarks>Unlike <see cref="AvailableBytes"/> it does not move with what other processes hold, so a plan judged against it gives the
     /// same answer whatever else is running. Windows: <c>GlobalMemoryStatusEx</c>'s total physical memory. Linux: <c>/proc/meminfo</c>'s
-    /// <c>MemTotal</c>, capped by the memory cgroup (what it still allows plus this process's resident set).</remarks>
+    /// <c>MemTotal</c>, capped by the memory cgroup's limit (<c>memory.max</c> or <c>memory.limit_in_bytes</c>, the tightest level).</remarks>
     public static long? TotalBytes()
     {
         try
@@ -97,12 +97,15 @@ public static partial class HostMemoryInfo
         try
         {
             string? mountInfo = File.Exists("/proc/self/mountinfo") ? File.ReadAllText("/proc/self/mountinfo") : null;
-            if (CgroupAvailableBytes("/sys/fs/cgroup", File.ReadAllText("/proc/self/cgroup"), mountInfo) is long left)
-                cgroup = left + Environment.WorkingSet;
+            cgroup = CgroupLimitBytes("/sys/fs/cgroup", File.ReadAllText("/proc/self/cgroup"), mountInfo);
         }
         catch (Exception) { /* the machine figure stands alone */ }
-        return Smaller(machine, cgroup);
+        return TotalOf(machine, cgroup);
     }
+
+    /// <summary>The machine's total capped by the cgroup's limit; a figure of zero or less is taken as unread.</summary>
+    internal static long? TotalOf(long? memTotal, long? cgroupLimit) =>
+        Smaller(memTotal is > 0 ? memTotal : null, cgroupLimit is > 0 ? cgroupLimit : null);
 
     /// <summary><c>MemTotal</c> from the text of <c>/proc/meminfo</c>, in bytes, or <c>null</c> when it is missing.</summary>
     internal static long? MemTotalBytes(string meminfo) => MeminfoBytes(meminfo, "MemTotal:");
@@ -140,7 +143,16 @@ public static partial class HostMemoryInfo
     /// for v2 and its <c>memory</c> directory for v1.</param>
     /// <param name="selfCgroup">The text of <c>/proc/self/cgroup</c>.</param>
     /// <param name="mountInfo">The text of <c>/proc/self/mountinfo</c>, or <c>null</c> to use <paramref name="root"/> as each tree's root.</param>
-    internal static long? CgroupAvailableBytes(string root, string selfCgroup, string? mountInfo = null)
+    internal static long? CgroupAvailableBytes(string root, string selfCgroup, string? mountInfo = null) =>
+        CgroupBytes(root, selfCgroup, mountInfo, limitOnly: false);
+
+    /// <summary>The memory cgroup's limit, in bytes: the tightest level's <c>memory.max</c> (v2) or <c>memory.limit_in_bytes</c> capped by
+    /// <c>hierarchical_memory_limit</c> (v1), read as <see cref="CgroupAvailableBytes"/> reads them; <c>null</c> when no limit applies.</summary>
+    /// <remarks>Unlike the available figure it does not move with what the group holds now: no usage or page cache enters it.</remarks>
+    internal static long? CgroupLimitBytes(string root, string selfCgroup, string? mountInfo = null) =>
+        CgroupBytes(root, selfCgroup, mountInfo, limitOnly: true);
+
+    private static long? CgroupBytes(string root, string selfCgroup, string? mountInfo, bool limitOnly)
     {
         string? v2Group = null, v1Group = null;
         foreach (string line in selfCgroup.Split('\n'))
@@ -151,12 +163,13 @@ public static partial class HostMemoryInfo
             else if (parts[1].Split(',').Contains("memory")) v1Group = parts[2];
         }
         if (v2Group is not null
-            && WalkMounts(FindMounts(mountInfo, "cgroup2", null, root), v2Group, "memory.max", "memory.current", "inactive_file", null) is { } v2)
+            && WalkMounts(FindMounts(mountInfo, "cgroup2", null, root), v2Group, "memory.max", "memory.current", "inactive_file", null, limitOnly)
+                is { } v2)
         {
             return v2;
         }
         return WalkMounts(FindMounts(mountInfo, "cgroup", "memory", Path.Combine(root, "memory")), v1Group ?? "/", "memory.limit_in_bytes",
-            "memory.usage_in_bytes", "total_inactive_file", "hierarchical_memory_limit");
+            "memory.usage_in_bytes", "total_inactive_file", "hierarchical_memory_limit", limitOnly);
     }
 
     // A limit at or above 2^60 bytes is v1's "no limit" (PAGE_COUNTER_MAX in pages); v2 writes "max".
@@ -187,7 +200,7 @@ public static partial class HostMemoryInfo
     /// <summary>The tightest figure over every mount whose tree root contains <paramref name="group"/>; when none does, the last mount
     /// read at its own root (an upper bound).</summary>
     private static long? WalkMounts(List<(string Point, string Root)> mounts, string group, string limitName, string usageName, string inactiveKey,
-        string? hierarchicalKey)
+        string? hierarchicalKey, bool limitOnly)
     {
         long? tightest = null;
         bool exposed = false;
@@ -195,9 +208,9 @@ public static partial class HostMemoryInfo
         {
             if (!Exposes(mountRoot, group)) continue;
             exposed = true;
-            tightest = Smaller(tightest, Walk(point, MountRelative(group, mountRoot), limitName, usageName, inactiveKey, hierarchicalKey));
+            tightest = Smaller(tightest, Walk(point, MountRelative(group, mountRoot), limitName, usageName, inactiveKey, hierarchicalKey, limitOnly));
         }
-        return exposed ? tightest : Walk(mounts[^1].Point, "/", limitName, usageName, inactiveKey, hierarchicalKey);
+        return exposed ? tightest : Walk(mounts[^1].Point, "/", limitName, usageName, inactiveKey, hierarchicalKey, limitOnly);
     }
 
     /// <summary>A <c>mountinfo</c> path with each <c>\ooo</c> octal escape decoded.</summary>
@@ -239,7 +252,8 @@ public static partial class HostMemoryInfo
 
     /// <summary>The tightest level from the group at <paramref name="group"/> (relative to <paramref name="mount"/>) up to the mount. A group
     /// outside the cgroup namespace's root shows as a path with <c>..</c>; it is read as the mount itself.</summary>
-    private static long? Walk(string mount, string group, string limitName, string usageName, string inactiveKey, string? hierarchicalKey)
+    private static long? Walk(string mount, string group, string limitName, string usageName, string inactiveKey, string? hierarchicalKey,
+        bool limitOnly)
     {
         string relative = group.Trim().Trim('/');
         if (relative.Split('/').Contains("..")) relative = "";
@@ -248,22 +262,25 @@ public static partial class HostMemoryInfo
         long? tightest = null;
         while (true)
         {
-            tightest = Smaller(tightest, LevelAvailable(dir, limitName, usageName, inactiveKey, hierarchicalKey));
+            tightest = Smaller(tightest, LevelAvailable(dir, limitName, usageName, inactiveKey, hierarchicalKey, limitOnly));
             if (dir.Length <= top.Length) return tightest;
             dir = Path.GetDirectoryName(dir) ?? top;
         }
     }
 
-    private static long? LevelAvailable(string dir, string limitName, string usageName, string inactiveKey, string? hierarchicalKey)
+    /// <summary>One level's limit less its working set, or its limit alone when <paramref name="limitOnly"/>; null when it sets no limit.</summary>
+    private static long? LevelAvailable(string dir, string limitName, string usageName, string inactiveKey, string? hierarchicalKey,
+        bool limitOnly)
     {
         try
         {
             string limitFile = Path.Combine(dir, limitName), usageFile = Path.Combine(dir, usageName), statFile = Path.Combine(dir, "memory.stat");
-            if (!File.Exists(limitFile) || !File.Exists(usageFile)) return null;
+            if (!File.Exists(limitFile) || (!limitOnly && !File.Exists(usageFile))) return null;
             string? stat = File.Exists(statFile) ? File.ReadAllText(statFile) : null;
             long limit = long.TryParse(File.ReadAllText(limitFile).Trim(), out long parsed) ? parsed : long.MaxValue;   // "max": no limit
             if (hierarchicalKey is not null && stat is not null && StatValue(stat, hierarchicalKey) is > 0 and var inherited)
                 limit = Math.Min(limit, inherited);
+            if (limitOnly) return limit >= NoLimitBytes ? null : limit;
             if (limit >= NoLimitBytes || !long.TryParse(File.ReadAllText(usageFile).Trim(), out long usage)) return null;
             long inactive = stat is null ? 0 : StatValue(stat, inactiveKey);
             long workingSet = Math.Max(0, usage - Math.Min(inactive, usage));
