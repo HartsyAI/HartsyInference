@@ -104,12 +104,14 @@ public sealed class Flux2EditLatentOpsVulkanTests
         using Tensor cpuUnpatchify = Flux2LatentOps.Unpatchify(cpu, cpuPatched, vaeChannels, Patch);
         using Tensor vulkanUnpatchify = Flux2LatentOps.Unpatchify(vulkan, vulkanPatched, vaeChannels, Patch);
         AssertClose(cpuUnpatchify.AsSpan<float>().ToArray(), vulkanUnpatchify.AsSpan<float>().ToArray(), 0f, "Unpatchify");
-        using Tensor cpuNormalized = Flux2LatentOps.NormalizePatchified(cpu, cpuPatched, cpuMean, cpuVar, Eps, Patch);
-        using Tensor vulkanNormalized = Flux2LatentOps.NormalizePatchified(vulkan, vulkanPatched, vulkanMean, vulkanVar, Eps, Patch);
+        // Despite its name it takes the VAE-layout latent [B, C, H·P, W·P]: it patchifies, normalizes and returns the same layout.
+        using Tensor cpuNormalized = Flux2LatentOps.NormalizePatchified(cpu, cpuLatent, cpuMean, cpuVar, Eps, Patch);
+        using Tensor vulkanNormalized = Flux2LatentOps.NormalizePatchified(vulkan, vulkanLatent, vulkanMean, vulkanVar, Eps, Patch);
         AssertClose(cpuNormalized.AsSpan<float>().ToArray(), vulkanNormalized.AsSpan<float>().ToArray(), Tolerance, "NormalizePatchified");
         using Tensor cpuUnnormalized = Flux2LatentOps.UnnormalizePatchified(cpu, cpuNormalized, cpuMean, cpuVar, Eps, Patch);
         using Tensor vulkanUnnormalized = Flux2LatentOps.UnnormalizePatchified(vulkan, vulkanNormalized, vulkanMean, vulkanVar, Eps, Patch);
         AssertClose(cpuUnnormalized.AsSpan<float>().ToArray(), vulkanUnnormalized.AsSpan<float>().ToArray(), Tolerance, "UnnormalizePatchified");
+        AssertClose(latent, vulkanUnnormalized.AsSpan<float>().ToArray(), 1e-4f, "Normalize then Unnormalize returns the latent");
 
         // Pack and unpack: a plain [B, C, H, W] <-> [B, H·W, C] move.
         using Tensor cpuPacked = Flux2LatentOps.Pack(cpu, cpuPatched);
