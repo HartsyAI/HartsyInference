@@ -4,8 +4,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Memory.Host;
 
-/// <summary>Owned host copies of file-mapped weights, read from their mapping once and kept until released: the block-streamed denoiser's
-/// weights for one denoise, and text-encoder weights for as long as their mapping lives.</summary>
+/// <summary>Owned host copies of file-mapped weights, read from their mapping once and kept until released.</summary>
 /// <remarks>Not thread-safe: it belongs to the inference thread that owns the backend. Pinned copies are DMA sources, so free them only after
 /// the uploads that read them have drained.</remarks>
 public sealed unsafe class StreamedWeightHostCopies : IDisposable
@@ -86,8 +85,7 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
         return true;
     }
 
-    /// <summary>Frees the copies of weights whose file mapping has been released (their model was unloaded); returns the bytes freed.
-    /// Call only once the uploads that read them have drained.</summary>
+    /// <summary>Frees the copies whose file mapping has been released, once their uploads have drained; returns the bytes freed.</summary>
     public long ReleaseUnmapped()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

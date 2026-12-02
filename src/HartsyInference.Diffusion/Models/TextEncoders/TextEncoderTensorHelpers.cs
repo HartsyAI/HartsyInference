@@ -22,8 +22,7 @@ internal static unsafe class TextEncoderTensorHelpers
         foreach (Tensor weight in weights) weight.SkipNativeFp8Gemm = true;
     }
 
-    /// <summary>Marks an encoder's weights <see cref="Tensor.RetainHostCopy"/>: the encoder is freed after each encode to make room for
-    /// the denoiser, so a new prompt re-uploads every weight, and a GPU backend may serve that from a host copy instead of the file.</summary>
+    /// <summary>Marks an encoder's weights <see cref="Tensor.RetainHostCopy"/>, as it is re-uploaded on every new prompt.</summary>
     internal static void RetainHostCopies(IEnumerable<Tensor> weights)
     {
         foreach (Tensor weight in weights) weight.RetainHostCopy = true;

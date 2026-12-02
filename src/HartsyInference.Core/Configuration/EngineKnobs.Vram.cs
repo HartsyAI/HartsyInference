@@ -155,8 +155,8 @@ public static partial class EngineKnobs
 
     /// <summary>Host memory, in MB, for owned copies of file-mapped text-encoder weights, so a new prompt re-uploads them from RAM.</summary>
     public static readonly Knob<long> TextEncoderHostCopyMb =
-        Long("vram.textEncoderHostCopyMb", 8192L, KnobScope.Runtime, KnobDomain.Vram,
-            "Host memory, in MB, for copies of file-mapped text-encoder weights, kept while their model is loaded so a new prompt re-uploads them from RAM instead of the file; 0 re-reads the file on every new prompt. A copy is also skipped when it would leave less than 4 GB of host RAM available. Per backend.");
+        Long("vram.textEncoderHostCopyMb", 0L, KnobScope.Runtime, KnobDomain.Vram,
+            "Host memory, in MB, for copies of file-mapped text-encoder weights, kept while their model is loaded so a new prompt re-uploads them from RAM instead of the file; 0 (the default) re-reads the file on every new prompt. A copy is also skipped when it would leave less than 4 GB of host RAM or of commit available. Per backend.");
 
     /// <summary>Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.</summary>
     public static readonly Knob<bool> VaeFullres =

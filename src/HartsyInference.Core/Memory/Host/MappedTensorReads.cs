@@ -8,9 +8,15 @@ public static unsafe class MappedTensorReads
     /// <summary>Whether the tensor's bytes lie inside a memory-mapped file, directly or through a chain of borrowed views.</summary>
     public static bool IsMappedView(Tensor tensor) => !tensor.OwnsMemory && FindMapping(tensor) is not null;
 
+    private static long _bytesRead;
+
+    /// <summary>Bytes read from mapped tensors by this process, for tests that check an upload did not touch the file.</summary>
+    internal static long BytesRead => Interlocked.Read(ref _bytesRead);
+
     /// <summary>Copies <paramref name="count"/> bytes of <paramref name="source"/>, starting at byte <paramref name="offset"/>, into <paramref name="destination"/>.</summary>
     public static void Read(Tensor source, long offset, byte* destination, long count)
     {
+        Interlocked.Add(ref _bytesRead, count);
         if (TensorFileExtents.TryGet(source, out MmapHandle? owner, out long fileStart))
         {
             owner.ReadAt(fileStart + offset, new Span<byte>(destination, checked((int)count)));

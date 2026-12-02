@@ -43,7 +43,7 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// in <see cref="TheEngineLaneReachesThePadLane"/>. Decode lane PSNR 61.4 / 53.7 / 50.2 / 58.9 dB; the bound is 45 dB.
 /// Token ids must be equal.</para></remarks>
 [Trait("Category", "GpuIntegration")]
-public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
+public sealed partial class OvbRealWeightParityTests(ITestOutputHelper output)
 {
     /// <summary>Final-latent relative RMS bound for the dit and pad lanes, and for the engine lane once its padding rows match.</summary>
     private const double FinalLatentRelRms = 0.10;
@@ -319,8 +319,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
             : throw new InvalidOperationException($"{variable} must name an existing file; the real-weight check cannot run.");
 
     /// <summary>Side-model downloads off, and the models root from <c>OVB_PARITY_MODELS_ROOT</c> when it is set.</summary>
-    /// <summary>One prompt encode with its wall time and the bytes this process read from files during it (a cache miss that
-    /// re-reads a mapped encoder shows up here, whatever the page cache held).</summary>
+    /// <summary>One prompt encode with its wall time and the bytes this process read from files during it.</summary>
     private Tensor TimedEncode(Flux2EditPipeline pipeline, int slot, IrisZPrompt prompt, string label)
     {
         ulong before = ProcessReadBytes();
@@ -335,8 +334,9 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
     private static ulong ProcessReadBytes() =>
         OperatingSystem.IsWindows() && GetProcessIoCounters(Process.GetCurrentProcess().Handle, out IoCounters c) ? c.ReadTransferCount : 0;
 
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters);
+    [System.Runtime.InteropServices.LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static partial bool GetProcessIoCounters(IntPtr process, out IoCounters counters);
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private struct IoCounters

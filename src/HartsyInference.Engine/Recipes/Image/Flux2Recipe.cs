@@ -182,6 +182,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             int mlpInner = (int)(config.HiddenSize * config.MlpRatio);
             Flux2CheckpointConverter converter = new Flux2CheckpointConverter(config.HiddenSize, mlpInner);
             Dictionary<string, Tensor> converted = converter.ConvertTransformer(castWeights);
+            bool borrowsSource = castWeights.Any(kvp => ReferenceEquals(kvp.Value, source.Weights[kvp.Key]));
             castWeights.Clear();
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
@@ -191,6 +192,12 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             // Tracked immediately so a failure further down frees the widened copies rather than
             // leaving them to the finalizer.
             checkpoint = new CompositeDisposable(source, prepared);
+            if (!borrowsSource)
+            {
+                // Every tensor was narrowed into a copy; a held mapping would crowd the encoder's file out of the page cache.
+                source.Dispose();
+                checkpoint = prepared;
+            }
 
             // The release's empty-prompt tensor loads first: it can need a download, and nothing heavier exists yet to strand.
             Tensor? irisEmptyPrompt = Flux2Variants.IsIrisZ(variant) ? LoadIrisZEmptyPrompt(context, variant, loaders) : null;

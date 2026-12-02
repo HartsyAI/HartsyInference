@@ -34,18 +34,15 @@ internal static unsafe class GpuTransferHelper
 
         private nint _mappedFence;
 
-        /// <summary>Host RAM a text-encoder copy must leave available, so the copies never push the machine into paging.</summary>
+        /// <summary>Host RAM and commit a text-encoder copy must leave available, so the copies never push the machine into paging.</summary>
         internal const long RetainedCopyHostFloorBytes = 4L << 30;
 
-        /// <summary>Owned host copies of the file-mapped weights marked <see cref="Tensor.RetainHostCopy"/> (text encoders), capped by
-        /// <c>vram.textEncoderHostCopyMb</c>. Pageable: the driver stages a pageable source before the copy call returns, so a copy can be
-        /// freed without waiting on the stream.</summary>
+        /// <summary>Pageable copies of the weights marked <see cref="Tensor.RetainHostCopy"/>, capped by <c>vram.textEncoderHostCopyMb</c>.</summary>
         private StreamedWeightHostCopies? _retainedHostCopies;
 
         private bool _retainedRefusalLogged;
 
-        /// <summary>The RAM copy to upload <paramref name="source"/> from, made from its mapping on first use; false when copies are off,
-        /// over the cap, or would leave less than <see cref="RetainedCopyHostFloorBytes"/> of host RAM. Call under the staging lock.</summary>
+        /// <summary>The host copy to upload <paramref name="source"/> from, made on first use; false when off, full or short of RAM.</summary>
         internal bool TryRetainedHostCopy(Tensor source, long bytes, out nint host)
         {
             host = 0;
@@ -58,14 +55,27 @@ internal static unsafe class GpuTransferHelper
                 _retainedHostCopies = new StreamedWeightHostCopies(capBytes);
             }
             _retainedHostCopies.ReleaseUnmapped();
-            if (!_retainedHostCopies.Holds(source) && HostMemoryInfo.AvailableBytes() is long available
-                && available - bytes < RetainedCopyHostFloorBytes)
+            if (!_retainedHostCopies.Holds(source))
             {
-                LogRetainedRefusal($"{available >> 20} MB of host RAM available, under the {RetainedCopyHostFloorBytes >> 20} MB floor");
-                return false;
+                // Commit too: it can run out while physical RAM still looks free.
+                if (HostMemoryInfo.AvailableBytes() is long available && available - bytes < RetainedCopyHostFloorBytes)
+                {
+                    LogRetainedRefusal($"{available >> 20} MB of host RAM available, under the {RetainedCopyHostFloorBytes >> 20} MB floor");
+                    return false;
+                }
+                if (HostMemoryInfo.AvailableCommitBytes() is long commit && commit - bytes < RetainedCopyHostFloorBytes)
+                {
+                    LogRetainedRefusal($"{commit >> 20} MB of commit available, under the {RetainedCopyHostFloorBytes >> 20} MB floor");
+                    return false;
+                }
             }
+            bool existed = _retainedHostCopies.Holds(source);
             if (_retainedHostCopies.TryGetOrCreate(source, out host, out _))
+            {
+                if (!existed)
+                    Logs.Debug($"[Cuda] Text-encoder host copy {_retainedHostCopies.Count}: {bytes >> 20} MB, {_retainedHostCopies.BytesHeld >> 20} MB held.");
                 return true;
+            }
             LogRetainedRefusal($"the {capBytes >> 20} MB cap holds {_retainedHostCopies.BytesHeld >> 20} MB");
             return false;
         }
@@ -176,7 +186,7 @@ internal static unsafe class GpuTransferHelper
             FreeOrphanedWeightGroups();
             SidecarCache.Clear();
             PendingPersistentFrees.Clear();
-            // Host copies of a model that has been unloaded go with it; a loaded model's stay, they are what spares its next re-read.
+            // Copies of an unloaded model go with it; a loaded model keeps its copies.
             lock (MappedStaging)
                 _retainedHostCopies?.ReleaseUnmapped();
         }
@@ -1132,8 +1142,7 @@ internal static unsafe class GpuTransferHelper
             s.Context?.EnsureCurrent();
             if (source.RetainHostCopy)
             {
-                // A text-encoder weight uploads from its RAM copy, read from the file once: the encoder is freed after each encode
-                // and re-uploaded on the next new prompt, and a file read there runs at disk speed whenever the page cache dropped it.
+                // The encoder is freed after each encode; its re-upload otherwise re-reads a file the page cache may have dropped.
                 lock (s.MappedStaging)
                 {
                     if (s.TryRetainedHostCopy(source, (long)byteSize, out nint copy))
