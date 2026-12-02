@@ -190,7 +190,7 @@ def run_once(pipe, image: Image.Image, prompt: str, noise: torch.Tensor, args, c
         "total_s": total,
         "denoise_s": steps[-1] - record["denoise_start"],
         "first_step_s": steps[0] - record["denoise_start"],
-        "steady_step_s": (steps[-1] - steps[0]) / (len(steps) - 1),
+        "steady_step_s": (steps[-1] - steps[0]) / (len(steps) - 1) if len(steps) > 1 else None,
         "torch_peak_allocated_gib": torch.cuda.max_memory_allocated() / 2**30,
         "torch_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
         "nvidia_smi_peak_mib": sampler.peak_mib,
@@ -261,8 +261,15 @@ def main() -> None:
     if args.offload == "model":
         pipe.enable_model_cpu_offload()
     elif args.offload == "group":
-        pipe.enable_group_offload(onload_device=torch.device("cuda"), offload_device=torch.device("cpu"),
-                                  offload_type="block_level", num_blocks_per_group=1)
+        # The release's block-level group offload, for the transformer and text encoder only: diffusers 0.39 hooks a
+        # group-offloaded VAE on forward(), which vae.encode() never calls, so the VAE (0.3 GB) sits on the card instead.
+        from diffusers.hooks import apply_group_offloading
+
+        for module in (pipe.transformer, pipe.text_encoder):
+            if module is not None:
+                apply_group_offloading(module, onload_device=torch.device("cuda"), offload_device=torch.device("cpu"),
+                                       offload_type="block_level", num_blocks_per_group=1)
+        pipe.vae.to("cuda")
     elif args.offload == "sequential":
         pipe.enable_sequential_cpu_offload()
     else:
