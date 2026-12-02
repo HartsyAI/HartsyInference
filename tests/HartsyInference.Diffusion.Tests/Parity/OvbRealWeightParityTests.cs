@@ -18,18 +18,20 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests.Parity;
 
-/// <summary>Open Vision Banana 4B against diffusers' <c>Flux2KleinPipeline</c> on real weights: the engine half of the comparison.
-/// It reads what <c>tests/python-reference/dump_ovb_reference.py</c> saved (the initial noise, the prompt embeddings, the packed
-/// reference latents, every step's latents and the decoded image), runs the engine's own pipeline, built by <see cref="Flux2Recipe"/>
-/// as the service builds it, stage by stage on the same inputs, and writes each stage to <c>engine.safetensors</c> beside the
-/// reference. <c>tests/python-reference/compare_ovb_reference.py</c> scores the stages; this test asserts only that every stage was
-/// written. Lanes: <b>engine</b> (its own text encoder and VAE encode, the saved noise), <b>pad</b> (the engine lane with diffusers' padding rows of the prompt features, a bisect of the text encoder), <b>dit</b> (the saved embeddings and
-/// reference tokens, so only the denoise loop and the VAE decode are the engine's) and <b>decode</b> (diffusers' final latent through
-/// the engine's VAE decoder). Optional timed runs repeat the engine lane for the speed table.
+/// <summary>Open Vision Banana against diffusers' <c>Flux2KleinPipeline</c> on real weights: the engine half of the comparison.</summary>
+/// <remarks>It reads what <c>tests/python-reference/dump_ovb_reference.py</c> saved (noise, prompt embeddings, packed
+/// reference latents, every step's latents, the decoded image), runs the pipeline <see cref="Flux2Recipe"/> builds for the
+/// service stage by stage on the same inputs, and writes each stage to <c>engine.safetensors</c> beside the reference for
+/// <c>tests/python-reference/compare_ovb_reference.py</c> to score; it asserts only that every stage was written. Lanes:
+/// <b>engine</b> (its own text encoder and VAE encode, the saved noise), <b>pad</b> (the engine lane with diffusers' padding
+/// rows of the prompt features), <b>dit</b> (diffusers' embeddings and reference tokens, so only the denoise loop and the
+/// decode are the engine's) and <b>decode</b> (diffusers' final latent through the engine's VAE decoder). Optional timed runs
+/// repeat the engine lane for the speed table.
 /// <para>Environment: <c>OVB_PARITY_DIT</c> (the transformer's <c>diffusion_pytorch_model.safetensors.index.json</c>),
-/// <c>OVB_PARITY_REF</c> (the reference root's <c>index.json</c>, which lists the task folders), <c>OVB_PARITY_MODELS_ROOT</c>
-/// (optional, the models root holding the Qwen3-4B encoder and the FLUX.2 VAE; side-model downloads stay off),
-/// <c>OVB_PARITY_TIMED_RUNS</c> (optional, default 0), <c>OVB_PARITY_VARIANT</c> (optional, default <c>open-vision-banana-4b</c>) and <c>OVB_PARITY_LOG</c> (<c>debug</c> for the engine's debug lines).</para></summary>
+/// <c>OVB_PARITY_REF</c> (the reference root's <c>index.json</c>, which lists the task folders), and optionally
+/// <c>OVB_PARITY_MODELS_ROOT</c> (holds the text encoder and the FLUX.2 VAE; side-model downloads stay off),
+/// <c>OVB_PARITY_TIMED_RUNS</c> (default 0), <c>OVB_PARITY_VARIANT</c> (default <c>open-vision-banana-4b</c>) and
+/// <c>OVB_PARITY_LOG</c> (<c>debug</c> for the engine's debug lines).</para></remarks>
 [Trait("Category", "GpuIntegration")]
 public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
 {
@@ -103,7 +105,8 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                 try
                 {
                     written["ref_tokens"] = HostF32(engineTokens[0].Tokens);
-                    Run run = Denoise(backend, pipeline, condFeatures, uncondFeatures, engineTokens, reference, photo, steps, guidance, "engine", written);
+                    Run run = Denoise(backend, pipeline, condFeatures, uncondFeatures, engineTokens, reference, photo, steps, guidance,
+                        "engine", written);
                     output.WriteLine($"{task.GetString()} engine lane: text {text.Elapsed.TotalSeconds:F2} s (cond {condSeconds:F2} s), "
                         + $"vae encode {vae.Elapsed.TotalSeconds:F2} s, {run}");
                     if (firstTask)
@@ -156,8 +159,10 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                         try
                         {
                             Run timed = Denoise(backend, pipeline, c, u, tokens, reference, photo, steps, guidance, null, null);
-                            output.WriteLine($"timed run {r + 1}: text {warmText.Elapsed.TotalSeconds:F2} s, vae encode {warmVae.Elapsed.TotalSeconds:F2} s, {timed}");
-                            timings.Add(timed.Timing($"timed{r + 1}", warmText.Elapsed.TotalSeconds, warmVae.Elapsed.TotalSeconds, task.GetString()!, cold: false));
+                            output.WriteLine($"timed run {r + 1}: text {warmText.Elapsed.TotalSeconds:F2} s, "
+                                + $"vae encode {warmVae.Elapsed.TotalSeconds:F2} s, {timed}");
+                            timings.Add(timed.Timing($"timed{r + 1}", warmText.Elapsed.TotalSeconds, warmVae.Elapsed.TotalSeconds,
+                                task.GetString()!, cold: false));
                         }
                         finally
                         {
@@ -183,9 +188,8 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    /// <summary>Writes the three task prompts exactly as the vision route builds them (the segment one for
-    /// <see cref="SegmentClasses"/> under <see cref="OvbPerception.Seed"/>'s first legend) to <c>OVB_PARITY_PROMPTS_OUT</c>, so the
-    /// diffusers reference is run on the engine's own strings.</summary>
+    /// <summary>Writes the three task prompts as the vision route builds them to <c>OVB_PARITY_PROMPTS_OUT</c>, for the reference.</summary>
+    /// <remarks>The segment prompt is for <see cref="SegmentClasses"/> under <see cref="OvbPerception.Seed"/>'s first legend.</remarks>
     [PromptsOutFact]
     public void TheEnginePromptsAreWrittenForTheReference()
     {
@@ -214,8 +218,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>One denoise loop from the saved noise; with a <paramref name="lane"/>, each step's latent and the image are kept in
-    /// <paramref name="written"/>.</summary>
+    /// <summary>One denoise loop from the saved noise; with a <paramref name="lane"/>, each step's latent and the image are kept.</summary>
     private static Run Denoise(IBackend backend, Flux2EditPipeline pipeline, Tensor cond, Tensor uncond, IReadOnlyList<ReferenceLatentTokens> tokens,
         SafeTensorsLoader reference, ImageData photo, int steps, float guidance, string? lane, Dictionary<string, Tensor>? written)
     {
@@ -276,8 +279,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
             $"first step {FirstStep:F2} s, steady {SteadyStep:F3} s/step, denoise {StepEnds[^1]:F2} s, decode {Decode:F2} s, total {Total:F2} s";
     }
 
-    /// <summary><see cref="OvbDecoder"/> on one picture: labels for the segment task (under the legend its prompt was built
-    /// from), inverse depth for depth, normals and their validity for normal.</summary>
+    /// <summary><see cref="OvbDecoder"/> on one picture: segment labels under the prompt's legend, inverse depth, or normals.</summary>
     private static void Decode(string task, string prompt, byte[] rgb, ImageData photo, string source, Dictionary<string, Tensor> written)
     {
         int width = photo.Width, height = photo.Height;
@@ -315,8 +317,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         return rgb;
     }
 
-    /// <summary>A copy of the engine's <c>[1, L, context]</c> <paramref name="features"/> whose rows from <paramref name="validLength"/>
-    /// on (the padding) are diffusers' saved <paramref name="name"/> rows. A valid length of 0 means an unpadded prompt.</summary>
+    /// <summary>A copy of the engine's <paramref name="features"/> with diffusers' padding rows from <paramref name="validLength"/> on.</summary>
     private static Tensor WithPaddingRows(Tensor features, SafeTensorsLoader reference, string name, int validLength)
     {
         Tensor mixed = HostF32(features);

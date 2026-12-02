@@ -246,12 +246,10 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         }
     }
 
-    /// <summary>The <c>[1, L, context]</c> features of <paramref name="prompt"/> in cache <paramref name="slot"/>
-    /// (<see cref="CondSlot"/> or <see cref="UncondSlot"/>). The cache owns the tensor.</summary>
+    /// <summary>The <c>[1, L, context]</c> features of <paramref name="prompt"/> in cache <paramref name="slot"/>, owned by the cache.</summary>
     internal Tensor EncodePrompt(int slot, IrisZPrompt prompt) => _prompts.Encode(slot, prompt.Tokens, prompt.Padding, _denoiser);
 
-    /// <summary>Each <c>[1, 3, H, W]</c> reference as packed, BatchNorm-normalized tokens, with the VAE encoder resident only
-    /// for the call. The caller disposes the tokens.</summary>
+    /// <summary>Each <c>[1, 3, H, W]</c> reference as packed, normalized tokens the caller disposes; the VAE encoder is resident only here.</summary>
     internal ReferenceLatentTokens[] EncodeReferences(IReadOnlyList<Tensor> references)
     {
         Backend.PreloadWeights(_vaeEncoder.EnumerateWeights());
