@@ -7,7 +7,7 @@ README quickstart). Three pieces, run in this order:
 | Piece | What it does |
 |---|---|
 | [`dump_ovb_reference.py`](../../tests/python-reference/dump_ovb_reference.py) | The diffusers call once per task, with every stage captured from inside it (noise, embeddings, reference tokens, per-step latents and velocities, image), plus warm timed runs. `--inputs-from <dump> --dtype fp32` repeats the DiT loop at fp32 on the same inputs (the precision floor); `--text-floor` encodes the prompts with the fp32 text encoder on the CPU. |
-| [`OvbRealWeightParityTests`](../../tests/HartsyInference.Diffusion.Tests/Parity/OvbRealWeightParityTests.cs) | The engine's pipeline, built by `Flux2Recipe` as the service builds it, run stage by stage on the saved inputs: an engine lane (its own encoders, the saved noise), a DiT lane (the saved embeddings and reference tokens) and a decode lane (the saved final latent). Writes `engine.safetensors` beside each reference and `engine_timings.json`. Its second fact writes the prompts exactly as the vision route builds them. |
+| [`OvbRealWeightParityTests`](../../tests/HartsyInference.Diffusion.Tests/Parity/OvbRealWeightParityTests.cs) | The engine's pipeline, built by `Flux2Recipe` as the service builds it, run stage by stage on the saved inputs: an engine lane (its own encoders, the saved noise), a pad lane (diffusers' padding rows of the prompt features), a DiT lane (the saved embeddings and reference tokens) and a decode lane (the saved final latent). Writes `engine.safetensors` beside each reference and `engine_timings.json`. Its second fact writes the prompts exactly as the vision route builds them. |
 | [`compare_ovb_reference.py`](../../tests/python-reference/compare_ovb_reference.py) | Relative RMS per stage, per-step latents and velocities, decoded-image differences, and the release's own decoders on both pictures (mask IoU, depth, normals), with `OvbDecoder` checked against them. |
 
 ## Environment
@@ -100,3 +100,26 @@ $VENV/bin/python tests/python-reference/compare_ovb_reference.py --ref $ROOT/bf1
   real-weight forward comparison. Later steps also carry each side's trajectory, which drifts under CFG 3.5.
 - The decode lane isolates the VAE decoder: diffusers' final latent through the engine's decoder against diffusers' image.
 - Do not change a tolerance to make a row pass; bisect the first stage whose `*_vs_fp32` clearly exceeds `bf16_vs_fp32`.
+
+## The three lanes, and checking an engine fix
+
+One run of step 3 writes every lane into `engine.safetensors`, and step 5 scores each one. Nothing needs selecting.
+
+| Lane | Prompt features | Reference tokens | Answers |
+|---|---|---|---|
+| `engine` | the engine's own | the engine's own | the engine as shipped |
+| `pad` | the engine's for the real tokens, diffusers' for the padding rows | the engine's own | the engine with diffusers' padding rows |
+| `dit` | diffusers' | diffusers' | the denoise loop and decode alone |
+
+To check a change to the text encoder, rebuild the test project and repeat steps 3 and 5 against the existing reference
+dumps (no Python rerun is needed: the reference does not depend on the engine). A change that makes the padding rows match
+diffusers' moves the `engine` lane onto the `pad` lane. The 3060 values on this commit, for COCO `000000032887`:
+
+| Metric | `engine` | `pad` | `dit` |
+|---|---|---|---|
+| Prompt features, padding rows, relRMS vs fp32 (segment cond) | 0.95 | 0 by construction | 0 by construction |
+| Step-0 velocity, relRMS vs fp32 (segment / depth / normal) | 0.48 / 0.55 / 0.54 | 7.2e-3 / 1.1e-2 / 1.5e-2 | 1.5e-3 / 1.9e-3 / 2.3e-3 |
+| Final latent, relRMS vs fp32 | 0.25 / 0.55 / 0.66 | 1.5e-2 / 3.4e-2 / 5.2e-2 | 3.2e-3 / 4.7e-3 / 6.7e-3 |
+| Person IoU vs diffusers bf16 | 0.946 | 0.998 | 0.997 |
+| Depth MAE vs diffusers bf16 | 0.085 | 0.0023 | 0.0014 |
+| Normals, mean angle vs diffusers bf16 | 22.0° | 2.2° | 1.6° |

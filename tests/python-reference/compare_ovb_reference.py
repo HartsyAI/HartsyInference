@@ -195,6 +195,16 @@ def main() -> None:
                            "py_pixels_person_black_margin_lt_20pct": int(np.sum(np.abs(d_person - d_black) < 0.2 * np.maximum(d_person, d_black)))}
             for lane in ("pad", "dit"):
                 r["decode"][f"iou_{lane}_vs_py"] = seg_iou(trainids(en[f"{lane}_image"].astype(np.uint8), colors), a, len(colors))
+            # Per-class pixel counts per picture, at the generated size and after the README's NEAREST resize back to the photo.
+            photo_h, photo_w = py["image_in"].shape[:2]
+            pictures = {"python": py_img, **{lane: en[f"{lane}_image"].astype(np.uint8) for lane in LANES}}
+            r["decode"]["classPixels"] = {}
+            for name, img in pictures.items():
+                back = np.asarray(Image.fromarray(img).resize((photo_w, photo_h), Image.NEAREST))
+                ids, ids_back = trainids(img, colors), trainids(back, colors)
+                r["decode"]["classPixels"][name] = {
+                    "generated": {c["name"]: int(np.sum(ids == i)) for i, c in enumerate(legend)},
+                    "photoSize": {c["name"]: int(np.sum(ids_back == i)) for i, c in enumerate(legend)}}
             if fl_img is not None:
                 c = trainids(fl_img, colors)
                 r["decode"]["iou_bf16_vs_fp32"] = seg_iou(a, c, len(colors))

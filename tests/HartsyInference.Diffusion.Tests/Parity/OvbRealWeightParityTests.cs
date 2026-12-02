@@ -56,6 +56,10 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         using IDisposable restoreLevel = new Restore(() => Core.Logging.Logs.MinLevel = previousLevel);
         using IBackend backend = GpuDevices.OpenCuda();
 
+        // Wall-clock stage marks, so an external nvidia-smi trace can be split by stage.
+        List<Dictionary<string, object>> marks = [];
+        void Mark(string stage) => marks.Add(new() { ["stage"] = stage, ["unix_s"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 });
+        Mark("load");
         Stopwatch load = Stopwatch.StartNew();
         using IRecipePipeline built = new Flux2Recipe().Construct(new RecipeContext
         {
@@ -89,6 +93,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                 IrisZPrompt cond = recipe.Tokenize(prompt), uncond = recipe.Tokenize("");
                 written["cond_ids"] = Ints(cond.Tokens);
                 written["uncond_ids"] = Ints(uncond.Tokens);
+                Mark($"{task.GetString()} text encode");
                 Stopwatch text = Stopwatch.StartNew();
                 Tensor condFeatures = pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, cond);
                 double condSeconds = text.Elapsed.TotalSeconds;
@@ -99,12 +104,14 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
 
                 using Tensor referenceImage = Flux2EditRecipePipeline.ToReferenceTensor(photo);
                 written["ref_image"] = HostF32(referenceImage);
+                Mark($"{task.GetString()} vae encode");
                 Stopwatch vae = Stopwatch.StartNew();
                 ReferenceLatentTokens[] engineTokens = pipeline.EncodeReferences([referenceImage]);
                 vae.Stop();
                 try
                 {
                     written["ref_tokens"] = HostF32(engineTokens[0].Tokens);
+                    Mark($"{task.GetString()} engine lane");
                     Run run = Denoise(backend, pipeline, condFeatures, uncondFeatures, engineTokens, reference, photo, steps, guidance,
                         "engine", written);
                     output.WriteLine($"{task.GetString()} engine lane: text {text.Elapsed.TotalSeconds:F2} s (cond {condSeconds:F2} s), "
@@ -116,6 +123,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                     // the engine's reference tokens. The DiT reads all 512 rows, so this splits the text gap into real and padding.
                     using Tensor padCond = WithPaddingRows(written["cond"], reference, "cond", cond.ValidLength);
                     using Tensor padUncond = WithPaddingRows(written["uncond"], reference, "uncond", uncond.ValidLength);
+                    Mark($"{task.GetString()} pad lane");
                     Run pad = Denoise(backend, pipeline, padCond, padUncond, engineTokens, reference, photo, steps, guidance, "pad", written);
                     output.WriteLine($"{task.GetString()} pad lane: {pad}");
                 }
@@ -128,19 +136,21 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                 using Tensor pyCond = reference.GetTensor("cond");
                 using Tensor pyUncond = reference.GetTensor("uncond");
                 using Tensor pyTokens = reference.GetTensor("ref_tokens");
+                Mark($"{task.GetString()} dit lane");
                 Run dit = Denoise(backend, pipeline, pyCond, pyUncond, [Grid(pyTokens, photo)], reference, photo, steps, guidance, "dit", written);
                 output.WriteLine($"{task.GetString()} dit lane: {dit}");
 
                 // Decode lane: diffusers' final latent through the engine's VAE decoder.
                 using Tensor pyFinal = reference.GetTensor("final_latents");
+                Mark($"{task.GetString()} decode lane");
                 (int patH, int patW) = (photo.Height / 16, photo.Width / 16);
-                written["decode_image"] = Rgb(pipeline.DecodeLatent(pyFinal, patH, patW), photo.Width, photo.Height);
+                written["decode_image"] = Rgb(pipeline.DecodeLatent(pyFinal, patH, patW), patW * 16, patH * 16);
 
                 // The engine's decoder on both pictures, for the comparison with the release's own decode functions.
                 using (Tensor pyImage = reference.GetTensor("image"))
                 {
-                    Decode(task.GetString()!, prompt, Bytes(pyImage), photo, "py", written);
-                    Decode(task.GetString()!, prompt, Bytes(written["engine_image"]), photo, "engine", written);
+                    Decode(task.GetString()!, prompt, pyImage, "py", written);
+                    Decode(task.GetString()!, prompt, written["engine_image"], "engine", written);
                 }
 
                 // Timed runs: the engine lane end to end, as Edit runs it (the prompt cache hits after the first encode, as it does in use).
@@ -148,6 +158,7 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                 {
                     for (int r = 0; r < timedRuns; r++)
                     {
+                        Mark($"timed run {r + 1}");
                         Stopwatch warmText = Stopwatch.StartNew();
                         Tensor c = pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, cond);
                         Tensor u = pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, uncond);
@@ -181,10 +192,12 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
             }
             firstTask = false;
         }
+        Mark("end");
         File.WriteAllText(Path.Combine(refRoot, "engine_timings.json"), JsonSerializer.Serialize(new Dictionary<string, object>
         {
             ["load_s"] = load.Elapsed.TotalSeconds,
             ["runs"] = timings,
+            ["marks"] = marks,
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -280,9 +293,10 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
     }
 
     /// <summary><see cref="OvbDecoder"/> on one picture: segment labels under the prompt's legend, inverse depth, or normals.</summary>
-    private static void Decode(string task, string prompt, byte[] rgb, ImageData photo, string source, Dictionary<string, Tensor> written)
+    private static void Decode(string task, string prompt, Tensor image, string source, Dictionary<string, Tensor> written)
     {
-        int width = photo.Width, height = photo.Height;
+        int width = (int)image.Shape[1], height = (int)image.Shape[0];
+        byte[] rgb = Bytes(image);
         switch (task)
         {
             case "segment":

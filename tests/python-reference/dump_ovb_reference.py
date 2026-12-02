@@ -7,7 +7,7 @@ verbatim. This script makes that same call once per task and captures, from insi
     <out>/index.json                  {"tasks": [...]}: what OvbRealWeightParityTests reads
     <out>/<task>/meta.json            versions, settings, sizes, timings, peak VRAM
     <out>/<task>/reference.safetensors
-        image_in        [H, W, 3]  f32 0..255   the photo the pipeline fed the VAE (after its own area cap and 16-floor)
+        image_in        [h, w, 3]  f32 0..255   the photo as the pipeline holds it before its own resize-and-crop (area-capped at 1 MP)
         noise           [1, 128, H/16, W/16] f32 the initial latents, drawn once on the CPU, rounded to the run dtype (the
                                                 pipeline rounds them so on entry) and passed as `latents=`
         cond, uncond    [1, 512, ctx] f32       the prompt embeddings the call used (uncond is the empty prompt)
@@ -103,16 +103,16 @@ def token_ids(pipe, prompt: str, max_len: int = 512) -> np.ndarray:
     return np.asarray(ids, dtype=np.float32)
 
 
-def fed_image(pipe, path: str) -> Image.Image:
-    """The photo as the pipeline sizes it before preprocess: area-capped at 1 MP, then each side floored to 16."""
+def fed_image(pipe, path: str) -> tuple[Image.Image, int, int]:
+    """The photo as the pipeline holds it before preprocess (area-capped at 1 MP) and the 16-floored size it generates at.
+    The pipeline's own preprocess resizes and centre-crops it to that size, so it is passed uncropped, as the release does."""
     image = load_image(path)
     w, h = image.size
     if w * h > 1024 * 1024:
         image = pipe.image_processor._resize_to_target_area(image, 1024 * 1024)
         w, h = image.size
     multiple = pipe.vae_scale_factor * 2
-    w, h = (w // multiple) * multiple, (h // multiple) * multiple
-    return image.resize((w, h), Image.BICUBIC) if image.size != (w, h) else image
+    return image, (w // multiple) * multiple, (h // multiple) * multiple
 
 
 def run_once(pipe, image: Image.Image, prompt: str, noise: torch.Tensor, args, capture: bool, injected: dict | None = None) -> dict:
@@ -277,8 +277,7 @@ def main() -> None:
     pipe.set_progress_bar_config(disable=True)
     load_s = sync() - load_start
 
-    image = fed_image(pipe, args.image)
-    w, h = image.size
+    image, w, h = fed_image(pipe, args.image)
     noise = torch.randn((1, 128, h // 16, w // 16), generator=torch.Generator(device="cpu").manual_seed(args.seed), dtype=torch.float32)
     noise = noise.to(dtype).float()
 
