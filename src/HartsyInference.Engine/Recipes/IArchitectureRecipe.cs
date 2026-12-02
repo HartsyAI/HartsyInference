@@ -86,4 +86,8 @@ public interface IArchitectureRecipe
     /// overrides it where a variant's pipeline budgets differently and the header alone cannot tell the variants apart.</summary>
     Planning.Memory.RecipeMemoryModel? DescribeMemoryFor(ResolvedModelVariant? variant, ModelAssets.Checkpoints.CheckpointHeader header) =>
         DescribeMemory(header);
+
+    /// <summary>The host copies the load of <paramref name="variant"/> makes; the default declares none, which plans the denoiser as
+    /// mapped views of its file. Independent of <see cref="DescribeMemoryFor"/>, so it never changes VRAM planning.</summary>
+    Planning.Memory.HostMemoryModel? DescribeHostMemoryFor(ResolvedModelVariant? variant) => null;
 }

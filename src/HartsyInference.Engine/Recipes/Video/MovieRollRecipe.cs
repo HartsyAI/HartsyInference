@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Runtime;
@@ -72,6 +73,14 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
 
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+
+    /// <inheritdoc/>
+    /// <remarks>The DiT is held as F16 copies made on the host: BF16 on every backend, the released FP32 on CUDA. A CPU run keeps the FP32
+    /// mapped, which this, written for the GPU path that streams, counts as copied.</remarks>
+    public HostMemoryModel? DescribeHostMemory => new()
+    {
+        DenoiserCopiedAs = stored => stored == DType.BF16 || stored == DType.F32 ? DType.F16 : stored,
+    };
 
     /// <inheritdoc/>
     public bool RefusesUnhonouredPlacements => true;

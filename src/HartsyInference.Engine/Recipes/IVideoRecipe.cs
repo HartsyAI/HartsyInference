@@ -74,4 +74,8 @@ public interface IVideoRecipe
     /// <remarks>Implementations must call the same formulas the pipeline budgets with, so the estimate a host routes on
     /// and the planner that later places the weights cannot disagree.</remarks>
     Planning.Memory.RecipeMemoryModel? DescribeMemory(ModelAssets.Checkpoints.CheckpointHeader header) => null;
+
+    /// <summary>The host copies this family's load makes; the default declares none, which plans the denoiser as mapped views of its
+    /// file. Independent of <see cref="DescribeMemory"/>, so it never changes VRAM planning.</summary>
+    Planning.Memory.HostMemoryModel? DescribeHostMemory => null;
 }

@@ -46,12 +46,75 @@ public static partial class HostMemoryInfo
         return Smaller(machine, cgroup);
     }
 
+    /// <summary>The host RAM this process could ever hold, in bytes, or <c>null</c> if it couldn't be determined.</summary>
+    /// <remarks>Unlike <see cref="AvailableBytes"/> it does not move with what other processes hold, so a plan judged against it gives the
+    /// same answer whatever else is running. Windows: <c>GlobalMemoryStatusEx</c>'s total physical memory. Linux: <c>/proc/meminfo</c>'s
+    /// <c>MemTotal</c>, capped by the memory cgroup (what it still allows plus this process's resident set).</remarks>
+    public static long? TotalBytes()
+    {
+        try
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                MEMORYSTATUSEX status = new() { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+                return GlobalMemoryStatusEx(ref status) ? (long)status.ullTotalPhys : null;
+            }
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                return TotalBytesLinux();
+            }
+        }
+        catch
+        {
+            // Best-effort, as AvailableBytes.
+        }
+        return null;
+    }
+
+    /// <summary>Commit the system can still grant without growing its page file, in bytes; <c>null</c> off Windows or when unread.</summary>
+    /// <remarks>Windows charges commit for every private allocation and for a process's device memory. A system-managed page file
+    /// grows past this figure on demand, so a shortfall is a warning, not a limit.</remarks>
+    public static long? AvailableCommitBytes()
+    {
+        try
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                return null;
+            MEMORYSTATUSEX status = new() { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+            return GlobalMemoryStatusEx(ref status) ? (long)status.ullAvailPageFile : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static long? TotalBytesLinux()
+    {
+        long? machine = null, cgroup = null;
+        try { machine = MemTotalBytes(File.ReadAllText("/proc/meminfo")); }
+        catch (Exception) { /* the cgroup figure, if any, stands alone */ }
+        try
+        {
+            string? mountInfo = File.Exists("/proc/self/mountinfo") ? File.ReadAllText("/proc/self/mountinfo") : null;
+            if (CgroupAvailableBytes("/sys/fs/cgroup", File.ReadAllText("/proc/self/cgroup"), mountInfo) is long left)
+                cgroup = left + Environment.WorkingSet;
+        }
+        catch (Exception) { /* the machine figure stands alone */ }
+        return Smaller(machine, cgroup);
+    }
+
+    /// <summary><c>MemTotal</c> from the text of <c>/proc/meminfo</c>, in bytes, or <c>null</c> when it is missing.</summary>
+    internal static long? MemTotalBytes(string meminfo) => MeminfoBytes(meminfo, "MemTotal:");
+
     /// <summary><c>MemAvailable</c> from the text of <c>/proc/meminfo</c>, in bytes, or <c>null</c> when it is missing.</summary>
-    internal static long? MemAvailableBytes(string meminfo)
+    internal static long? MemAvailableBytes(string meminfo) => MeminfoBytes(meminfo, "MemAvailable:");
+
+    private static long? MeminfoBytes(string meminfo, string key)
     {
         foreach (string line in meminfo.Split('\n'))
         {
-            if (line.StartsWith("MemAvailable:", StringComparison.Ordinal))
+            if (line.StartsWith(key, StringComparison.Ordinal))
             {
                 string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 return parts.Length >= 2 && long.TryParse(parts[1], out long kb) ? kb * 1024 : null;

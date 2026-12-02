@@ -402,6 +402,8 @@ public sealed class InferenceEngine : IInferenceEngine
                         return raced;
                     }
                 }
+                // After the victims left, so the memory they held counts as free; before any of this model's weights load.
+                CheckHostMemory(spec, backend);
                 long freeBeforeBuild = FreeAfterTrim(backend);
                 IRecipePipeline constructed = recipe.Construct(context);
                 residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
@@ -674,6 +676,7 @@ public sealed class InferenceEngine : IInferenceEngine
                         return raced;
                     }
                 }
+                CheckHostMemory(spec, backend);
                 long freeBeforeBuild = FreeAfterTrim(backend);
                 IVideoRecipePipeline constructed = recipe.Construct(context);
                 residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
@@ -1093,6 +1096,14 @@ public sealed class InferenceEngine : IInferenceEngine
         Logs.Info($"[Engine] Pipeline cache: {ByteFormat.Mb(freeBytes)} free, a variant needs about {ByteFormat.Mb(estimatedBytes)} ({basis}) — "
             + (fits ? "keeping cached variants of it." : "evicting idle variants of it."));
         return !fits;
+    }
+
+    /// <summary>Refuses a generation whose host copies cannot fit this machine, and warns when it will page, before any of its weights
+    /// load (<see cref="Planning.Memory.HostMemoryPreflight"/>).</summary>
+    private static void CheckHostMemory(ModelSpec spec, IBackend backend)
+    {
+        long device = backend.GetVramInfo().TotalBytes;
+        Planning.Memory.HostMemoryPreflight.Check(spec, backend, Math.Max(0, device - PlacementPlanner.PerDeviceReserveBytes));
     }
 
     /// <summary>Free device memory after the pool hands back its cached blocks, so a reading shows what is actually held.</summary>

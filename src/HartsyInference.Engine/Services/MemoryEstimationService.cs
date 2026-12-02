@@ -86,9 +86,19 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         PlacementConfig placement = _engine.Placement;
         long primary = Math.Max(0, totalBytes - PlacementPlanner.PerDeviceReserveBytes);
         bool canStream = profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is not null;
-        return Task.FromResult(MemoryFitJudge.Judge(estimate, policy, canStream, primary,
-            primary + PooledShardBytes(placement, profile.Capabilities), OnPrimary(placement, profile.Capabilities)));
+        MemoryFit onDevice = MemoryFitJudge.Judge(estimate, policy, canStream, primary,
+            primary + PooledShardBytes(placement, profile.Capabilities), OnPrimary(placement, profile.Capabilities));
+        HostMemoryFit host = HostMemoryPreflight.Assess(profile, backend.StreamingCache is not null, primary, backend.SupportsResidentQuant,
+            HostMemoryInfo.TotalBytes(), HostMemoryInfo.AvailableBytes(), HostMemoryInfo.AvailableCommitBytes());
+        return Task.FromResult(WithHost(onDevice, host));
     }
+
+    /// <summary><paramref name="device"/> with the host fit attached: a host that cannot hold the run's copies makes it infeasible, as a
+    /// device that cannot hold its weights does.</summary>
+    internal static MemoryFit WithHost(MemoryFit device, HostMemoryFit host) =>
+        host.Verdict == HostMemoryVerdict.Infeasible
+            ? device with { Verdict = MemoryFitVerdict.Infeasible, Reason = host.Reason, Host = host }
+            : device with { Host = host };
 
     /// <summary>Whether a 3D request fits this engine's device by the peak recorded for it: <see cref="MemoryFitVerdict.Unknown"/> when the model has no recorded peak or the device reports no memory.</summary>
     internal MemoryFit AssessMesh(string id, MeshRequest request, VramOverrides? vram = null)

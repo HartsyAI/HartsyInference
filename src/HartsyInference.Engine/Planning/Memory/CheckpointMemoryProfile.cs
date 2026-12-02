@@ -38,12 +38,17 @@ internal sealed class CheckpointMemoryProfile
     /// <see cref="Core.Memory.Vram.Streaming.StreamingWindow"/> reserves. The controller uploads block k + prefetchAhead before it evicts k - 1.</summary>
     internal const int StreamWindowBlocks = Core.Memory.Vram.Streaming.BlockStreamingOptions.DefaultPrefetchAhead + 2;
 
+    /// <summary>Host memory a GPU run holds beside its weights: the CUDA context and the cuBLAS and cuDNN libraries with their host buffers.</summary>
+    internal const long HostRuntimeBytes = 1536L << 20;
+
     private static readonly ConcurrentDictionary<ProfileKey, Lazy<CheckpointMemoryProfile>> Cache = new();
 
     private CheckpointMemoryProfile(string familyId, int defaultFrames, MemoryCapabilities capabilities,
         CheckpointWeightInventory checkpoint, CheckpointWeightInventory? textEncoder, CheckpointWeightInventory? vae,
-        RecipeMemoryModel? model)
+        RecipeMemoryModel? model, HostMemoryModel? hostModel, CheckpointWeightInventory hostCheckpoint)
     {
+        HostModel = hostModel;
+        HostCheckpoint = hostCheckpoint;
         FamilyId = familyId;
         DefaultFrames = defaultFrames;
         Capabilities = capabilities;
@@ -69,6 +74,12 @@ internal sealed class CheckpointMemoryProfile
     private CheckpointWeightInventory? Vae { get; }
 
     private RecipeMemoryModel? Model { get; }
+
+    private HostMemoryModel? HostModel { get; }
+
+    /// <summary>The checkpoint as the recipe loads it: every shard when the spec names one shard file, which <see cref="Checkpoint"/>
+    /// reads alone.</summary>
+    private CheckpointWeightInventory HostCheckpoint { get; }
 
     /// <summary>The cached profile for <paramref name="spec"/>, reading its header(s) on first use only.</summary>
     /// <exception cref="FileNotFoundException">The spec names no readable checkpoint.</exception>
@@ -129,6 +140,44 @@ internal sealed class CheckpointMemoryProfile
         };
     }
 
+    /// <summary>The host memory a run holds: the weight copies the load makes, the weights it reads as file views, the runtime, and
+    /// when <paramref name="streamed"/> the streaming window's host staging.</summary>
+    /// <remarks>Each text encoder's token embedding is counted as an F32 copy, which the encoder loaders make. The denoiser's copies
+    /// come from the recipe's <see cref="HostMemoryModel"/>; a family that declares none is counted with its denoiser mapped.</remarks>
+    public HostMemoryEstimate HostEstimate(bool streamed)
+    {
+        List<HostMemoryPart> parts = [];
+        (long ditOwned, long ditMapped) = HostCheckpoint.HostBytes(MemoryComponent.Denoiser, HostModel?.DenoiserCopiedAs,
+            HostModel?.DenoiserNvfp4As, embeddingToF32: false);
+        parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped));
+        CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
+        if (encoder is not null)
+        {
+            (long owned, long mapped) = encoder.HostBytes(MemoryComponent.TextEncoder, null, HostModel?.TextEncoderNvfp4As, embeddingToF32: true);
+            parts.Add(new HostMemoryPart("text encoder", owned, mapped));
+        }
+        CheckpointWeightInventory? vae = HostCheckpoint.Has(MemoryComponent.Vae) ? HostCheckpoint : Vae;
+        if (vae is not null)
+        {
+            (long owned, long mapped) = vae.HostBytes(MemoryComponent.Vae, null, null, embeddingToF32: false);
+            parts.Add(new HostMemoryPart("VAE", owned, mapped));
+        }
+        parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
+        if (streamed && HostCheckpoint.DenoiserBlockCount > 0 && HostCheckpoint.StoredBytes(MemoryComponent.Denoiser) is > 0 and long stored)
+        {
+            // The streaming window's blocks staged on the host, at the size the denoiser holds them.
+            long window = HostCheckpoint.DenoiserWidestBlockBytes * Math.Min(StreamWindowBlocks, HostCheckpoint.DenoiserBlockCount);
+            parts.Add(new HostMemoryPart("streaming staging", (long)((Int128)window * (ditOwned + ditMapped) / stored), 0));
+        }
+        return new HostMemoryEstimate
+        {
+            OwnedBytes = parts.Sum(part => part.OwnedBytes),
+            MappedBytes = parts.Sum(part => part.MappedBytes),
+            Declared = HostModel is not null,
+            Parts = parts,
+        };
+    }
+
     /// <summary>A component's bytes: bundled in the checkpoint when it carries one, else the recipe's side model.</summary>
     private long ComponentBytes(MemoryComponent component, CheckpointWeightInventory? side, Func<DType, bool> quant) =>
         Checkpoint.Has(component) ? Checkpoint.ResidentBytes(component, quant) : side?.ResidentBytes(component, quant) ?? 0;
@@ -144,6 +193,7 @@ internal sealed class CheckpointMemoryProfile
 
         MemoryCapabilities capabilities;
         RecipeMemoryModel? model;
+        HostMemoryModel? hostModel;
         int defaultFrames = 1;
         if (video)
         {
@@ -152,6 +202,7 @@ internal sealed class CheckpointMemoryProfile
                 ?? throw new RecipeNotRegisteredException(Modality.Video, familyId, VideoRecipeRegistry.RegisteredNames);
             capabilities = recipe.MemorySupports;
             model = recipe.DescribeMemory(representative);
+            hostModel = recipe.DescribeHostMemory;
             defaultFrames = recipe.DefaultsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec)).Frames;
         }
         else
@@ -161,10 +212,31 @@ internal sealed class CheckpointMemoryProfile
             ResolvedModelVariant? variant = recipe is null ? null : RecipeResolution.ResolveVariant(recipe.Variants, spec);
             capabilities = recipe?.MemorySupportsFor(variant) ?? MemoryCapabilities.None;
             model = recipe?.DescribeMemoryFor(variant, representative);
+            hostModel = recipe?.DescribeHostMemoryFor(variant);
         }
         return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
-            SideInventory(model?.Vae, MemoryComponent.Vae), model);
+            SideInventory(model?.Vae, MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint);
+    }
+
+    /// <summary>Every shard of the set a single-file spec names one of, as the recipes load it; null when the file stands alone or a
+    /// sibling cannot be read.</summary>
+    private static CheckpointWeightInventory? ShardSet(ModelLayout layout)
+    {
+        if (layout.Kind != ModelLayoutKind.SingleFile)
+            return null;
+        try
+        {
+            IReadOnlyList<string> shards = HfCheckpointDirectory.CheckpointFiles(layout.RepresentativeFile);
+            return shards.Count > 1
+                ? CheckpointWeightInventory.FromFiles(shards.Select(shard =>
+                    ((IEnumerable<ModelAssets.SafeTensors.SafeTensorDescriptor>)CheckpointHeader.Read(shard).Descriptors.Values, MemoryComponent.Denoiser)))
+                : null;
+        }
+        catch (Exception unreadable) when (unreadable is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return null;
+        }
     }
 
     /// <summary>One file's descriptors, reusing the representative header already read.</summary>

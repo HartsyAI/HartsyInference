@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.LongCat;
 using HartsyInference.Audio.Models.Whisper;
@@ -157,6 +158,9 @@ public sealed class LongCatAvatarRecipe : IVideoRecipe, IVideoDeviceCheck
 
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+
+    /// <inheritdoc/>
+    public HostMemoryModel? DescribeHostMemory => LongCatRecipeSupport.HostMemory;
 
     /// <inheritdoc/>
     string? IVideoDeviceCheck.DeviceRefusal(IBackend backend, string checkpointPath) =>

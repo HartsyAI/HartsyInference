@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
@@ -116,6 +117,16 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             Vae = SideModels.Flux2Vae,
         };
     }
+
+    /// <inheritdoc/>
+    /// <remarks>Every build narrows its DiT into F16 copies at load (<see cref="LoadedDType"/>) and opens the checkpoint with the default
+    /// options, which unpack NVFP4 to F16. The text encoder opens for an NVFP4 consumer: fp8 copies on a card without FP4 tensor cores.</remarks>
+    public HostMemoryModel? DescribeHostMemoryFor(ResolvedModelVariant? variant) => new()
+    {
+        DenoiserCopiedAs = stored => LoadedDType(variant, stored),
+        DenoiserNvfp4As = DType.F16,
+        TextEncoderNvfp4As = DType.F8E4M3,
+    };
 
     /// <summary>The length the Qwen3 tokenizer pads every prompt to (diffusers' <c>max_sequence_length</c>).</summary>
     public const int QwenPromptTokens = 512;
@@ -332,7 +343,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     /// <summary>The dtype a checkpoint tensor is held in after load: BF16 narrows to F16 (same footprint, supported by every op),
     /// and an Open Vision Banana FP32 tensor does too, since its release is fp32 and was trained and evaluated in bf16, so a 4B
     /// DiT stays 7.75 GB resident instead of 15.5 GB. Everything else, quantized tensors included, is kept as read.</summary>
-    internal static DType LoadedDType(ResolvedModelVariant variant, DType stored) =>
+    internal static DType LoadedDType(ResolvedModelVariant? variant, DType stored) =>
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
 
     /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no cast weight borrows from the source.</summary>

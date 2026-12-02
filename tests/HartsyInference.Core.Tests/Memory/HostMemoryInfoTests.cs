@@ -21,6 +21,21 @@ public sealed class HostMemoryInfoTests : IDisposable
     }
 
     [Fact]
+    public void MemTotal_IsReadInBytes()
+    {
+        Assert.Equal(8L * 1024, HostMemoryInfo.MemTotalBytes("MemTotal:  8 kB\nMemFree:  1 kB\nMemAvailable:  3 kB\n"));
+        Assert.Null(HostMemoryInfo.MemTotalBytes("MemFree:  1 kB\n"));
+    }
+
+    [Fact]
+    public void TotalIsAtLeastWhatIsAvailable()
+    {
+        // Both read live: on a platform that answers, the machine's total can never be below what is free on it.
+        if (HostMemoryInfo.TotalBytes() is long total && HostMemoryInfo.AvailableBytes() is long available)
+            Assert.True(total >= available, $"total {total} below available {available}");
+    }
+
+    [Fact]
     public void V2_LimitLessWorkingSet_CountsInactiveFileCacheAsFree()
     {
         // A 46 GiB pod with 40 GiB charged, 10 GiB of it inactive file cache: 46 - (40 - 10) = 16 GiB.
