@@ -321,16 +321,11 @@ class BuildCocoSampleTest(unittest.TestCase):
 
 
 class StepTimesTest(unittest.TestCase):
-    LOG = ('[90m[dbg][0m Flux2 step 1/3 done in 2000ms
-'
-           'Flux2 step 2/3 done in 1000ms
-'
-           'noise unrelated 5ms
-'
-           'Flux2 step 3/3 done in 3000ms
-'
-           'Flux2 complete in 7500ms (seed=0)
-')
+    LOG = ('\x1b[90m[dbg]\x1b[0m Flux2 step 1/3 done in 2000ms\n'
+           'Flux2 step 2/3 done in 1000ms\n'
+           'noise unrelated 5ms\n'
+           'Flux2 step 3/3 done in 3000ms\n'
+           'Flux2 complete in 7500ms (seed=0)\n')
 
     def test_per_step_mean_and_complete_time(self):
         r = step_times.parse(self.LOG)
@@ -340,15 +335,11 @@ class StepTimesTest(unittest.TestCase):
         self.assertEqual(r['complete_ms'], 7500)
 
     def test_a_log_without_timing_lines_reports_zero_steps(self):
-        r = step_times.parse('masks 5
-')
+        r = step_times.parse('masks 5\n')
         self.assertEqual((r['steps'], r['s_per_step'], r['complete_ms']), (0, 0.0, None))
 
     def test_a_repeated_step_keeps_its_last_time(self):
-        r = step_times.parse('X step 1/2 done in 9000ms
-X step 1/2 done in 1000ms
-X step 2/2 done in 3000ms
-')
+        r = step_times.parse('X step 1/2 done in 9000ms\nX step 1/2 done in 1000ms\nX step 2/2 done in 3000ms\n')
         self.assertEqual(r['steps'], 2)
         self.assertAlmostEqual(r['denoise_s'], 4.0)
 
