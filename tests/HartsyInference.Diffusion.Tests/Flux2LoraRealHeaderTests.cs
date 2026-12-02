@@ -6,11 +6,13 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>Header-level mapping check of a real FLUX.2 Klein LoRA against a real converted FLUX.2 DiT, with no merge and no forward:
-/// every parsed layer must name a weight the converter produces, with the delta's [out, in] equal to that weight's shape. The DiT's
-/// converted shapes are derived from its safetensors headers by the converter's two diffusers splits (<c>ff.linear_in</c> into gate and
-/// up halves, a single block's <c>attn.to_qkv_mlp_proj</c> into q, k, v, gate and up). Skipped until HARTSY_FLUX2_LORA names the adapter
-/// and HARTSY_FLUX2_DIT_INDEX the diffusers-layout DiT's <c>diffusion_pytorch_model.safetensors.index.json</c>.</summary>
+/// <summary>Header-level mapping check of a real FLUX.2 Klein LoRA against a real FLUX.2 DiT. It checks names and shapes only: no
+/// merge, no forward, and not the converter itself. Every parsed layer must name a converted weight, with the delta's [out, in] equal to
+/// that weight's shape. The converted shapes are derived from the DiT's safetensors headers by restating, for shapes alone, the
+/// converter's two diffusers splits (<c>ff.linear_in</c> into gate and up halves, a single block's <c>attn.to_qkv_mlp_proj</c> into
+/// q, k, v, gate and up), so that a 4B DiT is never read or copied. The splits' row order is held to the real converter by
+/// <see cref="Flux2LoraMapperTests"/> on the tiny checkpoint. Skipped until HARTSY_FLUX2_LORA names the adapter and
+/// HARTSY_FLUX2_DIT_INDEX the diffusers-layout DiT's <c>diffusion_pytorch_model.safetensors.index.json</c>.</summary>
 [Trait("Category", "Integration")]
 public sealed class Flux2LoraRealHeaderTests(ITestOutputHelper output)
 {
