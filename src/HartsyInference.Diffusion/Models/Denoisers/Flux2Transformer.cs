@@ -245,12 +245,10 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
         int hPacked, int wPacked, ReadOnlySpan<float> gridTimes) =>
         ForwardReferenceLayout(backend, packedTokens, textEmbeddings, sigma, null, hPacked, wPacked, gridTimes);
 
-    /// <summary><see cref="ForwardWithReferences(IBackend, Tensor, Tensor, float, int, int, ReadOnlySpan{float})"/> with the
-    /// timestep sinusoid supplied instead of built from a sigma. A parity test passes the reference's own sinusoid here, so
-    /// everything after that table is compared at the float32 rounding floor: float32 <c>exp</c> differs by an ulp between
-    /// libraries, and at a phase of hundreds of radians that alone moves the velocity by about 1e-5 (see
-    /// <see cref="DiTUtils.SinusoidalTimestepEmbedding"/>).</summary>
-    /// <param name="timestepSinusoid"><c>[1, timestep channels]</c> F32, laid out <c>[cos, sin]</c>.</param>
+    /// <summary><see cref="ForwardWithReferences(IBackend, Tensor, Tensor, float, int, int, ReadOnlySpan{float})"/> from a
+    /// supplied timestep sinusoid, so a parity test can pass the reference's own table (it is not bit-reproducible, see
+    /// <see cref="DiTUtils.SinusoidalTimestepEmbedding"/>) and compare everything after it.</summary>
+    /// <param name="timestepSinusoid"><c>[1, timestep channels]</c> F32, laid out <c>[cos, sin]</c>; it stays the caller's.</param>
     internal Tensor ForwardWithReferences(IBackend backend, Tensor packedTokens, Tensor textEmbeddings, Tensor timestepSinusoid,
         int hPacked, int wPacked, ReadOnlySpan<float> gridTimes)
     {
@@ -873,8 +871,7 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
         temb.Dispose();
     }
 
-    /// <param name="timestepSinusoid">The timestep sinusoid to use instead of the one built from <paramref name="sigma"/>;
-    /// it stays the caller's.</param>
+    /// <summary>The timestep embedding of <paramref name="sigma"/>, or of a caller-owned <paramref name="timestepSinusoid"/>.</summary>
     private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, float guidanceScale, int batch,
         Tensor? timestepSinusoid = null)
     {

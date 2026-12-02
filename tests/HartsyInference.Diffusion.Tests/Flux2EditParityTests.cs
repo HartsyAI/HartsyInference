@@ -26,30 +26,19 @@ public sealed class Flux2EditParityTests
 {
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "flux2_edit_tiny");
 
-    // All tolerances are relative RMS, set from measurements on Windows x64 (.NET 10, CPU backend) against the fixture.
-    //
-    // From diffusers' own timestep sinusoid (timestep_sinusoid.safetensors) the forward sits at the float32 rounding floor:
-    // 4.8e-7 from diffusers F32, 3.2e-7 from its float64 run and 4.0e-7 for the target-only call, where diffusers F32 is itself
-    // 3.7e-7 from float64. Every stage was bisected against float64 (dump_flux2_edit_tiny.py --stages) and none leaves the floor.
-    // The bound is 3x the measurement.
+    // Relative RMS, measured on Windows x64 against the fixture; the bisect is in TROUBLESHOOTING.md (parity methodology).
+    // From diffusers' own timestep sinusoid: 4.8e-7 (F32), 3.2e-7 (float64), 4.0e-7 (target only). diffusers F32 is itself
+    // 3.7e-7 from float64, so this is the rounding floor; the bound is 3x the measurement.
     private const double ForwardTolerance = 1.5e-6;
 
-    // The stock forward builds its own sinusoid, the one stage that is off the floor, and not through an engine error. At
-    // timestep 600 the phase reaches 600 rad, where a float32 ulp is 6e-5 rad, so a frequency that rounds one ulp apart moves
-    // its (cos, sin) pair by 6e-5. This engine's float32 exp is correctly rounded on all 128 frequencies; torch's is one ulp off
-    // on 6 of them, and index 2 has a phase of 520 rad. Measured: the sinusoid is 5.4e-6 from diffusers', and the velocity
-    // 7.9e-6 from diffusers F32, 8.1e-6 from its float64 run (which is built on the same float32 sinusoid) and 8.1e-6 for the
-    // target-only call. Replacing only the sinusoid inside diffusers with a correctly rounded one moves diffusers by the same
-    // 8.1e-6. Neither table is the more accurate: this one is 6.3e-6 and diffusers' 5.4e-6 from the exact float64 table. The
-    // bounds are about 2.5x the measurement, because another platform's exp can round other frequencies differently. They
-    // still cannot hide a layout error such as a wrong T coordinate or timestep, which moves the output by 1e-2 or more.
+    // Stock path, own sinusoid: velocity 7.9e-6 to 8.1e-6; the sinusoid is 5.4e-6 from diffusers' and 6.3e-6 from the exact
+    // table (diffusers': 5.4e-6). One frequency rounds an ulp apart in torch's exp at a phase of 520 rad; another platform's
+    // exp can round others, hence about 2.5x. A wrong T coordinate or timestep moves the output by 1e-2 or more.
     private const double StockForwardTolerance = 2e-5;
     private const double SinusoidTolerance = 1.5e-5;
 
-    // Loop, measured after steps 0, 1 and 2: 6.7e-6, 5.6e-5, 3.2e-5. Step 0 (sigma exactly 1) is the sinusoid alone: against a
-    // diffusers loop given a correctly rounded sinusoid it is 6.6e-7. From step 1 the scheduler adds an ulp of its own: its
-    // sigma there is 0.9337084 where diffusers has 0.93370837, so the timestep is 933.70844 against 933.7084 and every
-    // high-frequency phase moves by an ulp. CFG 3.5 amplifies both.
+    // Loop after steps 0, 1, 2: 6.7e-6, 5.6e-5, 3.2e-5. Step 0 is the sinusoid alone. From step 1 the scheduler's sigma is an
+    // ulp from diffusers' (0.9337084 against 0.93370837), which moves every high-frequency phase; CFG 3.5 amplifies both.
     private const double FirstStepTolerance = 2e-5;
     private const double LoopTolerance = 2e-4;
 

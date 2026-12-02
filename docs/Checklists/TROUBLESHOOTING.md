@@ -37,9 +37,9 @@ element-wise `<1e-7`; GroupNorm/LayerNorm `<1e-6`; Linear/Conv GEMM `<1e-5`; ful
 **The timestep sinusoid is off the FP32 floor by itself, and a float64 reference does not show it.** Its phases
 reach hundreds of radians (timestep × frequency), where one float32 ulp is 6e-5 rad, so one frequency that rounds
 an ulp apart moves its `(cos, sin)` pair by 6e-5. Float32 `exp` is not the same in every library: at 256 channels
-`MathF.Exp` is correctly rounded on all 128 frequencies (Windows), torch's CPU `exp` on 122, numpy's on 75. That
-alone puts `DiTUtils.SinusoidalTimestepEmbedding` 5e-6 relative RMS from diffusers and the velocity of a tiny DiT
-about 1e-5 from it. diffusers builds the sinusoid in float32 even in a `.double()` model
+`MathF.Exp` is correctly rounded on all 128 frequencies (Windows x64), torch 2.6.0's CPU `exp` on 122, numpy
+2.5.4's on 75. That alone puts `DiTUtils.SinusoidalTimestepEmbedding` 5e-6 relative RMS from diffusers and the
+velocity of a tiny DiT about 1e-5 from it. diffusers builds the sinusoid in float32 even in a `.double()` model
 (`get_timestep_embedding`: float32 `arange`, `timesteps.float()`), so its float64 run carries the same table and
 the gap looks like an engine error against both. Neither table is the more accurate one (each is 5e-6 to 6e-6 from
 the exact table). To bisect past it, feed the reference's own sinusoid and compare the stages after it; a timestep
