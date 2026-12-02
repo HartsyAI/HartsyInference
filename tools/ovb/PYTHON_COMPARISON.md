@@ -125,10 +125,11 @@ the card. The engine caches prompt features per slot. So the engine's step-3 tim
 | One cache-miss encode with the encoder file in the page cache (earlier runs) | 1.3–1.5 s |
 | diffusers 0.43 / torch 2.15, and 0.39 / torch 2.11 | 63.7 s and 71.8 s (text 2.5 s and 2.0 s) |
 
-The engine's encoder (5.6 GB fp8) is read through a file mapping on each load. A cache-miss encode is fast while the file
-stays in the OS page cache, and runs at disk speed once other processes evict it: on this PC that is an HDD RAID, with other
-agents holding 25 GB of host RAM during step 3b. Steady s/step is unaffected by any of this: 1.87–2.05 s for the engine
-across runs, 1.96 and 2.34 s for diffusers.
+The engine's encoder (5.6 GB fp8) is uploaded from its file mapping each time a cache miss reloads it. Why a miss cost about
+22 s in step 3b, where a miss right after another took 1.5 s in earlier runs, is not established: step 3b ran with 29 GB of
+host RAM free, so the earlier statement here that another agent's 25 GB process evicted the file was wrong (that process
+started after the run). The cold-encode work measures the file bytes read per miss to settle it. Steady s/step is unaffected:
+1.87–2.05 s for the engine across runs, 1.96 and 2.34 s for diffusers.
 
 ## 9B on a 24 GB card
 
