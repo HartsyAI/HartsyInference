@@ -28,9 +28,11 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
     /// <summary>Largest manifest read; anything bigger is not a merge manifest.</summary>
     private const long MaxManifestBytes = 64L * 1024;
 
-    /// <summary>The <c>format</c> of each <see cref="MergeManifestFileName"/> beside the checkpoint: in its folder for a file,
-    /// anywhere under it for a directory. It names a build when neither a tensor nor a file name does: Open Vision Banana's
-    /// release keeps its shards in <c>final_models/4B/zeroshot/checkpoint-.../transformer/</c>, whose only signature is this file.</summary>
+    /// <summary>The <c>format</c> of each <see cref="MergeManifestFileName"/> that names this checkpoint: the one in a file's folder
+    /// whose <c>shards[].name</c> lists that file, or for a directory each one under it listing a <c>.safetensors</c> file in its own
+    /// folder. A manifest marks the checkpoint it lists, not every file beside it. It names a build when neither a tensor nor a
+    /// file name does: Open Vision Banana's release keeps its shards in <c>final_models/4B/zeroshot/checkpoint-.../transformer/</c>,
+    /// whose only signature is this file.</summary>
     public IReadOnlyList<string> ManifestFormats { get; init; } = [];
 
     /// <summary>A probe with no keys, metadata or names.</summary>
@@ -56,10 +58,12 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
                 AddContainerNames(path, fileNames);
             foreach (string file in files)
                 ReadFileInto(file, keys, shapes, metadata);
-            string? folder = Path.GetDirectoryName(Path.GetFullPath(path));
+            string full = Path.GetFullPath(path);
+            string? folder = Path.GetDirectoryName(full);
             return new CheckpointProbe(keys, shapes, metadata, fileNames)
             {
-                ManifestFormats = folder is null ? [] : ManifestFormatsOf([Path.Combine(folder, MergeManifestFileName)]),
+                ManifestFormats = folder is null ? []
+                    : ManifestFormatsOf([(Path.Combine(folder, MergeManifestFileName), [Path.GetFileName(full)])]),
             };
         }
         if (!Directory.Exists(path))
@@ -67,37 +71,48 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
             return Empty;
         }
         fileNames.Add(Path.GetFileName(Path.TrimEndingDirectorySeparator(path)));
+        // One walk: the weights, and the manifests with the weight files beside each.
+        List<string> manifests = [];
+        Dictionary<string, List<string>> weightsByFolder = new(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (string file in Directory.EnumerateFiles(path, "*.safetensors", SearchOption.AllDirectories))
+            foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
             {
+                string name = Path.GetFileName(file);
+                if (string.Equals(name, MergeManifestFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    manifests.Add(file);
+                    continue;
+                }
+                if (!string.Equals(Path.GetExtension(file), ".safetensors", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 fileNames.Add(Path.GetFileNameWithoutExtension(file));
                 ReadFileInto(file, keys, shapes, metadata);
+                string folder = Path.GetDirectoryName(file) ?? "";
+                if (!weightsByFolder.TryGetValue(folder, out List<string>? names))
+                    weightsByFolder[folder] = names = [];
+                names.Add(name);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Logs.Warning($"[CheckpointProbe] Could not scan '{path}': {ex.Message}");
         }
-        IReadOnlyList<string> manifests;
-        try
+        return new CheckpointProbe(keys, shapes, metadata, fileNames)
         {
-            manifests = Directory.EnumerateFiles(path, MergeManifestFileName, SearchOption.AllDirectories).ToList();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            manifests = [];
-        }
-        return new CheckpointProbe(keys, shapes, metadata, fileNames) { ManifestFormats = ManifestFormatsOf(manifests) };
+            ManifestFormats = ManifestFormatsOf(manifests.Select(manifest =>
+                (manifest, (IReadOnlyCollection<string>)(weightsByFolder.GetValueOrDefault(Path.GetDirectoryName(manifest) ?? "") ?? [])))),
+        };
     }
 
-    /// <summary>The <c>format</c> string of each readable manifest in <paramref name="manifests"/>, in order. A missing file adds
-    /// nothing; an oversized or malformed one, or one without a string <c>format</c>, adds nothing and says so at debug level.
-    /// Only these files are read, and nothing is fetched.</summary>
-    private static IReadOnlyList<string> ManifestFormatsOf(IEnumerable<string> manifests)
+    /// <summary>The <c>format</c> string of each readable manifest in <paramref name="manifests"/> whose <c>shards[].name</c> lists one
+    /// of its <c>Weights</c> (file names in the manifest's folder), in order. A missing file adds nothing; an oversized or malformed
+    /// one, one without a string <c>format</c>, or one that lists none of the weights adds nothing and says so at debug level. A
+    /// UTF-8 byte-order mark is accepted. Only these files are read, and nothing is fetched.</summary>
+    private static IReadOnlyList<string> ManifestFormatsOf(IEnumerable<(string Manifest, IReadOnlyCollection<string> Weights)> manifests)
     {
         List<string> formats = [];
-        foreach (string manifest in manifests)
+        foreach ((string manifest, IReadOnlyCollection<string> weights) in manifests)
         {
             try
             {
@@ -109,13 +124,23 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
                     Logs.Debug($"[CheckpointProbe] Ignoring '{manifest}': {info.Length} bytes is over the {MaxManifestBytes}-byte manifest limit.");
                     continue;
                 }
-                using JsonDocument document = JsonDocument.Parse(File.ReadAllBytes(manifest));
-                if (document.RootElement.ValueKind == JsonValueKind.Object
-                    && document.RootElement.TryGetProperty("format", out JsonElement format) && format.ValueKind == JsonValueKind.String
-                    && format.GetString() is { Length: > 0 } value)
-                    formats.Add(value);
-                else
+                byte[] bytes = File.ReadAllBytes(manifest);
+                ReadOnlyMemory<byte> json = bytes.AsSpan().StartsWith(Utf8Bom) ? bytes.AsMemory(Utf8Bom.Length) : bytes;
+                using JsonDocument document = JsonDocument.Parse(json);
+                JsonElement root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Object
+                    || !root.TryGetProperty("format", out JsonElement format) || format.ValueKind != JsonValueKind.String
+                    || format.GetString() is not { Length: > 0 } value)
+                {
                     Logs.Debug($"[CheckpointProbe] Ignoring '{manifest}': no string \"format\" field.");
+                    continue;
+                }
+                if (!ListsAny(root, weights))
+                {
+                    Logs.Debug($"[CheckpointProbe] Ignoring '{manifest}': its shards[].name lists none of {string.Join(", ", weights)}.");
+                    continue;
+                }
+                formats.Add(value);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
@@ -123,6 +148,23 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
             }
         }
         return formats;
+    }
+
+    private static ReadOnlySpan<byte> Utf8Bom => [0xEF, 0xBB, 0xBF];
+
+    /// <summary>True when the manifest's <c>shards</c> array holds an entry whose string <c>name</c> is one of <paramref name="weights"/>
+    /// (compared as file names are on Windows, ignoring case).</summary>
+    private static bool ListsAny(JsonElement root, IReadOnlyCollection<string> weights)
+    {
+        if (weights.Count == 0 || !root.TryGetProperty("shards", out JsonElement shards) || shards.ValueKind != JsonValueKind.Array)
+            return false;
+        foreach (JsonElement shard in shards.EnumerateArray())
+        {
+            if (shard.ValueKind == JsonValueKind.Object && shard.TryGetProperty("name", out JsonElement name)
+                && name.ValueKind == JsonValueKind.String && weights.Contains(name.GetString() ?? "", StringComparer.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>The whole shard set <paramref name="file"/> belongs to (<see cref="HfCheckpointDirectory.CheckpointFiles"/>),

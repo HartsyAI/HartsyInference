@@ -1,5 +1,8 @@
 using HartsyInference.Core.Imaging;
+using HartsyInference.Core.Logging;
+using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Vision;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
@@ -33,11 +36,29 @@ public static class OvbPerception
     /// <summary>The release's sampling seed, so a run is repeatable.</summary>
     public const int Seed = 0;
 
-    /// <summary>Whether <paramref name="spec"/> is one of the Open Vision Banana catalog entries.</summary>
+    /// <summary>Whether <paramref name="spec"/> is Open Vision Banana: one of its catalog entries, or a FLUX.2 checkpoint (by path)
+    /// whose resolved variant is OVB.</summary>
     public static bool Handles(ModelSpec spec)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        return spec.Catalog?.Id is "open-vision-banana-4b" or "open-vision-banana-9b";
+        if (spec.Catalog?.Id is "open-vision-banana-4b" or "open-vision-banana-9b")
+            return true;
+        // A path, or the flux2 family with a variant hint: the resolved variant decides, as it does for image generation, so a
+        // release folder given by path (OVB by its merge manifest) runs the perception route too.
+        if (spec.Modality != Modality.Image || string.IsNullOrEmpty(spec.LocalPath)
+            || spec.Catalog is not null && !string.Equals(spec.Catalog.Id, Flux2Variants.Catalog.FamilyId, StringComparison.Ordinal))
+            return false;
+        try
+        {
+            return string.Equals(InferenceEngine.ResolveFamilyId(spec), Flux2Variants.Catalog.FamilyId, StringComparison.Ordinal)
+                && Flux2Variants.IsOpenVisionBanana(RecipeResolution.ResolveVariant(Flux2Variants.Catalog, spec));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException
+            or NotSupportedException or ArgumentException or InvalidDataException)
+        {
+            Logs.Debug($"[Open Vision Banana] '{spec.LocalPath}' is not routed to the perception tasks: {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>Semantic segmentation of <paramref name="image"/> into <paramref name="classes"/>. <paramref name="legends"/> above

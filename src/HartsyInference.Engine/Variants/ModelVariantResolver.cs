@@ -57,13 +57,15 @@ public static class ModelVariantResolver
                 }
                 // A fine-tune the weights cannot tell from this base is named by its release's manifest, then its file or
                 // folder, when no hint picked a different variant: a host that only knows the base's class (or a local path)
-                // would otherwise run the base.
-                if (hinted is null || ReferenceEquals(hinted, variant))
+                // would otherwise run the base. A hint naming a fine-tune of another base (OVB 9B on 4B weights) is
+                // contradicted by the weights, but still asks for a fine-tune: this base's fine-tunes are tried for it.
+                bool otherBasesFineTune = hinted?.FineTuneOf is not null && !ReferenceEquals(hinted, variant);
+                if (hinted is null || ReferenceEquals(hinted, variant) || otherBasesFineTune)
                 {
                     ResolvedModelVariant? byName = FineTuneByManifest(catalog, variant, probe) ?? FineTuneByFilename(catalog, variant, probe);
                     if (byName is not null)
                     {
-                        return byName;
+                        return otherBasesFineTune ? byName with { OverriddenHint = hint } : byName;
                     }
                 }
                 string evidence = variant.StructuralMarkers.Count > 0
@@ -215,13 +217,35 @@ public static class ModelVariantResolver
         if (File.Exists(path))
         {
             FileInfo info = new FileInfo(path);
+            string? folder = Path.GetDirectoryName(Path.GetFullPath(path));
             state = $"{info.Length}@{info.LastWriteTimeUtc.Ticks}";
+            // The merge manifest beside the file can name its build, so adding, removing or editing it is a new answer.
+            state += folder is null ? "|no-manifest" : "|" + FileState(Path.Combine(folder, CheckpointProbe.MergeManifestFileName));
         }
         else if (Directory.Exists(path))
         {
             state = $"dir@{Directory.GetLastWriteTimeUtc(path).Ticks}";
+            try
+            {
+                foreach (string manifest in Directory.EnumerateFiles(path, CheckpointProbe.MergeManifestFileName, SearchOption.AllDirectories)
+                    .Order(StringComparer.Ordinal))
+                {
+                    state += $"|{manifest}={FileState(manifest)}";
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                state += "|manifests-unreadable";
+            }
         }
         return $"{catalog.FamilyId}|{path}|{state}|{string.Join("|", evidence.Hints)}";
+    }
+
+    /// <summary>A file's size and write time, or <c>none</c> when it does not exist.</summary>
+    private static string FileState(string path)
+    {
+        FileInfo info = new FileInfo(path);
+        return info.Exists ? $"{info.Length}@{info.LastWriteTimeUtc.Ticks}" : "none";
     }
 
     private static void Report(ResolvedModelVariant result, string? checkpointPath)

@@ -128,7 +128,8 @@ filename or metadata in a recipe. `ModelVariantResolver` weighs the evidence in 
 
 A fine-tune its base's weights cannot tell apart declares `FineTuneOf`. When structure matches the base and no hint
 picks another variant, the base's children are tried by `ManifestFormats` (the `format` of a `merge_manifest.json`
-beside the shards, `CheckpointProbe.ManifestFormats`), then by `FilenameTokenSets`. Open Vision Banana's release
+beside the shards that lists the probed file in its `shards[].name`, `CheckpointProbe.ManifestFormats`), then by
+`FilenameTokenSets`. A hint naming a fine-tune of another base still gets this base's fine-tune when one matches. Open Vision Banana's release
 folders (`final_models/4B/zeroshot/checkpoint-.../transformer/`) carry no build name, only that manifest.
 
 Each step scans the whole catalog, so every structure rule runs before any metadata rule whatever the catalog order.
