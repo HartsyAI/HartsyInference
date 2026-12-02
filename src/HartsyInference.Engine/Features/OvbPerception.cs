@@ -1,5 +1,13 @@
 using HartsyInference.Core.Imaging;
+using HartsyInference.ModelAssets.Registry;
+using HartsyInference.Engine.Variants;
+using HartsyInference.Engine.Registry;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
+using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Vision;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
@@ -33,11 +41,50 @@ public static class OvbPerception
     /// <summary>The release's sampling seed, so a run is repeatable.</summary>
     public const int Seed = 0;
 
-    /// <summary>Whether <paramref name="spec"/> is one of the Open Vision Banana catalog entries.</summary>
-    public static bool Handles(ModelSpec spec)
+    /// <summary>Whether <paramref name="spec"/> is Open Vision Banana: one of its catalog entries, or a checkpoint given by path whose
+    /// file is FLUX.2 and resolves to an OVB variant (by its release's merge manifest or its name), whatever the requested id. A
+    /// vision request given only <c>--model-path</c> keeps the default <c>-m clip</c>, so the file decides, not the id.</summary>
+    public static bool Handles(ModelSpec spec) => VariantIdOf(spec) is not null;
+
+    /// <summary>The OVB variant id <paramref name="spec"/> runs as, or null when it is not Open Vision Banana.</summary>
+    internal static string? VariantIdOf(ModelSpec spec)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        return spec.Catalog?.Id is "open-vision-banana-4b" or "open-vision-banana-9b";
+        if (spec.Catalog?.Id is "open-vision-banana-4b" or "open-vision-banana-9b")
+            return spec.Catalog.Id;
+        string? path = spec.LocalPath;
+        if (spec.Modality is not (Modality.Vision or Modality.Image) || string.IsNullOrEmpty(path))
+            return null;
+        // Only a checkpoint the FLUX.2 probe can read: a .safetensors file or a folder. An annotator's .pth or .onnx given by path
+        // never reaches the architecture sniff, which would refuse it.
+        bool safetensors = File.Exists(path) && string.Equals(Path.GetExtension(path), ".safetensors", StringComparison.OrdinalIgnoreCase);
+        if (!safetensors && !Directory.Exists(path))
+            return null;
+        try
+        {
+            if (PipelineFactory.DetectArchitecture(path) != ModelArchitecture.Flux2)
+                return null;
+            // An image spec's own hints (a SwarmUI class id) still apply; a vision spec's requested id names another model.
+            IReadOnlyList<string?> hints = spec.Modality == Modality.Image ? RecipeResolution.HintsFor(spec) : [];
+            ResolvedModelVariant variant = ModelVariantResolver.Resolve(Flux2Variants.Catalog, new ModelVariantEvidence(path, hints));
+            return Flux2Variants.IsOpenVisionBanana(variant) ? variant.Id : null;
+        }
+        catch (Exception ex) when (ex is UnsupportedModelException or IOException or UnauthorizedAccessException or InvalidOperationException
+            or NotSupportedException or ArgumentException or InvalidDataException)
+        {
+            Logs.Debug($"[Open Vision Banana] '{path}' is not routed to the perception tasks: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The image spec a perception task generates with: <paramref name="spec"/> as an image request, and for a checkpoint
+    /// given by path the OVB catalog entry its variant is, so its side models and defaults are the release's.</summary>
+    internal static ModelSpec ImageSpecFor(ModelSpec spec)
+    {
+        string id = VariantIdOf(spec) ?? throw new ArgumentException($"'{spec.Requested}' is not an Open Vision Banana model.", nameof(spec));
+        if (spec.Catalog?.Id == id)
+            return spec with { Modality = Modality.Image };
+        return spec with { Modality = Modality.Image, Requested = id, Catalog = ModelCatalog.Find(id), Variant = id };
     }
 
     /// <summary>Semantic segmentation of <paramref name="image"/> into <paramref name="classes"/>. <paramref name="legends"/> above
@@ -262,8 +309,11 @@ public static class OvbPerception
         Img2Img = new Img2Img { InitImage = image, Mode = Img2ImgMode.Reference },
     };
 
-    private static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec) =>
-        (request, cancel) => engine.Images.GenerateAsync(spec with { Modality = Modality.Image }, request, null, cancel);
+    private static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec)
+    {
+        ModelSpec image = ImageSpecFor(spec);
+        return (request, cancel) => engine.Images.GenerateAsync(image, request, null, cancel);
+    }
 
     private static void RequireHandled(ModelSpec spec)
     {
