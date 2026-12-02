@@ -63,7 +63,7 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
         Assert.Equal(Bytes(reference, name), OvbDecoder.NearestResize(Bytes(reference, "nearest_src"), 6, 464, width, height));
     }
 
-    /// <summary>A colour exactly between two targets snaps to the earlier one here; cKDTree picks by its tree layout. The fixture
+    /// <summary>A colour exactly between two targets snaps to the earlier one here; cKDTree does not follow target order. The fixture
     /// lists every such tie of the pool with cKDTree's choice, so the disagreement is counted rather than hidden.</summary>
     [Fact]
     public void ExactSnapTiesGoToTheEarlierTarget()
@@ -318,9 +318,18 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
     /// size or smaller, random GrabCut seeds): the end-to-end masks against OpenCV, counted rather than stopped at the first miss.</summary>
     [OvbReferenceFact("ovb_instances_sweep")]
     [Trait("Category", "Integration")]
-    public void RandomScenesMatchOpenCv()
+    public void RandomScenesMatchOpenCv() => RandomScenes("ovb_instances_sweep", 0);
+
+    /// <summary>The same scenes with the generated pixels that sit exactly between two snap targets left in place (the dumper's
+    /// <c>--sweep-keep-ties</c>; 50 such pixels over the 60 scenes). Those snap to the earlier target here and to cKDTree's pick
+    /// in the reference. Measured: no final mask pixel differs, so the bound stays 0.</summary>
+    [OvbReferenceFact("ovb_instances_sweep_ties")]
+    [Trait("Category", "Integration")]
+    public void RandomScenesWithSnapTiesStillMatch() => RandomScenes("ovb_instances_sweep_ties", 0);
+
+    private void RandomScenes(string folder, long allowedDiffering)
     {
-        string path = OvbReferenceFactAttribute.Find("ovb_instances_sweep")!;
+        string path = OvbReferenceFactAttribute.Find(folder)!;
         using SafeTensorsLoader reference = new();
         reference.Load(path);
         using JsonDocument meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(path)!, "meta.json")));
@@ -363,7 +372,7 @@ public sealed class OvbInstanceParityTests(ITestOutputHelper output)
         output.WriteLine($"{cases} scenes, {instances} instances: {countMismatches} instance-count mismatches, {differing} differing pixels, "
             + $"worst IoU {worstIou:F6}");
         Assert.Equal(0, countMismatches);
-        Assert.Equal(0, differing);
+        Assert.True(differing <= allowedDiffering, $"{differing} differing pixels, measured bound {allowedDiffering}");
     }
 
     private static double Median(Action run)

@@ -353,7 +353,7 @@ def small_case():
         raw[rng.integers(0, h), rng.integers(0, w)] = POOL_RGB[int(rng.integers(4, 32))]
     raw[33, 2:14] = POOL_RGB[5]
     raw = np.clip(raw, 0, 255).astype(np.uint8)
-    # No pixel may sit exactly between two snap targets: cKDTree breaks such a tie by its tree layout (see tie_colours), so the
+    # No pixel may sit exactly between two snap targets: cKDTree does not break such ties by target order (see tie_colours), so the
     # end-to-end fixture keeps clear of them and the ties are pinned on their own.
     while (tied := snap_ties(raw)).any():
         raw[tied, 0] = np.where(raw[tied, 0] < 255, raw[tied, 0] + 1, raw[tied, 0] - 1)
@@ -372,8 +372,8 @@ def snap_ties(raw):
 
 def tie_colours():
     """Integer colours exactly between two snap targets (black first, then the pool) and nearer to no other, with the index
-    cKDTree returns for each. cKDTree resolves such a tie by which leaf its search reaches first, which follows the tree it
-    built (median splits through std::nth_element), not the target order."""
+    cKDTree returns for each. cKDTree does not break these ties by target order (measured with SciPy 1.15.3 on Windows: the
+    earlier target in 10 of 23); the C# port takes the earlier target."""
     targets = np.asarray([(0, 0, 0), *POOL_RGB], dtype=np.int64)
     out = []
     for a in range(len(targets)):
@@ -506,7 +506,7 @@ def time_large(out: Path | None, runs: int):
         print("wrote", out)
 
 
-def sweep_case(rng):
+def sweep_case(rng, keep_ties=False):
     """A random scene: 2-9 ellipses on a gradient photo, painted with random pool colours, offset, jittered and sprinkled with
     wrong colours, at the photo's size or a random smaller generation size."""
     H, W = int(rng.integers(60, 161)), int(rng.integers(60, 201))
@@ -525,26 +525,28 @@ def sweep_case(rng):
     raw[wrong] = rng.integers(0, 256, size=(int(wrong.sum()), 3))
     photo = np.clip(photo + rng.normal(0, rng.uniform(2, 20), photo.shape), 0, 255).astype(np.uint8)
     raw = np.clip(raw, 0, 255).astype(np.uint8)
-    while (tied := snap_ties(raw)).any():
+    ties = int(snap_ties(raw).sum())
+    while not keep_ties and (tied := snap_ties(raw)).any():
         raw[tied, 0] = np.where(raw[tied, 0] < 255, raw[tied, 0] + 1, raw[tied, 0] - 1)
-    return photo, raw, int(rng.integers(0, 2**31))
+    return photo, raw, int(rng.integers(0, 2**31)), ties
 
 
-def write_sweep(out: Path, count: int):
+def write_sweep(out: Path, count: int, keep_ties=False):
     rng = np.random.default_rng(7)
     tensors, cases = {}, []
     for i in range(count):
-        photo, raw, seed = sweep_case(rng)
+        photo, raw, seed, ties = sweep_case(rng, keep_ties)
         H, W = photo.shape[:2]
         _, _, final = postprocess(raw, photo, (W, H), seed)
         tensors[f"case{i}_photo"], tensors[f"case{i}_raw"] = photo, raw
         tensors[f"case{i}_final"] = stack(final, H, W)
         cases.append({"width": W, "height": H, "generationWidth": raw.shape[1], "generationHeight": raw.shape[0], "seed": seed,
-                      "instances": len(final)})
+                      "instances": len(final), "snapTiePixels": ties, "tiesKept": keep_ties})
     out.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(out / "reference.safetensors"))
     (out / "meta.json").write_text(json.dumps({"ovbCommit": COMMIT, "cases": cases, "versions": versions()}, indent=1))
-    print("wrote", out, count, "cases,", sum(c["instances"] for c in cases), "instances")
+    print("wrote", out, count, "cases,", sum(c["instances"] for c in cases), "instances,",
+          sum(c["snapTiePixels"] for c in cases), "generated pixels exactly between two snap targets", "(kept)" if keep_ties else "(nudged)")
 
 
 def main():
@@ -553,6 +555,8 @@ def main():
     parser.add_argument("--large")
     parser.add_argument("--sweep")
     parser.add_argument("--sweep-count", type=int, default=40)
+    parser.add_argument("--sweep-keep-ties", action="store_true",
+                        help="Leave pixels exactly between two snap targets in place (cKDTree then picks one of the two).")
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
     if args.out:
@@ -560,7 +564,7 @@ def main():
     if args.large:
         time_large(Path(args.large), args.runs)
     if args.sweep:
-        write_sweep(Path(args.sweep), args.sweep_count)
+        write_sweep(Path(args.sweep), args.sweep_count, args.sweep_keep_ties)
 
 
 if __name__ == "__main__":

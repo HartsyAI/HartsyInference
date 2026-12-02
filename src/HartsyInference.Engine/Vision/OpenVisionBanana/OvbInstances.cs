@@ -31,7 +31,7 @@ public static class OvbInstances
     }
 
     /// <summary>Each pixel becomes the nearest of black and <paramref name="colors"/> by RGB distance (<c>snap_rgb</c>). An exact tie
-    /// goes to the earlier target, black first; the release's <c>cKDTree</c> breaks such a tie by its tree layout instead.</summary>
+    /// goes to the earlier target, black first; the release's <c>cKDTree</c> does not follow target order on such ties.</summary>
     public static byte[] Snap(ReadOnlySpan<byte> rgb, int width, int height, IReadOnlyList<(byte R, byte G, byte B)> colors)
     {
         ArgumentNullException.ThrowIfNull(colors);

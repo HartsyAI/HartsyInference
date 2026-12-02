@@ -98,6 +98,7 @@ Desktop.ini
 !/tests/HartsyInference.Engine.Tests/Fixtures/ovb_instances/*.safetensors
 /tests/python-reference/ovb_instances_large/
 /tests/python-reference/ovb_instances_sweep/
+/tests/python-reference/ovb_instances_sweep_ties/
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s2_*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/encoder/*.safetensors

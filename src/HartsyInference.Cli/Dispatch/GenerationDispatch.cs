@@ -536,6 +536,11 @@ public static class GenerationDispatch
             return StructuredVisionArtifact(result, outputDir, inputPath);
         }
 
+        if (visionMode == VisionMode.Instance && result.Masks is { Count: 0 })
+        {
+            return new GeneratedArtifact { Kind = ArtifactKind.Data, Extension = "txt", Text = $"No instance of '{request.Prompt}' found." };
+        }
+
         if (result.Masks is { Count: > 0 } masks)
         {
             byte[][] pixels = new byte[masks.Count][];
