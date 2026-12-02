@@ -133,6 +133,7 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         {
             scratchElements = Math.Max(scratchElements, b.DequantScratchElements);
             TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(b.EnumerateWeights());
+            TextEncoderTensorHelpers.RetainHostCopies(b.EnumerateWeights());
         }
         _dequantScratchElements = scratchElements;
 

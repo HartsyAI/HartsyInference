@@ -31,6 +31,9 @@ public sealed unsafe class MmapHandle : IDisposable
     /// <summary>File path that was mapped.</summary>
     public string FilePath { get; }
 
+    /// <summary>Whether the mapping has been released.</summary>
+    public bool IsDisposed => Volatile.Read(ref _basePointer) == 0;
+
     /// <summary>Base pointer to the start of the mapped memory. Throws if disposed.</summary>
     public byte* BasePointer
     {

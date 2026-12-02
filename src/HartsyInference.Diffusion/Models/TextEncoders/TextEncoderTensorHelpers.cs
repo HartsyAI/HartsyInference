@@ -22,6 +22,13 @@ internal static unsafe class TextEncoderTensorHelpers
         foreach (Tensor weight in weights) weight.SkipNativeFp8Gemm = true;
     }
 
+    /// <summary>Marks an encoder's weights <see cref="Tensor.RetainHostCopy"/>: the encoder is freed after each encode to make room for
+    /// the denoiser, so a new prompt re-uploads every weight, and a GPU backend may serve that from a host copy instead of the file.</summary>
+    internal static void RetainHostCopies(IEnumerable<Tensor> weights)
+    {
+        foreach (Tensor weight in weights) weight.RetainHostCopy = true;
+    }
+
     /// <summary>Copies a small request constant through the backend once so every layer reuses its device-resident activation. A reshape/view is deliberately not used: views have a different tensor identity and therefore cannot find the producer's activation-cache entry.</summary>
     internal static Tensor MakeResidentCopy(IBackend backend, Tensor host)
     {

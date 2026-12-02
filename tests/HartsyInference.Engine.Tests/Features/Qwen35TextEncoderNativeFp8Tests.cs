@@ -30,6 +30,7 @@ public sealed class Qwen35TextEncoderNativeFp8Tests : IDisposable
         Assert.Equal(packedCount, fp8.Length);
         Assert.Contains(fp8, weight => weight.Fp8ScaleFactor != 1f);
         Assert.All(fp8, weight => Assert.True(weight.SkipNativeFp8Gemm, $"an FP8 weight of shape {weight.Shape} is not marked"));
+        Assert.All(encoder.EnumerateWeights(), weight => Assert.True(weight.RetainHostCopy, $"a weight of shape {weight.Shape} is not marked"));
         Assert.All(fp8, weight => Assert.False(
             NativeFp8GemmGate.Takes(weight, DType.F32, DType.F32, (int)weight.Shape[0], (int)weight.Shape[1]),
             $"an FP8 weight of shape {weight.Shape} takes the native route"));

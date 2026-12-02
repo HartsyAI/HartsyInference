@@ -4,7 +4,8 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Memory.Host;
 
-/// <summary>Owned host copies of the streamed checkpoint weights, read from their mapping once and kept until released.</summary>
+/// <summary>Owned host copies of file-mapped weights, read from their mapping once and kept until released: the block-streamed denoiser's
+/// weights for one denoise, and text-encoder weights for as long as their mapping lives.</summary>
 /// <remarks>Not thread-safe: it belongs to the inference thread that owns the backend. Pinned copies are DMA sources, so free them only after
 /// the uploads that read them have drained.</remarks>
 public sealed unsafe class StreamedWeightHostCopies : IDisposable
@@ -40,6 +41,9 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
 
     /// <summary>Number of tensors with a copy.</summary>
     public int Count => _copies.Count;
+
+    /// <summary>Whether <paramref name="weight"/> already has a copy.</summary>
+    public bool Holds(Tensor weight) => _copies.ContainsKey(weight);
 
     /// <summary>Returns the owned copy of <paramref name="weight"/>, reading it from its mapping on first request.</summary>
     /// <param name="pinned">True when the copy is page-locked, so a device copy may read it directly.</param>
@@ -80,6 +84,25 @@ public sealed unsafe class StreamedWeightHostCopies : IDisposable
         host = block;
         pinned = isPinned;
         return true;
+    }
+
+    /// <summary>Frees the copies of weights whose file mapping has been released (their model was unloaded); returns the bytes freed.
+    /// Call only once the uploads that read them have drained.</summary>
+    public long ReleaseUnmapped()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        long freed = 0;
+        foreach ((Tensor weight, Entry held) in _copies.ToArray())
+        {
+            if (!MappedTensorReads.IsMappingClosed(weight))
+                continue;
+            long bytes = weight.DType.ComputeByteCount(weight.ElementCount);
+            Free(held.Pointer, held.Pinned);
+            _copies.Remove(weight);
+            BytesHeld -= bytes;
+            freed += bytes;
+        }
+        return freed;
     }
 
     /// <summary>Frees every copy. Call only once the uploads that read them have drained.</summary>

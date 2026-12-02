@@ -194,6 +194,49 @@ public sealed unsafe class StreamedWeightHostCopiesTests : IDisposable
 
     private static nint PinnedAllocate(long bytes) => (nint)NativeMemory.AlignedAlloc((nuint)bytes, 64);
 
+    [Fact]
+    public void ReleaseUnmapped_FreesOnlyTheCopiesWhoseMappingClosed()
+    {
+        string otherPath = _path + ".other";
+        File.WriteAllBytes(otherPath, _expected);
+        try
+        {
+            MmapHandle closing = MmapHandle.OpenRead(_path);
+            using MmapHandle open = MmapHandle.OpenRead(otherPath);
+            Tensor unloaded = MappedTensor(closing, FileBytes);
+            Tensor loaded = MappedTensor(open, FileBytes);
+            using StreamedWeightHostCopies copies = new(capBytes: 2 * FileBytes);
+            Assert.True(copies.TryGetOrCreate(unloaded, out _, out _));
+            Assert.True(copies.TryGetOrCreate(loaded, out nint kept, out _));
+
+            Assert.Equal(0, copies.ReleaseUnmapped());
+            closing.Dispose();
+            Assert.True(closing.IsDisposed);
+
+            Assert.Equal(FileBytes, copies.ReleaseUnmapped());
+            Assert.False(copies.Holds(unloaded));
+            Assert.True(copies.Holds(loaded));
+            Assert.Equal(FileBytes, copies.BytesHeld);
+            Assert.Equal(_expected, new ReadOnlySpan<byte>((void*)kept, (int)FileBytes).ToArray());
+        }
+        finally
+        {
+            File.Delete(otherPath);
+        }
+    }
+
+    [Fact]
+    public void Holds_IsTrueOnlyOnceACopyExists()
+    {
+        using MmapHandle handle = MmapHandle.OpenRead(_path);
+        Tensor weight = MappedTensor(handle, FileBytes);
+        using StreamedWeightHostCopies copies = new(capBytes: FileBytes);
+
+        Assert.False(copies.Holds(weight));
+        Assert.True(copies.TryGetOrCreate(weight, out _, out _));
+        Assert.True(copies.Holds(weight));
+    }
+
     private static Tensor MappedTensor(MmapHandle handle, long byteCount)
     {
         Tensor tensor = new(handle.PointerAt(0), new TensorShape(byteCount), DType.U8);

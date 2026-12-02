@@ -39,6 +39,8 @@ public sealed class Qwen3VlVisionNativeFp8MarkTests
             Tensor[] fp8 = encoder.EnumerateWeights().Where(weight => weight.DType.IsFp8).ToArray();
             Assert.Equal(6, fp8.Length); // qkv, proj, fc1 and fc2 of the block, and the merger's two
             Assert.All(fp8, weight => Assert.True(weight.SkipNativeFp8Gemm, $"an FP8 matrix of shape {weight.Shape} is not marked"));
+            // A vision tower runs once per image and is not the text encoder re-uploaded per prompt: no host copy.
+            Assert.All(encoder.EnumerateWeights(), weight => Assert.False(weight.RetainHostCopy));
         }
         finally
         {

@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Backends.Gpu;
 
@@ -33,6 +34,50 @@ internal static unsafe class GpuTransferHelper
 
         private nint _mappedFence;
 
+        /// <summary>Host RAM a text-encoder copy must leave available, so the copies never push the machine into paging.</summary>
+        internal const long RetainedCopyHostFloorBytes = 4L << 30;
+
+        /// <summary>Owned host copies of the file-mapped weights marked <see cref="Tensor.RetainHostCopy"/> (text encoders), capped by
+        /// <c>vram.textEncoderHostCopyMb</c>. Pageable: the driver stages a pageable source before the copy call returns, so a copy can be
+        /// freed without waiting on the stream.</summary>
+        private StreamedWeightHostCopies? _retainedHostCopies;
+
+        private bool _retainedRefusalLogged;
+
+        /// <summary>The RAM copy to upload <paramref name="source"/> from, made from its mapping on first use; false when copies are off,
+        /// over the cap, or would leave less than <see cref="RetainedCopyHostFloorBytes"/> of host RAM. Call under the staging lock.</summary>
+        internal bool TryRetainedHostCopy(Tensor source, long bytes, out nint host)
+        {
+            host = 0;
+            long capBytes = EngineKnobs.TextEncoderHostCopyMb.Value << 20;
+            if (capBytes <= 0)
+                return false;
+            if (_retainedHostCopies is null || _retainedHostCopies.CapBytes != capBytes)
+            {
+                _retainedHostCopies?.Dispose();
+                _retainedHostCopies = new StreamedWeightHostCopies(capBytes);
+            }
+            _retainedHostCopies.ReleaseUnmapped();
+            if (!_retainedHostCopies.Holds(source) && HostMemoryInfo.AvailableBytes() is long available
+                && available - bytes < RetainedCopyHostFloorBytes)
+            {
+                LogRetainedRefusal($"{available >> 20} MB of host RAM available, under the {RetainedCopyHostFloorBytes >> 20} MB floor");
+                return false;
+            }
+            if (_retainedHostCopies.TryGetOrCreate(source, out host, out _))
+                return true;
+            LogRetainedRefusal($"the {capBytes >> 20} MB cap holds {_retainedHostCopies.BytesHeld >> 20} MB");
+            return false;
+        }
+
+        private void LogRetainedRefusal(string reason)
+        {
+            if (_retainedRefusalLogged)
+                return;
+            _retainedRefusalLogged = true;
+            Logs.Info($"[Cuda] A text-encoder weight is re-read from its file instead of a host copy: {reason} (vram.textEncoderHostCopyMb).");
+        }
+
         /// <summary>Event recorded after each staged copy, so the host buffer is not reused while the copy still reads it.</summary>
         internal nint MappedFence
         {
@@ -46,6 +91,8 @@ internal static unsafe class GpuTransferHelper
 
         protected override void DisposeCore()
         {
+            _retainedHostCopies?.Dispose();
+            _retainedHostCopies = null;
             MappedStaging.Dispose();
             if (_mappedFence != 0)
             {
@@ -129,6 +176,9 @@ internal static unsafe class GpuTransferHelper
             FreeOrphanedWeightGroups();
             SidecarCache.Clear();
             PendingPersistentFrees.Clear();
+            // Host copies of a model that has been unloaded go with it; a loaded model's stay, they are what spares its next re-read.
+            lock (MappedStaging)
+                _retainedHostCopies?.ReleaseUnmapped();
         }
 
         /// <summary>The shared cache's sweep, with the three guards CUDA's free paths need.</summary>
@@ -1080,6 +1130,19 @@ internal static unsafe class GpuTransferHelper
         if (MappedUploadStaging.IsMappedView(source))
         {
             s.Context?.EnsureCurrent();
+            if (source.RetainHostCopy)
+            {
+                // A text-encoder weight uploads from its RAM copy, read from the file once: the encoder is freed after each encode
+                // and re-uploaded on the next new prompt, and a file read there runs at disk speed whenever the page cache dropped it.
+                lock (s.MappedStaging)
+                {
+                    if (s.TryRetainedHostCopy(source, (long)byteSize, out nint copy))
+                    {
+                        CudaMemory.CopyHostToDeviceAsync(destination, (void*)copy, byteSize, stream);
+                        return;
+                    }
+                }
+            }
             StageMappedUpload(s, destination, source, byteSize, stream);
             return;
         }

@@ -180,12 +180,12 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
                         {
                             // Another prompt in both slots, untimed, so the timed encode misses the cache as diffusers' always does.
                             IrisZPrompt other = recipe.Tokenize("cold cache");
-                            pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, other);
-                            pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, other);
+                            TimedEncode(pipeline, Flux2EditPipeline.CondSlot, other, $"run {r + 1} evict cond");
+                            TimedEncode(pipeline, Flux2EditPipeline.UncondSlot, other, $"run {r + 1} evict uncond");
                         }
                         Stopwatch warmText = Stopwatch.StartNew();
-                        Tensor c = pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, cond);
-                        Tensor u = pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, uncond);
+                        Tensor c = TimedEncode(pipeline, Flux2EditPipeline.CondSlot, cond, $"run {r + 1} cond");
+                        Tensor u = TimedEncode(pipeline, Flux2EditPipeline.UncondSlot, uncond, $"run {r + 1} uncond");
                         warmText.Stop();
                         using Tensor image = Flux2EditRecipePipeline.ToReferenceTensor(photo);
                         Stopwatch warmVae = Stopwatch.StartNew();
@@ -319,9 +319,38 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
             : throw new InvalidOperationException($"{variable} must name an existing file; the real-weight check cannot run.");
 
     /// <summary>Side-model downloads off, and the models root from <c>OVB_PARITY_MODELS_ROOT</c> when it is set.</summary>
+    /// <summary>One prompt encode with its wall time and the bytes this process read from files during it (a cache miss that
+    /// re-reads a mapped encoder shows up here, whatever the page cache held).</summary>
+    private Tensor TimedEncode(Flux2EditPipeline pipeline, int slot, IrisZPrompt prompt, string label)
+    {
+        ulong before = ProcessReadBytes();
+        Stopwatch clock = Stopwatch.StartNew();
+        Tensor features = pipeline.EncodePrompt(slot, prompt);
+        clock.Stop();
+        ulong read = ProcessReadBytes() - before;
+        output.WriteLine($"encode {label}: {clock.Elapsed.TotalSeconds:F2} s, process file reads {read / 1048576.0:F0} MiB");
+        return features;
+    }
+
+    private static ulong ProcessReadBytes() =>
+        OperatingSystem.IsWindows() && GetProcessIoCounters(Process.GetCurrentProcess().Handle, out IoCounters c) ? c.ReadTransferCount : 0;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
     private static IDisposable PushKnobs()
     {
         KnobProfile knobs = KnobProfile.Create("ovb-real-parity").With(EngineKnobs.SideModelAutofetch, false);
+        if (long.TryParse(Environment.GetEnvironmentVariable("OVB_PARITY_HOST_COPY_MB"), out long hostCopyMb))
+            knobs = knobs.With(EngineKnobs.TextEncoderHostCopyMb, hostCopyMb);
+        if (Environment.GetEnvironmentVariable("OVB_PARITY_H2D_TRACE") == "1")
+            knobs = knobs.With(EngineKnobs.H2dTrace, true).With(EngineKnobs.H2dTraceLimit, 4000);
         string? modelsRoot = Environment.GetEnvironmentVariable("OVB_PARITY_MODELS_ROOT");
         if (!string.IsNullOrWhiteSpace(modelsRoot))
             knobs = knobs.With(EngineKnobs.ModelsRoot, modelsRoot);

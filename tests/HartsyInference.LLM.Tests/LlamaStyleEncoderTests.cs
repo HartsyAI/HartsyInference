@@ -197,6 +197,8 @@ public sealed class LlamaStyleEncoderTests
             Assert.Equal(Layers * 7, fp8.Length);
             Assert.All(fp8, weight => Assert.True(weight.SkipNativeFp8Gemm, $"an FP8 weight of shape {weight.Shape} is not marked"));
             Assert.All(fp8, weight => Assert.False(TakesNativeFp8Gemm(weight), $"an FP8 weight of shape {weight.Shape} takes the native route"));
+            // Freed after each encode and re-uploaded on the next new prompt, so every weight may be served from a host copy.
+            Assert.All(encoder.EnumerateWeights(), weight => Assert.True(weight.RetainHostCopy, $"a weight of shape {weight.Shape} is not marked"));
         }
         finally
         {

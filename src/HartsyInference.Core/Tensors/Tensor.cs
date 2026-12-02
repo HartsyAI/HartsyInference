@@ -436,6 +436,11 @@ public sealed unsafe class Tensor : IDisposable
     /// reads, and a finer scale does not recover it.</summary>
     public bool SkipNativeFp8Gemm { get; set; }
 
+    /// <summary>Lets a GPU backend keep an owned host copy of this file-mapped weight, so an upload after it was freed reads RAM
+    /// instead of the file. Text encoders set it: they are freed after each encode to make room for the denoiser and re-uploaded on
+    /// the next new prompt. Not carried to views or copies, which are separate uploads.</summary>
+    public bool RetainHostCopy { get; set; }
+
     /// <summary>Runs this weight's GEMM in true F32 instead of the 16-bit path, which casts both operands to F16.</summary>
     public bool ForceF32Gemm { get; set; }
 
