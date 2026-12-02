@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.454
+
+- Open Vision Banana 4B and 9B (FLUX.2 Klein fine-tunes that answer a task prompt with a painted segmentation, depth or normal map) are verified on real weights and fixed: LLM-style text encoders no longer take the native FP8 GEMM on SM 8.9+ cards, where rounding every activation to E4M3 corrupted the prompt features (wrong output on RTX 40-series for any model with an FP8 Qwen3, Mistral, Llama or Gemma text encoder); prompt padding rows take their reference's rotary positions on the FLUX.2 Klein edit path and Iris-Z small; the edit path streams DiT blocks so the 9B runs on a 12 GB card; instance segmentation (GrabCut), a FLUX.2 LoRA mapper, release-folder detection by merge manifest, flow-match sigmas bit-equal to diffusers, and release of the source checkpoint mapping after a cast load are added. The 9B still runs on its fp4-mixed text encoder, whose precision limits it; a replacement follows.
+
 ## alpha.453
 
 - Fixed the Fibo 2.0 int8 loader rejecting ComfyUI's `layers.N.attention.comfy_attention.config` hints (U8 `{"attention": "comfy_kitchen_int8"}`): they are checked, logged (the engine runs float attention by default; INT8 attention is an opt-in knob, numerically unverified against Comfy), and dropped. A malformed hint is refused; any backend name is accepted with a warning. A file at a pinned side-model path whose SHA-256 differs is refused by `ModelFileLocator.RequireOrEnsure`, which also serves Flux3, Krea2, MossImage and the reference adapter.
