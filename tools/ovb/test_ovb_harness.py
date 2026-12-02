@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import api_segment  # noqa: E402
 import build_coco_sample  # noqa: E402
+import step_times  # noqa: E402
 
 EVAL = os.path.join(HERE, 'eval_coco_sample.py')
 CLASSES = ['person', 'car', 'bus', 'bicycle', 'dog']
@@ -317,6 +318,39 @@ class BuildCocoSampleTest(unittest.TestCase):
             self.assertEqual(json.loads(proc.stdout)['iou']['person'], 1.0)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class StepTimesTest(unittest.TestCase):
+    LOG = ('[90m[dbg][0m Flux2 step 1/3 done in 2000ms
+'
+           'Flux2 step 2/3 done in 1000ms
+'
+           'noise unrelated 5ms
+'
+           'Flux2 step 3/3 done in 3000ms
+'
+           'Flux2 complete in 7500ms (seed=0)
+')
+
+    def test_per_step_mean_and_complete_time(self):
+        r = step_times.parse(self.LOG)
+        self.assertEqual(r['steps'], 3)
+        self.assertAlmostEqual(r['denoise_s'], 6.0)
+        self.assertAlmostEqual(r['s_per_step'], 2.0)
+        self.assertEqual(r['complete_ms'], 7500)
+
+    def test_a_log_without_timing_lines_reports_zero_steps(self):
+        r = step_times.parse('masks 5
+')
+        self.assertEqual((r['steps'], r['s_per_step'], r['complete_ms']), (0, 0.0, None))
+
+    def test_a_repeated_step_keeps_its_last_time(self):
+        r = step_times.parse('X step 1/2 done in 9000ms
+X step 1/2 done in 1000ms
+X step 2/2 done in 3000ms
+')
+        self.assertEqual(r['steps'], 2)
+        self.assertAlmostEqual(r['denoise_s'], 4.0)
 
 
 if __name__ == '__main__':
