@@ -56,6 +56,9 @@ public sealed unsafe class Flux2Transformer : IDisposable, IStreamableDenoiser
     /// and the final AdaLN-continuous norm cancels the factor before proj_out (the Chroma/Flux.1 recipe).</summary>
     private bool _f16Mode;
 
+    /// <summary>Whether the block loop runs in F16, fixed when the weights were loaded; false before that.</summary>
+    public bool F16BlockLoop => _f16Mode;
+
     // True when any loaded weight is block-quantized (GGUF Q4_K/... or nvfp4) — the transient-dequant regime
     // that decides the step-graph default (see StepGraphEnabled).
     private bool _hasQuantizedWeights;

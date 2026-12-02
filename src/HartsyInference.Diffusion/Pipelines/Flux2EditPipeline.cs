@@ -91,12 +91,14 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// <summary>The device bytes one forward needs beside the DiT's weights, for <paramref name="textTokens"/> text tokens and
     /// <paramref name="imageTokens"/> image tokens (the target grid plus every reference grid). The single-stream block sets the peak: its
     /// input, the modulated copy, Q, K and V with their rotated copies, the attention output and the three SwiGLU tensors are live together,
-    /// about sixteen hidden-wide rows per token at the block dtype. Three F32 rows per token cover the embedders and the final layer.</summary>
-    public static long ActivationReserveBytes(long textTokens, long imageTokens, Flux2Config config)
+    /// about sixteen hidden-wide rows per token at the block dtype. Three F32 rows per token cover the embedders and the final layer.
+    /// <paramref name="f16Blocks"/> is whether the block loop runs in F16: <see cref="Flux2Transformer.F16BlockLoop"/> for a loaded
+    /// transformer; the planner, which has none, passes the knob the load will read.</summary>
+    public static long ActivationReserveBytes(long textTokens, long imageTokens, Flux2Config config, bool f16Blocks)
     {
         ArgumentNullException.ThrowIfNull(config);
         long tokens = textTokens + imageTokens;
-        long blockBytes = DitDtype.Act == DType.F16 ? 2 : 4;
+        long blockBytes = f16Blocks ? 2 : 4;
         return 16L * tokens * config.HiddenSize * blockBytes + 3L * tokens * config.HiddenSize * sizeof(float) + ActivationWorkspaceBytes;
     }
 
@@ -238,6 +240,7 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
 
         Tensor? latent = null;
         BlockStreamingScope? placement = null;
+        bool placing = false;
         try
         {
             DenoiserProbe.Condition("cond", cond);
@@ -255,6 +258,7 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
 
             float[] gridTimes = GridTimes(referenceTokens.Count);
             Tensor[] referenceParts = referenceTokens.Select(r => r.Tokens).ToArray();
+            placing = true;
             placement = PlaceDenoiser(cond.Shape[1], (long)gridTimes.Length * gridTokens);
             LastStreamedBlocks = placement.StreamedBlocks;
             TwoPassCfgPredictor<Tensor> predictor = new TwoPassCfgPredictor<Tensor>(PredictionType.FlowVelocity,
@@ -292,16 +296,16 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         }
         catch
         {
-            if (placement is not null)
+            try
             {
-                try
-                {
+                if (placement is not null)
                     ReleaseDenoiser(placement, failed: true);
-                }
-                catch (Exception cleanup)
-                {
-                    Logs.Warning($"{Family}: releasing the transformer after a failed generation also failed: {cleanup.Message}");
-                }
+                else if (placing)
+                    AbandonPlacement();
+            }
+            catch (Exception cleanup)
+            {
+                Logs.Warning($"{Family}: releasing the transformer after a failed generation also failed: {cleanup.Message}");
             }
             ReclaimAfterFailure(Family);
             throw;
@@ -314,38 +318,88 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
 
     /// <summary>Places the DiT for one denoise loop. The headroom is the forward's activations; the streaming window is kept free only when
     /// a block streams, so a DiT that fits beside its activations stays resident.</summary>
-    private BlockStreamingScope PlaceDenoiser(long textTokens, long imageTokens) => BlockStreamingScope.Open(new BlockStreamingOptions
+    private BlockStreamingScope PlaceDenoiser(long textTokens, long imageTokens)
     {
-        Backend = PlacementBackend,
-        Denoiser = _transformer,
-        ModelName = Family,
-        HeadroomBytes = ActivationReserveBytes(textTokens, imageTokens, _config),
-        StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
-        // Every forward of the loop (both CFG passes of every step) runs all the blocks in order, so the tail of one prefetches the head of the next.
-        WrapPrefetch = WrapPrefetch,
-        Mode = StreamingMode,
-        Pin = _denoiserPin,
-        TokenLoad = textTokens + imageTokens,
-    });
+        long headroom = ActivationReserveBytes(textTokens, imageTokens, _config, _transformer.F16BlockLoop);
+        return BlockStreamingScope.Open(new BlockStreamingOptions
+        {
+            Backend = PlacementBackend,
+            Denoiser = _transformer,
+            ModelName = Family,
+            HeadroomBytes = headroom,
+            StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
+            // Every forward of the loop (both CFG passes of every step) runs all the blocks in order, so the tail of one prefetches the head of the next.
+            WrapPrefetch = WrapPrefetch,
+            Mode = PlacementMode(headroom),
+            Pin = _denoiserPin,
+            TokenLoad = textTokens + imageTokens,
+        });
+    }
+
+    /// <summary>The mode the placement is opened with: <see cref="StreamingMode"/>, except for a DiT left on the device by a run the scope
+    /// did not size (no streaming cache, or a policy that forbids streaming). Its pin has no sized token load, so the scope would free every
+    /// block and upload them again; when this run's activations fit beside it and nothing forces a stream, it stays where it is.</summary>
+    private LowVramMode? PlacementMode(long headroom)
+    {
+        if (!_denoiserPin.Resident || _denoiserPin.PinnedBlocks >= 0)
+            return StreamingMode;
+        IBackend backend = PlacementBackend;
+        LowVramMode resolved = StreamingMode ?? new VramPlanner(backend.StreamingCache, Family, backend).Mode;
+        if (resolved != LowVramMode.Auto)
+            return StreamingMode;
+        backend.TrimMemoryPool();
+        return backend.FreeMemoryBytes() >= headroom ? LowVramMode.ForceOff : StreamingMode;
+    }
 
     /// <summary>Ends a denoise loop's placement. A fully resident DiT stays on the device when the VRAM profile keeps models resident. A
     /// streamed one is freed whole, and so is any DiT after a failure: the prefix was sized to leave only the loop's headroom, which the
-    /// decode, the next run's VAE encode and a retry all need.</summary>
+    /// decode, the next run's VAE encode and a retry all need. The free runs even when ending the placement throws.</summary>
     private void ReleaseDenoiser(BlockStreamingScope placement, bool failed)
     {
-        bool streamed = placement.Streaming;
-        placement.Dispose();
-        if (streamed || failed)
+        bool freeWhole = placement.Streaming || failed;
+        bool keep = false;
+        try
         {
-            // The loop's device work reads the blocks, so it finishes before they are freed.
+            placement.Dispose();
+            if (freeWhole)
+            {
+                // The loop's device work reads the blocks, so it finishes before they are freed.
+                Backend.Sync();
+            }
+            else
+            {
+                keep = VramLevers.KeepResident(Backend);
+            }
+        }
+        finally
+        {
+            if (keep)
+            {
+                _denoiserPin.Resident = true;
+            }
+            else
+            {
+                FreeDenoiser();
+                if (freeWhole)
+                    PlacementBackend.TrimMemoryPool();
+            }
+        }
+    }
+
+    /// <summary>Cleans up after <see cref="PlaceDenoiser"/> threw: there is no scope to dispose, but the shared weights, part of the prefix
+    /// or the first streamed blocks may already be on the device.</summary>
+    private void AbandonPlacement()
+    {
+        _transformer.BeforeBlockForward = null;
+        try
+        {
             Backend.Sync();
+        }
+        finally
+        {
             FreeDenoiser();
             PlacementBackend.TrimMemoryPool();
-            return;
         }
-        _denoiserPin.Resident = true;
-        if (!VramLevers.KeepResident(Backend))
-            FreeDenoiser();
     }
 
     /// <summary>Frees every DiT weight on the device and forgets the placement that put them there.</summary>

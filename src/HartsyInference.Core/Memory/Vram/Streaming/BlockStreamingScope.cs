@@ -89,7 +89,17 @@ public sealed class BlockStreamingScope : IDisposable
             prefetchAhead: options.PrefetchAhead, retainBehind: 0, backend: options.PerStepTrim ? backend : null,
             wrapPrefetch: options.WrapPrefetch);
         denoiser.BeforeBlockForward = i => { if (i >= prefix) streamer.BeforeBlockForward(i - prefix); };
-        streamer.Prime();
+        try
+        {
+            streamer.Prime();
+        }
+        catch
+        {
+            // No scope is returned to undo this: unhook, and evict what the failed prime did upload.
+            denoiser.BeforeBlockForward = null;
+            streamer.Dispose();
+            throw;
+        }
         long streamedBytes = 0;
         for (int b = prefix; b < blockCount; b++) streamedBytes += blockBytes[b];
         Logs.Info($"[VRAM] {options.ModelName}/denoise: {blockCount} blocks, {ByteFormat.Mb(totalBlockBytes)} total, " +

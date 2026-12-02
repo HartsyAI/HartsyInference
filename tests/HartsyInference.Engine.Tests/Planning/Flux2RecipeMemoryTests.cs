@@ -1,3 +1,4 @@
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Pipelines;
@@ -16,10 +17,17 @@ namespace HartsyInference.Engine.Tests.Flux2Memory;
 public sealed class Flux2RecipeMemoryTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "flux2-memory-" + Guid.NewGuid().ToString("N"));
+    // The planned activations depend on the block dtype knob; pinned here so the plan and the expected value read the same one whatever
+    // another test does to the process-wide store meanwhile.
+    private readonly IDisposable _knobs = KnobProfile.Create("flux2-memory").With(EngineKnobs.DitF16, true).Push();
 
     public Flux2RecipeMemoryTests() => Directory.CreateDirectory(_dir);
 
-    public void Dispose() => Directory.Delete(_dir, recursive: true);
+    public void Dispose()
+    {
+        _knobs.Dispose();
+        Directory.Delete(_dir, recursive: true);
+    }
 
     [Theory]
     [InlineData("open-vision-banana-4b", MemoryCapabilities.BlockStreaming)]
@@ -50,7 +58,8 @@ public sealed class Flux2RecipeMemoryTests : IDisposable
         Assert.Equal(storedBytes / 2, denoise.WeightBytes);
         Assert.True(denoise.StreamFloorWeightBytes < denoise.WeightBytes);
         // The prompt and two 64x64 grids (the target and the photo), by the formula the pipeline hands its block placement.
-        Assert.Equal(Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * 64 * 64, Flux2Config.Klein4B),
+        Assert.Equal(Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * 64 * 64, Flux2Config.Klein4B,
+                EngineKnobs.DitF16.Value),
             denoise.ActivationBytes);
         Assert.Equal(MemoryEstimateAccuracy.Recipe, banana.Accuracy);
 
@@ -70,7 +79,8 @@ public sealed class Flux2RecipeMemoryTests : IDisposable
         // Above one megapixel the photo is scaled to that area, so a larger request plans the same grids.
         long capped = Activation(profile, 2048, 2048);
         Assert.Equal(Activation(profile, 1024, 1024), capped);
-        Assert.Equal(Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * 64 * 64, Flux2Config.Klein9B), capped);
+        Assert.Equal(Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * 64 * 64, Flux2Config.Klein9B,
+            EngineKnobs.DitF16.Value), capped);
         Assert.True(Activation(profile, 512, 512) < capped);
     }
 
