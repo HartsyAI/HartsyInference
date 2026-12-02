@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

@@ -540,7 +540,7 @@ public sealed class VisionService : IVisionService, IDisposable
         }
     }
 
-    /// <summary>Open Vision Banana: segmentation (the prompt names the classes, comma-separated), depth or normals, each one
+    /// <summary>Open Vision Banana: segmentation (the prompt names the classes, comma-separated), instances of one noun phrase, depth or normals, each one
     /// task prompt through the image service with the photo as the reference (<see cref="OvbPerception"/>). Other modes are refused
     /// by name: the model answers only these tasks.</summary>
     private async Task<VisionResult> OpenVisionBanana(ModelSpec spec, VisionRequest request, CancellationToken cancel)
@@ -552,12 +552,17 @@ public sealed class VisionService : IVisionService, IDisposable
                 if (classes.Length == 0)
                     throw new ArgumentException("Open Vision Banana segments the classes its prompt names: pass them comma-separated, e.g. -p \"car,person,road\".", nameof(request));
                 return OvbPerception.ToVisionResult(await OvbPerception.SegmentAsync(_engine, spec, request.Image, classes, legends: 1, cancel).ConfigureAwait(false));
+            case VisionMode.Instance:
+                string phrase = (request.Prompt ?? "").Trim();
+                if (phrase.Length == 0 || phrase.Contains(','))
+                    throw new ArgumentException("Open Vision Banana segments the instances of one noun phrase: pass it as the prompt, e.g. -p \"car\".", nameof(request));
+                return OvbPerception.ToVisionResult(await OvbPerception.InstancesAsync(_engine, spec, request.Image, phrase, cancel).ConfigureAwait(false));
             case VisionMode.Depth:
                 return OvbPerception.ToVisionResult(await OvbPerception.DepthAsync(_engine, spec, request.Image, cancel).ConfigureAwait(false));
             case VisionMode.Normal:
                 return OvbPerception.ToVisionResult(await OvbPerception.NormalsAsync(_engine, spec, request.Image, cancel).ConfigureAwait(false));
             default:
-                throw new NotSupportedException($"Open Vision Banana ('{spec.Requested}') answers segment, depth and normal tasks, not {request.Mode}.");
+                throw new NotSupportedException($"Open Vision Banana ('{spec.Requested}') answers segment, instance, depth and normal tasks, not {request.Mode}.");
         }
     }
 

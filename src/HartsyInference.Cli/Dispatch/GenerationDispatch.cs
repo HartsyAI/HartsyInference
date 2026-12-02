@@ -555,6 +555,8 @@ public static class GenerationDispatch
                 SelfWritten = true,
             };
             maskArtifact.Meta["masks"] = masks.Count.ToString(CultureInfo.InvariantCulture);
+            if (result.Detections is { Count: > 0 } labelled && labelled.Count == masks.Count)
+                maskArtifact.Meta["labels"] = string.Join(",", labelled.Select(d => d.Label).Distinct());
             return maskArtifact;
         }
 
@@ -613,8 +615,9 @@ public static class GenerationDispatch
         "intrinsic" => VisionMode.Intrinsic,
         "track" => VisionMode.Track,
         "interpolate" => VisionMode.Interpolate,
+        "instance" => VisionMode.Instance,
         _ => throw new ArgumentException(
-            $"Unknown vision mode '{mode}'. Use embed, detect, segment, depth, edge, lineart, normal, segmap, removebg, upscale, "
+            $"Unknown vision mode '{mode}'. Use embed, detect, segment, instance, depth, edge, lineart, normal, segmap, removebg, upscale, "
             + "metric-depth, geometry, pose, matting, face, intrinsic, track, or interpolate."),
     };
 

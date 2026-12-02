@@ -155,6 +155,8 @@ sets `RoutesToFamily`. `ResolvedModelVariant.IsDefinitive` guards anything a fil
   - **Matte:** H×W.
   - **Camera:** intrinsics plus an optional world-to-camera 3×4.
   - **Poses, faces and tracks:** one record each.
+  - **Instances:** one 0/255 mask per instance in `Masks`, and index-aligned `Detections` carrying each instance's class
+    and box.
   - **Multi-view:** one `VisionResult` per view in `Views`.
 - **Streams.** A frame model returns `IAsyncEnumerable<VisionFrameResult>` built with `VisionFrameStream.Run`. The
   producer may run at most `capacity` frames ahead. A model that finishes frames a clip at a time (buffered video
