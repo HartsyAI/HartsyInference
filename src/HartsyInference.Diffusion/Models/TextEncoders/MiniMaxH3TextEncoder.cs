@@ -130,7 +130,10 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
 
         long scratchElements = 0;
         foreach (LanguageBlock b in _blocks)
+        {
             scratchElements = Math.Max(scratchElements, b.DequantScratchElements);
+            TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(b.EnumerateWeights());
+        }
         _dequantScratchElements = scratchElements;
 
         LanguageBlock first = _blocks[0];

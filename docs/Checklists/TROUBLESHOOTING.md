@@ -283,6 +283,27 @@ no bug, any more than one bad seed was proof there was one.
 - **fp8_scaled companions must fold into `Tensor.Fp8ScaleFactor` (cuBLAS alpha)**; the `.scaled_fp8`
   zero-byte marker is skipped; `MmapHandle.PointerAt` bound check loosened `>=`→`>` for past-the-end
   zero-byte tensors.
+- **The native fp8 GEMM rounds the ACTIVATION to E4M3, and a text encoder does not survive it.** On SM 8.9+
+  (`NativeFp8Gemm=True` in the `[Cuda] perf flags` line, the default there; Vulkan's fp8 Linear does the same) an fp8
+  weight's Linear quantizes its input to E4M3 with one per-tensor scale. Symptom: a wrong, prompt-dependent answer on
+  a 4090 that a 3060 gets right from the same files, and `--set numerics.fp8Native=false` fixes it. Open Vision Banana
+  4B painted a named class as background (bicycle mask 0 px on SM 8.9, 21,825 px on SM 8.6).
+  Measured on CPU with the real Qwen3-4B fp8-mixed encoder and that prompt (132 tokens padded to 512, taps 9/18/27,
+  a bit-exact port of `f32_to_e4m3` applied to the input of the 164 fp8 Linears the encode runs): each Linear input
+  takes 2.6% relative error from E4M3's three mantissa bits, against 0.17% for the BF16 cast route and 0.02% for F16.
+  (`Fp8ActivationRoundingMeasurementTests`, opt-in, reruns the comparison.)
+  At the taps the features are 42% off on average over the 512 tokens the DiT reads (3 to 5% on the real tokens, 34%
+  and 58% on the padding tokens at taps 18 and 27); the BF16 route is 1.6% off and F16 0.1%.
+  **It is the mantissa, not the scale:** a per-row scale measures 38%, because the inputs are not outlier-crushed
+  (largest input 91, crest factor 15 to 580, 0.08% of values rounded to zero on average and 7.7% in the worst
+  Linear). So a finer activation scale, or an executor that refuses a wide dynamic range, fixes nothing.
+  Fix: every LLM-style text encoder marks its weights `Tensor.SkipNativeFp8Gemm` at load through
+  `TextEncoderTensorHelpers.KeepOffNativeFp8Gemm` (`LlamaStyleEncoder`, `Gemma4TextEncoder`, `GptOssEncoder`, the
+  MiniMax-H3 language tower, `Qwen35TextEncoder`, and the `Qwen3VlVisionEncoder` tower that feeds them; T5 already
+  did). A new text encoder calls it too. The mark follows the weight through `Reshape`, `SliceRows`, `ReinterpretAs`,
+  `To` and the LoRA adjunct views; a dtype cast or a requantized copy is a new weight and starts unmarked. A DiT keeps
+  the native route only on its own measured parity: Qwen-Image's fp8 DiT is the open case
+  ([MULTI_GPU.md](../MULTI_GPU.md)).
 - **W8A8 real-checkpoint activations are 3–5× uglier than synthetic** (relL2 3–5.5e-3 synthetic →
   1.35–2.52e-2 real). **Local per-layer relL2 improvement does NOT predict e2e SSIM** — SmoothQuant
   dropped aggregate local relL2 29% yet **regressed** SSIM 0.9210→0.9144. Error terms add in

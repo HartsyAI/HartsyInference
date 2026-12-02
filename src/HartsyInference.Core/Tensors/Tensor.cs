@@ -431,9 +431,9 @@ public sealed unsafe class Tensor : IDisposable
     /// Same units as <see cref="Fp8ScaleFactor"/>: real value = <c>fp8_byte_decoded * scale</c>.</remarks>
     public float Fp8InputScaleFactor { get; set; }
 
-    /// <summary>Keeps this fp8 weight off the native fp8 GEMM, which quantizes each activation to e4m3 with one per-tensor
-    /// scale. Text encoders set it: an encoder's largest activations set that scale, and the rest of the row keeps only a
-    /// few bits.</summary>
+    /// <summary>Keeps this fp8 weight off the native fp8 GEMM, which rounds each activation to e4m3 (three mantissa bits, one
+    /// per-tensor scale). Text encoders set it: the rounding compounds through their layers into the features the denoiser
+    /// reads, and a finer scale does not recover it.</summary>
     public bool SkipNativeFp8Gemm { get; set; }
 
     /// <summary>Runs this weight's GEMM in true F32 instead of the 16-bit path, which casts both operands to F16.</summary>
@@ -464,8 +464,6 @@ public sealed unsafe class Tensor : IDisposable
         Tensor view = new(ptr, Shape, DType, Device);
         view.SetKeepAlive(this);
         CopyQuantMetadataTo(view, rowsPreserved: true);
-        // The same weight under an adapter: the route it was kept off stays refused.
-        view.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
         view.LowRankAdjunct = adjunct;
         return view;
     }
@@ -481,7 +479,6 @@ public sealed unsafe class Tensor : IDisposable
         Tensor view = SliceRows(rowOffset, count);
         // The per-tensor scalars and the GEMM routes ride along; the per-row scales are narrowed to the window, as IBackend.LinearWeightRows narrows them.
         view.ForceF32Gemm = ForceF32Gemm;
-        view.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
         view.QuantInfo = QuantInfo?.SliceRows(rowOffset, count, "the weight viewed without its LoRA adjunct");
         return view;
     }
@@ -552,9 +549,9 @@ public sealed unsafe class Tensor : IDisposable
     /// and its pin move with it. A tensor that also holds a binding a backend cannot move is read back first, as <see cref="Reshape"/> does.</para>
     /// <para>A borrowed tensor owns no storage to hand over, so for one this is <see cref="Reshape"/> and this tensor stays valid. Do not
     /// use it on a preloaded weight or on a tensor a captured graph writes: both are known to the backend by identity.</para>
-    /// <para>The result is this tensor under another shape, so it keeps the GEMM hints a view does not carry
-    /// (<see cref="SkipNativeFp8Gemm"/>, <see cref="ForceF32Gemm"/>). A view taken earlier stays readable: it roots this spent tensor, which
-    /// roots the result.</para></remarks>
+    /// <para>The result is this tensor under another shape, so it keeps the GEMM hints (<see cref="SkipNativeFp8Gemm"/>,
+    /// <see cref="ForceF32Gemm"/>), as a view does. A view taken earlier stays readable: it roots this spent tensor, which roots the
+    /// result.</para></remarks>
     /// <exception cref="ObjectDisposedException">This tensor was disposed or already handed over.</exception>
     public Tensor IntoShape(TensorShape newShape)
     {
@@ -578,8 +575,6 @@ public sealed unsafe class Tensor : IDisposable
 
         Tensor result = new(newShape, DType, Device);
         CopyQuantMetadataTo(result, rowsPreserved: RowsPreserved(newShape));
-        result.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
-        result.ForceF32Gemm = ForceF32Gemm;
         if (move is null)
             HandStorageTo(result);
         else
@@ -665,6 +660,8 @@ public sealed unsafe class Tensor : IDisposable
         // narrows QuantInfo itself (QuantWeightInfo.SliceRows) because only it knows the weight's key for the error.
         view.Fp8ScaleFactor = Fp8ScaleFactor;
         view.Fp8InputScaleFactor = Fp8InputScaleFactor;
+        // A window of a weight kept off the native fp8 GEMM is that weight: its activations are the same ones.
+        view.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
         return view;
     }
 
@@ -685,8 +682,10 @@ public sealed unsafe class Tensor : IDisposable
     {
         target.Fp8ScaleFactor = Fp8ScaleFactor;
         target.Fp8InputScaleFactor = Fp8InputScaleFactor;
-        // The GEMM dtype of a float32-input layer is per tensor: a view or copy that dropped it would take the BF16 GEMM.
+        // The GEMM routes are per weight, not per tensor object: a view or copy that dropped them would take the BF16 GEMM
+        // for a float32-input layer, or the native fp8 GEMM for a weight kept off it.
         target.ForceF32Gemm = ForceF32Gemm;
+        target.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
         if (LowRankAdjunct is not null)
         {
             // The adjunct's up matrix is output-row-indexed and its down matrix input-column-indexed, so a view that
