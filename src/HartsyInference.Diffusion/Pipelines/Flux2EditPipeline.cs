@@ -76,8 +76,10 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// <see cref="LowVramMode.ForceOff"/> keeps them all resident. Null (the default) follows the policy.</summary>
     public LowVramMode? StreamingMode { get; set; }
 
-    /// <summary>Whether a streamed forward's last blocks prefetch the next forward's first ones (<see cref="BlockStreamingOptions.WrapPrefetch"/>).</summary>
-    public bool WrapPrefetch { get; set; } = true;
+    /// <summary>Whether a streamed forward's last blocks prefetch the next forward's first ones (<see cref="BlockStreamingOptions.WrapPrefetch"/>).
+    /// Off by default: on an RTX 3060 it measured 3% slower over 28 steps of the fully streamed 4B (6.28 against 6.08 s/step). The host
+    /// already waits for the device at every block, so a forward does not start cold, and the wrap uploads one more block a forward.</summary>
+    public bool WrapPrefetch { get; set; }
 
     /// <summary>The blocks the last denoise loop streamed; 0 when it ran fully resident.</summary>
     public int LastStreamedBlocks { get; private set; }
@@ -318,7 +320,6 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
             ModelName = Family,
             HeadroomBytes = headroom,
             StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
-            // Every forward of the loop (both CFG passes of every step) runs all the blocks in order, so the tail of one prefetches the head of the next.
             WrapPrefetch = WrapPrefetch,
             Mode = PlacementMode(headroom),
             Pin = _denoiserPin,

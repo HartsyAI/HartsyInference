@@ -6,8 +6,9 @@ using Run = HartsyInference.Diffusion.Tests.Flux2EditStreamingFixture.Run;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The FLUX.2 reference-edit pipeline streaming a DiT deep enough for the wrapped prefetch the pipeline turns on by default: two
-/// double and four single blocks with random weights (the parity fixture's three blocks are too few, so its stream runs unwrapped).</summary>
+/// <summary>The FLUX.2 reference-edit pipeline streaming a DiT deep enough for the wrapped prefetch the pipeline can turn on
+/// (<see cref="Pipelines.Flux2EditPipeline.WrapPrefetch"/>, off by default): two double and four single blocks with random weights. The
+/// parity fixture's three blocks are too few for a wrapped window.</summary>
 /// <remarks>Synthetic: the weights are random and the outputs are compared only with the same model's resident run. As in
 /// <see cref="Flux2EditStreamingTests"/>, the forward runs on the CPU backend and the placement on a wrapper with a stand-in upload cache.</remarks>
 [Trait("Category", "SyntheticSmoke")]
@@ -23,6 +24,7 @@ public sealed class Flux2EditWrappedStreamingTests
         using Flux2EditStreamingFixture fixture = new(deep: true);
         int blocks = fixture.Transformer.BlockCount;
         Assert.True(blocks > PrefetchAhead + 2, "the model must be deep enough for a wrapped window");
+        fixture.Pipeline.WrapPrefetch = true;
 
         Run resident = fixture.Edit(LowVramMode.ForceOff);
         Run streamed = fixture.Edit(LowVramMode.ForceOn);
@@ -37,11 +39,11 @@ public sealed class Flux2EditWrappedStreamingTests
     }
 
     [Fact]
-    public void WithTheWrapTurnedOffTheSameModelLoadsFewerBlocks()
+    public void ByDefaultTheStreamIsUnwrappedAndLoadsFewerBlocks()
     {
         using Flux2EditStreamingFixture fixture = new(deep: true);
         int blocks = fixture.Transformer.BlockCount;
-        fixture.Pipeline.WrapPrefetch = false;
+        Assert.False(fixture.Pipeline.WrapPrefetch);
 
         fixture.Edit(LowVramMode.ForceOn);
 
