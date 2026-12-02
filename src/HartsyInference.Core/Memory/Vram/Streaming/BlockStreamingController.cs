@@ -14,6 +14,7 @@ public sealed class BlockStreamingController : IDisposable
     private readonly IReadOnlyList<IStreamingBlock> _blocks;
     private readonly int _prefetchAhead;
     private readonly int _retainBehind;
+    private readonly bool _wrapPrefetch;
 
     private readonly BlockState[] _state;
     private readonly StreamingUploadToken[] _tokens;
@@ -23,13 +24,17 @@ public sealed class BlockStreamingController : IDisposable
     /// <summary>Constructs a streaming controller with the given prefetch depth and retain window.</summary>
     /// <remarks><paramref name="prefetchAhead"/> is the in-flight depth (0 = synchronous, 1 = typical overlap); <paramref name="retainBehind"/> keeps
     /// already-used blocks cached for reuse (0 = evict immediately). <paramref name="backend"/> is only used by
-    /// <see cref="TrimAfterStep"/>, which is inert when it is null.</remarks>
+    /// <see cref="TrimAfterStep"/>, which is inert when it is null. <paramref name="wrapPrefetch"/> is for a loop whose every forward runs
+    /// these blocks in order through this one controller: the last blocks of a forward prefetch the first blocks of the next, and the next
+    /// forward's first call evicts the block the previous one ended on, so a forward does not start by waiting on cold uploads. The blocks
+    /// held together stay at <c>prefetchAhead + 2</c>. It is ignored when there are too few blocks for the wrapped window to be distinct.</remarks>
     public BlockStreamingController(
         IStreamingWeightCache cache,
         IReadOnlyList<IStreamingBlock> blocks,
         int prefetchAhead = 1,
         int retainBehind = 0,
-        IBackend? backend = null)
+        IBackend? backend = null,
+        bool wrapPrefetch = false)
     {
         if (cache is null) throw new ArgumentNullException(nameof(cache));
         if (blocks is null) throw new ArgumentNullException(nameof(blocks));
@@ -41,6 +46,7 @@ public sealed class BlockStreamingController : IDisposable
         _blocks = blocks;
         _prefetchAhead = prefetchAhead;
         _retainBehind = retainBehind;
+        _wrapPrefetch = wrapPrefetch && blocks.Count > prefetchAhead + retainBehind + 2;
         _state = new BlockState[blocks.Count];
         _tokens = new StreamingUploadToken[blocks.Count];
 
@@ -102,8 +108,18 @@ public sealed class BlockStreamingController : IDisposable
         {
             EnsureUploading(prefetchTarget);
         }
+        else if (_wrapPrefetch)
+        {
+            // Past the end: the next forward's first blocks.
+            EnsureUploading(prefetchTarget - _blocks.Count);
+        }
 
         int evictTarget = blockIdx - _retainBehind - 1;
+        if (evictTarget < 0 && _wrapPrefetch)
+        {
+            // The block the previous forward ended on; a no-op on the first forward, when it was never uploaded.
+            evictTarget += _blocks.Count;
+        }
         if (evictTarget >= 0)
         {
             EvictBlock(evictTarget);

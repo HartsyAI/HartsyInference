@@ -73,6 +73,9 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// <see cref="LowVramMode.ForceOff"/> keeps them all resident. Null (the default) follows the policy.</summary>
     public LowVramMode? StreamingMode { get; set; }
 
+    /// <summary>Whether a streamed forward's last blocks prefetch the next forward's first ones (<see cref="BlockStreamingOptions.WrapPrefetch"/>).</summary>
+    public bool WrapPrefetch { get; set; } = true;
+
     /// <summary>The blocks the last denoise loop streamed; 0 when it ran fully resident.</summary>
     public int LastStreamedBlocks { get; private set; }
 
@@ -318,6 +321,8 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         ModelName = Family,
         HeadroomBytes = ActivationReserveBytes(textTokens, imageTokens, _config),
         StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
+        // Every forward of the loop (both CFG passes of every step) runs all the blocks in order, so the tail of one prefetches the head of the next.
+        WrapPrefetch = WrapPrefetch,
         Mode = StreamingMode,
         Pin = _denoiserPin,
         TokenLoad = textTokens + imageTokens,

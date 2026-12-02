@@ -45,6 +45,9 @@ public sealed record BlockStreamingOptions
     /// <summary>The prefetch depth a streamed denoiser runs with unless a policy or caller overrides it.</summary>
     public const int DefaultPrefetchAhead = 2;
 
+    /// <summary>Lets the last streamed blocks of a forward prefetch the first streamed blocks of the next (see <see cref="BlockStreamingController"/>). Set it only when every forward of the loop runs all the streamed blocks in order through this scope, one forward after another: a loop that alternates two denoisers, or skips blocks, would hold the wrapped blocks for nothing. Off by default.</summary>
+    public bool WrapPrefetch { get; init; }
+
     /// <summary>Whether <see cref="BlockStreamingScope.EndStep"/> returns pool reservations to the driver. Turning this off is a deliberate choice a caller has to write down — the streamed path otherwise grows the pool by roughly a block per step (Ideogram 4 measured 4.1 → 11.6 GiB by step 17).</summary>
     public bool PerStepTrim { get; init; } = true;
 

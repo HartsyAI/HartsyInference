@@ -86,7 +86,8 @@ public sealed class BlockStreamingScope : IDisposable
         IStreamingBlock[] streamed = new IStreamingBlock[blockCount - prefix];
         Array.Copy(blocks, prefix, streamed, 0, streamed.Length);
         BlockStreamingController streamer = new BlockStreamingController(cache, streamed,
-            prefetchAhead: options.PrefetchAhead, retainBehind: 0, backend: options.PerStepTrim ? backend : null);
+            prefetchAhead: options.PrefetchAhead, retainBehind: 0, backend: options.PerStepTrim ? backend : null,
+            wrapPrefetch: options.WrapPrefetch);
         denoiser.BeforeBlockForward = i => { if (i >= prefix) streamer.BeforeBlockForward(i - prefix); };
         streamer.Prime();
         long streamedBytes = 0;
@@ -94,7 +95,7 @@ public sealed class BlockStreamingScope : IDisposable
         Logs.Info($"[VRAM] {options.ModelName}/denoise: {blockCount} blocks, {ByteFormat.Mb(totalBlockBytes)} total, " +
             $"resident prefix {prefix}{(options.Pin?.Resident == true ? " (persistent, no re-upload)" : "")}, " +
             $"streamed {streamed.Length} ({ByteFormat.Mb(streamedBytes)}/forward), " +
-            $"prefetchAhead={options.PrefetchAhead}, headroom {ByteFormat.Mb(options.HeadroomBytes)}.");
+            $"prefetchAhead={options.PrefetchAhead}{(options.WrapPrefetch ? " (wrapped)" : "")}, headroom {ByteFormat.Mb(options.HeadroomBytes)}.");
         return new BlockStreamingScope(options, prefix, streamer);
     }
 
