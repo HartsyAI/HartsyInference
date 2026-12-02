@@ -135,7 +135,7 @@ public static class ModelVariantResolver
             }
             foreach (string format in probe.ManifestFormats)
             {
-                if (child.ManifestFormats.Contains(format, StringComparer.OrdinalIgnoreCase))
+                if (child.ManifestFormats.Contains(format, StringComparer.Ordinal))
                 {
                     return new ResolvedModelVariant(catalog.FamilyId, child, ModelVariantSource.Metadata,
                         $"{CheckpointProbe.MergeManifestFileName} format '{format}', and the weights are {baseVariant.DisplayName}'s");

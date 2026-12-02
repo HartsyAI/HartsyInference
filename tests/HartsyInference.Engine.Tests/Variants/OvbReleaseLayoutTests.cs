@@ -17,20 +17,114 @@ public sealed class OvbReleaseLayoutTests : IDisposable
     private const string Shard1Of2 = "diffusion_pytorch_model-00001-of-00002.safetensors";
     private const string Shard1Of4 = "diffusion_pytorch_model-00001-of-00004.safetensors";
 
-    /// <summary>The release's own manifest, as published (trimmed to the fields a reader might look at).</summary>
+    /// <summary>The release's own <c>merge_manifest.json</c>, byte for byte as published in
+    /// <c>final_models/4B/zeroshot/checkpoint-87500-95000-w25/transformer/</c> (sha256 23f143e9...).</summary>
     private const string ReleaseManifest4B = """
         {
+          "command": [
+            "scripts/models/merge_diffusers_transformers.py",
+            "--model",
+            "final_models/4B/zeroshot/checkpoint-87500",
+            "0.75",
+            "--model",
+            "final_models/4B/zeroshot/checkpoint-95000",
+            "0.25",
+            "--output",
+            "final_models/4B/zeroshot/checkpoint-87500-95000-w25/transformer"
+          ],
+          "created_at_utc": "2026-09-07T01:16:37.517867+00:00",
           "format": "open_visionbanana.diffusers_transformer_merge.v1",
+          "ignored_config_fields": [
+            "_name_or_path"
+          ],
+          "inputs": [
+            {
+              "config_sha256": "c4abcea681b0412dceabf0ff9af603a87fcb77629964ae134be630a35861bc4f",
+              "index_sha256": "d7fd9ef8cfa0b60d804f043f0660c21e23c7d8787f7301c45d804f88479fc6c1",
+              "normalized_weight": 0.75,
+              "requested_weight": 0.75,
+              "transformer": "final_models/4B/zeroshot/checkpoint-87500/transformer"
+            },
+            {
+              "config_sha256": "c4abcea681b0412dceabf0ff9af603a87fcb77629964ae134be630a35861bc4f",
+              "index_sha256": "d7fd9ef8cfa0b60d804f043f0660c21e23c7d8787f7301c45d804f88479fc6c1",
+              "normalized_weight": 0.25,
+              "requested_weight": 0.25,
+              "transformer": "final_models/4B/zeroshot/checkpoint-95000/transformer"
+            }
+          ],
           "method": "convex_weighted_average",
-          "output": "final_models/4B/zeroshot/checkpoint-87500-95000-w25/transformer"
+          "output": "final_models/4B/zeroshot/checkpoint-87500-95000-w25/transformer",
+          "shards": [
+            {
+              "name": "diffusion_pytorch_model-00001-of-00002.safetensors",
+              "size_bytes": 9876047152
+            },
+            {
+              "name": "diffusion_pytorch_model-00002-of-00002.safetensors",
+              "size_bytes": 5626151600
+            }
+          ],
+          "tensor_count": 169
         }
         """;
 
+    /// <summary>The 9B's, from <c>final_models/9B/zeroshot/checkpoint-coco86750-w25/transformer/</c> (sha256 96deb0b2...).</summary>
     private const string ReleaseManifest9B = """
         {
+          "command": [
+            "scripts/models/merge_diffusers_transformers.py",
+            "--model",
+            "final_models/9B/zeroshot/checkpoint-100000",
+            "0.75",
+            "--model",
+            "final_models/9B/zeroshot/checkpoint-86750",
+            "0.25",
+            "--output",
+            "final_models/9B/zeroshot/checkpoint-coco86750-w25/transformer"
+          ],
+          "created_at_utc": "2026-09-06T23:03:40.724835+00:00",
           "format": "open_visionbanana.diffusers_transformer_merge.v1",
+          "ignored_config_fields": [
+            "_name_or_path"
+          ],
+          "inputs": [
+            {
+              "config_sha256": "1888202a489a54191689c61260bf88a2397a0cac6e2cfcf5d18616ab13f9ac12",
+              "index_sha256": "235a30e4d3ac93b6eaf483fe690af3d302d18b9e883878695fa60aff5ff0818b",
+              "normalized_weight": 0.75,
+              "requested_weight": 0.75,
+              "transformer": "final_models/9B/zeroshot/checkpoint-100000/transformer"
+            },
+            {
+              "config_sha256": "1888202a489a54191689c61260bf88a2397a0cac6e2cfcf5d18616ab13f9ac12",
+              "index_sha256": "235a30e4d3ac93b6eaf483fe690af3d302d18b9e883878695fa60aff5ff0818b",
+              "normalized_weight": 0.25,
+              "requested_weight": 0.25,
+              "transformer": "final_models/9B/zeroshot/checkpoint-86750/transformer"
+            }
+          ],
           "method": "convex_weighted_average",
-          "output": "final_models/9B/zeroshot/checkpoint-coco86750-w25/transformer"
+          "output": "final_models/9B/zeroshot/checkpoint-coco86750-w25/transformer",
+          "shards": [
+            {
+              "name": "diffusion_pytorch_model-00001-of-00004.safetensors",
+              "size_bytes": 9804206048
+            },
+            {
+              "name": "diffusion_pytorch_model-00002-of-00004.safetensors",
+              "size_bytes": 9797913704
+            },
+            {
+              "name": "diffusion_pytorch_model-00003-of-00004.safetensors",
+              "size_bytes": 9596584288
+            },
+            {
+              "name": "diffusion_pytorch_model-00004-of-00004.safetensors",
+              "size_bytes": 7115649136
+            }
+          ],
+          "tensor_count": 233
         }
         """;
 
@@ -94,6 +188,41 @@ public sealed class OvbReleaseLayoutTests : IDisposable
     public void WithoutTheReleaseManifestTheKleinBaseRuns(string folder, int hidden, int shards, string? manifest, string expected)
     {
         Assert.Equal(expected, Resolve(Layout(folder, hidden, shards, manifest)).Id);
+    }
+
+    [Theory]
+    // FLUX.2 dev's structure (hidden 6144): the release's manifest beside it changes nothing, since OVB is no child of dev.
+    [InlineData(6144, "dev")]
+    // A hidden size no FLUX.2 variant has: still the family default, as without the manifest.
+    [InlineData(1024, "klein-4b")]
+    public void TheManifestOnlyNarrowsTheBaseTheWeightsPicked(int hidden, string expected)
+    {
+        string withManifest = Layout("Open-Vision-Banana/final_models/4B/zeroshot/checkpoint-87500-95000-w25/transformer", hidden, 2, ReleaseManifest4B);
+        string without = Layout("Other/plain/transformer", hidden, 2, manifest: null);
+
+        Assert.Equal(expected, Resolve(withManifest).Id);
+        Assert.Equal(Resolve(without).Id, Resolve(withManifest).Id);
+    }
+
+    [Theory]
+    // Matched exactly: a different case or a different version is another script's format.
+    [InlineData("""{"format": "OPEN_VISIONBANANA.DIFFUSERS_TRANSFORMER_MERGE.V1"}""")]
+    [InlineData("""{"format": "open_visionbanana.diffusers_transformer_merge.v2"}""")]
+    // An unexpected shape is no signature.
+    [InlineData("""["open_visionbanana.diffusers_transformer_merge.v1"]""")]
+    [InlineData("""{"format": 1}""")]
+    [InlineData("")]
+    public void OnlyTheExactFormatStringIsASignature(string manifest)
+    {
+        Assert.Equal("klein-4b", Resolve(Layout("Klein/merged/transformer", 3072, 2, manifest)).Id);
+    }
+
+    [Fact]
+    public void AnOversizedManifestIsNotRead()
+    {
+        string padded = "{\"format\": \"open_visionbanana.diffusers_transformer_merge.v1\", \"pad\": \"" + new string('x', 70 * 1024) + "\"}";
+
+        Assert.Equal("klein-4b", Resolve(Layout("Klein/huge/transformer", 3072, 2, padded)).Id);
     }
 
     [Fact]

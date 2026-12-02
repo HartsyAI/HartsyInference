@@ -91,8 +91,9 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
         return new CheckpointProbe(keys, shapes, metadata, fileNames) { ManifestFormats = ManifestFormatsOf(manifests) };
     }
 
-    /// <summary>The <c>format</c> string of each readable manifest in <paramref name="manifests"/>, in order; a missing, oversized or
-    /// malformed file, or one without a string <c>format</c>, adds nothing.</summary>
+    /// <summary>The <c>format</c> string of each readable manifest in <paramref name="manifests"/>, in order. A missing file adds
+    /// nothing; an oversized or malformed one, or one without a string <c>format</c>, adds nothing and says so at debug level.
+    /// Only these files are read, and nothing is fetched.</summary>
     private static IReadOnlyList<string> ManifestFormatsOf(IEnumerable<string> manifests)
     {
         List<string> formats = [];
@@ -101,17 +102,24 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
             try
             {
                 FileInfo info = new FileInfo(manifest);
-                if (!info.Exists || info.Length > MaxManifestBytes)
+                if (!info.Exists)
                     continue;
+                if (info.Length > MaxManifestBytes)
+                {
+                    Logs.Debug($"[CheckpointProbe] Ignoring '{manifest}': {info.Length} bytes is over the {MaxManifestBytes}-byte manifest limit.");
+                    continue;
+                }
                 using JsonDocument document = JsonDocument.Parse(File.ReadAllBytes(manifest));
                 if (document.RootElement.ValueKind == JsonValueKind.Object
                     && document.RootElement.TryGetProperty("format", out JsonElement format) && format.ValueKind == JsonValueKind.String
                     && format.GetString() is { Length: > 0 } value)
                     formats.Add(value);
+                else
+                    Logs.Debug($"[CheckpointProbe] Ignoring '{manifest}': no string \"format\" field.");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
-                Logs.Warning($"[CheckpointProbe] Could not read '{manifest}': {ex.Message}");
+                Logs.Debug($"[CheckpointProbe] Ignoring '{manifest}': {ex.Message}");
             }
         }
         return formats;

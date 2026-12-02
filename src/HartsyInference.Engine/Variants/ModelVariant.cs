@@ -37,14 +37,15 @@ public sealed record ModelVariant
     /// Empty opts the variant out of filename evidence.</summary>
     public IReadOnlyList<IReadOnlyList<string>> FilenameTokenSets { get; init; } = [];
 
+    /// <summary>Sidecar signatures: <see cref="CheckpointProbe.ManifestFormats"/> values (a <c>merge_manifest.json</c>'s
+    /// <c>format</c>, compared exactly) that name this variant. Read only for a <see cref="FineTuneOf"/> child, beside weights its
+    /// base's structure matched, and before <see cref="FilenameTokenSets"/>: the weights still pick the base, and a release's own
+    /// manifest outranks a file name. Empty opts the variant out.</summary>
+    public IReadOnlyList<string> ManifestFormats { get; init; } = [];
+
     /// <summary>A registered recipe family id that serves this variant with its own contract (sampling table, defaults,
     /// catalog entry), e.g. LTX-2.5's <c>ltx-2.5-distilled</c>; null when the declaring recipe serves it.</summary>
     public string? RoutesToFamily { get; init; }
-
-    /// <summary><see cref="CheckpointProbe.ManifestFormats"/> values that name this variant. Read for a <see cref="FineTuneOf"/> child
-    /// beside weights its base's structure matched, before <see cref="FilenameTokenSets"/>: a release's own manifest outranks a
-    /// file name.</summary>
-    public IReadOnlyList<string> ManifestFormats { get; init; } = [];
 
     /// <summary>The variant whose weight structure this one shares, for a fine-tune the weights cannot tell from its base.
     /// A caller hint naming this variant then selects it over the base's structural match.</summary>
