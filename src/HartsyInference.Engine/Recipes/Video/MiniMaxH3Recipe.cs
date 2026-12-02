@@ -153,7 +153,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 // A card without native fp8 GEMM dequants every fp8 weight per call, and the cache keeps those F16
                 // copies resident until only its own headroom floor (2 GB) is left — but H3's per-block transients
                 // need ~5 GB at long geometries, so the cache silently eats the activation budget and OOMs
-                // mid-forward with no pre-flight signal. Native-fp8 cards never cast at all, so they keep it on.
+                // mid-forward with no pre-flight signal. A native-fp8 card does not cast the DiT's weights, so it keeps the
+                // cache on; a weight marked SkipNativeFp8Gemm (an FP8 text encoder's) does cast there, behind that same floor.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "MiniMaxH3Recipe", onlyWithoutNativeFp8Gemm: true);
             }
             // F32, and F16 is not a bug to chase: this DiT's stream genuinely leaves F16 range on real weights —

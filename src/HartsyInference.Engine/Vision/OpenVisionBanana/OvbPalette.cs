@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0); see NOTICE in this folder.
 namespace HartsyInference.Engine.Vision.OpenVisionBanana;
 
 /// <summary>The 200-colour legend palette Open Vision Banana was trained on, in the release's own order: farthest-point

@@ -8,7 +8,7 @@ namespace HartsyInference.Engine.Services;
 /// <remarks>
 /// <list type="table">
 /// <listheader><term>Mode</term><description>Accepts</description></listheader>
-/// <item><term>Embed … Upscale, MetricDepth, Geometry, Pose, Matting, Face, Intrinsic</term><description><see cref="VisionRequest"/>. Target size only for Upscale.</description></item>
+/// <item><term>Embed … Upscale, MetricDepth, Geometry, Pose, Matting, Face, Intrinsic, Instance</term><description><see cref="VisionRequest"/>. Target size only for Upscale.</description></item>
 /// <item><term>Depth, MetricDepth, Geometry</term><description>also <see cref="VisionBatchRequest"/> with <see cref="VisionSequenceKind.Views"/>, 2 to <see cref="MaxViews"/> views, no times, prompts or interpolation fields.</description></item>
 /// <item><term>Track</term><description><see cref="VisionBatchRequest"/> with <see cref="VisionSequenceKind.Frames"/>, timestamps or fps, at least one non-empty in-bounds prompt; no interpolation fields.</description></item>
 /// <item><term>Interpolate</term><description><see cref="VisionBatchRequest"/> with <see cref="VisionSequenceKind.Frames"/>, at least 2 frames, timestamps or fps, exactly one of factor or target fps; no prompts.</description></item>

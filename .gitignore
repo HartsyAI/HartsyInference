@@ -83,6 +83,7 @@ Desktop.ini
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny_vision/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Maxwell/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/LlamaPadding/*.safetensors
 !/tests/HartsyInference.ModelAssets.Tests/Fixtures/GgmlCodecs/*.safetensors
 !/tests/HartsyInference.ModelAssets.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s4_*.safetensors
@@ -95,6 +96,10 @@ Desktop.ini
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Fibo2/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/MossImage/*.safetensors
 !/tests/HartsyInference.Vision.Tests/TestData/RealEsrgan/*.safetensors
+!/tests/HartsyInference.Engine.Tests/Fixtures/ovb_instances/*.safetensors
+/tests/python-reference/ovb_instances_large/
+/tests/python-reference/ovb_instances_sweep/
+/tests/python-reference/ovb_instances_sweep_ties/
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s2_*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/encoder/*.safetensors

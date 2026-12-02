@@ -2,7 +2,9 @@ using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 
 namespace HartsyInference.LLM.Tests;
 
@@ -42,7 +44,7 @@ public sealed class LlamaStyleEncoderTests
         int[] rowB = [7, 1, 4, 20, 13];
         using Tensor padded = encoder.EncodeMultiLayerRightPadded(backend, [rowA, rowB], Taps, [3, 5]);
         using Tensor unpaddedA = encoder.EncodeMultiLayer(backend, [[5, 9, 12]], Taps);
-        using Tensor paddedA = encoder.EncodeMultiLayer(backend, [rowA], Taps, false, TextEncoderPadding.Transformers(3));
+        using Tensor paddedA = encoder.EncodeMultiLayer(backend, [rowA], Taps, false, TextEncoderPadding.MaskDerivedPositions(3));
         using Tensor unpaddedB = encoder.EncodeMultiLayer(backend, [rowB], Taps);
 
         // Valid tokens match the unpadded encode; padding rows match the single-prompt padded path, which masks the same keys.
@@ -166,6 +168,45 @@ public sealed class LlamaStyleEncoderTests
             Assert.True(config.AttentionLogitSoftcap == expected, $"{name} soft-cap is {config.AttentionLogitSoftcap}, expected {expected}.");
         }
     }
+
+    /// <summary>Every FP8 projection the encoder keeps is marked off the native fp8 GEMM, and CUDA's dispatch rule then refuses it. The
+    /// native GEMM rounds each activation to E4M3, which an encoder's features do not survive.</summary>
+    [Fact]
+    public void LoadWeightsKeepsFp8ProjectionsOffTheNativeFp8Gemm()
+    {
+        LlamaStyleEncoderConfig config = TinyConfig();
+        Dictionary<string, Tensor> weights = TinyWeights(config, seed: 11);
+        List<Tensor> owned = [.. weights.Values];
+        try
+        {
+            foreach (string key in weights.Keys.Where(key => key.Contains("_proj.", StringComparison.Ordinal)).ToArray())
+            {
+                Tensor packed = CheckpointConvertUtils.QuantizeF32ToFp8Scaled(weights[key]);
+                owned.Add(packed);
+                weights[key] = packed;
+            }
+
+            // The control: as the file hands it over, this projection is one the native fp8 GEMM takes.
+            Tensor query = weights["layers.0.self_attn.q_proj.weight"];
+            Assert.True(TakesNativeFp8Gemm(query), "the fixture's FP8 projection never reaches the native route, so the test shows nothing");
+
+            using LlamaStyleEncoder encoder = new(config);
+            encoder.LoadWeights(weights);
+
+            Tensor[] fp8 = encoder.EnumerateWeights().Where(weight => weight.DType.IsFp8).ToArray();
+            Assert.Equal(Layers * 7, fp8.Length);
+            Assert.All(fp8, weight => Assert.True(weight.SkipNativeFp8Gemm, $"an FP8 weight of shape {weight.Shape} is not marked"));
+            Assert.All(fp8, weight => Assert.False(TakesNativeFp8Gemm(weight), $"an FP8 weight of shape {weight.Shape} takes the native route"));
+        }
+        finally
+        {
+            foreach (Tensor tensor in owned) tensor.Dispose();
+        }
+    }
+
+    /// <summary>CUDA's native-route rule for an F32 Linear over <paramref name="weight"/>, as <c>CudaBackend.LinearImpl</c> asks it.</summary>
+    private static bool TakesNativeFp8Gemm(Tensor weight) =>
+        NativeFp8GemmGate.Takes(weight, DType.F32, DType.F32, (int)weight.Shape[0], (int)weight.Shape[1]);
 
     private static LlamaStyleEncoderConfig TinyConfig(bool gemmaLike = false, float softcap = 0f) => new()
     {

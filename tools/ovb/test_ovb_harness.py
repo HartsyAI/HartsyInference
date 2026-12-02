@@ -16,6 +16,8 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import api_segment  # noqa: E402
+import build_coco_sample  # noqa: E402
+import step_times  # noqa: E402
 
 EVAL = os.path.join(HERE, 'eval_coco_sample.py')
 CLASSES = ['person', 'car', 'bus', 'bicycle', 'dog']
@@ -209,6 +211,152 @@ class ApiRequestTest(unittest.TestCase):
             self.assertEqual(base64.b64decode(request['image']['rgb']), pixels.tobytes())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class BuildCocoSampleTest(unittest.TestCase):
+    """A 8x6 synthetic annotation file. pycocotools fills the pixels whose centres lie inside the polygon, so the
+    polygon [x0,y0, x1+1,y0, x1+1,y1+1, x0,y1+1] covers pixels x0..x1 and y0..y1 inclusive; rect() takes those pixels."""
+    CATS = [{'id': 1, 'name': 'person'}, {'id': 3, 'name': 'car'}, {'id': 6, 'name': 'bus'},
+            {'id': 2, 'name': 'bicycle'}, {'id': 18, 'name': 'dog'}, {'id': 17, 'name': 'cat'}]
+    IDS = [1, 3, 6, 2, 18]
+
+    @staticmethod
+    def rect(x0, y0, x1, y1):
+        return [[x0, y0, x1 + 1, y0, x1 + 1, y1 + 1, x0, y1 + 1]]
+
+    def ann(self, cat, seg, crowd=0):
+        return {'category_id': cat, 'segmentation': seg, 'iscrowd': crowd}
+
+    def label(self, anns, **kw):
+        return build_coco_sample.build_gt(anns, 6, 8, self.IDS, **kw)
+
+    def test_class_order_and_background(self):
+        lab = self.label([self.ann(1, self.rect(0, 0, 1, 1)), self.ann(18, self.rect(6, 4, 7, 5))])
+        self.assertEqual(lab.dtype, np.uint8)
+        self.assertEqual(lab.shape, (6, 8))
+        self.assertTrue((lab[0:2, 0:2] == 0).all())          # person = class 0
+        self.assertTrue((lab[4:6, 6:8] == 4).all())          # dog = class 4
+        self.assertEqual(int((lab == 5).sum()), 48 - 8)      # everything else is background
+        self.assertEqual(lab[2, 3], 5)
+
+    def test_listed_class_beats_ignore_and_later_annotation_wins(self):
+        anns = [self.ann(1, self.rect(0, 0, 3, 2)),          # person, 4x3
+                self.ann(3, self.rect(2, 1, 5, 3)),          # car overlaps the person on x2..3, y1..2: later wins
+                self.ann(17, self.rect(4, 3, 7, 5)),         # cat (unlisted) -> 255
+                self.ann(18, self.rect(6, 4, 7, 5))]         # dog on top of the cat's corner
+        lab = self.label(anns)
+        self.assertTrue((lab[1:3, 2:4] == 1).all())          # overlap is the car
+        self.assertEqual(lab[0, 0], 0)
+        self.assertEqual(lab[0, 3], 0)
+        self.assertTrue((lab[4:6, 6:8] == 4).all())          # dog over cat
+        self.assertEqual(lab[4, 4], 255)                     # cat alone is ignore
+        self.assertEqual(lab[5, 5], 255)
+        self.assertEqual(lab[3, 4], 1)                       # the car box x2..5, y1..3 takes two cat pixels
+        self.assertEqual(lab[3, 5], 1)
+        self.assertEqual(int((lab == 255).sum()), 12 - 4 - 2)  # cat 4x3 minus the dog's 2x2 and the car's 2
+
+    def test_crowd_is_skipped_and_flag_marks_ignore(self):
+        crowd = self.ann(1, self.rect(0, 0, 3, 3), crowd=1)
+        lab = self.label([crowd])
+        self.assertTrue((lab == 5).all())                    # recorded protocol: a crowd paints nothing
+        flagged = self.label([crowd], ignore_crowd_regions=True)
+        self.assertEqual(int((flagged == 255).sum()), 16)
+        self.assertEqual(int((flagged == 5).sum()), 48 - 16)
+        # an unlisted crowd is skipped under both settings
+        cat_crowd = self.ann(17, self.rect(0, 0, 3, 3), crowd=1)
+        self.assertTrue((self.label([cat_crowd], ignore_crowd_regions=True) == 5).all())
+
+    def test_no_annotations_is_all_background(self):
+        self.assertTrue((self.label([]) == 5).all())
+
+    def test_multi_ring_polygon_and_rle_rejected(self):
+        two = self.rect(0, 0, 1, 1) + self.rect(5, 3, 6, 4)
+        lab = self.label([self.ann(2, two)])
+        self.assertEqual(int((lab == 3).sum()), 8)           # bicycle = class 3, two 2x2 rings
+        with self.assertRaises(ValueError):
+            self.label([self.ann(2, {'counts': [1, 2], 'size': [6, 8]})])
+
+    def test_build_writes_the_layout_and_sums(self):
+        tmp = tempfile.mkdtemp(prefix='ovb-build-test-')
+        try:
+            ann_path = os.path.join(tmp, 'instances.json')
+            coco = {'categories': self.CATS,
+                    'images': [{'id': 7, 'file_name': '000000000007.jpg', 'width': 8, 'height': 6}],
+                    'annotations': [dict(self.ann(1, self.rect(0, 0, 1, 1)), image_id=7, id=1),
+                                    dict(self.ann(17, self.rect(6, 4, 7, 5)), image_id=7, id=2)]}
+            with open(ann_path, 'w') as f:
+                json.dump(coco, f)
+            sample_path = os.path.join(tmp, 'sample.json')
+            with open(sample_path, 'w') as f:
+                json.dump({'classes': CLASSES, 'image_ids': [7], 'file_names': ['000000000007.jpg']}, f)
+            jpgs = os.path.join(tmp, 'jpg')
+            os.makedirs(jpgs)
+            Image.new('L', (8, 6), 90).save(os.path.join(jpgs, '000000000007.jpg'))   # grey jpg -> RGB png
+            out = os.path.join(tmp, 'data')
+            self.assertEqual(build_coco_sample.build(ann_path, sample_path, out, jpgs), 3)
+            gt = np.asarray(Image.open(os.path.join(out, 'gt', '000000000007.png')))
+            self.assertEqual(gt.shape, (6, 8))
+            self.assertEqual(int((gt == 0).sum()), 4)
+            self.assertEqual(int((gt == 255).sum()), 4)
+            with Image.open(os.path.join(out, 'images_png', '000000000007.png')) as png:
+                self.assertEqual((png.mode, png.size), ('RGB', (8, 6)))
+            with open(os.path.join(out, 'sample40.json')) as f:
+                self.assertEqual(json.load(f)['image_ids'], [7])
+            with open(os.path.join(out, 'SHA256SUMS.txt')) as f:
+                lines = f.read().splitlines()
+            self.assertEqual([l.split(' *')[1] for l in lines],
+                             ['sample40.json', 'gt/000000000007.png', 'images_png/000000000007.png'])
+            for line in lines:
+                digest, path = line.split(' *')
+                self.assertEqual(digest, build_coco_sample.sha256_of(os.path.join(out, path)))
+            # the pixel list covers the PNGs only and survives a re-encode of the same pixels
+            with open(os.path.join(out, 'PIXEL_SHA256.txt')) as f:
+                plines = f.read().splitlines()
+            self.assertEqual([l.split(' *')[1] for l in plines], ['gt/000000000007.png', 'images_png/000000000007.png'])
+            gt_path = os.path.join(out, 'gt', '000000000007.png')
+            before = build_coco_sample.pixel_sha256(gt_path)
+            self.assertEqual(plines[0].split(' *')[0], before)
+            Image.fromarray(gt, mode='L').save(gt_path, compress_level=0)
+            self.assertNotEqual(build_coco_sample.sha256_of(gt_path), lines[1].split(' *')[0])
+            self.assertEqual(build_coco_sample.pixel_sha256(gt_path), before)
+            changed = gt.copy()
+            changed[0, 0] = 5 if changed[0, 0] != 5 else 0
+            Image.fromarray(changed, mode='L').save(gt_path)
+            self.assertNotEqual(build_coco_sample.pixel_sha256(gt_path), before)
+            Image.fromarray(gt, mode='L').save(gt_path)
+            # the eval script accepts the layout: a perfect prediction scores 1.0 on the classes present
+            pred = os.path.join(tmp, 'pred')
+            for i, plane in enumerate(class_masks(gt)):
+                write_mask(os.path.join(pred, '000000000007', 'run', f'frame_{i + 1:04d}.png'), plane)
+            proc = subprocess.run([sys.executable, '-I', EVAL, out, pred, os.path.join(tmp, 'm.json')],
+                                  capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(proc.stdout)['iou']['person'], 1.0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class StepTimesTest(unittest.TestCase):
+    LOG = ('\x1b[90m[dbg]\x1b[0m Flux2 step 1/3 done in 2000ms\n'
+           'Flux2 step 2/3 done in 1000ms\n'
+           'noise unrelated 5ms\n'
+           'Flux2 step 3/3 done in 3000ms\n'
+           'Flux2 complete in 7500ms (seed=0)\n')
+
+    def test_per_step_mean_and_complete_time(self):
+        r = step_times.parse(self.LOG)
+        self.assertEqual(r['steps'], 3)
+        self.assertAlmostEqual(r['denoise_s'], 6.0)
+        self.assertAlmostEqual(r['s_per_step'], 2.0)
+        self.assertEqual(r['complete_ms'], 7500)
+
+    def test_a_log_without_timing_lines_reports_zero_steps(self):
+        r = step_times.parse('masks 5\n')
+        self.assertEqual((r['steps'], r['s_per_step'], r['complete_ms']), (0, 0.0, None))
+
+    def test_a_repeated_step_keeps_its_last_time(self):
+        r = step_times.parse('X step 1/2 done in 9000ms\nX step 1/2 done in 1000ms\nX step 2/2 done in 3000ms\n')
+        self.assertEqual(r['steps'], 2)
+        self.assertAlmostEqual(r['denoise_s'], 4.0)
 
 
 if __name__ == '__main__':
