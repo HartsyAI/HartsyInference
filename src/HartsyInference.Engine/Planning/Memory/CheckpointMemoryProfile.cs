@@ -3,6 +3,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Registry;
 
@@ -114,9 +115,9 @@ internal sealed class CheckpointMemoryProfile
         {
             phases.Add(new MemoryPhase(MemoryComponent.TextEncoder, textEncoderBytes, TextEncodeActivationBytes, 0, false));
         }
-        long denoiserBytes = Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant);
+        long denoiserBytes = Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant, Model?.DenoiserLoadedDType);
         phases.Add(new MemoryPhase(MemoryComponent.Denoiser, denoiserBytes, denoiserActivation,
-            Checkpoint.DenoiserStreamFloorBytes(supportsResidentQuant, StreamWindowBlocks), streamable));
+            Checkpoint.DenoiserStreamFloorBytes(supportsResidentQuant, StreamWindowBlocks, Model?.DenoiserLoadedDType), streamable));
         long vaeBytes = ComponentBytes(MemoryComponent.Vae, Vae, supportsResidentQuant);
         phases.Add(new MemoryPhase(MemoryComponent.Vae, vaeBytes, decodeActivation, 0, false));
 
@@ -156,8 +157,10 @@ internal sealed class CheckpointMemoryProfile
         else
         {
             IArchitectureRecipe? recipe = RecipeRegistry.Resolve(familyId);
-            capabilities = recipe?.MemorySupports ?? MemoryCapabilities.None;
-            model = recipe?.DescribeMemory(representative);
+            // Per variant: one family can serve builds whose pipelines place the denoiser differently.
+            ResolvedModelVariant? variant = recipe is null ? null : RecipeResolution.ResolveVariant(recipe.Variants, spec);
+            capabilities = recipe?.MemorySupportsFor(variant) ?? MemoryCapabilities.None;
+            model = recipe?.DescribeMemoryFor(variant, representative);
         }
         return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
