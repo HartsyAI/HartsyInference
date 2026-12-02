@@ -44,7 +44,7 @@ public sealed class LlamaStyleEncoderTests
         int[] rowB = [7, 1, 4, 20, 13];
         using Tensor padded = encoder.EncodeMultiLayerRightPadded(backend, [rowA, rowB], Taps, [3, 5]);
         using Tensor unpaddedA = encoder.EncodeMultiLayer(backend, [[5, 9, 12]], Taps);
-        using Tensor paddedA = encoder.EncodeMultiLayer(backend, [rowA], Taps, false, TextEncoderPadding.Transformers(3));
+        using Tensor paddedA = encoder.EncodeMultiLayer(backend, [rowA], Taps, false, TextEncoderPadding.MaskDerivedPositions(3));
         using Tensor unpaddedB = encoder.EncodeMultiLayer(backend, [rowB], Taps);
 
         // Valid tokens match the unpadded encode; padding rows match the single-prompt padded path, which masks the same keys.
