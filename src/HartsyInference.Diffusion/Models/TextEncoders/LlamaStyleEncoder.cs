@@ -431,7 +431,7 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
         EncodeMultiLayer(backend, tokenIds, layerIndices, interleavedLayout, padding: null);
 
     /// <summary><see cref="EncodeMultiLayer(IBackend, int[][], int[], bool)"/> for one right-padded prompt whose padding is
-    /// masked as keys and placed at its own rotary position (see <see cref="TextEncoderPadding"/>).</summary>
+    /// masked as keys and placed at the rotary positions <paramref name="padding"/> names (see <see cref="TextEncoderPadding"/>).</summary>
     public Tensor EncodeMultiLayer(IBackend backend, int[][] tokenIds, int[] layerIndices, bool interleavedLayout,
         TextEncoderPadding? padding) =>
         EncodeMultiLayer(backend, tokenIds, layerIndices, interleavedLayout, padding, normalizeFinalOutput: false);
@@ -453,8 +453,8 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
     }
 
     /// <summary>Encodes a right-padded batch with one valid length per row. Row <c>b</c> is causal over its first
-    /// <c>validLengths[b]</c> tokens and no token attends a padding key; padding rows take rotary position 1, as in
-    /// transformers 4.57 (see <see cref="TextEncoderPadding"/>). A batch whose rows share one valid length attends
+    /// <c>validLengths[b]</c> tokens and no token attends a padding key; padding rows take rotary position 1
+    /// (<see cref="TextEncoderPadding.MaskDerivedPositions"/>). A batch whose rows share one valid length attends
     /// through the same mask as a single padded prompt. Output is <c>[B, seqLen, K · hidden]</c> as
     /// <see cref="EncodeMultiLayer(IBackend, int[][], int[], bool)"/>.</summary>
     /// <param name="normalizeFinalOutput">Replaces the final tap with the post-final-RMSNorm state; see the overload above.</param>
@@ -605,7 +605,8 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
             throw new ArgumentException($"Padded encoding takes one prompt, got a batch of {batch}.", nameof(padding));
         if (layout.ValidLength < 1 || layout.ValidLength > seqLen)
             throw new ArgumentOutOfRangeException(nameof(padding), layout.ValidLength, $"Valid length must be in [1, {seqLen}].");
-        if (layout.PaddedPosition < 0 || layout.PaddedPosition >= _config.MaxPositionEmbeddings)
+        if (layout.PaddedPosition != TextEncoderPadding.OwnIndex
+            && (layout.PaddedPosition < 0 || layout.PaddedPosition >= _config.MaxPositionEmbeddings))
             throw new ArgumentOutOfRangeException(nameof(padding), layout.PaddedPosition, "Padded position is outside the rotary table.");
     }
 
@@ -619,7 +620,7 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
                 throw new ArgumentOutOfRangeException(nameof(validLengths), validLengths[b],
                     $"Valid length of row {b} must be in [1, {seqLen}].");
         }
-        if (paddedPosition < 0 || paddedPosition >= _config.MaxPositionEmbeddings)
+        if (paddedPosition != TextEncoderPadding.OwnIndex && (paddedPosition < 0 || paddedPosition >= _config.MaxPositionEmbeddings))
             throw new ArgumentOutOfRangeException(nameof(paddedPosition), paddedPosition, "Padded position is outside the rotary table.");
     }
 
