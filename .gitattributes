@@ -4,3 +4,9 @@
 # must never be line-ending-normalized on checkout.
 tests/HartsyInference.Engine.Tests/Fixtures/ChatTemplates/*.jinja -text
 benchmarks/attention/cases/*.json -text
+
+# Third-party notices and licence texts are packed into the NuGet packages (licenses/<Area>/) and the NOTICE files
+# quote the sha256 of the licence texts, so they must be LF on every checkout (a CRLF checkout changes the hash).
+src/**/NOTICE text eol=lf
+src/**/*LICENSE*.txt text eol=lf
+src/**/*-HEADER-*.txt text eol=lf
