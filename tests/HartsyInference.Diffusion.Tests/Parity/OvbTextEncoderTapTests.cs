@@ -11,10 +11,10 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests.Parity;
 
-/// <summary>Diagnostic: the engine's Qwen3 prompt features for the FLUX.2 Klein / Open Vision Banana prompts, at every layer, written for
-/// <c>tests/python-reference/compare_ovb_text_taps.py</c> to score against transformers.</summary>
-/// <remarks>Environment: <c>OVB_TEXT_ENCODER</c> (the encoder file, or a transformers shard folder), <c>OVB_TEXT_PROMPT</c> (a prompt text file), <c>OVB_TEXT_OUT</c>
-/// (the output safetensors), <c>OVB_TEXT_SIZE</c> (<c>4b</c> for Qwen3-4B, <c>9b</c> for Qwen3-8B), <c>OVB_TEXT_LANE</c>
+/// <summary>Diagnostic: the engine's Qwen3 prompt features at every layer, for <c>compare_ovb_text_taps.py</c> to score.</summary>
+/// <remarks>Environment: <c>OVB_TEXT_ENCODER</c> (the encoder file, or a transformers shard folder), <c>OVB_TEXT_PROMPT</c>
+/// (a prompt text file), <c>OVB_TEXT_OUT</c> (the output safetensors), <c>OVB_TEXT_SIZE</c> (<c>4b</c> for Qwen3-4B, <c>9b</c> for
+/// Qwen3-8B), <c>OVB_TEXT_LANE</c>
 /// (<c>shipped</c>: the recipe's open options for this backend, NVFP4 to fp8 off Blackwell; <c>nvfp4-f16</c>: NVFP4 unpacked to
 /// F16; <c>f16</c>: every weight dequantized to F16 before load) and <c>OVB_TEXT_BACKEND</c> (<c>cpu</c>, the default, or
 /// <c>cuda</c>). Writes the prompt and the empty prompt as <c>cond</c> and <c>uncond</c>, <c>[512, 35 · hidden]</c> with hidden
