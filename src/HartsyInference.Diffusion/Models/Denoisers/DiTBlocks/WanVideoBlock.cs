@@ -158,7 +158,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         Tensor n1 = f16Branches ? NormModulateF16(backend, hidden, scaleMsa, shiftMsa, s)
             : ApplyShiftScale(backend, LayerNorm(backend, hidden, null, null, s, DType.F32), scaleMsa, shiftMsa, s, tokensPerGroup, scalePlusOne);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_n1", n1);
-        Tensor attn1 = SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture);
+        Tensor attn1;
+        using (StageProfiler.Begin(backend, WanStageLabels.Block, WanStageLabels.SelfAttention))
+            attn1 = SelfAttention(backend, n1, cos, sin, s, selfAttnMask, selfAttnKvRewrite, animate2, selfAttnKvCapture);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn1", attn1);
         n1.Dispose();
         Tensor h1 = GatedAdd(backend, hidden, attn1, gateMsa, s, tokensPerGroup);
@@ -170,7 +172,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
 
         // 2. cross-attn (to umT5 text, plus optional CLIP image context for I2V)
         Tensor n2 = LayerNorm(backend, h1, _norm2W, _norm2B, s, branch);
-        Tensor attn2 = CrossAttention(backend, n2, encoder, imageContextLen, imageContextLen == 0 ? textKv : null);
+        Tensor attn2;
+        using (StageProfiler.Begin(backend, WanStageLabels.Block, WanStageLabels.CrossAttention))
+            attn2 = CrossAttention(backend, n2, encoder, imageContextLen, imageContextLen == 0 ? textKv : null);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_attn2", attn2);
         // Matrix-Game 3.0's memory-mode block builds the cross-attn residual on the NORMED hidden state
         // (`x = norm3(x); x = x + cross_attn(x)` in wan/modules/model.py cross_attn_ffn), so norm3 is destructive.
@@ -185,7 +189,9 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
         // 3. ffn
         Tensor n3 = f16Branches ? NormModulateF16(backend, h2, cScale, cShift, s)
             : ApplyShiftScale(backend, LayerNorm(backend, h2, null, null, s, DType.F32), cScale, cShift, s, tokensPerGroup, scalePlusOne);
-        Tensor ff = Ffn(backend, n3, s);
+        Tensor ff;
+        using (StageProfiler.Begin(backend, WanStageLabels.Block, WanStageLabels.Ffn))
+            ff = Ffn(backend, n3, s);
         if (dbg != null) WanVideoDebugDump.Dump($"{dbg}_ff", ff);
         n3.Dispose();
         Tensor outT = GatedAdd(backend, h2, ff, cGate, s, tokensPerGroup);

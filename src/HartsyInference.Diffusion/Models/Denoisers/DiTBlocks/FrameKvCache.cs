@@ -102,6 +102,7 @@ public sealed class FrameKvCache : IDisposable
     {
         public (Tensor K, Tensor V) Rewrite(IBackend backend, Tensor k, Tensor v)
         {
+            using StageProfiler.Scope _ = StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.KvAppend);
             cache.Set(layer, frame, k, v);
             return cache.JoinPrefix(layer, frame);
         }
