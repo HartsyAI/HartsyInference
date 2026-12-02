@@ -89,15 +89,15 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     private IBackend PlacementBackend => PlacementBackendOverride ?? Backend;
 
     /// <summary>The flat part of <see cref="ActivationReserveBytes"/>: GEMM and attention workspace, the RoPE tables and pool slack. The
-    /// measured loops needed about 0.1 GiB beyond the per-token part; the rest is margin.</summary>
-    public const long ActivationWorkspaceBytes = 512L << 20;
+    /// measured loops needed 0.18 GiB (4B) and 0.29 GiB (9B) beyond the per-token part; the rest is margin.</summary>
+    public const long ActivationWorkspaceBytes = 768L << 20;
 
     /// <summary>The device bytes one forward needs beside the DiT's weights, for <paramref name="textTokens"/> text tokens and
     /// <paramref name="imageTokens"/> image tokens (the target grid plus every reference grid). The single-stream block sets the peak: its
     /// input, the modulated copy, Q, K and V with their rotated copies, the attention output and the three SwiGLU tensors are live together,
     /// about sixteen hidden-wide rows per token at the block dtype. Three F32 rows per token cover the embedders and the final layer.
-    /// Checked on an RTX 3060 at 1024x768 with one reference (6,656 tokens, F16 blocks): the 4B loop peaked 0.93 GiB above its resident
-    /// weights against 0.84 GiB of per-token rows here, and the streamed 9B loop about 1.2 GiB against 1.12 GiB.
+    /// Checked on an RTX 3060 at 1024x768 with one reference (6,656 tokens, F16 blocks): over 28 steps the 4B loop peaked 1.02 GiB above its
+    /// resident weights against 0.84 GiB of per-token rows here, and the streamed 9B loop about 1.41 GiB against 1.12 GiB.
     /// <paramref name="f16Blocks"/> is whether the block loop runs in F16: <see cref="Flux2Transformer.F16BlockLoop"/> for a loaded
     /// transformer; the planner, which has none, passes the knob the load will read.</summary>
     public static long ActivationReserveBytes(long textTokens, long imageTokens, Flux2Config config, bool f16Blocks)
