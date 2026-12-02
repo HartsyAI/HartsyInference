@@ -131,6 +131,25 @@ public sealed class SafeTensorsSubsetDownloadTests : IDisposable
         Assert.False(File.Exists(ModelDownloader.TargetPath(asset)));
     }
 
+    /// <summary>With fetching off, the missing-file message of a cut-out file points at the two ways the engine fetches it. It
+    /// does not send the reader to download the source shard, gigabytes that would not be the file anyway.</summary>
+    [Fact]
+    public async Task AMissingCutOutFileIsNotToBeDownloadedByHand()
+    {
+        ModelAsset asset = Asset(Sha(ExpectedFile()));
+        RangeServer server = new(_source);
+        using HuggingFaceClient hf = new(null, new HttpClient(server));
+
+        FileNotFoundException missing = await Assert.ThrowsAsync<FileNotFoundException>(() =>
+            ModelDownloader.EnsureAsync(hf, asset, allowDownload: false, onProgress: null, CancellationToken.None));
+
+        Assert.Contains("2 tensor(s) cut out of 'acme/big-model' (model-00001-of-00005.safetensors) by byte range", missing.Message);
+        Assert.Contains("'hartsy pull'", missing.Message);
+        Assert.Contains("paths.sideModelAutofetch", missing.Message);
+        Assert.DoesNotContain("Download it from", missing.Message);
+        Assert.Empty(server.Ranges);
+    }
+
     [Fact]
     public async Task ACutOutAssetWithoutAPinnedCommitOrHashIsRefusedBeforeAnyRequest()
     {

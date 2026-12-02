@@ -188,7 +188,8 @@ public static class SideModels
             "model.layers.6.mlp.down_proj.weight",
         ],
         TargetSubdir = "text_encoders",
-        TargetName = "Qwen3-8B-FP8/qwen3-8b-layer6-mlp-bf16.safetensors",
+        // Its own folder: beside the FP8 shards, a folder-based load of them would take it in by name order.
+        TargetName = "Qwen3-8B-Layer6-MLP-BF16/qwen3-8b-layer6-mlp-bf16.safetensors",
         Role = "text encoder",
         Sha256 = "8ab8ae8526710d2f4e1debf956f2b196e6d8ffb785ef6d4f5cedee6b5e191986"
     };

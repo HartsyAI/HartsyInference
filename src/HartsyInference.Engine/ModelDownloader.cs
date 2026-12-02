@@ -218,9 +218,13 @@ public static class ModelDownloader
                 string why = EngineKnobs.SideModelAutofetch.Value
                     ? "this caller does not download"
                     : "paths.sideModelAutofetch is off";
+                // A file cut out of a larger one cannot be placed by downloading its source: only the engine writes it.
+                string how = asset.Tensors.Count > 0
+                    ? $"It is {asset.Tensors.Count} tensor(s) cut out of '{asset.Repo}' ({asset.RepoPath}) by byte range, so it cannot be "
+                        + "downloaded by hand: fetch it with 'hartsy pull' for the model, or turn paths.sideModelAutofetch on."
+                    : $"Download it from '{asset.Repo}' ({asset.RepoPath}).";
                 throw new FileNotFoundException(
-                    $"Model asset '{asset.Role}' is missing locally: {target}, and fetching it is disabled ({why}). "
-                    + $"Download it from '{asset.Repo}' ({asset.RepoPath}).");
+                    $"Model asset '{asset.Role}' is missing locally: {target}, and fetching it is disabled ({why}). {how}");
             }
 
             IProgress<double> progress = new Progress<double>(fraction => onProgress?.Invoke(asset, fraction));

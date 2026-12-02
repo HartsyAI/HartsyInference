@@ -1,7 +1,7 @@
 namespace HartsyInference.Engine;
 
-/// <summary>A side model as the weight files it is published in: one file, or several that open as one checkpoint, saved together in
-/// one folder. <see cref="ModelDownloader.EnsureSideModelSetAsync(SideModelSet, Action{ModelAsset, double}?, CancellationToken)"/>
+/// <summary>A side model as the weight files it is published in: one file, or several that open as one checkpoint (each file
+/// names its own folder). <see cref="ModelDownloader.EnsureSideModelSetAsync(SideModelSet, Action{ModelAsset, double}?, CancellationToken)"/>
 /// fetches the set and returns the paths in load order. A shard index is not part of a set: the loader opens the files it is given.</summary>
 public sealed record SideModelSet
 {

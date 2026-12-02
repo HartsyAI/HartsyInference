@@ -61,7 +61,8 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
     }
 
     /// <summary>The <c>fp8-l6bf16</c> build is the FP8 build's own two files with one more after them: three tensors cut out of
-    /// <c>Qwen/Qwen3-8B</c> at a pinned commit, saved in the same folder under a pinned hash.</summary>
+    /// <c>Qwen/Qwen3-8B</c> at a pinned commit, under a pinned hash. The cut-out file has a folder of its own, so a load of
+    /// the FP8 shards' folder (every safetensors file in it, in name order) cannot take it in and be the other build.</summary>
     [Fact]
     public void TheLayerSixBuildIsTheFp8ShardsPlusThreePinnedBf16TensorsLoadedLast()
     {
@@ -73,8 +74,10 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         Assert.Equal(
             ["model.layers.6.mlp.gate_proj.weight", "model.layers.6.mlp.up_proj.weight", "model.layers.6.mlp.down_proj.weight"], extra.Tensors);
         Assert.Matches("^[0-9a-f]{64}$", extra.Sha256);
-        Assert.Equal(Path.Combine(_root, "text_encoders", "Qwen3-8B-FP8", "qwen3-8b-layer6-mlp-bf16.safetensors"),
+        Assert.Equal(Path.Combine(_root, "text_encoders", "Qwen3-8B-Layer6-MLP-BF16", "qwen3-8b-layer6-mlp-bf16.safetensors"),
             Path.GetFullPath(ModelDownloader.TargetPath(extra)));
+        Assert.All(SideModels.Qwen3_8B_Fp8.Files, shard => Assert.NotEqual(
+            Path.GetDirectoryName(ModelDownloader.TargetPath(extra)), Path.GetDirectoryName(ModelDownloader.TargetPath(shard))));
     }
 
     [Fact]
