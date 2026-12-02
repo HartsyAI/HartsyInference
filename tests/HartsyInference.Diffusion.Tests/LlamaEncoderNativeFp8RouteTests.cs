@@ -2,6 +2,7 @@ using System.Diagnostics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -53,7 +54,7 @@ public sealed class LlamaEncoderNativeFp8RouteTests(ITestOutputHelper output)
         IReadOnlyList<OvbLegendEntry> legend = OvbLegend.Build(["person", "car", "bus", "bicycle", "dog"], 0);
         using Qwen3Tokenizer tokenizer = new(maxLength: 512);
         (int[] ids, int realLength) = tokenizer.EncodeChatWithLength(OvbPrompts.SemanticSegmentation(legend, OvbSemsegStyle.Quickstart));
-        TextEncoderPadding? padding = realLength < ids.Length ? TextEncoderPadding.Transformers(realLength) : null;
+        TextEncoderPadding? padding = new IrisZPrompt(ids, realLength < ids.Length ? realLength : 0).Padding;
 
         // One shard names its whole set; a single file stands alone.
         using CheckpointSource source = CheckpointSource.OpenShards(

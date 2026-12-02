@@ -6,6 +6,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -44,7 +45,7 @@ public sealed class Fp8ActivationRoundingMeasurementTests(ITestOutputHelper outp
         IReadOnlyList<OvbLegendEntry> legend = OvbLegend.Build(["person", "car", "bus", "bicycle", "dog"], 0);
         using Qwen3Tokenizer tokenizer = new(maxLength: 512);
         (int[] ids, int realLength) = tokenizer.EncodeChatWithLength(OvbPrompts.SemanticSegmentation(legend, OvbSemsegStyle.Quickstart));
-        TextEncoderPadding? padding = realLength < ids.Length ? TextEncoderPadding.Transformers(realLength) : null;
+        TextEncoderPadding? padding = new IrisZPrompt(ids, realLength < ids.Length ? realLength : 0).Padding;
 
         // Opened as a card without block-scaled GEMM opens it: the nvfp4 groups become FP8 and join the native-eligible set.
         using CheckpointSource source = CheckpointSource.Open(path, new CheckpointOpenOptions { Nvfp4ToFp8 = true });

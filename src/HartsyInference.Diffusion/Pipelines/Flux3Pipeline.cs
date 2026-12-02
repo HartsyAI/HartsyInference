@@ -235,7 +235,7 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
 
     /// <summary>One prompt through the eight Qwen3-VL taps, cached per slot; a miss evicts the DiT first.</summary>
     private Tensor EncodePrompt(Flux3PromptTokens prompt, int slot) =>
-        _prompts.Encode(slot, prompt.Tokens.Tokens, TextEncoderPadding.Transformers(prompt.ValidLength), _denoiser);
+        _prompts.Encode(slot, prompt.Tokens.Tokens, prompt.Padding, _denoiser);
 
     /// <summary>One CFG branch's conditioning: the text and reference input, and its precomputed states (null for the distilled build).</summary>
     private sealed record Branch(Flux3ConditionInput Input, Flux3ConditionStates? States);
