@@ -63,11 +63,15 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
         if (_unified is not null)
         {
             _unified.LoadWeights(w, "merger");
-            return;
         }
-        _merger.LoadWeights(w, "merger");
-        for (int i = 0; i < _deepstackMergers.Length; i++)
-            _deepstackMergers[i].LoadWeights(w, $"deepstack_merger_list.{i}");
+        else
+        {
+            _merger.LoadWeights(w, "merger");
+            for (int i = 0; i < _deepstackMergers.Length; i++)
+                _deepstackMergers[i].LoadWeights(w, $"deepstack_merger_list.{i}");
+        }
+        // The tower's tokens are spliced into the language model's prompt, so it keeps the same route as the encoder it feeds.
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(EnumerateWeights());
     }
 
     /// <summary>Enumerates all weight tensors for GPU preload.</summary>

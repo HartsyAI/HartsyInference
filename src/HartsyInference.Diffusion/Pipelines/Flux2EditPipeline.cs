@@ -31,8 +31,11 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     public const float ReferenceTimeScale = 10f;
 
     private const string Family = "FLUX.2 reference edit";
-    private const int CondSlot = 0;
-    private const int UncondSlot = 1;
+    /// <summary>The prompt cache slot of the prompt; <see cref="UncondSlot"/> holds the negative.</summary>
+    internal const int CondSlot = 0;
+
+    /// <summary>The prompt cache slot of the negative prompt.</summary>
+    internal const int UncondSlot = 1;
 
     private readonly Flux2Transformer _transformer;
     private readonly VaeDecoder _vaeDecoder;
@@ -134,9 +137,9 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         Tensor? uncond = null;
         try
         {
-            cond = _prompts.Encode(CondSlot, prompt.Tokens, prompt.Padding, FreeDenoiser);
+            cond = EncodePrompt(CondSlot, prompt);
             if (guided)
-                uncond = _prompts.Encode(UncondSlot, negative!.Tokens, negative.Padding, FreeDenoiser);
+                uncond = EncodePrompt(UncondSlot, negative!);
         }
         catch
         {
@@ -181,20 +184,7 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         try
         {
             if (references.Count > 0)
-            {
-                Backend.PreloadWeights(_vaeEncoder.EnumerateWeights());
-                try
-                {
-                    referenceTokens = Flux2ReferenceEncoder.Encode(Backend, _vaeEncoder, references, _bnMean, _bnVar, _bnEps,
-                        _config.PatchSize, factor, Family);
-                }
-                finally
-                {
-                    Backend.Sync();
-                    Backend.FreeWeights(_vaeEncoder.EnumerateWeights());
-                    Backend.FreeActivations();
-                }
-            }
+                referenceTokens = EncodeReferences(references);
             return EditFromTokens(cond, uncond, referenceTokens ?? [], request, onProgress);
         }
         finally
@@ -290,10 +280,7 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
             placement = null;
             ReleaseDenoiser(placed, failed: false);
 
-            using Tensor vaeLatent = Flux2LatentOps.FromPackedTokens(Backend, latent, patH, patW, _bnMean, _bnVar, _bnEps,
-                _config.VaeLatentChannels, _config.PatchSize);
-            using Tensor image = _vaeDecoder.DecodeTiled(Backend, vaeLatent);
-            byte[] rgb = ImagePostProcessor.TensorToRgbBytes(image);
+            byte[] rgb = DecodeLatent(latent, patH, patW);
             Logs.Info($"{Family} complete in {sw.ElapsedMilliseconds}ms (seed={seed})");
             return (rgb, width, height, seed);
         }
@@ -410,6 +397,35 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     {
         PlacementBackend.FreeWeights(_transformer.EnumerateWeights());
         _denoiserPin = new ResidentPrefixPin();
+    }
+
+    /// <summary>The <c>[1, L, context]</c> features of <paramref name="prompt"/> in cache <paramref name="slot"/>, owned by the cache.</summary>
+    internal Tensor EncodePrompt(int slot, IrisZPrompt prompt) => _prompts.Encode(slot, prompt.Tokens, prompt.Padding, FreeDenoiser);
+
+    /// <summary>Each <c>[1, 3, H, W]</c> reference as packed, normalized tokens the caller disposes; the VAE encoder is resident only here.</summary>
+    internal ReferenceLatentTokens[] EncodeReferences(IReadOnlyList<Tensor> references)
+    {
+        Backend.PreloadWeights(_vaeEncoder.EnumerateWeights());
+        try
+        {
+            return Flux2ReferenceEncoder.Encode(Backend, _vaeEncoder, references, _bnMean, _bnVar, _bnEps,
+                _config.PatchSize, _config.VaeDownscaleFactor, Family);
+        }
+        finally
+        {
+            Backend.Sync();
+            Backend.FreeWeights(_vaeEncoder.EnumerateWeights());
+            Backend.FreeActivations();
+        }
+    }
+
+    /// <summary>The packed <c>[1, patH·patW, in_channels]</c> latent un-normalized, unpacked and VAE-decoded to RGB bytes.</summary>
+    internal byte[] DecodeLatent(Tensor packed, int patH, int patW)
+    {
+        using Tensor vaeLatent = Flux2LatentOps.FromPackedTokens(Backend, packed, patH, patW, _bnMean, _bnVar, _bnEps,
+            _config.VaeLatentChannels, _config.PatchSize);
+        using Tensor image = _vaeDecoder.DecodeTiled(Backend, vaeLatent);
+        return ImagePostProcessor.TensorToRgbBytes(image);
     }
 
     /// <inheritdoc/>

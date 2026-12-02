@@ -20,4 +20,9 @@
     <InternalsVisibleTo Include="HartsyInference.Engine" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- NVIDIA Open Model License notice for the Cosmos-Predict1 weights; it must accompany redistribution: shipped inside the package. -->
+    <None Include="Models\Cosmos\NOTICE" Pack="true" PackagePath="licenses\Cosmos\" />
+  </ItemGroup>
+
 </Project>

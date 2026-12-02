@@ -115,6 +115,9 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
     private readonly MergedLoraStack? _loraStack = loraStack;
     private int _disposed;
 
+    /// <summary>The pipeline this wraps, for the real-weight parity harness that drives its stages one at a time.</summary>
+    internal Flux2EditPipeline Pipeline => _pipeline;
+
     /// <summary>The prompt's token ids exactly as Qwen3's chat template renders them (<c>enable_thinking=False</c> as diffusers calls it, which renders Qwen3's empty think block after the assistant turn), right-padded to 512, and the real length the encoder masks to. No weighting grammar runs.</summary>
     public IrisZPrompt Tokenize(string prompt)
     {
