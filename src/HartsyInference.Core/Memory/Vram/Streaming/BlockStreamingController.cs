@@ -96,9 +96,7 @@ public sealed class BlockStreamingController : IDisposable
                 $"Block index {blockIdx} out of range [0, {_blocks.Count}).");
         }
 
-        // A pass starts again at block 0. The previous pass's last block was never evicted (no later block's call reaches it), so without
-        // this it stayed on the device through the whole next pass: prefetchAhead + 3 blocks at the peak, one more than the window the
-        // placement reserves (StreamingWindow.Bytes).
+        // No later call evicts a pass's tail; left resident it would sit beside the next pass's window, past StreamingWindow.Bytes.
         if (blockIdx == 0)
         {
             for (int i = _prefetchAhead + 1; i < _blocks.Count; i++)

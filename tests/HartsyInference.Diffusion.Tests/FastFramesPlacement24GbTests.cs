@@ -11,9 +11,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// <summary>FastFrames-L's block placement on a 24 GB RTX 4090, replayed with a fake device whose free memory falls as weights are preloaded and
 /// uploaded. The numbers are the measured run's: 22,645 MB free with a live SwarmUI and ComfyUI on the card, 4,596 MB taken by the shared weights,
 /// the refiner and the decoder before the placement (free after shared 18,049 MB), and 40 BF16 blocks of about 670 MB. A 9-frame clip keeps a
-/// 3-latent-frame cache resident; an 81-frame clip offloads its 21-frame cache and keeps one block's join on the device.
-/// <para>Before the fix the 9-frame clip placed 15 blocks with 546 MB beyond the plan, the controller kept the previous pass's last block on the
-/// device beside the window, and the clip ran out of memory mid-denoise. The invariant below fails on that code.</para></summary>
+/// 3-latent-frame cache resident; an 81-frame clip offloads its 21-frame cache and keeps one block's join on the device.</summary>
 public sealed class FastFramesPlacement24GbTests
 {
     private const long Mb = 1L << 20;

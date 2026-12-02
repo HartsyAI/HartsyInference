@@ -205,10 +205,8 @@ public sealed class FastFramesPipeline : IDisposable
     /// they are uploaded before the placement, so the planner counts them as used.</summary>
     public const long DefaultStreamingHeadroomBytes = 1L << 30;
 
-    /// <summary>The safety margin the placement keeps beside the terms it itemizes: one widest block. The device also holds allocations made after
-    /// the placement that no term names: per-GEMM transient casts of BF16 weights to the F16 branch dtype (135 MiB for one L FFN weight), cuBLAS
-    /// workspace, and stream-ordered pool slack between the upload and compute streams. Without it a 24 GB card ran FastFrames-L with 546 MB
-    /// (3 latent frames) and 336 MB (21) left beyond the plan, and the 3-frame clip ran out of memory mid-denoise.</summary>
+    /// <summary>The safety margin the placement keeps beside the terms it itemizes: one widest block, for allocations made after the placement that
+    /// no term names (transient weight casts to the branch dtype, cuBLAS workspace, stream-ordered pool slack).</summary>
     public static long PlacementMarginBytes(long widestBlockBytes) => widestBlockBytes;
 
     /// <summary>The bytes the block placement keeps free: the chosen mode's frame-cache need, <see cref="DefaultStreamingHeadroomBytes"/>, the
@@ -366,9 +364,7 @@ public sealed class FastFramesPipeline : IDisposable
             // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
             // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
             // prefix is sized again then; a shorter or equal one reuses it. TokenLoad is the clip's token count, as Wan's pin takes it.
-            // The headroom is the chosen mode's frame-cache need, the activation allowance, the window (prefetchAhead + 2 streamed blocks), which
-            // is uploaded right after the placement, and the safety margin. The window is folded in here, so the scope's own plan line prints
-            // "window if streamed 0 MB"; this line names each term.
+            // The window is folded into the headroom, so the scope's plan line prints "window if streamed 0 MB"; this line names each term.
             long window = WindowBytes, margin = MarginBytes;
             long headroom = PlacementHeadroomBytes(kvNeed, window, margin, StreamingHeadroomOverride);
             Logs.Info($"[VRAM] {_config.Name}/denoise headroom {ByteFormat.Mb(headroom)}"
