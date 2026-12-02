@@ -169,6 +169,12 @@ $PY tests/python-reference/compare_ovb_reference.py --ref $ROOT/bf16 --floor $RO
 - **Against bf16 and fp32.** Text, reference and image rows give a relative RMS against diffusers bf16 and, with the floor,
   against fp32. The engine matches when its distance to fp32 is about diffusers' own bf16 distance (`*_vs_fp32` against
   `bf16_vs_fp32`).
+- **Prompt features: read the content rows.** Qwen3 puts massive activations (|x| about 2e4 against an RMS of about 30) on
+  the first three template rows, the chat template's user header, so a relative RMS over every real row ("valid") measures those three rows.
+  "content" leaves them out. On the 4B segment prompt the engine's fp8 encoder is 1.5e-3 to 4.5e-3 from fp32 flat at taps 9 / 18
+  / 27, but 3.7e-2 / 4.8e-2 / 4.1e-2 on the content rows, against bf16's 0.9e-2 / 1.4e-2 / 1.2e-2: three to four times the bf16
+  floor, not inside it. The loss is in the encoder file's FP8 weights (2.65% from bf16 per weight,
+  `compare_text_encoder_weights.py`).
 - **The fp32 floor's conditioning.** The floor runs on diffusers' prompt features and reference tokens. So the engine and pad
   lanes' fp32 numbers include their own text-feature differences; only the dit lane is a like-for-like precision comparison.
 - **Step 0 of the dit lane.** Both sides have identical inputs there, so `v_dit_vs_bf16` and `v_dit_vs_fp32` at step 0 are a

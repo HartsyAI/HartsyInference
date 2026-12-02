@@ -38,6 +38,8 @@ from PIL import Image
 from safetensors.numpy import load_file
 
 BN_EPS = 1e-4
+# The first three template rows (the chat template's user header) carry Qwen3's massive activations; "content" rows leave them out.
+SINK_ROWS = 3
 # engine: all its own stages; pad: engine with diffusers' padding rows of the prompt features; dit: diffusers' embeddings and
 # reference tokens.
 LANES = ("engine", "pad", "dit")
@@ -138,11 +140,16 @@ def main() -> None:
         r["validTokens"] = {"cond": int(np.sum(py["cond_ids"] != pad)), "uncond": int(np.sum(py["uncond_ids"] != pad))}
         for k in ("cond", "uncond"):
             v = r["validTokens"][k]
-            row = {"engine_vs_bf16_all": rel_rms(en[k], py[k]), "engine_vs_bf16_valid": rel_rms(en[k][:, :v], py[k][:, :v])}
+            # "content" leaves out the first three template rows: Qwen3's massive activations sit there and dominate "valid".
+            c = slice(SINK_ROWS, v)
+            row = {"engine_vs_bf16_all": rel_rms(en[k], py[k]), "engine_vs_bf16_valid": rel_rms(en[k][:, :v], py[k][:, :v]),
+                   "engine_vs_bf16_content": rel_rms(en[k][:, c], py[k][:, c])}
             if tf is not None:
                 row.update({"bf16_vs_fp32_all": rel_rms(py[k], tf[k]), "engine_vs_fp32_all": rel_rms(en[k], tf[k]),
                             "bf16_vs_fp32_valid": rel_rms(py[k][:, :v], tf[k][:, :v]),
-                            "engine_vs_fp32_valid": rel_rms(en[k][:, :v], tf[k][:, :v])})
+                            "engine_vs_fp32_valid": rel_rms(en[k][:, :v], tf[k][:, :v]),
+                            "bf16_vs_fp32_content": rel_rms(py[k][:, c], tf[k][:, c]),
+                            "engine_vs_fp32_content": rel_rms(en[k][:, c], tf[k][:, c])})
             r[k] = row
 
         # Reference: the photo as fed, then the VAE encode (mode vs sample is the posterior check).
