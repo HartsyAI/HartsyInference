@@ -480,6 +480,20 @@ no bug, any more than one bad seed was proof there was one.
 
 ## GPU residency / throughput (CUDA)
 
+- **A block-streamed DiT still needs its whole weight set in host RAM, and nothing plans for that yet.** Streaming
+  saves device memory only: every block stays in host memory for the whole loop and is copied to the device each
+  forward. Open Vision Banana 9B on a 12 GB card (FP32 release narrowed to F16, 6 of 32 blocks resident) measured
+  36.5 GB of process commit and 35.5 GB of working set on a 48 GB Windows host (RTX 3060, 2026-12-02), and took the
+  machine's available RAM to a few MiB. The 4B measured 21 GB resident and 18 GB streamed. When the host is short
+  of RAM the copies page: the 9B's copy into pinned memory fell from 8.6 GB/s to about 2 GB/s, first steps took 25
+  to 35 s, and the load took up to 11.5 minutes. Plan on 48 GB of RAM for the 9B with little else running; a 32 GB
+  host will thrash or fail to commit. `Flux2EditPipeline` logs one `[VRAM] FLUX.2 reference edit: N blocks stream
+  from host memory. Host RAM: ...` line when it places a streamed DiT (the DiT's bytes, the process commit and the
+  machine's available RAM), and makes it a warning under 2 GB available. The planner has no host-RAM term.
+- **Compare streamed and resident step times over a full loop, not two steps.** A resident loop does not sync the
+  device each step, so a two-step run logged 2.4 s for an OVB-4B step that takes 4.8 s (28 steps, loop wall over
+  steps). A streamed loop trims the pool every step, which syncs, so its step lines are real.
+
 - **OPEN, not diagnosed: CUDA graph decode and eager decode produce different text for the same greedy request.**
   Qwen3-4B Q4_K_M, 8,192 prompt tokens, 128 generated, seed 42, RTX 4090: the eager lanes give one text (SHA-256
   prefix 26c68e74a9df5f02, 777 characters) and the graph lane another (d490e1fc030bf1fd, 792 characters), parting at

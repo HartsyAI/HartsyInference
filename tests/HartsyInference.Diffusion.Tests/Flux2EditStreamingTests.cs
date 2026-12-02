@@ -51,7 +51,7 @@ public sealed class Flux2EditStreamingTests
 
         fixture.Edit(LowVramMode.ForceOn);
 
-        // The stream is unwrapped: the first forward loads every block, and each later
+        // The first forward loads every block, and each later
         // one loads all but the last, which no later block's forward evicts.
         Assert.Equal(blocks + (Forwards - 1) * (blocks - 1), fixture.Cache.Loads);
         Assert.Equal(fixture.Cache.Loads, fixture.Cache.Releases);

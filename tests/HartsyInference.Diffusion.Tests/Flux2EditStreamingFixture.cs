@@ -18,7 +18,8 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>A <see cref="Flux2EditPipeline"/> on the CPU backend whose DiT placement is planned on <see cref="StreamingCpuBackend"/>, for the
 /// streaming tests. Two models: the tiny checkpoint the diffusers parity fixture was written from (one double and two single blocks), and a
-/// synthetic one with random weights, two double and four single blocks, deep enough for the wrapped prefetch to run.</summary>
+/// synthetic one with random weights, two double and four single blocks, deep enough for a forward to prefetch, hold and evict
+/// different blocks at once.</summary>
 public sealed class Flux2EditStreamingFixture : IDisposable
 {
     public const int GridHeight = 2, GridWidth = 3, Steps = 3;

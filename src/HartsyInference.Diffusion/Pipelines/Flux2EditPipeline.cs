@@ -2,6 +2,7 @@ using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Guidance;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
@@ -75,11 +76,6 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// <summary>Pins the block placement instead of the backend's resolved policy: <see cref="LowVramMode.ForceOn"/> streams every block,
     /// <see cref="LowVramMode.ForceOff"/> keeps them all resident. Null (the default) follows the policy.</summary>
     public LowVramMode? StreamingMode { get; set; }
-
-    /// <summary>Whether a streamed forward's last blocks prefetch the next forward's first ones (<see cref="BlockStreamingOptions.WrapPrefetch"/>).
-    /// Off by default: on an RTX 3060 it measured 3% slower over 28 steps of the fully streamed 4B (6.28 against 6.08 s/step). The host
-    /// already waits for the device at every block, so a forward does not start cold, and the wrap uploads one more block a forward.</summary>
-    public bool WrapPrefetch { get; set; }
 
     /// <summary>The blocks the last denoise loop streamed; 0 when it ran fully resident.</summary>
     public int LastStreamedBlocks { get; private set; }
@@ -313,18 +309,50 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     private BlockStreamingScope PlaceDenoiser(long textTokens, long imageTokens)
     {
         long headroom = ActivationReserveBytes(textTokens, imageTokens, _config, _transformer.F16BlockLoop);
-        return BlockStreamingScope.Open(new BlockStreamingOptions
+        BlockStreamingScope placement = BlockStreamingScope.Open(new BlockStreamingOptions
         {
             Backend = PlacementBackend,
             Denoiser = _transformer,
             ModelName = Family,
             HeadroomBytes = headroom,
             StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
-            WrapPrefetch = WrapPrefetch,
             Mode = PlacementMode(headroom),
             Pin = _denoiserPin,
             TokenLoad = textTokens + imageTokens,
         });
+        if (placement.Streaming)
+            LogStreamedHostMemory(placement.StreamedBlocks);
+        return placement;
+    }
+
+    /// <summary>The host memory below which a streamed run is warned about: with less available the copies page.</summary>
+    private const long LowHostMemoryBytes = 2L << 30;
+
+    /// <summary>One line on host memory when blocks stream. A streamed DiT is not smaller on the host: every block stays in host RAM for
+    /// the whole loop and is copied to the device each forward, so a host short of RAM pages and every step slows. Nothing plans for
+    /// this yet (the 9B measured 36.5 GB of process commit), so the run says what it holds and what the machine has left.</summary>
+    private void LogStreamedHostMemory(int streamedBlocks)
+    {
+        try
+        {
+            long ditBytes = 0;
+            foreach (Tensor weight in _transformer.EnumerateWeights())
+                ditBytes += weight.DType.ComputeByteCount(weight.ElementCount);
+            using Process self = Process.GetCurrentProcess();
+            long? available = HostMemoryInfo.AvailableBytes();
+            string line = $"[VRAM] {Family}: {streamedBlocks} blocks stream from host memory. Host RAM: the DiT keeps {ByteFormat.Mb(ditBytes)} for the " +
+                $"whole run, this process has {ByteFormat.Mb(self.PrivateMemorySize64)} committed, and " +
+                $"{(available is long free ? ByteFormat.Mb(free) : "an unknown amount")} is available on the machine.";
+            if (available is long left && left < LowHostMemoryBytes)
+                Logs.Warning(line + " That is too little: the streamed copies will page and every step will be slow.");
+            else
+                Logs.Info(line);
+        }
+        catch (Exception probe)
+        {
+            // A diagnostic line must not fail the run it describes.
+            Logs.Debug($"{Family}: host memory could not be read: {probe.Message}");
+        }
     }
 
     /// <summary>The mode the placement is opened with: <see cref="StreamingMode"/>, except for a DiT left on the device by a run the scope
@@ -352,15 +380,8 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         try
         {
             placement.Dispose();
-            if (freeWhole)
-            {
-                // The loop's device work reads the blocks, so it finishes before they are freed.
-                Backend.Sync();
-            }
-            else
-            {
+            if (!freeWhole)
                 keep = VramLevers.KeepResident(Backend);
-            }
         }
         finally
         {
@@ -370,9 +391,17 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
             }
             else
             {
-                FreeDenoiser();
-                if (freeWhole)
-                    PlacementBackend.TrimMemoryPool();
+                try
+                {
+                    // The loop's device work reads the blocks, so it finishes before they are freed, also when ending the placement threw.
+                    Backend.Sync();
+                }
+                finally
+                {
+                    FreeDenoiser();
+                    if (freeWhole)
+                        PlacementBackend.TrimMemoryPool();
+                }
             }
         }
     }

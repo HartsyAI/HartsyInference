@@ -86,12 +86,13 @@ public sealed class Flux2RecipeMemoryTests : IDisposable
 
     /// <summary>The activation reserve against what the denoise loop was measured to hold beside its weights on an RTX 3060 12 GB
     /// (1024x768, one reference, 512 prompt tokens, F16 blocks, 28 steps; device memory sampled through the loop, minus the idle card and the weights
-    /// the placement reported). The 4B figure is from a fully resident run, so the weights are exact. The 9B streamed, so its figure assumes
-    /// the peak fell where the window was widest (two double blocks and two single ones). The reserve must cover the measurement with a
+    /// the placement reported). The 4B figure is from a fully resident run, so the weights are exact. The 9B streamed, and what its window
+    /// held at the peak was not measured: the 2,496 MiB subtracted for it is an assumption, that the peak fell where the window was widest
+    /// (two double blocks and two single ones). With a narrower window at the peak the true figure would be larger. The reserve must cover the measurement with a
     /// quarter to spare and stay under twice it, so a change to the formula's constants is checked against the card, not against itself.</summary>
     [Theory]
     [InlineData(false, 1045)] // 9,640 MiB loop peak - 1,203 idle - 7,020 blocks - 372 shared
-    [InlineData(true, 1444)] // 10,777 MiB loop peak - 1,169 idle - 676 shared - 4,992 prefix - 2,496 window
+    [InlineData(true, 1444)] // 10,777 MiB loop peak - 1,169 idle - 676 shared - 4,992 prefix - 2,496 window (assumed, not measured)
     public void TheActivationReserveCoversTheMeasuredLoopWithAMargin(bool nineB, long measuredMiB)
     {
         const long promptTokens = 512, gridTokens = 64 * 48;

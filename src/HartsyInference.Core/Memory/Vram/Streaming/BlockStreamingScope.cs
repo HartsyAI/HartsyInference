@@ -86,8 +86,7 @@ public sealed class BlockStreamingScope : IDisposable
         IStreamingBlock[] streamed = new IStreamingBlock[blockCount - prefix];
         Array.Copy(blocks, prefix, streamed, 0, streamed.Length);
         BlockStreamingController streamer = new BlockStreamingController(cache, streamed,
-            prefetchAhead: options.PrefetchAhead, retainBehind: 0, backend: options.PerStepTrim ? backend : null,
-            wrapPrefetch: options.WrapPrefetch);
+            prefetchAhead: options.PrefetchAhead, retainBehind: 0, backend: options.PerStepTrim ? backend : null);
         denoiser.BeforeBlockForward = i => { if (i >= prefix) streamer.BeforeBlockForward(i - prefix); };
         try
         {
@@ -95,8 +94,17 @@ public sealed class BlockStreamingScope : IDisposable
         }
         catch
         {
-            // No scope is returned to undo this: unhook, and evict what the failed prime did upload.
+            // No scope is returned to undo this: unhook, evict what the failed prime did upload, and release the pool and any pinned
+            // host copies (vram.streamHostCopyMb) as a disposed scope would.
             denoiser.BeforeBlockForward = null;
+            try
+            {
+                streamer.EvictAll();
+            }
+            catch (Exception cleanup)
+            {
+                Logs.Warning($"[VRAM] {options.ModelName}/denoise: evicting after a failed prime also failed: {cleanup.Message}");
+            }
             streamer.Dispose();
             throw;
         }
@@ -105,7 +113,7 @@ public sealed class BlockStreamingScope : IDisposable
         Logs.Info($"[VRAM] {options.ModelName}/denoise: {blockCount} blocks, {ByteFormat.Mb(totalBlockBytes)} total, " +
             $"resident prefix {prefix}{(options.Pin?.Resident == true ? " (persistent, no re-upload)" : "")}, " +
             $"streamed {streamed.Length} ({ByteFormat.Mb(streamedBytes)}/forward), " +
-            $"prefetchAhead={options.PrefetchAhead}{(options.WrapPrefetch ? " (wrapped)" : "")}, headroom {ByteFormat.Mb(options.HeadroomBytes)}.");
+            $"prefetchAhead={options.PrefetchAhead}, headroom {ByteFormat.Mb(options.HeadroomBytes)}.");
         return new BlockStreamingScope(options, prefix, streamer);
     }
 

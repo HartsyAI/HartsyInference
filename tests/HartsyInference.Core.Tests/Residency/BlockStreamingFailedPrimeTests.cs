@@ -8,7 +8,7 @@ using Xunit;
 namespace HartsyInference.Core.Tests.Residency;
 
 /// <summary><see cref="BlockStreamingScope.Open"/> returns no scope when the first uploads fail, so it has to undo what it did itself: the
-/// block hook it set on the denoiser and the uploads that did begin.</summary>
+/// block hook it set on the denoiser, the uploads that did begin, and the pool and pinned host copies a disposed scope releases.</summary>
 public sealed class BlockStreamingFailedPrimeTests : IDisposable
 {
     private const int Blocks = 6;
@@ -41,6 +41,9 @@ public sealed class BlockStreamingFailedPrimeTests : IDisposable
 
         Assert.Equal(2, cache.Uploads);
         Assert.Equal(cache.Uploads, cache.Evictions);
+        // As a disposed scope would: the pool is drained and pinned host copies (vram.streamHostCopyMb) are released.
+        Assert.Equal(1, cache.Drains);
+        Assert.Equal(1, cache.HostCopyReleases);
         Assert.True(hooked.HookWasSet, "the scope hooked the denoiser before priming");
         Assert.Null(hooked.Hook);
     }
@@ -126,8 +129,12 @@ public sealed class BlockStreamingFailedPrimeTests : IDisposable
 
         public long QueryAvailableWeightCacheBytes(long activationReserve) => long.MaxValue;
 
-        public void DrainAndReleasePool()
-        {
-        }
+        public int Drains { get; private set; }
+
+        public int HostCopyReleases { get; private set; }
+
+        public void DrainAndReleasePool() => Drains++;
+
+        public void ReleaseHostCopies() => HostCopyReleases++;
     }
 }
