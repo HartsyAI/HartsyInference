@@ -83,6 +83,43 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         || string.Equals(familyId, "iris-z-small", StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "iris-z-big", StringComparison.OrdinalIgnoreCase);
 
+    /// <inheritdoc/>
+    /// <remarks>Only the Open Vision Banana builds place their DiT through the streaming scope (<see cref="Flux2EditPipeline"/>). The plain
+    /// FLUX.2 and Iris-Z pipelines preload the whole DiT, so they declare nothing and the family-level answer stays none.</remarks>
+    public MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant) =>
+        Flux2Variants.IsOpenVisionBanana(variant) ? MemoryCapabilities.BlockStreaming : MemoryCapabilities.None;
+
+    /// <inheritdoc/>
+    /// <remarks>Open Vision Banana only: the activation term is <see cref="Flux2EditPipeline.ActivationReserveBytes"/>, the formula the
+    /// pipeline hands its block placement, for the prompt and two grids (the target and the photo) at the size the pipeline runs
+    /// (<see cref="Flux2EditRecipePipeline.ReferenceSize"/>). The release is FP32 and is held at F16, so the weights are sized at F16.</remarks>
+    public Planning.Memory.RecipeMemoryModel? DescribeMemoryFor(ResolvedModelVariant? variant, CheckpointHeader header)
+    {
+        if (!Flux2Variants.IsOpenVisionBanana(variant))
+        {
+            return null;
+        }
+        Flux2Config config = Flux2Variants.ConfigFor(variant!);
+        return new Planning.Memory.RecipeMemoryModel
+        {
+            DenoiserActivationBytes = request =>
+            {
+                (int width, int height) = Flux2EditRecipePipeline.ReferenceSize(request.Width, request.Height);
+                long gridTokens = (long)Math.Max(1, width / config.VaeDownscaleFactor) * Math.Max(1, height / config.VaeDownscaleFactor);
+                // No transformer is loaded when a plan is made; the load reads this same knob to pick the block loop's dtype.
+                return Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * gridTokens, config,
+                    EngineKnobs.DitF16.Value);
+            },
+            DenoiserLoadedDType = stored => LoadedDType(variant!, stored),
+            // The build in use now, as the load picks it: the three Qwen3-8B builds hold different amounts.
+            TextEncoder = TextEncoderFor(config, variant!).Files,
+            Vae = SideModels.Flux2Vae,
+        };
+    }
+
+    /// <summary>The length the Qwen3 tokenizer pads every prompt to (diffusers' <c>max_sequence_length</c>).</summary>
+    public const int QwenPromptTokens = 512;
+
     /// <summary>What the Iris-Z builds apply: the init image is a given grid (the photo for <c>depth</c>, the depth map for
     /// <c>paint</c>), never a noised start, and LoRAs merge as for their FLUX.2 bases. Image-to-image, inpaint, regions,
     /// prompt scheduling and the refiner are not part of the model.</summary>
@@ -251,7 +288,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             }
             else
             {
-                qwenTokenizer = new Qwen3Tokenizer(maxLength: 512);
+                qwenTokenizer = new Qwen3Tokenizer(maxLength: QwenPromptTokens);
             }
 
             if (irisEmptyPrompt is not null)

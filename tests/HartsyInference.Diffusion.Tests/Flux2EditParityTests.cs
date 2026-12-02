@@ -37,10 +37,10 @@ public sealed class Flux2EditParityTests
     private const double StockForwardTolerance = 2e-5;
     private const double SinusoidTolerance = 1.5e-5;
 
-    // Loop after steps 0, 1, 2: 6.7e-6, 5.6e-5, 3.2e-5. Step 0 is the sinusoid alone. From step 1 the scheduler's sigma is an
-    // ulp from diffusers' (0.9337084 against 0.93370837), which moves every high-frequency phase; CFG 3.5 amplifies both.
+    // Loop after steps 0, 1, 2: 6.5e-6, 1.7e-5, 1.1e-5, with sigmas and timesteps bit-equal to diffusers'. That is the
+    // sinusoid alone under CFG 3.5: against a diffusers loop given a correctly rounded sinusoid it is 5.2e-7, 1.4e-6, 1.1e-6.
     private const double FirstStepTolerance = 2e-5;
-    private const double LoopTolerance = 2e-4;
+    private const double LoopTolerance = 5e-5;
 
     private static Flux2Config Tiny => IrisZTestData.Config(modalities: 0);
 
@@ -189,18 +189,19 @@ public sealed class Flux2EditParityTests
         {
             string[] parts = entry.Name.Split('_');
             int tokens = int.Parse(parts[0]), steps = int.Parse(parts[1]);
-            float mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps);
-            FlowMatchEulerDiscreteScheduler scheduler = new(MathF.Exp(mu));
+            // The schedule as Flux2EditPipeline builds it; diffusers' float32 sigmas and timesteps, bit for bit.
+            double mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(tokens, steps);
+            FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
             scheduler.SetTimesteps(steps);
 
-            Assert.True(Math.Abs(mu - entry.Value.GetProperty("mu").GetDouble()) < 1e-5, $"{entry.Name}: mu {mu}");
-            float[] expectedSigmas = entry.Value.GetProperty("sigmas").EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
-            float[] sigmas = scheduler.Sigmas();
-            Assert.Equal(expectedSigmas.Length, sigmas.Length);
-            for (int i = 0; i < sigmas.Length; i++)
-                Assert.True(Math.Abs(sigmas[i] - expectedSigmas[i]) < 2e-6f, $"{entry.Name}: sigma {i} is {sigmas[i]}, diffusers {expectedSigmas[i]}");
+            Assert.Equal(entry.Value.GetProperty("mu").GetDouble(), mu);
+            Assert.Equal(Floats(entry.Value, "sigmas"), scheduler.Sigmas());
+            Assert.Equal(Floats(entry.Value, "timesteps"), scheduler.Timesteps.ToArray());
         }
     }
+
+    private static float[] Floats(JsonElement schedule, string name) =>
+        schedule.GetProperty(name).EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
 
     private static SafeTensorsLoader Weights()
     {

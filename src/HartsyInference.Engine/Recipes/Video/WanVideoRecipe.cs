@@ -226,7 +226,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
             },
             VaeActivationBytes = request =>
                 WanVideoPipeline.WanDecodeReserveBytes(Math.Max(1, request.Frames ?? 1), request.Width, request.Height),
-            TextEncoder = SideModels.Umt5Xxl,
+            TextEncoder = SideModelSet.Of(SideModels.Umt5Xxl),
             Vae = isWan21 ? SideModels.Wan21Vae : SideModels.Wan22Vae,
         };
     }

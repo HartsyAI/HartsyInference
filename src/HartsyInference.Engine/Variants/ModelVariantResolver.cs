@@ -55,14 +55,17 @@ public static class ModelVariantResolver
                 {
                     return new ResolvedModelVariant(catalog.FamilyId, hinted, ModelVariantSource.CallerHint, $"hint '{hint}'");
                 }
-                // A fine-tune the weights cannot tell from this base is named by its file or folder when no hint picked a
-                // different variant: a host that only knows the base's class (or a local path) would otherwise run the base.
-                if (hinted is null || ReferenceEquals(hinted, variant))
+                // A fine-tune the weights cannot tell from this base is named by its release's manifest, then its file or
+                // folder, when no hint picked a different variant: a host that only knows the base's class (or a local path)
+                // would otherwise run the base. A hint naming a fine-tune of another base (OVB 9B on 4B weights) is
+                // contradicted by the weights, but still asks for a fine-tune: this base's fine-tunes are tried for it.
+                bool otherBasesFineTune = hinted?.FineTuneOf is not null && !ReferenceEquals(hinted, variant);
+                if (hinted is null || ReferenceEquals(hinted, variant) || otherBasesFineTune)
                 {
-                    ResolvedModelVariant? byName = FineTuneByFilename(catalog, variant, probe);
+                    ResolvedModelVariant? byName = FineTuneByManifest(catalog, variant, probe) ?? FineTuneByFilename(catalog, variant, probe);
                     if (byName is not null)
                     {
-                        return byName;
+                        return otherBasesFineTune ? byName with { OverriddenHint = hint } : byName;
                     }
                 }
                 string evidence = variant.StructuralMarkers.Count > 0
@@ -116,6 +119,32 @@ public static class ModelVariantResolver
             }
         }
         return new ResolvedModelVariant(catalog.FamilyId, catalog.Default, ModelVariantSource.Default, "no variant signal found");
+    }
+
+    /// <summary>The <see cref="ModelVariant.FineTuneOf"/> child of <paramref name="baseVariant"/> whose
+    /// <see cref="ModelVariant.ManifestFormats"/> the checkpoint's merge manifest carries; null when none does.</summary>
+    private static ResolvedModelVariant? FineTuneByManifest(ModelVariantCatalog catalog, ModelVariant baseVariant, CheckpointProbe probe)
+    {
+        if (probe.ManifestFormats.Count == 0)
+        {
+            return null;
+        }
+        foreach (ModelVariant child in catalog.Variants)
+        {
+            if (child.StructureRequired || !string.Equals(child.FineTuneOf, baseVariant.Id, StringComparison.Ordinal))
+            {
+                continue;
+            }
+            foreach (string format in probe.ManifestFormats)
+            {
+                if (child.ManifestFormats.Contains(format, StringComparer.Ordinal))
+                {
+                    return new ResolvedModelVariant(catalog.FamilyId, child, ModelVariantSource.Metadata,
+                        $"{CheckpointProbe.MergeManifestFileName} format '{format}', and the weights are {baseVariant.DisplayName}'s");
+                }
+            }
+        }
+        return null;
     }
 
     /// <summary>The <see cref="ModelVariant.FineTuneOf"/> child of <paramref name="baseVariant"/> whose file-name tokens one of
@@ -185,16 +214,45 @@ public static class ModelVariantResolver
     {
         string path = evidence.CheckpointPath ?? "";
         string state = "";
+        // Only a catalog that reads merge manifests (a variant with ManifestFormats) pays for looking at them, so every other
+        // family's key, cache hits included, stays the file's own state.
+        bool readsManifests = catalog.Variants.Any(variant => variant.ManifestFormats.Count > 0);
         if (File.Exists(path))
         {
             FileInfo info = new FileInfo(path);
+            string? folder = Path.GetDirectoryName(Path.GetFullPath(path));
             state = $"{info.Length}@{info.LastWriteTimeUtc.Ticks}";
+            // The merge manifest beside the file can name its build, so adding, removing or editing it is a new answer.
+            if (readsManifests)
+                state += folder is null ? "|no-manifest" : "|" + FileState(Path.Combine(folder, CheckpointProbe.MergeManifestFileName));
         }
         else if (Directory.Exists(path))
         {
             state = $"dir@{Directory.GetLastWriteTimeUtc(path).Ticks}";
+            if (readsManifests)
+            {
+                try
+                {
+                    foreach (string manifest in Directory.EnumerateFiles(path, CheckpointProbe.MergeManifestFileName, SearchOption.AllDirectories)
+                        .Order(StringComparer.Ordinal))
+                    {
+                        state += $"|{manifest}={FileState(manifest)}";
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    state += "|manifests-unreadable";
+                }
+            }
         }
         return $"{catalog.FamilyId}|{path}|{state}|{string.Join("|", evidence.Hints)}";
+    }
+
+    /// <summary>A file's size and write time, or <c>none</c> when it does not exist.</summary>
+    private static string FileState(string path)
+    {
+        FileInfo info = new FileInfo(path);
+        return info.Exists ? $"{info.Length}@{info.LastWriteTimeUtc.Ticks}" : "none";
     }
 
     private static void Report(ResolvedModelVariant result, string? checkpointPath)

@@ -83,9 +83,8 @@ public sealed class ZetaChromaPipeline(IBackend backend, ZetaChromaTransformer t
         // Reference dynamic shift (FLUX-style): mu linear in token count, exp(mu) ≈ 1.88 at 1024²
         // (1024 tokens) — the static 3.0 starved the low-sigma tail where patch texture harmonizes.
         int tokenCount = (height / 32) * (width / 32);
-        float mu = 0.5f + 0.65f * (tokenCount - 256) / 3840.0f;
-        float dynamicShift = MathF.Exp(mu);
-        FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(dynamicShift).WithShift(request.SigmaShift);
+        FlowMatchEulerDiscreteScheduler scheduler =
+            FlowMatchEulerDiscreteScheduler.FromMu(FlowMatchEulerDiscreteScheduler.DynamicShiftMu(tokenCount)).WithShift(request.SigmaShift);
         scheduler.SetTimesteps(steps);
 
         // ── 2. Initial pixel sample ──

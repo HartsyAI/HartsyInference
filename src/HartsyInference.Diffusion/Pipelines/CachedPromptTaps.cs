@@ -37,12 +37,19 @@ internal sealed unsafe class CachedPromptTaps : IDisposable
     /// A miss frees <paramref name="denoiser"/> first, since the encoder and a resident denoiser need not fit together; <paramref name="padding"/> masks a right-padded prompt as transformers does.</summary>
     public Tensor Encode(int slot, int[] tokens, TextEncoderPadding? padding, ResidentWeights denoiser)
     {
-        ArgumentNullException.ThrowIfNull(tokens);
         ArgumentNullException.ThrowIfNull(denoiser);
+        return Encode(slot, tokens, padding, () => denoiser.Release(force: true));
+    }
+
+    /// <summary><see cref="Encode(int, int[], TextEncoderPadding?, ResidentWeights)"/> for a denoiser whose placement the pipeline owns (a streamed one has no single resident set): a miss calls <paramref name="releaseDenoiser"/> before the encoder is uploaded.</summary>
+    public Tensor Encode(int slot, int[] tokens, TextEncoderPadding? padding, Action releaseDenoiser)
+    {
+        ArgumentNullException.ThrowIfNull(tokens);
+        ArgumentNullException.ThrowIfNull(releaseDenoiser);
         int validLength = padding?.ValidLength ?? 0;
         if (Nullable.Equals(_layouts[slot], padding) && _cache.TryGet(slot, tokens, validLength, out Tensor? cached))
             return cached!;
-        denoiser.Release(force: true);
+        releaseDenoiser();
         Tensor hidden;
         try
         {

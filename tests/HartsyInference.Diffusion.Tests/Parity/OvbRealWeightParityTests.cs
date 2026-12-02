@@ -34,8 +34,9 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <c>OVB_PARITY_REF</c> (the reference root's <c>index.json</c>, which lists the task folders), and optionally
 /// <c>OVB_PARITY_MODELS_ROOT</c> (holds the text encoder and the FLUX.2 VAE; side-model downloads stay off),
 /// <c>OVB_PARITY_TIMED_RUNS</c> (default 0), <c>OVB_PARITY_COLD_ENCODE</c> (<c>1</c>: each timed run misses the prompt cache, as
-/// diffusers always does), <c>OVB_PARITY_VARIANT</c> (default <c>open-vision-banana-4b</c>) and <c>OVB_PARITY_LOG</c>
-/// (<c>debug</c> for the engine's debug lines). <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> turns a missing input into a failure.</para>
+/// diffusers always does), <c>OVB_PARITY_VARIANT</c> (default <c>open-vision-banana-4b</c>), <c>OVB_PARITY_LOWVRAM</c>
+/// (<c>on</c> streams every DiT block, <c>off</c> keeps them all resident; unset leaves the automatic placement) and
+/// <c>OVB_PARITY_LOG</c> (<c>debug</c> for the engine's debug lines). <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> turns a missing input into a failure.</para>
 /// <para>Bounds, against diffusers bf16 at the release pins, measured on the RTX 3060 (4B, F16 DiT) for COCO 000000032887
 /// segment / depth / normal and 000000065350 segment. Final latent relative RMS: dit lane 0.022 / 0.033 / 0.035 / 0.063,
 /// pad lane 0.022 / 0.041 / 0.058 / 0.042, and diffusers' own bf16 sits 0.022-0.035 from fp32; the bound is 0.10. The engine
@@ -341,6 +342,10 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
         string? modelsRoot = Environment.GetEnvironmentVariable("OVB_PARITY_MODELS_ROOT");
         if (!string.IsNullOrWhiteSpace(modelsRoot))
             knobs = knobs.With(EngineKnobs.ModelsRoot, modelsRoot);
+        // The DiT placement under test: vram.lowVram, as the CLI's --set would pass it.
+        string? lowVram = Environment.GetEnvironmentVariable("OVB_PARITY_LOWVRAM");
+        if (!string.IsNullOrWhiteSpace(lowVram))
+            knobs = knobs.With(EngineKnobs.LowVram, lowVram);
         return knobs.Push();
     }
 

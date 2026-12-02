@@ -6,6 +6,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.HuggingFace;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Variants;
@@ -305,6 +306,43 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         Assert.DoesNotContain("text_encoder_build", single.Keys);
     }
 
+    /// <summary>The memory plan sizes the encoder build the load will use, read the way it loads: the three builds hold different
+    /// amounts, a tensor the last file holds replaces the shard's, and a language model's <c>lm_head</c> is not counted.</summary>
+    [Fact]
+    public void TheMemoryPlanCountsTheBuildInUse()
+    {
+        ResolvedModelVariant variant = Resolved("open-vision-banana-9b");
+        const string mlp = "model.layers.6.mlp.gate_proj.weight";
+        string[] shards = [.. SideModels.Qwen3_8B_Fp8.Files.Select(ModelDownloader.TargetPath)];
+        Directory.CreateDirectory(Path.GetDirectoryName(shards[0])!);
+        // FP8 shards: a 128-byte fp8 projection and a 64-byte bf16 norm, then a 256-byte lm_head that no encoder loads.
+        SaveTensors(shards[0], (mlp, DType.F8E4M3, [8, 16]), ("model.norm.weight", DType.BF16, [32]));
+        SaveTensors(shards[1], ("lm_head.weight", DType.BF16, [8, 16]));
+        // The cut-out file: the same projection in bf16, 256 bytes. The fp4-mixed file: one 512-byte tensor.
+        SaveTensors(ModelDownloader.TargetPath(SideModels.Qwen3_8B_Layer6MlpBf16), (mlp, DType.BF16, [8, 16]));
+        SaveTensors(ModelDownloader.TargetPath(SideModels.Qwen3_8B_Fp4Mixed), ("model.norm.weight", DType.F32, [128]));
+        CheckpointHeader header = CheckpointHeader.Read(shards[0]);
+        Flux2Recipe recipe = new();
+
+        long Planned(string? value)
+        {
+            if (value is null) KnobStore.Clear(EngineKnobs.Flux2Qwen8bEncoder);
+            else KnobStore.Set(EngineKnobs.Flux2Qwen8bEncoder, value);
+            SideModelSet set = recipe.DescribeMemoryFor(variant, header)!.TextEncoder!;
+            Assert.Same(SideModels.Qwen3_8B.Selected.Set, set);
+            return CheckpointMemoryProfile.SideInventory(set, MemoryComponent.TextEncoder)!
+                .ResidentBytes(MemoryComponent.TextEncoder, _ => true);
+        }
+
+        Assert.Equal(128 + 64, Planned(null));
+        Assert.Equal(128 + 64, Planned("fp8"));
+        Assert.Equal(256 + 64, Planned("fp8-l6bf16"));
+        Assert.Equal(512, Planned("fp4mixed"));
+        // A build that is not all on disk is not guessed at.
+        File.Delete(shards[1]);
+        Assert.Null(CheckpointMemoryProfile.SideInventory(SideModels.Qwen3_8B_Fp8, MemoryComponent.TextEncoder));
+    }
+
     /// <summary>The shard download with a stand-in for Hugging Face: each file is asked for at the set's pinned commit, lands
     /// under its own name, and a shard whose bytes miss its hash is discarded while the one before it stays.</summary>
     [Fact]
@@ -575,6 +613,20 @@ public sealed class Qwen3Fp8SideModelTests : IDisposable
         SafeTensorsWriter.Save(paths[0], first);
         SafeTensorsWriter.Save(paths[1], second);
         return scales;
+    }
+
+    /// <summary>Writes a safetensors file of zero-filled tensors with the given names, dtypes and shapes.</summary>
+    private void SaveTensors(string path, params (string Name, DType DType, long[] Shape)[] tensors)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        Dictionary<string, Tensor> file = new(StringComparer.Ordinal);
+        foreach ((string name, DType dtype, long[] shape) in tensors)
+        {
+            Tensor tensor = new(new TensorShape(shape), dtype);
+            _owned.Add(tensor);
+            file[name] = tensor;
+        }
+        SafeTensorsWriter.Save(path, file);
     }
 
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();

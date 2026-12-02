@@ -3,6 +3,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Registry;
 
@@ -114,9 +115,9 @@ internal sealed class CheckpointMemoryProfile
         {
             phases.Add(new MemoryPhase(MemoryComponent.TextEncoder, textEncoderBytes, TextEncodeActivationBytes, 0, false));
         }
-        long denoiserBytes = Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant);
+        long denoiserBytes = Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant, Model?.DenoiserLoadedDType);
         phases.Add(new MemoryPhase(MemoryComponent.Denoiser, denoiserBytes, denoiserActivation,
-            Checkpoint.DenoiserStreamFloorBytes(supportsResidentQuant, StreamWindowBlocks), streamable));
+            Checkpoint.DenoiserStreamFloorBytes(supportsResidentQuant, StreamWindowBlocks, Model?.DenoiserLoadedDType), streamable));
         long vaeBytes = ComponentBytes(MemoryComponent.Vae, Vae, supportsResidentQuant);
         phases.Add(new MemoryPhase(MemoryComponent.Vae, vaeBytes, decodeActivation, 0, false));
 
@@ -156,12 +157,14 @@ internal sealed class CheckpointMemoryProfile
         else
         {
             IArchitectureRecipe? recipe = RecipeRegistry.Resolve(familyId);
-            capabilities = recipe?.MemorySupports ?? MemoryCapabilities.None;
-            model = recipe?.DescribeMemory(representative);
+            // Per variant: one family can serve builds whose pipelines place the denoiser differently.
+            ResolvedModelVariant? variant = recipe is null ? null : RecipeResolution.ResolveVariant(recipe.Variants, spec);
+            capabilities = recipe?.MemorySupportsFor(variant) ?? MemoryCapabilities.None;
+            model = recipe?.DescribeMemoryFor(variant, representative);
         }
         return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
-            SideInventory(model?.Vae, MemoryComponent.Vae), model);
+            SideInventory(model?.Vae is null ? null : SideModelSet.Of(model.Vae), MemoryComponent.Vae), model);
     }
 
     /// <summary>One file's descriptors, reusing the representative header already read.</summary>
@@ -184,16 +187,26 @@ internal sealed class CheckpointMemoryProfile
 
     /// <summary>The inventory of a side model already on disk. One that is not downloaded yet contributes nothing: the
     /// estimate stays honest about what it could read rather than guessing a size.</summary>
-    private static CheckpointWeightInventory? SideInventory(ModelAsset? asset, MemoryComponent component)
+    /// <remarks>A set of several files is read as it loads: a tensor a later file holds replaces the same-named tensor of an
+    /// earlier one. A language model's <c>lm_head</c> is left out of a text encoder: the encoder reads hidden states and never loads it.</remarks>
+    internal static CheckpointWeightInventory? SideInventory(SideModelSet? set, MemoryComponent component)
     {
-        if (asset is null)
+        if (set is null || !ModelDownloader.IsOnDisk(set))
         {
             return null;
         }
-        string path = ModelDownloader.TargetPath(asset);
-        return File.Exists(path)
-            ? CheckpointWeightInventory.FromDescriptors(CheckpointHeader.Read(path).Descriptors.Values, component)
-            : null;
+        Dictionary<string, ModelAssets.SafeTensors.SafeTensorDescriptor> tensors = new(StringComparer.Ordinal);
+        foreach (ModelAsset file in set.Files)
+        {
+            foreach (ModelAssets.SafeTensors.SafeTensorDescriptor descriptor in
+                CheckpointHeader.Read(ModelDownloader.TargetPath(file)).Descriptors.Values)
+            {
+                if (component == MemoryComponent.TextEncoder && descriptor.Name.StartsWith("lm_head.", StringComparison.Ordinal))
+                    continue;
+                tensors[descriptor.Name] = descriptor;
+            }
+        }
+        return CheckpointWeightInventory.FromDescriptors(tensors.Values, component);
     }
 
     /// <summary>A spec's identity plus its checkpoint's stamp, so an edited or replaced file re-profiles.</summary>

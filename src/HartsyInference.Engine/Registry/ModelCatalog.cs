@@ -62,6 +62,17 @@ public static class ModelCatalog
         Role = "config",
     };
 
+    /// <summary>The <c>merge_manifest.json</c> beside an Open Vision Banana build's shards. Its <c>format</c> is the release's
+    /// signature (<c>Flux2Variants.OpenVisionBananaManifestFormat</c>), so a catalog download carries it like the release folder does.</summary>
+    private static ModelAsset OvbManifest(string folder, string checkpoint, string sha256) => new ModelAsset
+    {
+        Repo = "FunAILab/Open-Vision-Banana",
+        RepoPath = $"{checkpoint}/transformer/merge_manifest.json",
+        TargetSubdir = $"Stable-Diffusion/OpenVisionBanana/{folder}",
+        Role = "config",
+        Sha256 = sha256,
+    };
+
     /// <summary>Oasis's one-shot rollout runs 10 DDIM steps per frame when a request names none. Its other world options keep
     /// the <see cref="WorldCapabilities"/> defaults: any backend, 24 fps, 16 frames, no camera input.</summary>
     private static WorldCapabilities OasisWorld => new WorldCapabilities { DefaultSteps = 10, LiveControls = OasisControlScheme.Instance };
@@ -1396,6 +1407,7 @@ public static class ModelCatalog
                     OvbShard("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25", 1, 2, "e0eb9850ca1be16a9e48f5d00dd5309c4d024c7592f56d61c33efdeb6a74a0a0"),
                     OvbShard("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25", 2, 2, "4f55e02ea4862375e4250205ba9d83a0fb035f83475a7467f80ce9baa36c5e72"),
                     OvbIndex("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25"),
+                    OvbManifest("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25", "23f143e93eaa8e34546a5033c8d0a3673082e3c2eb5053773a5c1e84a29b7164"),
                     SideModels.Qwen3_4B,
                     SideModels.Flux2Vae,
                 },
@@ -1414,7 +1426,8 @@ public static class ModelCatalog
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 3, 4, "c68b36de4303583c63f6f9f5a0e8ad72e5d8c6e2399de00277afbc7b5fcfd078"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 4, 4, "f6cb6c2128fd06a8ad8aadd8c66bce362d387c61cb904097730a9743dd3a435a"),
                     OvbIndex("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25"),
-                    // The default build of SideModels.Qwen3_8B; ModelDownloader.MissingAssets lists the fp4-mixed one while that is the build in use.
+                    OvbManifest("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", "96deb0b2434892733ab7f3c19c0543611fe4606bc49e355b6738750e52c7b479"),
+                    // The default build of SideModels.Qwen3_8B; ModelDownloader.MissingAssets lists another build while that one is in use.
                     .. SideModels.Qwen3_8B_Fp8.Files,
                     SideModels.Flux2Vae,
                 ],

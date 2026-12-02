@@ -285,8 +285,8 @@ _transformer.InvalidateStepGraph(Backend);
         TensorShape packedShape = new TensorShape(1, imgSeqLen, _config.InChannels);
         // An explicit shift is the line's max (SwarmUI's ModelSamplingFlux max_shift), so it stays resolution-dependent.
         FlowMatchEulerDiscreteScheduler scheduler = request.SigmaShift is float maxShift
-            ? FlowMatchEulerDiscreteScheduler.CreateWithDynamicShift(imgSeqLen, maxShift: maxShift)
-            : FlowMatchEulerDiscreteScheduler.CreateWithDynamicShift(imgSeqLen);
+            ? FlowMatchEulerDiscreteScheduler.FromMu(FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen, maxShift: maxShift))
+            : FlowMatchEulerDiscreteScheduler.FromMu(FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen));
         scheduler.SetTimesteps(steps);
 
         // ── 3. Build initial packed latent (t2i: noise * initSigma; img2img: encode + patchify + BN-norm + pack + AddNoise) ──
