@@ -129,7 +129,7 @@ no bug, any more than one bad seed was proof there was one.
   iris-z-sdk) counts positions `0..L-1`, so each padding row sits at its own index. Qwen3-VL's `get_rope_index`, and
   ComfyUI's `Flux3Qwen3VL`, use `cumsum(mask) - 1` masked to 1, so every padding row sits at position 1. Padding keys are
   masked either way, so the real tokens match under both and only the padding rows differ. With no text mask in the DiT
-  that is enough to move the picture: OVB 4B with position 1 was 0.93-0.95 relative RMS off on the padding rows and 22° off
+  that is enough to move the picture: OVB 4B with position 1 was 0.78-0.95 relative RMS off on the padding rows and 22° off
   on normals, while the real tokens matched to 3e-3. Read the reference's encoder *call* per family and pick
   `TextEncoderPadding.SequentialPositions` or `MaskDerivedPositions`; do not copy the sibling family's. Symptom of the wrong
   one: all padding rows identical (position 1) where the reference's differ, or the reverse. Compare the features over
