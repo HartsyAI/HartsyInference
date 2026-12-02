@@ -12,11 +12,13 @@ namespace HartsyInference.ModelAssets.Lora.Mappers;
 /// or bare (ComfyUI, ai-toolkit), and kohya <c>lora_unet_</c>.
 /// <para>An adapter on a weight the converter splits is cut by the same rows: the SwiGLU input (<c>ff.linear_in</c>, BFL
 /// <c>*_mlp.0</c>) into gate and up halves, a single block's <c>attn.to_qkv_mlp_proj</c> (BFL <c>linear1</c>) into q, k, v (H rows each,
-/// H being the down matrix's width) then gate and up, and BFL's fused <c>qkv</c> into thirds. The up matrix is cut into row views; down
-/// and alpha are shared. BFL's final <c>adaLN_modulation.1</c> rows are <c>[shift | scale]</c> where the converted <c>norm_out.linear</c>'s
-/// are <c>[scale | shift]</c>, so its up matrix is reordered into a copy that <paramref name="ownedTensors"/> keeps for the file's lifetime.</para>
-/// <para>A group that cannot be cut (a LyCORIS or DoRA adapter on a fused weight, rows that do not tile) and a module with no FLUX.2
-/// name keep their source name, so <see cref="LoraStack"/> reports them as skipped rather than the mapper dropping them.</para></summary>
+/// H being the input width) then gate and up, and BFL's fused <c>qkv</c> into thirds. The up matrix is cut into row views; down and
+/// alpha are shared. BFL's final <c>adaLN_modulation.1</c> rows are <c>[shift | scale]</c> where the converted <c>norm_out.linear</c>'s
+/// are <c>[scale | shift]</c>, so its up matrix is reordered into a copy the file owns. Full-weight <c>.diff</c> / <c>.diff_b</c>
+/// deltas are cut and reordered the same way.</para>
+/// <para>What cannot be cut (a LyCORIS or DoRA adapter on a fused weight, rows that do not tile, a bias diff on a single block's fused
+/// projection) and a module with no FLUX.2 name keep their source name, so <see cref="LoraStack"/> reports them as skipped rather than
+/// the mapper dropping them.</para></summary>
 public static class Flux2LoraMapper
 {
     private const string KohyaPrefix = "lora_unet_";
@@ -24,13 +26,18 @@ public static class Flux2LoraMapper
     /// <summary>FLUX.2's MLP ratio in every variant; used only to recognize a FLUX.2 file by its shapes, never to cut rows.</summary>
     private const int MlpRatio = 3;
 
+    private const string FinalAdaLnBody = "final_layer_adaLN_modulation_1";
+
     /// <summary>Dotted wrappers in front of a module path, longest first; a root carrying none is the module path itself.</summary>
     private static readonly string[] DottedWrappers = ["model.diffusion_model.", "diffusion_model.", "transformer."];
 
-    private static readonly Regex DoubleBlock = new(@"^double_blocks_(\d+)_(img|txt)_(attn_qkv|attn_proj|mlp_0|mlp_2)$", RegexOptions.Compiled);
-    private static readonly Regex SingleBlock = new(@"^single_blocks_(\d+)_(linear1|linear2)$", RegexOptions.Compiled);
+    private static readonly Regex DoubleBlock = new(
+        @"^double_blocks_(\d+)_(img|txt)_(attn_qkv|attn_proj|mlp_0|mlp_2|attn_norm_query_norm|attn_norm_key_norm)$", RegexOptions.Compiled);
+    private static readonly Regex SingleBlock = new(@"^single_blocks_(\d+)_(linear1|linear2|norm_query_norm|norm_key_norm)$",
+        RegexOptions.Compiled);
     private static readonly Regex DiffusersSwiGlu = new(@"^(transformer_blocks\.\d+\.ff(?:_context)?)\.linear_in$", RegexOptions.Compiled);
-    private static readonly Regex DiffusersSingleFused = new(@"^(single_transformer_blocks\.\d+\.attn)\.to_qkv_mlp_proj$", RegexOptions.Compiled);
+    private static readonly Regex DiffusersSingleFused = new(@"^(single_transformer_blocks\.\d+\.attn)\.to_qkv_mlp_proj$",
+        RegexOptions.Compiled);
 
     /// <summary>Diffusers modules only FLUX.2 has: its SwiGLU feed-forward, the single block's fused projection, the shared modulations.</summary>
     private static readonly Regex DistinctiveDiffusers = new(
@@ -38,7 +45,8 @@ public static class Flux2LoraMapper
         + @"|double_stream_modulation_(img|txt)\.linear|single_stream_modulation\.linear)$", RegexOptions.Compiled);
 
     /// <summary>BFL modules only FLUX.2 has, in the underscored spelling: the shared modulations.</summary>
-    private static readonly Regex DistinctiveBfl = new(@"^(double_stream_modulation_(img|txt)|single_stream_modulation)_lin$", RegexOptions.Compiled);
+    private static readonly Regex DistinctiveBfl = new(@"^(double_stream_modulation_(img|txt)|single_stream_modulation)_lin$",
+        RegexOptions.Compiled);
 
     /// <summary>BFL top-level modules in the underscored spelling and the converted weight each one becomes.</summary>
     private static readonly Dictionary<string, string> TopLevel = new(StringComparer.Ordinal)
@@ -55,11 +63,10 @@ public static class Flux2LoraMapper
         ["final_layer_linear"] = "proj_out",
     };
 
-    private const string FinalAdaLnBody = "final_layer_adaLN_modulation_1";
-
-    /// <summary>Parses every FLUX.2 layer in the file. Tensors the mapper allocates are added to <paramref name="ownedTensors"/>, which the
-    /// caller disposes with the file.</summary>
-    public static IReadOnlyList<LoraLayer> ParseLayers(SafeTensorsLoader loader, ICollection<Tensor> ownedTensors)
+    /// <summary>Parses every FLUX.2 layer in the file, and its full-weight diffs into <paramref name="fullWeightDiffs"/>. Tensors the
+    /// mapper allocates are added to <paramref name="ownedTensors"/>, which the caller disposes with the file.</summary>
+    public static IReadOnlyList<LoraLayer> ParseLayers(SafeTensorsLoader loader, ICollection<Tensor> ownedTensors,
+        out IReadOnlyList<LoraFullWeightDiff> fullWeightDiffs)
     {
         ArgumentNullException.ThrowIfNull(loader);
         ArgumentNullException.ThrowIfNull(ownedTensors);
@@ -68,17 +75,19 @@ public static class Flux2LoraMapper
         Dictionary<(LoraTarget, string), LoraGroupBuffer> pending = [];
         Dictionary<string, Resolved> pendingResolved = new(StringComparer.Ordinal);
         HashSet<string> unresolvedKohya = new(StringComparer.Ordinal);
+        List<LoraFullWeightDiff> diffs = [];
         foreach (string key in loader.Descriptors.Keys)
         {
             if (!LoraRoleSuffix.TryStrip(key, out string root, out LoraRole role))
                 continue;
+            Tensor tensor = loader.GetTensor(key);
+            bool textEncoder = IsTextEncoderRoot(root);
             if (role is LoraRole.Diff or LoraRole.BiasDiff)
             {
-                Logs.Warning($"FLUX.2 LoRA key '{key}' is a full-weight diff, which this format does not carry; skipping.");
+                AddDiff(diffs, root, textEncoder, role == LoraRole.BiasDiff, tensor, ownedTensors);
                 continue;
             }
-            Tensor tensor = loader.GetTensor(key);
-            if (IsTextEncoderRoot(root))
+            if (textEncoder)
             {
                 // Not a transformer module; the stack reports it against the component the recipe does not pass.
                 LoraGroupBuffer.GetOrCreate(groups, LoraTarget.TextEncoder2, root + ".weight", key).Assign(role, tensor);
@@ -101,7 +110,8 @@ public static class Flux2LoraMapper
         }
 
         foreach (((LoraTarget _, string root), LoraGroupBuffer group) in pending)
-            Finish(groups, group, pendingResolved[root], ownedTensors);
+            Finish(groups, group, root, pendingResolved[root], ownedTensors);
+        fullWeightDiffs = diffs;
 
         IReadOnlyList<LoraLayer> built = LoraGroupBuffer.BuildLayers(groups,
             sourceKey => $"FLUX.2 LoRA group '{sourceKey}' is missing a matrix its decomposition needs; skipping.");
@@ -121,28 +131,35 @@ public static class Flux2LoraMapper
         return layers;
     }
 
-    /// <summary>Whether the file is a FLUX.2 LoRA: it names a module only FLUX.2 has, or a BFL block module whose matrices have
-    /// FLUX.2's MLP-ratio-3 shapes (FLUX.1, Chroma and HunyuanImage use ratio 4 under the same names). A file adapting only the
-    /// attention and the embedders carries neither, and maps the same either way.</summary>
+    /// <summary>Whether the file is a FLUX.2 LoRA: it names a module only FLUX.2 has, or a BFL block module whose adapter has
+    /// FLUX.2's MLP-ratio-3 shape (FLUX.1, Chroma and HunyuanImage use ratio 4 under the same names). The shape is read from a
+    /// low-rank pair, a LoHa's first factor, or a LoKr's two factors. A file adapting only the attention and the embedders
+    /// carries neither, and maps the same either way.</summary>
     public static bool IsFlux2(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
     {
         ArgumentNullException.ThrowIfNull(descriptors);
-        Dictionary<string, (long Rows, long Columns)> down = new(StringComparer.Ordinal), up = new(StringComparer.Ordinal);
+        Dictionary<string, Dictionary<LoraRole, (long Rows, long Columns)>> blockShapes = new(StringComparer.Ordinal);
         foreach ((string key, SafeTensorDescriptor descriptor) in descriptors)
         {
             if (!LoraRoleSuffix.TryStrip(key, out string root, out LoraRole role))
                 continue;
             if (IsDistinctiveRoot(root))
                 return true;
-            if (descriptor.Shape.Rank != 2 || role is not (LoraRole.Down or LoraRole.Up))
+            if (descriptor.Shape.Rank != 2)
                 continue;
             string body = BflBody(root);
-            if (DoubleBlock.IsMatch(body) || SingleBlock.IsMatch(body))
-                (role == LoraRole.Down ? down : up)[body] = (descriptor.Shape[0], descriptor.Shape[1]);
+            if (!DoubleBlock.IsMatch(body) && !SingleBlock.IsMatch(body))
+                continue;
+            if (!blockShapes.TryGetValue(body, out Dictionary<LoraRole, (long Rows, long Columns)>? shapes))
+            {
+                shapes = [];
+                blockShapes[body] = shapes;
+            }
+            shapes[role] = (descriptor.Shape[0], descriptor.Shape[1]);
         }
-        foreach ((string body, (long _, long inFeatures)) in down)
+        foreach ((string body, Dictionary<LoraRole, (long Rows, long Columns)> shapes) in blockShapes)
         {
-            if (up.TryGetValue(body, out (long Rows, long Columns) upShape) && HasFlux2Shape(body, upShape.Rows, inFeatures))
+            if (TryModuleShape(shapes, out long outFeatures, out long inFeatures) && HasFlux2Shape(body, outFeatures, inFeatures))
                 return true;
         }
         return false;
@@ -155,8 +172,7 @@ public static class Flux2LoraMapper
     {
         ArgumentNullException.ThrowIfNull(root);
         unresolvedKohyaName = false;
-        string bflBody = BflBody(root);
-        Resolved? bfl = FromBfl(bflBody);
+        Resolved? bfl = FromBfl(BflBody(root));
         if (bfl is not null)
             return bfl.Value;
         if (root.StartsWith(KohyaPrefix, StringComparison.Ordinal))
@@ -174,20 +190,27 @@ public static class Flux2LoraMapper
     }
 
     /// <summary>Cuts a pending group onto its split weights, or keeps it whole under its source name when it cannot be cut.</summary>
-    private static void Finish(Dictionary<(LoraTarget, string), LoraGroupBuffer> groups, LoraGroupBuffer group, Resolved resolved,
-        ICollection<Tensor> ownedTensors)
+    private static void Finish(Dictionary<(LoraTarget, string), LoraGroupBuffer> groups, LoraGroupBuffer group, string root,
+        Resolved resolved, ICollection<Tensor> ownedTensors)
     {
         string sourceKey = group.FirstSourceKey;
-        if (group.BuildDelta() is not StandardLoraDelta { DoraScale: null } delta)
+        LoraDelta? built = group.BuildDelta();
+        if (built is null)
         {
-            KeepWhole(groups, group, "is not a plain low-rank pair, which cannot be cut onto the split weights");
+            // Incomplete: BuildLayers warns about the missing matrix by name.
+            groups[(LoraTarget.Transformer, root + ".weight")] = group;
+            return;
+        }
+        if (built is not StandardLoraDelta { DoraScale: null } delta)
+        {
+            KeepWhole(groups, group, root, $"is a {built.Variant} adapter, which cannot be cut onto the split weights");
             return;
         }
         long rows = delta.Up.Shape[0];
         long[]? cut = RowCut(resolved.Cut, rows, delta.Down.Shape[1]);
         if (cut is null)
         {
-            KeepWhole(groups, group, $"has {rows} up rows, which do not tile the split weights");
+            KeepWhole(groups, group, root, $"has {rows} up rows, which do not tile the split weights");
             return;
         }
         if (resolved.Cut == Cut.SwapHalves)
@@ -210,24 +233,107 @@ public static class Flux2LoraMapper
     }
 
     /// <summary>Keeps a group that cannot be cut under its source name, where the merge finds no weight and reports it skipped.</summary>
-    private static void KeepWhole(Dictionary<(LoraTarget, string), LoraGroupBuffer> groups, LoraGroupBuffer group, string reason)
+    private static void KeepWhole(Dictionary<(LoraTarget, string), LoraGroupBuffer> groups, LoraGroupBuffer group, string root,
+        string reason)
     {
         Logs.Warning($"FLUX.2 LoRA group '{group.FirstSourceKey}' {reason}; it is not applied.");
-        LoraRoleSuffix.TryStrip(group.FirstSourceKey, out string root, out LoraRole _);
         groups[(LoraTarget.Transformer, root + ".weight")] = group;
     }
 
-    /// <summary>Row counts of each split in the up matrix, or null when they do not tile. H is the down matrix's width.</summary>
+    /// <summary>Routes a full-weight diff onto the converted weights by the rows its module is cut by, or under its source name
+    /// when it cannot be cut, where the merge reports it skipped. A bias diff carries no input width, so a single block's fused
+    /// bias, whose q/k/v rows are that width, is one of those.</summary>
+    private static void AddDiff(List<LoraFullWeightDiff> diffs, string root, bool textEncoder, bool bias, Tensor diff,
+        ICollection<Tensor> ownedTensors)
+    {
+        string suffix = bias ? ".bias" : ".weight";
+        if (textEncoder)
+        {
+            diffs.Add(Diff(root + suffix, LoraTarget.TextEncoder2, bias, diff));
+            return;
+        }
+        Resolved resolved = Resolve(root, out bool _);
+        long hidden = diff.Shape.Rank == 2 ? diff.Shape[1] : 0;
+        long[]? cut = resolved.Cut == Cut.None ? [diff.Shape[0]] : RowCut(resolved.Cut, diff.Shape[0], hidden);
+        if (cut is null)
+        {
+            Logs.Warning($"FLUX.2 LoRA diff '{root}' has shape {diff.Shape}, which cannot be cut onto the split weights; it is not applied.");
+            diffs.Add(Diff(root + suffix, LoraTarget.Transformer, bias, diff));
+            return;
+        }
+        if (resolved.Cut == Cut.SwapHalves)
+        {
+            Tensor swapped = CheckpointConvertUtils.SwapScaleShiftHalves(diff);
+            ownedTensors.Add(swapped);
+            diffs.Add(Diff(WithSuffix(resolved.Targets[0], suffix), LoraTarget.Transformer, bias, swapped));
+            return;
+        }
+        long offset = 0;
+        for (int i = 0; i < cut.Length; i++)
+        {
+            Tensor part = cut.Length == 1 ? diff : diff.SliceRows(offset, cut[i]);
+            diffs.Add(Diff(WithSuffix(resolved.Targets[i], suffix), LoraTarget.Transformer, bias, part));
+            offset += cut[i];
+        }
+    }
+
+    private static LoraFullWeightDiff Diff(string targetKey, LoraTarget target, bool bias, Tensor diff) =>
+        new() { TargetKey = targetKey, Target = target, Diff = diff, IsBias = bias };
+
+    private static string WithSuffix(string weightKey, string suffix) =>
+        weightKey.EndsWith(".weight", StringComparison.Ordinal) ? weightKey[..^".weight".Length] + suffix : weightKey + suffix;
+
+    /// <summary>Row counts of each split, or null when they do not tile. H is the input width, unknown (0) for a bias.</summary>
     private static long[]? RowCut(Cut cut, long rows, long hidden) => cut switch
     {
         Cut.SwapHalves => rows % 2 == 0 ? [rows] : null,
         Cut.Qkv => rows % 3 == 0 ? [rows / 3, rows / 3, rows / 3] : null,
         Cut.SwiGlu => rows % 2 == 0 ? [rows / 2, rows / 2] : null,
-        Cut.SingleFused => rows > 3 * hidden && (rows - 3 * hidden) % 2 == 0
+        Cut.SingleFused => hidden > 0 && rows > 3 * hidden && (rows - 3 * hidden) % 2 == 0
             ? [hidden, hidden, hidden, (rows - 3 * hidden) / 2, (rows - 3 * hidden) / 2]
             : null,
         _ => null,
     };
+
+    /// <summary>A block module's [out, in] from whichever decomposition its matrices describe: a low-rank pair (up rows, down
+    /// columns), a LoHa (first factor's left rows and right columns), or a LoKr (the products of its two factors' rows and columns).</summary>
+    private static bool TryModuleShape(Dictionary<LoraRole, (long Rows, long Columns)> shapes, out long outFeatures, out long inFeatures)
+    {
+        outFeatures = inFeatures = 0;
+        if (shapes.TryGetValue(LoraRole.Up, out (long Rows, long Columns) up)
+            && shapes.TryGetValue(LoraRole.Down, out (long Rows, long Columns) down))
+        {
+            (outFeatures, inFeatures) = (up.Rows, down.Columns);
+            return true;
+        }
+        if (shapes.TryGetValue(LoraRole.HadaW1A, out (long Rows, long Columns) w1a)
+            && shapes.TryGetValue(LoraRole.HadaW1B, out (long Rows, long Columns) w1b))
+        {
+            (outFeatures, inFeatures) = (w1a.Rows, w1b.Columns);
+            return true;
+        }
+        if (TryLokrFactor(shapes, LoraRole.LokrW1, LoraRole.LokrW1A, LoraRole.LokrW1B, out (long Rows, long Columns) left)
+            && TryLokrFactor(shapes, LoraRole.LokrW2, LoraRole.LokrW2A, LoraRole.LokrW2B, out (long Rows, long Columns) right))
+        {
+            (outFeatures, inFeatures) = (left.Rows * right.Rows, left.Columns * right.Columns);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>A LoKr factor's [rows, columns], stored whole or as a low-rank pair.</summary>
+    private static bool TryLokrFactor(Dictionary<LoraRole, (long Rows, long Columns)> shapes, LoraRole whole, LoraRole left,
+        LoraRole right, out (long Rows, long Columns) factor)
+    {
+        if (shapes.TryGetValue(whole, out factor))
+            return true;
+        if (shapes.TryGetValue(left, out (long Rows, long Columns) a) && shapes.TryGetValue(right, out (long Rows, long Columns) b))
+        {
+            factor = (a.Rows, b.Columns);
+            return true;
+        }
+        return false;
+    }
 
     /// <summary>Maps an underscored BFL module body to its converted weights, or null when it is not a FLUX.2 BFL module.</summary>
     private static Resolved? FromBfl(string body)
@@ -249,13 +355,21 @@ public static class Flux2LoraMapper
                         [$"{block}.attn.add_q_proj.weight", $"{block}.attn.add_k_proj.weight", $"{block}.attn.add_v_proj.weight"], Cut.Qkv),
                 "attn_proj" => new Resolved([image ? $"{block}.attn.to_out.0.weight" : $"{block}.attn.to_add_out.weight"], Cut.None),
                 "mlp_0" => SwiGlu(image ? $"{block}.ff" : $"{block}.ff_context"),
-                _ => new Resolved([image ? $"{block}.ff.linear_out.weight" : $"{block}.ff_context.linear_out.weight"], Cut.None),
+                "mlp_2" => new Resolved([image ? $"{block}.ff.linear_out.weight" : $"{block}.ff_context.linear_out.weight"], Cut.None),
+                "attn_norm_query_norm" => new Resolved([image ? $"{block}.attn.norm_q.weight" : $"{block}.attn.norm_added_q.weight"], Cut.None),
+                _ => new Resolved([image ? $"{block}.attn.norm_k.weight" : $"{block}.attn.norm_added_k.weight"], Cut.None),
             };
         }
         if ((match = SingleBlock.Match(body)).Success)
         {
             string attention = $"single_transformer_blocks.{match.Groups[1].Value}.attn";
-            return match.Groups[2].Value == "linear1" ? SingleFused(attention) : new Resolved([$"{attention}.to_out.weight"], Cut.None);
+            return match.Groups[2].Value switch
+            {
+                "linear1" => SingleFused(attention),
+                "linear2" => new Resolved([$"{attention}.to_out.weight"], Cut.None),
+                "norm_query_norm" => new Resolved([$"{attention}.norm_q.weight"], Cut.None),
+                _ => new Resolved([$"{attention}.norm_k.weight"], Cut.None),
+            };
         }
         return null;
     }
