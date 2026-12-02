@@ -32,6 +32,9 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         Overflow = ReferenceOverflow.Refuse,
     };
 
+    /// <summary>The length every prompt is padded to (diffusers' <c>max_sequence_length</c>), so the text tokens of every forward.</summary>
+    public const int PromptTokens = 512;
+
     /// <summary>The pixel area diffusers caps an input photo at before the VAE.</summary>
     public const int ReferenceArea = 1024 * 1024;
 

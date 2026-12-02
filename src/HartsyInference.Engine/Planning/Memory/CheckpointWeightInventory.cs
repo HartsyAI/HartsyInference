@@ -95,7 +95,9 @@ internal sealed class CheckpointWeightInventory
     /// cannot hold packed — and every non-matrix quantized tensor, which no GEMM reads — are widened to F16.</summary>
     /// <param name="supportsResidentQuant">The target backend's <c>SupportsResidentQuant</c>; always-true sizes the
     /// weights as stored.</param>
-    public long ResidentBytes(MemoryComponent component, Func<DType, bool> supportsResidentQuant)
+    /// <param name="loadedAs">The dtype a stored float tensor is held in after load, when the recipe narrows on load; null
+    /// sizes it as stored.</param>
+    public long ResidentBytes(MemoryComponent component, Func<DType, bool> supportsResidentQuant, Func<DType, DType>? loadedAs = null)
     {
         ArgumentNullException.ThrowIfNull(supportsResidentQuant);
         if (!_buckets.TryGetValue(component, out Dictionary<DType, DTypeBucket>? byDtype))
@@ -107,7 +109,8 @@ internal sealed class CheckpointWeightInventory
         {
             if (!dtype.IsQuantized)
             {
-                total += bucket.StoredBytes;
+                DType loaded = loadedAs?.Invoke(dtype) ?? dtype;
+                total += loaded == dtype ? bucket.StoredBytes : loaded.ComputeByteCount(bucket.MatrixElements + bucket.NonMatrixElements);
                 continue;
             }
             total += supportsResidentQuant(dtype)
@@ -120,9 +123,9 @@ internal sealed class CheckpointWeightInventory
     /// <summary>Denoiser bytes that must stay resident while its blocks stream: the shared (non-block) weights plus
     /// <paramref name="windowBlocks"/> blocks, scaled by the same stored-to-resident ratio as the whole denoiser.
     /// Equal to the full resident size when no repeated blocks were recognised.</summary>
-    public long DenoiserStreamFloorBytes(Func<DType, bool> supportsResidentQuant, int windowBlocks)
+    public long DenoiserStreamFloorBytes(Func<DType, bool> supportsResidentQuant, int windowBlocks, Func<DType, DType>? loadedAs = null)
     {
-        long resident = ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant);
+        long resident = ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant, loadedAs);
         long stored = StoredBytes(MemoryComponent.Denoiser);
         if (DenoiserBlockCount == 0 || stored == 0)
         {

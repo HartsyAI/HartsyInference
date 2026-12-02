@@ -2,6 +2,8 @@ using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Guidance;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -20,6 +22,9 @@ namespace HartsyInference.Diffusion.Pipelines;
 /// prompt (the empty prompt in diffusers), run as two batch-1 passes, and only the target tokens' velocity is stepped.
 /// Open Vision Banana runs on this: its prompts are tasks (segmentation, depth, normals) and its answer is a painted image.
 /// Without references it is plain Klein text-to-image with CFG, which the base (non-distilled) builds use.</summary>
+/// <remarks>The DiT's blocks are placed by <see cref="BlockStreamingScope"/> for each run: all of them resident when they fit beside the
+/// run's activations, otherwise a resident prefix and a streamed remainder (the 9B on a 12 GB card). The text encoder and the VAE
+/// encoder are released before the placement, so the DiT is sized against a card that holds neither.</remarks>
 public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
 {
     /// <summary>The T coordinate spacing between the target and each reference (diffusers' <c>scale</c>).</summary>
@@ -37,7 +42,9 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     private readonly float _bnEps;
     private readonly Flux2Config _config;
     private readonly CachedPromptTaps _prompts;
-    private readonly ResidentWeights _denoiser;
+    // The DiT blocks a fully resident run left on the device for the next one (the VRAM profile keeps models resident). A streamed run frees
+    // every block when it ends, so its pin is replaced by an unsized one.
+    private ResidentPrefixPin _denoiserPin = new();
 
     /// <summary>Creates the pipeline. Every component is borrowed; the caller owns and disposes them.</summary>
     public Flux2EditPipeline(IBackend backend, LlamaStyleEncoder textEncoder, Flux2Transformer transformer, VaeDecoder vaeDecoder,
@@ -60,7 +67,34 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         _bnEps = bnEps;
         _config = config;
         _prompts = new CachedPromptTaps(backend, textEncoder, textEncoderLayers, config.ContextInDim, Family);
-        _denoiser = new ResidentWeights(backend, transformer.EnumerateWeights);
+    }
+
+    /// <summary>Pins the block placement instead of the backend's resolved policy: <see cref="LowVramMode.ForceOn"/> streams every block,
+    /// <see cref="LowVramMode.ForceOff"/> keeps them all resident. Null (the default) follows the policy.</summary>
+    public LowVramMode? StreamingMode { get; set; }
+
+    /// <summary>The blocks the last denoise loop streamed; 0 when it ran fully resident.</summary>
+    public int LastStreamedBlocks { get; private set; }
+
+    /// <summary>The backend the DiT's placement is planned and freed on; the pipeline's own unless a test substitutes one that reports a
+    /// streaming cache and a free-memory figure, which the CPU backend has neither of.</summary>
+    internal IBackend? PlacementBackendOverride { get; set; }
+
+    private IBackend PlacementBackend => PlacementBackendOverride ?? Backend;
+
+    /// <summary>The flat part of <see cref="ActivationReserveBytes"/>: GEMM and attention workspace, the RoPE tables and pool slack.</summary>
+    public const long ActivationWorkspaceBytes = 1L << 30;
+
+    /// <summary>The device bytes one forward needs beside the DiT's weights, for <paramref name="textTokens"/> text tokens and
+    /// <paramref name="imageTokens"/> image tokens (the target grid plus every reference grid). The single-stream block sets the peak: its
+    /// input, the modulated copy, Q, K and V with their rotated copies, the attention output and the three SwiGLU tensors are live together,
+    /// about sixteen hidden-wide rows per token at the block dtype. Three F32 rows per token cover the embedders and the final layer.</summary>
+    public static long ActivationReserveBytes(long textTokens, long imageTokens, Flux2Config config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        long tokens = textTokens + imageTokens;
+        long blockBytes = DitDtype.Act == DType.F16 ? 2 : 4;
+        return 16L * tokens * config.HiddenSize * blockBytes + 3L * tokens * config.HiddenSize * sizeof(float) + ActivationWorkspaceBytes;
     }
 
     /// <summary>The T coordinate of every grid: the target at 0, then reference <c>i</c> at <c>10 + 10·i</c>.</summary>
@@ -86,15 +120,15 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         bool guided = CfgHelper.IsGuidanceActive(request.CfgScale);
         if (guided && negative is null)
             throw new ArgumentException($"{Family} needs a negative prompt when CfgScale is {request.CfgScale} (above 1).", nameof(negative));
-        // Text first: the encoder cannot sit beside a resident transformer. The cache owns both tensors. A failure after the encode
-        // reclaims in EditFromTokens; one inside the encode reclaims here.
+        // Text first: the encoder cannot sit beside a resident transformer, so a prompt the cache does not hold frees the blocks an earlier
+        // run kept. The cache owns both tensors. A failure after the encode reclaims in EditFromTokens; one inside the encode reclaims here.
         Tensor cond;
         Tensor? uncond = null;
         try
         {
-            cond = _prompts.Encode(CondSlot, prompt.Tokens, prompt.Padding, _denoiser);
+            cond = _prompts.Encode(CondSlot, prompt.Tokens, prompt.Padding, FreeDenoiser);
             if (guided)
-                uncond = _prompts.Encode(UncondSlot, negative!.Tokens, negative.Padding, _denoiser);
+                uncond = _prompts.Encode(UncondSlot, negative!.Tokens, negative.Padding, FreeDenoiser);
         }
         catch
         {
@@ -200,6 +234,7 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         Stopwatch sw = Stopwatch.StartNew();
 
         Tensor? latent = null;
+        BlockStreamingScope? placement = null;
         try
         {
             DenoiserProbe.Condition("cond", cond);
@@ -217,7 +252,8 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
 
             float[] gridTimes = GridTimes(referenceTokens.Count);
             Tensor[] referenceParts = referenceTokens.Select(r => r.Tokens).ToArray();
-            _denoiser.Preload();
+            placement = PlaceDenoiser(cond.Shape[1], (long)gridTimes.Length * gridTokens);
+            LastStreamedBlocks = placement.StreamedBlocks;
             TwoPassCfgPredictor<Tensor> predictor = new TwoPassCfgPredictor<Tensor>(PredictionType.FlowVelocity,
                 (x, sigma, _, text) => Predict(x, referenceParts, sigma, text, gridTimes, patH, patW), cond, guided ? uncond : null, cfg);
             for (int i = 0; i < steps; i++)
@@ -226,6 +262,7 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
                 if (i == 0)
                     sampler.Reset(latent.Shape);
                 sampler.Step(Backend, latent, predictor, i);
+                placement.EndStep();
                 stepSw.Stop();
                 Logs.Debug($"{Family} step {i + 1}/{steps} done in {stepSw.ElapsedMilliseconds}ms");
                 if (onProgress is not null)
@@ -239,7 +276,9 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
                     });
                 }
             }
-            _denoiser.Release();
+            BlockStreamingScope placed = placement;
+            placement = null;
+            ReleaseDenoiser(placed, failed: false);
 
             using Tensor vaeLatent = Flux2LatentOps.FromPackedTokens(Backend, latent, patH, patW, _bnMean, _bnVar, _bnEps,
                 _config.VaeLatentChannels, _config.PatchSize);
@@ -250,6 +289,17 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         }
         catch
         {
+            if (placement is not null)
+            {
+                try
+                {
+                    ReleaseDenoiser(placement, failed: true);
+                }
+                catch (Exception cleanup)
+                {
+                    Logs.Warning($"{Family}: releasing the transformer after a failed generation also failed: {cleanup.Message}");
+                }
+            }
             ReclaimAfterFailure(Family);
             throw;
         }
@@ -257,6 +307,47 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
         {
             latent?.Dispose();
         }
+    }
+
+    /// <summary>Places the DiT for one denoise loop. The headroom is the forward's activations; the streaming window is kept free only when
+    /// a block streams, so a DiT that fits beside its activations stays resident.</summary>
+    private BlockStreamingScope PlaceDenoiser(long textTokens, long imageTokens) => BlockStreamingScope.Open(new BlockStreamingOptions
+    {
+        Backend = PlacementBackend,
+        Denoiser = _transformer,
+        ModelName = Family,
+        HeadroomBytes = ActivationReserveBytes(textTokens, imageTokens, _config),
+        StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
+        Mode = StreamingMode,
+        Pin = _denoiserPin,
+        TokenLoad = textTokens + imageTokens,
+    });
+
+    /// <summary>Ends a denoise loop's placement. A fully resident DiT stays on the device when the VRAM profile keeps models resident. A
+    /// streamed one is freed whole, and so is any DiT after a failure: the prefix was sized to leave only the loop's headroom, which the
+    /// decode, the next run's VAE encode and a retry all need.</summary>
+    private void ReleaseDenoiser(BlockStreamingScope placement, bool failed)
+    {
+        bool streamed = placement.Streaming;
+        placement.Dispose();
+        if (streamed || failed)
+        {
+            // The loop's device work reads the blocks, so it finishes before they are freed.
+            Backend.Sync();
+            FreeDenoiser();
+            PlacementBackend.TrimMemoryPool();
+            return;
+        }
+        _denoiserPin.Resident = true;
+        if (!VramLevers.KeepResident(Backend))
+            FreeDenoiser();
+    }
+
+    /// <summary>Frees every DiT weight on the device and forgets the placement that put them there.</summary>
+    private void FreeDenoiser()
+    {
+        PlacementBackend.FreeWeights(_transformer.EnumerateWeights());
+        _denoiserPin = new ResidentPrefixPin();
     }
 
     /// <inheritdoc/>
