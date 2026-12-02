@@ -347,7 +347,9 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         Tensor hidden = WanDitOps.Patchify(backend, latentFrame, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchB);
         (Tensor temb, Tensor timestepProj) = WanDitOps.ConditionTimeGroups(backend, [timestep], _config.FreqDim, dim,
             _timeEmb1W!, _timeEmb1B, _timeEmb2W!, _timeEmb2B, _timeProjW!, _timeProjB);
-        (Tensor encoderProj, _) = GetOrBuildContext(backend, encoder, null, dim);
+        Tensor encoderProj;
+        using (StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.TextContext))
+            (encoderProj, _) = GetOrBuildContext(backend, encoder, null, dim);
         // On a GPU backend this runs the F16 attention and FFN branches when BranchActivation picks F16 (L; S is F32 at inner width 1536);
         // the F32 oracle (ForwardFrameCausal) does not cover that path.
         DType act = BranchActivation(backend, singleGroup: true);

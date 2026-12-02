@@ -1,3 +1,4 @@
+using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
@@ -345,6 +346,8 @@ public sealed class FastFramesPipeline : IDisposable
         BlockStreamingScope streaming = placed!;
         FrameKvCache frames = cache!;
         bool streamed = streaming.StreamedBlocks > 0;
+        FastFramesStageTimer? timer = FastFramesStageTimer.StartIfEnabled(_backend);
+        LastStageTimer = timer;
         try
         {
             for (int frame = 0; frame < latentFrames; frame++)
@@ -352,7 +355,8 @@ public sealed class FastFramesPipeline : IDisposable
                 cancel.ThrowIfCancellationRequested();
                 // Refuses a frame started after Dispose. A Dispose while the consumer held the previous frame is caught after the yield below.
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                (float[] latent, Tensor pixels) = DenoiseAndDecode(promptEmbeds, noise, frame, frames, decoderState);
+                timer?.BeginFrame();
+                (float[] latent, Tensor pixels) = DenoiseAndDecode(promptEmbeds, noise, frame, frames, decoderState, timer);
                 FastFramesFrame output;
                 using (pixels)
                     output = new FastFramesFrame(frame, latent, pixels.AsReadOnlySpan<float>().ToArray(), _decoder.Config.PatchT,
@@ -364,13 +368,17 @@ public sealed class FastFramesPipeline : IDisposable
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 // The next frame reads this frame's cache slot, so the clean pass or the refinement runs before it. It runs after the
                 // consumer has the frame, so a frame is not held back by the cache work of the one after it.
+                FastFramesStageTimer.Mark cacheStart = timer?.Begin() ?? default;
                 if (frame == 0)
                     CleanPass(promptEmbeds, latent, frame, frames);
                 else
                     Refine(latent, frame, frames, conditioning);
+                timer?.EndCacheWork(cacheStart);
                 streaming.EndStep();
+                timer?.EndFrame(frame);
                 progress?.Invoke(frame + 1, latentFrames);
             }
+            timer?.Finish(DescribePath(frames, streaming.StreamedBlocks));
         }
         finally
         {
@@ -419,6 +427,18 @@ public sealed class FastFramesPipeline : IDisposable
 
     /// <summary>True while the generator's weights stay on the device from the last clip, the resident path that <c>ReleaseOrKeepGenerator</c> keeps.</summary>
     internal bool GeneratorResident => _generatorPin.Resident;
+
+    /// <summary>The stage timer of the last clip; null when <c>diagnostics.stageProfile</c> was off.</summary>
+    internal FastFramesStageTimer? LastStageTimer { get; private set; }
+
+    /// <summary>The cache and branch path a clip ran, for the stage timer's totals line.</summary>
+    private string DescribePath(FrameKvCache cache, int streamedBlocks)
+    {
+        DType branch = _transformer.BranchActivation(_backend, singleGroup: true);
+        string where = cache.Offloaded ? "offloaded" : "resident";
+        return string.Create(CultureInfo.InvariantCulture,
+            $"cache {branch} {where}, branches {branch}, streamed blocks {streamedBlocks} of {_transformer.BlockCount}");
+    }
 
     /// <summary>Frees the device copies of the generator, the refiner and the decoder, so a dropped pipeline gives the VRAM back. The pipeline
     /// does not own the backend or the transformer, refiner and decoder objects; their owner disposes those. Not thread-safe:
@@ -470,7 +490,7 @@ public sealed class FastFramesPipeline : IDisposable
     /// <summary>One latent frame's denoising steps, then its decode. Returns the final clean-latent estimate and the decoded pixels,
     /// which the caller owns. The last step's hidden states are released on every path, including a throw.</summary>
     private (float[] Latent, Tensor Pixels) DenoiseAndDecode(Tensor promptEmbeds, IFastFramesNoise noise, int frame,
-        FrameKvCache cache, FastFramesPixelDecoder.State decoderState)
+        FrameKvCache cache, FastFramesPixelDecoder.State decoderState, FastFramesStageTimer? timer)
     {
         float[] schedule = frame == 0 ? _config.FirstFrameTimesteps : _config.Timesteps;
         float[] x = (float[])noise.Initial(frame).Clone();   // x is re-noised in place below
@@ -479,10 +499,12 @@ public sealed class FastFramesPipeline : IDisposable
         {
             bool last = step + 1 == schedule.Length;
             WanVideoTransformer.FrameForward forward;
+            FastFramesStageTimer.Mark stepStart = timer?.Begin() ?? default;
             using (Tensor input = FrameTensor(x))
                 forward = _transformer.ForwardFrame(_backend, input, promptEmbeds, schedule[step], frame, cache);
             try
             {
+                timer?.EndStep(stepStart);
                 double sigma = _schedule.Sigma(schedule[step]);
                 using (forward.Velocity)
                 {
@@ -491,7 +513,20 @@ public sealed class FastFramesPipeline : IDisposable
                         x0[i] = (float)(x[i] - sigma * velocity[i]);   // x0 = x_t - sigma · flow, in double
                 }
                 if (last)
-                    return (x0, _decoder.DecodeFrame(_backend, forward.Hidden, forward.Temb, _gridHeight, _gridWidth, decoderState));
+                {
+                    FastFramesStageTimer.Mark decodeStart = timer?.Begin() ?? default;
+                    Tensor pixels = _decoder.DecodeFrame(_backend, forward.Hidden, forward.Temb, _gridHeight, _gridWidth, decoderState);
+                    try
+                    {
+                        timer?.EndDecode(decodeStart);
+                    }
+                    catch
+                    {
+                        pixels.Dispose();
+                        throw;
+                    }
+                    return (x0, pixels);
+                }
                 double next = _schedule.Sigma(schedule[step + 1]);
                 float[] eps = noise.Transition(step, frame);
                 for (int i = 0; i < x.Length; i++)
@@ -499,6 +534,8 @@ public sealed class FastFramesPipeline : IDisposable
             }
             finally
             {
+                // A no-op after the using above; frees the velocity when the step timer throws before it.
+                forward.Velocity.Dispose();
                 forward.Hidden.Dispose();
                 forward.Temb.Dispose();
             }

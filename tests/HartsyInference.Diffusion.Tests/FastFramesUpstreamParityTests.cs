@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -112,6 +113,58 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         for (int f = 0; f < Frames; f++)
             Assert.True(first[f].Latent.AsSpan().SequenceEqual(second[f].Latent), $"latent frame {f} changed between clips.");
     }
+
+    /// <summary>The stage timer is instrumentation only: with <c>diagnostics.stageProfile</c> on the clip is bit-identical to the clip with it
+    /// off, and it logs one line per latent frame and one totals line; with it off the pipeline holds no timer.</summary>
+    [Fact]
+    public void TheStageTimerChangesNothingAndLogsOneLinePerFramePlusTotals()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend backend = new();
+        FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+
+        Dictionary<string, long> beforeOff = StageCalls();
+        List<FastFramesFrame> off = pipeline.Rollout(prompt, noise, Frames).ToList();
+        Assert.Null(pipeline.LastStageTimer);
+        // Off, no scope records: every stage's call count is where it was.
+        Dictionary<string, long> afterOff = StageCalls();
+        Assert.Empty(afterOff.Where(stage => stage.Value != beforeOff.GetValueOrDefault(stage.Key)).Select(stage => stage.Key));
+        List<FastFramesFrame> on;
+        Dictionary<string, long> before = StageCalls();
+        using (KnobProfile.Create("fastframes-stage-timer").With(EngineKnobs.StageProfile, true).Push())
+            on = pipeline.Rollout(prompt, noise, Frames).ToList();
+        Dictionary<string, long> after = StageCalls();
+        long Calls(string label) => after.GetValueOrDefault(label) - before.GetValueOrDefault(label);
+
+        // Nine forwards (four steps and the clean pass of frame 0, two steps of each later frame) over two blocks.
+        const int forwards = 9, blockCalls = forwards * 2;
+        Assert.Equal(blockCalls, Calls("wan.selfAttn"));
+        Assert.Equal(blockCalls, Calls("wan.crossAttn"));
+        Assert.Equal(blockCalls, Calls("wan.ffn"));
+        Assert.Equal(blockCalls, Calls("frameWise.kvAppend"));
+        Assert.Equal(forwards, Calls("frameWise.textContext"));
+        Assert.Equal(2 * blockCalls, Calls("attention.sdpaTokenMajor") + Calls("attention.sdpaHeadMajor"));
+
+        for (int f = 0; f < Frames; f++)
+        {
+            Assert.True(off[f].Latent.AsSpan().SequenceEqual(on[f].Latent), $"latent frame {f} changed with the stage timer on.");
+            Assert.True(off[f].Pixels.AsSpan().SequenceEqual(on[f].Pixels), $"pixels of latent frame {f} changed with the stage timer on.");
+        }
+        List<string> lines = pipeline.LastStageTimer!.Lines;
+        Assert.Equal(Frames + 1, lines.Count);
+        Assert.StartsWith("[FastFrames] stages frame 0: step0 ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("step3 ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("| clean pass ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("| refine ", lines[1], StringComparison.Ordinal);
+        Assert.StartsWith("[FastFrames] stage totals, 3 frames (cache F32 resident, branches F32, streamed blocks 0 of 2)", lines[^1],
+            StringComparison.Ordinal);
+        output.WriteLine(string.Join(Environment.NewLine, lines));
+    }
+
+    private static Dictionary<string, long> StageCalls() =>
+        StageProfiler.Snapshot().ToDictionary(stage => stage.Label, stage => stage.Calls, StringComparer.Ordinal);
 
     /// <summary>A resident clip, then a streamed clip, on one CUDA pipeline. The residency query is the check. After the resident clip the
     /// generator's weights are on the device and the pin is marked resident. After the streamed clip no generator weight is still on the
