@@ -23,4 +23,10 @@
     <EmbeddedResource Include="Models\Idol\Resources\pos_pe_f32_1x8192x3.bin" LogicalName="idol/pos_pe_f32_1x8192x3.bin" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Attribution for the NVIDIA FlexiCubes tables in Models/Sam3dObjects/: shipped inside the package. -->
+    <None Include="Models\Sam3dObjects\NOTICE;Models\Sam3dObjects\*LICENSE*.txt" Pack="true"
+          PackagePath="licenses\Sam3dObjects\" />
+  </ItemGroup>
+
 </Project>
