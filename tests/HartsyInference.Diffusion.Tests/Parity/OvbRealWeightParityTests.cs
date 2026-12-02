@@ -1,0 +1,348 @@
+using System.Diagnostics;
+using System.Text.Json;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Requests;
+using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Vision.OpenVisionBanana;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Diffusion.Tests.Parity;
+
+/// <summary>Open Vision Banana 4B against diffusers' <c>Flux2KleinPipeline</c> on real weights: the engine half of the comparison.
+/// It reads what <c>tests/python-reference/dump_ovb_reference.py</c> saved (the initial noise, the prompt embeddings, the packed
+/// reference latents, every step's latents and the decoded image), runs the engine's own pipeline, built by <see cref="Flux2Recipe"/>
+/// as the service builds it, stage by stage on the same inputs, and writes each stage to <c>engine.safetensors</c> beside the
+/// reference. <c>tests/python-reference/compare_ovb_reference.py</c> scores the stages; this test asserts only that every stage was
+/// written. Lanes: <b>engine</b> (its own text encoder and VAE encode, the saved noise), <b>dit</b> (the saved embeddings and
+/// reference tokens, so only the denoise loop and the VAE decode are the engine's) and <b>decode</b> (diffusers' final latent through
+/// the engine's VAE decoder). Optional timed runs repeat the engine lane for the speed table.
+/// <para>Environment: <c>OVB_PARITY_DIT</c> (the transformer's <c>diffusion_pytorch_model.safetensors.index.json</c>),
+/// <c>OVB_PARITY_REF</c> (the reference root's <c>index.json</c>, which lists the task folders), <c>OVB_PARITY_MODELS_ROOT</c>
+/// (optional, the models root holding the Qwen3-4B encoder and the FLUX.2 VAE; side-model downloads stay off),
+/// <c>OVB_PARITY_TIMED_RUNS</c> (optional, default 0), and <c>OVB_PARITY_VARIANT</c> (optional, default <c>open-vision-banana-4b</c>).</para></summary>
+[Trait("Category", "GpuIntegration")]
+public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
+{
+    [CudaRealWeightsFact("OVB_PARITY_DIT", "OVB_PARITY_REF")]
+    public void TheEngineStagesAreWrittenBesideTheDiffusersReference()
+    {
+        string ditIndex = Environment.GetEnvironmentVariable("OVB_PARITY_DIT")!;
+        string refIndex = Environment.GetEnvironmentVariable("OVB_PARITY_REF")!;
+        string refRoot = Path.GetDirectoryName(Path.GetFullPath(refIndex))!;
+        int timedRuns = int.TryParse(Environment.GetEnvironmentVariable("OVB_PARITY_TIMED_RUNS"), out int n) ? n : 0;
+        string? modelsRoot = Environment.GetEnvironmentVariable("OVB_PARITY_MODELS_ROOT");
+        string variant = Environment.GetEnvironmentVariable("OVB_PARITY_VARIANT") is { Length: > 0 } v ? v : "open-vision-banana-4b";
+
+        KnobProfile knobs = KnobProfile.Create("ovb-real-parity").With(EngineKnobs.SideModelAutofetch, false);
+        if (!string.IsNullOrWhiteSpace(modelsRoot))
+            knobs = knobs.With(EngineKnobs.ModelsRoot, modelsRoot);
+        using IDisposable pushed = knobs.Push();
+        using IBackend backend = GpuDevices.OpenCuda();
+
+        Stopwatch load = Stopwatch.StartNew();
+        using IRecipePipeline built = new Flux2Recipe().Construct(new RecipeContext
+        {
+            CheckpointPath = Path.GetDirectoryName(Path.GetFullPath(ditIndex))!,
+            Backend = backend,
+            VariantHints = [variant],
+        });
+        load.Stop();
+        Flux2EditRecipePipeline recipe = Assert.IsType<Flux2EditRecipePipeline>(built);
+        Flux2EditPipeline pipeline = recipe.Pipeline;
+        output.WriteLine($"load {load.Elapsed.TotalSeconds:F2} s");
+
+        using JsonDocument index = JsonDocument.Parse(File.ReadAllText(refIndex));
+        List<Dictionary<string, object>> timings = [];
+        bool firstTask = true;
+        foreach (JsonElement task in index.RootElement.GetProperty("tasks").EnumerateArray())
+        {
+            string dir = Path.Combine(refRoot, task.GetString()!);
+            using JsonDocument meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "meta.json")));
+            string prompt = meta.RootElement.GetProperty("prompt").GetString()!;
+            int steps = meta.RootElement.GetProperty("steps").GetInt32();
+            float guidance = (float)meta.RootElement.GetProperty("guidance").GetDouble();
+
+            using SafeTensorsLoader reference = new();
+            reference.Load(Path.Combine(dir, "reference.safetensors"));
+            ImageData photo = Photo(reference.GetTensor("image_in"));
+            Dictionary<string, Tensor> written = new(StringComparer.Ordinal);
+            try
+            {
+                // Engine lane: every stage the engine's own, only the noise injected.
+                IrisZPrompt cond = recipe.Tokenize(prompt), uncond = recipe.Tokenize("");
+                written["cond_ids"] = Ints(cond.Tokens);
+                written["uncond_ids"] = Ints(uncond.Tokens);
+                Stopwatch text = Stopwatch.StartNew();
+                Tensor condFeatures = pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, cond);
+                double condSeconds = text.Elapsed.TotalSeconds;
+                Tensor uncondFeatures = pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, uncond);
+                text.Stop();
+                written["cond"] = HostF32(condFeatures);
+                written["uncond"] = HostF32(uncondFeatures);
+
+                using Tensor referenceImage = Flux2EditRecipePipeline.ToReferenceTensor(photo);
+                written["ref_image"] = HostF32(referenceImage);
+                Stopwatch vae = Stopwatch.StartNew();
+                ReferenceLatentTokens[] engineTokens = pipeline.EncodeReferences([referenceImage]);
+                vae.Stop();
+                try
+                {
+                    written["ref_tokens"] = HostF32(engineTokens[0].Tokens);
+                    Run run = Denoise(backend, pipeline, condFeatures, uncondFeatures, engineTokens, reference, photo, steps, guidance, "engine", written);
+                    output.WriteLine($"{task.GetString()} engine lane: text {text.Elapsed.TotalSeconds:F2} s (cond {condSeconds:F2} s), "
+                        + $"vae encode {vae.Elapsed.TotalSeconds:F2} s, {run}");
+                    if (firstTask)
+                        timings.Add(run.Timing("parity", text.Elapsed.TotalSeconds, vae.Elapsed.TotalSeconds, task.GetString()!, cold: true));
+                }
+                finally
+                {
+                    foreach (ReferenceLatentTokens tokens in engineTokens) tokens.Tokens.Dispose();
+                }
+
+                // DiT lane: diffusers' embeddings and reference tokens, so only the denoise loop and the decode are the engine's.
+                using Tensor pyCond = reference.GetTensor("cond");
+                using Tensor pyUncond = reference.GetTensor("uncond");
+                using Tensor pyTokens = reference.GetTensor("ref_tokens");
+                Run dit = Denoise(backend, pipeline, pyCond, pyUncond, [Grid(pyTokens, photo)], reference, photo, steps, guidance, "dit", written);
+                output.WriteLine($"{task.GetString()} dit lane: {dit}");
+
+                // Decode lane: diffusers' final latent through the engine's VAE decoder.
+                using Tensor pyFinal = reference.GetTensor("final_latents");
+                (int patH, int patW) = (photo.Height / 16, photo.Width / 16);
+                written["decode_image"] = Rgb(pipeline.DecodeLatent(pyFinal, patH, patW), photo.Width, photo.Height);
+
+                // The engine's decoder on both pictures, for the comparison with the release's own decode functions.
+                using (Tensor pyImage = reference.GetTensor("image"))
+                {
+                    Decode(task.GetString()!, prompt, Bytes(pyImage), photo, "py", written);
+                    Decode(task.GetString()!, prompt, Bytes(written["engine_image"]), photo, "engine", written);
+                }
+
+                // Timed runs: the engine lane end to end, as Edit runs it (the prompt cache hits after the first encode, as it does in use).
+                if (firstTask)
+                {
+                    for (int r = 0; r < timedRuns; r++)
+                    {
+                        Stopwatch warmText = Stopwatch.StartNew();
+                        Tensor c = pipeline.EncodePrompt(Flux2EditPipeline.CondSlot, cond);
+                        Tensor u = pipeline.EncodePrompt(Flux2EditPipeline.UncondSlot, uncond);
+                        warmText.Stop();
+                        using Tensor image = Flux2EditRecipePipeline.ToReferenceTensor(photo);
+                        Stopwatch warmVae = Stopwatch.StartNew();
+                        ReferenceLatentTokens[] tokens = pipeline.EncodeReferences([image]);
+                        warmVae.Stop();
+                        try
+                        {
+                            Run timed = Denoise(backend, pipeline, c, u, tokens, reference, photo, steps, guidance, null, null);
+                            output.WriteLine($"timed run {r + 1}: text {warmText.Elapsed.TotalSeconds:F2} s, vae encode {warmVae.Elapsed.TotalSeconds:F2} s, {timed}");
+                            timings.Add(timed.Timing($"timed{r + 1}", warmText.Elapsed.TotalSeconds, warmVae.Elapsed.TotalSeconds, task.GetString()!, cold: false));
+                        }
+                        finally
+                        {
+                            foreach (ReferenceLatentTokens t in tokens) t.Tokens.Dispose();
+                        }
+                    }
+                }
+
+                SafeTensorsWriter.Save(Path.Combine(dir, "engine.safetensors"), written);
+                Assert.True(File.Exists(Path.Combine(dir, "engine.safetensors")));
+                Assert.Equal(2 * steps, written.Keys.Count(k => k.Contains("_latents_step_", StringComparison.Ordinal)));
+            }
+            finally
+            {
+                foreach (Tensor t in written.Values) t.Dispose();
+            }
+            firstTask = false;
+        }
+        File.WriteAllText(Path.Combine(refRoot, "engine_timings.json"), JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["load_s"] = load.Elapsed.TotalSeconds,
+            ["runs"] = timings,
+        }, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary>Writes the three task prompts exactly as the vision route builds them (the segment one for
+    /// <see cref="SegmentClasses"/> under <see cref="OvbPerception.Seed"/>'s first legend) to <c>OVB_PARITY_PROMPTS_OUT</c>, so the
+    /// diffusers reference is run on the engine's own strings.</summary>
+    [PromptsOutFact]
+    public void TheEnginePromptsAreWrittenForTheReference()
+    {
+        string dir = Environment.GetEnvironmentVariable(PromptsOutFactAttribute.Variable)!;
+        Directory.CreateDirectory(dir);
+        IReadOnlyList<OvbLegendEntry> legend = OvbLegend.Build(SegmentClasses, unchecked(OvbPerception.Seed * 7919));
+        File.WriteAllText(Path.Combine(dir, "segment.txt"), OvbPrompts.SemanticSegmentation(legend));
+        File.WriteAllText(Path.Combine(dir, "depth.txt"), OvbPrompts.Depth);
+        File.WriteAllText(Path.Combine(dir, "normal.txt"), OvbPrompts.Normals);
+        File.WriteAllText(Path.Combine(dir, "segment_legend.json"), JsonSerializer.Serialize(
+            legend.Select(e => new Dictionary<string, object> { ["name"] = e.Name, ["rgb"] = new int[] { e.R, e.G, e.B } })));
+        Assert.Equal(4, Directory.GetFiles(dir).Length);
+    }
+
+    /// <summary>The class list the comparison segments, the one the COCO protocol uses.</summary>
+    private static readonly string[] SegmentClasses = ["person", "car", "bus", "bicycle", "dog"];
+
+    private sealed class PromptsOutFactAttribute : FactAttribute
+    {
+        public const string Variable = "OVB_PARITY_PROMPTS_OUT";
+
+        public PromptsOutFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Variable)))
+                Skip = $"SKIPPED: {Variable} is unset; no prompts were written.";
+        }
+    }
+
+    /// <summary>One denoise loop from the saved noise; with a <paramref name="lane"/>, each step's latent and the image are kept in
+    /// <paramref name="written"/>.</summary>
+    private static Run Denoise(IBackend backend, Flux2EditPipeline pipeline, Tensor cond, Tensor uncond, IReadOnlyList<ReferenceLatentTokens> tokens,
+        SafeTensorsLoader reference, ImageData photo, int steps, float guidance, string? lane, Dictionary<string, Tensor>? written)
+    {
+        using Tensor saved = reference.GetTensor("noise");
+        // The pipeline disposes injected noise when it has packed it, so it gets a copy of the saved tensor.
+        Tensor noise = HostF32(saved);
+        TextToImageRequest request = new()
+        {
+            Prompt = "",
+            Width = photo.Width,
+            Height = photo.Height,
+            Steps = steps,
+            CfgScale = guidance,
+            Seed = 0,
+            InitialNoise = noise,
+        };
+        List<double> stepEnds = [];
+        Stopwatch clock = Stopwatch.StartNew();
+        (byte[] rgb, int width, int height, _) = pipeline.EditFromTokens(cond, uncond, tokens, request, progress =>
+        {
+            // The step's kernels are queued; the clock reads after they finish, so the split between steps and decode is real.
+            backend.Sync();
+            stepEnds.Add(clock.Elapsed.TotalSeconds);
+            if (lane is not null)
+                written![$"{lane}_latents_step_{progress.Step - 1:D2}"] = HostF32(progress.Latent!);
+        });
+        clock.Stop();
+        if (lane is not null)
+            written![$"{lane}_image"] = Rgb(rgb, width, height);
+        return new Run(stepEnds.ToArray(), clock.Elapsed.TotalSeconds);
+    }
+
+    private sealed record Run(double[] StepEnds, double Total)
+    {
+        /// <summary>The first step includes the DiT upload; the steady rate is the mean of the rest.</summary>
+        public double FirstStep => StepEnds[0];
+
+        public double SteadyStep => StepEnds.Length > 1 ? (StepEnds[^1] - StepEnds[0]) / (StepEnds.Length - 1) : StepEnds[0];
+
+        /// <summary>From the last step's end to the image: the DiT release, the un-normalize and the VAE decode.</summary>
+        public double Decode => Total - StepEnds[^1];
+
+        public Dictionary<string, object> Timing(string name, double text, double vaeEncode, string task, bool cold) => new()
+        {
+            ["name"] = name,
+            ["task"] = task,
+            ["text_encode_s"] = text,
+            ["text_encode_cold"] = cold,
+            ["vae_encode_s"] = vaeEncode,
+            ["first_step_s"] = FirstStep,
+            ["steady_step_s"] = SteadyStep,
+            ["denoise_s"] = StepEnds[^1],
+            ["decode_s"] = Decode,
+            ["loop_total_s"] = Total,
+        };
+
+        public override string ToString() =>
+            $"first step {FirstStep:F2} s, steady {SteadyStep:F3} s/step, denoise {StepEnds[^1]:F2} s, decode {Decode:F2} s, total {Total:F2} s";
+    }
+
+    /// <summary><see cref="OvbDecoder"/> on one picture: labels for the segment task (under the legend its prompt was built
+    /// from), inverse depth for depth, normals and their validity for normal.</summary>
+    private static void Decode(string task, string prompt, byte[] rgb, ImageData photo, string source, Dictionary<string, Tensor> written)
+    {
+        int width = photo.Width, height = photo.Height;
+        switch (task)
+        {
+            case "segment":
+                IReadOnlyList<OvbLegendEntry> legend = OvbLegend.Build(SegmentClasses, unchecked(OvbPerception.Seed * 7919));
+                Assert.Equal(OvbPrompts.SemanticSegmentation(legend), prompt);
+                (byte[] labels, _) = OvbDecoder.SnapToLegend(rgb, width, height, legend.Select(e => (e.R, e.G, e.B)).ToArray());
+                written[$"ovbdec_{source}_labels"] = Floats(labels.Select(b => (float)b).ToArray(), height, width);
+                break;
+            case "depth":
+                written[$"ovbdec_{source}_depth"] = Floats(OvbDecoder.DepthFromRgb(rgb, width, height), height, width);
+                break;
+            case "normal":
+                (float[] normals, bool[] valid) = OvbDecoder.NormalsFromRgb(rgb, width, height);
+                written[$"ovbdec_{source}_normals"] = Floats(normals, height, width, 3);
+                written[$"ovbdec_{source}_valid"] = Floats(valid.Select(v => v ? 1f : 0f).ToArray(), height, width);
+                break;
+        }
+    }
+
+    private static Tensor Floats(float[] values, params long[] shape)
+    {
+        Tensor tensor = new(new TensorShape(shape), DType.F32);
+        values.CopyTo(tensor.AsSpan<float>());
+        return tensor;
+    }
+
+    private static byte[] Bytes(Tensor image)
+    {
+        ReadOnlySpan<float> values = image.AsReadOnlySpan<float>();
+        byte[] rgb = new byte[values.Length];
+        for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)values[i];
+        return rgb;
+    }
+
+    private static ReferenceLatentTokens Grid(Tensor tokens, ImageData photo) => new(tokens, photo.Height / 16, photo.Width / 16);
+
+    /// <summary>The photo diffusers fed the VAE, saved as <c>[H, W, 3]</c> floats in 0..255.</summary>
+    private static ImageData Photo(Tensor saved)
+    {
+        using Tensor owned = saved;
+        int height = (int)owned.Shape[0], width = (int)owned.Shape[1];
+        ReadOnlySpan<float> values = owned.AsReadOnlySpan<float>();
+        byte[] rgb = new byte[values.Length];
+        for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)values[i];
+        return new ImageData { Rgb = rgb, Width = width, Height = height };
+    }
+
+    /// <summary>A host F32 copy of <paramref name="source"/>, wherever it lives and whatever its float type.</summary>
+    private static Tensor HostF32(Tensor source)
+    {
+        Tensor copy = new(source.Shape, DType.F32);
+        if (source.DType == DType.F32)
+        {
+            source.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
+            return copy;
+        }
+        using Tensor wide = source.CastTo(DType.F32);
+        wide.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
+        return copy;
+    }
+
+    private static Tensor Rgb(byte[] rgb, int width, int height)
+    {
+        Tensor image = new(new TensorShape(height, width, 3), DType.F32);
+        Span<float> values = image.AsSpan<float>();
+        for (int i = 0; i < rgb.Length; i++) values[i] = rgb[i];
+        return image;
+    }
+
+    private static Tensor Ints(int[] ids)
+    {
+        Tensor tensor = new(new TensorShape(ids.Length), DType.F32);
+        Span<float> values = tensor.AsSpan<float>();
+        for (int i = 0; i < ids.Length; i++) values[i] = ids[i];
+        return tensor;
+    }
+}
