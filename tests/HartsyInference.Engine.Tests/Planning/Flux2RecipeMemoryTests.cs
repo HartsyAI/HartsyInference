@@ -84,6 +84,25 @@ public sealed class Flux2RecipeMemoryTests : IDisposable
         Assert.True(Activation(profile, 512, 512) < capped);
     }
 
+    /// <summary>The activation reserve against what the denoise loop was measured to hold beside its weights on an RTX 3060 12 GB
+    /// (1024x768, one reference, 512 prompt tokens, F16 blocks; device memory sampled through the loop, minus the idle card and the weights
+    /// the placement reported). The 4B figure is from a fully resident run, so the weights are exact. The 9B streamed, so its figure assumes
+    /// the peak fell where the window was widest (three double blocks and a single one). The reserve must cover the measurement with a
+    /// quarter to spare and stay under twice it, so a change to the formula's constants is checked against the card, not against itself.</summary>
+    [Theory]
+    [InlineData(false, 949)] // 9,201 MiB loop peak - 860 idle - 7,020 blocks - 372 shared
+    [InlineData(true, 1186)] // 9,864 MiB loop peak - 930 idle - 676 shared - 4,160 prefix - 2,912 window
+    public void TheActivationReserveCoversTheMeasuredLoopWithAMargin(bool nineB, long measuredMiB)
+    {
+        const long promptTokens = 512, gridTokens = 64 * 48;
+        long reserve = Flux2EditPipeline.ActivationReserveBytes(promptTokens, 2 * gridTokens, nineB ? Flux2Config.Klein9B : Flux2Config.Klein4B,
+            f16Blocks: true);
+        long measured = measuredMiB << 20;
+
+        Assert.True(reserve >= measured + measured / 4, $"reserve {reserve >> 20} MiB leaves less than 25% over the measured {measuredMiB} MiB");
+        Assert.True(reserve <= 2 * measured, $"reserve {reserve >> 20} MiB is more than twice the measured {measuredMiB} MiB");
+    }
+
     private static long Activation(CheckpointMemoryProfile profile, int width, int height) =>
         profile.Estimate(new MemoryEstimateRequest(width, height), _ => true).Phases
             .Single(phase => phase.Component == MemoryComponent.Denoiser).ActivationBytes;
