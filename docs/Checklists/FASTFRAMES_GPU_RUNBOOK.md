@@ -11,7 +11,7 @@ work is already merged or in review; this file covers only the runs that need a 
 | Decoder GPU parity, exact lane | any CUDA card | Synthetic decoder, small |
 | Streamed vs resident test | any CUDA card | Tiny model |
 | Renorm device-sync test (#1209) | any CUDA card | Tiny refiner; asserts zero device-to-host syncs |
-| L clip (81 frames) | 80 GB (A100 or H100 80 GB) | Generator 28.6 GB BF16, cache about 27 GB F16 at 81 frames; peak about 60 GB |
+| L clip (81 frames) | Measured on an H100 80 GB (2026-11-26) | Generator 28.6 GB BF16, cache about 27 GB F16 at 81 frames; measured peak 79.5 GB |
 
 L does not fit a 24 GB card at 81 frames. With block streaming on a 24 GB card, L runs only about 14 latent frames (about 53 pixel
 frames), because the cache is not streamed. That is a fallback, not the target.
