@@ -194,8 +194,9 @@ public sealed class ImagesService : IImagesService
     /// <summary>Rewrites an <see cref="Img2ImgMode.Auto"/> init image as <see cref="Img2ImgMode.Reference"/> when reference editing is the
     /// family's only init-image path (the case where <see cref="Img2ImgBit"/> picks <see cref="ImageFeatures.RefEdit"/>). This way the feature check, the input
     /// limits and the pipeline all read the same mode. Without it, a pipeline that takes the init image only under Reference
-    /// (<see cref="Recipes.Image.Flux2EditRecipePipeline"/>, which serves Open Vision Banana) drops the photo and runs text-to-image. A family that also offers
-    /// classic img2img keeps Auto, and so does an explicit mode.</summary>
+    /// (<see cref="Recipes.Image.Flux2EditRecipePipeline"/>, which serves Open Vision Banana) drops the photo and runs text-to-image. Iris-Z, Boogu,
+    /// MageFlow and OmniGen2 are rewritten too, but they read the init image in any mode, so their output does not change. A family
+    /// that also offers classic img2img keeps Auto, and so does an explicit mode.</summary>
     internal static ImageRequest ResolveAutoInitMode(ImageRequest request, ImageFeatures supported) =>
         request.Img2Img is { Mode: Img2ImgMode.Auto } img2img && Img2ImgBit(img2img, supported) == ImageFeatures.RefEdit
             ? request with { Img2Img = img2img with { Mode = Img2ImgMode.Reference } }
