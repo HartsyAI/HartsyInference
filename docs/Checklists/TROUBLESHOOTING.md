@@ -311,6 +311,14 @@ no bug, any more than one bad seed was proof there was one.
     still has a scale-named companion after the fold, naming the companion. The refusal covers text encoders only: a
     DiT opened through `CheckpointSource` with such a companion still loads unscaled.
   - A per-channel `weight_scale` (`RedHatAI/Qwen3-8B-FP8-dynamic`) is refused by the fold itself.
+- **Qwen3-8B's massive activation is written by layer 6's MLP, and quantizing those three projections moves it.** Row 0
+  of every prompt (the `<|im_start|>` token) has an RMS of about 355 where every other row has 1 to 5, so a flat error
+  over the real rows is the error of row 0. An all-FP8 build (`nvidia/Qwen3-8B-FP8`) puts row 0 at 1.6e-2 to 1.8e-2 from
+  diffusers bf16 at taps 9 / 18 / 27; the same build with `model.layers.6.mlp.{gate,up,down}_proj` in bf16 puts it at
+  1.2e-3 to 3.3e-3 and leaves the other rows where they were (3.1e-2 / 4.7e-2 / 4.6e-2 on the prompt's own rows).
+  Comfy's `qwen_3_8b_fp4mixed` keeps exactly those three projections in BF16, which is why its row 0 is 2e-3 to 3e-3
+  while its other rows are 5.5e-2 to 1.2e-1 (173 NVFP4 projections). The tell in a ModelOpt file is the largest
+  `input_scale`: 15.07 on `model.layers.6.mlp.down_proj`. Read a text encoder's error per row, never flat.
 - **W8A8 real-checkpoint activations are 3–5× uglier than synthetic** (relL2 3–5.5e-3 synthetic →
   1.35–2.52e-2 real). **Local per-layer relL2 improvement does NOT predict e2e SSIM** — SmoothQuant
   dropped aggregate local relL2 29% yet **regressed** SSIM 0.9210→0.9144. Error terms add in
