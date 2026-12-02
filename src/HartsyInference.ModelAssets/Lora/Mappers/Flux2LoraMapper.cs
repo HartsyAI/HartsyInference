@@ -245,7 +245,8 @@ public static class Flux2LoraMapper
             {
                 "attn_qkv" => image
                     ? new Resolved([$"{block}.attn.to_q.weight", $"{block}.attn.to_k.weight", $"{block}.attn.to_v.weight"], Cut.Qkv)
-                    : new Resolved([$"{block}.attn.add_q_proj.weight", $"{block}.attn.add_k_proj.weight", $"{block}.attn.add_v_proj.weight"], Cut.Qkv),
+                    : new Resolved(
+                        [$"{block}.attn.add_q_proj.weight", $"{block}.attn.add_k_proj.weight", $"{block}.attn.add_v_proj.weight"], Cut.Qkv),
                 "attn_proj" => new Resolved([image ? $"{block}.attn.to_out.0.weight" : $"{block}.attn.to_add_out.weight"], Cut.None),
                 "mlp_0" => SwiGlu(image ? $"{block}.ff" : $"{block}.ff_context"),
                 _ => new Resolved([image ? $"{block}.ff.linear_out.weight" : $"{block}.ff_context.linear_out.weight"], Cut.None),
@@ -268,8 +269,8 @@ public static class Flux2LoraMapper
         $"{attention}.linear_in_gate.weight", $"{attention}.linear_in_up.weight",
     ], Cut.SingleFused);
 
-    /// <summary>Whether a BFL block module's [out, in] has FLUX.2's ratio-3 shape: <c>mlp.0</c> 6Â·H wide out, <c>mlp.2</c> 3Â·H in,
-    /// <c>linear1</c> 9Â·H out and <c>linear2</c> 4Â·H in.</summary>
+    /// <summary>Whether a BFL block module's [out, in] has FLUX.2's ratio-3 shape: <c>mlp.0</c> 6·H wide out, <c>mlp.2</c> 3·H in,
+    /// <c>linear1</c> 9·H out and <c>linear2</c> 4·H in.</summary>
     private static bool HasFlux2Shape(string body, long outFeatures, long inFeatures)
     {
         if (body.EndsWith("_mlp_0", StringComparison.Ordinal))
