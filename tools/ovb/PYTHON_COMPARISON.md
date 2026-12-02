@@ -105,7 +105,7 @@ torch).
 | Token ids, cond and uncond | equal | equal |
 | dit lane final latent vs diffusers bf16 (relRMS) | ≤ 0.10 | 0.022 / 0.033 / 0.035; 0.063 (diffusers' own bf16 is 0.022–0.035 from fp32) |
 | pad lane final latent | ≤ 0.10 | 0.022 / 0.041 / 0.058; 0.042 |
-| engine lane final latent (`TheEngineLaneReachesThePadLane`, skipped until the padding fix) | ≤ 0.10 | 0.25 / 0.55 / 0.66; 0.44: fails today |
+| engine lane final latent (`TheEngineLaneReachesThePadLane`, skipped: not met) | ≤ 0.10 | 0.038 / 0.118 / 0.170; 0.131 with the padding rows at their own index (0.25 / 0.55 / 0.66; 0.44 with all of them at position 1) |
 | decode lane PSNR vs diffusers' image | ≥ 45 dB | 61.4 / 53.7 / 50.2; 58.9 |
 
 The C# test computes the latent distance in its own layout: un-normalized with the engine's stats, then unpacked. The scorer
@@ -195,20 +195,35 @@ To check a change to the text encoder:
 1. Rebuild the test project.
 2. Repeat step 3 against the existing reference dumps (`$ROOT/bf16`, and `$ROOT/img65350` for the second image). No Python
    rerun is needed: the reference does not depend on the engine.
-3. Remove the skip from `TheEngineLaneReachesThePadLane` and run it.
+3. Remove the skip from `TheEngineLaneReachesThePadLane` locally and run it. It is skipped because it is not met (below).
 4. Score with `--gate-lanes engine,pad,dit`.
 
-A change that makes the padding rows match diffusers' moves the `engine` lane onto the `pad` lane. The 3060 values at this
-commit, for COCO `000000032887`:
+A change that makes the padding rows match diffusers' moves the `engine` lane toward the `pad` lane. The 3060 values for COCO
+`000000032887`, with every padding row at rotary position 1 (before the padding fix) and with each at its own index:
 
-| Metric | `engine` | `pad` | `dit` |
-|---|---|---|---|
-| Prompt features, padding rows (segment cond), relRMS vs diffusers bf16 | 0.95 | 0 (diffusers' rows) | 0 (diffusers' rows) |
-| Prompt features, padding rows, relRMS vs fp32 | 0.95 | 0.16 (diffusers' bf16 floor) | 0.16 (diffusers' bf16 floor) |
-| Step-0 velocity, relRMS vs fp32 (segment / depth / normal) | 0.48 / 0.55 / 0.54 | 7.2e-3 / 1.1e-2 / 1.5e-2 | 1.5e-3 / 1.9e-3 / 2.3e-3 |
-| Final latent, relRMS vs fp32 | 0.25 / 0.55 / 0.66 | 1.5e-2 / 3.4e-2 / 5.2e-2 | 3.2e-3 / 4.7e-3 / 6.7e-3 |
-| Person IoU vs diffusers bf16 / vs fp32 | 0.946 / 0.946 | 0.998 / 0.998 | 0.997 / 1.000 |
-| Depth MAE vs diffusers bf16 / vs fp32 | 0.085 / 0.085 | 0.0023 / 0.0019 | 0.0014 / 0.0003 |
-| Normals, mean angle vs diffusers bf16 / vs fp32 | 22.0° / 21.9° | 2.2° / 1.8° | 1.6° / 0.34° |
+| Metric | `engine`, position 1 | `engine`, own index | `pad` | `dit` |
+|---|---|---|---|---|
+| Prompt features, padding rows (segment cond), relRMS vs diffusers bf16 | 0.95 | 0.42 | 0 (diffusers' rows) | 0 (diffusers' rows) |
+| Prompt features, padding rows, relRMS vs fp32 | 0.95 | 0.40 | 0.16 (diffusers' bf16 floor) | 0.16 (diffusers' bf16 floor) |
+| Step-0 velocity, relRMS vs fp32 (segment / depth / normal) | 0.48 / 0.55 / 0.54 | 0.031 / 0.044 / 0.065 | 7.2e-3 / 1.1e-2 / 1.5e-2 | 1.5e-3 / 1.9e-3 / 2.3e-3 |
+| Final latent, relRMS vs fp32 | 0.25 / 0.55 / 0.66 | 0.034 / 0.119 / 0.170 | 1.5e-2 / 3.4e-2 / 5.2e-2 | 3.2e-3 / 4.7e-3 / 6.7e-3 |
+| Person IoU vs diffusers bf16 / vs fp32 | 0.946 / 0.946 | 0.994 / 0.994 | 0.998 / 0.998 | 0.997 / 1.000 |
+| Depth MAE vs diffusers bf16 / vs fp32 | 0.085 / 0.085 | 0.0056 / 0.0058 | 0.0023 / 0.0019 | 0.0014 / 0.0003 |
+| Normals, mean angle vs diffusers bf16 / vs fp32 | 22.0° / 21.9° | 6.6° / 6.6° | 2.2° / 1.8° | 1.6° / 0.34° |
 
 For scale, diffusers' own bf16 against fp32 gives person IoU 0.997, depth MAE 0.0014 and normals 1.5°.
+
+The `engine` lane does not reach the `pad` lane, for two reasons that both sit in the padding rows (the DiT reads them, and
+they amplify small encoder differences):
+
+- **The engine's encoder file is fp8-mixed.** Per row it is about 4x diffusers' bf16 error against fp32 on every row; on the
+  padding rows that is 0.24–0.40. With diffusers' own bf16 encoder weights (the two `text_encoder` shards merged into one
+  file under another `OVB_PARITY_MODELS_ROOT`) the same engine gives padding rows 0.02–0.04 from fp32, final latents
+  0.032 / 0.081 / 0.120 from the bf16 dump, person IoU 0.995, depth MAE 0.0030 and normals 4.9°.
+- **The bf16 dump's own padding rows are 0.04–0.16 from fp32.** diffusers' bf16 DiT given the fp32 text features
+  (`--inputs-from` a copy of the dump whose `cond` and `uncond` are `text_fp32.safetensors`) lands 0.034 / 0.080 / 0.123 from
+  the bf16 dump. Against that fp32-text dump the engine is 0.041 / 0.118 / 0.169 with the fp8-mixed file and
+  0.030 / 0.057 / 0.089 with the bf16 weights.
+
+So a bound of 0.10 against the bf16 dump is not a test of the engine's text path on its own: the normal task misses it with
+exact text features.

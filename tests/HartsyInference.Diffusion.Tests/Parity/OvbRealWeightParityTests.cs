@@ -227,9 +227,10 @@ public sealed class OvbRealWeightParityTests(ITestOutputHelper output)
     }
 
     /// <summary>The engine lane against the pad-lane bound, from the files the GPU fact wrote.</summary>
-    /// <remarks>Skipped because it is not met. With the padding rows at their reference positions the engine lane measures
-    /// 0.038 / 0.118 / 0.170 (000000032887 segment / depth / normal) and 0.131 (000000065350): three of four above 0.10. What
-    /// is left sits in the padding rows too, which the DiT reads and which amplify small encoder differences:
+    /// <remarks>Skipped because it is not met. With the padding rows at their reference positions the scorer measures the
+    /// engine lane at 0.038 / 0.118 / 0.170 (000000032887 segment / depth / normal) and 0.131 (000000065350), three of four
+    /// above 0.10; this fact reads 0.037, then 0.117 on depth and 0.130 on 000000065350, and stops at the first miss. What is
+    /// left sits in the padding rows too, which the DiT reads and which amplify small encoder differences:
     /// <list type="bullet">
     /// <item>The shipped Qwen3-4B file is fp8-mixed. With diffusers' own bf16 encoder weights the same engine measures
     /// 0.032 / 0.081 / 0.120.</item>
