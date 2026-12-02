@@ -69,7 +69,7 @@ public sealed class OvbTextEncoderTapTests(ITestOutputHelper output)
             foreach ((string name, string text) in new[] { ("cond", prompt), ("uncond", "") })
             {
                 (int[] ids, int realLength) = tokenizer.EncodeChatWithLength(text);
-                TextEncoderPadding? padding = realLength < ids.Length ? TextEncoderPadding.Transformers(realLength) : null;
+                TextEncoderPadding? padding = realLength < ids.Length ? TextEncoderPadding.SequentialPositions(realLength) : null;
                 using Tensor features = encoder.EncodeMultiLayer(backend, [ids], layers, interleavedLayout: false, padding);
                 Tensor host = new(features.Shape, DType.F32);
                 features.AsReadOnlySpan<float>().CopyTo(host.AsSpan<float>());
