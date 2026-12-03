@@ -5,7 +5,7 @@ namespace HartsyInference.LLM.Models.Ergo;
 
 /// <summary>What an Ergo checkpoint's tensors map to: key-level coverage, plus the shape and dtype checks the layout adds on top.</summary>
 /// <param name="Keys">Mapped keys, the MXFP4 scale companions, unmapped keys and missing parameters. No key is intentionally ignored: both released layouts carry exactly the keys the model reads.</param>
-/// <param name="ShapeMismatches">Tensors whose shape differs from the config's.</param>
+/// <param name="ShapeMismatches">Tensors whose shape, or whose byte count for that shape and dtype, differs from the config's.</param>
 /// <param name="DtypeMismatches">Tensors whose storage dtype differs from the layout's.</param>
 public sealed record ErgoWeightCoverage(CheckpointKeyCoverage Keys, IReadOnlyList<string> ShapeMismatches, IReadOnlyList<string> DtypeMismatches)
 {

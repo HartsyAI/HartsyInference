@@ -176,4 +176,17 @@ public sealed class ErgoWeightMapTests
 
         Assert.Equal(sha256, actual);
     }
+
+    [Fact]
+    public void ATensorWhoseByteCountDisagreesWithItsShapeAndDtype_IsReported()
+    {
+        List<CheckpointTensorInfo> tensors = Tensors("mxfp4");
+        int at = tensors.FindIndex(static t => t.Name == "layers.1.attention.wqkv.weight");
+        tensors[at] = tensors[at] with { Bytes = tensors[at].Bytes - 2 };
+
+        ErgoWeightCoverage coverage = ErgoWeightMap.Check(Config("mxfp4"), tensors);
+
+        Assert.Contains(coverage.ShapeMismatches, static m => m.Contains("layers.1.attention.wqkv.weight", StringComparison.Ordinal) && m.Contains("bytes", StringComparison.Ordinal));
+        Assert.Throws<InvalidDataException>(coverage.RequireComplete);
+    }
 }

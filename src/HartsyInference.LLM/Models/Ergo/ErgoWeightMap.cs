@@ -45,12 +45,16 @@ public static class ErgoWeightMap
                 shapes.Add(string.Create(CultureInfo.InvariantCulture, $"{tensor.Name} is [{string.Join(", ", tensor.Shape)}], expected [{string.Join(", ", want.Shape)}]"));
             if (!string.Equals(tensor.DType, want.DType, StringComparison.Ordinal))
                 dtypes.Add($"{tensor.Name} is {tensor.DType}, expected {want.DType}");
+            else if (DTypeBytes(want.DType) is long width && tensor.Bytes != want.Shape.Aggregate(width, static (a, d) => a * d))
+                shapes.Add(string.Create(CultureInfo.InvariantCulture, $"{tensor.Name} holds {tensor.Bytes} bytes, expected {want.Shape.Aggregate(width, static (a, d) => a * d)} for [{string.Join(", ", want.Shape)}] {want.DType}"));
         }
         List<string> missing = [.. expected.Keys.Where(k => !seen.Contains(k)).Order(StringComparer.Ordinal)];
         unmapped.Sort(StringComparer.Ordinal);
         CheckpointKeyCoverage keys = new("Ergo", mapped, scales, 0, unmapped, missing);
         return new ErgoWeightCoverage(keys, shapes, dtypes);
     }
+
+    private static long? DTypeBytes(string dtype) => dtype switch { "F32" => 4, "BF16" => 2, "U8" => 1, _ => null };
 
     private static Dictionary<string, Expected> Build(ErgoHfConfig c)
     {
