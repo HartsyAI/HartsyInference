@@ -1434,6 +1434,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             // A checkpoint that stores q|k|v as one tensor (Ergo's wqkv) is used as the fused weight as it is; q, k and v become row views of it,
             // so nothing is split and re-fused (a host copy of the whole projection per layer) and no byte is held twice.
             bool fusedCheckpoint = hasOwnKv && w.TryGetValue($"{prefix}.self_attn.qkv_proj.weight", out _);
+            if (fusedCheckpoint && w.ContainsKey($"{prefix}.self_attn.q_proj.weight"))
+                throw new InvalidDataException($"{prefix} has both a fused qkv_proj and a separate q_proj; which one is the weight is ambiguous.");
             if (fusedCheckpoint)
             {
                 if (_cfg.AttentionBias) throw new NotSupportedException("A fused qkv_proj checkpoint with attention biases is not supported; the biases would have to be fused with it.");

@@ -211,4 +211,46 @@ public sealed class GenericTransformerPackedExpertsTests
         Assert.Throws<InvalidOperationException>(() => m.Transformer.LoadPackedExperts(0, []));
         Assert.Throws<ArgumentOutOfRangeException>(() => m.Transformer.LoadPackedExperts(9, []));
     }
+
+    [Fact]
+    public void AFusedAndASplitQkvTogether_AreRefusedAsAmbiguous()
+    {
+        TransformerConfig cfg = Config() with { NumLayers = 1 };
+        Dictionary<string, Tensor> w = new(StringComparer.Ordinal)
+        {
+            ["model.embed_tokens.weight"] = T(new float[Vocab * Hidden], Vocab, Hidden),
+            ["model.norm.weight"] = T(new float[Hidden], Hidden),
+            ["model.layers.0.input_layernorm.weight"] = T(new float[Hidden], Hidden),
+            ["model.layers.0.post_attention_layernorm.weight"] = T(new float[Hidden], Hidden),
+            ["model.layers.0.self_attn.qkv_proj.weight"] = T(new float[(Heads + 2 * KvHeads) * HeadDim * Hidden], (Heads + 2 * KvHeads) * HeadDim, Hidden),
+            ["model.layers.0.self_attn.q_proj.weight"] = T(new float[Heads * HeadDim * Hidden], Heads * HeadDim, Hidden),
+        };
+        using GenericTransformer t = new(cfg);
+
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() => t.LoadWeights(w, "model", "lm_head.weight"));
+
+        Assert.Contains("ambiguous", ex.Message, StringComparison.Ordinal);
+        foreach (Tensor x in w.Values) x.Dispose();
+    }
+
+    [Fact]
+    public void APackedProjectionWithoutItsScale_IsRefusedAtLoad()
+    {
+        Random rng = new(3);
+        MoeConfig moe = Config().Moe! with { ExpertOutputNorm = ExpertOutputNorm.None };
+        MoeFeedForward block = new(moe, Hidden, lowVram: false);
+        PackedMxfp4Projection up = PackedMoeTests.Pack(rng, ExpertInter, Hidden, out _);
+        PackedMxfp4Projection down = PackedMoeTests.Pack(rng, Hidden, ExpertInter, out _);
+        PackedMxfp4Projection bare = up with { Recipe = up.Recipe with { Scale = null } };
+        Dictionary<string, Tensor> w = new(StringComparer.Ordinal)
+        {
+            ["L.mlp.gate.weight"] = T(new float[Experts * Hidden], Experts, Hidden),
+        };
+        block.LoadWeights(w, "L");
+
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(() =>
+            block.LoadPackedExperts(Enumerable.Range(0, Experts).Select(_ => new PackedMxfp4Expert(null, bare, down)).ToList()));
+
+        Assert.Contains("scale", ex.Message, StringComparison.Ordinal);
+    }
 }

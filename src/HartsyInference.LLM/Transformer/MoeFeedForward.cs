@@ -313,6 +313,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             throw new InvalidDataException($"{name} must be MXFP4, got {p.Recipe.Encoding}.");
         if (p.Recipe.LogicalRows != rows || p.Recipe.LogicalCols != cols)
             throw new InvalidDataException($"{name} must be {rows}x{cols}, got {p.Recipe.LogicalRows}x{p.Recipe.LogicalCols}.");
+        if (p.Recipe.Scale is null)
+            throw new InvalidDataException($"{name} has no scale tensor; a packed projection is its bytes and its scales.");
     }
 
     /// <summary>Refuses option combinations the host router cannot reproduce.</summary>
@@ -360,7 +362,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// room drops routed experts rather than the router.</summary>
     public IEnumerable<Tensor> EnumerateWeights() => EnumerateDenseWeights().Concat(EnumerateExpertWeights());
 
-    /// <summary>The routed experts' projections, three per expert in expert order.</summary>
+    /// <summary>The routed experts' tensors in expert order: three projections per expert, and for packed experts each projection's scale tensor beside its bytes.</summary>
     public IEnumerable<Tensor> EnumerateExpertWeights()
     {
         if (_packed is null)
