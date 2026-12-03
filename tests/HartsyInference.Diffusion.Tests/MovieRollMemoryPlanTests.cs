@@ -116,20 +116,24 @@ public sealed class MovieRollMemoryPlanTests
     }
 
     [Fact]
-    public void AutoNarrowsTheCacheOnlyWhenTheF32PlanWouldKeepFewerThanTwoThirdsOfTheBlocksResident()
+    public void AutoNarrowsTheCacheOnlyToFitWhenTheF32HeadroomAloneDoesNotFitTheCard()
     {
         long card24 = 22_942 * Mb;   // the 24,082 MB card with the live SwarmUI's 1,140 MB on it, before the shared weights are placed
-        Assert.Equal(DType.F16, Choose(81, 864, 480, card24));
+        // 81 frames at 864x480: F32 headroom 21,350 MiB against 22,504 MiB free after shared: 1,154 MiB spendable, nothing resident, every block streamed: F32 (measured faster than F16).
+        Assert.Equal(DType.F32, Choose(81, 864, 480, card24));
+        // The same card with 1.5 GB more taken (ComfyUI idle, a second Swarm model): 346 MiB short of the headroom alone: F16, to fit.
+        Assert.Equal(DType.F16, Choose(81, 864, 480, card24 - 1_500 * Mb));
         // 81 frames at 480x272 needs 7,423 MiB beside the DiT: the F32 plan keeps 49 of 54 blocks resident here, so the cache stays F32 (F16 widens on every read and ran slower).
         Assert.Equal(DType.F32, Choose(81, 480, 272, card24));
-        // A card that holds the whole DiT beside the F32 headroom (the 864x480 clip needs 15,558 MB plus 21,350 MiB) keeps F32.
+        // A card that holds the whole DiT beside the F32 headroom (the 864x480 clip needs 15,558 MB plus 21,350 MiB) keeps F32, and so does any card the headroom fits.
         Assert.Equal(DType.F32, Choose(81, 864, 480, 48_000 * Mb));
         // A backend that reports no device memory (the CPU backend) keeps F32.
         Assert.Equal(DType.F32, Choose(81, 864, 480, 0));
         // The knob forces either way, whatever the card.
         Assert.Equal(DType.F32, Choose(81, 864, 480, card24, "f32"));
         Assert.Equal(DType.F16, Choose(17, 480, 272, 70_000 * Mb, "F16"));
-        Assert.Equal(DType.F16, Choose(81, 864, 480, card24, "auto"));
+        Assert.Equal(DType.F32, Choose(81, 864, 480, card24, "auto"));
+        Assert.Equal(DType.F16, Choose(81, 864, 480, card24, "f16"));
     }
 
     [Fact]
@@ -139,26 +143,28 @@ public sealed class MovieRollMemoryPlanTests
         long block = 288 * Mb;
         // 81 frames at 480x272: headroom 7,423 MiB; the F32 plan kept 46 of 54 blocks resident: stays F32 (46 x 3 = 138 >= 54 x 2 = 108).
         Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 480, 272), 22_081 * Mb, block, 54));
-        // 81 frames at 864x480 (prefix 0 with F32) and 49 frames at 864x480 (about 1 resident): F16.
-        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), 22_516 * Mb, block, 54));
-        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(49, 864, 480), 22_516 * Mb, block, 54));
+        // 81 frames at 864x480 (prefix 0 with F32, ran in 354.4 s against F16's 384.1 s) at the measured free after shared of 22,074 MB: 724 MiB spendable: F32. 49 frames: F32.
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), 22_074 * Mb, block, 54));
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), 22_516 * Mb, block, 54));
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(49, 864, 480), 22_516 * Mb, block, 54));
+        // A busy card (the idle Swarm plus 1 GB more): the F32 headroom alone does not fit, so F16.
+        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), 21_000 * Mb, block, 54));
         // 17 and 33 frames at 480x272: under the flat margin, F32 on this card and on a 12 GB card with 9,000 MB free.
         Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(17, 480, 272), 22_081 * Mb, block, 54));
         Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(33, 480, 272), 9_000 * Mb, block, 54));
-        // 81 frames at 480x272 on that 12 GB card: 1,577 MiB left beside the headroom, nothing resident: F16.
-        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 480, 272), 9_000 * Mb, block, 54));
+        // 81 frames at 480x272 on that 12 GB card: 1,577 MiB left beside the 7,423 MiB headroom: F32, every block streamed. At 864x480 the same card has no room for the headroom: F16.
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 480, 272), 9_000 * Mb, block, 54));
+        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), 9_000 * Mb, block, 54));
         // The 24 GB plan of the default clip is unchanged: F16 headroom 14,718 MiB, 23 of 54 resident (asserted in TheDefaultClipsF16Cache... below).
         Assert.Equal(14_718, PlanFor(81, 864, 480, DType.F16).HeadroomBytes / Mb);
     }
 
     [Fact]
-    public void TheTwoThirdsLineIsExactlyThirtySixResidentBlocks()
+    public void TheLineIsWhereTheF32HeadroomAloneStopsFitting()
     {
-        MovieRollMemoryPlan.Estimate f32 = PlanFor(81, 480, 272);
-        long window = 4 * BlockBytes;
-        long at36 = f32.HeadroomBytes + window + 36 * BlockBytes;
-        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, f32, at36, BlockBytes, 54));
-        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, f32, at36 - 1, BlockBytes, 54));
+        MovieRollMemoryPlan.Estimate f32 = PlanFor(81, 864, 480);
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, f32, f32.HeadroomBytes, BlockBytes, 54));
+        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, f32, f32.HeadroomBytes - 1, BlockBytes, 54));
         // Everything resident beside the headroom is F32 whatever the line.
         Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, f32, f32.HeadroomBytes + 54 * BlockBytes, BlockBytes, 54));
     }
@@ -166,10 +172,9 @@ public sealed class MovieRollMemoryPlanTests
     [Fact]
     public void TheAutoChoiceReadsFreeMemoryAsTheScopeDoesAndDoesNotDependOnWhatThePoolHolds()
     {
-        // The 864x480 clip's F32 headroom is 21,350 MiB: the F32 plan keeps 36 of 54 blocks resident (the two-thirds line) with the streaming window beside them
-        // on a card with OtherBytes + SharedBytes + headroom + window + 36 blocks free.
+        // The 864x480 clip's F32 headroom is 21,350 MiB: it fits on a card with OtherBytes + SharedBytes + the headroom free, the line between F32 and F16.
         long f32Headroom = PlanFor(81, 864, 480).HeadroomBytes;
-        long enough = OtherBytes + SharedBytes + f32Headroom + StreamingWindowBytes() + 36 * BlockBytes;
+        long enough = OtherBytes + SharedBytes + f32Headroom;
         foreach (long pool in new[] { 0L, 2048 * Mb, 5120 * Mb })
         {
             // Exactly enough: F32 whatever earlier generations left in the allocator pool (an untrimmed read would see the pool as used and flip to F16).
