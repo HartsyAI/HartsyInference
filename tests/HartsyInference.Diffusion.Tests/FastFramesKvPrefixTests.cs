@@ -62,11 +62,27 @@ public sealed class FastFramesKvPrefixTests
         KvPrefix prefix = rewrite.Append(backend, Slot(3, 8, 5f), Slot(3, 8, -5f));
 
         Assert.Equal(6, prefix.Tokens);
+        // The next frame's pass reads one frame more.
+        Assert.Equal(9, prefix.NextTokens);
         Assert.Equal(new TensorShape([12L, 8]), prefix.Keys.Shape);
         Assert.Equal(5f, prefix.Keys.AsSpan<float>()[24]);
         Assert.Equal(-1f, prefix.Values.AsSpan<float>()[0]);
         Assert.True(cache.Has(1, 1));
         Assert.False(cache.Has(0, 1));
+    }
+
+    [Fact]
+    public void TheLastFrameNamesNoNextPrefix()
+    {
+        using CpuBackend backend = new();
+        using FrameKvCache cache = new(backend, layers: 1, maxFrames: 2);
+        cache.Set(0, 0, Slot(3, 8, 1f), Slot(3, 8, -1f));
+        IKvPrefixRewrite rewrite = Assert.IsAssignableFrom<IKvPrefixRewrite>(cache.RewriteFor(0, 1));
+
+        KvPrefix prefix = rewrite.Append(backend, Slot(3, 8, 5f), Slot(3, 8, -5f));
+
+        Assert.Equal(6, prefix.Tokens);
+        Assert.Equal(0, prefix.NextTokens);
     }
 
     [Fact]
@@ -197,6 +213,25 @@ public sealed class FastFramesKvPrefixPlanTests
         // About 6.5 GiB, against the 11.6 GiB of an F32 cache.
         Assert.InRange(FastFramesPipeline.KvNeedBytes(30, 21, 1560, 1536, DType.F16, DType.F32) / Mb, 6685, 6695);
         Assert.InRange(FastFramesPipeline.KvNeedBytes(30, 21, 1560, 1536, DType.F32) / Mb, 11895, 11905);
+    }
+
+    /// <summary>The text K/V cache's gate. S on a 24 GB card at 81 frames: every block resident, 6.5 GiB of frame cache still to be written and
+    /// 189 MB of F32 text K/V (30 blocks, 512 tokens, 1536 wide) fit. L on 24 GB streams, so the cache stays off and the placement is as before.
+    /// Too little free VRAM keeps it off; a backend that reports no VRAM (the CPU) keeps it.</summary>
+    [Fact]
+    public void TheTextKvCacheOpensOnlyWhenEveryBlockIsResidentAndItFits()
+    {
+        long sKv = FastFramesPipeline.KvNeedBytes(30, 21, 1560, 1536, DType.F16, DType.F32);
+        long sText = 30L * 2 * 512 * 1536 * 4;
+        Assert.True(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: 14_000 * Mb, totalBytes: 24_564 * Mb, sKv, sText));
+        Assert.False(FastFramesPipeline.TextKvCacheFits(streamed: true, freeBytes: 14_000 * Mb, totalBytes: 24_564 * Mb, sKv, sText));
+        long lText = 40L * 2 * 512 * 5120 * 2;
+        Assert.False(FastFramesPipeline.TextKvCacheFits(streamed: true, freeBytes: 6_000 * Mb, totalBytes: 24_564 * Mb,
+            FastFramesPipeline.KvNeedBytes(1, 21, 1560, 5120, DType.F16), lText));
+        long exact = sKv + FastFramesPipeline.DefaultStreamingHeadroomBytes + sText;
+        Assert.True(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: exact, totalBytes: 24_564 * Mb, sKv, sText));
+        Assert.False(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: exact - 1, totalBytes: 24_564 * Mb, sKv, sText));
+        Assert.True(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: 0, totalBytes: 0, sKv, sText));
     }
 
     [Fact]

@@ -1370,6 +1370,15 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   finalize for a length falls back to that length's own heuristic. Measure before guessing: per-phase plan counters
   (`CudaBackend.CudnnConvPlanStats`) found it, while GPU clocks (P2 throughout), the per-job pool trim and cuBLASLt
   planning (0.3 ms) were ruled out by samples and counters.
+- **A growing attention prefix paid a new cuDNN SDPA plan per length, about 40 ms on the first step of every FastFrames
+  frame (3060 and 4090).** The opposite split from the conv case above: the heuristic query is about 1 ms and the
+  finalize, a runtime compile of the fused kernel, is the 40 ms, so reusing the engine choice saves nothing. On cuDNN 9.21
+  SM 8.6 no SDPA engine takes `IS_DYNAMIC_SHAPE_ENABLED`, and one plan at the longest prefix with a key bias would compute
+  every padded key (more than the builds cost). The frame cache now names the next frame's prefix length
+  (`KvPrefix.NextTokens`) and the layer asks `IBackend.PrepareAttention` for it once; CUDA finalizes that plan on a
+  worker thread with a second cuDNN handle, and the next frame executes it on the compute handle. Same graph, heuristic
+  and engine config, so the same bytes. Measure with `HartsyInference.GpuBenchmarks prefix-attention` (`--ahead 150`
+  against no flag: first-call minus steady, per length).
 - **A 2-5 s idle gap made host-bound synthesis 20-35 ms slower while the GPU stayed in P2 at full clock.** Kokoro's
   plan heuristics, NSF DSP and kernel launches run on the host, and the `schedutil` governor plus C6 had clocked the
   cores down during the gap (the CPU-only heuristic time rose from 61 to 73 ms per sentence with it). Sample host

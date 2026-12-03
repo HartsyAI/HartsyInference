@@ -301,12 +301,13 @@ public sealed class FrameKvCache : IDisposable
     }
 
     /// <summary>The prefix the attention of layer <paramref name="layer"/> reads for frame <paramref name="frame"/>: the buffers and
-    /// rows 0 through the frame's last.</summary>
+    /// rows 0 through the frame's last. The next frame's pass reads one frame more, which the attention may have its backend prepare.</summary>
     private KvPrefix Prefix(int layer, int frame)
     {
         LayerRows rows = Rows(layer);
         RequireWritten(layer, rows, frame);
-        return new KvPrefix(rows.Keys!, rows.Values!, checked((frame + 1) * _tokens));
+        int next = frame + 1 < MaxFrames ? checked((frame + 2) * _tokens) : 0;
+        return new KvPrefix(rows.Keys!, rows.Values!, checked((frame + 1) * _tokens), next);
     }
 
     /// <summary>One layer's buffers of a resident cache, its written slots, its last pair as written and a slot copy handed to a reader.</summary>
