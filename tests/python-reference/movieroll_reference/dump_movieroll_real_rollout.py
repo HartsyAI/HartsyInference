@@ -76,7 +76,11 @@ def main():
                              "recording as the F32 run does: the precision floor of the rollout (latents bf16 against latents F32, same seed)")
     parser.add_argument("--speed", action="store_true",
                         help="timing run as MovieRoll ships it on one card: the whole DiT resident in bf16, TF32 on, bf16 autocast, nothing recorded; "
-                             "needs a card that holds 16.6 GB of weights plus activations. Writes only rollout.json")
+                             "needs a card that holds 16.6 GB of weights plus activations. Writes rollout.json and latents.safetensors")
+    parser.add_argument("--text-features", default=None,
+                        help="safetensors with the engine's real text features (`qwen` [1, tokens, 3584] and, when the prompt has quoted glyph text, `byt5` [1, tokens, 1472]), "
+                             "written by `--set diagnostics.movieRollDumpText=<file>`: used instead of the seeded stand-ins, so the rollout answers the prompt. "
+                             "Without `byt5`, the ByT5 input is 256 zero tokens with a zero mask (no glyph text). The text encoders are not run here")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -189,6 +193,20 @@ def main():
     byt5 = torch.randn(1, args.byt5_tokens, BYT5_DIM, generator=text_generator)
     qwen_mask = torch.ones(1, args.qwen_tokens, dtype=torch.int64)
     byt5_mask = torch.ones(1, args.byt5_tokens, dtype=torch.int64)
+    if args.text_features:
+        from safetensors.torch import load_file as load_text_features
+        features = load_text_features(args.text_features)
+        qwen = features["qwen"].to(torch.float32).contiguous()
+        args.qwen_tokens = qwen.shape[1]
+        qwen_mask = torch.ones(1, args.qwen_tokens, dtype=torch.int64)
+        if "byt5" in features:
+            byt5 = features["byt5"].to(torch.float32).contiguous()
+            byt5_mask = torch.ones(1, byt5.shape[1], dtype=torch.int64)
+        else:
+            byt5 = torch.zeros(1, 256, BYT5_DIM)
+            byt5_mask = torch.zeros(1, 256, dtype=torch.int64)
+        args.byt5_tokens = byt5.shape[1]
+        print(f"text features from {args.text_features}: qwen {tuple(qwen.shape)}, byt5 {tuple(byt5.shape)}, byt5 mask sum {int(byt5_mask.sum())}", flush=True)
 
     def encode_text_condition(_prompt):
         return (qwen.to(device), qwen_mask.to(device), None,
@@ -244,7 +262,10 @@ def main():
         with open(os.path.join(args.out, "rollout.json"), "w") as handle:
             json.dump({"mode": "speed", "frames": args.frames, "height": args.height, "width": args.width, "seed": args.seed, "wall_s": wall,
                        "peak_mib": torch.cuda.max_memory_allocated() // (1 << 20), "torch": torch.__version__, "upstream": "0b5f73e",
-                       "note": "bf16 resident DiT, TF32 on, bf16 autocast, SDPA (query-chunked, fa_shim) in place of FlashAttention-3, text features seeded, rollout only (no VAE)"}, handle, indent=1)
+                       "text_features": args.text_features or "seeded stand-ins",
+                       "note": "bf16 resident DiT, TF32 on, bf16 autocast, SDPA (query-chunked, fa_shim) in place of FlashAttention-3, rollout only (no VAE)"}, handle, indent=1)
+        # The clean latents, for decoding with the engine's VAE (the `MovieRollDecodeLatentsTests` fact): small, written after the timing.
+        save_file({"latents": latents}, os.path.join(args.out, "latents.safetensors"))
         print("speed rollout", wall, "s")
         return
     tensors = {"latents": latents, "qwen": qwen.contiguous(), "byt5": byt5.contiguous(), "qwen_mask": qwen_mask.to(torch.float32), "byt5_mask": byt5_mask.to(torch.float32)}
