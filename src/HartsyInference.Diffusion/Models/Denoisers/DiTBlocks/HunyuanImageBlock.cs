@@ -628,32 +628,39 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         }
     }
 
-    /// <summary>The F32 keys or values of a cache stored in F16 followed by <paramref name="tail"/>: each chunk is widened into a chunk-sized temporary and
-    /// scattered into its rows of the joined tensor, so the history is read once and never exists whole in F32 beside the join. The tail is released.</summary>
+    /// <summary>The F32 keys or values of a cache stored in F16 followed by <paramref name="tail"/>: each chunk is widened to F32 (<c>CastToF32</c>, one fast kernel) and the widened chunks and the tail
+    /// are joined with one <c>Concat</c>, the primitive the F32 path joins its history with. The widened chunks exist together for the call (one operand's history in F32, in turn K then V); a
+    /// scatter into a fresh output was tried first and was slow: <c>CopyStrided</c> into part of an output that has no device buffer yet uploads the output's host buffer (zeros) before the
+    /// first scatter, once per join, 54 layers x K and V x every pass (<c>CudaBackend.RunLayout</c>, <c>fresh: false</c>). The tail is released.</summary>
     private Tensor JoinNarrowedHistory(IBackend backend, IReadOnlyList<Tensor> chunks, Tensor tail, int totalTokens)
     {
-        Tensor joined = new(new TensorShape(1, totalTokens, _numHeads, _headDim), DType.F32);
+        List<Tensor> parts = new(chunks.Count + 1);
         try
         {
-            long offset = 0;
             foreach (Tensor chunk in chunks)
             {
-                using Tensor wide = new(chunk.Shape, DType.F32);
+                Tensor wide = new(chunk.Shape, DType.F32);
+                parts.Add(wide);
                 backend.CastToF32(wide, chunk);
-                StridedCopies.ScatterAxis(backend, joined, wide, 1, offset);
-                offset += chunk.Shape[1];
             }
-            StridedCopies.ScatterAxis(backend, joined, tail, 1, offset);
+            parts.Add(tail);
+            Tensor joined = new(new TensorShape(1, totalTokens, _numHeads, _headDim), DType.F32);
+            try
+            {
+                backend.Concat(joined, parts.ToArray(), 1);
+            }
+            catch
+            {
+                joined.Dispose();
+                throw;
+            }
             return joined;
-        }
-        catch
-        {
-            joined.Dispose();
-            throw;
         }
         finally
         {
-            tail.Dispose();
+            // The widened chunks and the tail (appended last, so also released here when the widening failed before it was appended).
+            foreach (Tensor part in parts) part.Dispose();
+            if (!parts.Contains(tail)) tail.Dispose();
         }
     }
 
