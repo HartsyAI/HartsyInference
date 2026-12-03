@@ -7,6 +7,19 @@ namespace HartsyInference.LLM.Models.Ergo;
 /// norm and a shared expert with its own output norm.</summary>
 public static class ErgoTransformerConfig
 {
+    /// <summary>The engine config for layers <paramref name="first"/> to <paramref name="first"/> + <paramref name="count"/> - 1 as a <paramref name="count"/>-layer stack (layer <paramref name="first"/> is its layer 0).</summary>
+    public static TransformerConfig ForLayers(ErgoHfConfig config, int first, int count)
+    {
+        TransformerConfig whole = From(config);
+        return whole with
+        {
+            NumLayers = count,
+            VocabSize = 4,
+            GlobalLayers = [.. whole.GlobalLayers!.Skip(first).Take(count)],
+            Moe = whole.Moe! with { FirstDenseLayers = Math.Max(0, config.NumDenseBlocks - first) },
+        };
+    }
+
     /// <summary>Builds the engine config for <paramref name="config"/>.</summary>
     public static TransformerConfig From(ErgoHfConfig config)
     {
