@@ -33,26 +33,10 @@ def dequant(packed, scales):
     return torch.where((nib & 8) != 0, -mag, mag)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", required=True)
-    ap.add_argument("--layer", type=int, default=1)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--tokens", type=int, default=5)
-    ap.add_argument("--seed", type=int, default=7)
-    args = ap.parse_args()
-    os.makedirs(args.out, exist_ok=True)
-    torch.set_grad_enabled(False)
-
-    with open(os.path.join(args.dir, "config.json")) as f:
-        cfg_json = json.load(f)
-    cfg = ErgoConfig.from_dict(dict(cfg_json))
-    cfg._attn_implementation = "eager"
-    L = args.layer
-    assert cfg.mlp_layer_types[L] == "sparse", "this script runs a MoE layer"
-    index = json.load(open(os.path.join(args.dir, "model.safetensors.index.json")))["weight_map"]
+def run_layer(cfg, directory, index, L, x, rotary, cache=None):
+    """One real decoder layer L on x [1, T, h] (float32). Returns (output, attention_out, selections or None)."""
     shard = index[f"layers.{L}.attention.wqkv.weight"]
-    t = safe_open(os.path.join(args.dir, shard), framework="pt")
+    t = safe_open(os.path.join(directory, shard), framework="pt")
     p = f"layers.{L}."
 
     def get(name):
@@ -62,6 +46,7 @@ def main():
         return get(name).to(torch.float32)
 
     h = cfg.hidden_size
+    T = x.shape[1]
     attn = ErgoAttention(cfg, L)
     attn.qkv_proj.weight.copy_(f32("attention.wqkv.weight"))
     attn.o_proj.weight.copy_(f32("attention.wo.weight"))
@@ -78,28 +63,15 @@ def main():
         g = ErgoResidualGate(cfg)
         g.weight.copy_(f32(native))
         gates[hf] = g
-    router = ErgoTopkRouter(cfg)
-    router.linear.weight.copy_(f32("feed_forward.gate_kernel").t())
-    router.e_score_correction_bias.copy_(f32("feed_forward.router_bias"))
-    shared = ErgoSharedExpert(cfg)
-    shared.up_proj.weight.copy_(f32("feed_forward.shared_up_proj").t())
-    shared.down_proj.weight.copy_(f32("feed_forward.shared_down_proj").t())
-    shared.norm.weight.copy_(f32("feed_forward.shared_expert_output_norm.scale"))
-    expert_norm = ErgoExpertNorm(cfg)
-    expert_norm.weight.copy_(f32("feed_forward.expert_output_norm.scale"))
-    up_all, up_scale = get("feed_forward.up_proj"), get("feed_forward.up_proj_scale")
-    down_all, down_scale = get("feed_forward.down_proj"), get("feed_forward.down_proj_scale")
-
-    gen = torch.Generator().manual_seed(args.seed)
-    T = args.tokens
-    x = (torch.randn(T, h, generator=gen) * 0.8).unsqueeze(0)
     position_ids = torch.arange(T).unsqueeze(0)
-    rotary = ErgoRotaryEmbedding(cfg)
     layer_type = cfg.layer_types[L]
     cos_sin = rotary(x, position_ids, layer_type) if layer_type in rotary.rope_type else None
-    mask = torch.full((T, T), float("-inf")).triu(1)[None, None]
+    window = cfg.sliding_window if layer_type == "sliding_attention" else None
+    mask = torch.full((T, T), float("-inf")).triu(1)
+    if window is not None:
+        mask = mask.masked_fill(torch.ones(T, T).tril(-window).bool(), float("-inf"))
+    mask = mask[None, None]
 
-    # the layer, as ErgoDecoderLayer.forward writes it (branch dtype float32)
     residual = x
     y = norms["input_layernorm"](x)
     y, _ = attn(y, cos_sin, mask)
@@ -108,31 +80,72 @@ def main():
 
     residual = x1
     z = norms["pre_feedforward_layernorm"](x1)
-    flat = z.reshape(-1, h)
-    _, weights, indices = router(flat)
-    out = torch.zeros_like(flat)
-    for tok in range(T):
-        for slot in range(indices.shape[1]):
-            e = int(indices[tok, slot])
-            up = dequant(up_all[e], up_scale[e])        # [moe, h]
-            down = dequant(down_all[e], down_scale[e])  # [h, moe]
-            act = torch.relu(flat[tok] @ up.t()) ** 2
-            row = act @ down.t()
-            row = expert_norm(row[None], torch.tensor([e]))[0]
-            out[tok] += weights[tok, slot] * row
-    out = out + shared(z).reshape(-1, h)
+    indices = None
+    if cfg.mlp_layer_types[L] == "dense":
+        up, down = f32("feed_forward.up.weight"), f32("feed_forward.down.weight")
+        out = (torch.relu(z @ up.t()) ** 2) @ down.t()
+    else:
+        router = ErgoTopkRouter(cfg)
+        router.linear.weight.copy_(f32("feed_forward.gate_kernel").t())
+        router.e_score_correction_bias.copy_(f32("feed_forward.router_bias"))
+        shared = ErgoSharedExpert(cfg)
+        shared.up_proj.weight.copy_(f32("feed_forward.shared_up_proj").t())
+        shared.down_proj.weight.copy_(f32("feed_forward.shared_down_proj").t())
+        shared.norm.weight.copy_(f32("feed_forward.shared_expert_output_norm.scale"))
+        expert_norm = ErgoExpertNorm(cfg)
+        expert_norm.weight.copy_(f32("feed_forward.expert_output_norm.scale"))
+        up_all, up_scale = get("feed_forward.up_proj"), get("feed_forward.up_proj_scale")
+        down_all, down_scale = get("feed_forward.down_proj"), get("feed_forward.down_proj_scale")
+        flat = z.reshape(-1, h)
+        _, weights, indices = router(flat)
+        routed = torch.zeros_like(flat)
+        for tok in range(T):
+            for slot in range(indices.shape[1]):
+                e = int(indices[tok, slot])
+                up = dequant(up_all[e], up_scale[e])        # [moe, h]
+                down = dequant(down_all[e], down_scale[e])  # [h, moe]
+                row = (torch.relu(flat[tok] @ up.t()) ** 2) @ down.t()
+                row = expert_norm(row[None], torch.tensor([e]))[0]
+                routed[tok] += weights[tok, slot] * row
+        out = (routed + shared(z).reshape(-1, h)).reshape(1, T, h)
     y = norms["post_feedforward_layernorm"](out.reshape(1, T, h).float())
     x2 = gates["feedforward"](y, residual)
+    return x2, x1, indices
 
+
+def load_config(directory):
+    with open(os.path.join(directory, "config.json")) as f:
+        cfg = ErgoConfig.from_dict(dict(json.load(f)))
+    cfg._attn_implementation = "eager"
+    return cfg
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", required=True)
+    ap.add_argument("--layer", type=int, default=1)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--tokens", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=7)
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    torch.set_grad_enabled(False)
+    cfg = load_config(args.dir)
+    index = json.load(open(os.path.join(args.dir, "model.safetensors.index.json")))["weight_map"]
+    gen = torch.Generator().manual_seed(args.seed)
+    T = args.tokens
+    x = (torch.randn(T, cfg.hidden_size, generator=gen) * 0.8).unsqueeze(0)
+    x2, x1, indices = run_layer(cfg, args.dir, index, args.layer, x, ErgoRotaryEmbedding(cfg))
     np.save(os.path.join(args.out, "input.npy"), x.squeeze(0).numpy())
     np.save(os.path.join(args.out, "attention_out.npy"), x1.squeeze(0).numpy())
     np.save(os.path.join(args.out, "layer_output.npy"), x2.squeeze(0).numpy())
-    np.save(os.path.join(args.out, "selections.npy"), np.sort(indices.numpy(), axis=-1))
+    if indices is not None:
+        np.save(os.path.join(args.out, "selections.npy"), np.sort(indices.numpy(), axis=-1))
     import transformers
     with open(os.path.join(args.out, "meta.json"), "w") as f:
-        json.dump({"layer": L, "tokens": T, "seed": args.seed, "transformers": transformers.__version__, "shard": shard,
-                   "selected_experts": sorted({int(i) for i in indices.flatten()})}, f, indent=1)
-    print("layer", L, "output max", float(x2.abs().max()), "experts used", len({int(i) for i in indices.flatten()}))
+        json.dump({"layer": args.layer, "tokens": T, "seed": args.seed, "transformers": transformers.__version__, "shard": index[f"layers.{args.layer}.attention.wqkv.weight"],
+                   "selected_experts": sorted({int(i) for i in indices.flatten()}) if indices is not None else []}, f, indent=1)
+    print("layer", args.layer, "output max", float(x2.abs().max()))
 
 
 if __name__ == "__main__":

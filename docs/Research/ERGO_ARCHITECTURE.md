@@ -135,11 +135,13 @@ Read at the pinned revisions (`Amazon-FMR/Ergo` @ `746d7568`, `Amazon-FMR/Ergo-b
 
 Result: the low nibble holds the even column; a scale byte `s` means `2^(s−127)` (bias 126 gives a relative error above 1); the packed stack is `[E, out, in/2]` with `out`-major rows and the scales are `[E, out, in/32]`; the BF16 repo holds the same matrices in-major (`up_proj` `[E, hidden, moe]`, `down_proj` `[E, moe, hidden]`). This is exactly the convention `Mxfp4LinearReference` reads, so the engine reads Amazon's bytes unchanged. The residual 0.1 to 0.5 % of nibbles are rounding ties between the two repos' quantizers.
 
-**One real layer** (`tools/ergo-reference/layer_stream.py`, `ErgoRealLayerTests`): layer 1 (a sliding-window MoE layer: 64 heads, 8 KV heads, head_dim 128, 256 experts, top-8) loaded from `model-00003-of-00065.safetensors` (9,711,093,768 bytes, SHA-256 matches the catalog) through the engine, against transformers' own `ErgoAttention`, norms, residual gates, router and shared expert loaded with the same weights and only the 29 routed experts that 5 random positions select dequantized (float32 throughout):
+**Real layers** (`tools/ergo-reference/layer_stream.py`, `ErgoRealLayerTests`): layers 0 (dense ReLU² FFN, width 32768; shard 2), 1 (sliding-window MoE: 64 heads, 8 KV heads, head_dim 128, 256 experts, top-8; shard 3, 9,711,093,768 bytes) and 3 (the first global NoPE layer; shard 5) loaded from the real MXFP4 checkpoint (SHA-256 of each shard matches the catalog) through the engine, against transformers' own `ErgoAttention`, norms, residual gates, router and shared expert loaded with the same weights and only the routed experts that 5 random positions select dequantized (float32 throughout):
 
-| backend | largest difference | against a largest value of | cosine |
-|---|---|---|---|
-| CPU (F32) | 1.5e-5 | 46.67 | 1.00000000 |
-| CUDA, RTX 3060, default GEMMs | 1.1e-2 | 46.67 | 0.99999997 |
+| layer | backend | largest difference | against a largest value of | cosine |
+|---|---|---|---|---|
+| 0 (dense) | CPU (F32) | 5.3e-5 | 50.18 | 1.00000000 |
+| 1 (sliding MoE) | CPU (F32) | 1.5e-5 | 46.67 | 1.00000000 |
+| 1 (sliding MoE) | CUDA, RTX 3060, default GEMMs | 1.1e-2 | 46.67 | 0.99999997 |
+| 3 (global NoPE MoE) | CPU (F32) | 1.5e-5 | 16.74 | 1.00000000 |
 
-This covers the real shapes and dtypes the tiny model cannot (BF16 matrices, the F32 router, 2^32-byte stacks viewed in place) for one layer. It does not cover the global NoPE layers (3, 7, …), the dense layer 0, the embedding and head, or any run across layers.
+This covers the real shapes and dtypes the tiny model cannot (BF16 matrices, the F32 router, 2^32-byte stacks viewed in place) for the three layer kinds. It does not cover the embedding and head, a run across several layers, or the other 60 layers (assumed to use the same writer).

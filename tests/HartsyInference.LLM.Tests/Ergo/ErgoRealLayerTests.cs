@@ -12,13 +12,13 @@ namespace HartsyInference.LLM.Tests.Ergo;
 /// Needs <c>HARTSY_ERGO_LAYER_SHARD</c> to name the shard file, with the checkpoint's <c>config.json</c> and <c>model.safetensors.index.json</c> beside it; skipped otherwise.</summary>
 public sealed class ErgoRealLayerTests(ITestOutputHelper output)
 {
-    private static string Ref(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ergo", "layer1", name);
+    private static string Ref(int layer, string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ergo", $"layer{layer}", name);
 
     [RealWeightsFact("HARTSY_ERGO_LAYER_SHARD")]
     public void RealLayerOne_MatchesTransformers_OnTheCpu()
     {
         using CpuBackend cpu = new();
-        RunLayerOne(cpu, "cpu", 1e-4f);
+        RunLayer(cpu, "cpu", 1, 1e-4f);
     }
 
     [RealWeightsFact("HARTSY_ERGO_LAYER_SHARD")]
@@ -28,16 +28,36 @@ public sealed class ErgoRealLayerTests(ITestOutputHelper output)
         if (!HartsyInference.Cuda.CudaContext.IsAvailable()) { output.WriteLine("SKIPPED: CUDA unavailable"); return; }
         using HartsyInference.Cuda.CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
         // CUDA's default GEMMs round dense operands, so the bound is the rounding one rather than the CPU's.
-        RunLayerOne(cuda, "cuda", 2e-2f);
+        RunLayer(cuda, "cuda", 1, 2e-2f);
     }
 
-    private void RunLayerOne(HartsyInference.Core.Backends.IBackend backend, string label, float relativeBound)
+    /// <summary>Layer 3 is the first global layer: no RoPE and no window. Its shard (<c>model-00005-of-00065.safetensors</c>) must be beside the first one.</summary>
+    [RealWeightsFact("HARTSY_ERGO_LAYER_SHARD")]
+    public void RealGlobalLayerThree_MatchesTransformers_OnTheCpu()
+    {
+        string shard = Path.Combine(Path.GetDirectoryName(Environment.GetEnvironmentVariable("HARTSY_ERGO_LAYER_SHARD"))!, "model-00005-of-00065.safetensors");
+        if (!File.Exists(shard)) { output.WriteLine($"SKIPPED: {shard} is not there"); return; }
+        using CpuBackend cpu = new();
+        RunLayer(cpu, "cpu", 3, 1e-4f);
+    }
+
+    /// <summary>Layer 0 is the dense ReLU-squared layer (width 32768). Its shard (<c>model-00002-of-00065.safetensors</c>, 1.4 GB) must be beside the first one.</summary>
+    [RealWeightsFact("HARTSY_ERGO_LAYER_SHARD")]
+    public void RealDenseLayerZero_MatchesTransformers_OnTheCpu()
+    {
+        string shard = Path.Combine(Path.GetDirectoryName(Environment.GetEnvironmentVariable("HARTSY_ERGO_LAYER_SHARD"))!, "model-00002-of-00065.safetensors");
+        if (!File.Exists(shard)) { output.WriteLine($"SKIPPED: {shard} is not there"); return; }
+        using CpuBackend cpu = new();
+        RunLayer(cpu, "cpu", 0, 1e-4f);
+    }
+
+    private void RunLayer(HartsyInference.Core.Backends.IBackend backend, string label, int layer, float relativeBound)
     {
         string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable("HARTSY_ERGO_LAYER_SHARD"))!;
-        (long[] shape, float[] input) = NpyReader.ReadFloat32(Ref("input.npy"));
-        (_, float[] want) = NpyReader.ReadFloat32(Ref("layer_output.npy"));
+        (long[] shape, float[] input) = NpyReader.ReadFloat32(Ref(layer, "input.npy"));
+        (_, float[] want) = NpyReader.ReadFloat32(Ref(layer, "layer_output.npy"));
         int t = (int)shape[0], hidden = (int)shape[1];
-        using ErgoHfLoader loader = ErgoHfLoader.LoadLayers(directory, firstLayer: 1, count: 1, new ErgoLoadOptions { WidenToF32 = true });
+        using ErgoHfLoader loader = ErgoHfLoader.LoadLayers(directory, firstLayer: layer, count: 1, new ErgoLoadOptions { WidenToF32 = true });
         using GenericTransformer model = loader.CreateTransformer();
         using KvCache cache = new(1, 1, loader.Config.NumKeyValueHeads, loader.Config.HeadDim);
         using Tensor embeds = new(new TensorShape(1, t, hidden), DType.F32);
@@ -58,7 +78,7 @@ public sealed class ErgoRealLayerTests(ITestOutputHelper output)
             b += (double)got[i] * got[i];
         }
         double cosine = dot / Math.Sqrt(a * b);
-        output.WriteLine($"{label}: layer 1 on real weights: largest difference {worst:E3} against a largest value of {largest:F2}, cosine {cosine:F8}");
+        output.WriteLine($"{label}: layer {layer} on real weights: largest difference {worst:E3} against a largest value of {largest:F2}, cosine {cosine:F8}");
         Assert.True(cosine >= 0.9999, $"cosine {cosine}");
         Assert.True(worst <= relativeBound * largest, $"largest difference {worst:E3} against {largest}");
     }
