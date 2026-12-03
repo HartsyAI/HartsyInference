@@ -30,7 +30,7 @@ CONFIG = {
     "first_dense_intermediate_size": 128,
     "global_attention_every_n_layers": 4, "global_attention_scale": None,
     "head_dim": 16, "hidden_size": 64, "intermediate_size": 96,
-    "local_attention_window": 8, "max_position_embeddings": 128,
+    "local_attention_window": 8, "max_position_embeddings": 512,
     "model_flavor": "tiny", "model_type": "ergo",
     "moe_expert_output_rms_norm": True, "moe_intermediate_size": 96, "moe_latent_size": 0,
     "moe_load_balance_strategy": "deepseek", "moe_routed_scaling_factor": 2.0, "moe_routing_method": "sigmoid_topk",

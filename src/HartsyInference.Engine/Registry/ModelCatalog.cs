@@ -1247,6 +1247,8 @@ public static class ModelCatalog
 
             // Text / LLM — Kimi K3.1 Pro: text decoder on the Text path (device-chosen backend, no vision, single device); structural until a real run.
             KimiK31Catalog.Build(),
+            // Text / LLM - Ergo (MXFP4): native-layout loader and layer-split hosting on the Text path, tiny-checkpoint parity only; structural until a real run.
+            ErgoCatalog.Build(),
             // Text / LLM - Sage S2.1 Flash (glm5_next): host reference decoder on the Text path, tiny-config parity only; structural until a real run.
             SageS21FlashCatalog.Build(),
 
