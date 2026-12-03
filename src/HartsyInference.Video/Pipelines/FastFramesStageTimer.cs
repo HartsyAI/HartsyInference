@@ -23,6 +23,8 @@ internal sealed class FastFramesStageTimer
     private static readonly string FfnLabel = WanStageLabels.Label(WanStageLabels.Block, WanStageLabels.Ffn);
     private static readonly string KvAppendLabel = WanStageLabels.Label(WanStageLabels.FrameWise, WanStageLabels.KvAppend);
     private static readonly string TextLabel = WanStageLabels.Label(WanStageLabels.FrameWise, WanStageLabels.TextContext);
+    private static readonly string KvUploadLabel = WanStageLabels.Label(WanStageLabels.FrameWise, WanStageLabels.KvUpload);
+    private static readonly string BlockStreamLabel = WanStageLabels.Label(WanStageLabels.FrameWise, WanStageLabels.BlockStream);
 
     private readonly IBackend _backend;
     private readonly List<StepSplit> _steps = [];
@@ -131,8 +133,10 @@ internal sealed class FastFramesStageTimer
 
     private static void AppendSplit(StringBuilder text, StepSplit s)
     {
-        text.Append(CultureInfo.InvariantCulture, $"{s.WallMs:F1} ms (self-attn {s.SelfAttentionMs:F1} [kv-append {s.KvAppendMs:F1}], ");
-        text.Append(CultureInfo.InvariantCulture, $"cross-attn {s.CrossAttentionMs:F1}, ffn {s.FfnMs:F1}, text {s.TextMs:F1}, rest {s.RestMs:F1}; ");
+        text.Append(CultureInfo.InvariantCulture,
+            $"{s.WallMs:F1} ms (self-attn {s.SelfAttentionMs:F1} [kv-append {s.KvAppendMs:F1}, cache upload {s.KvUploadMs:F1}], ");
+        text.Append(CultureInfo.InvariantCulture,
+            $"cross-attn {s.CrossAttentionMs:F1}, ffn {s.FfnMs:F1}, text {s.TextMs:F1}, block stream {s.BlockStreamMs:F1}, rest {s.RestMs:F1}; ");
         text.Append(CultureInfo.InvariantCulture, $"sdpa token-major {s.SdpaTokenMajorMs:F1}, head-major {s.SdpaHeadMajorMs:F1})");
     }
 
@@ -148,7 +152,8 @@ internal sealed class FastFramesStageTimer
         Dictionary<string, double> now = ReadStages();
         return new StepSplit(wall, Delta(now, start.Stages, SelfAttentionLabel), Delta(now, start.Stages, KvAppendLabel),
             Delta(now, start.Stages, CrossAttentionLabel), Delta(now, start.Stages, FfnLabel), Delta(now, start.Stages, TextLabel),
-            Delta(now, start.Stages, WanStageLabels.SdpaTokenMajor), Delta(now, start.Stages, WanStageLabels.SdpaHeadMajor));
+            Delta(now, start.Stages, WanStageLabels.SdpaTokenMajor), Delta(now, start.Stages, WanStageLabels.SdpaHeadMajor),
+            Delta(now, start.Stages, KvUploadLabel), Delta(now, start.Stages, BlockStreamLabel));
     }
 
     private double ElapsedMs(Mark start)
@@ -171,17 +176,19 @@ internal sealed class FastFramesStageTimer
     /// <summary>The start of a span: its timestamp and the profiler's totals then.</summary>
     internal readonly record struct Mark(long Timestamp, Dictionary<string, double> Stages);
 
-    /// <summary>One denoising step: its wall and the profiler's stages inside it. Self-attention includes the K/V append; the attention
-    /// calls (token-major and head-major) sit inside the self- and cross-attention they belong to.</summary>
+    /// <summary>One denoising step: its wall and the profiler's stages inside it. Self-attention includes the K/V append, and the append an
+    /// offloaded cache's uploads; the attention calls (token-major and head-major) sit inside the self- and cross-attention they belong to. Block
+    /// streaming runs between blocks, outside every block stage.</summary>
     internal readonly record struct StepSplit(double WallMs, double SelfAttentionMs, double KvAppendMs, double CrossAttentionMs, double FfnMs,
-        double TextMs, double SdpaTokenMajorMs = 0, double SdpaHeadMajorMs = 0)
+        double TextMs, double SdpaTokenMajorMs = 0, double SdpaHeadMajorMs = 0, double KvUploadMs = 0, double BlockStreamMs = 0)
     {
         /// <summary>The step's wall less the timed stages: norms, modulation, residuals, patch embed, time embedding, final layer.</summary>
-        public double RestMs => WallMs - SelfAttentionMs - CrossAttentionMs - FfnMs - TextMs;
+        public double RestMs => WallMs - SelfAttentionMs - CrossAttentionMs - FfnMs - TextMs - BlockStreamMs;
 
         public static StepSplit operator +(StepSplit a, StepSplit b) => new(a.WallMs + b.WallMs, a.SelfAttentionMs + b.SelfAttentionMs,
             a.KvAppendMs + b.KvAppendMs, a.CrossAttentionMs + b.CrossAttentionMs, a.FfnMs + b.FfnMs, a.TextMs + b.TextMs,
-            a.SdpaTokenMajorMs + b.SdpaTokenMajorMs, a.SdpaHeadMajorMs + b.SdpaHeadMajorMs);
+            a.SdpaTokenMajorMs + b.SdpaTokenMajorMs, a.SdpaHeadMajorMs + b.SdpaHeadMajorMs, a.KvUploadMs + b.KvUploadMs,
+            a.BlockStreamMs + b.BlockStreamMs);
     }
 
     /// <summary>One latent frame's timings.</summary>
