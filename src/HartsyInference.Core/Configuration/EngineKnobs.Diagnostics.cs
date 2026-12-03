@@ -208,6 +208,13 @@ public static partial class EngineKnobs
         Str("diagnostics.fibo2NoiseNpy", null, KnobScope.Runtime, KnobDomain.Diagnostics,
             "Path to a float32 C-order .npy that replaces the seeded starting noise of Fibo 2.0 generations (diffusers parity). Unset draws the seeded noise.");
 
+    /// <summary>Directory where a Fibo 2.0 edit (RMBG 3.0 included) writes its stages as float32 <c>.npy</c> for the diffusers comparison:
+    /// <c>text_bundles</c> (<c>[1, tokens, 6 · 3 · 2560]</c>, bundle-major), <c>reference_latent_{i}</c>, <c>sigmas</c>, <c>step{i}_velocity</c>,
+    /// <c>step{i}_latent</c> and <c>decoded</c> (<c>[1, 3, H, W]</c>). Each write reads a tensor back to the host. Unset writes nothing.</summary>
+    public static readonly Knob<string?> Fibo2StageDump =
+        Str("diagnostics.fibo2StageDump", null, KnobScope.Runtime, KnobDomain.Diagnostics,
+            "Directory for a Fibo 2.0 edit's stages as float32 .npy (text_bundles, reference_latent_N, sigmas, stepN_velocity, stepN_latent, decoded), for the diffusers comparison; unset writes nothing.");
+
     /// <summary>A float32 C-order <c>.npy</c> that replaces the initial noise of a LongCat video or avatar generation, for reference comparisons.
     /// A path containing <c>{segment}</c> names one file per segment of an avatar chain, 0 the first, and every one is required. A later segment's
     /// file holds its whole run, <c>[1, C, 1 + context + new latents, H, W]</c>; the reference and context frames at its front are overwritten by
