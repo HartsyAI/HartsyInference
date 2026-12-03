@@ -69,3 +69,28 @@ Matte against the reference matte (`compare_alpha.py`): bf16 build Pearson 0.999
 **Timing (not like for like).** Reference, 3060, sequential offload: 189 s for the pipeline (first step 145 s including warm-up, then about 14 s per step), 2,376 MiB peak allocated. Engine in-pipeline time after the encoders are released, warm: int8 47 s, bf16 72 s; the bf16 run again logged the engine's warning that the process went past the video memory Windows gives it (589 of 783 tensors resident). `nvidia-smi` peaks 11,313 MiB (int8) and 11,967 MiB (bf16). Speed against Python is not shown: the reference had to offload, so a like-for-like comparison needs a card that holds bf16 (the 4090).
 
 **Not measured:** other photos or aspect ratios, the 4090, a float32 engine encode, the original gated weights, ComfyUI.
+
+## Three more photos (2026-12-03, RTX 3060)
+
+Same method and weights as above, one run of the reference for all three (`ref-3photos`) and one engine run per build and photo on the saved noise; engine commit `acb12c58a`. Photos are COCO 000000054931 (427x640, trained 832x1248), 000000065350 (640x427, trained 1248x832) and 000000084362 (640x480, trained 1152x864). Reference timing on the 3060 with sequential offload: 190, 171 and 126 s per photo (first step 83 to 145 s including warm-up, then 13 to 17 s per step).
+
+| Photo | build | velocity step 0 / step 3 | decoded picture | matte Pearson | IoU at 128 | mean abs diff (levels) | pixels > 8 levels apart |
+|---|---|---|---|---|---|---|---|
+| 054931 | int8 | 1.35e-2 / 1.38e-2 | 1.39e-2 | 0.99985 | 0.9954 | 0.43 | 0.99 % |
+| 054931 | bf16 | 1.29e-2 / 1.20e-2 | 1.35e-2 | 0.99986 | 0.9958 | 0.42 | 0.92 % |
+| 065350 | int8 | 1.38e-2 / 2.09e-2 | 1.85e-2 | 0.99980 | 0.9964 | 0.61 | 0.67 % |
+| 065350 | bf16 | 1.29e-2 / 1.41e-2 | 1.75e-2 | 0.99983 | 0.9966 | 0.60 | 0.61 % |
+| 084362 | int8 | 1.33e-2 / 2.08e-2 | 2.83e-2 | 0.99940 | 0.9959 | 1.71 | 0.40 % |
+| 084362 | bf16 | 1.50e-2 / 2.26e-2 | 2.84e-2 | 0.99937 | 0.9962 | 1.71 | 0.40 % |
+
+(Velocity columns are relative RMS error against the reference, `compare_stages.py`.) Across the four photos (three aspect ratios) the picture is the same: the per-step transformer output agrees to 1.2 to 2.3 %, the matte to Pearson 0.9994 to 0.9999. 084362 is the photo whose int8 cutout covered the sofa in the 2026-11-25 runs; the reference matte has the same foreground (10.8 % of pixels above 0.5 in the reference, 10.8 % in the engine), so that is the model's behaviour, not an engine error. The earlier "alpha above 0 on 39.8 %" reading counted the engine's faint background (next section).
+
+## Open finding: the engine's decoded background sits about 0.014 above black
+
+On every photo the engine's decoded picture (stage `decoded`) is about +0.0136 above diffusers' in the black background (mean -0.9859 against -1.0003, 1.7 of 255 levels), so the engine matte has alpha above 0 on about 76 % of the pixels where the reference has 12 %, and 7.9 % more total alpha. What was ruled out, on photo 084362 (int8 build):
+- Not the latent: diffusers' float32 decode of the engine's own final latent has background mean -1.0003 (`vae_floor.py`), and the bf16 and float32 diffusers decodes agree to 0.001, so it is not bf16.
+- Not the unnormalisation: the engine's `vae_latent` stage equals a numpy BatchNorm unnormalisation of `step3_latent` exactly.
+- Not the decoder itself: the engine's VAE decoder run alone on that latent (`Fibo2VaeBlackLevelGpuTests`, CUDA, tile 64) matches diffusers' float32 decode with RMS 0.0006 over the whole picture; on an all-background crop CUDA and the engine's CPU backend both give -0.9908 against diffusers' -0.9905.
+- Not the convolution route or TF32: `numerics.convCudnn=false` and `numerics.noTf32=true` leave the offset unchanged (+0.0136).
+- Not a VAE encode beforehand (the test encodes first and decodes again unchanged).
+The decode inside the pipeline of the same `vae_latent` therefore differs from the same decoder run alone, by a +0.0136 mean and 0.027 RMS (largest near the subject), and the cause is not found. It costs nothing visible on the matte's subject but gives a faint haze on every background pixel (alpha 1 to 4), so a cutout composited over a colour is slightly translucent. Next step: run the pipeline's `DecodeLatent` state in the probe (the Fibo2 recipe's backend, residency and weight preparation) rather than a bare backend.
