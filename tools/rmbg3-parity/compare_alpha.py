@@ -27,6 +27,12 @@ from PIL import Image
 
 def load(path: str) -> np.ndarray:
     image = Image.open(path)
+    if image.mode in ("RGB", "RGBA"):
+        # The CLI writes the matte as a grey RGB PNG: accept it when the three channels are identical, otherwise it is not a matte.
+        rgb = np.asarray(image.convert("RGB"))
+        if not (np.array_equal(rgb[..., 0], rgb[..., 1]) and np.array_equal(rgb[..., 0], rgb[..., 2])):
+            sys.exit(f"{path}: an RGB picture whose channels differ, not a grey matte")
+        return rgb[..., 0].astype(np.float64)
     if image.mode != "L":
         sys.exit(f"{path}: mode {image.mode}, need an 8-bit grey (L) matte")
     return np.asarray(image, dtype=np.float64)
