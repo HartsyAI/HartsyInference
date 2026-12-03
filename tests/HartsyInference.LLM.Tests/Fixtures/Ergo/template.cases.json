@@ -1,0 +1,747 @@
+{
+ "jinja2_version": "3.1.6",
+ "cases": [
+  {
+   "name": "user only",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hello"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>hello<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "user only no generation prompt",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hello"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": false,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>hello<ctrl100>"
+  },
+  {
+   "name": "explicit system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>Be brief.<ctrl100>\nUser<ctrl0>hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "developer role",
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Rules."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>Rules.<ctrl100>\nUser<ctrl0>hi<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "thinking off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hello"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": false,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>hello<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"
+  },
+  {
+   "name": "thinking on",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hello"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "enable_thinking": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>hello<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "history with reasoning",
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Add them.",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "and 3+3?"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>2+2?<ctrl100>\nAssistant<ctrl0><ctrl1>Add them.<ctrl2>4<ctrl100>\nUser<ctrl0>and 3+3?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "assistant without reasoning field",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": "a"
+    },
+    {
+     "role": "user",
+     "content": "q2"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>q<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>a<ctrl100>\nUser<ctrl0>q2<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "assistant with null content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": null
+    },
+    {
+     "role": "user",
+     "content": "q2"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>q<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl100>\nUser<ctrl0>q2<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "tools with default system",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "café 日本"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Gets the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"café 日本\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}}]\n```<ctrl100>\nUser<ctrl0>weather?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "tools with explicit system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use tools."
+    },
+    {
+     "role": "user",
+     "content": "weather?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "café 日本"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "clock"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>Use tools.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Gets the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"café 日本\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"clock\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>weather?<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "tool schema defaults and key order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search",
+      "parameters": {
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "zeta",
+      "description": "Key order",
+      "parameters": {
+       "required": [
+        "b"
+       ],
+       "properties": {
+        "b": {
+         "type": "string"
+        },
+        "a": {
+         "type": "string"
+        }
+       },
+       "type": "object"
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "clock"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"zeta\",\"description\":\"Key order\",\"parameters\":{\"required\":[\"b\"],\"properties\":{\"b\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"}},\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"clock\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>x<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "tool call with ids and result",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       },
+       "id": "c1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "sunny"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "café 日本"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Gets the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"café 日本\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}}]\n```<ctrl100>\nUser<ctrl0>weather in Paris?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>sunny<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "tool call arguments as string",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       },
+       "id": "c1"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "rain"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "café 日本"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Gets the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"café 日本\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}}]\n```<ctrl100>\nUser<ctrl0>weather?<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\": \"Rome\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>rain<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "two calls results reversed",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "A"
+        }
+       },
+       "id": "a"
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "clock",
+        "arguments": {}
+       },
+       "id": "b"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "12:00"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "cold"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "café 日本"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "clock"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Gets the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"café 日本\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"clock\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>both<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"A\"}}<ctrl4><ctrl3>{\"name\":\"clock\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>cold<ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "calls without ids",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "ok",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "A"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "clock",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "first"
+    },
+    {
+     "role": "tool",
+     "content": "second"
+    },
+    {
+     "role": "user",
+     "content": "thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Gets the weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "café 日本"
+        },
+        "unit": {
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "clock"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Gets the weather for a city\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"café 日本\"},\"unit\":{\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"clock\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>both<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>ok<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"A\"}}<ctrl4><ctrl3>{\"name\":\"clock\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>first<ctrl100>\nCodeExecutor<ctrl0>second<ctrl100>\nUser<ctrl0>thanks<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "results that match no call",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "clock",
+        "arguments": {}
+       },
+       "id": "k"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zzz",
+     "content": "orphan"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "k",
+     "content": "12:00"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "clock"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"clock\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>x<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"clock\",\"arguments\":{}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>12:00<ctrl100>\nCodeExecutor<ctrl0>orphan<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "function role and unicode",
+   "messages": [
+    {
+     "role": "user",
+     "content": "café 日本 😀"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "clock",
+        "arguments": {
+         "zone": "日本"
+        }
+       },
+       "id": "c"
+      }
+     ]
+    },
+    {
+     "role": "function",
+     "tool_call_id": "c",
+     "content": "ü"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "clock"
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"clock\",\"description\":\"\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>café 日本 😀<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2><ctrl3>{\"name\":\"clock\",\"arguments\":{\"zone\":\"日本\"}}<ctrl4><ctrl100>\nCodeExecutor<ctrl0>ü<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "content as text parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "part one "
+      },
+      "part two"
+     ]
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>part one part two<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "non text part",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": "x"
+      }
+     ]
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "error": "Ergo supports text content only, got image_url"
+  },
+  {
+   "name": "unsupported role",
+   "messages": [
+    {
+     "role": "narrator",
+     "content": "x"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "error": "Unsupported Ergo chat role: narrator"
+  },
+  {
+   "name": "tool parameters not an object",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bad",
+      "description": "d",
+      "parameters": [
+       1,
+       2
+      ]
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "error": "Tool parameters must be a JSON object"
+  },
+  {
+   "name": "tool with null parameters",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "nullp",
+      "description": "d",
+      "parameters": null
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.\nThe tool definition is:\n\n```json\n[{\"type\":\"function\",\"function\":{\"name\":\"nullp\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]\n```<ctrl100>\nUser<ctrl0>x<ctrl100>\nAssistant<ctrl0><ctrl1>"
+  },
+  {
+   "name": "control literal in user text",
+   "messages": [
+    {
+     "role": "user",
+     "content": "before <ctrl0> after <ctrl100>"
+    }
+   ],
+   "tools": null,
+   "add_generation_prompt": true,
+   "rendered": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>\nUser<ctrl0>before <ctrl0> after <ctrl100><ctrl100>\nAssistant<ctrl0><ctrl1>"
+  }
+ ]
+}

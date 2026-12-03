@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using HartsyInference.LLM.OutputParsing;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.ChatTemplates;
@@ -20,6 +21,9 @@ public sealed class JinjaChatTemplate : IChatTemplate
     /// <inheritdoc/>
     public string? Source { get; }
 
+    /// <inheritdoc/>
+    public ControlTokenMarkers? ResponseMarkers { get; }
+
     /// <summary>Compiles the model's chat-template source.</summary>
     /// <param name="chatTemplate">The Jinja source.</param>
     /// <param name="prependBos">Starts every encoded prompt with exactly one tokenizer BOS, adding it when the render does not begin with
@@ -27,13 +31,14 @@ public sealed class JinjaChatTemplate : IChatTemplate
     /// <param name="hfWhitespace">Renders with transformers' <c>trim_blocks</c> and <c>lstrip_blocks</c>, which a template written for the Hugging Face environment relies on.</param>
     /// <param name="renderImageBlocks">Renders a turn with an <see cref="ImageBlock"/> as the content list its template reads (text items and image items).
     /// Off by default: every other template keeps the plain content string, so a turn's image blocks do not change its prompt.</param>
-    public JinjaChatTemplate(string chatTemplate, bool prependBos = false, bool hfWhitespace = false, bool renderImageBlocks = false)
+    public JinjaChatTemplate(string chatTemplate, bool prependBos = false, bool hfWhitespace = false, bool renderImageBlocks = false, ControlTokenMarkers? responseMarkers = null)
     {
         ArgumentNullException.ThrowIfNull(chatTemplate);
         _engine = new JinjaEngine(chatTemplate, hfWhitespace);
         Source = chatTemplate;
         _prependBos = prependBos;
         _renderImageBlocks = renderImageBlocks;
+        ResponseMarkers = responseMarkers;
         // GLM-4-0414 answers tool results under an "observation" role; a "tool" turn would be silently dropped by its template.
         // Only a template whose parsed expressions compare the role to "observation" is remapped (a comment, text or string literal
         // naming it is not an expression), and a template that also compares the role to "tool" keeps the tool role.

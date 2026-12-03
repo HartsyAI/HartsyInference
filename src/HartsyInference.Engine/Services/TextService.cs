@@ -710,7 +710,9 @@ public sealed partial class TextService : ITextService, IDisposable
         long requestId = Interlocked.Increment(ref _requestCounter);
         // Muse Spark frames every reply in message headers with a reasoning channel, so its parser runs even without a stream.
         bool museSpark = !rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer);
-        bool structured = (!rawCompletion && template is ChatTemplateEncoderAdapter) || museSpark;
+        // A model whose tokenizer_config names its reply markers is parsed on them by token id, whatever the markers are called.
+        bool controlTokens = !rawCompletion && genRequest.EffectiveMessages() is not null && ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer);
+        bool structured = (!rawCompletion && template is ChatTemplateEncoderAdapter) || museSpark || controlTokens;
         ITextStreamFilter? filter = _engine.CreateTextStreamFilter(new TextStreamFilterContext
         {
             Request = request,
@@ -744,7 +746,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool structuredTools = structured && request.Tools is { Count: > 0 };
         // A prompt that ends inside a think block needs the parser without a stream too, or the reasoning would come back merged into the answer.
         int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, run.Request, request, rawCompletion);
-        if (sink is not null || filter is not null || structuredTools || museSpark || reasoningClose is not null)
+        if (sink is not null || filter is not null || structuredTools || museSpark || controlTokens || reasoningClose is not null)
         {
             run.Parser = CreateParser(template, tokenizer, run.Request, request, rawCompletion, literalIds, reasoningClose);
             Action<TextChunk> chunkSink = sink ?? (_ => { });
@@ -827,7 +829,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The terminal text of a request without a filter. A structured parser's content is the visible text once it has reported calls (the raw decode still holds the markup); the passthrough parser's content is exactly what streamed, including the special literals it was asked to show (reasoning tags), which the raw decode skips. A Muse Spark parser's content is always the visible text, since its raw decode also holds the message headers and the reasoning.</summary>
     internal static string FinalText(IOutputParser? parser, int callCount, string decoded)
-        => parser is PassthroughOutputParser or MuseSparkOutputParser || (parser is not null && callCount > 0) ? parser.Result.Content : decoded;
+        => parser is PassthroughOutputParser or MuseSparkOutputParser or ControlTokenOutputParser || (parser is not null && callCount > 0) ? parser.Result.Content : decoded;
 
     /// <summary>The structured parser when the model's template exposes one, else the passthrough that keeps plain-decode streaming.</summary>
     private static IOutputParser CreateParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest,
@@ -836,6 +838,13 @@ public sealed partial class TextService : ITextService, IDisposable
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
             return new MuseSparkOutputParser(tokenizer, genRequest.Tools);
+        }
+        if (!rawCompletion && genRequest.EffectiveMessages() is { } controlMessages && template.ResponseMarkers is { } markers && ControlTokenOutputParser.Handles(markers, tokenizer))
+        {
+            // The prompt the template renders decides whether the reply starts inside a reasoning block.
+            bool reasoningOpen = template is JinjaChatTemplate jinjaTemplate
+                && jinjaTemplate.ResolveParserState(tokenizer, controlMessages, request.EnableThinking, genRequest.Tools, [markers.ReasoningOpen, markers.ReasoningClose]).ReasoningOpen;
+            return new ControlTokenOutputParser(tokenizer, markers, reasoningOpen ? OutputParserState.Reasoning : OutputParserState.Content);
         }
         // The parser's initial state must come from the message list the template renders (system prompt included).
         if (!rawCompletion && template is ChatTemplateEncoderAdapter adapter && genRequest.EffectiveMessages() is { } messages)
