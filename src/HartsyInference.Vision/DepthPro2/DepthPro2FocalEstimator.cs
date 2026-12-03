@@ -26,6 +26,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     private readonly Dinov2Preset _trunkPreset;
     private readonly Dinov3VisionEncoder _trunk;
     private readonly DepthPro2FovHead _head;
+    private readonly Dinov3RopeCache _rope = new();   // the trunk's RoPE tables of the last frame shape, kept on the device
 
     /// <param name="weights">The tensors by upstream name (<c>trunk.*</c>, <c>head.*</c>).</param>
     /// <exception cref="InvalidOperationException">A weight is missing or has the wrong shape.</exception>
@@ -46,7 +47,12 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         }
     }
 
-    public void Dispose() => _trunk.Dispose();
+    public void Dispose()
+    {
+        try { _rope.Dispose(); }
+        catch (ObjectDisposedException) { }   // the backend the tables were preloaded on is already gone
+        _trunk.Dispose();
+    }
 
     /// <summary>The trunk's and the head's tensors.</summary>
     public IEnumerable<Tensor> EnumerateWeights() => _trunk.EnumerateWeights().Concat(_head.EnumerateWeights());
@@ -149,7 +155,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     public Tensor EncodeTaps(IBackend backend, Tensor input)
     {
         using ExactGemmScope exact = new(backend);
-        Tensor[] taps = _trunk.EncodeIntermediates(backend, input, TappedBlocks, PrefixResetBlocks);
+        Tensor[] taps = _trunk.EncodeIntermediates(backend, input, TappedBlocks, PrefixResetBlocks, _rope);
         try
         {
             int tokens = (int)taps[0].Shape[1], hidden = _trunkPreset.HiddenSize, width = hidden * taps.Length;

@@ -82,6 +82,26 @@ public sealed class DepthPro2StageTimingTests(ITestOutputHelper output)
             KnobStore.Set(EngineKnobs.StageProfile, false);
         }
 
+        if (Environment.GetEnvironmentVariable("HARTSY_DEPTHPRO2_OPS") == "1")
+        {
+            // The per-op table (CPU wall per backend call) over the warm calls: with the device busy behind the launches, a total near the stage time means the call is launch-bound.
+            KnobStore.Set(EngineKnobs.Profile, true);
+            try
+            {
+                HartsyInference.Cuda.Profiling.NvtxRange.ResetProfile();
+                for (int i = 0; i < runs; i++) model.Predict(device, [image], width, height, null, estimator);
+                device.Sync();
+                string path = Path.Combine(Path.GetTempPath(), $"depthpro2-ops-{Guid.NewGuid():N}.txt");
+                HartsyInference.Cuda.Profiling.NvtxRange.DumpProfile(path);
+                foreach (string line in File.ReadAllLines(path).Take(25)) output.WriteLine($"OPS {line}  (totals over {runs} calls)");
+                File.Delete(path);
+            }
+            finally
+            {
+                KnobStore.Set(EngineKnobs.Profile, false);
+            }
+        }
+
         Assert.True(warm.Count == runs);
     }
 
