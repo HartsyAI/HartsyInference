@@ -20,8 +20,10 @@ public sealed record SentencePieceBpeOptions
     /// <summary>How added tokens are found in text; <see cref="AddedTokenMatching.HuggingFace"/> unless a legacy caller keeps the raw-text search.</summary>
     public AddedTokenMatching Matching { get; init; } = AddedTokenMatching.HuggingFace;
 
-    /// <summary>Refuse a <c>pre_tokenizer</c> other than none or the vestigial space split (the default). The readers that predate this class keep tokenizing such a file as they always did.</summary>
-    public bool RefusePreTokenizers { get; init; } = true;
+    /// <summary>Refuse, by name, a tokenizer.json that declares what this class does not implement (another normalizer, a pre-tokenizer, <c>ignore_merges</c>, dropout, a subword prefix,
+    /// an added-token strip flag, <c>byte_fallback</c> off, missing byte pieces). On by default. <see cref="Gemma4Tokenizer"/> and <see cref="SentencePieceBpeJson"/> turn it off
+    /// and keep tokenizing such a file as they always did.</summary>
+    public bool Strict { get; init; } = true;
 
     /// <summary>Literal of the beginning-of-sequence token, or null when the model's prompts carry none.</summary>
     public string? BosToken { get; init; }
@@ -96,10 +98,11 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
         _addedByContent = added.GroupBy(static t => t.Content, StringComparer.Ordinal).ToDictionary(static g => g.Key, static g => g.First(), StringComparer.Ordinal);
         // The raw-text search sees every token; the Hugging Face one splits them by their normalized flag.
         _rawIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? added : added.Where(static t => !t.Normalized));
-        _normalizedIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => t.Normalized));
+        // tokenizers normalizes a normalized token's text before matching, so a token that contains a space is looked for as its ▁ form.
+        _normalizedIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => t.Normalized).Select(static t => t with { Content = Normalize(t.Content) }));
         // Ordinary text still meets the added tokens that are not special (whitespace runs, markup), as it does in the reference library; only the special ones are left out.
         _rawOrdinaryIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => !t.Normalized && !t.Special));
-        _normalizedOrdinaryIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => t.Normalized && !t.Special));
+        _normalizedOrdinaryIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => t.Normalized && !t.Special).Select(static t => t with { Content = Normalize(t.Content) }));
         _specialLiterals = [.. added.Where(static t => t.Special).Select(static t => t.Content).Distinct(StringComparer.Ordinal).OrderByDescending(static s => s.Length)];
         BosToken = options.BosToken;
         EosToken = options.EosToken;
@@ -171,17 +174,20 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
         string? type = model.TryGetProperty("type", out JsonElement t) ? t.GetString() : null;
         if (!string.Equals(type, "BPE", StringComparison.Ordinal))
             throw new NotSupportedException($"SentencePieceBpeTokenizer expects model.type 'BPE'; got '{type}'.");
-        if (!(model.TryGetProperty("byte_fallback", out JsonElement bf) && bf.ValueKind == JsonValueKind.True))
-            throw new NotSupportedException("SentencePieceBpeTokenizer expects model.byte_fallback = true.");
-        if (model.TryGetProperty("ignore_merges", out JsonElement im) && im.ValueKind == JsonValueKind.True)
-            throw new NotSupportedException("SentencePieceBpeTokenizer does not implement the ignore_merges shortcut.");
-        foreach (string unsupported in new[] { "continuing_subword_prefix", "end_of_word_suffix" })
-            if (model.TryGetProperty(unsupported, out JsonElement v) && v.ValueKind == JsonValueKind.String && v.GetString()!.Length > 0)
-                throw new NotSupportedException($"SentencePieceBpeTokenizer does not implement model.{unsupported}.");
-        if (model.TryGetProperty("dropout", out JsonElement dropout) && dropout.ValueKind == JsonValueKind.Number && dropout.GetDouble() != 0)
-            throw new NotSupportedException("SentencePieceBpeTokenizer does not implement BPE dropout.");
-        ValidateNormalizer(root);
-        if (options.RefusePreTokenizers && root.TryGetProperty("pre_tokenizer", out JsonElement pre) && pre.ValueKind != JsonValueKind.Null && !IsVestigialSplit(pre))
+        if (options.Strict)
+        {
+            if (!(model.TryGetProperty("byte_fallback", out JsonElement bf) && bf.ValueKind == JsonValueKind.True))
+                throw new NotSupportedException("SentencePieceBpeTokenizer expects model.byte_fallback = true.");
+            if (model.TryGetProperty("ignore_merges", out JsonElement im) && im.ValueKind == JsonValueKind.True)
+                throw new NotSupportedException("SentencePieceBpeTokenizer does not implement the ignore_merges shortcut.");
+            foreach (string unsupported in new[] { "continuing_subword_prefix", "end_of_word_suffix" })
+                if (model.TryGetProperty(unsupported, out JsonElement v) && v.ValueKind == JsonValueKind.String && v.GetString()!.Length > 0)
+                    throw new NotSupportedException($"SentencePieceBpeTokenizer does not implement model.{unsupported}.");
+            if (model.TryGetProperty("dropout", out JsonElement dropout) && dropout.ValueKind == JsonValueKind.Number && dropout.GetDouble() != 0)
+                throw new NotSupportedException("SentencePieceBpeTokenizer does not implement BPE dropout.");
+            ValidateNormalizer(root);
+        }
+        if (options.Strict && root.TryGetProperty("pre_tokenizer", out JsonElement pre) && pre.ValueKind != JsonValueKind.Null && !IsVestigialSplit(pre))
             throw new NotSupportedException("SentencePieceBpeTokenizer expects no pre-tokenizer (or the vestigial Split on a space that follows the Replace normalizer).");
 
         Dictionary<string, int> tokenToId = new(StringComparer.Ordinal);
@@ -201,12 +207,15 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
                 int id = token.GetProperty("id").GetInt32();
                 string content = token.GetProperty("content").GetString() ?? throw new InvalidOperationException("added_token has null content.");
                 bool special = token.TryGetProperty("special", out JsonElement s) && s.ValueKind == JsonValueKind.True;
-                bool normalized = token.TryGetProperty("normalized", out JsonElement n) && n.ValueKind == JsonValueKind.True;
-                foreach (string flag in new[] { "lstrip", "rstrip", "single_word" })
-                    if (token.TryGetProperty(flag, out JsonElement f) && f.ValueKind == JsonValueKind.True)
-                        throw new NotSupportedException($"SentencePieceBpeTokenizer does not implement the added-token flag '{flag}' (token '{content}').");
+                // tokenizers' default: a token is matched on normalized text unless it is special.
+                bool normalized = token.TryGetProperty("normalized", out JsonElement n) && n.ValueKind is JsonValueKind.True or JsonValueKind.False ? n.ValueKind == JsonValueKind.True : !special;
+                if (options.Strict)
+                    foreach (string flag in new[] { "lstrip", "rstrip", "single_word" })
+                        if (token.TryGetProperty(flag, out JsonElement f) && f.ValueKind == JsonValueKind.True)
+                            throw new NotSupportedException($"SentencePieceBpeTokenizer does not implement the added-token flag '{flag}' (token '{content}').");
                 if (content.Length > 0) added.Add(new AddedToken(content, id, special, normalized));
-                tokenToId.TryAdd(content, id);
+                // An added token's id wins over a vocabulary entry of the same text, as in tokenizers.
+                tokenToId[content] = id;
                 if (id > maxId) maxId = id;
             }
         }
@@ -222,7 +231,7 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
             if (tokenToId.TryGetValue($"<0x{b:X2}>", out int id)) { byteToId[b] = id; found++; }
             else byteToId[b] = -1;
         }
-        if (found != 256) throw new NotSupportedException($"Byte fallback needs all 256 <0xNN> pieces; found {found}.");
+        if (found != 256 && options.Strict) throw new NotSupportedException($"Byte fallback needs all 256 <0xNN> pieces; found {found}.");
 
         string? unkToken = model.TryGetProperty("unk_token", out JsonElement unk) && unk.ValueKind == JsonValueKind.String ? unk.GetString() : null;
         int unkId = unkToken is not null && tokenToId.TryGetValue(unkToken, out int u) ? u : -1;
@@ -308,11 +317,12 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
         List<string> symbols = [];
         for (int i = 0; i < normalized.Length;)
         {
-            int len = char.IsHighSurrogate(normalized[i]) && i + 1 < normalized.Length ? 2 : 1;
+            int len = char.IsHighSurrogate(normalized[i]) && i + 1 < normalized.Length && char.IsLowSurrogate(normalized[i + 1]) ? 2 : 1;
             string piece = normalized.Substring(i, len);
             i += len;
             if (_tokenToId.ContainsKey(piece)) { symbols.Add(piece); continue; }
-            foreach (byte b in Encoding.UTF8.GetBytes(piece)) symbols.Add(_tokens[_byteToId[b]]);
+            // A lone surrogate is U+FFFD in UTF-8; a byte piece the vocabulary lacks stays its literal and resolves to unk below.
+            foreach (byte b in Encoding.UTF8.GetBytes(piece)) symbols.Add(_byteToId[b] >= 0 ? _tokens[_byteToId[b]] : $"<0x{b:X2}>");
         }
         MergeSymbols(symbols);
         List<int> ids = new(symbols.Count);

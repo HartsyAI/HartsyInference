@@ -9,8 +9,22 @@ public static class HfTokenizerJson
     public static bool DeclaresByteFallback(ReadOnlySpan<byte> json)
     {
         using JsonDocument doc = JsonDocument.Parse(json.ToArray());
-        return doc.RootElement.TryGetProperty("model", out JsonElement model) && model.ValueKind == JsonValueKind.Object
-            && model.TryGetProperty("byte_fallback", out JsonElement fallback) && fallback.ValueKind == JsonValueKind.True;
+        JsonElement root = doc.RootElement;
+        bool fallback = root.TryGetProperty("model", out JsonElement model) && model.ValueKind == JsonValueKind.Object
+            && model.TryGetProperty("byte_fallback", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
+        // A byte-level pre-tokenizer or decoder means a GPT-2-style file that happens to carry the flag.
+        return fallback && !MentionsByteLevel(root, "pre_tokenizer") && !MentionsByteLevel(root, "decoder");
+    }
+
+    private static bool MentionsByteLevel(JsonElement root, string stage)
+    {
+        if (!root.TryGetProperty(stage, out JsonElement element) || element.ValueKind != JsonValueKind.Object) return false;
+        if (element.TryGetProperty("type", out JsonElement type) && type.ValueKind == JsonValueKind.String && type.GetString() == "ByteLevel") return true;
+        foreach (string list in new[] { "pretokenizers", "decoders" })
+            if (element.TryGetProperty(list, out JsonElement items) && items.ValueKind == JsonValueKind.Array
+                && items.EnumerateArray().Any(static i => i.ValueKind == JsonValueKind.Object && i.TryGetProperty("type", out JsonElement t) && t.ValueKind == JsonValueKind.String && t.GetString() == "ByteLevel"))
+                return true;
+        return false;
     }
 
     /// <summary>Parses a byte-level-BPE <c>tokenizer.json</c> stream into a ready <see cref="GgufTokenizer"/>. The caller owns <paramref name="json"/> (this does not dispose it). <paramref name="extraStopIds"/> is forwarded to the tokenizer for end-of-turn handling. <paramref name="bosToken"/> / <paramref name="eosToken"/> name the added-token literals for families that do not use the Llama-3 names.</summary>

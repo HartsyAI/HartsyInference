@@ -265,4 +265,67 @@ public sealed class SentencePieceBpeTokenizerTests
         // What the reference library gives for the same text with the special token left out of it.
         Assert.Equal(tokenizer.Encode("a\n\n\nb    c").Concat(tokenizer.EncodeOrdinary("<ctrl0>")), ids);
     }
+
+    private static byte[] TinyWith(Action<JsonObject> edit)
+    {
+        JsonObject root = JsonNode.Parse(File.ReadAllText(Fixture("tokenizer_tiny.json")))!.AsObject();
+        edit(root);
+        return System.Text.Encoding.UTF8.GetBytes(root.ToJsonString());
+    }
+
+    [Fact]
+    public void ANormalizedAddedTokenThatContainsASpace_IsMatchedAsItsNormalizedForm()
+    {
+        byte[] json = TinyWith(root =>
+        {
+            int id = root["model"]!["vocab"]!.AsObject().Count;
+            root["model"]!["vocab"]!.AsObject()["x y"] = id;
+            root["added_tokens"]!.AsArray().Add(new JsonObject { ["id"] = id, ["content"] = "x y", ["single_word"] = false, ["lstrip"] = false, ["rstrip"] = false, ["normalized"] = true, ["special"] = false });
+        });
+        SentencePieceBpeTokenizer tokenizer = SentencePieceBpeTokenizer.FromTokenizerJson(json);
+
+        int[] ids = tokenizer.Encode("a x y b");
+
+        Assert.Contains(tokenizer.AddedTokenId("x y")!.Value, ids);
+    }
+
+    [Fact]
+    public void ALoneHighSurrogate_DoesNotSwallowTheCharacterAfterIt()
+    {
+        SentencePieceBpeTokenizer tokenizer = Tiny();
+
+        int[] ids = tokenizer.Encode("\uD83Da");
+
+        Assert.Equal(tokenizer.Encode("a"), ids[^1..]);
+    }
+
+    [Fact]
+    public void TheLegacyReaders_StillLoadWhatTheyAlwaysLoaded_WhereTheStrictCoreRefuses()
+    {
+        byte[] json = TinyWith(root =>
+        {
+            root["normalizer"] = new JsonObject { ["type"] = "NFC" };
+            root["added_tokens"]![0]!["lstrip"] = true;
+            root["model"]!["ignore_merges"] = false;
+        });
+
+        Assert.Throws<NotSupportedException>(() => SentencePieceBpeTokenizer.FromTokenizerJson(json));
+        Gemma4Tokenizer.FromTokenizerJson(json);
+        _ = new SentencePieceBpeJson(new MemoryStream(json));
+    }
+
+    [Theory]
+    [InlineData(false, "pre")]
+    [InlineData(false, "decoder")]
+    [InlineData(true, "none")]
+    public void AByteLevelFileThatCarriesTheFallbackFlag_IsNotReadAsSentencePiece(bool expected, string where)
+    {
+        byte[] json = TinyWith(root =>
+        {
+            if (where == "pre") root["pre_tokenizer"] = new JsonObject { ["type"] = "ByteLevel" };
+            if (where == "decoder") root["decoder"] = new JsonObject { ["type"] = "Sequence", ["decoders"] = new JsonArray(new JsonObject { ["type"] = "ByteLevel" }) };
+        });
+
+        Assert.Equal(expected, HfTokenizerJson.DeclaresByteFallback(json));
+    }
 }
