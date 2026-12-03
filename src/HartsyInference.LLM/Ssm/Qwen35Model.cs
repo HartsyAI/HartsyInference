@@ -9,6 +9,7 @@ using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Gguf.Codecs;
 
 namespace HartsyInference.LLM.Ssm;
 
@@ -217,10 +218,16 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         float* dp = (float*)dst.DataPointer;
         // A GGUF load keeps an F32 copy for the gather; a HuggingFace load reads the stored table's rows directly.
         Tensor table = _w.TryGetValue("__embed_f32", out Tensor? f32) ? f32 : W("token_embd.weight");
+        // A table kept in its GGUF quantization (SenseNova-Loop) is decoded one row at a time: rows are whole blocks of the codec.
+        IGgufCodec? codec = table.DType.IsQuantized ? GgufCodecRegistry.Get(table.DType) : null;
+        long rowBytes = codec is null ? 0 : (long)d / table.DType.BlockElementCount * table.DType.BlockByteSize;
+        if (codec is not null && d % table.DType.BlockElementCount != 0)
+            throw new NotSupportedException($"The {table.DType} embedding rows of {d} values are not whole blocks.");
         for (int s = 0; s < ids.Count; s++)
         {
             if ((uint)ids[s] >= (uint)VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[s]} is outside the {VocabSize}-token vocabulary.");
-            CopyEmbeddingRow(table, ids[s], d, dp + (long)s * d);
+            if (codec is not null) codec.DequantizeToF32((byte*)table.DataPointer + ids[s] * rowBytes, dp + (long)s * d, d);
+            else CopyEmbeddingRow(table, ids[s], d, dp + (long)s * d);
         }
     }
 
@@ -337,11 +344,18 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             // Embedding gather runs host-side over F32 rows: keep a dedicated F32 copy; the dict
             // entry stays QUANT so the (tied) lm-head Linear uses the fused quant GEMV.
+            // A SenseNova-Loop model never graph-decodes (its mHC runs on the host), so nothing else needs the whole table in F32 and a gather
+            // dequantizes just the rows it reads: 4 GB of host memory the 9B file does not take.
             Tensor embQ = w["token_embd.weight"];
-            Tensor embF32 = embQ.DType == DType.F32 ? embQ
-                : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
-                : embQ.CastTo(DType.F32);
-            w["__embed_f32"] = embF32;
+            bool gatherQuantizedRows = embQ.DType.IsQuantized
+                && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
+            if (!gatherQuantizedRows)
+            {
+                Tensor embF32 = embQ.DType == DType.F32 ? embQ
+                    : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
+                    : embQ.CastTo(DType.F32);
+                w["__embed_f32"] = embF32;
+            }
             GgufMetadata m = handle.Metadata;
             // "qwen35" (dense) or "qwen35moe" — the same hybrid GDN/full-attention trunk; qwen35moe adds a routed MoE
             // FFN + gated shared expert on every trunk layer (built below) and appends an MTP/NextN draft block.
