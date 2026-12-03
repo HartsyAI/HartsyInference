@@ -37,6 +37,7 @@ public sealed unsafe partial class Fibo2Pipeline
         int latentWidth = width / VaeSpatialScale;
 
         bool guided = CfgHelper.IsGuidanceActive(guidanceScale);
+        Fibo2StageDump? dump = Fibo2StageDump.Create(EngineKnobs.Fibo2StageDump.Value);
         List<Tensor> references = [];
         Tensor? conditional = null;
         Tensor? unconditional = null;
@@ -54,10 +55,14 @@ public sealed unsafe partial class Fibo2Pipeline
             {
                 using (Tensor taps = edit.VisionEncoder.EncodeMultiLayer(Backend, edit.ConditionalTokens, edit.VisionImages, TapLayers))
                     conditional = Fibo2TextBundles.Build(taps, (int)(taps.Shape[2] / TapLayers.Length));
+                dump?.Write("text_bundles", conditional);
                 if (guided)
                     unconditional = EncodeBundles(unconditionalTokens);
                 foreach (Tensor pixels in edit.ReferencePixels)
+                {
                     references.Add(EncodeReference(edit, pixels));
+                    dump?.Write($"reference_latent_{references.Count - 1}", references[^1]);
+                }
             }
             finally
             {
@@ -73,6 +78,7 @@ public sealed unsafe partial class Fibo2Pipeline
             if (MathF.Abs(initialSigma - 1f) > 1e-6f)
                 ScaleInPlace(latent, initialSigma);
 
+            dump?.Write("sigmas", Enumerable.Range(0, steps).Select(scheduler.SigmaAt).ToArray());
             _denoiserWeights.Preload();
             try
             {
@@ -84,6 +90,8 @@ public sealed unsafe partial class Fibo2Pipeline
                     Tensor velocity = Denoise(latent, scheduler.SigmaAt(i), conditional, unconditional, guidanceScale, references);
                     Tensor next = new(latent.Shape, DType.F32);
                     scheduler.Step(next, velocity, latent, i);
+                    dump?.Write($"step{i}_velocity", velocity);
+                    dump?.Write($"step{i}_latent", next);
                     velocity.Dispose();
                     latent.Dispose();
                     latent = next;
@@ -97,8 +105,9 @@ public sealed unsafe partial class Fibo2Pipeline
             }
             AfterWeightRelease(() => _transformer.EnumerateWeights(), "denoiser");
             DeviceMemoryTrace.Record(Backend, "fibo2: before VAE decode");
-            using Tensor decoded = DecodeLatent(latent);
+            using Tensor decoded = DecodeLatent(latent, dump);
             DeviceMemoryTrace.Record(Backend, "fibo2: after VAE decode");
+            dump?.Write("decoded", decoded);
             return (ImagePostProcessor.TensorToRgbBytes(decoded), (int)decoded.Shape[3], (int)decoded.Shape[2], resolvedSeed);
         }
         finally
