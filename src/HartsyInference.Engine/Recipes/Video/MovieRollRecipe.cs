@@ -117,6 +117,24 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
     public static IReadOnlyList<DType> DitHalfCastSources(IBackend backend) =>
         backend is HartsyInference.Cuda.CudaBackend ? [DType.BF16, DType.F32] : [DType.BF16];
 
+    /// <summary>The rolling sampler's options for a clip of <paramref name="chunks"/> output chunks: the distilled chain, no guidance. The chunks that drain the queue
+    /// after the last real chunk have that chunk's size (upstream <c>chunk_sizes[-1]</c>): four latent frames, except in a one-chunk clip, whose only chunk is
+    /// the first of five.</summary>
+    internal static MovieRollSamplerOptions SamplerOptions(int chunks) => new()
+    {
+        ChunkFrames = ChunkFrames,
+        FirstChunkFrames = FirstChunkFrames,
+        TailChunkFrames = chunks == 1 ? FirstChunkFrames : ChunkFrames,
+        NumChunks = chunks,
+        FullHistoryBlocks = FullHistoryBlocks,
+        ContextNoise = ContextNoise,
+        KvRecomputeEnabled = true,
+        KvRecomputeThreshold = KvRecomputeThreshold,
+        KvRecomputeRecentK = KvRecomputeRecentK,
+        // The distilled chain has no classifier-free guidance: a null Cfg is the no-CFG path.
+        Cfg = null,
+    };
+
     /// <summary>Builds the DiT from an open checkpoint: its blocks are converted and cast from the mapped file as the forward reaches them when the knob
     /// <c>numerics.movieRollStreamBlocks</c> is on and the backend has a streaming cache (<paramref name="streamLoader"/> is then the loader), otherwise the
     /// whole F16 DiT is converted and held. Everything the DiT keeps is added to <paramref name="loaders"/>. The caller has already refused a backend that cannot hold it.</summary>

@@ -41,7 +41,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
         List<double> errors = [];
         for (int i = 0; run.Reference.Weights.ContainsKey($"forward_{i:000}.window"); i++)
         {
-            Tensor window = run.Reference.Weights[$"forward_{i:000}.window"];
+            using Tensor window = LatentChannels(run.Reference.Weights[$"forward_{i:000}.window"]);
             float[] timesteps = [.. run.Reference.Weights[$"forward_{i:000}.t"].AsReadOnlySpan<float>().ToArray()];
             Tensor expected = run.Reference.Weights[$"forward_{i:000}.velocity"];
             using Tensor actual = run.Denoise(window, timesteps);
@@ -86,6 +86,18 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
         output.WriteLine($"ROLLOUT latents {actual.Shape}: relative RMS {whole:E3}; per latent frame max {perFrameErrors.Max():E3}, "
             + $"values {string.Join(" ", perFrameErrors.Select(v => v.ToString("E2")))} ({perFrame} values per frame)");
         Assert.True(whole <= RolloutBound, $"rollout relative RMS {whole:E3} exceeds {RolloutBound:E0}.");
+    }
+
+    /// <summary>The reference records the transformer's input, <c>[1, 65, F, H, W]</c>: the 32 latent channels, then the zero conditioning latents and the mask
+    /// of the text-to-video layout. The engine adds those itself and takes the 32 latent channels. Asserts the rest is zero, so an image-to-video recording is not mistaken for one.</summary>
+    private static Tensor LatentChannels(Tensor recorded)
+    {
+        long perChannel = recorded.Shape[2] * recorded.Shape[3] * recorded.Shape[4];
+        ReadOnlySpan<float> all = recorded.AsReadOnlySpan<float>();
+        foreach (float value in all[(int)(Channels * perChannel)..]) Assert.Equal(0f, value);
+        Tensor window = new(new TensorShape([1L, Channels, recorded.Shape[2], recorded.Shape[3], recorded.Shape[4]]), DType.F32);
+        all[..(int)(Channels * perChannel)].CopyTo(window.AsSpan<float>());
+        return window;
     }
 
     private static double RelativeRms(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual)
@@ -166,12 +178,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             Tensor latents = Reference.Weights["latents"];
             int totalFrames = (int)latents.Shape[2];
             int chunks = (totalFrames - 1) / MovieRollRecipe.ChunkFrames;
-            MovieRollSamplerOptions options = new()
-            {
-                ChunkFrames = MovieRollRecipe.ChunkFrames, FirstChunkFrames = MovieRollRecipe.FirstChunkFrames, NumChunks = chunks,
-                FullHistoryBlocks = MovieRollRecipe.FullHistoryBlocks, ContextNoise = MovieRollRecipe.ContextNoise, KvRecomputeEnabled = true,
-                KvRecomputeThreshold = MovieRollRecipe.KvRecomputeThreshold, KvRecomputeRecentK = MovieRollRecipe.KvRecomputeRecentK, Cfg = null,
-            };
+            MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks);
             int draw = 0;
             Tensor Noise(int frames)
             {
