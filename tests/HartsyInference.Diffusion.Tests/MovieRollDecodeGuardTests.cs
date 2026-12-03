@@ -7,7 +7,7 @@ using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The pre-sampling decode guard: a clip whose VAE decode cannot fit the device (the decoder's 3,324 MiB of weights plus 11 times the largest activation of the chunk the pipeline
+/// <summary>The pre-sampling decode guard: a clip whose VAE decode cannot fit the device (the decoder's 3,324 MiB of weights plus 16 times the largest activation of the chunk the pipeline
 /// picks) is refused with a plain message before any text encoding or sampling; a clip that fits, a backend that reports no memory and the CPU are left alone.</summary>
 public sealed class MovieRollDecodeGuardTests
 {
@@ -24,17 +24,24 @@ public sealed class MovieRollDecodeGuardTests
     }
 
     [Fact]
-    public void TheDefaultClipAnd720pFitA24GbCard()
+    public void TheDefaultClipFitsA24GbCardAnd720pDoesNot()
     {
-        Assert.Null(Refusal(864, 480, 24_082));   // 3,324 + 11 x 810 MiB = 12,234 MiB
-        Assert.Null(Refusal(1280, 720, 24_082));  // 3,324 + 11 x 1,800 MiB = 23,124 MiB
+        Assert.Null(Refusal(864, 480, 24_082));   // 3,324 + 16 x 810 MiB = 16,284 MiB
+        // 3,324 + 16 x 1,800 MiB = 32,124 MiB: past a 24 GB card by the measured pool-used peak (14.2 to 16.1 times the largest activation), so this pipeline does not decode 720p on 24 GB.
+        string? message = Refusal(1280, 720, 24_082);
+        Assert.NotNull(message);
+        Assert.Contains("1280x720", message);
+        Assert.Contains("32124 MiB", message);
     }
 
     [Fact]
-    public void A12GbCardDecodesTheDefaultClip()
+    public void A12GbCardDecodes480pButNotTheDefaultClip()
     {
-        Assert.Null(Refusal(864, 480, 12_288));   // 12,234 of 12,288 MiB
-        Assert.Null(Refusal(480, 272, 12_288));
+        Assert.Null(Refusal(480, 272, 12_288));   // 3,324 + 16 x 255 = 7,404 MiB
+        Assert.NotNull(Refusal(864, 480, 12_288)); // 16,284 MiB
+        // 640x384 is 3,324 + 16 x 480 = 11,004 of 12,288 MiB: it passes the arithmetic against the device total. On Windows the process gets about 8 GiB of such a card and the decode paged for
+        // 1,262 s (measured), which the guard does not catch: there is no process-budget API to compare with.
+        Assert.Null(Refusal(640, 384, 12_288));
     }
 
     [Fact]
@@ -47,7 +54,7 @@ public sealed class MovieRollDecodeGuardTests
         Assert.Contains("24082 MiB", message);
         Assert.Contains("megapixels", message);
         Assert.Contains("Request a smaller size", message);
-        // The example size it names fits: the largest 16:9 area at this card is about 1.1 megapixels (1280x720 and a little more).
+        // The example size it names fits.
         System.Text.RegularExpressions.Match example = System.Text.RegularExpressions.Regex.Match(message!, @"for example (\d+)x(\d+)");
         Assert.True(example.Success);
         Assert.Null(Refusal(int.Parse(example.Groups[1].Value), int.Parse(example.Groups[2].Value), 24_082));
@@ -66,12 +73,12 @@ public sealed class MovieRollDecodeGuardTests
         using CpuBackend cpu = new();
         using HunyuanVideo15Dit dit = new(tiny);
 
-        // A card of 12,288 MiB: a 1920x1088 decode (68 x 120 latent grid) is refused, the 864x480 one (30 x 54) is not.
+        // A card of 12,288 MiB: a 1920x1088 decode (68 x 120 latent grid) is refused, the 480x272 one (17 x 30) is not.
         IBackend reported = ReportedVramBackend.Wrap(cpu, freeBytes: 11_000 * Mib, totalBytes: 12_288 * Mib, out _);
         using MovieRollPipeline pipeline = new(reported, dit, new HunyuanVideo15Vae(HunyuanVideo15VaeConfig.Default), MovieRollSchedule.Base(4, 2, 5.0));
         NotSupportedException refused = Assert.Throws<NotSupportedException>(() => pipeline.RequireDecodeFits(68, 120));
         Assert.Contains("1920x1088", refused.Message);
-        pipeline.RequireDecodeFits(30, 54);
+        pipeline.RequireDecodeFits(17, 30);
 
         // The CPU backend reports no device memory: nothing to check.
         using MovieRollPipeline onCpu = new(cpu, dit, new HunyuanVideo15Vae(HunyuanVideo15VaeConfig.Default), MovieRollSchedule.Base(4, 2, 5.0));
