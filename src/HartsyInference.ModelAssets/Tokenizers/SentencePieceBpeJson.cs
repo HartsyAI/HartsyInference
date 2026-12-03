@@ -4,7 +4,7 @@ namespace HartsyInference.ModelAssets.Tokenizers;
 /// Breeze's callers rely on (added tokens such as <c>&lt;bos&gt;</c>, <c>&lt;|AUDIO|&gt;</c>, <c>[S0]</c> are matched literally anywhere in the text, longest first).</summary>
 public sealed class SentencePieceBpeJson
 {
-    private static readonly SentencePieceBpeOptions LegacyOptions = new() { Matching = AddedTokenMatching.RawText, RefusePreTokenizers = false };
+    private static readonly SentencePieceBpeOptions LegacyOptions = new() { Matching = AddedTokenMatching.RawText, Strict = false };
 
     private readonly SentencePieceBpeTokenizer _core;
 

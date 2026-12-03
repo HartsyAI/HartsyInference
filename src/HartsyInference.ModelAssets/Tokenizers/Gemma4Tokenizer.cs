@@ -17,7 +17,7 @@ public sealed class Gemma4Tokenizer : ILtx2PromptTokenizer
     /// <summary>Sequence length LTX-2.5 pads Gemma 4 conditioning up to.</summary>
     public const int LtxMinLength = 1024;
 
-    private static readonly SentencePieceBpeOptions LegacyOptions = new() { Matching = AddedTokenMatching.RawText, RefusePreTokenizers = false };
+    private static readonly SentencePieceBpeOptions LegacyOptions = new() { Matching = AddedTokenMatching.RawText, Strict = false };
 
     private readonly SentencePieceBpeTokenizer _core;
 
