@@ -202,8 +202,7 @@ public sealed class FrameKvCache : IDisposable
             if (keys.DType != storage && keys.DType != DType.F32)
                 throw new ArgumentException($"The cache stores {storage}; a slot arrives in F32 or {storage}, not {keys.DType}.", nameof(keys));
             _tokens = (int)keys.Shape[0];
-            _width = (int)keys.Shape[1];
-            rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage);
+            _width = (int)keys.Shape[1];            rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage);
             long at = (long)frame * _tokens;
             WriteRows(rows.Keys!, keys, at);
             WriteRows(rows.Values!, values, at);
@@ -271,8 +270,8 @@ public sealed class FrameKvCache : IDisposable
         return rows;
     }
 
-    /// <summary>A slot of a resident cache: the layer's last pair as written when it is this slot's, else a copy of the slot's rows
-    /// kept until the layer is written again.</summary>
+    /// <summary>A slot of a resident cache: the layer's last pair as written when it is this slot's, else a copy of the slot's rows,
+    /// one per slot read, all kept until the layer is written again (so reading several slots in turn leaves each one valid).</summary>
     private (Tensor Keys, Tensor Values) Read(int layer, int frame)
     {
         RequireFrame(frame);
@@ -281,9 +280,8 @@ public sealed class FrameKvCache : IDisposable
             throw new InvalidOperationException($"Layer {layer} has no keys and values stored in slot {frame}.");
         if (rows.LastFrame == frame)
             return (rows.LastKeys!, rows.LastValues!);
-        if (rows.ReadFrame != frame)
+        if (rows.ReadKeys[frame] is null)
         {
-            rows.DropRead();
             long at = (long)frame * _tokens;
             Tensor keys = CopyRows(rows.Keys!, at, _tokens);
             Tensor values;
@@ -298,7 +296,7 @@ public sealed class FrameKvCache : IDisposable
             }
             rows.KeepRead(frame, keys, values);
         }
-        return (rows.ReadKeys!, rows.ReadValues!);
+        return (rows.ReadKeys[frame]!, rows.ReadValues[frame]!);
     }
 
     /// <summary>The prefix the attention of layer <paramref name="layer"/> reads for frame <paramref name="frame"/>: the buffers and
@@ -325,11 +323,9 @@ public sealed class FrameKvCache : IDisposable
 
         public Tensor? LastValues { get; private set; }
 
-        public int ReadFrame { get; private set; } = -1;
+        public Tensor?[] ReadKeys { get; } = new Tensor?[frames];
 
-        public Tensor? ReadKeys { get; private set; }
-
-        public Tensor? ReadValues { get; private set; }
+        public Tensor?[] ReadValues { get; } = new Tensor?[frames];
 
         /// <summary>Allocates and pins the buffers on the first write. The fill covers the whole buffer, so a device backend binds fresh
         /// memory instead of uploading host bytes before the first partial write.</summary>
@@ -387,14 +383,17 @@ public sealed class FrameKvCache : IDisposable
             (LastFrame, LastKeys, LastValues) = (-1, null, null);
         }
 
-        public void KeepRead(int frame, Tensor keys, Tensor values) => (ReadFrame, ReadKeys, ReadValues) = (frame, keys, values);
+        public void KeepRead(int frame, Tensor keys, Tensor values) => (ReadKeys[frame], ReadValues[frame]) = (keys, values);
 
-        /// <summary>Frees the copy handed to a reader (a write that took it as its slot frees it too; a second dispose does nothing).</summary>
+        /// <summary>Frees the copies handed to readers (a write that took one as its slot frees it too; a second dispose does nothing).</summary>
         public void DropRead()
         {
-            ReadKeys?.Dispose();
-            ReadValues?.Dispose();
-            (ReadFrame, ReadKeys, ReadValues) = (-1, null, null);
+            for (int f = 0; f < ReadKeys.Length; f++)
+            {
+                ReadKeys[f]?.Dispose();
+                ReadValues[f]?.Dispose();
+                (ReadKeys[f], ReadValues[f]) = (null, null);
+            }
         }
 
         public void Release(IBackend backend)

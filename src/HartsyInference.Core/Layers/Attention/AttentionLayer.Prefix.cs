@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Layers.Attention;
@@ -12,26 +13,52 @@ public sealed partial class AttentionLayer
     // The backend whose rows refused the in-place prefix call; later calls on it copy the rows without asking again.
     private IBackend? _prefixViewRefusedBy;
 
-    /// <summary>The dtype the token-major call of this layer reads its keys and values in on <paramref name="backend"/> when they
-    /// arrive in <paramref name="act"/>: F16 when the row the backend plans for an F32 call of <paramref name="tokens"/> rows casts
-    /// its operands to F16 with saturation (cuDNN's cast row on CUDA), else <paramref name="act"/>. A cache that keeps keys and
-    /// values for this layer and stores them in this dtype moves that cast from every read to its one write, and the call reads the
-    /// same values. CPU and Vulkan, whose F32 calls compute in F32, keep <paramref name="act"/>.</summary>
-    public DType KvReadDType(IBackend backend, DType act, int tokens)
+    // Layers whose prefix call over narrowed buffers fell back to the copy, warned about once each.
+    private int _narrowFallbackWarned;
+
+    /// <summary>The dtype a cache of this layer's keys and values should store them in on <paramref name="backend"/> when they arrive
+    /// in <paramref name="act"/>, for calls of <paramref name="queryTokens"/> query rows over <paramref name="queryTokens"/> up to
+    /// <paramref name="maxKeyTokens"/> keys: F16 when, at both lengths, the row the backend plans for the F32 call casts its operands to
+    /// F16 with saturation (cuDNN's cast row on CUDA) and the same row takes the F16 call over a leading-rows view in place. Else
+    /// <paramref name="act"/>. Under F16 the cast moves from every read to the one write, and the row reads the values it read before.
+    /// A row health and refusals can change at run time; a call the row then does not serve attends over the F16 history widened to
+    /// <paramref name="act"/>, a rounding change the layer logs (see <see cref="TryAttendPrefixInPlace"/>). CPU and Vulkan, whose F32
+    /// calls compute in F32, keep <paramref name="act"/>.</summary>
+    public DType KvReadDType(IBackend backend, DType act, int queryTokens, int maxKeyTokens)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        ArgumentOutOfRangeException.ThrowIfLessThan(tokens, 1);
-        if (act != DType.F32 || !TokenMajorServed(backend, 1, tokens, tokens, act, default))
+        ArgumentOutOfRangeException.ThrowIfLessThan(queryTokens, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxKeyTokens, queryTokens);
+        if (act != DType.F32)
             return act;
+        foreach (int keys in (ReadOnlySpan<int>)[queryTokens, maxKeyTokens])
+        {
+            if (!TokenMajorServed(backend, 1, queryTokens, keys, act, default) || !CastRowServesView(backend, act, queryTokens, keys, maxKeyTokens))
+                return act;
+        }
+        return DType.F16;
+    }
+
+    /// <summary>Whether the F32 call of <paramref name="keys"/> keys plans to a saturating F16 cast row, and the F16 call over the leading
+    /// rows of a <paramref name="bufferRows"/>-row buffer plans to that same row.</summary>
+    private bool CastRowServesView(IBackend backend, DType act, int queryTokens, int keys, int bufferRows)
+    {
         // Shape only: planning never touches the storage, which a new tensor allocates on first touch.
-        TensorShape shape = new(tokens, (long)_config.Heads * _config.HeadDim);
-        TensorShape kvShape = new(tokens, (long)_config.KvHeads * _config.HeadDim);
-        using Tensor q = new(shape, act), output = new(shape, act), k = new(kvShape, act), v = new(kvShape, act);
-        AttentionCall call = TokenMajorCall(output, q, k, v, 1, default);
-        AttentionKernelCapability? row = backend.PlanAttention(in call).Row?.Capability;
-        bool narrowsToF16 = row is not null && (row.Lowering & AttentionLowering.Cast) != 0 && row.Saturates
-            && (row.QueryTypes & AttentionDTypes.F16) != 0 && (row.KvTypes & AttentionDTypes.F16) != 0;
-        return narrowsToF16 ? DType.F16 : act;
+        long qWidth = (long)_config.Heads * _config.HeadDim, kvWidth = (long)_config.KvHeads * _config.HeadDim;
+        using Tensor q = new(new TensorShape(queryTokens, qWidth), act), output = new(new TensorShape(queryTokens, qWidth), act);
+        using Tensor k = new(new TensorShape(keys, kvWidth), act), v = new(new TensorShape(keys, kvWidth), act);
+        AttentionKernelCapability? wide = backend.PlanAttention(TokenMajorCall(output, q, k, v, 1, default)).Row?.Capability;
+        if (wide is null || (wide.Lowering & AttentionLowering.Cast) == 0 || !wide.Saturates
+            || (wide.QueryTypes & AttentionDTypes.F16) == 0 || (wide.KvTypes & AttentionDTypes.F16) == 0)
+            return false;
+        using Tensor q16 = new(new TensorShape(queryTokens, qWidth), DType.F16), output16 = new(new TensorShape(queryTokens, qWidth), DType.F16);
+        using Tensor buffer = new(new TensorShape(bufferRows, kvWidth), DType.F16), buffer2 = new(new TensorShape(bufferRows, kvWidth), DType.F16);
+        AttentionCall view = TokenMajorCall(output16, q16, buffer, buffer2, 1, default) with
+        {
+            Key = AttentionOperand.LeadingRows(buffer, keys, _config.KvHeads, _config.HeadDim),
+            Value = AttentionOperand.LeadingRows(buffer2, keys, _config.KvHeads, _config.HeadDim),
+        };
+        return backend.PlanAttention(in view).Row?.Capability.Id == wide.Id;
     }
 
     /// <summary>Hands K and V to the prefix rewrite. A batch, a bias or a capture is refused, with Q, K and V disposed.</summary>
@@ -133,6 +160,12 @@ public sealed partial class AttentionLayer
     /// does not read them in place. Q is disposed when this throws.</summary>
     private (Tensor K, Tensor V) CopyPrefix(IBackend backend, Tensor q, in KvPrefix prefix, DType act)
     {
+        // Narrowed buffers reach here only when the row KvReadDType planned no longer serves the call (a cuDNN breaker, a decline):
+        // the history was rounded for that row, and the row that runs now would have read it unrounded. Not silent.
+        if (prefix.Keys.DType != act && Interlocked.Exchange(ref _narrowFallbackWarned, 1) == 0)
+            Logs.Warning($"[Attention] A {prefix.Keys.DType} key/value cache was stored for a row that cast to it, but this {act} call "
+                + $"({prefix.Tokens} keys) did not run on that row; it attends over the {prefix.Keys.DType}-rounded history widened to {act}, "
+                + $"which differs in rounding from an uncached {act} history. Logged once per layer.");
         Tensor? keys = null;
         try
         {

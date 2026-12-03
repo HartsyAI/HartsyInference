@@ -35,7 +35,7 @@ public sealed class AttentionPrefixRewriteTests
     public void TheCpuReadsKeysAndValuesInTheCallsDtype()
     {
         using CpuBackend cpu = new();
-        Assert.Equal(DType.F32, PrefixRig.Layer(2, 128).KvReadDType(cpu, DType.F32, tokens: 64));
+        Assert.Equal(DType.F32, PrefixRig.Layer(2, 128).KvReadDType(cpu, DType.F32, queryTokens: 64, maxKeyTokens: 640));
     }
 
     [Fact]
@@ -58,8 +58,8 @@ public sealed class AttentionPrefixRewriteGpuTests
     public void CudaReadsAnF32CallsKeysAndValuesInF16()
     {
         using CudaBackend cuda = new(0, PtxDirectory());
-        Assert.Equal(DType.F16, PrefixRig.Layer(2, 128).KvReadDType(cuda, DType.F32, tokens: 64));
-        Assert.Equal(DType.F16, PrefixRig.Layer(2, 128).KvReadDType(cuda, DType.F16, tokens: 64));
+        Assert.Equal(DType.F16, PrefixRig.Layer(2, 128).KvReadDType(cuda, DType.F32, queryTokens: 64, maxKeyTokens: 640));
+        Assert.Equal(DType.F16, PrefixRig.Layer(2, 128).KvReadDType(cuda, DType.F16, queryTokens: 64, maxKeyTokens: 640));
     }
 
     /// <summary>The F16 buffers read in place give the bytes the F32 joined history gives through the cast row: the same values reach the

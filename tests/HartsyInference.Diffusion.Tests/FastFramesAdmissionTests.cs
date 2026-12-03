@@ -5,7 +5,7 @@ using Xunit;
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The frame-wise cache's admission check: a clip whose cache does not fit the free VRAM is refused before any frame is
-/// denoised, a backend that reports no VRAM is not checked, and the slot dtype is the one the rollout writes (F32 when the attention
+/// denoised, a backend that reports no VRAM is not checked, and the slot dtype is the one the cache stores (F32 when the attention
 /// branch is F32).</summary>
 public sealed class FastFramesAdmissionTests
 {
@@ -23,7 +23,8 @@ public sealed class FastFramesAdmissionTests
             freeBytes: 6 * Gib, totalBytes: 12 * Gib);
     }
 
-    /// <summary>S runs F32 slots (its inner width is 1536, so no F16 branches): the same clip is about 11.6 GiB with the joined prefix.</summary>
+    /// <summary>F32 slots (S's branch dtype; a resident S cache on CUDA stores F16 instead, see <c>FastFramesKvPrefixPlanTests</c>, while an
+    /// offloaded one and a backend without the F16 read keep F32): the same clip is about 11.6 GiB with the joined prefix.</summary>
     [Fact]
     public void AnF32SClipOf81FramesNeedsAboutElevenPointSixGiB()
     {

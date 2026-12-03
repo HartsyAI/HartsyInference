@@ -57,11 +57,12 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
             ? DitDtype.Act : DType.F32;
 
     /// <summary>The dtype a resident <see cref="FrameKvCache"/> for <see cref="ForwardFrame"/> stores in on <paramref name="backend"/>,
-    /// at <paramref name="tokensPerFrame"/> tokens per frame: the dtype the self-attention reads its keys and values in. That is the
-    /// branch dtype, except under F32 branches on a backend that casts the attention's F32 operands to F16 (CUDA's cuDNN row), where
-    /// it is F16: the attention reads the same values either way, and the cache takes half the memory and no per-step cast.</summary>
-    public DType FrameCacheDType(IBackend backend, int tokensPerFrame) =>
-        _blocks[0].SelfAttentionKvDType(backend, BranchActivation(backend, singleGroup: true), tokensPerFrame);
+    /// at <paramref name="tokensPerFrame"/> tokens per frame and up to <paramref name="maxFrames"/> frames: the dtype the self-attention
+    /// reads its keys and values in. That is the branch dtype, except under F32 branches on a backend whose planned row casts the
+    /// attention's F32 operands to F16 at both the shortest and the longest prefix and reads the cache in place (CUDA's cuDNN row), where
+    /// it is F16: that row reads the same values either way, and the cache takes half the memory and no per-step cast.</summary>
+    public DType FrameCacheDType(IBackend backend, int tokensPerFrame, int maxFrames) =>
+        _blocks[0].SelfAttentionKvDType(backend, BranchActivation(backend, singleGroup: true), tokensPerFrame, checked(tokensPerFrame * maxFrames));
 
     /// <summary>The dtype one forward's branches compute in: <see cref="BranchActivation"/>, or F32 for a forward with an image
     /// context, whose path is F32-only, or the step cache, which keeps today's path. Context parallelism runs the same dtype

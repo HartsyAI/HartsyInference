@@ -1,6 +1,10 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Video.Pipelines;
 using Xunit;
@@ -95,6 +99,23 @@ public sealed class FastFramesKvPrefixTests
         }
     }
 
+    /// <summary>Reading two earlier slots of one layer in turn leaves both reads valid until the layer is written again.</summary>
+    [Fact]
+    public void TwoEarlierSlotsReadInTurnStayValid()
+    {
+        using CpuBackend backend = new();
+        using FrameKvCache cache = new(backend, layers: 1, maxFrames: 3);
+        for (int f = 0; f < 3; f++)
+            cache.Set(0, f, Slot(2, 4, 10f * (f + 1)), Slot(2, 4, -10f * (f + 1)));
+
+        Tensor first = cache.Keys(0, 0);
+        Tensor second = cache.Keys(0, 1);
+
+        Assert.Equal(10f, first.AsSpan<float>()[0]);
+        Assert.Equal(20f, second.AsSpan<float>()[0]);
+        Assert.Same(first, cache.Keys(0, 0));
+    }
+
     [Fact]
     public void ASlotOfAnotherDtypeThanF32OrTheStorageIsRefused()
     {
@@ -102,6 +123,60 @@ public sealed class FastFramesKvPrefixTests
         using FrameKvCache cache = new(backend, layers: 1, maxFrames: 2, storage: DType.F16);
         Assert.Throws<ArgumentException>(() => cache.Set(0, 0, new Tensor(new TensorShape([2L, 4]), DType.BF16), new Tensor(new TensorShape([2L, 4]), DType.BF16)));
         Assert.False(cache.Has(0, 0));
+    }
+}
+
+/// <summary>The cache dtype the Wan transformer picks, against a backend that plans a token-major row shaped like CUDA's cuDNN cast row (F32
+/// operands cast to F16 with saturation, half operands read through a view) and against the CPU. Nothing runs; only planning is asked.</summary>
+public sealed class FastFramesCacheDTypeTests
+{
+    [Fact]
+    public void F32BranchesOnABackendWhoseRowCastsToF16StoreF16AndTheCpuKeepsF32()
+    {
+        using TinyWanCheckpoint checkpoint = new();
+        using WanVideoTransformer transformer = new(new WanVideoConfig
+        {
+            NumHeads = TinyWanCheckpoint.Heads, HeadDim = TinyWanCheckpoint.HeadDim, NumLayers = TinyWanCheckpoint.Layers,
+            FfnDim = TinyWanCheckpoint.Ffn, InChannels = TinyWanCheckpoint.Channels, OutChannels = TinyWanCheckpoint.Channels,
+            VaeLatentChannels = TinyWanCheckpoint.Channels, TextDim = TinyWanCheckpoint.TextDim, FreqDim = TinyWanCheckpoint.FreqDim,
+            VaeSpatialCompression = 8,
+        });
+        transformer.LoadWeights(checkpoint.Weights);
+        using CpuBackend cpu = new();
+
+        Assert.Equal(DType.F16, transformer.FrameCacheDType(CastRowPlanner.Create(cpu, castRow: true), tokensPerFrame: 4, maxFrames: 21));
+        Assert.Equal(DType.F32, transformer.FrameCacheDType(CastRowPlanner.Create(cpu, castRow: false), tokensPerFrame: 4, maxFrames: 21));
+        Assert.Equal(DType.F32, transformer.FrameCacheDType(cpu, tokensPerFrame: 4, maxFrames: 21));
+    }
+
+    /// <summary>A CPU backend that serves token-major attention and plans it with one row: a saturating F16 cast row, or an F32 one.</summary>
+    public class CastRowPlanner : DispatchProxy
+    {
+        private CpuBackend? _cpu;
+        private IReadOnlyList<AttentionKernelRow>? _rows;
+
+        public static IBackend Create(CpuBackend cpu, bool castRow)
+        {
+            IBackend backend = DispatchProxy.Create<IBackend, CastRowPlanner>();
+            CastRowPlanner proxy = (CastRowPlanner)(object)backend;
+            proxy._cpu = cpu;
+            AttentionKernelCapability capability = new()
+            {
+                Id = "test.tokenmajor", Entry = AttentionRoute.TokenMajor,
+                QueryTypes = AttentionDTypes.F32 | AttentionDTypes.F16, KvTypes = AttentionDTypes.F32 | AttentionDTypes.F16,
+                Layouts = AttentionLayouts.TokenMajor, StridedViews = true,
+                Lowering = castRow ? AttentionLowering.Cast : AttentionLowering.None, Saturates = castRow,
+            };
+            proxy._rows = [new DelegateAttentionRow(capability, null, static (in AttentionCall _) => true, static (in AttentionCall _) => true)];
+            return backend;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod!.Name switch
+        {
+            "get_SupportsTokenMajorAttention" => true,
+            nameof(IBackend.PlanAttention) => AttentionPlanner.Plan(_rows!, (AttentionCall)args![0]!),
+            _ => targetMethod.Invoke(_cpu, args),
+        };
     }
 }
 
