@@ -1213,6 +1213,12 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   RWKV-6 rescale) and the SigLIP mmproj swap under [Weight layout](#weight-layout--transpose--converter-parity).
 - **Qwen3.5 Gated DeltaNet:** missing `q *= 1/√head_dim` before the recurrence produces fluent-looking
   word salad (not a crash).
+- **A Qwen3.5-family GGUF writes `tokenizer.ggml.pre = qwen35`, which must select the Qwen3.5 split regex (`GgufTokenizer.Qwen35PreTokenRegex`) and NFC.
+  Unmapped it fell to the GPT-2 default split, and a paragraph break after a full stop became two newline tokens (ids 198, 198) where the
+  reference has one (271), a quiet difference in every prompt with a blank line. Found by encoding the same chat message through the GGUF's own
+  template and tokenizer and comparing ids with the Hugging Face tokenizer (`SenseNovaLoopRealTokenizerTests`, `GgufTokenizerCorpusTests`).
+  The SenseNova-Loop-9B release's own `tokenizer.json` has the Qwen2 split (no combining marks), the Qwen3.5 base and llama.cpp's `qwen35` have
+  the mark-aware one; the engine follows the GGUF's name, so only text with combining marks (Hindi, Thai) differs from that release file.
 - **Some llama.cpp Qwen3.5 GGUFs store the Gated DeltaNet value heads TILED when there are more value than key heads.** In the
   SenseNova fork at 24ea7bb (conversion/qwen.py `_LinearAttentionVReorderBase`) that covers qkv V rows, z, a, b, `A_log`, `dt_bias`,
   conv V channels and the `out_proj` columns. This engine and transformers use GROUPED order (value head `h` reads key head `h / repeat`).
