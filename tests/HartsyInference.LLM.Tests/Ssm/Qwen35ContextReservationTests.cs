@@ -81,11 +81,7 @@ public sealed class Qwen35ContextReservationTests
         Assert.True(grown.ContextCapacity > Built);
         using Qwen35Model large = Tiny(1024);
         large.ResetState();
-        float[] want = [];
-        for (int i = 0; i < 60; i += 20) want = large.ForwardLastLogits(backend, ids[i..(i + 20)]);
-        for (int i = 20; i < 60; i++) { } // the one-shot prefill below is the reference for the last position
-        large.ResetState();
-        float[] reference = large.ForwardLastLogits(backend, ids);
+        float[] reference = large.ForwardLastLogits(backend, ids);   // one prefill of all 60 tokens is the reference for the last position
         Assert.Equal(reference.Length, last.Length);
         double num = 0, den = 0;
         for (int i = 0; i < reference.Length; i++) { num += (reference[i] - (double)last[i]) * (reference[i] - last[i]); den += (double)reference[i] * reference[i]; }
@@ -123,6 +119,39 @@ public sealed class Qwen35ContextReservationTests
         Assert.Contains("4.0 GiB free", error.Message);
         Qwen35Model.RequireKvFits(200_000, DType.F16, 11L << 30, 0);       // a backend that reports no free memory refuses nothing
         Qwen35Model.RequireKvFits(1_000, DType.F32, 1L << 30, 4L << 30);
+    }
+
+    [Fact]
+    public void TheContextLimitStopsAReservationAndAGrowth_InPlainWords()
+    {
+        using CpuBackend backend = new();
+        using Qwen35Model model = Tiny(Built);
+        model.ContextLimit = 100;
+        model.ReserveContext(90, 0, backend);
+        Assert.Equal(100, model.ContextCapacity);   // rounded to 1 024 but clamped to the declared context
+        InvalidOperationException tooLong = Assert.Throws<InvalidOperationException>(() => model.ReserveContext(120, 0, backend));
+        Assert.Contains("past this model's context of 100", tooLong.Message);
+        model.ResetState();
+        model.ReserveContext(60, 0, backend);
+        using Tensor embeds = new(new TensorShape(1, 60, model.DModel), DType.F32);
+        model.EmbedLookup(embeds, Ids(60));
+        using (Tensor head = model.ForwardEmbedsHidden(backend, embeds, 60)) { }
+        InvalidOperationException grown = Assert.Throws<InvalidOperationException>(() => { for (int i = 0; i < 60; i++) model.ForwardLastLogits(backend, [Cycle[0]]); });
+        Assert.Contains("Shorten the prompt or the reply limit", grown.Message);
+        // a model that refused a request serves the next one
+        model.ResetState();
+        model.ReserveContext(10, 0, backend);
+    }
+
+    [Fact]
+    public void GraphDecodeRunsOnlyWhenTheWholeRequestFitsTheBuiltCapacity()
+    {
+        using Qwen35Model model = Tiny(Built);
+        Assert.True(SsmGenerationPipeline.GraphDecodeFits(model, 10, 14));        // 10 + 14 + 8 = 32
+        Assert.False(SsmGenerationPipeline.GraphDecodeFits(model, 10, 15));       // one past: eager decode
+        Assert.False(SsmGenerationPipeline.GraphDecodeFits(model, 100, 4));       // a long prompt
+        Assert.False(SsmGenerationPipeline.GraphDecodeFits(model, 10, int.MaxValue));
+        Assert.True(SsmGenerationPipeline.GraphDecodeFits(new RecordingModel(), 1_000_000, 1_000_000));   // a model that does not size its cache is not limited
     }
 
     /// <summary>Stands in for a model whose cache is not the point: it records what the pipeline asks it to reserve.</summary>
@@ -176,6 +205,44 @@ public sealed class Qwen35ContextReservationTests
         {
             Hidden(small, cuda, 40, 40);
             Assert.Equal(DType.F32, small.KvStorageDType);
+        }
+    }
+
+    /// <summary>On CUDA the cache grows more than once while a reply is decoded, in F32 (a short prompt) and in F16 (a long one), and the last position still matches a model built long.</summary>
+    [Trait("Category", "GpuIntegration")]
+    [CudaFact]
+    public void OnCuda_TheCacheGrowsMoreThanOnce_InF32AndInF16()
+    {
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        foreach ((int prompt, int total, DType expected, double bound) in new[] { (20, 120, DType.F32, 5e-3), (1000, 1200, DType.F16, 4e-2) })
+        {
+            using Qwen35Model grown = Tiny(Built);
+            using Qwen35Model reference = Tiny(4096);
+            cuda.PreloadWeights(grown.EnumerateWeights());
+            int[] ids = Ids(total);
+            grown.ResetState();
+            grown.ReserveContext(prompt, 0, cuda);
+            int firstCapacity = grown.ContextCapacity;
+            Assert.Equal(expected, grown.KvStorageDType);
+            using (Tensor head = new(new TensorShape(1, prompt, grown.DModel), DType.F32))
+            {
+                grown.EmbedLookup(head, ids[..prompt]);
+                using Tensor discarded = grown.ForwardEmbedsHidden(cuda, head, prompt);
+            }
+            int growths = 0, capacity = firstCapacity;
+            float[] last = [];
+            for (int i = prompt; i < total; i++)
+            {
+                last = grown.ForwardLastLogits(cuda, [ids[i]]);
+                if (grown.ContextCapacity != capacity) { growths++; capacity = grown.ContextCapacity; }
+            }
+            Assert.True(growths >= 2, $"{expected}: the cache grew {growths} time(s)");
+            Assert.Equal(expected, grown.KvStorageDType);   // the dtype never changes mid-request
+            reference.ResetState();
+            float[] want = reference.ForwardLastLogits(cuda, ids);
+            double num = 0, den = 0;
+            for (int i = 0; i < want.Length; i++) { num += (want[i] - (double)last[i]) * (want[i] - last[i]); den += (double)want[i] * want[i]; }
+            Assert.True(Math.Sqrt(num / den) < bound, $"{expected}: decoded across {growths} growths, relRMS {Math.Sqrt(num / den)}");
         }
     }
 }

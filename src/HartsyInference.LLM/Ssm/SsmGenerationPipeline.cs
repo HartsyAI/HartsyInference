@@ -46,6 +46,11 @@ public sealed class SsmGenerationPipeline
         catch (Exception ex) { HartsyInference.Core.Logging.Logs.Warning($"ssm weight preload failed (continuing lazy): {ex.Message}"); }
     }
 
+    /// <summary>Whether graph decode may run a request of <paramref name="promptTokens"/> and <paramref name="maxTokens"/>: always for a model that does not size its cache, and for a Qwen3.5-family
+    /// model only when prompt, reply limit and the 8-token margin fit the capacity it was built with (so the cache it runs on is the one it always had).</summary>
+    internal static bool GraphDecodeFits(ISsmModel model, int promptTokens, int maxTokens) =>
+        model is not Qwen35Model sized || (long)promptTokens + Math.Max(0, maxTokens) + 8 <= sized.BuiltContext;
+
     /// <summary><paramref name="ct"/> is checked once per generated token, mirroring <see cref="TextGenerationPipeline.Generate"/>.</summary>
     public GenerationResult Generate(GenerationRequest request, Action<int>? onToken = null, CancellationToken ct = default)
     {
@@ -63,9 +68,11 @@ public sealed class SsmGenerationPipeline
         _model.ResetState();
         bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
-            && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value;
-        // The KV cache is sized by the prompt; the eager decode grows it as the reply needs. Graph decode captures fixed device buffers, so it reserves the reply budget up front.
-        _model.ReserveContext(promptIds.Length, useGraph ? request.MaxTokens : 0, _backend);
+            && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
+            && GraphDecodeFits(_model, promptIds.Length, request.MaxTokens);
+        // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
+        // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
+        _model.ReserveContext(promptIds.Length, 0, _backend);
         int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
         bool stopped = false;
 
