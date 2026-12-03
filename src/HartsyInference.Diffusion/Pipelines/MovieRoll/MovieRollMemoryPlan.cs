@@ -42,19 +42,30 @@ internal static class MovieRollMemoryPlan
     /// <summary>The setting of <c>vram.movieRollKv</c> that forces F16 storage.</summary>
     internal const string KvF16 = "f16";
 
+    /// <summary>The fraction of the DiT's blocks the F32 plan has to keep resident for auto to leave the cache F32: two thirds. Below it the cache narrows to F16.</summary>
+    internal const int ResidentThirdsToKeepF32 = 2;
+
     /// <summary>The storage type of this run's KV cache. <paramref name="setting"/> is <c>vram.movieRollKv</c>: <c>f32</c> and <c>f16</c> force the choice. Auto (null,
-    /// empty or <c>auto</c>) keeps F32, the parity lane, unless the F32 estimate needs more than the flat margin (<see cref="FloorBytes"/>) and the card cannot
-    /// then hold what the DiT keeps on it beside that headroom: <paramref name="freeAfterSharedBytes"/> (see <see cref="FreeAfterShared"/>) less the F32 headroom is
-    /// under <paramref name="blockBytes"/> (all the DiT's blocks when they stay resident, the widest one when a loader feeds them). A backend with no device
-    /// memory to report (<paramref name="freeAfterSharedBytes"/> not positive) stays F32. Every clip the flat margin covered, on any card, stays F32.</summary>
-    internal static DType ChooseKvStorage(string? setting, Estimate f32, long freeAfterSharedBytes, long blockBytes)
+    /// empty or <c>auto</c>) keeps F32, the parity lane, unless the F32 estimate needs more than the flat margin (<see cref="FloorBytes"/>) AND the F32 plan would keep
+    /// fewer than two thirds of the DiT's blocks resident: the cache narrows only when F32 costs a streamed DiT, since F16 widens its chunks on every read and
+    /// ran 30% slower than F32 on 81 frames at 480x272 (45.8 s against 35.2 s sampling) even with every block resident.
+    /// <paramref name="freeAfterSharedBytes"/> is the reading of <see cref="FreeAfterShared"/>; <paramref name="blockBytes"/> is one block's weight bytes;
+    /// <paramref name="residentBlocks"/> is how many blocks may stay on the card (all of them for a resident DiT), or 0 when a loader feeds the blocks one at a time,
+    /// where F32 is kept when the F32 headroom fits beside the one block in flight. The resident count is sized as the block streamer sizes it (all when they fit
+    /// beside the headroom, else the blocks that fit once the streaming window is kept free too). A backend with no device memory to report
+    /// (<paramref name="freeAfterSharedBytes"/> not positive) stays F32. Every clip the flat margin covered, on any card, stays F32.</summary>
+    internal static DType ChooseKvStorage(string? setting, Estimate f32, long freeAfterSharedBytes, long blockBytes, int residentBlocks)
     {
         if (string.Equals(setting, KvF32, StringComparison.OrdinalIgnoreCase)) return DType.F32;
         if (string.Equals(setting, KvF16, StringComparison.OrdinalIgnoreCase)) return DType.F16;
         if (freeAfterSharedBytes <= 0) return DType.F32;
-        bool beyondTheFlatMargin = f32.HeadroomBytes > FloorBytes;
-        bool wholeDitFits = freeAfterSharedBytes - f32.HeadroomBytes >= blockBytes;
-        return beyondTheFlatMargin && !wholeDitFits ? DType.F16 : DType.F32;
+        if (f32.HeadroomBytes <= FloorBytes) return DType.F32;
+        long spendable = freeAfterSharedBytes - f32.HeadroomBytes;
+        if (residentBlocks <= 0) return spendable >= blockBytes ? DType.F32 : DType.F16;
+        if (blockBytes <= 0) return DType.F32;
+        long window = (HartsyInference.Core.Memory.Vram.Streaming.BlockStreamingOptions.DefaultPrefetchAhead + 2) * blockBytes;
+        long resident = spendable >= residentBlocks * blockBytes ? residentBlocks : Math.Max(0, (spendable - window) / blockBytes);
+        return resident * 3 < residentBlocks * ResidentThirdsToKeepF32 ? DType.F16 : DType.F32;
     }
 
     /// <summary>The device's free bytes after the DiT's shared weights are placed and the allocator pool is trimmed, as <c>BlockStreamingScope</c> measures them

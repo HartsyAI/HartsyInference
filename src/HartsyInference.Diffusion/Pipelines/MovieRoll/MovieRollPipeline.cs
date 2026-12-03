@@ -2,6 +2,7 @@ using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -140,6 +141,49 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
+    /// <summary>The decode's live activations as multiples of the largest one (one latent frame's last level): the decoder holds many at once (a resnet's input, its conv outputs, the norms, the
+    /// residual, the level before). Measured on 2026-12-03: 864x480, chunk 2, RTX 4090: the process held about 21.6 GiB, so (21.6 GiB less the decoder's 3.2 GiB of weights and about 0.6 GiB of
+    /// context) / 2 latent frames / 0.8 GiB = 10.9 times; 480x272, chunk 1, RTX 3060: 7.1 GiB whole-card, about 12 times. 11 is the figure used.</summary>
+    internal const int DecodeLiveActivationMultiple = 11;
+
+    /// <summary>The device bytes a decode at this latent grid needs: the decoder's weights plus <see cref="DecodeLiveActivationMultiple"/> largest activations of the chunk the pipeline picks.</summary>
+    internal static long DecodeDeviceBytes(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames) =>
+        decoderWeightBytes + DecodeLiveActivationMultiple * activationBytesPerLatentFrame * chunkFrames;
+
+    /// <summary>Why a decode at <paramref name="width"/> x <paramref name="height"/> cannot run on a device of <paramref name="totalDeviceBytes"/>, or null when it can or when the
+    /// device reports no memory (the CPU backend, an unreadable device). Compared with the device's total, not its free memory: a driver may page the rest, and what is free now says
+    /// little about what is free once the DiT is freed, so only a clip that cannot fit even an empty card is refused.</summary>
+    internal static string? DecodeRefusal(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames, long totalDeviceBytes, int width, int height)
+    {
+        if (totalDeviceBytes <= 0) return null;
+        long need = DecodeDeviceBytes(decoderWeightBytes, activationBytesPerLatentFrame, chunkFrames);
+        if (need <= totalDeviceBytes) return null;
+        // The largest area that fits, at this clip's aspect ratio and in multiples of 16: weights + multiple x (bytes per output pixel) x pixels <= total.
+        double bytesPerPixel = activationBytesPerLatentFrame / (double)Math.Max(1L, (long)width * height);
+        double maxPixels = Math.Max(0, totalDeviceBytes - decoderWeightBytes) / (DecodeLiveActivationMultiple * bytesPerPixel);
+        double scale = Math.Sqrt(maxPixels / ((double)width * height));
+        int exampleWidth = Math.Max(16, (int)(width * scale) / 16 * 16), exampleHeight = Math.Max(16, (int)(height * scale) / 16 * 16);
+        return $"MovieRoll cannot decode a {width}x{height} clip on this device: the decode needs about {need >> 20} MiB (the VAE decoder's {decoderWeightBytes >> 20} MiB of weights "
+            + $"plus about {DecodeLiveActivationMultiple} times the largest activation of one latent frame, {activationBytesPerLatentFrame >> 20} MiB at this size) and the device has "
+            + $"{totalDeviceBytes >> 20} MiB. The largest size it decodes is about {maxPixels / 1e6:F1} megapixels, for example {exampleWidth}x{exampleHeight} at this aspect ratio. "
+            + "Request a smaller size.";
+    }
+
+    /// <summary>Refuses, before any text encoding or sampling, a clip whose decode cannot fit the device (see <see cref="DecodeRefusal"/>); a request that would otherwise sample for minutes
+    /// and fail at the end fails in seconds. Does nothing on a backend that reports no device memory.</summary>
+    public void RequireDecodeFits(int latentHeight, int latentWidth)
+    {
+        long total = Backend.GetVramInfo().TotalBytes;
+        if (total <= 0) return;
+        long weights = 0;
+        foreach (Tensor weight in _vae.EnumerateWeights()) weights += weight.DType.ComputeByteCount(weight.ElementCount);
+        long perFrame = _vae.LargestActivationBytesPerLatentFrame(latentHeight, latentWidth);
+        int chunk = _vae.ChunkFramesFor(latentHeight, latentWidth, DecodeActivationBytes);
+        int compression = _vae.Config.SpatialCompression;
+        string? refusal = DecodeRefusal(weights, perFrame, chunk, total, latentWidth * compression, latentHeight * compression);
+        if (refusal is not null) throw new NotSupportedException(refusal);
+    }
+
     /// <summary>The run's memory estimate with its KV cache type chosen, logged. The F32 estimate decides whether F16 is needed (<see cref="MovieRollMemoryPlan.ChooseKvStorage"/>);
     /// the estimate returned is for the chosen type.</summary>
     private MovieRollMemoryPlan.Estimate PlanMemory(MovieRollSamplerOptions options, int latentHeight, int latentWidth, bool ditStreamsFromTheLoader)
@@ -160,14 +204,23 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             // Only auto reads the card, and only where blocks can stream (a backend with a streaming cache; the CPU backend keeps F32). The reading is the
             // streaming scope's own (shared weights placed, pool trimmed), so a request gets the same choice whatever the pool held from earlier runs.
             long freeAfterShared = auto && Backend.StreamingCache is not null ? MovieRollMemoryPlan.FreeAfterShared(Backend, _dit.EnumerateSharedWeights()) : 0;
-            // What the DiT keeps on the card beside the headroom: every block when they stay resident, the one block in flight when a loader feeds them.
+            // The DiT's blocks beside the headroom: the average block and every block as a resident candidate, or the widest block in flight when a loader feeds them.
             long blockBytes = 0;
+            int residentBlocks = 0;
             if (freeAfterShared > 0)
             {
-                if (ditStreamsFromTheLoader) blockBytes = StreamingWindow.WidestBlockBytes(_dit);
-                else for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
+                if (ditStreamsFromTheLoader)
+                {
+                    blockBytes = StreamingWindow.WidestBlockBytes(_dit);
+                }
+                else
+                {
+                    for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
+                    blockBytes /= Math.Max(1, blocks);
+                    residentBlocks = blocks;
+                }
             }
-            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, freeAfterShared, blockBytes);
+            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, freeAfterShared, blockBytes, residentBlocks);
             why = auto ? "auto" : $"vram.movieRollKv={setting}";
         }
         MovieRollMemoryPlan.Estimate memory = storage == DType.F32 ? f32 : MovieRollMemoryPlan.Plan(options, window, blocks, latentHeight, latentWidth, hidden, mlp, storage);
@@ -224,6 +277,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         // the two, which this pipeline does not do yet, so it is refused rather than silently ignored.
         if (!ReferenceEquals(VaeBackend, Backend))
             throw new NotSupportedException("MovieRollPipeline decodes on the DiT backend only; a separate VaeBackend is not wired.");
+        RequireDecodeFits(latentHeight, latentWidth);
         try
         {
             long sampleStart = Stopwatch.GetTimestamp();
@@ -234,6 +288,9 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
             if (EngineKnobs.MovieRollDumpLatents.Value is { Length: > 0 } dumpPath) DumpLatents(dumpPath, latents);
             long decodeStart = Stopwatch.GetTimestamp();
+            // The host's available memory at the start of the decode, so a slow decode carries its own explanation: a decode measured at 364 s against 24 s on a PC with 1 to 2 GB free paged.
+            if (HostMemoryInfo.AvailableBytes() is long hostAvailable)
+                Logs.Info($"[MovieRollPipeline] Host memory available at the start of the decode: {hostAvailable >> 20} MB.");
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
             using Tensor unscaled = new(latents.Shape, DType.F32);
             Backend.Scale(unscaled, latents, 1f / _vae.Config.ScalingFactor);

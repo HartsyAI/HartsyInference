@@ -51,6 +51,8 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
         int latentWidth = width / 16;
 
         MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks);
+        // A clip whose decode cannot fit the device is refused here, before the text encode and the sampling, not after minutes of both.
+        pipeline.RequireDecodeFits(latentHeight, latentWidth);
 
         // An unset seed draws a fresh one, and the log line records it so the run can be repeated.
         long seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next();
