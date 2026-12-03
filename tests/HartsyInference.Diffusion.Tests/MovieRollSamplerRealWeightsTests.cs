@@ -219,6 +219,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             _backend = GpuDevices.OpenCuda();
             _backend.CacheWeightCasts = false;
             if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_STREAM") == "1") KnobStore.Set(EngineKnobs.MovieRollStreamBlocks, true);
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_ATTENTION_F16") == "1") KnobStore.Set(EngineKnobs.MovieRollAttentionF16, true);
             bool halfCast = !string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase);
             CheckpointSource ditSource = CheckpointSource.Open(ditPath);
             _loaders.Add(ditSource);
