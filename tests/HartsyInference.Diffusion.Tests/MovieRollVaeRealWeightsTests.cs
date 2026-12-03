@@ -61,25 +61,29 @@ public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
         output.WriteLine($"VAE_TIME backend={backend.GetType().Name} chunkFrames={chunkFrames} decode {clock.Elapsed.TotalSeconds:F1} s");
 
         Tensor expected = reference.GetTensor("decoded_streaming");
-        Tensor whole = reference.GetTensor("decoded_whole");
+        // The whole-clip decode is optional in the reference file (dump_hy15_vae_real.py --skip-whole: too large at 864x480); without it, only the streaming comparison runs.
+        Tensor? whole = reference.GetAllTensors().ContainsKey("decoded_whole") ? reference.GetTensor("decoded_whole") : null;
         Assert.Equal(expected.Shape, decoded.Shape);
         ReadOnlySpan<float> e = expected.AsReadOnlySpan<float>();
         ReadOnlySpan<float> a = decoded.AsReadOnlySpan<float>();
         double squares = 0, diffSquares = 0, wholeDiffSquares = 0;
         float max = 0f;
-        ReadOnlySpan<float> w = whole.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> w = whole is null ? ReadOnlySpan<float>.Empty : whole.AsReadOnlySpan<float>();
         for (int i = 0; i < e.Length; i++)
         {
             double d = a[i] - e[i];
             squares += (double)e[i] * e[i];
             diffSquares += d * d;
-            double dw = a[i] - w[i];
-            wholeDiffSquares += dw * dw;
+            if (whole is not null)
+            {
+                double dw = a[i] - w[i];
+                wholeDiffSquares += dw * dw;
+            }
             if (Math.Abs(d) > max) max = (float)Math.Abs(d);
         }
         double relative = Math.Sqrt(diffSquares / squares);
         output.WriteLine($"VAE_REAL backend={backend.GetType().Name} chunkFrames={chunkFrames} shape=[{string.Join(",", decoded.Shape)}] relativeRms={relative:E3} maxAbs={max:E3} "
-            + $"vsWholeRelativeRms={Math.Sqrt(wholeDiffSquares / squares):E3} referenceRms={Math.Sqrt(squares / e.Length):F4}");
+            + $"vsWholeRelativeRms={(whole is null ? "n/a" : Math.Sqrt(wholeDiffSquares / squares).ToString("E3"))} referenceRms={Math.Sqrt(squares / e.Length):F4}");
         double bound = backend is CpuBackend ? CpuRelativeRmsBound : CudaRelativeRmsBound;
         Assert.True(relative <= bound, $"relative RMS {relative:E3} exceeds {bound:E0}.");
     }

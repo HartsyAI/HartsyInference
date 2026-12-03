@@ -84,6 +84,11 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         [Description("Upscale only: output height to fit to (derived from --width and the source aspect when omitted).")]
         public int? Height { get; init; }
 
+        /// <summary>RMBG 3.0 removebg and matting: the seed of the starting noise.</summary>
+        [CommandOption("--seed")]
+        [Description("RMBG 3.0 removebg and matting only: the seed of the model's starting noise, drawn as torch's CUDA generator draws it (default 0, the model card's value). The matte of an ambiguous photo can change with the seed.")]
+        public int? Seed { get; init; }
+
         /// <summary>Metric depth: the camera's focal length in pixels.</summary>
         [CommandOption("--focal-px")]
         [Description("metric-depth only: the camera's focal length in pixels (shared by every view of a folder). Omit it to estimate it (Depth Pro 2's focal estimator).")]
@@ -146,6 +151,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         {
             parameters.Put("target-fps", targetFps.ToString(CultureInfo.InvariantCulture));
         }
+        parameters.PutIfSet("seed", settings.Seed);
         if (settings.FocalPx is double focalPx)
         {
             parameters.Put("focal-px", focalPx.ToString("R", CultureInfo.InvariantCulture));

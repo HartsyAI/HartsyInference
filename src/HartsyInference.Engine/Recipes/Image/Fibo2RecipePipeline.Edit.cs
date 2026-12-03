@@ -106,7 +106,7 @@ public sealed partial class Fibo2RecipePipeline
         int? seed = RecipeRequestMapper.MapSeed(request.Seed);
         Action<GenerationProgress> bridge = RecipeProgressAdapter.Create(progress, cancel, totalSteps: steps);
         (byte[] rgb, int outWidth, int outHeight, int usedSeed) = _pipeline.GenerateEdit(edit, unconditional, width, height, steps, guidance,
-            shift, seed, bridge, exactDecode: rmbg3);
+            shift, seed, bridge, exactDecode: rmbg3, seededNoise: rmbg3 ? Rmbg3Matte.Noise : null);
         return new ImageResult
         {
             Rgb = rgb,

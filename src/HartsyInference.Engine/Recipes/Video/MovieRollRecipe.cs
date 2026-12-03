@@ -135,6 +135,9 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
         Cfg = null,
     };
 
+    /// <summary>Whether the DiT's block attention may narrow to F16: <c>numerics.movieRollAttentionF16</c> (on by default) on CUDA only. CPU and Vulkan keep the F32 attention whatever the knob says.</summary>
+    internal static bool AttentionF16For(bool cuda) => cuda && EngineKnobs.MovieRollAttentionF16.Value;
+
     /// <summary>Builds the DiT from an open checkpoint: its blocks are converted and cast from the mapped file as the forward reaches them when the knob
     /// <c>numerics.movieRollStreamBlocks</c> is on and the backend has a streaming cache (<paramref name="streamLoader"/> is then the loader), otherwise the
     /// whole F16 DiT is converted and held (the released F32 weights stay F32 when <paramref name="halfCast"/> is false). Everything the DiT keeps is added to <paramref name="loaders"/>. The caller has already refused a backend that cannot hold it.</summary>
@@ -144,7 +147,7 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
         // A parity run holds the released F32 weights as they are (halfCast false); the product casts them to F16 on CUDA.
         IReadOnlyList<DType> castSources = halfCast ? DitHalfCastSources(backend) : [];
         streamLoader = null;
-        HunyuanVideo15Dit dit = new(config) { AllowF16Attention = EngineKnobs.MovieRollAttentionF16.Value };
+        HunyuanVideo15Dit dit = new(config) { AllowF16Attention = AttentionF16For(backend is HartsyInference.Cuda.CudaBackend) };
         if (EngineKnobs.MovieRollStreamBlocks.Value && backend.StreamingCache is not null)
         {
             // Streamed load: the DiT's blocks are converted and cast from the mapped checkpoint as the forward reaches them, so the host holds one
