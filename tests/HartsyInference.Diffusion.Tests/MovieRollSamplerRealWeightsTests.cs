@@ -25,7 +25,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// compared by relative RMS over the clip and per latent frame.</item>
 /// </list>
 /// Environment: <c>MOVIEROLL_DIT_PATH</c> the released file, <c>MOVIEROLL_ROLLOUT_REF</c> the dumper's <c>rollout.safetensors</c>. Optional:
-/// <c>MOVIEROLL_PARITY_WEIGHTS=f32</c> keeps the released F32 weights (no F16 cast), <c>MOVIEROLL_PARITY_STREAM=1</c> loads the blocks per forward from the file
+/// <c>MOVIEROLL_PARITY_WEIGHTS=f32</c> keeps the released F32 weights (no F16 cast; it also runs the exact F32 block attention), <c>MOVIEROLL_PARITY_ATTENTION_F32=1</c> runs the F32 attention with the F16 weights too (the product's default attention on CUDA is F16), <c>MOVIEROLL_PARITY_STREAM=1</c> loads the blocks per forward from the file
 /// (<c>numerics.movieRollStreamBlocks</c>), <c>MOVIEROLL_PARITY_FORWARDS=n</c> runs only the first n recorded forwards, <c>MOVIEROLL_PARITY_ROLLOUT=0</c> skips the
 /// rollout, <c>MOVIEROLL_PARITY_BOUND=x</c> replaces the forward bound. Skipped (reported, not passed)
 /// when either is unset or no CUDA device opens.
@@ -219,7 +219,11 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             _backend = GpuDevices.OpenCuda();
             _backend.CacheWeightCasts = false;
             if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_STREAM") == "1") KnobStore.Set(EngineKnobs.MovieRollStreamBlocks, true);
-            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_ATTENTION_F16") == "1") KnobStore.Set(EngineKnobs.MovieRollAttentionF16, true);
+            // The product narrows the block attention to F16 on CUDA (numerics.movieRollAttentionF16, on by default). The F32-weights lane is the strict one (bound 1e-3), which F16 attention
+            // fails by design, so it runs the exact F32 attention; MOVIEROLL_PARITY_ATTENTION_F32=1 does the same for the F16-weights lane.
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_ATTENTION_F32") == "1"
+                || string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase))
+                KnobStore.Set(EngineKnobs.MovieRollAttentionF16, false);
             bool halfCast = !string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase);
             CheckpointSource ditSource = CheckpointSource.Open(ditPath);
             _loaders.Add(ditSource);

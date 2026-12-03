@@ -99,12 +99,14 @@ public static partial class EngineKnobs
         Bool("numerics.movieRollF32Weights", false, KnobScope.Construction, KnobDomain.Numerics,
             "Keeps the released MovieRoll DiT in F32 instead of casting its weights to F16 (a quality reference; 33 GB, much slower); off, the default, casts.");
 
-    /// <summary>Lets the MovieRoll DiT narrow its block attention to F16 on load. Off by default. On the exact GEMM lane (the default of
-    /// <see cref="MovieRollExactGemm"/>) F16 attention fails the upstream parity bound on CUDA (relative RMS 5.8e-3 against 1e-3); F32 attention passes
-    /// (1.124e-4) on that lane.</summary>
+    /// <summary>Lets the MovieRoll DiT narrow its block attention to F16 on load (the fused cuDNN SDPA row instead of the F32 tiled and materialized rows, which are about 59% of a clip's
+    /// sampling). On by default on CUDA; CPU and Vulkan are not changed. <c>false</c> keeps the exact F32 attention. The cost, measured against upstream's F32 rollout on a recorded
+    /// 81-frame 480x272 clip (RTX 4090, F16 weights): first windows 7.3e-3 to 3.3e-2 per forward against 5.5e-3 to 3.2e-2 with F32 attention, windows over a cache 1.4e-3 to 2.6e-3 against
+    /// 9.5e-4 to 1.8e-3, every window far under the 5e-2 replay bound, and 1.3e-2 against 1.1e-4 for one first window on the exact-GEMM single-forward parity test (bound 1e-3: F16 attention
+    /// fails the strict F32 parity bound, so a parity run sets this to false). Upstream ships bf16, which differs from its own F32 by 0.16 to 0.36 per forward.</summary>
     public static readonly Knob<bool> MovieRollAttentionF16 =
-        Bool("numerics.movieRollAttentionF16", false, KnobScope.Construction, KnobDomain.Numerics,
-            "Narrows the MovieRoll DiT block attention to F16 (the parity-failing path); off keeps F32.");
+        Bool("numerics.movieRollAttentionF16", true, KnobScope.Construction, KnobDomain.Numerics,
+            "Narrows the MovieRoll DiT block attention to F16 on CUDA (fused cuDNN SDPA, faster; about 1.3e-2 per forward against F32 attention, outside the strict F32 parity bound); false keeps the exact F32 attention.");
 
     /// <summary>Runs every MovieRoll DiT forward (full, per-frame, streamed window and recompute) on exact GEMMs, with CUDA's TF32 off. On by default:
     /// on the default TF32 lane the F32-attention forward fails the upstream parity bound (relative RMS 6.1e-3 against 1e-3, CUDA, RTX 3060, 334.8 s
