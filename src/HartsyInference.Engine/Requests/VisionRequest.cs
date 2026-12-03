@@ -29,6 +29,11 @@ public sealed record VisionRequest
     /// it. The focal length the depth used comes back in <see cref="VisionResult.Camera"/>.</summary>
     public double? FocalLengthPx { get; init; }
 
+    /// <summary>RMBG 3.0 background removal and matting only: the seed of the model's starting noise, drawn as torch's CUDA generator draws it
+    /// (<c>torch.Generator("cuda").manual_seed(seed)</c>, the model card's recipe). Null is seed 0, the card's value. The matte of an ambiguous photo
+    /// can change with the seed.</summary>
+    public int? Seed { get; init; }
+
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }
 }

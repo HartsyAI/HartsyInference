@@ -22,12 +22,13 @@ public sealed unsafe partial class Fibo2Pipeline
     /// <param name="unconditionalTokens">Template-wrapped null-caption ids; encoded only when guidance is active.</param>
     /// <param name="width">Output width in pixels; a multiple of 16. The caller sizes the images for it.</param>
     /// <param name="height">Output height in pixels; a multiple of 16.</param>
+    /// <param name="seededNoise">Draws the starting noise from the seed when no saved noise file is set; null uses the engine's own generator. RMBG 3.0 passes torch's CUDA generator so a seed means what it means in the model card.</param>
     /// <param name="exactDecode">Decode in one pass even when the denoiser, kept resident by the VRAM policy, leaves too little memory for it: the
     /// denoiser is then freed first. A tiled decode differs from the one-pass decode (RMBG 3.0's black background lands about 1.7 levels
     /// above black), so a matte asks for this; the cost is that the next generation uploads the denoiser again.</param>
     public (byte[] rgbData, int width, int height, int seed) GenerateEdit(Fibo2EditInputs edit, int[] unconditionalTokens, int width,
         int height, int steps, float guidanceScale, float sigmaShift, int? seed, Action<GenerationProgress>? onProgress = null,
-        bool exactDecode = false)
+        bool exactDecode = false, Func<TensorShape, int, Tensor>? seededNoise = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(edit);
@@ -78,7 +79,7 @@ public sealed unsafe partial class Fibo2Pipeline
             FlowMatchEulerDiscreteScheduler scheduler = new(sigmaShift);
             scheduler.SetTimesteps(steps);
             latent = SavedNoise.Create(EngineKnobs.Fibo2NoiseNpy, new TensorShape(1, _config.InChannels, latentHeight, latentWidth), resolvedSeed,
-                "Fibo2");
+                "Fibo2", seededNoise);
             float initialSigma = scheduler.InitialNoiseSigma;
             if (MathF.Abs(initialSigma - 1f) > 1e-6f)
                 ScaleInPlace(latent, initialSigma);

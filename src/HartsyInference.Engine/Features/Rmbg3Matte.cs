@@ -1,5 +1,7 @@
 using System.Text.Json.Nodes;
 using HartsyInference.Core.Imaging;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
@@ -17,6 +19,15 @@ public static class Rmbg3Matte
     /// <summary>The card's seed, so a cutout is reproducible.</summary>
     public const int Seed = 0;
 
+    /// <summary>The card whose torch generator layout the starting noise follows: an NVIDIA L40S (142 multiprocessors, 1,536 threads each), the card the model card quotes its
+    /// memory and speed on. PyTorch's CUDA <c>randn</c> lays a large tensor out by the card (see <see cref="TorchCudaNoise"/>), so "seed 0" is one tensor per card model; this is
+    /// the one for the card the card's figures come from, and it is also the layout of every card with at least 85 multiprocessors of 1,536 threads or 64 of 2,048 on a 1 MP latent
+    /// whose block count it does not cap. It is an assumption about which card produced any given upstream output, not a measurement.</summary>
+    public static readonly TorchCudaNoise.Geometry UpstreamGpu = new(142, 1536);
+
+    /// <summary>The starting noise of a matte for <paramref name="seed"/>: torch's CUDA generator on <see cref="UpstreamGpu"/>. The caller disposes the tensor.</summary>
+    public static Tensor Noise(TensorShape shape, int seed) => TorchCudaNoise.Randn(shape, seed, UpstreamGpu);
+
     /// <summary>Whether <paramref name="spec"/> is one of the RMBG 3.0 catalog entries.</summary>
     public static bool Handles(ModelSpec spec)
     {
@@ -25,7 +36,7 @@ public static class Rmbg3Matte
     }
 
     /// <summary>Generates the matte for <paramref name="image"/> and returns it as straight 8-bit alpha, <c>width × height</c>.</summary>
-    public static async Task<byte[]> AlphaAsync(InferenceEngine engine, ModelSpec spec, ImageData image, CancellationToken cancel)
+    public static async Task<byte[]> AlphaAsync(InferenceEngine engine, ModelSpec spec, ImageData image, CancellationToken cancel, int seed = Seed)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(image);
@@ -37,7 +48,7 @@ public static class Rmbg3Matte
             Prompt = Instruction,
             Width = width,
             Height = height,
-            Seed = Seed,
+            Seed = seed,
             Img2Img = new Img2Img { InitImage = image, Mode = Img2ImgMode.Reference },
         };
         ImageResult matte = await engine.Images.GenerateAsync(spec with { Modality = Modality.Image }, request, null, cancel)

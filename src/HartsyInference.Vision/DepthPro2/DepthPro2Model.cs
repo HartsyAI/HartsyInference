@@ -15,6 +15,9 @@ public sealed class DepthPro2Model : IDisposable
 {
     /// <summary>The most patch tokens (16 × 16 pixels each, after padding to 32) one image may have: 2048 × 2048. The network runs at the image's own size
     /// with global attention over every token, so a larger image is refused rather than left to exhaust memory deep inside attention.</summary>
+    /// <summary>The label prefix of the stage timer's rows (<c>diagnostics.stageProfile</c>).</summary>
+    public const string StagePrefix = "depthpro2";
+
     public const int MaxPatchTokens = 16384;
 
     /// <summary>The most frames or views run as one joint set: upstream's training clip length. Cross-frame attention cost grows with the
@@ -53,13 +56,20 @@ public sealed class DepthPro2Model : IDisposable
 
         cancel.ThrowIfCancellationRequested();
         float[][] inverse;
-        using (Tensor frames = DepthPro2Preprocessor.NormalizeFrames(images, width, height))
+        // Stage scopes (diagnostics.stageProfile) read the device time of each stage; with the knob off they do nothing.
+        Tensor frames;
+        using (StageProfiler.Begin(backend, StagePrefix, "normalize")) frames = DepthPro2Preprocessor.NormalizeFrames(images, width, height);
+        using (frames)
         using (Tensor maps = _network.PredictInverseDepthFrames(backend, frames))
+        using (StageProfiler.Begin(backend, StagePrefix, "readback"))
             inverse = SplitFrames(maps, images.Count);
 
-        double focal = focalLengthPx ?? EstimateFocal(backend, images, images.Count, width, height, focalEstimator!, cancel);
+        double focal;
+        using (StageProfiler.Begin(backend, StagePrefix, "focal"))
+            focal = focalLengthPx ?? EstimateFocal(backend, images, images.Count, width, height, focalEstimator!, cancel);
         DepthPro2Map[] result = new DepthPro2Map[images.Count];
-        for (int i = 0; i < images.Count; i++) result[i] = ToMap(inverse[i], width, focal, keepInverseDepth);
+        using (StageProfiler.Begin(backend, StagePrefix, "metres"))
+            for (int i = 0; i < images.Count; i++) result[i] = ToMap(inverse[i], width, focal, keepInverseDepth);
         return new DepthPro2Prediction(result, focal, focalLengthPx is null, width, height);
     }
 

@@ -527,6 +527,7 @@ public static class GenerationDispatch
             TargetWidth = parameters.GetIntOrNull("width"),
             TargetHeight = parameters.GetIntOrNull("height"),
             FocalLengthPx = parameters.GetDoubleOrNull("focal-px"),
+            Seed = parameters.GetIntOrNull("seed"),
         };
         VisionRequestValidator.Validate(request);
         VisionResult result = await engine.Vision.RunAsync(spec, request, cancel).ConfigureAwait(false);
