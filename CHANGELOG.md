@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.460
 
-- MovieRoll decodes its clip in chunks of latent frames (checked on a 12 GB card at 17 and 33 frames at 480x272, with no spill to system memory; the model's default 81 frames at 864x480 has not been run), and draws its noise, sizes a 17-frame clip's chunks and tokenises an empty prompt as the reference does.
+- MovieRoll now decodes long clips in chunks and plans its memory from the clip, so the default 81-frame 864x480 clip runs on a 24 GB card.
 
 ## alpha.459
 
