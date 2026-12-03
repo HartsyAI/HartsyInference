@@ -85,7 +85,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             foreach (ReplayResult r in results)
                 output.WriteLine(r.Encode
                     ? $"REPLAY {r.Index}: encode, cache held {r.CachedFramesBefore} frames, chunk {r.WindowFrames} frames"
-                    : $"REPLAY {r.Index}: denoise round {r.DenoiseRound}, cache held {r.CachedFramesBefore} frames, window {r.WindowFrames} frames, relative RMS {r.RelativeRms:E3}");
+                    : $"REPLAY {r.Index}: denoise round {r.DenoiseRound}, cache held {r.CachedFramesBefore} frames, window {r.WindowFrames} frames, relative RMS {r.RelativeRms:E3}, per latent frame {string.Join(" ", r.PerFrameRms!.Select(v => v.ToString("E1")))}");
             foreach (ReplayCall call in calls) call.Window.Dispose();
 
             List<ReplayResult> denoises = [.. results.Where(r => !r.Encode)];
@@ -98,6 +98,9 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
                 output.WriteLine(bucket.Length == 0
                     ? $"REPLAY BUCKET {name}: none"
                     : $"REPLAY BUCKET {name}: n={bucket.Length} max {bucket.Max(r => r.RelativeRms!.Value):E3} mean {bucket.Average(r => r.RelativeRms!.Value):E3} (bound {bound:E0})");
+            // The late windows are the key ones: the last denoise of the real rounds (the cache at its fullest, the sink trim applied) and the last drain window.
+            foreach (ReplayResult late in new[] { cached.LastOrDefault(), drain.LastOrDefault() }.Where(r => r is not null).Select(r => r!))
+                output.WriteLine($"REPLAY LATE {late.Index}: round {late.DenoiseRound}, cache {late.CachedFramesBefore} frames, window {late.WindowFrames} frames, relative RMS {late.RelativeRms:E3}");
             Assert.Contains(denoises, r => r.CachedFramesBefore > 0);
             Assert.True(denoises.Max(r => r.RelativeRms!.Value) <= bound, $"worst replayed denoise relative RMS {denoises.Max(r => r.RelativeRms!.Value):E3} exceeds {bound:E0}.");
         }
