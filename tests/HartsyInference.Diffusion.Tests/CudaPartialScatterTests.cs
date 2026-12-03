@@ -161,4 +161,47 @@ public sealed class CudaPartialScatterTests
         Assert.True(cpuOut.AsReadOnlySpan<Half>().SequenceEqual(cudaOut.AsReadOnlySpan<Half>()));
         Assert.Equal((Half)0, cudaOut.AsReadOnlySpan<Half>()[0]);
     }
+
+    private static void Accumulate(IBackend backend, Tensor output, Tensor input, int axis, long start)
+        => backend.AccumulateStrided(output, input, StridedCopySpec.Scatter(StridedView.Of(output.Shape).Slice(axis, start, input.Shape[axis])));
+
+    [CudaDeviceFact]
+    public void AccumulatingIntoANeverWrittenOutputGivesTheInputAndZerosElsewhere()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using IBackend cpu = new CpuBackend();
+        TensorShape whole = new(1L, 512, 8, 32), part = new(1L, 64, 8, 32);
+        using Tensor a = Filled(part, 2f);
+        using Tensor cudaOut = new(whole, DType.F32);
+        using Tensor cpuOut = new(whole, DType.F32);
+
+        Accumulate(cuda, cudaOut, a, 1, 32);
+        Accumulate(cpu, cpuOut, a, 1, 32);
+
+        Assert.True(cpuOut.AsReadOnlySpan<float>().SequenceEqual(cudaOut.AsReadOnlySpan<float>()));
+        Assert.Equal(0f, cudaOut.AsReadOnlySpan<float>()[0]);
+        Assert.Equal(2f, cudaOut.AsReadOnlySpan<float>()[32 * 8 * 32]);   // zero plus the input
+    }
+
+    [CudaDeviceFact]
+    public void AccumulatingIntoADeviceWrittenOutputAddsToWhatIsThere()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using IBackend cpu = new CpuBackend();
+        TensorShape whole = new(1L, 512, 8, 32), part = new(1L, 64, 8, 32);
+        using Tensor a = Filled(part, 2f);
+        using Tensor x = Filled(whole, 1f), y = Filled(whole, 3f);
+        using Tensor cudaOut = new(whole, DType.F32);   // never touched on the host; a device op writes it first
+        using Tensor cpuOut = new(whole, DType.F32);
+        cuda.Add(cudaOut, x, y);
+        cpu.Add(cpuOut, x, y);
+
+        Accumulate(cuda, cudaOut, a, 1, 32);
+        Accumulate(cpu, cpuOut, a, 1, 32);
+
+        Assert.True(cpuOut.AsReadOnlySpan<float>().SequenceEqual(cudaOut.AsReadOnlySpan<float>()));
+        // Filled() ramps by 0.25 per element, so element i of x + y is 4 + 0.5 i; the accumulated rows start at element 32 x 8 x 32 = 8,192 and add the input's first element (2).
+        Assert.Equal(4f, cudaOut.AsReadOnlySpan<float>()[0]);
+        Assert.Equal(4f + 0.5f * 8192 + 2f, cudaOut.AsReadOnlySpan<float>()[32 * 8 * 32]);
+    }
 }
