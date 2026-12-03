@@ -51,7 +51,11 @@ public static class HfChatAssets
     /// <param name="stopIds">Ids that end generation, in addition to the end token.</param>
     public static ILlmTokenizer LoadTokenizer(string directory, IReadOnlyList<int> stopIds, string? bosToken, string? eosToken)
     {
-        using FileStream tokenizerJson = File.OpenRead(Path.Combine(directory, "tokenizer.json"));
+        byte[] json = File.ReadAllBytes(Path.Combine(directory, "tokenizer.json"));
+        // A byte-fallback BPE (Gemma, Ergo) is a different algorithm from the byte-level one; reading it as byte-level would tokenize silently wrong.
+        if (HfTokenizerJson.DeclaresByteFallback(json))
+            return SentencePieceBpeTokenizer.FromTokenizerJson(json, new SentencePieceBpeOptions { BosToken = bosToken, EosToken = eosToken, StopIds = stopIds });
+        using MemoryStream tokenizerJson = new(json, writable: false);
         return HfTokenizerJson.LoadByteLevelBpe(tokenizerJson, stopIds, bosToken, eosToken);
     }
 
