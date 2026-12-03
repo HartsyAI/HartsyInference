@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.458
+
+- Amazon Ergo (1.1T MoE) is wired into the engine and checked against transformers on a tiny checkpoint (CPU, CUDA, Vulkan) and on three real MXFP4 layers, with a byte-weighted layer-split planner and a refusal by name for what does not fit; the full model has not been run yet.
+
 ## alpha.457
 
 - RMBG 3.0 background removal now matches the diffusers reference on a 12 GB card: the cutout no longer comes out slightly translucent, and images are prepared the way diffusers does.
