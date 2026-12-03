@@ -38,6 +38,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             if (untiedHead && kv.Key == "token_embd.weight") continue;
             if (yielded.Add(kv.Value)) yield return kv.Value;
         }
+        foreach (Tensor t in _mhcDeviceTensors) yield return t;   // the mHC routers and their constants
         if (_moe is not null)
             foreach (MoeFeedForward? ff in _moe)
                 if (ff is not null)
@@ -548,7 +549,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             BuildRope(stepCos, stepSin, 1, _pos, AttnHeadDim, RotaryDim, RopeTheta);
             ownsStep = true;
         }
-        float[]? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
+        Tensor? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
         for (int i = 0; i < NumLayers; i++)
         {
             if (_loop is { } loop && loop.IsMhcSlot(i))
@@ -561,7 +562,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 if (SlotTap is { } mhcTap)
                 {
                     backend.Sync();
-                    ReadOnlySpan<float> state = streams is null ? new ReadOnlySpan<float>((void*)h.DataPointer, seq * d) : streams;
+                    ReadOnlySpan<float> state = streams is null ? new ReadOnlySpan<float>((void*)h.DataPointer, seq * d) : streams.AsReadOnlySpan<float>();
                     mhcTap(i, state);
                 }
                 continue;
@@ -1101,7 +1102,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _kvCache.Dispose();
-        _hostBackend?.Dispose();
+        foreach (Tensor t in _mhcDeviceTensors) t.Dispose();
         _handle?.Dispose();
         foreach (Tensor t in _ownedTensors) t.Dispose();
     }
