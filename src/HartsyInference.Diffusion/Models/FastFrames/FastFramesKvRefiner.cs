@@ -175,7 +175,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         StemModulation[] stem = new StemModulation[_stem.Length];
         for (int b = 0; b < _stem.Length; b++)
             stem[b] = BuildStemModulation(backend, _stem[b], siluEmb);
-        Conditioning conditioning = new(emb, shifts, scales) { Stem = stem };
+        Conditioning conditioning = new(emb, shifts, scales, stem);
         // Under the auto-promotion size, so without this every frame's refinement uploads them again.
         conditioning.MakeResident(backend);
         return conditioning;
@@ -200,17 +200,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         Tensor x = FastFramesOps.Linear(backend, stemTokens, _stemInW, _stemInB);
         for (int b = 0; b < _stem.Length; b++)
         {
-            Tensor next;
-            if (conditioning.Stem is { } prepared)
-            {
-                next = RunStemBlock(backend, _stem[b], x, prepared[b]);
-            }
-            else
-            {
-                using Tensor siluEmb = FastFramesOps.Silu(backend, conditioning.Embedding);
-                using StemModulation modulation = BuildStemModulation(backend, _stem[b], siluEmb);
-                next = RunStemBlock(backend, _stem[b], x, modulation);
-            }
+            Tensor next = RunStemBlock(backend, _stem[b], x, conditioning.Stem[b]);
             x.Dispose();
             x = next;
         }
@@ -388,23 +378,31 @@ public sealed class FastFramesKvRefiner : IDisposable
     }
 
     /// <summary>The timestep-dependent state of one run: the embedding and each layer's head modulation.</summary>
-    public sealed class Conditioning(Tensor embedding, Tensor[] shifts, Tensor[] scalesPlusOne) : IDisposable
+    public sealed class Conditioning : IDisposable
     {
-        /// <summary>The timestep embedding <c>[1, d_a]</c>.</summary>
-        public Tensor Embedding { get; } = embedding;
-
-        /// <summary>Each layer's shift vector <c>[d_a]</c>.</summary>
-        public Tensor[] Shifts { get; } = shifts;
-
-        /// <summary>Each layer's <c>1 + scale</c> vector <c>[d_a]</c>.</summary>
-        public Tensor[] ScalesPlusOne { get; } = scalesPlusOne;
-
-        /// <summary>Each stem block's modulation for this timestep; null when the conditioning was not built by <see cref="Prepare"/>,
-        /// and the stem then derives it from <see cref="Embedding"/> on every call.</summary>
-        internal StemModulation[]? Stem { get; init; }
-
         private IBackend? _resident;
         private bool _disposed;
+
+        /// <summary>Takes ownership of every tensor; built by <see cref="Prepare"/>.</summary>
+        internal Conditioning(Tensor embedding, Tensor[] shifts, Tensor[] scalesPlusOne, StemModulation[] stem)
+        {
+            Embedding = embedding;
+            Shifts = shifts;
+            ScalesPlusOne = scalesPlusOne;
+            Stem = stem;
+        }
+
+        /// <summary>The timestep embedding <c>[1, d_a]</c>.</summary>
+        public Tensor Embedding { get; }
+
+        /// <summary>Each layer's shift vector <c>[d_a]</c>.</summary>
+        public Tensor[] Shifts { get; }
+
+        /// <summary>Each layer's <c>1 + scale</c> vector <c>[d_a]</c>.</summary>
+        public Tensor[] ScalesPlusOne { get; }
+
+        /// <summary>Each stem block's modulation for this timestep.</summary>
+        internal StemModulation[] Stem { get; }
 
         /// <summary>Uploads the vectors once as weights of <paramref name="backend"/>; <see cref="Dispose"/> frees them.</summary>
         internal void MakeResident(IBackend backend)
@@ -431,7 +429,7 @@ public sealed class FastFramesKvRefiner : IDisposable
                 yield return t;
             foreach (Tensor t in ScalesPlusOne)
                 yield return t;
-            foreach (StemModulation m in Stem ?? [])
+            foreach (StemModulation m in Stem)
             {
                 yield return m.Shift1;
                 yield return m.Scale1;
@@ -444,19 +442,7 @@ public sealed class FastFramesKvRefiner : IDisposable
     }
 
     /// <summary>One stem block's adaLN vectors <c>[d_a]</c>: shift, <c>1 + scale</c> and gate for the attention, then for the MLP.</summary>
-    internal sealed record StemModulation(Tensor Shift1, Tensor Scale1, Tensor Gate1, Tensor Shift2, Tensor Scale2, Tensor Gate2) : IDisposable
-    {
-        /// <inheritdoc/>
-        public void Dispose()
-        {
-            Shift1.Dispose();
-            Scale1.Dispose();
-            Gate1.Dispose();
-            Shift2.Dispose();
-            Scale2.Dispose();
-            Gate2.Dispose();
-        }
-    }
+    internal sealed record StemModulation(Tensor Shift1, Tensor Scale1, Tensor Gate1, Tensor Shift2, Tensor Scale2, Tensor Gate2);
 
     private sealed record StemBlock(Tensor QkvW, Tensor QkvB, Tensor ProjW, Tensor ProjB, Tensor Mlp0W, Tensor Mlp0B,
         Tensor Mlp2W, Tensor Mlp2B, Tensor ModW, Tensor ModB);

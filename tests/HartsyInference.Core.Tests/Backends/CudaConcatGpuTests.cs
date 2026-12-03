@@ -17,6 +17,8 @@ public sealed class CudaConcatGpuTests
         { [7, 9, 5], [[7, 2, 5], [7, 4, 5], [7, 3, 5]], 1, DType.F16 },
         // Four inputs, byte-wide elements.
         { [33, 10], [[33, 1], [33, 2], [33, 3], [33, 4]], 1, DType.I8 },
+        // An empty input among non-empty ones writes no band.
+        { [40, 12], [[40, 4], [40, 0], [40, 8]], 1, DType.F32 },
         // Few rows: the per-row copies.
         { [2, 12], [[2, 4], [2, 4], [2, 4]], 1, DType.F32 },
         // Two inputs: the dedicated kernel.

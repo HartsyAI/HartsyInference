@@ -8695,7 +8695,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 long outDimStride = output.Shape[dim] * innerSize;
 
                 // Many rows: one strided-copy kernel per input instead of one memcpy per row and input.
-                if (outerSize * inputs.Length > 16 && CopyStridedConcat(pOut, gpuInputs, output, inputs, outerSize, innerSize, dim))
+                if (outerSize * inputs.Length > 16 && CopyStridedConcat(pOut, gpuInputs, output, inputs, outerSize, innerSize, outDimStride, dim))
                 {
                     GpuTransferHelper.CacheActivation(output, pOut, outBytes);
                     cachedOutput = true;
@@ -8735,9 +8735,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <summary>Writes each input into its column band of the concat output with one strided-copy kernel: the band is
-    /// <c>[outer, inputDim·inner]</c> rows of the output's row pitch, offset by the dims before it. False, with nothing launched,
-    /// when an input's dtype differs from the output's or is not a 1, 2, 4 or 8-byte element.</summary>
-    private bool CopyStridedConcat(ulong pOut, ulong[] gpuInputs, Tensor output, ReadOnlySpan<Tensor> inputs, long outerSize, long innerSize, int dim)
+    /// <c>[outer, inputDim·inner]</c> rows of <paramref name="outRowStride"/>, offset by the bands before it. False, with nothing
+    /// launched, when an input's dtype differs from the output's or is not a 1, 2, 4 or 8-byte element.</summary>
+    private bool CopyStridedConcat(ulong pOut, ulong[] gpuInputs, Tensor output, ReadOnlySpan<Tensor> inputs, long outerSize, long innerSize,
+        long outRowStride, int dim)
     {
         int size = output.DType.SizeInBytes;
         if (output.DType.IsQuantized || (size != 1 && size != 2 && size != 4 && size != 8))
@@ -8748,13 +8749,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 return false;
         }
         EnsureKernels();
-        long outRowStride = output.Shape[dim] * innerSize;
         long columnOffset = 0;
         Span<long> dims = stackalloc long[2];
         Span<long> strides = stackalloc long[2];
         for (int t = 0; t < inputs.Length; t++)
         {
             long band = inputs[t].Shape[dim] * innerSize;
+            // An empty input has no band to write, and a zero-extent launch is refused.
+            if (band == 0)
+                continue;
             dims[0] = outerSize;
             dims[1] = band;
             strides[0] = outRowStride;

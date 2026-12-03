@@ -348,6 +348,7 @@ public sealed class FastFramesPipeline : IDisposable
         // The body runs on the first MoveNext, so a rollout enumerated after Dispose is refused here.
         ObjectDisposedException.ThrowIf(_disposed, this);
         using FastFramesPixelDecoder.State decoderState = _decoder.CreateState();
+        // Before the cache-mode probe below, which reads free VRAM: moving this changes what that probe sees on a tight card.
         using FastFramesKvRefiner.Conditioning conditioning = _refiner.Prepare(_backend, _config.RefineTimestep);
         // The refiner and the decoder stay on the device for the clip. Uploading them before the placement lets the planner size the
         // prefix beside them, so the headroom only has to cover activations. A failure from here to the first frame releases them and
