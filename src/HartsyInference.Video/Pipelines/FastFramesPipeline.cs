@@ -1,6 +1,7 @@
 using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
@@ -169,25 +170,30 @@ public sealed class FastFramesPipeline : IDisposable
             CheckKvFitsNow(latentFrames, offload: false);
     }
 
-    /// <summary>The dtype the attention branches compute in, which an offloaded cache's slots keep.</summary>
+    /// <summary>The dtype the attention branches compute in, which the keys and values are written in.</summary>
     private DType BranchDType => _transformer.BranchActivation(_backend, singleGroup: true);
 
-    /// <summary>The dtype a resident cache of <paramref name="latentFrames"/> frames stores in: the one the self-attention reads its keys
-    /// and values in at every prefix length of the clip (F16 for S on CUDA, whose branches are F32).</summary>
-    private DType ResidentCacheDType(int latentFrames) => _transformer.FrameCacheDType(_backend, _gridHeight * _gridWidth, latentFrames);
-
-    /// <summary>The slot dtype of the cache mode, for the messages.</summary>
-    private DType CacheDType(bool offload, int latentFrames) => offload ? BranchDType : ResidentCacheDType(latentFrames);
+    /// <summary>The dtype a cache of <paramref name="latentFrames"/> frames stores in, resident or offloaded: the one the self-attention reads its
+    /// keys and values in at every prefix length of the clip (F16 for S on CUDA, whose branches are F32).</summary>
+    private DType CacheDType(int latentFrames) => _transformer.FrameCacheDType(_backend, _gridHeight * _gridWidth, latentFrames);
 
     /// <summary>The frame-cache need of a clip of <paramref name="latentFrames"/> on this pipeline with a resident cache: the cache in its
     /// storage dtype, every layer's last pair as written when that is narrower, and one block's prefix copied in the branch dtype. Used by
     /// both checks and by the block placement's headroom, so they agree.</summary>
     private long ClipKvNeedBytes(int latentFrames) =>
-        KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, ResidentCacheDType(latentFrames), BranchDType);
+        KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, CacheDType(latentFrames), BranchDType);
 
-    /// <summary>The device bytes of a clip whose frame cache is offloaded: one block's cache and its join, the most a block's attention holds.</summary>
-    private long OffloadedKvNeedBytes(int latentFrames) =>
-        KvNeedBytes(1, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, BranchDType);
+    /// <summary>The device bytes of a clip whose frame cache is offloaded: the cache's two buffers of one block's rows in its storage dtype
+    /// (<see cref="FrameKvCache.OffloadedDeviceBytes"/>), and, when the attention does not read them in place, one block's prefix copied in the
+    /// branch dtype.</summary>
+    private long OffloadedKvNeedBytes(int latentFrames)
+    {
+        int tokens = _gridHeight * _gridWidth, hidden = _transformer.Config.InnerDim;
+        long buffers = FrameKvCache.OffloadedDeviceBytes(latentFrames, tokens, hidden, CacheDType(latentFrames));
+        return _transformer.FrameCacheReadInPlace(_backend, tokens, latentFrames)
+            ? buffers
+            : buffers + FrameKvCache.EstimateBytes(1, latentFrames, tokens, hidden, BranchDType);
+    }
 
     /// <summary>The frame cache's device need in the mode the clip runs in: the whole cache, or one block's share when offloaded.</summary>
     private long KvNeedFor(int latentFrames, bool offload) => offload ? OffloadedKvNeedBytes(latentFrames) : ClipKvNeedBytes(latentFrames);
@@ -246,32 +252,43 @@ public sealed class FastFramesPipeline : IDisposable
         return bytes;
     }
 
-    /// <summary>Refuses an offloaded clip whose frame cache does not fit the host's available memory, before any frame is denoised. A host with
-    /// unknown memory is not checked.</summary>
-    private void CheckHostCacheFits(int latentFrames, bool offload)
+    /// <summary>Refuses an offloaded clip whose frame cache does not fit the host's available memory, before any frame is denoised, and returns the
+    /// host bytes the cache may page-lock (<see cref="PinnedBudgetBytes"/>). A host with unknown memory is not checked and page-locks nothing.</summary>
+    /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
+    private long CheckHostCacheFits(int latentFrames, bool offload)
     {
         if (!offload)
-            return;
-        DType slot = BranchDType;
-        int tokens = _gridHeight * _gridWidth, hidden = _transformer.Config.InnerDim;
-        long cache = FrameKvCache.EstimateBytes(_transformer.BlockCount, latentFrames, tokens, hidden, slot);
-        long oneBlockJoin = FrameKvCache.EstimateBytes(1, latentFrames, tokens, hidden, slot);
-        CheckHostFits(_config.Name, HostNeedBytes(cache, oneBlockJoin), latentFrames, HostMemoryInfo.AvailableBytes());
+            return 0;
+        long need = FrameKvCache.OffloadedHostBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
+            CacheDType(latentFrames), BranchDType);
+        long? available = HostMemoryInfo.AvailableBytes();
+        CheckHostFits(_config.Name, need, latentFrames, available, HostMemoryInfo.TotalBytes());
+        long budget = PinnedBudgetBytes(need, available);
+        Logs.Info($"[VRAM] {_config.Name}/denoise: frame cache on the host {ByteFormat.Mb(need)} ({CacheDType(latentFrames)}), "
+            + $"page-locked up to {ByteFormat.Mb(budget)}" + (available is long a ? $" of {ByteFormat.Mb(a)} available." : "."));
+        return budget;
     }
 
-    /// <summary>The host bytes an offloaded clip holds: the whole frame cache, plus one block's join staging. Each join copies the stored host slots of
-    /// one block to fresh host tensors before the device concat reads them, so one block's keys and values sit on the host beside the cache.</summary>
-    internal static long HostNeedBytes(long cacheBytes, long oneBlockJoinBytes) => cacheBytes + oneBlockJoinBytes;
+    /// <summary>Host memory an offloaded frame cache leaves unlocked for the system and other programs: page-locked memory cannot be paged out
+    /// or reclaimed, so it must not take the last of what is available.</summary>
+    public const long PinnedReserveBytes = 4L << 30;
+
+    /// <summary>The host bytes an offloaded cache of <paramref name="hostNeedBytes"/> may page-lock: what is available beyond
+    /// <see cref="PinnedReserveBytes"/>, at most the cache. The rest of the cache stays in ordinary memory, read without overlap. Zero when the
+    /// host reports no available memory.</summary>
+    public static long PinnedBudgetBytes(long hostNeedBytes, long? availableBytes) =>
+        availableBytes is long available ? Math.Clamp(available - PinnedReserveBytes, 0, Math.Max(0, hostNeedBytes)) : 0;
 
     /// <summary>Throws when an offloaded cache's host bytes exceed the host's available bytes (no check when the host reports none).</summary>
-    /// <exception cref="InvalidOperationException">The offloaded cache does not fit host memory.</exception>
-    public static void CheckHostFits(string name, long needBytes, int latentFrames, long? availableBytes)
+    /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
+    public static void CheckHostFits(string name, long needBytes, int latentFrames, long? availableBytes, long? totalBytes = null)
     {
         if (availableBytes is not long available || needBytes <= available)
             return;
-        throw new InvalidOperationException(
+        throw new OutOfHostMemoryException(
             $"{name} needs {needBytes >> 20} MiB of host memory for the offloaded frame cache ({latentFrames} latent frames); the host has "
-            + $"{available >> 20} MiB available. Generate fewer frames, or free host memory first.");
+            + $"{available >> 20} MiB available. Generate fewer frames, or free host memory first.",
+            needBytes, totalBytes ?? 0, available);
     }
 
     /// <summary>Checks the clip's frame cache, in the mode it runs in, against the free VRAM the backend reports now. Called at admission and
@@ -279,7 +296,7 @@ public sealed class FastFramesPipeline : IDisposable
     private void CheckKvFitsNow(int latentFrames, bool offload)
     {
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
-        CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, CacheDType(offload, latentFrames), freeBytes, totalBytes);
+        CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, CacheDType(latentFrames), freeBytes, totalBytes);
     }
 
     /// <summary>The check after the placement. Where this placement sized the prefix from free memory and the cache mode is automatic, it uses the
@@ -437,10 +454,9 @@ public sealed class FastFramesPipeline : IDisposable
         (BlockStreamingScope Placed, FrameKvCache Cache, long KvNeed) Place(bool offloadCache)
         {
             long need = KvNeedFor(latentFrames, offloadCache);
-            CheckHostCacheFits(latentFrames, offloadCache);
-            // An offloaded cache keeps only the slots a block's join stages on the device.
-            FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache,
-                offloadCache ? null : ResidentCacheDType(latentFrames));
+            long pinnedBudget = CheckHostCacheFits(latentFrames, offloadCache);
+            // An offloaded cache keeps two blocks' rows on the device and the rest on the host, page-locked within the budget.
+            FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache, CacheDType(latentFrames), pinnedBudget);
             try
             {
                 // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
@@ -584,7 +600,7 @@ public sealed class FastFramesPipeline : IDisposable
     public LowVramMode? StreamingMode { get; set; }
 
     /// <summary>Where a clip's frame cache lives: null (auto) offloads it to host memory when the whole cache does not fit the free VRAM
-    /// (each written slot leaves the device; a block's join stages back what it reads), true always offloads, false keeps it resident and refuses
+    /// (the rows live on the host and two blocks' rows are staged on the device in turn), true always offloads, false keeps it resident and refuses
     /// a clip that does not fit. The output is the same in every mode.</summary>
     public bool? OffloadFrameCache { get; set; }
 
@@ -604,7 +620,7 @@ public sealed class FastFramesPipeline : IDisposable
     private string DescribePath(FrameKvCache cache, int streamedBlocks)
     {
         DType branch = BranchDType;
-        string where = cache.Offloaded ? "offloaded" : "resident";
+        string where = cache.Offloaded ? $"offloaded ({ByteFormat.Mb(cache.PinnedBytes)} page-locked)" : "resident";
         return string.Create(CultureInfo.InvariantCulture,
             $"cache {cache.Storage ?? branch} {where}, branches {branch}, streamed blocks {streamedBlocks} of {_transformer.BlockCount}");
     }

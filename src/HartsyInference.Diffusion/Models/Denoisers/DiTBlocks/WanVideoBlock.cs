@@ -239,6 +239,10 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
     internal DType SelfAttentionKvDType(IBackend backend, DType branch, int tokens, int maxKeys) =>
         (branch == DType.F16 ? _selfAttention16! : _selfAttention!).KvReadDType(backend, branch, tokens, maxKeys);
 
+    /// <summary>Whether the self-attention reads a frame cache stored in <paramref name="kv"/> in place, at every prefix up to <paramref name="maxKeys"/>.</summary>
+    internal bool SelfAttentionReadsPrefixInPlace(IBackend backend, DType branch, DType kv, int tokens, int maxKeys) =>
+        (branch == DType.F16 ? _selfAttention16! : _selfAttention!).ReadsPrefixInPlace(backend, branch, kv, tokens, maxKeys);
+
     /// <summary>True when an F16 input reaches the same GEMM as the F32 input these weights' Linears would cast to F16 themselves:
     /// plain F16 weights on a backend whose F16 activations take the F16 GEMM, without the W8A8 path, which quantizes its own input.</summary>
     private static bool LinearsCastInputToF16(IBackend backend, params ReadOnlySpan<Tensor> weights)

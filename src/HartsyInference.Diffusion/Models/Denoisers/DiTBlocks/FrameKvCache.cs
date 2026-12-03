@@ -16,38 +16,44 @@ namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 /// buffers may be narrower than what is written (<c>storage</c>): the attention's backend reads F32 keys and values as F16 anyway,
 /// and storing them that way moves the cast from every read to the one write. The last pair written to a layer is then kept as it
 /// came, so <see cref="Keys"/> and <see cref="Values"/> give a refinement network the values it gave before.</para>
-/// <para>An offloaded cache keeps each slot as its own host segment (<see cref="KvSegmentStore"/>), in the dtype it was written in;
-/// a block's read stages the slots back to the device and joins them.</para></remarks>
-public sealed class FrameKvCache : IDisposable
+/// <para>An offloaded cache keeps the same rows in host memory instead, page-locked where the backend allows, and two device buffers of
+/// one layer's rows that the layers take in turn: a write fills the device rows and copies the frame's rows to the host, a read uploads
+/// only the rows the buffer does not hold yet, and the next layer's rows are uploaded while this layer computes (see the offloaded
+/// part of this class).</para></remarks>
+public sealed partial class FrameKvCache : IDisposable
 {
     private readonly IBackend _backend;
-    private readonly KvSegmentStore? _store;
     private readonly LayerRows[]? _rows;
     private DType? _storage;
     private int _tokens = -1;
     private int _width = -1;
     private int _disposed;
 
-    /// <summary>A cache of <paramref name="layers"/> layers with room for <paramref name="maxFrames"/> frame slots each. With
-    /// <paramref name="offload"/>, each slot leaves the device as it is written: the device holds only the slots a block's join stages (see
-    /// <see cref="KvSegmentStore.Join(int, int, int)"/>), and the values are the same, so the output is the same. A resident cache stores
-    /// in <paramref name="storage"/> (null: the dtype of its first write); an offloaded one takes none.</summary>
-    public FrameKvCache(IBackend backend, int layers, int maxFrames, bool offload = false, DType? storage = null)
+    /// <summary>A cache of <paramref name="layers"/> layers with room for <paramref name="maxFrames"/> frame slots each. It stores in
+    /// <paramref name="storage"/> (null: the dtype of its first write). With <paramref name="offload"/>, the rows live in host memory and
+    /// the device holds two layers' rows at a time; the values are the same, so the output is the same. An offloaded cache page-locks up
+    /// to <paramref name="pinnedBudgetBytes"/> of its host memory where the backend can (<see cref="IHostRowTransfer"/>).</summary>
+    public FrameKvCache(IBackend backend, int layers, int maxFrames, bool offload = false, DType? storage = null, long pinnedBudgetBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentOutOfRangeException.ThrowIfLessThan(layers, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxFrames, 1);
-        if (offload && storage is not null)
-            throw new ArgumentException("An offloaded cache keeps each slot in the dtype it is written in.", nameof(storage));
+        ArgumentOutOfRangeException.ThrowIfNegative(pinnedBudgetBytes);
         if (storage is { } s && s != DType.F32 && s != DType.F16 && s != DType.BF16)
             throw new ArgumentException($"A frame cache stores F32, F16 or BF16; got {s}.", nameof(storage));
         _backend = backend;
         MaxFrames = maxFrames;
         Offloaded = offload;
         _storage = storage;
+        Layers = layers;
         if (offload)
         {
-            _store = new KvSegmentStore(backend, layers, tokenAxis: 0);
+            _transfer = BackendHostRowTransfer.For(backend);
+            _pinnedBudget = pinnedBudgetBytes;
+            _host = new HostLayer[layers];
+            for (int i = 0; i < layers; i++)
+                _host[i] = new HostLayer(maxFrames);
+            _staging = [new StagingRows(), new StagingRows()];
         }
         else
         {
@@ -55,10 +61,9 @@ public sealed class FrameKvCache : IDisposable
             for (int i = 0; i < layers; i++)
                 _rows[i] = new LayerRows(maxFrames);
         }
-        Layers = layers;
     }
 
-    /// <summary>True when written slots move to host memory and each join stages them back to the device.</summary>
+    /// <summary>True when the rows live in host memory and each layer's read stages them on the device.</summary>
     public bool Offloaded { get; }
 
     /// <summary>Layers the cache spans.</summary>
@@ -67,8 +72,7 @@ public sealed class FrameKvCache : IDisposable
     /// <summary>Frame slots per layer.</summary>
     public int MaxFrames { get; }
 
-    /// <summary>The dtype a resident cache stores its keys and values in; null before its first write when none was given, and for an
-    /// offloaded cache.</summary>
+    /// <summary>The dtype the cache stores its keys and values in; null before its first write when none was given.</summary>
     public DType? Storage => _storage;
 
     /// <summary>Bytes a full cache takes: keys and values of <paramref name="tokensPerFrame"/> × <paramref name="hidden"/> for every
@@ -76,8 +80,8 @@ public sealed class FrameKvCache : IDisposable
     public static long EstimateBytes(int layers, int frames, int tokensPerFrame, int hidden, DType dtype) =>
         KvSegmentStore.EstimateBytes(layers, (long)frames * tokensPerFrame, hidden, dtype);
 
-    /// <summary>Bytes a resident cache keeps beside its buffers when <paramref name="storage"/> is narrower than the written
-    /// <paramref name="written"/>: every layer's last written pair, as written. Zero when the two agree.</summary>
+    /// <summary>Bytes a cache keeps beside its rows when <paramref name="storage"/> is narrower than the written <paramref name="written"/>:
+    /// every layer's last written pair, as written. Zero when the two agree.</summary>
     public static long LastPairBytes(int layers, int tokensPerFrame, int hidden, DType written, DType storage) =>
         written == storage ? 0 : KvSegmentStore.EstimateBytes(layers, tokensPerFrame, hidden, written);
 
@@ -85,17 +89,17 @@ public sealed class FrameKvCache : IDisposable
     public bool Has(int layer, int frame)
     {
         RequireFrame(frame);
-        if (_store is not null)
-            return _store.Has(layer, frame);
-        return (uint)layer < (uint)Layers && _rows![layer].Written[frame];
+        if ((uint)layer >= (uint)Layers)
+            return false;
+        return _host is not null ? _host[layer].Written[frame] : _rows![layer].Written[frame];
     }
 
     /// <summary>The key stored for <paramref name="layer"/> and <paramref name="frame"/>; borrowed until the layer is written again,
     /// never disposed by the caller.</summary>
-    public Tensor Keys(int layer, int frame) => _store?.Keys(layer, frame) ?? Read(layer, frame).Keys;
+    public Tensor Keys(int layer, int frame) => _host is not null ? ReadOffloaded(layer, frame).Keys : Read(layer, frame).Keys;
 
     /// <summary>The value stored for <paramref name="layer"/> and <paramref name="frame"/>; borrowed as <see cref="Keys"/>.</summary>
-    public Tensor Values(int layer, int frame) => _store?.Values(layer, frame) ?? Read(layer, frame).Values;
+    public Tensor Values(int layer, int frame) => _host is not null ? ReadOffloaded(layer, frame).Values : Read(layer, frame).Values;
 
     /// <summary>Writes slot <paramref name="frame"/> of <paramref name="layer"/>, taking ownership of both tensors (also when it
     /// throws) and replacing the entries it held.</summary>
@@ -112,10 +116,9 @@ public sealed class FrameKvCache : IDisposable
             RequireFrame(frame);
             throw new ArgumentException($"A slot is token-major [S, C]; got {shape}.");
         }
-        if (_store is not null)
+        if (_host is not null)
         {
-            _store.Set(layer, frame, keys, values);
-            _store.MoveSlotToHost(layer, frame);
+            WriteOffloaded(layer, frame, keys, values);
             return;
         }
         Write(layer, frame, keys, values);
@@ -126,10 +129,10 @@ public sealed class FrameKvCache : IDisposable
     /// <exception cref="InvalidOperationException">A slot in the range is empty.</exception>
     public (Tensor Keys, Tensor Values) JoinPrefix(int layer, int lastFrame)
     {
-        if (_store is not null)
-            return _store.Join(layer, 0, lastFrame + 1);
+        if (_host is not null)
+            return JoinOffloaded(layer, lastFrame);
         LayerRows rows = Rows(layer);
-        RequireWritten(layer, rows, lastFrame);
+        RequireWritten(layer, rows.Written, lastFrame);
         long count = (long)(lastFrame + 1) * _tokens;
         Tensor keys = CopyRows(rows.Keys!, 0, count);
         try
@@ -144,14 +147,14 @@ public sealed class FrameKvCache : IDisposable
     }
 
     /// <summary>The attention rewrite of one block's pass over frame <paramref name="frame"/>: it stores the live keys and values
-    /// as the frame's slot and has the attention read slots 0 through the frame.</summary>
+    /// as the frame's slot and has the attention read slots 0 through the frame in place.</summary>
     public IKvRewrite RewriteFor(int layer, int frame)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(layer);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(layer, Layers);
         ArgumentOutOfRangeException.ThrowIfNegative(frame);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frame, MaxFrames);
-        return _store is not null ? new JoinedRewrite(this, layer, frame) : new PrefixRewrite(this, layer, frame);
+        return new PrefixRewrite(this, layer, frame);
     }
 
     /// <inheritdoc/>
@@ -159,10 +162,12 @@ public sealed class FrameKvCache : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        _store?.Dispose();
-        if (_rows is null)
+        if (_host is not null)
+        {
+            DisposeOffloaded();
             return;
-        foreach (LayerRows rows in _rows)
+        }
+        foreach (LayerRows rows in _rows!)
             rows.Release(_backend);
     }
 
@@ -172,21 +177,38 @@ public sealed class FrameKvCache : IDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frame, MaxFrames);
     }
 
-    private LayerRows Rows(int layer)
+    private void RequireLayer(int layer)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfNegative(layer);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(layer, Layers);
+    }
+
+    private LayerRows Rows(int layer)
+    {
+        RequireLayer(layer);
         return _rows![layer];
     }
 
-    private static void RequireWritten(int layer, LayerRows rows, int lastFrame)
+    private static void RequireWritten(int layer, bool[] written, int lastFrame)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(lastFrame);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(lastFrame, rows.Written.Length);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(lastFrame, written.Length);
         for (int f = 0; f <= lastFrame; f++)
-            if (!rows.Written[f])
+            if (!written[f])
                 throw new InvalidOperationException($"Layer {layer} has no keys and values stored in slot {f}.");
+    }
+
+    /// <summary>Checks a slot against the cache, records its extents on the first write and resolves the storage dtype.</summary>
+    private DType Accept(Tensor keys, Tensor values)
+    {
+        Validate(keys, values);
+        DType storage = _storage ??= keys.DType;
+        if (keys.DType != storage && keys.DType != DType.F32)
+            throw new ArgumentException($"The cache stores {storage}; a slot arrives in F32 or {storage}, not {keys.DType}.", nameof(keys));
+        _tokens = (int)keys.Shape[0];
+        _width = (int)keys.Shape[1];
+        return storage;
     }
 
     /// <summary>Writes a slot of a resident cache: the rows of the layer's buffers, cast to the storage dtype, in place. Takes over
@@ -197,12 +219,7 @@ public sealed class FrameKvCache : IDisposable
         try
         {
             LayerRows rows = Rows(layer);
-            Validate(keys, values);
-            DType storage = _storage ??= keys.DType;
-            if (keys.DType != storage && keys.DType != DType.F32)
-                throw new ArgumentException($"The cache stores {storage}; a slot arrives in F32 or {storage}, not {keys.DType}.", nameof(keys));
-            _tokens = (int)keys.Shape[0];
-            _width = (int)keys.Shape[1];
+            DType storage = Accept(keys, values);
             rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage);
             long at = (long)frame * _tokens;
             WriteRows(rows.Keys!, keys, at);
@@ -248,12 +265,27 @@ public sealed class FrameKvCache : IDisposable
             StridedCopies.ScatterAxis(_backend, buffer, slot, axis: 0, at);
             return;
         }
-        using Tensor narrow = new(slot.Shape, buffer.DType);
-        if (buffer.DType == DType.F16)
-            _backend.CastToF16(narrow, slot);
-        else
-            _backend.CastToBf16(narrow, slot);
+        using Tensor narrow = Narrow(slot, buffer.DType);
         StridedCopies.ScatterAxis(_backend, buffer, narrow, axis: 0, at);
+    }
+
+    /// <summary>An F32 slot cast to the narrower <paramref name="dtype"/> on the device; the caller owns it.</summary>
+    private Tensor Narrow(Tensor slot, DType dtype)
+    {
+        Tensor narrow = new(slot.Shape, dtype);
+        try
+        {
+            if (dtype == DType.F16)
+                _backend.CastToF16(narrow, slot);
+            else
+                _backend.CastToBf16(narrow, slot);
+        }
+        catch
+        {
+            narrow.Dispose();
+            throw;
+        }
+        return narrow;
     }
 
     private Tensor CopyRows(Tensor buffer, long first, long count)
@@ -302,12 +334,36 @@ public sealed class FrameKvCache : IDisposable
 
     /// <summary>The prefix the attention of layer <paramref name="layer"/> reads for frame <paramref name="frame"/>: the buffers and
     /// rows 0 through the frame's last. The next frame's pass reads one frame more, which the attention may have its backend prepare.</summary>
-    private KvPrefix Prefix(int layer, int frame)
+    private KvPrefix Prefix(Tensor keys, Tensor values, int frame)
     {
-        LayerRows rows = Rows(layer);
-        RequireWritten(layer, rows, frame);
         int next = frame + 1 < MaxFrames ? checked((frame + 2) * _tokens) : 0;
-        return new KvPrefix(rows.Keys!, rows.Values!, checked((frame + 1) * _tokens), next);
+        return new KvPrefix(keys, values, checked((frame + 1) * _tokens), next);
+    }
+
+    /// <summary>A device buffer of <paramref name="rows"/> × <paramref name="width"/> pinned as an activation. The fill covers the whole
+    /// buffer, so a device backend binds fresh memory instead of uploading host bytes before the first partial write.</summary>
+    private static Tensor NewRowBuffer(IBackend backend, long rows, int width, DType dtype)
+    {
+        Tensor buffer = new(new TensorShape(rows, width), dtype);
+        try
+        {
+            using Tensor zero = new(new TensorShape(1), dtype);
+            zero.AsSpan<byte>().Clear();
+            StridedCopies.FillFrom(backend, buffer, zero);
+            backend.PinActivation(buffer);
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+        return buffer;
+    }
+
+    private static void FreeRowBuffer(IBackend backend, Tensor buffer)
+    {
+        backend.UnpinActivation(buffer);
+        buffer.Dispose();
     }
 
     /// <summary>One layer's buffers of a resident cache, its written slots, its last pair as written and a slot copy handed to a reader.</summary>
@@ -329,42 +385,23 @@ public sealed class FrameKvCache : IDisposable
 
         public Tensor?[] ReadValues { get; } = new Tensor?[frames];
 
-        /// <summary>Allocates and pins the buffers on the first write. The fill covers the whole buffer, so a device backend binds fresh
-        /// memory instead of uploading host bytes before the first partial write.</summary>
+        /// <summary>Allocates and pins the buffers on the first write.</summary>
         public void Allocate(IBackend backend, long rows, int width, DType dtype)
         {
             if (Keys is not null)
                 return;
-            Tensor keys = NewBuffer(backend, rows, width, dtype);
+            Tensor keys = NewRowBuffer(backend, rows, width, dtype);
             Tensor values;
             try
             {
-                values = NewBuffer(backend, rows, width, dtype);
+                values = NewRowBuffer(backend, rows, width, dtype);
             }
             catch
             {
-                Free(backend, keys);
+                FreeRowBuffer(backend, keys);
                 throw;
             }
             (Keys, Values) = (keys, values);
-        }
-
-        private static Tensor NewBuffer(IBackend backend, long rows, int width, DType dtype)
-        {
-            Tensor buffer = new(new TensorShape(rows, width), dtype);
-            try
-            {
-                using Tensor zero = new(new TensorShape(1), dtype);
-                zero.AsSpan<byte>().Clear();
-                StridedCopies.FillFrom(backend, buffer, zero);
-                backend.PinActivation(buffer);
-            }
-            catch
-            {
-                buffer.Dispose();
-                throw;
-            }
-            return buffer;
         }
 
         /// <summary>Keeps the pair as the layer's last, pinned like the buffers; a pair it already holds is kept, not freed.</summary>
@@ -374,14 +411,14 @@ public sealed class FrameKvCache : IDisposable
             if (!ReferenceEquals(oldKeys, keys)) backend.PinActivation(keys);
             if (!ReferenceEquals(oldValues, values)) backend.PinActivation(values);
             (LastFrame, LastKeys, LastValues) = (frame, keys, values);
-            if (oldKeys is not null && !ReferenceEquals(oldKeys, keys) && !ReferenceEquals(oldKeys, values)) Free(backend, oldKeys);
-            if (oldValues is not null && !ReferenceEquals(oldValues, keys) && !ReferenceEquals(oldValues, values)) Free(backend, oldValues);
+            if (oldKeys is not null && !ReferenceEquals(oldKeys, keys) && !ReferenceEquals(oldKeys, values)) FreeRowBuffer(backend, oldKeys);
+            if (oldValues is not null && !ReferenceEquals(oldValues, keys) && !ReferenceEquals(oldValues, values)) FreeRowBuffer(backend, oldValues);
         }
 
         public void DropLast(IBackend backend)
         {
-            if (LastKeys is not null) Free(backend, LastKeys);
-            if (LastValues is not null) Free(backend, LastValues);
+            if (LastKeys is not null) FreeRowBuffer(backend, LastKeys);
+            if (LastValues is not null) FreeRowBuffer(backend, LastValues);
             (LastFrame, LastKeys, LastValues) = (-1, null, null);
         }
 
@@ -402,44 +439,31 @@ public sealed class FrameKvCache : IDisposable
         {
             DropLast(backend);
             DropRead();
-            if (Keys is not null) Free(backend, Keys);
-            if (Values is not null) Free(backend, Values);
+            if (Keys is not null) FreeRowBuffer(backend, Keys);
+            if (Values is not null) FreeRowBuffer(backend, Values);
             (Keys, Values) = (null, null);
             Array.Clear(Written);
         }
-
-        private static void Free(IBackend backend, Tensor buffer)
-        {
-            backend.UnpinActivation(buffer);
-            buffer.Dispose();
-        }
     }
 
-    /// <summary>The resident cache's rewrite: the slot is written in place and the attention reads the leading rows.</summary>
+    /// <summary>The rewrite of one block's pass: the slot is written and the attention reads the leading rows of the layer's buffers in place.</summary>
     private sealed class PrefixRewrite(FrameKvCache cache, int layer, int frame) : IKvPrefixRewrite
     {
         public KvPrefix Append(IBackend backend, Tensor k, Tensor v)
         {
             using StageProfiler.Scope _ = StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.KvAppend);
+            if (cache._host is not null)
+                return cache.AppendOffloaded(layer, frame, k, v);
             cache.Set(layer, frame, k, v);
-            return cache.Prefix(layer, frame);
+            LayerRows rows = cache.Rows(layer);
+            RequireWritten(layer, rows.Written, frame);
+            return cache.Prefix(rows.Keys!, rows.Values!, frame);
         }
 
         /// <summary>For a caller that wants tensors of its own: the stored rows joined into fresh tensors.</summary>
         public (Tensor K, Tensor V) Rewrite(IBackend backend, Tensor k, Tensor v)
         {
             Append(backend, k, v);
-            return cache.JoinPrefix(layer, frame);
-        }
-    }
-
-    /// <summary>The offloaded cache's rewrite: the slot moves to the host and the attention reads a join of the staged slots.</summary>
-    private sealed class JoinedRewrite(FrameKvCache cache, int layer, int frame) : IKvRewrite
-    {
-        public (Tensor K, Tensor V) Rewrite(IBackend backend, Tensor k, Tensor v)
-        {
-            using StageProfiler.Scope _ = StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.KvAppend);
-            cache.Set(layer, frame, k, v);
             return cache.JoinPrefix(layer, frame);
         }
     }

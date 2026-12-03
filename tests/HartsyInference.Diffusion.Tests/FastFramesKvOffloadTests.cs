@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Video.Pipelines;
@@ -6,7 +7,7 @@ using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The offloaded frame cache: a written slot moves to host memory and a join stages it back, so the joined keys and values are the
+/// <summary>The offloaded frame cache: the rows live in host memory and a read stages them on the device, so the keys and values are the
 /// same as a resident cache's. The output of a clip does not depend on where the frame cache lives.</summary>
 public sealed class FastFramesKvOffloadTests
 {
@@ -101,13 +102,33 @@ public sealed class FastFramesOffloadBoundaryTests
         Assert.Equal(670 * Mb, FastFramesPipeline.PlacementMarginBytes(widestBlockBytes: 670 * Mb));
     }
 
+    /// <summary>The host holds the rows in the storage dtype and, when that is narrower than the branches write, every layer's last pair as written;
+    /// no join staging. S at 81 frames on CUDA (F16 rows under F32 branches) holds about 5.8 GiB, against the 12.2 GiB of F32 slots and one block's
+    /// staging before; L (F16 both) holds its 26 GiB cache and nothing beside it. The device keeps two blocks' rows in the storage dtype.</summary>
     [Fact]
-    public void TheHostNeedIsTheWholeCachePlusOneBlocksJoinStaging()
+    public void TheHostNeedIsTheCacheInItsStorageDtypePlusTheLastPairsAsWritten()
     {
-        Assert.Equal(300 * Mb, FastFramesPipeline.HostNeedBytes(cacheBytes: 280 * Mb, oneBlockJoinBytes: 20 * Mb));
-        // A host with exactly the cache but not the staging is refused.
-        Assert.Throws<InvalidOperationException>(() =>
-            FastFramesPipeline.CheckHostFits("FastFrames L", FastFramesPipeline.HostNeedBytes(280 * Mb, 20 * Mb), 21, availableBytes: 280 * Mb));
+        long sRows = 2L * 30 * 21 * 1560 * 1536 * 2, sLastPairs = 2L * 30 * 1560 * 1536 * 4;
+        Assert.Equal(sRows + sLastPairs, FrameKvCache.OffloadedHostBytes(30, 21, 1560, 1536, DType.F16, DType.F32));
+        Assert.Equal(2L * 40 * 21 * 1560 * 5120 * 2, FrameKvCache.OffloadedHostBytes(40, 21, 1560, 5120, DType.F16, DType.F16));
+        Assert.Equal(2L * 2 * 21 * 1560 * 5120 * 2, FrameKvCache.OffloadedDeviceBytes(21, 1560, 5120, DType.F16));
+        // L's two device buffers are the one block's cache and join the offloaded need reserved before, so its placement is unchanged.
+        Assert.Equal(FastFramesPipeline.KvNeedBytes(1, 21, 1560, 5120, DType.F16), FrameKvCache.OffloadedDeviceBytes(21, 1560, 5120, DType.F16));
+        // A host with the rows but not the last pairs is refused.
+        Assert.Throws<OutOfHostMemoryException>(() =>
+            FastFramesPipeline.CheckHostFits("FastFrames S", sRows + sLastPairs, 21, availableBytes: sRows));
+    }
+
+    /// <summary>The cache page-locks what is available beyond the reserve, at most itself; nothing when the host reports no available memory.</summary>
+    [Fact]
+    public void ThePinnedBudgetLeavesTheReserveAndNeverExceedsTheCache()
+    {
+        long reserve = FastFramesPipeline.PinnedReserveBytes;
+        Assert.Equal(4L << 30, reserve);
+        Assert.Equal(1000 * Mb, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: reserve + 5000 * Mb));
+        Assert.Equal(300 * Mb, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: reserve + 300 * Mb));
+        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: reserve - 1));
+        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: null));
     }
 
     [Fact]
@@ -133,10 +154,15 @@ public sealed class FastFramesOffloadBoundaryTests
     [Fact]
     public void AHostOneByteShortRefusesTheOffloadedCacheBeforeAFrame()
     {
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
-            FastFramesPipeline.CheckHostFits("FastFrames L", needBytes: 26 * 1024 * Mb, latentFrames: 21, availableBytes: 26 * 1024 * Mb - 1));
-        Assert.Contains("host memory", error.Message, StringComparison.Ordinal);
-        Assert.Contains("21 latent frames", error.Message, StringComparison.Ordinal);
+        OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() =>
+            FastFramesPipeline.CheckHostFits("FastFrames L", needBytes: 26 * 1024 * Mb, latentFrames: 21, availableBytes: 26 * 1024 * Mb - 1,
+                totalBytes: 62 * 1024 * Mb));
+        // The SwarmUI extension matches this text (HostMemoryFailure.IsFastFramesHostCacheRefusal), so it stays as it was.
+        Assert.Equal("FastFrames L needs 26624 MiB of host memory for the offloaded frame cache (21 latent frames); the host has 26623 MiB available. "
+            + "Generate fewer frames, or free host memory first.", error.Message);
+        Assert.Equal(26 * 1024 * Mb, error.RequiredBytes);
+        Assert.Equal(26 * 1024 * Mb - 1, error.AvailableBytes);
+        Assert.Equal(62 * 1024 * Mb, error.TotalBytes);
     }
 
     [Fact]

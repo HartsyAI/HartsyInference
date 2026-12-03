@@ -50,6 +50,35 @@ public sealed partial class AttentionLayer
         return DType.F16;
     }
 
+    /// <summary>Whether a prefix rewrite's buffers of <paramref name="kv"/> and <paramref name="maxKeyTokens"/> rows are read in place by calls of
+    /// <paramref name="queryTokens"/> query rows in <paramref name="act"/>, at the shortest and the longest prefix: the token-major entry serves
+    /// them and the backend plans a row for the leading-rows view (the cast row for narrower buffers, as <see cref="KvReadDType"/> chose).
+    /// False means each call attends over a copy of the rows in <paramref name="act"/> (<see cref="CopyPrefix"/>). Planning only.</summary>
+    public bool ReadsPrefixInPlace(IBackend backend, DType act, DType kv, int queryTokens, int maxKeyTokens)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentOutOfRangeException.ThrowIfLessThan(queryTokens, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxKeyTokens, queryTokens);
+        if (kv != act)
+            return act == DType.F32 && kv == DType.F16 && KvReadDType(backend, act, queryTokens, maxKeyTokens) == kv;
+        long qWidth = (long)_config.Heads * _config.HeadDim, kvWidth = (long)_config.KvHeads * _config.HeadDim;
+        using Tensor q = new(new TensorShape(queryTokens, qWidth), act), output = new(new TensorShape(queryTokens, qWidth), act);
+        using Tensor keysBuffer = new(new TensorShape(maxKeyTokens, kvWidth), kv), valuesBuffer = new(new TensorShape(maxKeyTokens, kvWidth), kv);
+        foreach (int keys in (ReadOnlySpan<int>)[queryTokens, maxKeyTokens])
+        {
+            if (!TokenMajorServed(backend, 1, queryTokens, keys, act, default))
+                return false;
+            AttentionCall view = TokenMajorCall(output, q, keysBuffer, valuesBuffer, 1, default) with
+            {
+                Key = AttentionOperand.LeadingRows(keysBuffer, keys, _config.KvHeads, _config.HeadDim),
+                Value = AttentionOperand.LeadingRows(valuesBuffer, keys, _config.KvHeads, _config.HeadDim),
+            };
+            if (backend.PlanAttention(in view).Row is null)
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>Whether the F32 call of <paramref name="keys"/> keys plans to a saturating F16 cast row, and the F16 call over the leading
     /// rows of a <paramref name="bufferRows"/>-row buffer plans to that same row.</summary>
     private bool CastRowServesView(IBackend backend, DType act, int queryTokens, int keys, int bufferRows)
