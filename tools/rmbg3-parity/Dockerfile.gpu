@@ -8,4 +8,7 @@ RUN pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126 
       "transformers>=5,<6" "huggingface-hub>=1.32,<3" accelerate safetensors pillow numpy sentencepiece protobuf \
  && pip freeze | grep -i -E "^(torch|diffusers|transformers|huggingface|accelerate|safetensors|pillow|numpy)" > /versions.txt \
  && cat /versions.txt
+# The Qwen3-VL processor builds its video processor too, which needs torchvision.
+RUN pip install torchvision==0.22.1 torch==2.7.1 --extra-index-url https://download.pytorch.org/whl/cu126 \
+ && pip freeze | grep -i -E "^(torch|torchvision)" >> /versions.txt && cat /versions.txt
 WORKDIR /work

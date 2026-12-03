@@ -86,13 +86,14 @@ def local_components(args, with_encoder: bool) -> dict:
     parts["vae"] = AutoencoderKLFlux2.from_pretrained(str(args.vae_dir), torch_dtype=torch.bfloat16)
     if with_encoder:
         from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
+        # The processor first: it is the part that fails on a missing package, and the encoder load below takes minutes.
+        parts["processor"] = AutoProcessor.from_pretrained(args.encoder_config_repo, size=FIBO_IMAGE_SIZE)
         config = AutoConfig.from_pretrained(args.encoder_config_repo)
         encoder = Qwen3VLForConditionalGeneration._from_config(config, torch_dtype=torch.bfloat16)
         result = encoder.load_state_dict(load_file(str(args.encoder_file)), strict=False)
         print("encoder load: missing", result.missing_keys[:6], "unexpected", result.unexpected_keys[:6], flush=True)
         encoder.tie_weights()
         parts["text_encoder"] = encoder.eval()
-        parts["processor"] = AutoProcessor.from_pretrained(args.encoder_config_repo, size=FIBO_IMAGE_SIZE)
     else:
         parts.update(text_encoder=None, processor=None)
     return parts
