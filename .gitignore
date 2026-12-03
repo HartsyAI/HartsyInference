@@ -78,6 +78,8 @@ Desktop.ini
 !/tests/HartsyInference.LLM.Tests/Fixtures/SenseNovaLoop/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MuseSpark/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Flint/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Ergo/tiny/bf16/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Ergo/tiny/mxfp4/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/sciperception/*/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny_vision/*.safetensors

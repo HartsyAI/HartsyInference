@@ -12,7 +12,7 @@ public sealed record ErgoLoadOptions
     /// <summary>Widen every BF16 matrix to F32 (the CPU backend, and the exact-math comparison against the reference). Off keeps BF16 matrices as views of the mapped shards.</summary>
     public bool WidenToF32 { get; init; }
 
-    /// <summary>The most bytes the BF16 repo's in-major expert stacks may be transposed into per-expert copies (the engine reads <c>[out, in]</c>). The MXFP4 repo needs no copy.</summary>
+    /// <summary>The most bytes the BF16 repo's in-major expert stacks, over all MoE layers together, may be transposed into per-expert copies (the engine reads <c>[out, in]</c>); checked before any copy is made. The MXFP4 repo needs no copy.</summary>
     public long MaxExpertCopyBytes { get; init; } = 4L << 30;
 
     /// <summary>Lower bound on the residual weight's square (<c>alpha²</c>); Ergo has none, so 0. Tests raise it to show the floor matters.</summary>
@@ -22,7 +22,8 @@ public sealed record ErgoLoadOptions
 /// <summary>An Ergo checkpoint directory (<c>config.json</c> plus safetensors shards in Amazon's native layout, MXFP4 or BF16) as what <see cref="GenericTransformer"/> reads: engine-named
 /// weights, and for the MXFP4 layout the routed experts as <see cref="PackedMxfp4Expert"/>s that are views of the mapped stacks, never copied or widened.</summary>
 /// <remarks>The checkpoint's key set, shapes and dtypes are verified against the config before anything is read (<see cref="ErgoWeightMap"/>). Tensors the engine reads as stored are borrowed views of the
-/// mapped shards, so this object owns them until it is disposed; the router and shared-expert projections the checkpoint stores as <c>(in, out)</c> are transposed copies.</remarks>
+/// mapped shards, so this object owns them until it is disposed; the router and shared-expert projections the checkpoint stores as <c>(in, out)</c> are transposed copies. At the real size those copies are
+/// about 16 GiB of host memory (BF16; twice with <see cref="ErgoLoadOptions.WidenToF32"/>) across the 63 MoE layers, made once at load and not covered by <see cref="ErgoLoadOptions.MaxExpertCopyBytes"/>.</remarks>
 public sealed class ErgoHfLoader : IDisposable
 {
     private readonly ShardedSafeTensorSet _shards;
@@ -58,15 +59,18 @@ public sealed class ErgoHfLoader : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ErgoHfConfig config = ErgoHfConfig.Load(Path.Combine(directory, "config.json"));
         ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(directory);
-        ErgoHfLoader loader = new(shards, config, options ?? new ErgoLoadOptions());
+        ErgoHfLoader? loader = null;
         try
         {
+            loader = new ErgoHfLoader(shards, config, options ?? new ErgoLoadOptions());
             ErgoWeightMap.Check(config, shards.Inventory.Select(static kv => new CheckpointTensorInfo(kv.Key, DTypeName(kv.Value.DType), Dims(kv.Value.Shape), kv.Value.ByteLength))).RequireComplete();
+            loader.RequireExpertCopyBudget();
             loader.ReadAll();
         }
         catch
         {
-            loader.Dispose();
+            if (loader is not null) loader.Dispose();
+            else shards.Dispose();
             throw;
         }
         return loader;
@@ -96,6 +100,17 @@ public sealed class ErgoHfLoader : IDisposable
 
     private static string DTypeName(DType type) =>
         type == DType.F32 ? "F32" : type == DType.BF16 ? "BF16" : type == DType.U8 ? "U8" : type.Name;
+
+    /// <summary>Refuses a BF16 checkpoint whose per-expert <c>[out, in]</c> copies, over every MoE layer, would exceed the budget, before any of them is made.</summary>
+    private void RequireExpertCopyBudget()
+    {
+        if (Config.Quantization == ErgoQuantization.Mxfp4) return;
+        long moeLayers = Enumerable.Range(0, Config.NumHiddenLayers).Count(Config.IsMoeLayer);
+        long perLayer = 2L * Config.NumExperts * Config.HiddenSize * Config.MoeIntermediateSize * (_options.WidenToF32 ? 4 : 2);
+        if (perLayer * moeLayers > _options.MaxExpertCopyBytes)
+            throw new HartsyInferenceException($"The BF16 expert stacks of {moeLayers} MoE layers need {perLayer * moeLayers >> 20} MiB as per-expert [out, in] copies, over the "
+                + $"{_options.MaxExpertCopyBytes >> 20} MiB budget. Use the MXFP4 checkpoint, which the engine reads in place.");
+    }
 
     private void ReadAll()
     {
@@ -166,11 +181,6 @@ public sealed class ErgoHfLoader : IDisposable
     private void BfloatExperts(int layer, string f, string m)
     {
         long experts = Config.NumExperts, hidden = Config.HiddenSize, moe = Config.MoeIntermediateSize;
-        long elementBytes = _options.WidenToF32 ? 4 : 2;
-        long needed = 2 * experts * hidden * moe * elementBytes;
-        if (needed > _options.MaxExpertCopyBytes)
-            throw new HartsyInferenceException($"Layer {layer}'s BF16 expert stacks need {needed >> 20} MiB as per-expert [out, in] copies, over the {_options.MaxExpertCopyBytes >> 20} MiB budget. "
-                + "Use the MXFP4 checkpoint, which the engine reads in place.");
         Tensor up = Borrow(f + "up_proj"), down = Borrow(f + "down_proj");
         for (int i = 0; i < experts; i++)
         {
@@ -194,7 +204,8 @@ public sealed class ErgoHfLoader : IDisposable
         return _options.WidenToF32 && stored.DType == DType.BF16 ? Own(GenericTransformer.EnsureF32(stored)) : stored;
     }
 
-    /// <summary>A transposed copy of the <c>[a, b]</c> F32 or BF16 matrix <paramref name="source"/> as <c>[b, a]</c>, in F32 when asked or when the source is F32.</summary>
+    /// <summary>A transposed copy of the <c>[a, b]</c> F32 or BF16 matrix <paramref name="source"/> as <c>[b, a]</c>, in F32 when asked or when the source is F32. Tiled and run on every core: the real
+    /// shared-expert projections are 8192 x 8192 and there are 126 of them.</summary>
     private static unsafe Tensor Transposed(Tensor source, bool toF32)
     {
         if (source.Shape.Rank != 2) throw new InvalidDataException($"Cannot transpose a rank-{source.Shape.Rank} tensor.");
@@ -202,27 +213,26 @@ public sealed class ErgoHfLoader : IDisposable
         long a = source.Shape[0], b = source.Shape[1];
         bool wide = toF32 || source.DType == DType.F32;
         Tensor result = new(new TensorShape(b, a), wide ? DType.F32 : DType.BF16);
-        if (source.DType == DType.F32)
+        byte* from = (byte*)source.DataPointer, to = (byte*)result.DataPointer;
+        bool sourceF32 = source.DType == DType.F32;
+        const long Tile = 64;
+        long tilesA = (a + Tile - 1) / Tile;
+        System.Threading.Tasks.Parallel.For(0, tilesA, tileA =>
         {
-            float* from = (float*)source.DataPointer;
-            float* to = (float*)result.DataPointer;
-            for (long i = 0; i < a; i++)
-                for (long j = 0; j < b; j++) to[j * a + i] = from[i * b + j];
-        }
-        else if (wide)
-        {
-            ushort* from = (ushort*)source.DataPointer;
-            float* to = (float*)result.DataPointer;
-            for (long i = 0; i < a; i++)
-                for (long j = 0; j < b; j++) to[j * a + i] = BitConverter.Int32BitsToSingle(from[i * b + j] << 16);
-        }
-        else
-        {
-            ushort* from = (ushort*)source.DataPointer;
-            ushort* to = (ushort*)result.DataPointer;
-            for (long i = 0; i < a; i++)
-                for (long j = 0; j < b; j++) to[j * a + i] = from[i * b + j];
-        }
+            long i0 = tileA * Tile, i1 = Math.Min(a, i0 + Tile);
+            for (long j0 = 0; j0 < b; j0 += Tile)
+            {
+                long j1 = Math.Min(b, j0 + Tile);
+                for (long i = i0; i < i1; i++)
+                    for (long j = j0; j < j1; j++)
+                    {
+                        long src = i * b + j, dst = j * a + i;
+                        if (sourceF32) ((float*)to)[dst] = ((float*)from)[src];
+                        else if (wide) ((float*)to)[dst] = BitConverter.Int32BitsToSingle(((ushort*)from)[src] << 16);
+                        else ((ushort*)to)[dst] = ((ushort*)from)[src];
+                    }
+            }
+        });
         return result;
     }
 
