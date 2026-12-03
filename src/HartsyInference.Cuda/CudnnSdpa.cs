@@ -114,6 +114,11 @@ internal sealed class CudnnSdpa : IDisposable
     /// <summary>Execution plans built so far.</summary>
     internal int PlanCount => _plans.Count;
 
+    /// <summary>An engine config (global index and knob choices) every plan built from now on takes instead of the heuristic's first pick, for
+    /// a benchmark that compares configs (<c>prefix-attention --engine</c>); a shape the config does not plan then fails. Null, the default,
+    /// asks the heuristic. Not for production code: the heuristic's pick is the one the parity evidence covers.</summary>
+    internal static EngineChoice? ForcedChoice { get; set; }
+
     /// <summary>Plans <see cref="BuildAhead"/> finished on its worker thread.</summary>
     internal int PlansBuiltAhead => Volatile.Read(ref _aheadBuilt);
 
@@ -317,7 +322,17 @@ internal sealed class CudnnSdpa : IDisposable
             string shape = $"SDPA batch={b} heads={h} kvHeads={hKv} seqQ={sq} seqKV={sk} headdim={d} dtype={CudnnPlanSearch.DtypeName(io)}"
                 + (key.HasBias ? $" bias=[{key.Bias.B},{key.Bias.H},{key.Bias.S},{sk}]" : "")
                 + $" strides=q{Strides(key.Q)}k{Strides(key.K)}v{Strides(key.V)}o{Strides(key.O)}";
-            (nint exec, long wsBytes) = CudnnPlanSearch.BuildExecutionPlan(handle, graph, owned, long.MaxValue, "SDPA", shape);
+            nint exec;
+            long wsBytes;
+            if (ForcedChoice is { } forced)
+            {
+                if (!CudnnPlanSearch.TryPlanFromChoice(handle, graph, owned, forced, long.MaxValue, out exec, out wsBytes))
+                    throw new InvalidOperationException($"cuDNN SDPA: engine {forced.GlobalIndex} with knobs [{string.Join(",", forced.Knobs)}] does not plan [{shape}].");
+            }
+            else
+            {
+                (exec, wsBytes) = CudnnPlanSearch.BuildExecutionPlan(handle, graph, owned, long.MaxValue, "SDPA", shape);
+            }
 
             Plan plan = new()
             {

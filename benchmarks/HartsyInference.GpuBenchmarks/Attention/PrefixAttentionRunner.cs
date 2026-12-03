@@ -15,8 +15,10 @@ namespace HartsyInference.GpuBenchmarks.Attention;
 public static class PrefixAttentionRunner
 {
     /// <summary>Entry point: <c>prefix-attention [--q 1560] [--kv 1560,7800,15600,31200] [--rows 32760] [--heads 12] [--dim 128]
-    /// [--trials 20] [--layout tm|hm] [--seed 1]</c>. <c>hm</c> times head-major contiguous copies of the same operands instead
-    /// (the copies are made outside the timed call).</summary>
+    /// [--trials 20] [--layout tm|hm] [--seed 1] [--ahead MS] [--engine N [--knobs TYPE:VALUE,...]]</c>. <c>hm</c> times head-major
+    /// contiguous copies of the same operands instead (the copies are made outside the timed call). <c>--ahead</c> hints each length that
+    /// many milliseconds before its first call. <c>--engine</c> plans every length with that cuDNN engine and knob choices instead of the
+    /// heuristic's pick, to compare kernel configs; a different digest is a numerics change.</summary>
     public static int Run(string[] args)
     {
         Dictionary<string, string> o = new(StringComparer.Ordinal);
@@ -32,6 +34,14 @@ public static class PrefixAttentionRunner
         int width = heads * dim;
         float scale = 1f / MathF.Sqrt(dim);
 
+        if (o.TryGetValue("engine", out string? engine))
+        {
+            (int, long)[] knobs = o.GetValueOrDefault("knobs", "").Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Split(':'))
+                .Select(x => (int.Parse(x[0], CultureInfo.InvariantCulture), long.Parse(x[1], CultureInfo.InvariantCulture))).ToArray();
+            Cuda.CudnnSdpa.ForcedChoice = new Cuda.EngineChoice(long.Parse(engine, CultureInfo.InvariantCulture), knobs);
+            Console.WriteLine($"cuDNN engine {engine} knobs [{o.GetValueOrDefault("knobs", "")}]");
+        }
         using BenchmarkFixture fx = new();
         IBackend be = fx.Backend;
         Console.WriteLine($"device {be.Capabilities.DeviceName} layout {layout} q {q} heads {heads} dim {dim} buffer rows {rows} trials {trials}");
@@ -45,8 +55,12 @@ public static class PrefixAttentionRunner
         foreach (int kv in kvs)
         {
             using Tensor output = new(new TensorShape(q, width), DType.F16);
-            Action call = layout == "hm" ? HeadMajor(be, output, query, keys, values, kv, heads, dim, scale)
-                : () => be.Attention(Call(be, output, query, keys, values, kv, heads, dim, scale));
+            Action call = layout switch
+            {
+                "hm" => HeadMajor(be, output, query, keys, values, kv, heads, dim, scale),
+                "fa2" => Fa2(be, output, query, keys, values, kv, heads, dim, scale),
+                _ => () => be.Attention(Call(be, output, query, keys, values, kv, heads, dim, scale)),
+            };
             if (aheadMs >= 0 && layout == "tm")
             {
                 be.PrepareAttention(Call(be, output, query, keys, values, kv, heads, dim, scale));
@@ -110,6 +124,32 @@ public static class PrefixAttentionRunner
         {
             be.Attention(AttentionCall.FromScaledDotProductAttention(oh, qh, kh, vh, null, scale, allowF16: true) with { PinnedRowId = "cudnn.f16" });
             be.Permute0213(output, oh, heads, q, dim);
+        };
+    }
+
+    /// <summary>The engine's FA2 flash kernel (the causal prefill row, F32 queries over F16 head-major keys and values) on the same shape: a
+    /// query offset of <c>kv − 1</c> lets every query see every key, so the causal kernel computes the unmasked attention. The F32 query
+    /// and the head-major copies are made once; the output is cast back to F16 inside the call.</summary>
+    private static Action Fa2(IBackend be, Tensor output, Tensor query, Tensor keys, Tensor values, int kv, int heads, int dim, float scale)
+    {
+        int q = (int)query.Shape[0];
+        Tensor q16 = new(new TensorShape(1, heads, q, dim), DType.F16);
+        be.Permute0213(q16, query, q, heads, dim);
+        Tensor qh = new(new TensorShape(1, heads, q, dim), DType.F32);
+        be.CastToF32(qh, q16);
+        Tensor kRows = new(new TensorShape(kv, heads * dim), DType.F16), vRows = new(new TensorShape(kv, heads * dim), DType.F16);
+        StridedCopies.SliceAxis(be, kRows, keys, axis: 0, start: 0, length: kv);
+        StridedCopies.SliceAxis(be, vRows, values, axis: 0, start: 0, length: kv);
+        Tensor kh = new(new TensorShape(1, heads, kv, dim), DType.F16), vh = new(new TensorShape(1, heads, kv, dim), DType.F16);
+        be.Permute0213(kh, kRows, kv, heads, dim);
+        be.Permute0213(vh, vRows, kv, heads, dim);
+        Tensor oh = new(new TensorShape(1, heads, q, dim), DType.F32);
+        Tensor o16 = new(new TensorShape(1, heads, q, dim), DType.F16);
+        return () =>
+        {
+            be.FlashAttention(oh, qh, kh, vh, kvLen: kv, kvGroup: 1, causal: true, qOffset: kv - q, scale: scale);
+            be.CastToF16(o16, oh);
+            be.Permute0213(output, o16, heads, q, dim);
         };
     }
 

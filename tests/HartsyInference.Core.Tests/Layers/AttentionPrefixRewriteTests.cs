@@ -80,6 +80,41 @@ public sealed class AttentionPrefixRewriteGpuTests
         Assert.Equal(rig.Joined(cuda, DType.F32), rig.Prefixed(cuda, DType.F32));
     }
 
+    /// <summary>A pass whose prefix rewrite names the next pass's length has the cuDNN plan of that length built ahead, on a worker thread;
+    /// the next pass then runs on that plan and gives the bytes a backend that built the plan itself gives.</summary>
+    [CudaFact]
+    public void TheNextPrefixPlanIsBuiltAheadAndTheNextPassGivesTheSameBytes()
+    {
+        const int Query = 40;
+        PrefixRig hinting = new(heads: 2, headDim: 128, queryRows: Query, historyRows: 120, maxRows: 400, seed: 8);
+        PrefixRig next = new(heads: 2, headDim: 128, queryRows: Query, historyRows: 160, maxRows: 400, seed: 9);
+
+        using CudaBackend prepared = new(0, PtxDirectory());
+        hinting.Prefixed(prepared, DType.F16, nextTokens: 160 + Query);
+        Assert.True(SpinWait.SpinUntil(() => prepared.CudnnPlansBuiltAhead == 1, TimeSpan.FromSeconds(30)),
+            "The plan of the next prefix was not built ahead.");
+        int plans = prepared.CudnnPlanCount;
+        float[] ahead = next.Prefixed(prepared, DType.F16);
+        Assert.Equal(plans, prepared.CudnnPlanCount);
+
+        using CudaBackend cold = new(0, PtxDirectory());
+        Assert.Equal(next.Prefixed(cold, DType.F16), ahead);
+        Assert.Equal(0, cold.CudnnPlansBuiltAhead);
+    }
+
+    /// <summary>A rewrite that names no next pass, or the length this pass reads, has nothing built ahead.</summary>
+    [CudaFact]
+    public void NoNextPrefixBuildsNothingAhead()
+    {
+        PrefixRig rig = new(heads: 2, headDim: 128, queryRows: 40, historyRows: 120, maxRows: 400, seed: 10);
+        using CudaBackend cuda = new(0, PtxDirectory());
+        rig.Prefixed(cuda, DType.F16);
+        rig.Prefixed(cuda, DType.F16, nextTokens: 160);
+        cuda.Sync();
+        Assert.Equal(0, cuda.CudnnPlansBuiltAhead);
+        Assert.Equal(1, cuda.CudnnPlanCount);
+    }
+
     private static string PtxDirectory()
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
@@ -122,10 +157,11 @@ internal sealed class PrefixRig(int heads, int headDim, int queryRows, int histo
         Run(backend, new JoinRewrite(Rounded(_historyK, rounding), Rounded(_historyV, rounding), rounding));
 
     /// <summary>The output through buffers of <paramref name="storage"/> that hold the history in their leading rows.</summary>
-    public float[] Prefixed(IBackend backend, DType storage, Tensor? bias = null, AttentionLayer? layer = null)
+    /// <param name="nextTokens">The prefix the rewrite says the next pass reads (<see cref="KvPrefix.NextTokens"/>); 0 says none.</param>
+    public float[] Prefixed(IBackend backend, DType storage, Tensor? bias = null, AttentionLayer? layer = null, int nextTokens = 0)
     {
         using Tensor keys = Buffer(_historyK, storage), values = Buffer(_historyV, storage);
-        return Run(backend, new BufferRewrite(keys, values, historyRows), bias, layer);
+        return Run(backend, new BufferRewrite(keys, values, historyRows, nextTokens), bias, layer);
     }
 
     private float[] Run(IBackend backend, IKvRewrite rewrite, Tensor? bias = null, AttentionLayer? layer = null)
@@ -196,7 +232,7 @@ internal sealed class PrefixRig(int heads, int headDim, int queryRows, int histo
     }
 
     /// <summary>Writes the call's K and V after the history, in the buffers' dtype, and has the attention read the rows so far in place.</summary>
-    private sealed class BufferRewrite(Tensor keys, Tensor values, int at) : IKvPrefixRewrite
+    private sealed class BufferRewrite(Tensor keys, Tensor values, int at, int next) : IKvPrefixRewrite
     {
         public KvPrefix Append(IBackend backend, Tensor k, Tensor v)
         {
@@ -204,7 +240,7 @@ internal sealed class PrefixRig(int heads, int headDim, int queryRows, int histo
             {
                 Write(backend, keys, k);
                 Write(backend, values, v);
-                return new KvPrefix(keys, values, at + (int)k.Shape[0]);
+                return new KvPrefix(keys, values, at + (int)k.Shape[0], next);
             }
             finally
             {

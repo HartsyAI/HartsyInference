@@ -62,11 +62,27 @@ public sealed class FastFramesKvPrefixTests
         KvPrefix prefix = rewrite.Append(backend, Slot(3, 8, 5f), Slot(3, 8, -5f));
 
         Assert.Equal(6, prefix.Tokens);
+        // The next frame's pass reads one frame more.
+        Assert.Equal(9, prefix.NextTokens);
         Assert.Equal(new TensorShape([12L, 8]), prefix.Keys.Shape);
         Assert.Equal(5f, prefix.Keys.AsSpan<float>()[24]);
         Assert.Equal(-1f, prefix.Values.AsSpan<float>()[0]);
         Assert.True(cache.Has(1, 1));
         Assert.False(cache.Has(0, 1));
+    }
+
+    [Fact]
+    public void TheLastFrameNamesNoNextPrefix()
+    {
+        using CpuBackend backend = new();
+        using FrameKvCache cache = new(backend, layers: 1, maxFrames: 2);
+        cache.Set(0, 0, Slot(3, 8, 1f), Slot(3, 8, -1f));
+        IKvPrefixRewrite rewrite = Assert.IsAssignableFrom<IKvPrefixRewrite>(cache.RewriteFor(0, 1));
+
+        KvPrefix prefix = rewrite.Append(backend, Slot(3, 8, 5f), Slot(3, 8, -5f));
+
+        Assert.Equal(6, prefix.Tokens);
+        Assert.Equal(0, prefix.NextTokens);
     }
 
     [Fact]
