@@ -1,7 +1,7 @@
 """Released-weight rollout of MovieRoll's own distilled pipeline at 0b5f73e, for the engine's real-weight sampler parity test.
 
 Runs `MovieRollDMDPipeline.execute(RollingMode.SAMPLING)` unchanged on the released distilled T2V DiT, with three substitutions that are stated, not hidden:
-  1. FlashAttention-3 (Hopper only) is replaced by torch SDPA (`fa_shim/`, F32 math). The rest of the model code is MovieRoll's.
+  1. FlashAttention-3 (Hopper only) is replaced by torch SDPA (`fa_shim/`, queries taken in chunks so the scores never exceed 512 MiB). The rest of the model code is MovieRoll's.
   2. The text encoders are not run: `encode_text_condition` returns seeded features of the real shapes (Qwen 3584-wide, ByT5 1472-wide) which are saved
      with the output, so the engine is fed the same features. The text-encoder gap is measured separately.
   3. The DiT's 54 blocks are not all resident: each block is built on the meta device and filled from the released file just before its forward and
@@ -244,7 +244,7 @@ def main():
         with open(os.path.join(args.out, "rollout.json"), "w") as handle:
             json.dump({"mode": "speed", "frames": args.frames, "height": args.height, "width": args.width, "seed": args.seed, "wall_s": wall,
                        "peak_mib": torch.cuda.max_memory_allocated() // (1 << 20), "torch": torch.__version__, "upstream": "0b5f73e",
-                       "note": "bf16 resident DiT, TF32 on, bf16 autocast, SDPA in place of FlashAttention-3, text features seeded, rollout only (no VAE)"}, handle, indent=1)
+                       "note": "bf16 resident DiT, TF32 on, bf16 autocast, SDPA (query-chunked, fa_shim) in place of FlashAttention-3, text features seeded, rollout only (no VAE)"}, handle, indent=1)
         print("speed rollout", wall, "s")
         return
     tensors = {"latents": latents, "qwen": qwen.contiguous(), "byt5": byt5.contiguous(), "qwen_mask": qwen_mask.to(torch.float32), "byt5_mask": byt5_mask.to(torch.float32)}
