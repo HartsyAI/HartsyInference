@@ -29,6 +29,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <c>cuStreamWaitEvent</c> inside the streaming cache.</remarks>
     private readonly CudaStream _uploadStream;
     private readonly CudaStreamingWeightCache _streamingCache;
+    private readonly CudaHostRowTransfer _hostRowTransfer;
     /// <summary>This backend's transfer state — its identity in <see cref="GpuTransferHelper"/>, bound to the calling thread by <see cref="EnterOp"/> at every op entry. Two same-device backends share a primary context but never a state.</summary>
     private readonly GpuTransferHelper.State _transferState;
     private readonly CudaKernels? _kernels;
@@ -318,6 +319,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <inheritdoc/>
     public IStreamingWeightCache? StreamingCache => _streamingCache;
+
+    /// <inheritdoc/>
+    public IHostRowTransfer? HostRowTransfer => _hostRowTransfer;
 
     /// <summary>Opt-in: page-lock weight host sources before streaming uploads so async H2D overlaps compute. Defaults to <c>false</c>.</summary>
     /// <remarks>See <see cref="CudaStreamingWeightCache.PinUploadSource"/>. Beneficial for block-swap workloads
@@ -1484,6 +1488,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // Persistent weights/workspaces stay on the sync allocator.
         _transferState = GpuTransferHelper.Register(_context, _stream.Handle, _streamingCache);
         _streamingCache.BindState(_transferState);
+        _hostRowTransfer = new CudaHostRowTransfer(this, _context, _stream.Handle, _uploadStream.Handle, _transferState);
         GpuTransferHelper.SetAmbient(_transferState);
 
         // Two-stage argmax partials (64 float + 64 int slots). Allocated EAGERLY: ArgMaxInto is captured

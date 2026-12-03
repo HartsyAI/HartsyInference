@@ -85,14 +85,14 @@ public sealed class FastFramesKvPrefixTests
         Assert.Equal(0, prefix.NextTokens);
     }
 
+    /// <summary>An offloaded cache is read in place too (its staged device rows), and stores in the dtype it is given, as a resident one.</summary>
     [Fact]
-    public void AnOffloadedCacheKeepsTheJoiningRewriteAndTakesNoStorageDtype()
+    public void AnOffloadedCacheIsAPrefixRewriteAndTakesAStorageDtype()
     {
         using CpuBackend backend = new();
-        using FrameKvCache offloaded = new(backend, layers: 1, maxFrames: 2, offload: true);
-        Assert.IsNotAssignableFrom<IKvPrefixRewrite>(offloaded.RewriteFor(0, 0));
-        Assert.Null(offloaded.Storage);
-        Assert.Throws<ArgumentException>(() => new FrameKvCache(backend, layers: 1, maxFrames: 2, offload: true, storage: DType.F16));
+        using FrameKvCache offloaded = new(backend, layers: 1, maxFrames: 2, offload: true, storage: DType.F16);
+        Assert.IsAssignableFrom<IKvPrefixRewrite>(offloaded.RewriteFor(0, 0));
+        Assert.Equal(DType.F16, offloaded.Storage);
     }
 
     [Fact]
