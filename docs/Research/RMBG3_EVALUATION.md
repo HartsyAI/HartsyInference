@@ -118,4 +118,20 @@ The model card draws its noise with `torch.Generator("cuda").manual_seed(0)`. `T
 | H100 layout (132 SMs x 2048), seed 0 | 34.6 % | 0.495 |
 | default layout, seed 1 | 20.2 % | 0.685 |
 
-So the fixed-layout seed-0 noise does **not** land in the small mode on this photo: it is in the large one (child, cushions and cat), and which mode the card's recipe gives on 084362 depends on the GPU it ran on. The stored matte used for Pearson came from torch's CPU generator, a different noise from any row above, so these Pearson values show only how far each matte is from the 10.8 % one, not an error. The proper comparison (diffusers on exactly the noise of one row, as in the sections above) was not run for these rows. Evidence kept locally, not committed.
+So the fixed-layout seed-0 noise does **not** land in the small mode on this photo: it is in the large one (child, cushions and cat), and which mode the card's recipe gives on 084362 depends on the GPU it ran on. The stored matte used for Pearson came from torch's CPU generator, a different noise from any row above, so these Pearson values show only how far each matte is from the 10.8 % one, not an error. The proper comparison for the 3060-layout row is the next section. Evidence kept locally, not committed.
+
+## Diffusers and the engine on the same torch-CUDA noise (2026-12-03, RTX 3060)
+
+**Setup.** Photo 084362, noise `torch.randn((1, 32, 108, 144), generator=torch.Generator("cuda").manual_seed(0), device="cuda")` drawn on this PC's RTX 3060 (28 SMs, 1536 threads per SM; torch 2.7.1+cu126) and saved as `000000084362.noise.npy`. It differs from the engine's C# draw of the same layout by at most 2.3e-6. Reference: diffusers `BriaFibo2Pipeline` at `98dfc1aa` in the `hartsy-ref:rmbg3-gpu` container (rebuilt from `Dockerfile.gpu`), sequential offload, `dump_reference.py --seed 0` reading that noise file, on the converted Comfy-repack weights (as in the sections above; the gated original was not read); 828 s wall. Engine: `rmbg3-int8`, Release CLI at the parent of the layout-from-the-card change, CUDA, once with `diagnostics.fibo2NoiseNpy` set to that file (plus the stage dump) and once with no noise file, where the engine drew the noise itself in this card's layout. One run each.
+
+| | covers (alpha above 127) | alpha above 0 |
+|---|---|---|
+| diffusers | 15.28 % | 18.6 % |
+| engine, on the file | 15.25 % | 16.3 % |
+| engine, own draw (28 SMs x 1536) | 15.24 % | 16.3 % |
+
+Matte against the diffusers matte (`compare_alpha.py`): engine on the file Pearson 0.99803, mean absolute difference 0.39 levels, 1.6 % of pixels more than 2 levels apart, 0.55 % more than 8, 0.22 % more than 32, maximum 252, IoU at 128 0.99356; engine on its own draw Pearson 0.99799, mean 0.39, IoU 0.99366. The engine's own draw and the file run differ from each other by a mean of 0.024 levels. So the engine reaches the same matte (the 15 % mode, not the child-only 10.8 % or the 37 % one) from the same noise, and its own draw on this card is the noise torch draws here.
+
+Stage comparison (engine on the file against the diffusers dump, `compare_stages.py`, relative RMS): text bundles 1.38e-1 (cos 0.9905), reference latent 3.8e-2, velocity at steps 0 to 3 1.5e-2, 6.4e-2, 5.6e-2, 6.0e-2 (cos 0.9999 to 0.9980), latent after step 3 6.6e-2 (cos 0.9979), decoded picture 4.8e-2 (cos 0.9989). These are larger than the earlier same-noise run's 1.3 to 1.6e-2 per step (CPU seed-0 noise, previous section): on this noise the velocity error is 1.5e-2 at the first step and 5.6 to 6.4e-2 after it. That is not diagnosed (the matte on this photo sits between two modes, which may amplify differences; the int8 build against a bf16 reference and the first step's different inputs are both untested explanations). The mattes still agree to IoU 0.9936.
+
+**Not measured:** the bf16 engine build on this noise; another photo; a card other than the 3060; the cause of the larger per-step error. Evidence kept locally, not committed.
