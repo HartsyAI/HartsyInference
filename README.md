@@ -208,4 +208,6 @@ checked-in dataset snapshot; it is replaced by the live explorer once Pages is a
 Code and packages are [MIT licensed](https://github.com/HartsyAI/HartsyInference/blob/main/LICENSE).
 Model weights retain their publishers' licenses; consult the checkpoint's license, including the
 [MiniMax-H3 license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE),
-before use or redistribution.
+before use or redistribution. The Depth Pro 2 weights (`depthpro2-s/-b/-l/-h`) are research-only under the
+[Apple Machine Learning Research Model License](https://huggingface.co/apple/DepthPro2-S/blob/main/LICENSE): non-commercial,
+personal and revocable, so fetch them yourself with `hartsy pull` and do not host or redistribute them.
