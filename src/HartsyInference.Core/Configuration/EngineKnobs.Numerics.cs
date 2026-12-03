@@ -92,6 +92,13 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> DitF16 =
         Bool("numerics.ditF16", true, KnobScope.Runtime, KnobDomain.Numerics, "Activation dtype for opted-in DiT block/attention hot paths; 0 forces F32 instead of the default F16.");
 
+    /// <summary>Keeps the released MovieRoll DiT's F32 weights as they are instead of casting them to F16 on load (CUDA), for a frame reference of what the F16 cast costs. Off by default:
+    /// the product casts. On, the DiT is 33 GB: its blocks stream from the checkpoint (twice the bytes per block, so the plan keeps fewer resident and each forward reads more), and the
+    /// GEMMs run on the exact lane (<see cref="MovieRollExactGemm"/>); expect minutes per clip on a 24 GB card, bounded by the host's memory and its page cache.</summary>
+    public static readonly Knob<bool> MovieRollF32Weights =
+        Bool("numerics.movieRollF32Weights", false, KnobScope.Construction, KnobDomain.Numerics,
+            "Keeps the released MovieRoll DiT in F32 instead of casting its weights to F16 (a quality reference; 33 GB, much slower); off, the default, casts.");
+
     /// <summary>Lets the MovieRoll DiT narrow its block attention to F16 on load. Off by default. On the exact GEMM lane (the default of
     /// <see cref="MovieRollExactGemm"/>) F16 attention fails the upstream parity bound on CUDA (relative RMS 5.8e-3 against 1e-3); F32 attention passes
     /// (1.124e-4) on that lane.</summary>
