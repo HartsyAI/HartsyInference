@@ -93,6 +93,65 @@ public sealed class Fibo2VaeBlackLevelGpuTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>The decode a Fibo 2.0 edit asks for when the VRAM policy keeps the denoiser on the device. With most of the card taken (a ballast weight stands in for the
+    /// denoiser) the one-pass decode is blocked by memory and the decoder reports it; once the ballast is freed it is not blocked and the decode matches diffusers' float32
+    /// decode of the same latent. The bounds come from that comparison (measured RMS 0.0006, mean offset 0.0005 on the whole picture), taken at about three and four times
+    /// the measurement, not from the tiled decode's error (+0.014 mean).</summary>
+    [ProbeFact]
+    [Trait("Category", "GpuIntegration")]
+    public void OnePassDecode_AfterTheBallastIsFreed_MatchesDiffusersFloat32()
+    {
+        string folder = Environment.GetEnvironmentVariable("RMBG3_VAE_PROBE")!;
+        if (!File.Exists(Path.Combine(folder, "full_latent.npy")) || !File.Exists(Path.Combine(folder, "diffusers_f32_of_engine_latent.npy")))
+        {
+            output.WriteLine("full_latent.npy or diffusers_f32_of_engine_latent.npy is missing; nothing run.");
+            return;
+        }
+        string vaePath = Environment.GetEnvironmentVariable("HARTSY_FLUX2_VAE")!;
+        using Flux2VaeComponents vae = Flux2VaeComponents.Load(vaePath, "fibo2");
+        using Tensor latent = SavedNoise.LoadFloat32Npy(Path.Combine(folder, "full_latent.npy"), new TensorShape(1, 32, 108, 144));
+        float[] reference = ReadFloat32Npy(Path.Combine(folder, "diffusers_f32_of_engine_latent.npy"));
+        using CudaBackend cuda = new(0, PtxDirectory());
+
+        cuda.TrimMemoryPool();
+        long ballastBytes = cuda.FreeMemoryBytes() - (2L << 30);
+        Assert.True(ballastBytes > (1L << 30), "the card has too little free memory to stage the ballast");
+        using Tensor ballast = new(new TensorShape(ballastBytes / 4), DType.F32);
+        cuda.PreloadWeights([ballast]);
+        try
+        {
+            Assert.True(vae.Decoder.FullResolutionBlockedByMemory(cuda, 1, 108, 144), "with the card nearly full the one-pass decode should be blocked by memory");
+        }
+        finally
+        {
+            cuda.FreeWeights([ballast]);
+        }
+        cuda.TrimMemoryPool();
+        Assert.False(vae.Decoder.FullResolutionBlockedByMemory(cuda, 1, 108, 144), "with the ballast freed nothing should block the one-pass decode");
+
+        using Tensor vaeLatent = Flux2LatentOps.UnnormalizePatchified(cuda, latent, vae.BnMean, vae.BnVar, 1e-4f, 2);
+        using Tensor image = vae.Decoder.DecodeTiled(cuda, vaeLatent);
+        ReadOnlySpan<float> v = image.AsReadOnlySpan<float>();
+        int plane = reference.Length / 3;
+        double sumSq = 0, bgDiff = 0;
+        long bg = 0;
+        for (int i = 0; i < plane; i++)
+        {
+            bool background = reference[i] < -0.9f && reference[plane + i] < -0.9f && reference[2 * plane + i] < -0.9f;
+            for (int c = 0; c < 3; c++)
+            {
+                double d = v[c * plane + i] - reference[c * plane + i];
+                sumSq += d * d;
+                if (background) bgDiff += d;
+            }
+            if (background) bg++;
+        }
+        double rms = Math.Sqrt(sumSq / reference.Length), bgMean = bgDiff / (3 * bg);
+        output.WriteLine($"one-pass decode against diffusers float32: whole-picture rms {rms:F5}, background mean offset {bgMean:+0.00000;-0.00000}");
+        Assert.True(rms < 0.002, $"whole-picture rms {rms:F5} against diffusers' float32 decode");
+        Assert.True(Math.Abs(bgMean) < 0.002, $"background mean offset {bgMean:F5} against diffusers' float32 decode");
+    }
+
     private static float[] ReadFloat32Npy(string path)
     {
         byte[] bytes = File.ReadAllBytes(path);
