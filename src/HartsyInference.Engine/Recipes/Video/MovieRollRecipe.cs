@@ -210,7 +210,7 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
             string? fit = VideoWeightFit.Refusal(context.Backend, "MovieRoll", () => (new FileInfo(context.CheckpointPath).Length, DitHoldDetail));
             if (fit is not null) throw new NotSupportedException(fit);
             RecipeBackendFlags.DisableCacheWeightCasts(context, "MovieRollRecipe");
-            dit = LoadDit(context.Backend, ditSource, config, loaders, out streamLoader);
+            dit = LoadDit(context.Backend, ditSource, config, loaders, out streamLoader, halfCast: !EngineKnobs.MovieRollF32Weights.Value);
 
             string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.MovieRollVae, onProgress: null, context.Cancel).GetAwaiter().GetResult();
             // The VAE stays fp32. Its layers make their own F32 copies of the weights, so an F16 cast would save nothing and only lose precision.
