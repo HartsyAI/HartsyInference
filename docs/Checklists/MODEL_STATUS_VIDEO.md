@@ -392,7 +392,7 @@ in that repack's quantizer is **not established**, and `UD-Q2_K_XL` is untested.
 
 ### FastFrames S (1.3B) / L (14B)
 
-Basis: the evidence file `.claude/run-outputs/fastframes-evidence-2026-12-02.md` (GPU test-session reports, PC agent runs, manager checks). It does not record a run date for most runs, and the rows in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md) say so. Engine PRs in the series: #1518 (host-RAM planner), #1520 (stage timers), #1521 (L on 24 GB), #1522 (runbook), #1523 (frame cache in place, F16 cache), #1524 (refine pass), #1525 (next-plan build-ahead, text K/V cache).
+Basis: GPU test-session and PC agent reports, 2026-12-02. The runs are dated 2026-12-02 except the two parity runs (S at 21 latent frames, L at 4 latent frames), whose run date and backend are not recorded; the rows in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md) say so. Engine PRs in the series: #1518 (host-RAM planner), #1520 (stage timers), #1521 (L on 24 GB), #1522 (runbook), #1523 (frame cache in place, F16 cache), #1524 (refine pass), #1525 (next-plan build-ahead, text K/V cache).
 
 **S speed, RTX 4090** (81 frames, 21 latent frames, seed 1; frame hashes identical in every run). Per latent frame, frames 1–20:
 
@@ -436,7 +436,7 @@ Why not faster: at frame 20 the self-attention is 1560 queries over about 31k ke
 - Vulkan GpuIntegration for FastFrames.
 - S through Swarm on a clean 3060 (the 3060 rerun is queued).
 - Motion quality of the 81-frame clips: no reference exists for them.
-- Backend and run date of the 21-latent-frame S parity run (not recorded in the evidence file).
+- Backend and run date of the 21-latent-frame S parity run and of the L 4-latent-frame parity run (not recorded).
 
 
 ### LTX-2.3 22B
