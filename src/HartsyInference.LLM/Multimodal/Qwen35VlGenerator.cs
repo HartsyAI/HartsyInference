@@ -70,6 +70,7 @@ public sealed class Qwen35VlGenerator
         System.Text.StringBuilder sb = new();
 
         _model.ResetState();
+        _model.ReserveContext(seqLen, 0, _backend);
         float[] logits;
         {
             int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);

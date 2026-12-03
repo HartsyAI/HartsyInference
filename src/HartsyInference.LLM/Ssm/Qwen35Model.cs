@@ -121,7 +121,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     // Regular-attention layers' KV cache (unused slots for linear-attn layers are simply never touched).
     // ISsmModel has no "expected max length" input, so this is a practical fixed cap, not a general solution.
     private const int MaxAttnSeqLen = 8192;
-    private readonly FixedKvCache _kvCache;
+    private FixedKvCache _kvCache;
+    private readonly int _baseContext;   // the capacity the model was built with: a reservation never goes below it, so a request that fits it runs on the cache it always had
     private readonly AttentionLayer? _attn;   // the attention operator and KV stage of every full-attention layer; null when there are none
     private int _pos;
     private int _disposed;
@@ -191,6 +192,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             _deltaState[i] = new float[NumVHeads * HeadVDim * HeadVDim];
         }
         _kvCache = new FixedKvCache(layers, 1, numKvHeads, attnHeadDim, maxAttnSeqLen);
+        _baseContext = maxAttnSeqLen;
         if (Array.Exists(_isLinear, linear => !linear))
         {
             _attn = new AttentionLayer(new AttentionLayerConfig
@@ -210,6 +212,94 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         _kvCache.Reset();
         _pos = 0;
         RopePositionOffset = 0;
+    }
+
+    /// <summary>Tokens the full-attention KV cache holds now: the capacity the model was built with (8 192 for a GGUF load) until <see cref="ReserveContext"/> raised it for a longer request.</summary>
+    public int ContextCapacity => _kvCache.MaxSequenceLength;
+
+    /// <summary>The element type of the KV cache now (F32, or F16 after a long prompt on a backend that attends over F16).</summary>
+    public DType KvStorageDType => _kvCache.StorageDType;
+
+    /// <summary>The context length the GGUF declares (<c>context_length</c>); a reservation never goes past it. <see cref="int.MaxValue"/> when the model has none (a checkpoint loaded from tensors).</summary>
+    public int ContextLimit { get; internal set; } = int.MaxValue;
+
+    /// <summary>The capacity the model was built with (8 192 for a GGUF load): the context graph decode runs in, because it captures fixed buffers and cannot grow them.</summary>
+    public int BuiltContext => _baseContext;
+
+    private int EffectiveLimit => Math.Max(ContextLimit, _baseContext);
+
+    private InvalidOperationException PastTheContext(long tokens) =>
+        new($"The conversation is {tokens:N0} tokens, past this model's context of {EffectiveLimit:N0}. Shorten the prompt or the reply limit (max tokens).");
+
+    /// <summary>Sizes the KV cache for a generation from a prompt of <paramref name="promptTokens"/> tokens that may go on for <paramref name="replyTokens"/> more (0 when the caller leaves it
+    /// to <see cref="EnsureRoom"/> to grow the cache as the reply needs it; a reply budget is counted up to 8 192 tokens, so a request asking for a million does not size the cache for it).
+    /// <list type="bullet"><item>A prompt that fits the built capacity keeps the F32 cache it always had, so the output of a request that stays within it is unchanged whatever its reply budget.</item>
+    /// <item>A longer prompt gets a cache of its own size (to a multiple of 1 024) in F16 where the backend can attend over F16 (a 12 GB card holds about 4x the context of the F32
+    /// cache). <c>vram.textKvF16=true</c> asks for F16 at every length and <c>false</c> keeps F32 at every length.</item>
+    /// <item>The cache returns to the built size on the next short request (the freed device buffers go back to the allocator pool, not to the driver); the rope tables of graph decode only grow.</item></list>
+    /// Call after <see cref="ResetState"/>: the cache must be empty. The size is checked against the free device memory before anything is allocated, and a context the card cannot hold is
+    /// refused in plain words instead of paging into shared memory.</summary>
+    public void ReserveContext(int promptTokens, int replyTokens, IBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        if (_pos != 0 || _kvCache.CurrentLength != 0) throw new InvalidOperationException("The context is reserved on an empty cache: call ResetState first.");
+        if ((long)promptTokens + 8 > EffectiveLimit) throw PastTheContext(promptTokens);
+        long wanted = (long)promptTokens + Math.Clamp(replyTokens, 0, 8192) + 8;
+        long rounded = wanted <= _baseContext ? _baseContext : (wanted + 1023) / 1024 * 1024;
+        int capacity = (int)Math.Min(rounded, EffectiveLimit);
+        bool longPrompt = (long)promptTokens + 8 > _baseContext;
+        bool? preference = EngineKnobs.TextKvF16.Value;
+        bool f16 = backend.SupportsF16KvCache && preference != false && (longPrompt || preference == true);
+        DType dtype = f16 ? DType.F16 : DType.F32;
+        if (capacity == _kvCache.MaxSequenceLength && _kvCache.StorageDType == dtype) return;
+        ReplaceCache(backend, capacity, dtype, copy: false);
+    }
+
+    /// <summary>Makes room for <paramref name="tokens"/> more tokens in the KV cache, growing it (to 1.5 times, at least what is needed, in the dtype it has) when the reply outgrows what
+    /// <see cref="ReserveContext"/> sized. The committed rows move on the backend; a context past the model's limit is refused in plain words.</summary>
+    private void EnsureRoom(IBackend backend, int tokens)
+    {
+        int needed = _kvCache.CurrentLength + tokens;
+        if (needed <= _kvCache.MaxSequenceLength) return;
+        if (needed > EffectiveLimit) throw PastTheContext(needed);
+        long grown = Math.Max(needed, (long)_kvCache.MaxSequenceLength * 3 / 2);
+        int capacity = (int)Math.Min(Math.Min((grown + 1023) / 1024 * 1024, EffectiveLimit), int.MaxValue / 2);
+        ReplaceCache(backend, Math.Max(capacity, needed), _kvCache.StorageDType, copy: true);
+    }
+
+    /// <summary>Refuses a KV cache that does not fit the <paramref name="freeBytes"/> of device memory (0 or less means the backend does not report any, so nothing is refused).</summary>
+    internal static void RequireKvFits(int capacity, DType dtype, long bytes, long freeBytes)
+    {
+        if (freeBytes > 0 && bytes > freeBytes)
+            throw new InvalidOperationException(
+                $"A context of {capacity:N0} tokens needs {bytes / 1073741824.0:F1} GiB of KV cache ({(dtype == DType.F16 ? "F16" : "F32")}) and the device has {freeBytes / 1073741824.0:F1} GiB free. " +
+                "Shorten the prompt or the reply limit (max tokens), or free GPU memory.");
+    }
+
+    private void ReplaceCache(IBackend backend, int capacity, DType dtype, bool copy)
+    {
+        int attentionLayers = 0;
+        for (int i = 0; i < _isLinear.Length; i++) if (!_isLinear[i]) attentionLayers++;
+        long bytes = (long)attentionLayers * 2 * NumKvHeads * AttnHeadDim * capacity * (dtype == DType.F16 ? 2 : 4);
+        if (!copy)
+        {
+            // Nothing is in the old cache: free it first, and give its buffers back to the driver, so the free figure below is what the new cache really has.
+            _kvCache.Dispose();
+            backend.TrimMemoryPool();
+            try { RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes()); }
+            catch
+            {
+                _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, _baseContext);   // a model that refused a request stays usable for the next one
+                throw;
+            }
+            _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, capacity, dtype);
+            return;
+        }
+        // A growth keeps the old cache until the rows are copied, so the new one must fit beside it; a refusal leaves the old cache as it was.
+        RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes());
+        FixedKvCache grown = _kvCache.CopyWithCapacity(capacity);
+        _kvCache.Dispose();
+        _kvCache = grown;
     }
 
     /// <summary>Gathers token embeddings for <paramref name="ids"/> into <paramref name="dst"/> (<c>[1, ids.Count, DModel]</c>, host F32) from the F32 embedding copy — the text-token half of a VLM's spliced <c>[pre][image][post]</c> embedding sequence (image rows are memcpy'd in by the caller).</summary>
@@ -453,6 +543,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             int[]? sections = m.GetIntArray($"{arch}.rope.dimension_sections");
             if (sections is { Length: > 0 })
                 model.MropeSection = Array.FindAll(sections, static s => s > 0);
+            model.ContextLimit = (int)Math.Min(int.MaxValue / 2, m.GetUInt32($"{arch}.context_length", uint.MaxValue));
             return model;
         }
         catch { foreach (Tensor t in expanded) t.Dispose(); handle.Dispose(); throw; }
@@ -533,6 +624,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private Tensor RunTrunk(IBackend backend, Tensor h, int seq, Tensor? ropeCos = null, Tensor? ropeSin = null)
     {
         int d = DModel;
+        EnsureRoom(backend, seq);
         // seq==1 decode: one rope table for the token position, shared by every attention layer
         // (previously rebuilt host-side per layer per token).
         Tensor? stepCos = null, stepSin = null;

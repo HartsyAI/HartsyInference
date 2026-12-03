@@ -35,6 +35,9 @@ public sealed class FixedKvCache : IKvCache, IDisposable
     /// <inheritdoc cref="ISequenceState.Capacity"/>
     public int Capacity => MaxSequenceLength;
 
+    /// <summary>The element type the K/V buffers are stored in.</summary>
+    public DType StorageDType => _dtype;
+
     /// <summary>Every committed token can be rolled back: <see cref="Truncate"/> only moves the cursor.</summary>
     public int MaxRollback => CurrentLength;
 
