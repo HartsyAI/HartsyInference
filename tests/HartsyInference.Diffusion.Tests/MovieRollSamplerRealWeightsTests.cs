@@ -25,6 +25,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// compared by relative RMS over the clip and per latent frame.</item>
 /// </list>
 /// Environment: <c>MOVIEROLL_DIT_PATH</c> the released file, <c>MOVIEROLL_ROLLOUT_REF</c> the dumper's <c>rollout.safetensors</c>. Optional:
+/// <c>MOVIEROLL_PARITY_ATTN_F16=1</c> runs the F16 attention lane and <c>MOVIEROLL_PARITY_SMOOTH_KV=1</c> adds its K/V centring (with <c>MOVIEROLL_PARITY_BOUND</c> raised to the lane's bound),
 /// <c>MOVIEROLL_PARITY_WEIGHTS=f32</c> keeps the released F32 weights (no F16 cast), <c>MOVIEROLL_PARITY_STREAM=1</c> loads the blocks per forward from the file
 /// (<c>numerics.movieRollStreamBlocks</c>), <c>MOVIEROLL_PARITY_FORWARDS=n</c> runs only the first n recorded forwards, <c>MOVIEROLL_PARITY_ROLLOUT=0</c> skips the
 /// rollout, <c>MOVIEROLL_PARITY_BOUND=x</c> replaces the forward bound. Skipped (reported, not passed)
@@ -165,6 +166,9 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             _backend = GpuDevices.OpenCuda();
             _backend.CacheWeightCasts = false;
             if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_STREAM") == "1") KnobStore.Set(EngineKnobs.MovieRollStreamBlocks, true);
+            // The F16 attention lane and its K/V smoothing, for the attention's own error (numerics.movieRollAttentionF16, numerics.movieRollSmoothKv).
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_ATTN_F16") == "1") KnobStore.Set(EngineKnobs.MovieRollAttentionF16, true);
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_SMOOTH_KV") == "1") KnobStore.Set(EngineKnobs.MovieRollSmoothKv, true);
             bool halfCast = !string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase);
             CheckpointSource ditSource = CheckpointSource.Open(ditPath);
             _loaders.Add(ditSource);
