@@ -111,10 +111,10 @@ internal static class MovieRollMemoryPlan
         long frameLayerBytes = tokensPerFrame * hidden * 2 * BytesPerElement;
         long storedFrameLayerBytes = tokensPerFrame * hidden * 2 * (kvStorage == DType.F16 ? sizeof(ushort) : BytesPerElement);
         long kv = ((long)fullHistory * peakCached + (long)(blocks - fullHistory) * sinkRecent) * storedFrameLayerBytes;
-        // The attention joins the history and the window in F32 whatever the cache stores. An F16 cache widens one chunk at a time, so it adds the largest
-        // chunk's F32 K and V; an F32 cache adds nothing here (its own re-concatenation is bounded by the join's size).
+        // The attention joins the history and the window in F32 whatever the cache stores. An F16 cache widens its chunks to F32 and joins them with one concat, so the widened history of one
+        // operand (K, then V) exists beside the joined tensors: half a frame-layer per cached frame; an F32 cache adds nothing here (its own re-concatenation is bounded by the join's size).
         long concat = (peakCached + peakWindow) * frameLayerBytes;
-        if (kvStorage == DType.F16) concat += (long)sizes.Max() * tokensPerFrame * hidden * 2 * BytesPerElement;
+        if (kvStorage == DType.F16) concat += peakCached * frameLayerBytes / 2;
         long activations = peakWindow * tokensPerFrame * (ResidualElementsPerHidden * (long)hidden + 2L * mlpDim) * BytesPerElement;
         long headroom = Math.Max(FloorBytes, SafetyBytes + activations + kv + concat);
         return new Estimate(peakWindow, peakCached, activations, kv, concat, headroom, kvStorage);
