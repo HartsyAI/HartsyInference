@@ -177,6 +177,7 @@ def run_image(args, path: Path, out: Path, runner) -> None:
         pipe.prepare_image_latents, pipe.vae.decode, pipe.encode_prompt = original_prepare, original_decode, original_encode
     sync()
     record["pipeline_seconds"] = time.perf_counter() - t0
+    record["encode_seconds"] = runner.encode_seconds
     record["step_seconds"] = step_times
     record["cuda_peak_allocated_mib"] = (torch.cuda.max_memory_allocated() / 2**20) if torch.cuda.is_available() else None
     record["sigmas"] = [float(x) for x in pipe.scheduler.sigmas]
@@ -201,6 +202,7 @@ class Runner:
     pipe = None
     prompt_embeds = None
     prompt_embeds_mask = None
+    encode_seconds = None  # staged runs only: the Qwen3-VL encode of this image's prompt, outside pipeline_seconds
 
 
 def main() -> None:
@@ -230,8 +232,12 @@ def main() -> None:
             _vae_images, encoder_images = pipe.image_processor.preprocess(
                 [source], height=height, width=width, area=(pipe.default_sample_size * pipe.vae_scale_factor) ** 2,
                 text_encoder_image_size=pipe.text_encoder_image_size)
+            sync()
+            t_encode = time.perf_counter()
             with torch.no_grad():
                 runner.prompt_embeds, runner.prompt_embeds_mask = pipe.encode_prompt(PROMPT, encoder_images, torch.device("cuda"))
+            sync()
+            runner.encode_seconds = time.perf_counter() - t_encode
             runner.prompt_embeds = runner.prompt_embeds.cpu()
             runner.prompt_embeds_mask = None if runner.prompt_embeds_mask is None else runner.prompt_embeds_mask.cpu()
             vae, scheduler = pipe.vae, pipe.scheduler
