@@ -175,6 +175,8 @@ def main():
     # The demo runs 1.6 as 1.5 with the LoRA mix (line 49) at 25 fps and audio stride 1 (lines 62-64), unguided when distilled (lines 54-57).
     fps, audio_stride = 25, 1
     device = torch.device(args.device)
+    # torch 2.6 rejects a torch.device in the memory-stat calls ('Invalid device argument'): pass the integer index.
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
     if device.type != "cuda":
         parser.error("the reference's float32 regions are CUDA autocast; run it on a CUDA device")
     os.makedirs(args.out, exist_ok=True)
@@ -183,8 +185,8 @@ def main():
 
     def mark(name):
         seconds[name] = round(time.time() - started, 2)
-        peaks[name] = torch.cuda.max_memory_allocated(device)
-        torch.cuda.reset_peak_memory_stats(device)
+        peaks[name] = torch.cuda.max_memory_allocated(device_index)
+        torch.cuda.reset_peak_memory_stats(device_index)
         print(f"[runner] {name} at {seconds[name]} s, peak {peaks[name] / 2**30:.2f} GiB", flush=True)
 
     sys.path.insert(0, args.repo)
@@ -198,7 +200,7 @@ def main():
     from longcat_video.modules.quantization import load_quantized_dit
     from longcat_video.audio_process import get_audio_encoder, get_audio_feature_extractor
 
-    torch.cuda.reset_peak_memory_stats(device)
+    torch.cuda.reset_peak_memory_stats(device_index)
     tokenizer = AutoTokenizer.from_pretrained(args.base, subfolder="tokenizer")
     vae = AutoencoderKLWan.from_pretrained(args.base, subfolder="vae", torch_dtype=torch.bfloat16).to(device).eval()
     scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(args.scheduler or args.checkpoint, subfolder="scheduler")
