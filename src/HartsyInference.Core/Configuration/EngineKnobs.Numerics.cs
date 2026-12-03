@@ -99,6 +99,13 @@ public static partial class EngineKnobs
         Bool("numerics.movieRollAttentionF16", false, KnobScope.Construction, KnobDomain.Numerics,
             "Narrows the MovieRoll DiT block attention to F16 (the parity-failing path); off keeps F32.");
 
+    /// <summary>With <see cref="MovieRollAttentionF16"/>, centres the window attention's keys and values on their per-feature mean over tokens before the F16 cast, and adds
+    /// the values' mean back to the output. Exact maths (softmax ignores a per-query constant in the scores, and its weights sum to one), smaller magnitudes to round.
+    /// Off by default; no effect without the F16 attention lane.</summary>
+    public static readonly Knob<bool> MovieRollSmoothKv =
+        Bool("numerics.movieRollSmoothKv", false, KnobScope.Runtime, KnobDomain.Numerics,
+            "With numerics.movieRollAttentionF16: centre the attention's K and V on their token mean before the F16 cast (exact maths, smaller values to round) and add V's mean back; off by default.");
+
     /// <summary>Runs every MovieRoll DiT forward (full, per-frame, streamed window and recompute) on exact GEMMs, with CUDA's TF32 off. On by default:
     /// on the default TF32 lane the F32-attention forward fails the upstream parity bound (relative RMS 6.1e-3 against 1e-3, CUDA, RTX 3060, 334.8 s
     /// forward); on the exact lane it passes (1.124e-4, 316.0 s). Off runs the backend's default GEMM, which is faster and fails the bound.</summary>

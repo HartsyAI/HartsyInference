@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
@@ -501,8 +502,27 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
                 txtV = null;
             }
             TensorShape flatShape = new(1, total, _hiddenSize);
+            // numerics.movieRollSmoothKv, on the F16 attention lane only: K and V are centred on their token mean before the cast to F16 (the scores of a query all move
+            // by the same constant, which softmax ignores; the weights sum to one, so the mean of V is added back to every output row).
+            Tensor? valueMean = null;
+            if (AllowF16Attention && EngineKnobs.MovieRollSmoothKv.Value)
+            {
+                (attendK, _) = CentreOnTokenMean(backend, attendK!, keepMean: false);
+                (attendV, valueMean) = CentreOnTokenMean(backend, attendV!, keepMean: true);
+            }
             attended = _windowAttend.Attend(backend, attendQ!, attendK!, attendV!, flatShape, default(AttentionCallContext));
             attendQ = attendK = attendV = null;   // Attend took the operands
+            if (valueMean is not null)
+            {
+                using (valueMean)
+                {
+                    using Tensor rows = BroadcastRow(backend, valueMean, total, flatShape);
+                    Tensor shifted = new(flatShape, DType.F32);
+                    backend.Add(shifted, attended, rows);
+                    attended.Dispose();
+                    attended = shifted;
+                }
+            }
 
             imgAttended = new Tensor(new TensorShape(1, sw, _hiddenSize), DType.F32);
             JointAttention.SplitRows(backend, imgAttended, attended, 1, total, 0);
@@ -625,6 +645,61 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         {
             if (headOwned) head.Dispose();
             tail.Dispose();
+        }
+    }
+
+    /// <summary><paramref name="x"/> <c>[1, T, heads, headDim]</c> less its mean over the tokens (per head and feature), and that mean as <c>[1, hidden]</c> when
+    /// <paramref name="keepMean"/>. The input is released. The mean is a ones-vector product, so it runs on the device with the exact GEMM lane.</summary>
+    private (Tensor Centred, Tensor? Mean) CentreOnTokenMean(IBackend backend, Tensor x, bool keepMean)
+    {
+        int tokens = (int)x.Shape[1];
+        Tensor? mean = null, negMean = null, rows = null, centred = null;
+        Tensor? packed = null;
+        try
+        {
+            packed = new Tensor(new TensorShape(tokens, _hiddenSize), DType.F32);
+            backend.CopyStrided(packed, x, StridedCopySpec.Gather(new StridedView([tokens, _hiddenSize], [_hiddenSize, 1])));
+            using Tensor ones = new(new TensorShape(1, tokens), DType.F32);
+            ones.AsSpan<float>().Fill(1f / tokens);
+            mean = new Tensor(new TensorShape(1, _hiddenSize), DType.F32);
+            backend.MatMul(mean, ones, packed);
+            packed.Dispose();
+            packed = null;
+            negMean = new Tensor(mean.Shape, DType.F32);
+            backend.Scale(negMean, mean, -1f);
+            rows = BroadcastRow(backend, negMean, tokens, x.Shape);
+            centred = new Tensor(x.Shape, DType.F32);
+            backend.Add(centred, x, rows);
+            Tensor result = centred;
+            centred = null;
+            Tensor? kept = keepMean ? mean : null;
+            if (keepMean) mean = null;
+            return (result, kept);
+        }
+        finally
+        {
+            packed?.Dispose();
+            mean?.Dispose();
+            negMean?.Dispose();
+            rows?.Dispose();
+            centred?.Dispose();
+            x.Dispose();
+        }
+    }
+
+    /// <summary>A <c>[1, hidden]</c> row repeated over <paramref name="rows"/> tokens, as a tensor of <paramref name="shape"/> (any layout holding <c>rows x hidden</c> values).</summary>
+    private Tensor BroadcastRow(IBackend backend, Tensor row, int rows, TensorShape shape)
+    {
+        Tensor output = new(shape, DType.F32);
+        try
+        {
+            backend.CopyStrided(output, row, StridedCopySpec.Gather(new StridedView([rows, _hiddenSize], [0, 1])));
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
         }
     }
 
