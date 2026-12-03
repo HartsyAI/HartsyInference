@@ -38,7 +38,7 @@ CONFIG = {
     "num_hidden_layers": 8, "num_key_value_heads": 2,
     "rms_norm_eps": 1e-12, "rope_theta": 10000.0,
     "shared_intermediate_size": 160, "source_tp_size": 1, "tie_word_embeddings": False,
-    "torch_dtype": "bfloat16", "vocab_size": 100,
+    "torch_dtype": "bfloat16", "vocab_size": 352,
 }
 
 PROMPT_LENGTH = 16

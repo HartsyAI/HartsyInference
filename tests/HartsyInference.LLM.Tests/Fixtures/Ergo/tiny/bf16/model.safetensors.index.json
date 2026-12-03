@@ -1,6 +1,6 @@
 {
  "metadata": {
-  "total_size": 1967840
+  "total_size": 2064608
  },
  "weight_map": {
   "tok_embeddings.weight": "model-00001-of-00002.safetensors",

@@ -33,7 +33,7 @@
  "source_tp_size": 1,
  "tie_word_embeddings": false,
  "torch_dtype": "bfloat16",
- "vocab_size": 100,
+ "vocab_size": 352,
  "quantization_config": {
   "quant_method": "mxfp4"
  }
