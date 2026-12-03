@@ -355,11 +355,11 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         DType act = BranchActivation(backend, singleGroup: true);
         ConstantKvCache[]? textKv = _textKv is { } scope && scope.Activation == act ? scope.Caches : null;
 
-        // A frame's tables sit under the auto-promotion size, so without the preload every block's rotary re-uploads them.
-        backend.PreloadWeights([cos, sin]);
         Tensor cur = hidden;
         try
         {
+            // Under the auto-promotion size, so without this every block's rotary uploads the tables again.
+            backend.PreloadWeights([cos, sin]);
             for (int i = 0; i < _blocks.Length; i++)
             {
                 BeforeBlockForward?.Invoke(i);

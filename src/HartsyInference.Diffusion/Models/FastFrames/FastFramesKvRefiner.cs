@@ -176,7 +176,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         for (int b = 0; b < _stem.Length; b++)
             stem[b] = BuildStemModulation(backend, _stem[b], siluEmb);
         Conditioning conditioning = new(emb, shifts, scales) { Stem = stem };
-        // Every frame's refinement reads these vectors; they are under the auto-promotion size, so they would upload on every use.
+        // Under the auto-promotion size, so without this every frame's refinement uploads them again.
         conditioning.MakeResident(backend);
         return conditioning;
     }
@@ -279,8 +279,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         int tokens = (int)x.Shape[0], heads = _config.Heads, headDim = _config.HeadDim;
         using Tensor xRows = new(new TensorShape(tokens * heads, headDim), DType.F32);
         using Tensor referenceRows = new(new TensorShape(tokens * heads, headDim), DType.F32);
-        // z is the output: zeros not sharing storage with either prediction. They are written on the device as x · 0 + 0 (+0 for
-        // every finite x), because a fill writes the host buffer, which then uploads the whole tensor.
+        // z: zeros apart from both predictions, written on the device as x·0 + 0 (+0 for finite x); a CUDA Fill writes the host.
         using Tensor zeros = new(new TensorShape(tokens * heads, headDim), DType.F32);
         Retype(backend, xRows, x, tokens, heads, headDim);
         Retype(backend, referenceRows, reference, tokens, heads, headDim);

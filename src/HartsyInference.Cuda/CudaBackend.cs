@@ -8694,8 +8694,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
                 long outDimStride = output.Shape[dim] * innerSize;
 
-                // Many rows: one strided-copy kernel per input instead of `outer` × inputs async memcpys (a three-input
-                // last-dim concat over 1560 rows issued 4680 memcpys per call). Few rows keep the copy engine.
+                // Many rows: one strided-copy kernel per input instead of one memcpy per row and input.
                 if (outerSize * inputs.Length > 16 && CopyStridedConcat(pOut, gpuInputs, output, inputs, outerSize, innerSize, dim))
                 {
                     GpuTransferHelper.CacheActivation(output, pOut, outBytes);

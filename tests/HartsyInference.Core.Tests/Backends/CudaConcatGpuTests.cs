@@ -25,7 +25,7 @@ public sealed class CudaConcatGpuTests
 
     [CudaTheory]
     [MemberData(nameof(Cases))]
-    public void MatchesTheCpuBackendBitForBit(int[] outputDims, int[][] inputDims, int dim, DType dtype)
+    public void MatchesAHostByteCopy(int[] outputDims, int[][] inputDims, int dim, DType dtype)
     {
         using CudaBackend cuda = new(0, PtxDirectory());
         Tensor[] inputs = new Tensor[inputDims.Length];
