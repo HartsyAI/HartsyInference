@@ -104,10 +104,18 @@ missing one, and any shape or dtype difference; the two layouts reject each othe
 ## What the engine reuses and what it lacks
 
 Reused: sandwich norms with the residual join, sliding/global schedule with NoPE globals, interleaved RoPE, learned QK norm, the dense ungated relu² FFN, sigmoid routing with a selection bias, packed MXFP4 linears
-on CPU, CUDA and Vulkan, layer split over `LlmPlacement`. Missing (added in later phases as parameterized extensions of those owners, not as a per-model forward): ungated routed and shared experts, the RMS-then-scale per-expert
-norm (Muse Spark's is scale-then-RMS), the shared-expert output norm, an explicit renormalization epsilon (`sum + 1e-20`; the host router clamps with `max`), a residual-gate floor of 0, installing packed experts in
-`GenericTransformer` with their scale tensors preloaded, `long` element counts on the CUDA weight-cast path (the head is 2^31 elements, each packed stack 2^32 bytes), a SentencePiece-style tokenizer with normalized added
-tokens, the Jinja constructs above, the control-token reasoning and tool markers, and an HF-directory path into layer split with a byte-weighted fit check (layer 0 is 1.38 GB, every other layer 9.71 GB).
+on CPU, CUDA and Vulkan, layer split over `LlmPlacement`.
+
+Added as parameterized extensions of those owners (not a per-model forward), with the defaults unchanged for every earlier model:
+- `MoeConfig.GatedRoutedExperts` / `GatedSharedExpert` (false: `down(act(up(x)))`, no gate tensor; `PackedMxfp4Expert.Gate` is then null) and `SharedExpertOutputNorm` (a learned RMSNorm on the shared expert's output).
+- `MoeConfig.ExpertOutputNorm` (`None`, Muse Spark's `ScaleThenRms`, Ergo's `RmsThenExpertScale` with an `[experts, hidden]` weight; the old `PostExpertNorm` flag is `ScaleThenRms`).
+- `MoeConfig.RenormConvention` (`MaxClamp` as before, `AddEpsilon` for `sum + 1e-20`, also passed to the device router).
+- `ResidualGateWeights.Resolve(gate, temperature, alphaSquaredFloor)` shared with Muse Spark (0.3 / 1e-3); Ergo is 1 / 0.
+- Refusals by name: ungated experts and the per-expert norm are refused on expert offload, the host expert runtime and the device-routed paths (which report ineligible instead of throwing); expert-parallel rows (`ApplyLocalExperts`) carry their expert id and run.
+
+Still missing (later phases): installing packed experts in `GenericTransformer` with their scale tensors preloaded, `long` element counts on the CUDA weight-cast path (the head is 2^31 elements, each packed stack 2^32 bytes),
+a SentencePiece-style tokenizer with normalized added tokens, the Jinja constructs above, the control-token reasoning and tool markers, and an HF-directory path into layer split with a byte-weighted fit check (layer 0 is 1.38 GB,
+every other layer 9.71 GB).
 
 ## Not supported
 

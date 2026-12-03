@@ -41,7 +41,7 @@ public sealed class MuseSparkGgufConfigTests
     {
         TransformerConfig config = GgufConfigFactory.FromGguf(Metadata(leadingDense), Weights(leadingDense));
 
-        Assert.True(config.Moe!.PostExpertNorm);
+        Assert.Equal(ExpertOutputNorm.ScaleThenRms, config.Moe!.ExpertOutputNorm);
         Assert.Equal((int)leadingDense, config.Moe.FirstDenseLayers);
     }
 
@@ -50,6 +50,6 @@ public sealed class MuseSparkGgufConfigTests
     {
         TransformerConfig config = GgufConfigFactory.FromGguf(Metadata(0u), Weights(firstSparse: 3));
 
-        Assert.False(config.Moe!.PostExpertNorm);
+        Assert.Equal(ExpertOutputNorm.None, config.Moe!.ExpertOutputNorm);
     }
 }

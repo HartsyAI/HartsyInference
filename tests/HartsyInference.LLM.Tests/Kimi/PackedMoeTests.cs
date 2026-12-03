@@ -145,7 +145,7 @@ public sealed class PackedMoeTests(ITestOutputHelper output)
     }
 
     // Random E2M1 nibbles and E8M0 scales for a [rows, cols] projection; returns the packed view and its exact F32 values.
-    private static PackedMxfp4Projection Pack(Random rng, int rows, int cols, out float[] values)
+    internal static PackedMxfp4Projection Pack(Random rng, int rows, int cols, out float[] values)
     {
         byte[] nibbles = new byte[rows * cols / 2];
         rng.NextBytes(nibbles);
@@ -173,7 +173,7 @@ public sealed class PackedMoeTests(ITestOutputHelper output)
         return new PackedMxfp4Projection(packed, recipe);
     }
 
-    private static Tensor Floats(float[] values, params long[] shape)
+    internal static Tensor Floats(float[] values, params long[] shape)
     {
         Tensor t = new(new TensorShape(shape), DType.F32);
         values.CopyTo(t.AsSpan<float>());
