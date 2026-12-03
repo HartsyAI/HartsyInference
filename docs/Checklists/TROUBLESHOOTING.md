@@ -1480,6 +1480,30 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
     `float*`; without the guard an F16 tensor is reinterpreted bit-for-bit into plausible garbage, trading a loud
     crash for a quiet wrong answer.
 
+- **MovieRoll (and any video VAE decoded whole): a decode that spills or refuses.** The whole-clip decode holds the VAE's F32 weights (5 GB) and
+  several copies of the last level's activations (`128 x frames x H x W` F32: 1.1 GB each at 17 frames and 480x272, 17 GB at 81 frames and 864x480).
+  On a 12 GB card the driver gives the process about 8 GiB, the rest spills to system memory (the engine's "past the video memory it is given" warning) and
+  the pipeline decode ran 55 s instead of 16 s (chunks of one); past 2^31 elements it refused the clip. Decode in latent-frame chunks (`HunyuanVideo15Vae.Decode(backend, latent,
+  chunkFrames)`, the reference's T-cache scheme: causal-conv tails, attention history, first-frame upsample flag) and size the chunk from an activation budget
+  (256 MiB for MovieRoll). Measured on the 3060: whole 42.5 s at 7,990 MiB, chunks of two 16.6 s at 8,929 MiB, chunks of one 13.9 s at 7,123 MiB.
+- **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
+  noise from one `torch.Generator`; seeding each draw with `seed + i` reproduces only the first. Keep the stream (`TorchCompatibleNoise.Stream`) and replay the
+  reference's draws in call order when comparing.
+- **A rolling distilled sampler cannot be compared at its final latents.** A small velocity difference (1e-4 with F32 weights, 3e-2 with F16) grows about six
+  times per step because the later steps have larger `dt` and the network is sensitive to its input: MovieRoll's rollout on the same noise and text features ends
+  0.125 (F32 weights) and 0.56 (F16 weights) from upstream's, and upstream's own bf16 differs from its F32 by 0.36 and 0.16 on its first two forwards. Compare each forward on
+  the reference's own window (teacher forced), compare the Euler algebra, and report the rollout.
+- **A video clip plans every DiT block resident, then runs out of memory in the first KV-cache write.** A flat headroom does not cover a cache that grows with the clip: MovieRoll's F32 cache is 13.5 GiB at 864x480 and 81 frames (26.5 MB per latent frame per block), beside a 15.2 GiB DiT, and the plan line printed "prefix 54 of 54".
+  Read the plan line (`[VRAM] .../denoise plan: ... headroom ... prefix N of M`) against the clip's cache and activation estimate; size the headroom from the clip and let blocks stream (PR #1546; `vram.movieRollKv` forces the cache's type).
+- **An SDPA stand-in for FlashAttention that runs out of memory at a few thousand tokens.** Torch's fused SDPA kernels need four-dimensional inputs; a 3-D `[H, L, D]` call takes the math kernel and builds the full `[H, Lq, Lk]` score matrix (3.6 GiB for an 11,000-token window in bf16).
+  Call it on `[1, H, L, D]` and take the queries in chunks (`fa_shim/flash_attn_interface.py`).
+- **A slow MovieRoll load is the disk.** The engine reads the DiT's 33 GB (F32 file), Qwen's 9.4 GB and the VAE's 5 GB at every process start: 453 s at 105 MB/s from an
+  HDD. No engine setting shortens it; keep the models on an SSD and give the host RAM for the page cache. A load reading the whole DiT again at every forward
+  (`numerics.movieRollStreamBlocks` on) is slower still on an HDD.
+- **Upstream MovieRoll needs FlashAttention-3 (Hopper) at import.** Reference runs on other cards replace it with torch SDPA (`tests/python-reference/movieroll_reference/fa_shim`)
+  and `safetensors.safe_open` maps a 33 GB file copy-on-write, which Windows charges to the commit limit ("the paging file is too small"): read tensors with
+  positional reads instead.
+
 ---
 
 ## 3D / mesh bugs
