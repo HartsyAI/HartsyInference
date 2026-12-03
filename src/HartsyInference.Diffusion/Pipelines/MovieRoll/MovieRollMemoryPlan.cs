@@ -1,3 +1,5 @@
+using HartsyInference.Core.Tensors;
+
 namespace HartsyInference.Diffusion.Pipelines.MovieRoll;
 
 /// <summary>The device memory a MovieRoll run needs beside its DiT blocks, as a function of the clip: the headroom the block streamer keeps free while it
@@ -27,18 +29,43 @@ internal static class MovieRollMemoryPlan
     /// <param name="PeakCachedFrames">The most latent frames the cache holds for a block that keeps its whole history.</param>
     /// <param name="ActivationBytes">The window's activations at <paramref name="PeakWindowFrames"/>.</param>
     /// <param name="KvBytes">The cache at its largest, every block.</param>
-    /// <param name="ConcatBytes">The one-layer transient: the cache's re-concatenation and the attention's history-plus-window K and V.</param>
+    /// <param name="ConcatBytes">The one-layer transient: the attention's joined history-plus-window K and V (F32 whatever the cache stores), and the cache's
+    /// re-concatenation when it stores F32 or one chunk's widened copy when it stores F16.</param>
     /// <param name="HeadroomBytes">The bytes the streamer keeps free.</param>
-    internal readonly record struct Estimate(int PeakWindowFrames, int PeakCachedFrames, long ActivationBytes, long KvBytes, long ConcatBytes, long HeadroomBytes);
+    /// <param name="KvStorage">The element type the cache stores in.</param>
+    internal readonly record struct Estimate(int PeakWindowFrames, int PeakCachedFrames, long ActivationBytes, long KvBytes, long ConcatBytes, long HeadroomBytes,
+        DType KvStorage);
+
+    /// <summary>The setting of <c>vram.movieRollKv</c> that forces F32 storage.</summary>
+    internal const string KvF32 = "f32";
+
+    /// <summary>The setting of <c>vram.movieRollKv</c> that forces F16 storage.</summary>
+    internal const string KvF16 = "f16";
+
+    /// <summary>The storage type of this run's KV cache. <paramref name="setting"/> is <c>vram.movieRollKv</c>: <c>f32</c> and <c>f16</c> force the choice. Auto (null,
+    /// empty or <c>auto</c>) keeps F32, the parity lane, unless the F32 estimate needs more than the flat margin (<see cref="FloorBytes"/>) and the card cannot
+    /// then hold the whole DiT beside it: <paramref name="deviceFreeBytes"/> less the shared weights and the F32 headroom is under <paramref name="blockBytes"/>.
+    /// A backend with no device memory to report (<paramref name="deviceFreeBytes"/> not positive) stays F32. Every clip the flat margin covered, on any card, stays F32.</summary>
+    internal static DType ChooseKvStorage(string? setting, Estimate f32, long deviceFreeBytes, long sharedBytes, long blockBytes)
+    {
+        if (string.Equals(setting, KvF32, StringComparison.OrdinalIgnoreCase)) return DType.F32;
+        if (string.Equals(setting, KvF16, StringComparison.OrdinalIgnoreCase)) return DType.F16;
+        if (deviceFreeBytes <= 0) return DType.F32;
+        bool beyondTheFlatMargin = f32.HeadroomBytes > FloorBytes;
+        bool wholeDitFits = deviceFreeBytes - sharedBytes - f32.HeadroomBytes >= blockBytes;
+        return beyondTheFlatMargin && !wholeDitFits ? DType.F16 : DType.F32;
+    }
 
     /// <summary>Estimates the run <paramref name="options"/> describes on a latent grid of <paramref name="latentHeight"/> × <paramref name="latentWidth"/>
     /// tokens per frame, with <paramref name="windowChunks"/> chunks in the queue.</summary>
-    internal static Estimate Plan(MovieRollSamplerOptions options, int windowChunks, int blocks, int latentHeight, int latentWidth, int hidden, int mlpDim)
+    internal static Estimate Plan(MovieRollSamplerOptions options, int windowChunks, int blocks, int latentHeight, int latentWidth, int hidden, int mlpDim,
+        DType? storageType = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (windowChunks <= 0) throw new ArgumentOutOfRangeException(nameof(windowChunks));
         if (blocks <= 0) throw new ArgumentOutOfRangeException(nameof(blocks));
 
+        DType kvStorage = storageType ?? DType.F32;
         long tokensPerFrame = (long)latentHeight * latentWidth;
         int tail = options.TailChunkFrames == 0 ? options.ChunkFrames : options.TailChunkFrames;
         int rounds = options.NumChunks + windowChunks;
@@ -66,10 +93,14 @@ internal static class MovieRollMemoryPlan
 
         int fullHistory = Math.Clamp(options.FullHistoryBlocks, 0, blocks);
         long frameLayerBytes = tokensPerFrame * hidden * 2 * BytesPerElement;
-        long kv = ((long)fullHistory * peakCached + (long)(blocks - fullHistory) * sinkRecent) * frameLayerBytes;
+        long storedFrameLayerBytes = tokensPerFrame * hidden * 2 * (kvStorage == DType.F16 ? sizeof(ushort) : BytesPerElement);
+        long kv = ((long)fullHistory * peakCached + (long)(blocks - fullHistory) * sinkRecent) * storedFrameLayerBytes;
+        // The attention joins the history and the window in F32 whatever the cache stores. An F16 cache widens one chunk at a time, so it adds the largest
+        // chunk's F32 K and V; an F32 cache adds nothing here (its own re-concatenation is bounded by the join's size).
         long concat = (peakCached + peakWindow) * frameLayerBytes;
+        if (kvStorage == DType.F16) concat += (long)sizes.Max() * tokensPerFrame * hidden * 2 * BytesPerElement;
         long activations = peakWindow * tokensPerFrame * (ResidualElementsPerHidden * (long)hidden + 2L * mlpDim) * BytesPerElement;
         long headroom = Math.Max(FloorBytes, SafetyBytes + activations + kv + concat);
-        return new Estimate(peakWindow, peakCached, activations, kv, concat, headroom);
+        return new Estimate(peakWindow, peakCached, activations, kv, concat, headroom, kvStorage);
     }
 }

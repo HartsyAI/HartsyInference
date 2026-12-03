@@ -95,6 +95,77 @@ public sealed class MovieRollMemoryPlanTests
         Assert.InRange(prefix, 1, Blocks - 1);
     }
 
+    private static MovieRollMemoryPlan.Estimate PlanFor(int frames, int width, int height, DType storage) =>
+        MovieRollMemoryPlan.Plan(MovieRollRecipe.SamplerOptions((frames - 1) / 16), Window, Blocks, height / 16, width / 16, Hidden, MlpDim, storage);
+
+    /// <summary>Auto's choice on a card: the sizes of the 24,082 MB card's plan lines (22,504 MB free after the 438 MB of shared weights) and the DiT's 54 blocks.</summary>
+    private static DType Choose(int frames, int width, int height, long freeAfterOthersBytes, string? setting = null) =>
+        MovieRollMemoryPlan.ChooseKvStorage(setting, PlanFor(frames, width, height), freeAfterOthersBytes, SharedBytes, Blocks * BlockBytes);
+
+    [Fact]
+    public void AutoKeepsF32ForEveryClipTheFlatMarginCoveredOnAnyCard()
+    {
+        foreach (long free in new[] { 10_000 * Mb, 22_942 * Mb, 70_000 * Mb })
+        {
+            Assert.Equal(DType.F32, Choose(17, 480, 272, free));
+            Assert.Equal(DType.F32, Choose(33, 480, 272, free));
+        }
+        // The chosen plan on the 24 GB card is the one the flat margin gave: headroom 6,144 MB, 54 of 54 resident.
+        Assert.Equal(6144 * Mb, PlanFor(17, 480, 272).HeadroomBytes);
+        Assert.Equal(6144 * Mb, PlanFor(33, 480, 272).HeadroomBytes);
+    }
+
+    [Fact]
+    public void AutoNarrowsTheCacheOnlyWhenTheF32CacheWouldPushBlocksOffTheCard()
+    {
+        long card24 = 22_942 * Mb;   // the 24,082 MB card with the live SwarmUI's 1,140 MB on it, before the shared weights are placed
+        Assert.Equal(DType.F16, Choose(81, 864, 480, card24));
+        Assert.Equal(DType.F16, Choose(81, 480, 272, card24));
+        // A card that holds the whole DiT beside the F32 headroom (the 864x480 clip needs 15,558 MB plus 21,350 MiB) keeps F32.
+        Assert.Equal(DType.F32, Choose(81, 864, 480, 48_000 * Mb));
+        // A backend that reports no device memory (the CPU backend) keeps F32.
+        Assert.Equal(DType.F32, Choose(81, 864, 480, 0));
+        // The knob forces either way, whatever the card.
+        Assert.Equal(DType.F32, Choose(81, 864, 480, card24, "f32"));
+        Assert.Equal(DType.F16, Choose(17, 480, 272, 70_000 * Mb, "F16"));
+        Assert.Equal(DType.F16, Choose(81, 864, 480, card24, "auto"));
+    }
+
+    [Fact]
+    public void TheDefaultClipsF16CacheIsHalfTheF32OneAndLeavesMostOfTheDitResident()
+    {
+        MovieRollMemoryPlan.Estimate f32 = PlanFor(81, 864, 480);
+        MovieRollMemoryPlan.Estimate f16 = PlanFor(81, 864, 480, DType.F16);
+
+        // 534 frame-layers of 1,620 x 2,048 x 2 x 2 B: 13,271,040 B each, 7,087,... MB; exactly half of the F32 cache.
+        Assert.Equal(534L * 13_271_040, f16.KvBytes);
+        Assert.Equal(f32.KvBytes / 2, f16.KvBytes);
+        Assert.InRange(f16.KvBytes / Mb, 6_750, 6_770);
+        // The join stays F32; the F16 cache adds the largest chunk's (5 frames) widened K and V.
+        Assert.Equal(f32.ConcatBytes + 5L * 1620 * 2048 * 2 * 4, f16.ConcatBytes);
+        Assert.Equal(f32.ActivationBytes, f16.ActivationBytes);
+        Assert.Equal(MovieRollMemoryPlan.SafetyBytes + f16.ActivationBytes + f16.KvBytes + f16.ConcatBytes, f16.HeadroomBytes);
+        Assert.InRange(f16.HeadroomBytes / Mb, 14_710, 14_725);
+
+        int prefix = PrefixFor(f16.HeadroomBytes);
+        long free = CardBytes - OtherBytes - SharedBytes;
+        // The F32 plan streams everything; the F16 plan keeps 23 of 54 blocks on the card, with the headroom and the streaming window beside them.
+        Assert.Equal(0, PrefixFor(f32.HeadroomBytes));
+        Assert.Equal(23, prefix);
+        Assert.True(prefix * BlockBytes + f16.HeadroomBytes + StreamingWindowBytes() <= free);
+        Assert.True((prefix + 1) * BlockBytes + f16.HeadroomBytes + StreamingWindowBytes() > free, "one more block would not fit");
+    }
+
+    [Fact]
+    public void AMidSizedClipStaysFullyResidentOnceItsCacheIsF16()
+    {
+        // 480x272 at 81 frames: the F32 cache (4.5 GB) pushed the headroom over the flat margin and streamed blocks; F16 halves it, under the flat margin again.
+        MovieRollMemoryPlan.Estimate f16 = PlanFor(81, 480, 272, DType.F16);
+
+        Assert.Equal(6144 * Mb, f16.HeadroomBytes);
+        Assert.Equal(Blocks, PrefixFor(f16.HeadroomBytes));
+    }
+
     private static long StreamingWindowBytes() => (BlockStreamingOptions.DefaultPrefetchAhead + 2) * BlockBytes;
 
     private static int PrefixFor(long headroomBytes)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
@@ -21,6 +22,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
     private readonly long _kvByteBudget;
     private readonly IStreamingWeightCache? _poolCache;
     private readonly bool _trimEachStep;
+    private readonly DType? _kvStorage;
 
     /// <summary>Called with each forward's window and per-frame timesteps (see <see cref="MovieRollSampler.WindowObserver"/>); null does nothing.</summary>
     public Action<Tensor, float[]>? WindowObserver { get; init; }
@@ -37,8 +39,9 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
     /// <see cref="IBackend.StreamingCache"/>. Passing a cache is for tests that count the drains.</param>
     /// <param name="trimEachStep">True (the default) drains the pool after each denoising step of a streamed run, as the engine's streaming scope does;
     /// false drains only after the run and after the decode. The false setting is for tests that tell the drains apart.</param>
+    /// <param name="kvStorage">The cache's element type (F32 or F16); null takes <c>vram.movieRollKv</c>, whose default chooses by the card (see <see cref="MovieRollMemoryPlan.ChooseKvStorage"/>).</param>
     public MovieRollPipeline(IBackend backend, HunyuanVideo15Dit dit, HunyuanVideo15Vae vae, MovieRollSchedule schedule, long kvByteBudget = long.MaxValue,
-        IStreamingWeightCache? poolCache = null, bool trimEachStep = true)
+        IStreamingWeightCache? poolCache = null, bool trimEachStep = true, DType? kvStorage = null)
         : base(backend)
     {
         _dit = dit ?? throw new ArgumentNullException(nameof(dit));
@@ -49,6 +52,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         if (kvByteBudget <= 0) throw new ArgumentOutOfRangeException(nameof(kvByteBudget), kvByteBudget, "The K and V budget is positive.");
         _kvByteBudget = kvByteBudget;
         _poolCache = poolCache;
+        _kvStorage = kvStorage;
     }
 
     /// <summary>Runs the rolling sampler over the latent grid and returns the clean latents <c>[1, C, T, H, W]</c>, owned by the caller. <paramref name="noise"/>
@@ -75,15 +79,12 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             }
         }
 
-        using MovieRollKvCache cache = new(Backend, _kvByteBudget);
-        cache.Init(_dit.StreamLayerNames(), latentHeight, latentWidth);
         // The headroom is what this clip needs beside the DiT (the window's activations and the KV cache at its largest), not a flat margin: the
-        // cache alone is 14 GB at the default 864x480 and 81 frames, so a flat margin let the resident prefix take the memory the cache then needed.
-        MovieRollMemoryPlan.Estimate memory = MovieRollMemoryPlan.Plan(options, _schedule.WindowSize, _dit.BlockCount, latentHeight, latentWidth,
-            _dit.Config.HiddenSize, _dit.Config.MlpDim);
-        Logs.Info($"[MovieRollPipeline] Memory estimate: window {memory.PeakWindowFrames} latent frames {memory.ActivationBytes >> 20} MiB of activations, "
-            + $"KV cache {memory.KvBytes >> 20} MiB ({memory.PeakCachedFrames} frames in the whole-history blocks), one-layer concat {memory.ConcatBytes >> 20} MiB; "
-            + $"headroom {memory.HeadroomBytes >> 20} MiB.");
+        // F32 cache alone is 14 GB at the default 864x480 and 81 frames, so a flat margin let the resident prefix take the memory the cache then needed.
+        // The cache's element type is chosen first (F16 when the F32 cache would push DiT blocks off the card), since it sets the cache's size.
+        MovieRollMemoryPlan.Estimate memory = PlanMemory(options, latentHeight, latentWidth, ditStreamsFromTheLoader: false);
+        using MovieRollKvCache cache = new(Backend, _kvByteBudget, memory.KvStorage);
+        cache.Init(_dit.StreamLayerNames(), latentHeight, latentWidth);
         // The DiT's blocks stream through BlockStreamingScope on a backend with a streaming cache, as the HunyuanVideo pipeline does: the shared
         // weights and a resident prefix are preloaded, and the rest of the blocks are staged one at a time as the forward reaches them. A backend
         // without a streaming cache preloads the whole DiT here.
@@ -110,11 +111,48 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
+    /// <summary>The run's memory estimate with its KV cache type chosen, logged. The F32 estimate decides whether F16 is needed (<see cref="MovieRollMemoryPlan.ChooseKvStorage"/>);
+    /// the estimate returned is for the chosen type.</summary>
+    private MovieRollMemoryPlan.Estimate PlanMemory(MovieRollSamplerOptions options, int latentHeight, int latentWidth, bool ditStreamsFromTheLoader)
+    {
+        int window = _schedule.WindowSize, blocks = _dit.BlockCount, hidden = _dit.Config.HiddenSize, mlp = _dit.Config.MlpDim;
+        MovieRollMemoryPlan.Estimate f32 = MovieRollMemoryPlan.Plan(options, window, blocks, latentHeight, latentWidth, hidden, mlp, DType.F32);
+        DType storage;
+        string why;
+        if (_kvStorage is DType forced)
+        {
+            storage = forced;
+            why = "set by the caller";
+        }
+        else
+        {
+            string? setting = EngineKnobs.MovieRollKv.Value;
+            // A device memory figure only where blocks can stream (a backend with a streaming cache): the CPU backend keeps F32. A loader-fed DiT holds no
+            // block beside the cache, so no whole-DiT fit is possible there.
+            long free = Backend.StreamingCache is null ? 0 : Backend.FreeMemoryBytes();
+            long shared = 0, blockBytes = 0;
+            if (free > 0)
+            {
+                foreach (Tensor weight in _dit.EnumerateSharedWeights()) shared += weight.DType.ComputeByteCount(weight.ElementCount);
+                for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
+                if (ditStreamsFromTheLoader) blockBytes = long.MaxValue;
+            }
+            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, free, shared, blockBytes);
+            why = string.IsNullOrEmpty(setting) || string.Equals(setting, "auto", StringComparison.OrdinalIgnoreCase) ? "auto" : $"vram.movieRollKv={setting}";
+        }
+        MovieRollMemoryPlan.Estimate memory = storage == DType.F32 ? f32 : MovieRollMemoryPlan.Plan(options, window, blocks, latentHeight, latentWidth, hidden, mlp, storage);
+        Logs.Info($"[MovieRollPipeline] Memory estimate: window {memory.PeakWindowFrames} latent frames {memory.ActivationBytes >> 20} MiB of activations, "
+            + $"KV cache {memory.KvBytes >> 20} MiB in {memory.KvStorage} ({why}; {memory.PeakCachedFrames} frames in the whole-history blocks), "
+            + $"one-layer join {memory.ConcatBytes >> 20} MiB; headroom {memory.HeadroomBytes >> 20} MiB.");
+        return memory;
+    }
+
     /// <summary>The streamed run: the loader owns the blocks, so only the shared weights are resident, and the KV cache is freed when this returns.</summary>
     private Tensor SampleStreamed(MovieRollSamplerOptions options, Tensor qwen, Tensor? byt5, Tensor? negativeQwen, Tensor? negativeByt5,
         int latentHeight, int latentWidth, Func<int, Tensor> noise)
     {
-        using MovieRollKvCache cache = new(Backend, _kvByteBudget);
+        MovieRollMemoryPlan.Estimate memory = PlanMemory(options, latentHeight, latentWidth, ditStreamsFromTheLoader: true);
+        using MovieRollKvCache cache = new(Backend, _kvByteBudget, memory.KvStorage);
         cache.Init(_dit.StreamLayerNames(), latentHeight, latentWidth);
         // A loader owns the blocks' weights: it loads each block before that block's forward and releases it after, freeing the device copy in
         // the same step. Only the shared weights are resident for the run, so no streaming scope manages the blocks.

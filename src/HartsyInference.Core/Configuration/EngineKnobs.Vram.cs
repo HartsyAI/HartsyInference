@@ -36,6 +36,15 @@ public static partial class EngineKnobs
     public static readonly Knob<bool?> TextKvF16 =
         BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type.");
 
+    /// <summary>The element type of MovieRoll's KV cache: unset or <c>auto</c>, <c>f32</c> or <c>f16</c>.</summary>
+    /// <remarks>Auto keeps F32 (the parity lane) for every clip whose estimated need beside the DiT is within the flat 6 GiB margin MovieRoll always kept free, and
+    /// for a card that holds the whole DiT beside the F32 cache; it narrows the cache to F16 (half the bytes, values rounded to F16 and saturated at 65504) only
+    /// when the F32 cache would push the DiT's blocks off the card. <c>f32</c> and <c>f16</c> force the choice, for a parity run or a card-size experiment.</remarks>
+    public static readonly Knob<string?> MovieRollKv =
+        Choice("vram.movieRollKv", KnobScope.Runtime, KnobDomain.Vram,
+            "Element type of MovieRoll's KV cache: auto (the default: F32, F16 only when the F32 cache would push DiT blocks off the card), f32, or f16.",
+            "auto", "f32", "f16");
+
     /// <summary>Makes LLMs keep GGUF weights compressed and use QuantizedMatMul instead of caching an F16 dequant.</summary>
     public static readonly Knob<bool> LowvramQuant =
         Bool("vram.lowvramQuant", false, KnobScope.Construction, KnobDomain.Vram, "Makes LLMs keep GGUF weights compressed and use QuantizedMatMul instead of caching an F16 dequant.");
