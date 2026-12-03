@@ -25,9 +25,6 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
     /// <summary>Called with each forward's window and per-frame timesteps (see <see cref="MovieRollSampler.WindowObserver"/>); null does nothing.</summary>
     public Action<Tensor, float[]>? WindowObserver { get; init; }
 
-    /// <summary>Activation headroom the block streamer keeps free, as the HunyuanVideo pipeline's: the sampler's windows and the decode's tiles.</summary>
-    private const long ActivationHeadroomBytes = 6L << 30;
-
     /// <summary>The largest single decoder activation the VAE decode may hold, in bytes: the decode runs in as few latent-frame chunks as keep the last
     /// level's activation under it (a whole-clip decode when the clip fits). Measured on the RTX 3060 (released VAE, 17 frames at 480x272, whole-card peak):
     /// whole clip 7,990 MiB and 42.5 s, chunks of two latent frames 8,929 MiB and 16.6 s, chunks of one 7,123 MiB and 13.9 s; the second size crosses the
@@ -80,6 +77,13 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
 
         using MovieRollKvCache cache = new(Backend, _kvByteBudget);
         cache.Init(_dit.StreamLayerNames(), latentHeight, latentWidth);
+        // The headroom is what this clip needs beside the DiT (the window's activations and the KV cache at its largest), not a flat margin: the
+        // cache alone is 14 GB at the default 864x480 and 81 frames, so a flat margin let the resident prefix take the memory the cache then needed.
+        MovieRollMemoryPlan.Estimate memory = MovieRollMemoryPlan.Plan(options, _schedule.WindowSize, _dit.BlockCount, latentHeight, latentWidth,
+            _dit.Config.HiddenSize, _dit.Config.MlpDim);
+        Logs.Info($"[MovieRollPipeline] Memory estimate: window {memory.PeakWindowFrames} latent frames {memory.ActivationBytes >> 20} MiB of activations, "
+            + $"KV cache {memory.KvBytes >> 20} MiB ({memory.PeakCachedFrames} frames in the whole-history blocks), one-layer concat {memory.ConcatBytes >> 20} MiB; "
+            + $"headroom {memory.HeadroomBytes >> 20} MiB.");
         // The DiT's blocks stream through BlockStreamingScope on a backend with a streaming cache, as the HunyuanVideo pipeline does: the shared
         // weights and a resident prefix are preloaded, and the rest of the blocks are staged one at a time as the forward reaches them. A backend
         // without a streaming cache preloads the whole DiT here.
@@ -88,7 +92,9 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             Backend = Backend,
             Denoiser = _dit,
             ModelName = "MovieRoll",
-            HeadroomBytes = ActivationHeadroomBytes,
+            HeadroomBytes = memory.HeadroomBytes,
+            // Kept free beyond the headroom only when a block streams: a DiT that fits beside the headroom holds no window.
+            StreamingWindowBytes = StreamingWindow.Bytes(_dit, BlockStreamingOptions.DefaultPrefetchAhead),
         });
         try
         {
