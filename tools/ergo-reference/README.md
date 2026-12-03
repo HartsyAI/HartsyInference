@@ -19,5 +19,5 @@ ergo-ref-venv\Scripts\python.exe -m pip install https://github.com/huggingface/t
 
 ## The tiny model
 
-8 layers (layers 3 and 7 global), hidden 64, 4 heads / 2 KV heads, head_dim 16, window 8, 8 experts with top-3 routing, widths 64 / 128 / 96 / 160 (hidden, dense, expert, shared), vocab 100, RoPE base 10000, `rms_norm_eps` 1e-12. The router bias is nonzero, norm rows are not 1, residual gates reach ±12, and expert 5 of layer 2 is all zero.
+8 layers (layers 3 and 7 global), hidden 64, 4 heads / 2 KV heads, head_dim 16, window 8, 8 experts with top-3 routing, widths 64 / 128 / 96 / 160 (hidden, dense, expert, shared), vocab 352 (the tiny tokenizer fixture's size, so one directory can run end to end), RoPE base 10000, `rms_norm_eps` 1e-12. The router bias is nonzero, norm rows are not 1, residual gates reach ±12, and expert 5 of layer 2 is all zero.
 The expert matrices are random E2M1 nibbles with E8M0 scales, so the BF16 and MXFP4 checkpoints hold the same numbers exactly; every other matrix is rounded to BF16 once. `reference/f32` is a float32 forward on those values, `reference/bf16` the BF16 run of the released checkpoint (matrices bfloat16, norms, router, gates and embedding float32).

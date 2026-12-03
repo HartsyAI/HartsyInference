@@ -12,7 +12,7 @@
  "hidden_size": 64,
  "intermediate_size": 96,
  "local_attention_window": 8,
- "max_position_embeddings": 128,
+ "max_position_embeddings": 512,
  "model_flavor": "tiny",
  "model_type": "ergo",
  "moe_expert_output_rms_norm": true,
@@ -33,7 +33,7 @@
  "source_tp_size": 1,
  "tie_word_embeddings": false,
  "torch_dtype": "bfloat16",
- "vocab_size": 100,
+ "vocab_size": 352,
  "quantization_config": {
   "quant_method": "mxfp4"
  }
