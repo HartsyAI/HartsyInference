@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using HartsyInference.LLM.OutputParsing;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.ChatTemplates;
@@ -11,6 +12,9 @@ public interface IChatTemplate
 
     /// <summary>The raw Jinja source this template was compiled from, or null for a template built in code.</summary>
     string? Source => null;
+
+    /// <summary>The control tokens a reply of this model is framed with (reasoning, tool calls, end of turn), from the model's own <c>tokenizer_config.json</c>, or null when it has none; a template with markers gets a <see cref="ControlTokenOutputParser"/>.</summary>
+    ControlTokenMarkers? ResponseMarkers => null;
 
     /// <summary>Encodes <paramref name="messages"/> to ids, appending a trailing assistant header when <paramref name="addGenerationPrompt"/> is true; <paramref name="enableThinking"/> sets the Qwen3-family <c>enable_thinking</c> toggle, or falls back to the template's default when null.</summary>
     int[] Encode(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool addGenerationPrompt, bool? enableThinking = null);

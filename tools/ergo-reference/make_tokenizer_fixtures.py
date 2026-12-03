@@ -90,6 +90,9 @@ def build_tiny():
         add("\t" * n, False, True)
     for content in ["<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>"]:
         add(content, False, True)
+    # Appended last, so every id above stays what the older fixtures recorded.
+    for content in ["<ctrl2>", "<ctrl3>", "<ctrl4>"]:
+        add(content, True, False)
     added.sort(key=lambda t: t["id"])
 
     document = {

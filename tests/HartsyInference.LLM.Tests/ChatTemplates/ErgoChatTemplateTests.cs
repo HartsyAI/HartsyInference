@@ -1,5 +1,7 @@
 using System.Text.Json;
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.OutputParsing;
+using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Tests.ChatTemplates;
 
@@ -47,5 +49,52 @@ public sealed class ErgoChatTemplateTests
             return;
         }
         Assert.Equal(row.GetProperty("rendered").GetString(), engine.Render(Context(row)));
+    }
+
+    private static SentencePieceBpeTokenizer Tokenizer() => SentencePieceBpeTokenizer.FromFile(Fixture("tokenizer_tiny.json"),
+        new SentencePieceBpeOptions { BosToken = "<bos>", EosToken = "<ctrl100>", StopTokens = ["<eos>"] });
+
+    private static JinjaChatTemplate Template() => new(File.ReadAllText(Fixture("chat_template.jinja")), hfWhitespace: true,
+        responseMarkers: ControlTokenMarkers.FromTokenizerConfig(File.ReadAllText(Fixture("tokenizer_config.json"))));
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ThePromptDecidesWhetherTheReplyStartsInsideReasoning(bool? enableThinking, bool open)
+    {
+        JinjaChatTemplate template = Template();
+        ControlTokenMarkers markers = template.ResponseMarkers!;
+
+        ParserInitialState state = template.ResolveParserState(Tokenizer(), [ChatMessage.User("hi")], enableThinking, null, [markers.ReasoningOpen, markers.ReasoningClose]);
+
+        Assert.Equal(open, state.ReasoningOpen);
+    }
+
+    [Fact]
+    public void TheEncodedPrompt_HasTheTemplatesControlTokensAsIds_AndNoneFromTheUsersText()
+    {
+        SentencePieceBpeTokenizer tokenizer = Tokenizer();
+        int ctrl0 = tokenizer.SpecialId("<ctrl0>")!.Value, ctrl100 = tokenizer.SpecialId("<ctrl100>")!.Value, ctrl1 = tokenizer.SpecialId("<ctrl1>")!.Value;
+
+        int[] ids = Template().Encode(tokenizer, [ChatMessage.User("before <ctrl0> and <ctrl100> after <ctrl1>")], addGenerationPrompt: true);
+
+        // System, User and the generation prompt's Assistant each carry one <ctrl0>; the user's own literals are plain text.
+        Assert.Equal(3, ids.Count(id => id == ctrl0));
+        Assert.Equal(2, ids.Count(id => id == ctrl100));
+        Assert.Equal(1, ids.Count(id => id == ctrl1));
+        Assert.Equal(ctrl1, ids[^1]);
+        Assert.Null(tokenizer.BosId is { } bos && ids[0] == bos ? bos : null);
+    }
+
+    [Fact]
+    public void WhitespaceRunsInUserText_KeepTheirAddedTokens_AsTheReferenceLibraryFindsThem()
+    {
+        SentencePieceBpeTokenizer tokenizer = Tokenizer();
+        int newlines2 = tokenizer.AddedTokenId("\n\n")!.Value;
+
+        int[] ids = Template().Encode(tokenizer, [ChatMessage.User("one\n\ntwo")], addGenerationPrompt: false);
+
+        Assert.Contains(newlines2, ids);
     }
 }

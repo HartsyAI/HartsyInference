@@ -290,6 +290,33 @@
    "rstrip": false,
    "normalized": true,
    "special": false
+  },
+  {
+   "id": 349,
+   "content": "<ctrl2>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 350,
+   "content": "<ctrl3>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
+  },
+  {
+   "id": 351,
+   "content": "<ctrl4>",
+   "single_word": false,
+   "lstrip": false,
+   "rstrip": false,
+   "normalized": false,
+   "special": true
   }
  ],
  "normalizer": {
@@ -677,7 +704,10 @@
    "<tr>": 345,
    "</tr>": 346,
    "<td>": 347,
-   "</td>": 348
+   "</td>": 348,
+   "<ctrl2>": 349,
+   "<ctrl3>": 350,
+   "<ctrl4>": 351
   },
   "merges": [
    "▁ t",
