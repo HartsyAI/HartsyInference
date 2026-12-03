@@ -288,12 +288,28 @@ public sealed class FastFramesPipeline : IDisposable
     private void CheckPlacedFitsNow(int latentFrames, bool offload, BlockStreamingScope placed)
     {
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
-        bool placementTerms = placed.PrefixSized && OffloadFrameCache is null && StreamingHeadroomOverride is null;
-        long unprimed = placementTerms
-            ? UnprimedWindowBytes(placed.StreamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer))
-            : 0;
-        CheckPlacedFits(_config.Name, KvNeedFor(latentFrames, offload), placementTerms ? DefaultStreamingHeadroomBytes : 0, unprimed, latentFrames,
+        (long allowance, long unprimed) = PlacedTerms(placed);
+        CheckPlacedFits(_config.Name, KvNeedFor(latentFrames, offload), allowance, unprimed, latentFrames,
             cacheForcedResident: OffloadFrameCache == false, freeBytes, totalBytes);
+    }
+
+    /// <summary>Whether <see cref="CheckPlacedFitsNow"/> would pass now, without throwing.</summary>
+    private bool PlacedFitsNow(int latentFrames, bool offload, BlockStreamingScope placed)
+    {
+        (long freeBytes, long totalBytes) = _backend.GetVramInfo();
+        (long allowance, long unprimed) = PlacedTerms(placed);
+        return totalBytes <= 0 || KvNeedFor(latentFrames, offload) + allowance + unprimed <= freeBytes;
+    }
+
+    /// <summary>The terms the check after the placement adds to the cache: the activation allowance and the window still to upload, where this
+    /// placement sized the prefix from free memory in the automatic cache mode; none otherwise.</summary>
+    private (long Allowance, long Unprimed) PlacedTerms(BlockStreamingScope placed)
+    {
+        bool placementTerms = placed.PrefixSized && OffloadFrameCache is null && StreamingHeadroomOverride is null;
+        return placementTerms
+            ? (DefaultStreamingHeadroomBytes,
+                UnprimedWindowBytes(placed.StreamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer)))
+            : (0, 0);
     }
 
     /// <summary>The window bytes still to be uploaded after the prime: the window holds <c>prefetchAhead + 2</c> streamed blocks at its peak and the
@@ -379,32 +395,24 @@ public sealed class FastFramesPipeline : IDisposable
             _decoderWeights.Preload();
             // The mode is decided after the preloads, so the free VRAM read counts them, and with the terms of the check after the placement.
             bool offload = ResolveFrameCacheOffload(latentFrames);
-            kvNeed = KvNeedFor(latentFrames, offload);
-            CheckHostCacheFits(latentFrames, offload);
-            // An offloaded cache keeps only the slots a block's join stages on the device.
-            cache = new FrameKvCache(_backend, _transformer.BlockCount, latentFrames, offload, offload ? null : ResidentCacheDType(latentFrames));
-            // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
-            // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
-            // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
-            // prefix is sized again then; a shorter or equal one reuses it. TokenLoad is the clip's token count, as Wan's pin takes it.
-            // The window is folded into the headroom, so the scope's plan line prints "window if streamed 0 MB"; this line names each term.
-            long window = WindowBytes, margin = MarginBytes;
-            long headroom = PlacementHeadroomBytes(kvNeed, window, margin, StreamingHeadroomOverride);
-            Logs.Info($"[VRAM] {_config.Name}/denoise headroom {ByteFormat.Mb(headroom)}"
-                + (StreamingHeadroomOverride is null
-                    ? $": frame cache {ByteFormat.Mb(kvNeed)} ({(offload ? "offloaded" : "resident")}, {latentFrames} latent frames), "
-                        + $"activations {ByteFormat.Mb(DefaultStreamingHeadroomBytes)}, window {ByteFormat.Mb(window)}, margin {ByteFormat.Mb(margin)}."
-                    : " (override)."));
-            placed = BlockStreamingScope.Open(new BlockStreamingOptions
+            (placed, cache, kvNeed) = Place(offload);
+            // The automatic choice reads free VRAM before the placement uploads its prefix, so a resident cache that passed it can still miss the
+            // check after the placement by what the placement and its uploads took beyond their terms. That clip runs with the cache offloaded,
+            // placed again from scratch, as it would have been had the choice seen it, rather than being refused.
+            if (!offload && OffloadFrameCache is null && !PlacedFitsNow(latentFrames, offload: false, placed))
             {
-                Backend = _backend,
-                Denoiser = _transformer,
-                ModelName = _config.Name,
-                HeadroomBytes = headroom,
-                Mode = StreamingMode,
-                Pin = _generatorPin,
-                TokenLoad = (long)latentFrames * _gridHeight * _gridWidth,
-            });
+                Logs.Info($"[VRAM] {_config.Name}/denoise: the resident frame cache ({ByteFormat.Mb(kvNeed)}) does not fit beside the placed generator; "
+                    + "placing the generator again with the frame cache offloaded.");
+                placed.Dispose();
+                placed = null;
+                cache.Dispose();
+                cache = null;
+                FreeGenerator();
+                // The prefix was sized for the resident cache's headroom; the offloaded placement sizes it again for its own.
+                _generatorPin.Forget();
+                offload = true;
+                (placed, cache, kvNeed) = Place(offload);
+            }
             LastStreamedBlocks = placed.StreamedBlocks;
             // Free VRAM is read again now that the placement has uploaded its prefix and primed the window; the admission check ran before that.
             CheckPlacedFitsNow(latentFrames, offload, placed);
@@ -418,6 +426,47 @@ public sealed class FastFramesPipeline : IDisposable
             _decoderWeights.Release(force: true);
             throw;
         }
+        // The cache for the mode and the block placement that reserves its need. A failure disposes what it made; the caller's catch frees the rest.
+        (BlockStreamingScope Placed, FrameKvCache Cache, long KvNeed) Place(bool offloadCache)
+        {
+            long need = KvNeedFor(latentFrames, offloadCache);
+            CheckHostCacheFits(latentFrames, offloadCache);
+            // An offloaded cache keeps only the slots a block's join stages on the device.
+            FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache,
+                offloadCache ? null : ResidentCacheDType(latentFrames));
+            try
+            {
+                // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
+                // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
+                // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
+                // prefix is sized again then; a shorter or equal one reuses it. TokenLoad is the clip's token count, as Wan's pin takes it.
+                // The window is folded into the headroom, so the scope's plan line prints "window if streamed 0 MB"; this line names each term.
+                long window = WindowBytes, margin = MarginBytes;
+                long headroom = PlacementHeadroomBytes(need, window, margin, StreamingHeadroomOverride);
+                Logs.Info($"[VRAM] {_config.Name}/denoise headroom {ByteFormat.Mb(headroom)}"
+                    + (StreamingHeadroomOverride is null
+                        ? $": frame cache {ByteFormat.Mb(need)} ({(offloadCache ? "offloaded" : "resident")}, {latentFrames} latent frames), "
+                            + $"activations {ByteFormat.Mb(DefaultStreamingHeadroomBytes)}, window {ByteFormat.Mb(window)}, margin {ByteFormat.Mb(margin)}."
+                        : " (override)."));
+                BlockStreamingScope scope = BlockStreamingScope.Open(new BlockStreamingOptions
+                {
+                    Backend = _backend,
+                    Denoiser = _transformer,
+                    ModelName = _config.Name,
+                    HeadroomBytes = headroom,
+                    Mode = StreamingMode,
+                    Pin = _generatorPin,
+                    TokenLoad = (long)latentFrames * _gridHeight * _gridWidth,
+                });
+                return (scope, frameCache, need);
+            }
+            catch
+            {
+                frameCache.Dispose();
+                throw;
+            }
+        }
+
         BlockStreamingScope streaming = placed!;
         FrameKvCache frames = cache!;
         bool streamed = streaming.StreamedBlocks > 0;
