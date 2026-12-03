@@ -15,7 +15,8 @@ namespace HartsyInference.Diffusion.Tests;
 [Trait("Category", "GpuIntegration")]
 public sealed class FastFramesKvOffloadCudaTests
 {
-    private const int Layers = 5, Frames = 6, Tokens = 96, Width = 256;
+    // Slots of 4 MB in F32: a layer's ahead upload (up to 56 MB at the last frame) takes milliseconds, far longer than the reads queued after it.
+    private const int Layers = 5, Frames = 8, Tokens = 1024, Width = 1024;
 
     [CudaDeviceFact]
     public void TheF32RowsEachLayerReadsMatchTheResidentCache() => RowsMatch(f16Rows: false);
@@ -34,14 +35,25 @@ public sealed class FastFramesKvOffloadCudaTests
         {
             for (int pass = 0; pass < 2; pass++)
             {
+                // Slots made first, so the pass queues nothing but the cache's work and the reads; nothing is read back until the pass ends,
+                // so an ahead upload still in flight when its layer's read is queued shows as different rows.
+                Tensor[] slots = new Tensor[Layers * 4];
+                for (int i = 0; i < slots.Length; i++)
+                    slots[i] = Slot(cuda, ((frame * 2 + pass) * Layers + i / 4) * 2 + i % 2);
+                cuda.Sync();
+                List<(Tensor Expected, Tensor Actual, string What)> reads = [];
                 for (int layer = 0; layer < Layers; layer++)
                 {
-                    int seed = ((frame * 2 + pass) * Layers + layer) * 2;
-                    KvPrefix expected = ((IKvPrefixRewrite)resident.RewriteFor(layer, frame)).Append(cuda, Slot(cuda, seed), Slot(cuda, seed + 1));
-                    KvPrefix actual = ((IKvPrefixRewrite)offloaded.RewriteFor(layer, frame)).Append(cuda, Slot(cuda, seed), Slot(cuda, seed + 1));
+                    KvPrefix expected = ((IKvPrefixRewrite)resident.RewriteFor(layer, frame)).Append(cuda, slots[layer * 4], slots[layer * 4 + 1]);
+                    KvPrefix actual = ((IKvPrefixRewrite)offloaded.RewriteFor(layer, frame)).Append(cuda, slots[layer * 4 + 2], slots[layer * 4 + 3]);
                     Assert.Equal(expected.Tokens, actual.Tokens);
-                    AssertSameRows(cuda, expected.Keys, actual.Keys, expected.Tokens, $"keys, frame {frame} pass {pass} layer {layer}");
-                    AssertSameRows(cuda, expected.Values, actual.Values, expected.Tokens, $"values, frame {frame} pass {pass} layer {layer}");
+                    reads.Add((Leading(cuda, expected.Keys, expected.Tokens), Leading(cuda, actual.Keys, actual.Tokens), $"keys, frame {frame} pass {pass} layer {layer}"));
+                    reads.Add((Leading(cuda, expected.Values, expected.Tokens), Leading(cuda, actual.Values, actual.Tokens), $"values, frame {frame} pass {pass} layer {layer}"));
+                }
+                foreach ((Tensor e, Tensor a, string what) in reads)
+                {
+                    using (e) using (a)
+                        Assert.True(e.AsReadOnlySpan<byte>().SequenceEqual(a.AsReadOnlySpan<byte>()), $"{what}: the offloaded rows differ from the resident ones");
                 }
             }
             for (int layer = 0; layer < Layers; layer++)
@@ -70,13 +82,12 @@ public sealed class FastFramesKvOffloadCudaTests
         return slot;
     }
 
-    /// <summary>The leading rows of both buffers, copied in compute order on the device and then read back.</summary>
-    private static void AssertSameRows(IBackend backend, Tensor expected, Tensor actual, int rows, string what)
+    /// <summary>The leading rows of a buffer, copied in compute order on the device, as the attention reads them; read back by the caller.</summary>
+    private static Tensor Leading(IBackend backend, Tensor buffer, int rows)
     {
-        using Tensor e = new(new TensorShape(rows, Width), expected.DType), a = new(new TensorShape(rows, Width), actual.DType);
-        StridedCopies.SliceAxis(backend, e, expected, axis: 0, start: 0, length: rows);
-        StridedCopies.SliceAxis(backend, a, actual, axis: 0, start: 0, length: rows);
-        Assert.True(e.AsReadOnlySpan<byte>().SequenceEqual(a.AsReadOnlySpan<byte>()), $"{what}: the offloaded rows differ from the resident ones");
+        Tensor copy = new(new TensorShape(rows, Width), buffer.DType);
+        StridedCopies.SliceAxis(backend, copy, buffer, axis: 0, start: 0, length: rows);
+        return copy;
     }
 
     private static byte[] Host(Tensor tensor) => tensor.AsReadOnlySpan<byte>().ToArray();

@@ -1379,6 +1379,18 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   worker thread with a second cuDNN handle, and the next frame executes it on the compute handle. Same graph, heuristic
   and engine config, so the same bytes. Measure with `HartsyInference.GpuBenchmarks prefix-attention` (`--ahead 150`
   against no flag: first-call minus steady, per length).
+- **A FastFrames clip with the frame cache offloaded to host memory got slower every frame, then fell off a cliff (L on
+  the 4090: frames 16-21 at 52-115 s against 17-33 s, GPU busy 28% falling to 6%).** Each block's read staged every
+  earlier slot from host memory: a fresh zeroed host copy of each slot, a pageable upload, a device concat, and a
+  synchronizing copy back of each written slot, so the host's allocation churn and the bytes grew with the frame index
+  and the GPU waited on the host. With the cache forced to host (`vram.frameCacheOffload=true`) on the 3060 (S, 49
+  frames) the staging took 52 s of 64 s of step time, the process faulted in about 2 GB/s of fresh pages, and two frames
+  took 18-21 s when free RAM fell to about 5 GB. The offloaded cache now keeps the rows in host memory in the cache's
+  storage dtype, page-locked within a budget (`FastFramesPipeline.PinnedBudgetBytes`), uploads only the rows a device
+  buffer lacks into one of two staged buffers the attention reads in place, copies just the written slot back, and
+  uploads the next block's rows on the upload stream while the current block computes (`IHostRowTransfer`). Measure
+  with `diagnostics.stageProfile=true` (the `kv-append` share of each step) beside `nvidia-smi dmon -s pucvmet` and a
+  host-memory sampler.
 - **A 2-5 s idle gap made host-bound synthesis 20-35 ms slower while the GPU stayed in P2 at full clock.** Kokoro's
   plan heuristics, NSF DSP and kernel launches run on the host, and the `schedutil` governor plus C6 had clocked the
   cores down during the gap (the CPU-only heuristic time rose from 61 to 73 ms per sentence with it). Sample host
