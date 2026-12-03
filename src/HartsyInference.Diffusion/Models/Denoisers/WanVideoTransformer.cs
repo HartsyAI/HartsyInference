@@ -64,6 +64,15 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
     public DType FrameCacheDType(IBackend backend, int tokensPerFrame, int maxFrames) =>
         _blocks[0].SelfAttentionKvDType(backend, BranchActivation(backend, singleGroup: true), tokensPerFrame, checked(tokensPerFrame * maxFrames));
 
+    /// <summary>Whether the self-attention reads a <see cref="FrameKvCache"/> stored in <see cref="FrameCacheDType"/> in place at every prefix of the
+    /// clip; when it does not, every block's attention copies its prefix in the branch dtype.</summary>
+    public bool FrameCacheReadInPlace(IBackend backend, int tokensPerFrame, int maxFrames)
+    {
+        DType branch = BranchActivation(backend, singleGroup: true);
+        return _blocks[0].SelfAttentionReadsPrefixInPlace(backend, branch, FrameCacheDType(backend, tokensPerFrame, maxFrames), tokensPerFrame,
+            checked(tokensPerFrame * maxFrames));
+    }
+
     /// <summary>The dtype one forward's branches compute in: <see cref="BranchActivation"/>, or F32 for a forward with an image
     /// context, whose path is F32-only, or the step cache, which keeps today's path. Context parallelism runs the same dtype
     /// as one GPU: <see cref="CpKvExchange"/> trades the K/V rows in whatever dtype the branch computes.</summary>
@@ -370,7 +379,11 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
             backend.PreloadWeights([cos, sin]);
             for (int i = 0; i < _blocks.Length; i++)
             {
-                BeforeBlockForward?.Invoke(i);
+                if (BeforeBlockForward is { } beforeBlock)
+                {
+                    using StageProfiler.Scope _ = StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.BlockStream);
+                    beforeBlock(i);
+                }
                 Tensor next = _blocks[i].Forward(backend, cur, encoderProj, timestepProj, _rope, cos, sin, s,
                     selfAttnKvRewrite: cache.RewriteFor(i, frameIndex), textKv: textKv?[i], branchDType: act);
                 cur.Dispose();

@@ -47,7 +47,9 @@ public static partial class HunyuanVideo15Prompt
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(prompt);
-        string text = $"<|im_start|>system\n{SystemPrompt}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n";
+        // The reference fills the template with one space for an empty prompt (apply_text_to_template, prevent_empty_text), so an empty prompt is a token longer.
+        string content = prompt.Length == 0 ? " " : prompt;
+        string text = $"<|im_start|>system\n{SystemPrompt}<|im_end|>\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n";
         int[] full = tokenizer.EncodeExact(text, ChatSpecialTokens);
         int crop = FindCropStart(full, tokenizer);
         int length = Math.Min(full.Length, MaxTextTokens + crop);
