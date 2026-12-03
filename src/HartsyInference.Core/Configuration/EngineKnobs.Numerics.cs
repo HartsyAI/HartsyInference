@@ -106,6 +106,14 @@ public static partial class EngineKnobs
         Bool("numerics.movieRollAttentionF16", false, KnobScope.Construction, KnobDomain.Numerics,
             "Narrows the MovieRoll DiT block attention to F16 (the parity-failing path); off keeps F32.");
 
+    /// <summary>The opt-in fast lane of MovieRoll: F16 block attention (<see cref="MovieRollAttentionF16"/>), the one change that speeds sampling on its own: F32 attention is about 59% of a clip's
+    /// sampling and the F16 row runs the fused cuDNN SDPA instead. Off by default: the default stays the exact F32 lane that passes the upstream parity bound. On, the forward leaves the bound
+    /// (relative RMS 1.32e-2 per forward at the first window against 1.12e-4; the error is F16 rounding of Q and K, and smoothing them does not reduce it). The KV cache is not part of it:
+    /// <c>vram.movieRollKv</c> keeps its own rule (F16 only to fit the card; F16 widening costs time and is no faster than F32), and the GEMMs stay exact (<see cref="MovieRollExactGemm"/>).</summary>
+    public static readonly Knob<bool> MovieRollFast =
+        Bool("numerics.movieRollFast", false, KnobScope.Construction, KnobDomain.Numerics,
+            "Opt-in fast lane for MovieRoll: F16 block attention (outside the upstream parity bound, about 1.3e-2 per forward); off, the default, keeps the exact F32 lane.");
+
     /// <summary>Runs every MovieRoll DiT forward (full, per-frame, streamed window and recompute) on exact GEMMs, with CUDA's TF32 off. On by default:
     /// on the default TF32 lane the F32-attention forward fails the upstream parity bound (relative RMS 6.1e-3 against 1e-3, CUDA, RTX 3060, 334.8 s
     /// forward); on the exact lane it passes (1.124e-4, 316.0 s). Off runs the backend's default GEMM, which is faster and fails the bound.</summary>
