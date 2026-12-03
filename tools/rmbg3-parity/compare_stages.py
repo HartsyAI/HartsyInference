@@ -48,8 +48,10 @@ def compare(reference: dict[str, np.ndarray], engine_dir: Path) -> list[tuple[st
     results.append(("reference_latent", stats(eng("reference_latent_0"), reference["image_latents"])))
     results.append(("sigmas", stats(eng("sigmas"), reference["sigmas"][: len(eng("sigmas"))])))
     step = 0
-    while (engine_dir / f"step{step}_velocity.npy").exists() and f"velocity_{step}" in reference:
-        results.append((f"velocity_{step}", stats(eng(f"step{step}_velocity"), reference[f"velocity_{step}"])))
+    # A reference dumped before 2026-12-03 numbered its velocities from 1 (an indexing slip in dump_reference.py, fixed): read it with that offset.
+    offset = 0 if "velocity_0" in reference else 1
+    while (engine_dir / f"step{step}_velocity.npy").exists() and f"velocity_{step + offset}" in reference:
+        results.append((f"velocity_{step}", stats(eng(f"step{step}_velocity"), reference[f"velocity_{step + offset}"])))
         results.append((f"latent_{step}", stats(eng(f"step{step}_latent"), reference[f"latents_{step}"])))
         step += 1
     results.append(("decoded", stats(eng("decoded"), reference["decoded"])))
