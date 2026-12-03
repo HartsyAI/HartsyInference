@@ -131,14 +131,23 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             // Only auto reads the card, and only where blocks can stream (a backend with a streaming cache; the CPU backend keeps F32). The reading is the
             // streaming scope's own (shared weights placed, pool trimmed), so a request gets the same choice whatever the pool held from earlier runs.
             long freeAfterShared = auto && Backend.StreamingCache is not null ? MovieRollMemoryPlan.FreeAfterShared(Backend, _dit.EnumerateSharedWeights()) : 0;
-            // What the DiT keeps on the card beside the headroom: every block when they stay resident, the one block in flight when a loader feeds them.
+            // The DiT's blocks beside the headroom: the average block and every block as a resident candidate, or the widest block in flight when a loader feeds them.
             long blockBytes = 0;
+            int residentBlocks = 0;
             if (freeAfterShared > 0)
             {
-                if (ditStreamsFromTheLoader) blockBytes = StreamingWindow.WidestBlockBytes(_dit);
-                else for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
+                if (ditStreamsFromTheLoader)
+                {
+                    blockBytes = StreamingWindow.WidestBlockBytes(_dit);
+                }
+                else
+                {
+                    for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
+                    blockBytes /= Math.Max(1, blocks);
+                    residentBlocks = blocks;
+                }
             }
-            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, freeAfterShared, blockBytes);
+            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, freeAfterShared, blockBytes, residentBlocks);
             why = auto ? "auto" : $"vram.movieRollKv={setting}";
         }
         MovieRollMemoryPlan.Estimate memory = storage == DType.F32 ? f32 : MovieRollMemoryPlan.Plan(options, window, blocks, latentHeight, latentWidth, hidden, mlp, storage);
