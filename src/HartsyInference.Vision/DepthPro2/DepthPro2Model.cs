@@ -54,6 +54,11 @@ public sealed class DepthPro2Model : IDisposable
         CheckSize(width, height);
         CheckFocal(focalLengthPx, focalEstimator);
 
+        // Every weight stays on the device between calls. Only a tensor of 1 MiB or more is promoted by itself (and only on its second upload), so the ~470 smaller ones
+        // (biases, norm and layer-scale vectors) were uploaded again on every image; an explicit preload is a no-op for what is already resident.
+        backend.PreloadWeights(_network.EnumerateWeights());
+        if (focalLengthPx is null) backend.PreloadWeights(focalEstimator!.EnumerateWeights());
+
         cancel.ThrowIfCancellationRequested();
         float[][] inverse;
         // Stage scopes (diagnostics.stageProfile) read the device time of each stage; with the knob off they do nothing.

@@ -43,14 +43,28 @@ public sealed class DepthPro2StageTimingTests(ITestOutputHelper output)
         byte[] image = Frame(width, height);
 
         model.Predict(device, [image], width, height, null, estimator);
+        model.Predict(device, [image], width, height, null, estimator);
         List<double> warm = [];
+        DepthPro2Prediction last = null!;
+        device.ResetD2hSyncCount();
+        long missesBefore = device.GetGpuCacheStats().misses;
         for (int i = 0; i < runs; i++)
         {
             device.Sync();
             Stopwatch clock = Stopwatch.StartNew();
-            model.Predict(device, [image], width, height, null, estimator);
+            last = model.Predict(device, [image], width, height, null, estimator);
             device.Sync();
             warm.Add(clock.Elapsed.TotalMilliseconds);
+        }
+
+        output.WriteLine($"UPLOADS {preset.Name}: {(device.GetGpuCacheStats().misses - missesBefore) / (double)runs:F1} host-to-device uploads per warm call");
+        if (Environment.GetEnvironmentVariable("HARTSY_DEPTHPRO2_DUMP") is { Length: > 0 } dump)
+        {
+            // The last warm call's inverse depth and focal length, for comparing two builds on the same input.
+            byte[] bytes = new byte[last.Maps[0].InverseDepth!.Length * sizeof(float)];
+            Buffer.BlockCopy(last.Maps[0].InverseDepth!, 0, bytes, 0, bytes.Length);
+            File.WriteAllBytes($"{dump}-{preset.Name}.f32", bytes);
+            File.WriteAllText($"{dump}-{preset.Name}.focal.txt", last.FocalLengthPx.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
         }
 
         output.WriteLine($"WARM {preset.Name} {width}x{height} without stage syncs: min {warm.Min():F1} ms, median {Median(warm):F1} ms over {runs} runs [{string.Join(", ", warm.Select(ms => ms.ToString("F1")))}]");
