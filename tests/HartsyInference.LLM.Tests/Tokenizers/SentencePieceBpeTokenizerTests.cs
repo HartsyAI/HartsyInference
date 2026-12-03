@@ -248,4 +248,21 @@ public sealed class SentencePieceBpeTokenizerTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Fact]
+    public void EncodeOrdinary_StillFindsTheAddedTokensThatAreNotSpecial_AsTheReferenceLibraryDoesInAnyText()
+    {
+        SentencePieceBpeTokenizer tokenizer = Tiny();
+        int newlines3 = tokenizer.AddedTokenId("\n\n\n")!.Value;
+        int spaces4 = tokenizer.AddedTokenId(new string('\u2581', 4))!.Value;
+        int ctrl0 = tokenizer.SpecialId("<ctrl0>")!.Value;
+
+        int[] ids = tokenizer.EncodeOrdinary("a\n\n\nb    c<ctrl0>");
+
+        Assert.Contains(newlines3, ids);
+        Assert.Contains(spaces4, ids);
+        Assert.DoesNotContain(ctrl0, ids);
+        // What the reference library gives for the same text with the special token left out of it.
+        Assert.Equal(tokenizer.Encode("a\n\n\nb    c").Concat(tokenizer.EncodeOrdinary("<ctrl0>")), ids);
+    }
 }

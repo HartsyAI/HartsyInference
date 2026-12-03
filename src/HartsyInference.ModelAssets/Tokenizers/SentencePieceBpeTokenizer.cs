@@ -53,7 +53,7 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     private readonly AddedToken[] _added;
     private readonly Dictionary<int, AddedToken> _addedById;
     private readonly Dictionary<string, AddedToken> _addedByContent;
-    private readonly AddedIndex _rawIndex, _normalizedIndex;
+    private readonly AddedIndex _rawIndex, _normalizedIndex, _rawOrdinaryIndex, _normalizedOrdinaryIndex;
     private readonly string[] _specialLiterals;
     private readonly IReadOnlyList<int> _stopIds;
 
@@ -97,6 +97,9 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
         // The raw-text search sees every token; the Hugging Face one splits them by their normalized flag.
         _rawIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? added : added.Where(static t => !t.Normalized));
         _normalizedIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => t.Normalized));
+        // Ordinary text still meets the added tokens that are not special (whitespace runs, markup), as it does in the reference library; only the special ones are left out.
+        _rawOrdinaryIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => !t.Normalized && !t.Special));
+        _normalizedOrdinaryIndex = new AddedIndex(options.Matching == AddedTokenMatching.RawText ? [] : added.Where(static t => t.Normalized && !t.Special));
         _specialLiterals = [.. added.Where(static t => t.Special).Select(static t => t.Content).Distinct(StringComparer.Ordinal).OrderByDescending(static s => s.Length)];
         BosToken = options.BosToken;
         EosToken = options.EosToken;
@@ -243,16 +246,18 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     }
 
     /// <summary>Encodes text to ids the way <c>tokenizers</c> does with no special tokens added: added tokens found in the text resolve to their ids, the rest is BPE.</summary>
-    public int[] Encode(string text)
+    public int[] Encode(string text) => EncodeWith(text, _rawIndex, _normalizedIndex);
+
+    private int[] EncodeWith(string text, AddedIndex rawIndex, AddedIndex normalizedIndex)
     {
         ArgumentNullException.ThrowIfNull(text);
         if (text.Length == 0) return [];
         List<int> ids = new(text.Length / 3 + 8);
-        foreach ((string piece, AddedToken? token) in Split(text, _rawIndex))
+        foreach ((string piece, AddedToken? token) in Split(text, rawIndex))
         {
             if (token is not null) { ids.Add(token.Id); continue; }
             if (Matching == AddedTokenMatching.RawText) { ids.AddRange(EncodeBpe(Normalize(piece))); continue; }
-            foreach ((string inner, AddedToken? innerToken) in Split(Normalize(piece), _normalizedIndex))
+            foreach ((string inner, AddedToken? innerToken) in Split(Normalize(piece), normalizedIndex))
             {
                 if (innerToken is not null) ids.Add(innerToken.Id);
                 else ids.AddRange(EncodeBpe(inner));
@@ -262,10 +267,13 @@ public sealed class SentencePieceBpeTokenizer : ILlmTokenizer
     }
 
     /// <inheritdoc/>
+    /// <remarks>Special tokens in the text are ordinary characters here. Added tokens that are not special (a run of spaces or newlines, markup) are still found, because the
+    /// reference library finds them in any text it encodes; with <see cref="AddedTokenMatching.RawText"/> there is no added-token search at all.</remarks>
     public int[] EncodeOrdinary(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
-        return text.Length == 0 ? [] : EncodeBpe(Normalize(text));
+        if (Matching == AddedTokenMatching.RawText) return text.Length == 0 ? [] : EncodeBpe(Normalize(text));
+        return EncodeWith(text, _rawOrdinaryIndex, _normalizedOrdinaryIndex);
     }
 
     /// <summary>Splits <paramref name="text"/> into the added tokens <paramref name="index"/> finds (leftmost, longest) and the text between them.</summary>
