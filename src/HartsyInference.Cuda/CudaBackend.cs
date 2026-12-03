@@ -1075,7 +1075,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         if (scales.BlockScaleDevice == 0)
         {
-            CastOnGpu(destination, source, weight.DType, gemmDtype, (int)weight.ElementCount);
+            CastOnGpu(destination, source, weight.DType, gemmDtype, weight.ElementCount);
             return;
         }
         if (scales.Format == BlockScaleFormat.Mxfp8)
@@ -1094,7 +1094,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 _kernels!.LaunchNvfp4Dequant(half, source, scales.BlockScaleDevice,
                     (int)weight.Shape[0], (int)(weight.Shape[1] / 2), scales.PaddedCols,
                     scales.ScaleFactor, scales.GlobalScale, _stream.Handle, outBf16: false);
-                CastOnGpu(destination, half, DType.F16, DType.F32, (int)weight.ElementCount);
+                CastOnGpu(destination, half, DType.F16, DType.F32, weight.ElementCount);
             }
             finally
             {
@@ -1115,7 +1115,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         in ResidentBlockScales scales)
     {
         if (scales.BlockScaleDevice == 0)
-            return CastIfNeeded(source, weight.DType, gemmDtype, (int)weight.ElementCount, out castOut);
+            return CastIfNeeded(source, weight.DType, gemmDtype, weight.ElementCount, out castOut);
         castOut = CudaMemory.Allocate((nuint)(weight.ElementCount * gemmDtype.SizeInBytes));
         MaterializeWeight(castOut, source, weight, gemmDtype, scales);
         return castOut;
@@ -1611,8 +1611,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
             // Joint dtype resolution — see ResolveGemmDtype(a, b) docs. Fp8 forces F16.
             DType gemmDtype = ResolveGemmDtype(a.DType, b.DType);
-            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, (int)a.ElementCount, out pACast);
-            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, (int)b.ElementCount, out pBCast);
+            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, a.ElementCount, out pACast);
+            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, b.ElementCount, out pBCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
             int cType = output.DType == DType.F16 ? CublasApi.CUDA_R_16F : CublasApi.CUDA_R_32F;
@@ -2004,7 +2004,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 {
                     pBiases[slot] = GpuTransferHelper.CopyToDevice(op.Bias);
                     biasF32 = CastIfNeeded(pBiases[slot], op.Bias.DType, DType.F32,
-                        (int)op.Bias.ElementCount, out biasCasts[slot]);
+                        op.Bias.ElementCount, out biasCasts[slot]);
                 }
                 targets[slot] = targets[slot] with
                 {
@@ -2425,7 +2425,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // halves as one float and the timestep conditioning explodes → black frames. Transient
                     // F32 cast; F32 biases (the common LLM case) pass straight through.
                     ulong gemvBias = bias is null ? 0
-                        : CastIfNeeded(pBias, bias.DType, DType.F32, (int)bias.ElementCount, out pBiasCast);
+                        : CastIfNeeded(pBias, bias.DType, DType.F32, bias.ElementCount, out pBiasCast);
                     ulong gemvWeight;
                     if (int8Unpack)
                     {
@@ -2582,7 +2582,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // Bias rides the dequant epilogue as F32 (transient cast for 16-bit checkpoint biases).
                     ulong biasF32 = 0;
                     if (bias is not null)
-                        biasF32 = CastIfNeeded(pBias, bias.DType, DType.F32, (int)bias.ElementCount, out pBiasCast);
+                        biasF32 = CastIfNeeded(pBias, bias.DType, DType.F32, bias.ElementCount, out pBiasCast);
                     _kernels!.LaunchW8A8DequantBias(pOutput, pOut32, pRowScale, wScaleDev, biasF32,
                         m, n, _stream.Handle, outF16: output.DType == DType.F16);
                 }
@@ -2606,7 +2606,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (int8Resident)
             {
                 Int8ResidentTarget target = new(pWeight, pOutput, bias is null ? 0
-                        : CastIfNeeded(pBias, bias!.DType, DType.F32, (int)bias.ElementCount, out pBiasCast),
+                        : CastIfNeeded(pBias, bias!.DType, DType.F32, bias.ElementCount, out pBiasCast),
                     int8RowScaleDev, n, output.DType == DType.F16, fuseGelu);
                 Int8PreGate gate = preGate is null ? default
                     : new(GpuTransferHelper.CopyToDevice(preGate), preGateHeads, preGateHeadDim);
@@ -2641,7 +2641,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // The 16-bit path rounds both operands to F16; ForceF32Gemm weights skip it.
             bool forceF32 = weight.ForceF32Gemm;
             DType gemmDtype = forceF32 ? DType.F32 : ResolveGemmDtype(input.DType, int8Unpack ? DType.BF16 : UnpackedWeightDType(weight));
-            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, (int)input.ElementCount, out pInputCast);
+            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, input.ElementCount, out pInputCast);
 
             // Weight cast (fp8/quant → BF16/F16): identical every forward, so for a preloaded weight we
             // compute it once and cache it. Re-casting the whole 9.3B weight set per Linear per step was the
@@ -2744,7 +2744,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (output.DType != bias!.DType)
                 {
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasDevicePtr = pBiasCast;
                 }
             }
@@ -2903,8 +2903,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             float beta = 0.0f;
 
             DType gemmDtype = plan.GemmDtype;
-            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, (int)a.ElementCount, out pACast);
-            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, (int)b.ElementCount, out pBCast);
+            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, a.ElementCount, out pACast);
+            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, b.ElementCount, out pBCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
             int cType = CublasApi.DataTypeOf(plan.OutputDtype);
@@ -3003,7 +3003,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pInput = GpuTransferHelper.CopyToDevice(input);
             pWeight = GpuTransferHelper.CopyToDevice(weight);
 
-            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, (int)input.ElementCount, out pInputCast);
+            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, input.ElementCount, out pInputCast);
             if (bias is not null)
             {
                 pBias = GpuTransferHelper.CopyToDevice(bias);
@@ -3031,7 +3031,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             float alpha = input.Fp8ScaleFactor * weight.Fp8ScaleFactor;
             float beta = 0.0f;
 
-            ulong weightPtr = CastIfNeeded(pWeight, weight.DType, gemmDtype, (int)weight.ElementCount, out pWeightCast);
+            ulong weightPtr = CastIfNeeded(pWeight, weight.DType, gemmDtype, weight.ElementCount, out pWeightCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
             int gemmOutType = CublasApi.DataTypeOf(output.DType);
@@ -3121,7 +3121,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (output.DType != bias!.DType)
                 {
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasPtr = pBiasCast;
                 }
 
@@ -3300,7 +3300,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 {
                     stage.Enter("bias cast");
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasPtr = pBiasCast;
                 }
                 stage.Enter("bias add");
@@ -3373,7 +3373,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (output.DType != bias.DType)
                 {
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasPtr = pBiasCast;
                 }
                 int totalElements = batch * outCh * outH * outW;
@@ -3424,13 +3424,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (wDType != target)
         {
             wCast = CudaMemory.Allocate((nuint)(wCount * target.SizeInBytes));
-            CastOnGpu(wCast, pW, wDType, target, (int)wCount);
+            CastOnGpu(wCast, pW, wDType, target, wCount);
             wPtr = wCast;
         }
         if (bDType != target)
         {
             bCast = CudaMemory.Allocate((nuint)(bCount * target.SizeInBytes));
-            CastOnGpu(bCast, pB, bDType, target, (int)bCount);
+            CastOnGpu(bCast, pB, bDType, target, bCount);
             bPtr = bCast;
         }
         return (wPtr, bPtr, wCast, bCast);
@@ -3487,13 +3487,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (weight.DType != DType.F32)
                 {
                     pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    CastOnGpu(pWCast, pW, weight.DType, DType.F32, (int)weight.ElementCount);
+                    CastOnGpu(pWCast, pW, weight.DType, DType.F32, weight.ElementCount);
                     wPtr = pWCast;
                 }
                 if (bias.DType != DType.F32)
                 {
                     pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 4));
-                    CastOnGpu(pBCast, pB, bias.DType, DType.F32, (int)bias.ElementCount);
+                    CastOnGpu(pBCast, pB, bias.DType, DType.F32, bias.ElementCount);
                     bPtr = pBCast;
                 }
                 _kernels!.LaunchGroupNorm(
@@ -3776,14 +3776,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (input.DType != DType.F32)
                 {
                     pInF32 = CudaMemory.Allocate((nuint)(input.ElementCount * 4));
-                    CastOnGpu(pInF32, pIn, input.DType, DType.F32, (int)input.ElementCount);
+                    CastOnGpu(pInF32, pIn, input.DType, DType.F32, input.ElementCount);
                     inF32 = pInF32;
                 }
                 ulong wF32 = pWeight;
                 if (weight.DType != DType.F32)
                 {
                     pWeightF32 = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    CastOnGpu(pWeightF32, pWeight, weight.DType, DType.F32, (int)weight.ElementCount);
+                    CastOnGpu(pWeightF32, pWeight, weight.DType, DType.F32, weight.ElementCount);
                     wF32 = pWeightF32;
                 }
 
@@ -3801,7 +3801,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     _kernels!.LaunchRmsNorm(pOutF32, inF32, wF32, (int)lastDim, (int)outerSize, eps, _stream.Handle);
                     nuint outBytes = GpuTransferHelper.ByteSize(output);
                     pOut = GpuTransferHelper.AllocateDevice(outBytes);
-                    CastOnGpu(pOut, pOutF32, DType.F32, output.DType, (int)output.ElementCount);
+                    CastOnGpu(pOut, pOutF32, DType.F32, output.DType, output.ElementCount);
                     GpuTransferHelper.CacheActivation(output, pOut, outBytes);
                     cachedOutput = true;
                 }
@@ -6920,9 +6920,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
             pB = bias is null ? 0 : GpuTransferHelper.CopyToDevice(bias);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
-            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
+            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -6957,8 +6957,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             _cudnnConv ??= new CudnnConv(_stream.Handle);
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // 1D → 2D: N,C,H=1,W=tIn ; filter K,C,R=1,S=kernel ; strideW=stride, padW=padLeft/padRight, dilationW=dilation.
@@ -6967,7 +6967,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
-                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
                 _kernels!.LaunchBiasAdd(pOut, bF32, cOut, tOut, batch * cOut * tOut, _stream.Handle);
             }
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
@@ -7029,9 +7029,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
             pB = bias is null ? 0 : GpuTransferHelper.CopyToDevice(bias);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
-            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
+            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -7067,8 +7067,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             _cudnnConv ??= new CudnnConv(_stream.Handle);
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // DY = input [N, C_in, 1, tIn], W = [C_in, C_out, 1, K], DX = output [N, C_out, 1, tOut].
@@ -7077,7 +7077,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
-                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
                 _kernels!.LaunchBiasAdd(pOut, bF32, cOut, tOut, batch * cOut * tOut, _stream.Handle);
             }
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
@@ -7157,7 +7157,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             ulong inTyped = input.DType == output.DType ? pIn
-                : CastIfNeeded(pIn, input.DType, output.DType, (int)input.ElementCount, out inCast);
+                : CastIfNeeded(pIn, input.DType, output.DType, input.ElementCount, out inCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -7303,9 +7303,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
             pB = bias is null ? 0 : GpuTransferHelper.CopyToDevice(bias);
-            ulong inTyped = CastIfNeeded(pIn, input.DType, output.DType, (int)input.ElementCount, out inCast);
-            ulong wTyped = CastIfNeeded(pW, weight.DType, output.DType, (int)weight.ElementCount, out wCast);
-            ulong bTyped = bias is null ? 0 : CastIfNeeded(pB, bias.DType, output.DType, (int)bias.ElementCount, out bCast);
+            ulong inTyped = CastIfNeeded(pIn, input.DType, output.DType, input.ElementCount, out inCast);
+            ulong wTyped = CastIfNeeded(pW, weight.DType, output.DType, weight.ElementCount, out wCast);
+            ulong bTyped = bias is null ? 0 : CastIfNeeded(pB, bias.DType, output.DType, bias.ElementCount, out bCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -7591,20 +7591,43 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <remarks>Returns the existing pointer if no cast is needed, or allocates + casts and writes the new dptr to
     /// <paramref name="castOut"/> (which the caller is responsible for freeing with <c>cuMemFreeAsync</c>). Hides
     /// the F8 special case so the four GEMM call sites all look the same.</remarks>
-    private unsafe ulong CastIfNeeded(ulong srcPtr, DType srcDtype, DType dstDtype, int elementCount, out ulong castOut)
+    private unsafe ulong CastIfNeeded(ulong srcPtr, DType srcDtype, DType dstDtype, long elementCount, out ulong castOut)
     {
         if (srcDtype == dstDtype)
         {
             castOut = 0;
             return srcPtr;
         }
-        castOut = CudaMemory.Allocate((nuint)((long)elementCount * dstDtype.SizeInBytes));
+        castOut = CudaMemory.Allocate((nuint)(elementCount * dstDtype.SizeInBytes));
         CastOnGpu(castOut, srcPtr, srcDtype, dstDtype, elementCount);
         return castOut;
     }
 
+    /// <summary>Largest element count one cast launch takes: the kernels count in <c>int</c>, so a bigger tensor (Ergo's 2^31-element head) is cast in pieces.</summary>
+    private const int CastChunkElements = 1 << 30;
+
+    /// <summary>Casts <paramref name="count"/> elements in launches of at most <see cref="CastChunkElements"/>, so no kernel count overflows <c>int</c>.
+    /// A block-quantized source dequantizes in one launch (pieces would have to be block aligned), so it must fit an <c>int</c>.</summary>
+    private void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, long count)
+    {
+        if (srcDtype == dstDtype) return;
+        // A block-quantized source is one launch (its pieces would have to be block aligned): up to what an int counts, as before.
+        if (count <= CastChunkElements || (srcDtype.IsQuantized && count <= int.MaxValue))
+        {
+            CastOnGpuChunk(output, input, srcDtype, dstDtype, (int)count);
+            return;
+        }
+        if (srcDtype.IsQuantized)
+            throw new NotSupportedException($"GPU dequantization of {count} {srcDtype} elements exceeds the {int.MaxValue}-element launch limit.");
+        for (long done = 0; done < count; done += CastChunkElements)
+        {
+            int piece = (int)Math.Min(CastChunkElements, count - done);
+            CastOnGpuChunk(output + (ulong)(done * dstDtype.SizeInBytes), input + (ulong)(done * srcDtype.SizeInBytes), srcDtype, dstDtype, piece);
+        }
+    }
+
     /// <summary>Casts GPU data between dtypes via PTX kernels: F8↔F16, F16↔F32, and GGUF quantized → F16/F32 dequant (Q8_0/Q4_K/Q5_K/Q6_K).</summary>
-    private void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, int count)
+    private void CastOnGpuChunk(ulong output, ulong input, DType srcDtype, DType dstDtype, int count)
     {
         if (srcDtype == dstDtype) return;
 
@@ -7740,7 +7763,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (output.DType != bias.DType)
         {
             pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-            CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+            CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
             biasPtr = pBiasCast;
             elementBytes = output.DType.SizeInBytes;
         }

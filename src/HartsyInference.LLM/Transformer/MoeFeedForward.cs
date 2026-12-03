@@ -313,6 +313,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             throw new InvalidDataException($"{name} must be MXFP4, got {p.Recipe.Encoding}.");
         if (p.Recipe.LogicalRows != rows || p.Recipe.LogicalCols != cols)
             throw new InvalidDataException($"{name} must be {rows}x{cols}, got {p.Recipe.LogicalRows}x{p.Recipe.LogicalCols}.");
+        if (p.Recipe.Scale is null)
+            throw new InvalidDataException($"{name} has no scale tensor; a packed projection is its bytes and its scales.");
     }
 
     /// <summary>Refuses option combinations the host router cannot reproduce.</summary>
@@ -360,7 +362,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// room drops routed experts rather than the router.</summary>
     public IEnumerable<Tensor> EnumerateWeights() => EnumerateDenseWeights().Concat(EnumerateExpertWeights());
 
-    /// <summary>The routed experts' projections, three per expert in expert order.</summary>
+    /// <summary>The routed experts' tensors in expert order: three projections per expert, and for packed experts each projection's scale tensor beside its bytes.</summary>
     public IEnumerable<Tensor> EnumerateExpertWeights()
     {
         if (_packed is null)
@@ -374,11 +376,14 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         }
         else
         {
+            // A packed projection is its bytes and its scales: a preload that listed only the bytes would leave every scale to upload on each call.
             foreach (PackedMxfp4Expert x in _packed)
             {
-                if (x.Gate is { } gate) yield return gate.Packed;
+                if (x.Gate is { } gate) { yield return gate.Packed; yield return gate.Recipe.Scale!; }
                 yield return x.Up.Packed;
+                yield return x.Up.Recipe.Scale!;
                 yield return x.Down.Packed;
+                yield return x.Down.Recipe.Scale!;
             }
         }
     }
@@ -416,6 +421,21 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// projection's experts in one device allocation (<see cref="IBackend.PreloadWeightGroups"/>).</summary>
     public IEnumerable<IReadOnlyList<Tensor>> EnumerateExpertGroups()
     {
+        if (_packed is not null)
+        {
+            // Packed experts: per projection, one group of every expert's packed bytes and one of their scales, in expert order, so each stack
+            // (4 GiB for Ergo's up projections) lands in one allocation and the scales are resident beside the bytes.
+            if (_moe.GatedRoutedExperts)
+            {
+                yield return [.. _packed.Select(static x => x.Gate!.Value.Packed)];
+                yield return [.. _packed.Select(static x => x.Gate!.Value.Recipe.Scale!)];
+            }
+            yield return [.. _packed.Select(static x => x.Up.Packed)];
+            yield return [.. _packed.Select(static x => x.Up.Recipe.Scale!)];
+            yield return [.. _packed.Select(static x => x.Down.Packed)];
+            yield return [.. _packed.Select(static x => x.Down.Recipe.Scale!)];
+            yield break;
+        }
         if (_moe.GatedRoutedExperts) yield return _gateW;
         yield return _upW;
         yield return _downW;

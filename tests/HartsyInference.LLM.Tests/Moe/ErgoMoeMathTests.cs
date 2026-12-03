@@ -1,6 +1,9 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Backends;
 using HartsyInference.LLM.Tests.Kimi;
+using HartsyInference.LLM.Tests.Parity;
+using HartsyInference.LLM.Tests.Quant;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Quant;
 
@@ -393,5 +396,61 @@ public sealed class ErgoMoeMathTests
         Assert.Equal(2, block.EnumerateExpertGroups().Count());
         // router, bias, shared up and down, shared norm, the ones vector, one scale row per expert (the [E, hidden] matrix is not listed beside its rows)
         Assert.Equal(1 + 1 + 2 + 1 + 1 + Experts, block.EnumerateDenseWeights().Count());
+    }
+
+    // The ungated packed block with its per-expert and shared norms on a device backend, against the same block with F32 experts on the CPU.
+    private static double DeviceVersusCpu(IBackend device)
+    {
+        Random rng = new(31);
+        Weights w = new(rng);
+        List<PackedMxfp4Expert> packed = [];
+        for (int e = 0; e < Experts; e++)
+        {
+            PackedMxfp4Projection up = PackedMoeTests.Pack(rng, Inter, Hidden, out float[] upValues);
+            PackedMxfp4Projection down = PackedMoeTests.Pack(rng, Hidden, Inter, out float[] downValues);
+            packed.Add(new PackedMxfp4Expert(null, up, down));
+            w.Up[e] = upValues;
+            w.Down[e] = downValues;
+        }
+        (float[] _x, Tensor input) = Input(rng);
+        using Tensor _unused = input;
+        MoeFeedForward reference = new(Config(), Hidden, lowVram: false);
+        reference.LoadWeights(Tensors(w, ExpertOutputNorm.RmsThenExpertScale, sharedNorm: true), P);
+        MoeFeedForward onDevice = new(Config(), Hidden, lowVram: false);
+        onDevice.LoadWeights(Tensors(w, ExpertOutputNorm.RmsThenExpertScale, sharedNorm: true, withExperts: false), P);
+        onDevice.LoadPackedExperts(packed);
+        using CpuBackend cpu = new();
+
+        using Tensor want = reference.Forward(cpu, input, Tokens);
+        using Tensor got = onDevice.Forward(device, input, Tokens);
+
+        ReadOnlySpan<float> a = want.AsReadOnlySpan<float>(), b = got.AsReadOnlySpan<float>();
+        double worst = 0;
+        for (int i = 0; i < a.Length; i++) worst = Math.Max(worst, Math.Abs(a[i] - b[i]) / Math.Max(1.0, Math.Abs(a[i])));
+        return worst;
+    }
+
+    [CudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_UngatedPackedBlock_MatchesTheCpuF32Block_ExactGemms()
+    {
+        using HartsyInference.Cuda.CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        PackedMxfp4CudaTests.RequireDeviceKernel(backend);
+        using ExactGemmScope exact = new(backend);
+
+        double worst = DeviceVersusCpu(backend);
+
+        Assert.True(worst <= 1e-4, $"largest relative difference {worst:E3}");
+    }
+
+    [VulkanFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Vulkan_UngatedPackedBlock_MatchesTheCpuF32Block()
+    {
+        using HartsyInference.Vulkan.VulkanBackend backend = new();
+
+        double worst = DeviceVersusCpu(backend);
+
+        Assert.True(worst <= 1e-4, $"largest relative difference {worst:E3}");
     }
 }
