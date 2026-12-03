@@ -151,14 +151,17 @@ internal static class HfTextDirectoryLoader
     internal static GgufLanguageModel LoadErgo(HfCheckpointInfo info, bool widenToF32)
     {
         ErgoHfLoader loader = ErgoHfLoader.Load(info.Root, new ErgoLoadOptions { WidenToF32 = widenToF32 });
+        GenericTransformer? transformer = null;
         try
         {
-            GenericTransformer transformer = loader.CreateTransformer();
+            transformer = loader.CreateTransformer();
             (ILlmTokenizer tokenizer, IChatTemplate template) = ErgoTextAssets.Load(info.Root);
             return GgufLanguageModel.FromWeights(loader.Transformer, transformer, tokenizer, template, loader);
         }
         catch
         {
+            // The transformer borrows the loader's tensors: it goes first.
+            transformer?.Dispose();
             loader.Dispose();
             throw;
         }

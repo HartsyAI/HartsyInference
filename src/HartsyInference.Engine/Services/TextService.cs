@@ -997,9 +997,13 @@ public sealed partial class TextService : ITextService, IDisposable
             RequireMaxwellPlacement(deviceKey);
         if (HfTextDirectoryLoader.IsGlm5Next(checkpoint))
             RequireRunnableGlm5NextPlacement(ResolveShardDevices(deviceKey), _engine.Placement.TensorParallelDegree);
-        // Planned from the checkpoint's bytes and each device's free memory, and refused by name when it does not fit, before the slot's model is unloaded.
-        ErgoLoadPlan? ergoPlan = HfTextDirectoryLoader.IsErgo(checkpoint) ? PlanErgo(deviceKey, checkpoint) : null;
+        // Planned from the checkpoint's bytes and each device's free memory, and refused by name when it does not fit. An empty slot is planned before anything changes; a slot that holds a model is
+        // unloaded first, because the free figures would otherwise count the memory of the model being replaced and refuse a load that fits once it is gone (so a refusal there leaves the slot empty).
+        bool ergoCheckpoint = HfTextDirectoryLoader.IsErgo(checkpoint);
+        bool slotOccupied = slot.LoadedPath is not null;
+        ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
         UnloadSlot(slot);
+        if (ergoCheckpoint && ergoPlan is null) ergoPlan = PlanErgo(deviceKey, checkpoint);
         if (ergoPlan is not null)
         {
             LoadErgoDirectory(slot, ergoPlan, checkpoint, path);
