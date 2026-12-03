@@ -24,7 +24,10 @@ namespace HartsyInference.Diffusion.Tests;
 /// <item>the whole rollout is run on the engine with the reference's noise replayed in call order (chunk noise and context noise), and the clean latents are
 /// compared by relative RMS over the clip and per latent frame.</item>
 /// </list>
-/// Environment: <c>MOVIEROLL_DIT_PATH</c> the released file, <c>MOVIEROLL_ROLLOUT_REF</c> the dumper's <c>rollout.safetensors</c>. Skipped (reported, not passed)
+/// Environment: <c>MOVIEROLL_DIT_PATH</c> the released file, <c>MOVIEROLL_ROLLOUT_REF</c> the dumper's <c>rollout.safetensors</c>. Optional:
+/// <c>MOVIEROLL_PARITY_WEIGHTS=f32</c> keeps the released F32 weights (no F16 cast), <c>MOVIEROLL_PARITY_STREAM=1</c> loads the blocks per forward from the file
+/// (<c>numerics.movieRollStreamBlocks</c>), <c>MOVIEROLL_PARITY_FORWARDS=n</c> runs only the first n recorded forwards, <c>MOVIEROLL_PARITY_ROLLOUT=0</c> skips the
+/// rollout, <c>MOVIEROLL_PARITY_BOUND=x</c> replaces the forward bound. Skipped (reported, not passed)
 /// when either is unset or no CUDA device opens. Bounds: forward <c>1e-3</c> (the released-weights forward bound); rollout <c>5e-3</c>, which is the measured
 /// figure's room, set on first measurement and recorded in the PARITY row.</summary>
 [Trait("Category", "GpuIntegration")]
@@ -34,12 +37,29 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
     private const double RolloutBound = 5e-3;
     private const int Channels = 32;
 
+    /// <summary>One fact for both comparisons: the DiT load is minutes of disk reads, so both run on one load.</summary>
     [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
-    public void CudaTeacherForcedForwards_MatchTheReferencesVelocities()
+    public void CudaForwardsAndRollout_MatchUpstream()
     {
         using Run run = new(output);
+        try
+        {
+            TeacherForcedForwards(run);
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_ROLLOUT") != "0") Rollout(run);
+        }
+        finally
+        {
+            KnobStore.ResetOverrides();
+        }
+    }
+
+    private void TeacherForcedForwards(Run run)
+    {
         List<double> errors = [];
-        for (int i = 0; run.Reference.Weights.ContainsKey($"forward_{i:000}.window"); i++)
+        int limit = int.TryParse(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_FORWARDS"), out int parsedLimit) ? parsedLimit : int.MaxValue;
+        double bound = double.TryParse(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_BOUND"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out double parsedBound) ? parsedBound : ForwardBound;
+        for (int i = 0; i < limit && run.Reference.Weights.ContainsKey($"forward_{i:000}.window"); i++)
         {
             using Tensor window = LatentChannels(run.Reference.Weights[$"forward_{i:000}.window"]);
             float[] timesteps = [.. run.Reference.Weights[$"forward_{i:000}.t"].AsReadOnlySpan<float>().ToArray()];
@@ -50,13 +70,11 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             output.WriteLine($"FORWARD {i}: window {window.Shape} relative RMS {error:E3}");
         }
         Assert.NotEmpty(errors);
-        Assert.True(errors.Max() <= ForwardBound, $"worst forward relative RMS {errors.Max():E3} exceeds {ForwardBound:E0}.");
+        Assert.True(errors.Max() <= bound, $"worst forward relative RMS {errors.Max():E3} exceeds {bound:E0}.");
     }
 
-    [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
-    public void CudaRollout_MatchesTheReferencesLatents()
+    private void Rollout(Run run)
     {
-        using Run run = new(output);
         using Tensor actual = run.Rollout();
         Tensor expected = run.Reference.Weights["latents"];
         Assert.Equal(expected.Shape, actual.Shape);
@@ -134,15 +152,17 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             Reference = reference;
             _backend = GpuDevices.OpenCuda();
             _backend.CacheWeightCasts = false;
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_STREAM") == "1") KnobStore.Set(EngineKnobs.MovieRollStreamBlocks, true);
+            bool halfCast = !string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase);
             CheckpointSource ditSource = CheckpointSource.Open(ditPath);
             _loaders.Add(ditSource);
-            _dit = MovieRollRecipe.LoadDit(_backend, ditSource, HunyuanVideo15Config.Full, _loaders, out HunyuanVideo15BlockLoader? _);
+            _dit = MovieRollRecipe.LoadDit(_backend, ditSource, HunyuanVideo15Config.Full, _loaders, out HunyuanVideo15BlockLoader? _, halfCast);
             _qwen = Reference.Weights["qwen"];
             _byt5 = Reference.Weights["byt5"];
             Tensor latents = Reference.Weights["latents"];
             _latentHeight = (int)latents.Shape[3];
             _latentWidth = (int)latents.Shape[4];
-            _output.WriteLine($"MOVIEROLL exactGemm={EngineKnobs.MovieRollExactGemm.Value} attentionF16={_dit.AllowF16Attention} streamBlocks={EngineKnobs.MovieRollStreamBlocks.Value}");
+            _output.WriteLine($"MOVIEROLL exactGemm={EngineKnobs.MovieRollExactGemm.Value} attentionF16={_dit.AllowF16Attention} streamBlocks={EngineKnobs.MovieRollStreamBlocks.Value} halfCast={halfCast}");
         }
 
         public CheckpointSource Reference { get; }

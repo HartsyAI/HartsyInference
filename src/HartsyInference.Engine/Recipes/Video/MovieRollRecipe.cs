@@ -137,10 +137,12 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
 
     /// <summary>Builds the DiT from an open checkpoint: its blocks are converted and cast from the mapped file as the forward reaches them when the knob
     /// <c>numerics.movieRollStreamBlocks</c> is on and the backend has a streaming cache (<paramref name="streamLoader"/> is then the loader), otherwise the
-    /// whole F16 DiT is converted and held. Everything the DiT keeps is added to <paramref name="loaders"/>. The caller has already refused a backend that cannot hold it.</summary>
+    /// whole F16 DiT is converted and held (the released F32 weights stay F32 when <paramref name="halfCast"/> is false). Everything the DiT keeps is added to <paramref name="loaders"/>. The caller has already refused a backend that cannot hold it.</summary>
     internal static HunyuanVideo15Dit LoadDit(IBackend backend, CheckpointSource ditSource, HunyuanVideo15Config config, List<IDisposable> loaders,
-        out HunyuanVideo15BlockLoader? streamLoader)
+        out HunyuanVideo15BlockLoader? streamLoader, bool halfCast = true)
     {
+        // A parity run holds the released F32 weights as they are (halfCast false); the product casts them to F16 on CUDA.
+        IReadOnlyList<DType> castSources = halfCast ? DitHalfCastSources(backend) : [];
         streamLoader = null;
         HunyuanVideo15Dit dit = new(config) { AllowF16Attention = EngineKnobs.MovieRollAttentionF16.Value };
         if (EngineKnobs.MovieRollStreamBlocks.Value && backend.StreamingCache is not null)
@@ -149,7 +151,7 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
             // block's F16 weights rather than the whole DiT. Same converter and cast as below, so the outputs are the same bits.
             string? streamQuant = QuantRefusal(ditSource.Weights.Values.Select(weight => weight.DType));
             if (streamQuant is not null) throw new NotSupportedException(streamQuant);
-            HunyuanVideo15BlockLoader blockLoader = HunyuanVideo15BlockLoader.FromCheckpoint(dit, config, backend, ditSource, DitHalfCastSources(backend));
+            HunyuanVideo15BlockLoader blockLoader = HunyuanVideo15BlockLoader.FromCheckpoint(dit, config, backend, ditSource, castSources);
             loaders.Add(blockLoader);
             blockLoader.LoadShared();
             dit.LoadBlock = blockLoader.LoadBlock;
@@ -165,7 +167,7 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
         if (ditWeights.Count == 0)
             throw new InvalidOperationException($"MovieRoll checkpoint '{ditSource.Path}' has no recognized DiT weights after conversion.");
         // F16 for the native F16 GEMM: BF16 on every backend, FP32 (the released file) on CUDA only.
-        Dictionary<string, Tensor> ditF16 = VaePrecisionHelper.CastWeights(ditWeights, DitHalfCastSources(backend), DType.F16);
+        Dictionary<string, Tensor> ditF16 = VaePrecisionHelper.CastWeights(ditWeights, castSources, DType.F16);
         // The converter's copies are released here, except those the DiT keeps as they are (a backend that casts nothing): the split
         // attention weights were F32 copies the cast replaced, and they were held until the process ended before this change.
         HashSet<Tensor> mapped = new(ditSource.Weights.Values, ReferenceEqualityComparer.Instance);

@@ -67,14 +67,19 @@ def main():
     parser.add_argument("--kv-dtype", default="float32")
     parser.add_argument("--recompute", type=int, default=1, help="1 enables KV recompute at the released threshold (18 chunks); 0 disables it")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--floor-from", default=None,
+                        help="precision floor: replay the forwards recorded in this rollout.safetensors on the DiT in bf16 with TF32 and bf16 autocast "
+                             "(as MovieRoll ships), block by block from the file, and print each velocity's relative RMS against the recorded F32 one")
+    parser.add_argument("--floor-forwards", type=int, default=2, help="how many recorded forwards --floor-from replays")
     parser.add_argument("--speed", action="store_true",
                         help="timing run as MovieRoll ships it on one card: the whole DiT resident in bf16, TF32 on, bf16 autocast, nothing recorded; "
                              "needs a card that holds 16.6 GB of weights plus activations. Writes only rollout.json")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    torch.backends.cuda.matmul.allow_tf32 = bool(args.speed)
-    torch.backends.cudnn.allow_tf32 = bool(args.speed)
+    shipped = bool(args.speed or args.floor_from)
+    torch.backends.cuda.matmul.allow_tf32 = shipped
+    torch.backends.cudnn.allow_tf32 = shipped
     device = torch.device(args.device)
 
     from movieroll.commons.constants import MODEL_TYPE
@@ -89,7 +94,7 @@ def main():
         kv_recompute_enabled=bool(args.recompute), kv_recompute_threshold=18, kv_recompute_recent_k=3,
         kv_cache_save_dtype=torch.bfloat16 if args.speed else getattr(torch, args.kv_dtype),
     )
-    dtype = torch.bfloat16 if args.speed else torch.float32
+    dtype = torch.bfloat16 if shipped else torch.float32
     with torch.device("meta"):
         model = load_model(MODEL_TYPE, {"device": None, "dtype": dtype, "streaming_config": streaming_config})
     model.eval()
@@ -139,6 +144,26 @@ def main():
     # formatter is stubbed rather than downloaded.
     import movieroll.pipelines.movieroll_pipeline as movieroll_pipeline
     movieroll_pipeline.MultilingualPromptFormat = lambda *_, **__: None
+    if args.floor_from:
+        from safetensors.torch import load_file
+        recorded = load_file(args.floor_from)
+        qwen = recorded["qwen"].to(device)
+        byt5 = recorded["byt5"].to(device)
+        extra = {"byt5_text_states": byt5, "byt5_text_mask": recorded["byt5_mask"].to(torch.int64).to(device)}
+        prompt_mask = recorded["qwen_mask"].to(torch.int64).to(device)
+        for i in range(args.floor_forwards):
+            window = recorded[f"forward_{i:03d}.window"].to(device)
+            t = recorded[f"forward_{i:03d}.t"].to(device)
+            expected = recorded[f"forward_{i:03d}.velocity"]
+            model.kv_cache_manager.clear_kv_cache()
+            started = time.time()
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                velocity = model(window, t, qwen, prompt_mask, return_dict=False, extra_kwargs=extra, return_kv=False, timestep_txt=t[:, :1],
+                                 cond_chunk_sizes=[], noisy_chunk_sizes=[window.shape[2]], current_frame_index=0, training=False)[0]
+            diff = (velocity.float().cpu() - expected)
+            print(f"FLOOR forward {i}: window {tuple(window.shape)} bf16-vs-F32 relative RMS {(diff.pow(2).sum() / expected.pow(2).sum()).sqrt().item():.3e} "
+                  f"({time.time() - started:.0f}s)", flush=True)
+        return
     scheduler = FlowMatchStreamingScheduler(num_train_timesteps=1000, shift=5.0)
 
     class StubVae(torch.nn.Module):
