@@ -18,7 +18,8 @@ public sealed class FastFramesStageTimerTests
     private const string Path = "cache F32 resident, branches F32, streamed blocks 0 of 30";
 
     private static readonly FrameTiming Later = new(10,
-        [new StepSplit(400, 120, 40, 10, 50, 0.5, 60, 4), new StepSplit(410, 125, 41, 11, 52, 0, 62, 5)], DecodeMs: 30, CacheMs: 80, WallMs: 1000);
+        [new StepSplit(400, 120, 40, 10, 50, 0.5, 60, 4, KvUploadMs: 25, BlockStreamMs: 100), new StepSplit(410, 125, 41, 11, 52, 0, 62, 5)],
+        DecodeMs: 30, CacheMs: 80, WallMs: 1000);
 
     private static readonly FrameTiming First = new(0, [new StepSplit(100, 30, 5, 3, 20, 2, 15, 1)], DecodeMs: 10, CacheMs: 50, WallMs: 200);
 
@@ -43,9 +44,11 @@ public sealed class FastFramesStageTimerTests
     public void AFrameLineSplitsEachStepAndCallsTheUnaccountedTimeOther()
     {
         Assert.Equal(
-            "[FastFrames] stages frame 10: step0 400.0 ms (self-attn 120.0 [kv-append 40.0], cross-attn 10.0, ffn 50.0, text 0.5, rest 219.5;"
+            "[FastFrames] stages frame 10: step0 400.0 ms (self-attn 120.0 [kv-append 40.0, cache upload 25.0], cross-attn 10.0, ffn 50.0,"
+            + " text 0.5, block stream 100.0, rest 119.5;"
             + " sdpa token-major 60.0, head-major 4.0) |"
-            + " step1 410.0 ms (self-attn 125.0 [kv-append 41.0], cross-attn 11.0, ffn 52.0, text 0.0, rest 222.0;"
+            + " step1 410.0 ms (self-attn 125.0 [kv-append 41.0, cache upload 0.0], cross-attn 11.0, ffn 52.0, text 0.0, block stream 0.0,"
+            + " rest 222.0;"
             + " sdpa token-major 62.0, head-major 5.0) |"
             + " decode 30.0 ms | refine 80.0 ms | other 80.0 ms | frame 1000.0 ms",
             InCommaCulture(() => FastFramesStageTimer.FormatFrame(Later)));
@@ -56,9 +59,11 @@ public sealed class FastFramesStageTimerTests
     public void TheTotalsLineKeepsFrameZeroApartFromTheLaterFrames()
     {
         Assert.Equal(
-            "[FastFrames] stage totals, 2 frames (" + Path + "): frame 0 steps 100.0 ms (self-attn 30.0 [kv-append 5.0], cross-attn 3.0,"
-            + " ffn 20.0, text 2.0, rest 45.0; sdpa token-major 15.0, head-major 1.0) | frames 1+ steps (2) 810.0 ms"
-            + " (self-attn 245.0 [kv-append 81.0], cross-attn 21.0, ffn 102.0, text 0.5, rest 441.5; sdpa token-major 122.0, head-major 9.0)"
+            "[FastFrames] stage totals, 2 frames (" + Path + "): frame 0 steps 100.0 ms (self-attn 30.0 [kv-append 5.0, cache upload 0.0],"
+            + " cross-attn 3.0,"
+            + " ffn 20.0, text 2.0, block stream 0.0, rest 45.0; sdpa token-major 15.0, head-major 1.0) | frames 1+ steps (2) 810.0 ms"
+            + " (self-attn 245.0 [kv-append 81.0, cache upload 25.0], cross-attn 21.0, ffn 102.0, text 0.5, block stream 100.0, rest 341.5;"
+            + " sdpa token-major 122.0, head-major 9.0)"
             + " | decode 40.0 ms | clean pass 50.0 ms | refine 80.0 ms | frames 1200.0 ms",
             InCommaCulture(() => FastFramesStageTimer.FormatTotals([First, Later], Path)));
     }

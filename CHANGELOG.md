@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.458
+## alpha.459
 
 - Amazon Ergo (1.1T MoE) is wired into the engine and checked against transformers on a tiny checkpoint (CPU, CUDA, Vulkan) and on three real MXFP4 layers, with a byte-weighted layer-split planner and a refusal by name for what does not fit; the full model has not been run yet.
+
+## alpha.458
+
+- FastFrames L generates an 81-frame clip in about 7 minutes on a 24 GB RTX 4090 (about 15 minutes before) and uses host memory more carefully.
 
 ## alpha.457
 

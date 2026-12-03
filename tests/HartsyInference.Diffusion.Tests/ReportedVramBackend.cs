@@ -6,23 +6,22 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>A backend that runs every op on a target (the CPU backend) but reports a fixed free and total VRAM and a streaming cache whose
-/// uploads complete at once, so a pipeline's placement and its checks run as on a GPU while the forwards run on the CPU. Emitted at run time:
-/// <see cref="DispatchProxy"/> cannot forward the interface's span parameters.</summary>
+/// uploads complete at once, so a pipeline's placement and its checks run as on a GPU while the forwards run on the CPU; it can also offer a
+/// host row transfer of the test's own. Emitted at run time: <see cref="DispatchProxy"/> cannot forward the interface's span parameters.</summary>
 public sealed class ReportedVramBackend
 {
     private const MethodAttributes ExplicitImplementation = MethodAttributes.Private | MethodAttributes.Virtual
         | MethodAttributes.HideBySig | MethodAttributes.NewSlot | MethodAttributes.Final;
 
-    private static readonly string[] Reported = ["get_StreamingCache", "FreeMemoryBytes", "GetVramInfo"];
+    private static readonly string[] Reported = ["get_StreamingCache", "get_HostRowTransfer", "FreeMemoryBytes", "GetVramInfo"];
 
     private static readonly Lazy<Type> Forwarder = new(Emit);
-
-    private readonly InstantStreamingCache _cache = new();
 
     private ReportedVramBackend(long freeBytes, long totalBytes)
     {
         FreeBytes = freeBytes;
         TotalBytes = totalBytes;
+        StreamingCache = new InstantStreamingCache();
     }
 
     /// <summary>The free VRAM reported; settable between clips.</summary>
@@ -30,6 +29,12 @@ public sealed class ReportedVramBackend
 
     /// <summary>The total VRAM reported.</summary>
     public long TotalBytes { get; }
+
+    /// <summary>The streaming cache reported: one whose uploads complete at once, unless replaced (null reports none, as the CPU does).</summary>
+    public IStreamingWeightCache? StreamingCache { get; set; }
+
+    /// <summary>The host row transfer reported; null (the default) reports none.</summary>
+    public IHostRowTransfer? HostRowTransfer { get; set; }
 
     /// <summary>Wraps <paramref name="target"/>; <paramref name="reported"/> controls the reported memory.</summary>
     public static IBackend Wrap(IBackend target, long freeBytes, long totalBytes, out ReportedVramBackend reported)
@@ -42,9 +47,10 @@ public sealed class ReportedVramBackend
     }
 
     /// <summary>Called by the emitted forwarder for the members in <see cref="Reported"/>.</summary>
-    public object Answer(string member) => member switch
+    public object? Answer(string member) => member switch
     {
-        "get_StreamingCache" => _cache,
+        "get_StreamingCache" => StreamingCache,
+        "get_HostRowTransfer" => HostRowTransfer,
         "FreeMemoryBytes" => FreeBytes,
         _ => (FreeBytes, TotalBytes),
     };

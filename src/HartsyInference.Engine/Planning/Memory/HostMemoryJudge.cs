@@ -29,20 +29,24 @@ internal static class HostMemoryJudge
     /// <param name="deviceChargeBytes">Device memory the run will hold, which Windows also charges to the process's commit.</param>
     /// <param name="streamed">Whether the placement streams the denoiser's blocks; only a streamed placement can be refused.</param>
     /// <param name="refusalOn">Whether a shortfall refuses (<c>vram.hostRamRefuse</c>); off, it warns.</param>
+    /// <param name="pinnedBytes">Host memory this process already holds page-locked (<c>PinnedHostMemory.Bytes</c>, an offloaded frame cache
+    /// of a clip still running): it cannot be paged out, so it is taken off the machine's RAM before the copies are judged.</param>
     public static HostMemoryFit Judge(HostMemoryEstimate estimate, long? totalBytes, long? availableBytes, long? availableCommitBytes,
-        long deviceChargeBytes, bool streamed = true, bool refusalOn = true)
+        long deviceChargeBytes, bool streamed = true, bool refusalOn = true, long pinnedBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(estimate);
+        ArgumentOutOfRangeException.ThrowIfNegative(pinnedBytes);
         string need = Describe(estimate);
         if (totalBytes is not long total || total < MinimumTotalBytes)
         {
             return Fit(HostMemoryVerdict.Unknown, estimate, null, $"Host memory is not readable; the run holds about {need}.");
         }
-        long capacity = Math.Max(0, total - ReserveBytes);
+        long capacity = Math.Max(0, total - ReserveBytes - pinnedBytes);
         if (estimate.FirmBytes > capacity)
         {
+            string pinned = pinnedBytes > 0 ? $" and {ByteFormat.GbF1(pinnedBytes)} is page-locked by another run" : "";
             string shortfall = $"Needs at least {ByteFormat.GbF1(estimate.FirmBytes)} of host RAM for the weight copies it holds ({need}), "
-                + $"and this machine has {ByteFormat.GbF1(total)}, of which {ByteFormat.GbF1(ReserveBytes)} is left to the system";
+                + $"and this machine has {ByteFormat.GbF1(total)}, of which {ByteFormat.GbF1(ReserveBytes)} is left to the system{pinned}";
             if (streamed && refusalOn)
             {
                 return Fit(HostMemoryVerdict.Infeasible, estimate, total,
