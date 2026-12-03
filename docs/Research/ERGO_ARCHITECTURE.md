@@ -121,3 +121,27 @@ every other layer 9.71 GB).
 
 MXFP8 and DSpark (separate repos, see the pins); LoRA (none exist); GGUF (no converter upstream); image input (text only); the BF16 checkpoint at real size (2.2 TB; its layout is read for tiny fixtures only).
 A real-weight CPU or Vulkan run is not planned; the 1M-token context is never allocated (a context limit is enforced at load).
+
+## Verified against the real weights (phase 8)
+
+Read at the pinned revisions (`Amazon-FMR/Ergo` @ `746d7568`, `Amazon-FMR/Ergo-bf16` @ `173c7520`); transformers at `b5345886`.
+
+**Packing** (`tools/ergo-reference/check_packing.py`, HTTP range reads of one expert of layer 1 from both repos, `up_proj` and `down_proj`, experts 0 and 137). The MXFP4 expert is dequantized under each hypothesis and compared with the BF16 expert, and the BF16 expert is requantized (round to nearest E2M1 under the stored scale) and its nibbles counted:
+
+| | low nibble = even column | high nibble first |
+|---|---|---|
+| up_proj nibble match, experts 0 / 137 | 0.9954 / 0.9953 | 0.0943 / 0.0912 |
+| down_proj nibble match, experts 0 / 137 | 0.9989 / 0.9975 | 0.6011 / 0.2857 |
+
+Result: the low nibble holds the even column; a scale byte `s` means `2^(s−127)` (bias 126 gives a relative error above 1); the packed stack is `[E, out, in/2]` with `out`-major rows and the scales are `[E, out, in/32]`; the BF16 repo holds the same matrices in-major (`up_proj` `[E, hidden, moe]`, `down_proj` `[E, moe, hidden]`). This is exactly the convention `Mxfp4LinearReference` reads, so the engine reads Amazon's bytes unchanged. The residual 0.1 to 0.5 % of nibbles are rounding ties between the two repos' quantizers.
+
+**Real layers** (`tools/ergo-reference/layer_stream.py`, `ErgoRealLayerTests`): layers 0 (dense ReLU² FFN, width 32768; shard 2), 1 (sliding-window MoE: 64 heads, 8 KV heads, head_dim 128, 256 experts, top-8; shard 3, 9,711,093,768 bytes) and 3 (the first global NoPE layer; shard 5) loaded from the real MXFP4 checkpoint (SHA-256 of each shard matches the catalog) through the engine, against transformers' own `ErgoAttention`, norms, residual gates, router and shared expert loaded with the same weights and only the routed experts that 5 random positions select dequantized (float32 throughout):
+
+| layer | backend | largest difference | against a largest value of | cosine |
+|---|---|---|---|---|
+| 0 (dense) | CPU (F32) | 5.3e-5 | 50.18 | 1.00000000 |
+| 1 (sliding MoE) | CPU (F32) | 1.5e-5 | 46.67 | 1.00000000 |
+| 1 (sliding MoE) | CUDA, RTX 3060, default GEMMs | 1.1e-2 | 46.67 | 0.99999997 |
+| 3 (global NoPE MoE) | CPU (F32) | 1.5e-5 | 16.74 | 1.00000000 |
+
+This covers the real shapes and values the tiny model cannot (the real BF16 matrices' numbers, the router, 2^32-byte stacks viewed in place) for the three layer kinds. The BF16 matrices are read and widened to float32 for these runs (`WidenToF32`); the engine's unwidened BF16 path on real matrices was not run here, and no activation-rounding mode that mimics a BF16 reference exists. It does not cover the embedding and head (the layer-range loader fills them with NaN stand-ins), a run across several layers, or the other 60 layers (assumed to use the same writer).

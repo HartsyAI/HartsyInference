@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.459
+## alpha.460
 
 - MovieRoll decodes its clip in chunks of latent frames (checked on a 12 GB card at 17 and 33 frames at 480x272, with no spill to system memory; the model's default 81 frames at 864x480 has not been run), and draws its noise, sizes a 17-frame clip's chunks and tokenises an empty prompt as the reference does.
+
+## alpha.459
+
+- Amazon Ergo (1.1T MoE) is wired into the engine and checked against transformers on a tiny checkpoint (CPU, CUDA, Vulkan) and on three real MXFP4 layers, with a byte-weighted layer-split planner and a refusal by name for what does not fit; the full model has not been run yet.
 
 ## alpha.458
 

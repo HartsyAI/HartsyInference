@@ -1,0 +1,8 @@
+{
+ "layer": 0,
+ "tokens": 5,
+ "seed": 7,
+ "transformers": "5.25.0.dev0",
+ "shard": "model-00002-of-00065.safetensors",
+ "selected_experts": []
+}

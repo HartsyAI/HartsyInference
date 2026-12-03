@@ -30,12 +30,15 @@ public sealed class ErgoHfLoader : IDisposable
     private readonly List<Tensor> _owned = [];
     private readonly ErgoLoadOptions _options;
 
-    private ErgoHfLoader(ShardedSafeTensorSet shards, ErgoHfConfig config, ErgoLoadOptions options)
+    private readonly int _firstLayer;
+
+    private ErgoHfLoader(ShardedSafeTensorSet shards, ErgoHfConfig config, ErgoLoadOptions options, int firstLayer = 0, int count = 0)
     {
         _shards = shards;
         _options = options;
+        _firstLayer = firstLayer;
         Config = config;
-        Transformer = ErgoTransformerConfig.From(config);
+        Transformer = count == 0 ? ErgoTransformerConfig.From(config) : ErgoTransformerConfig.ForLayers(config, firstLayer, count);
         Weights = new Dictionary<string, Tensor>(StringComparer.Ordinal);
         PackedExperts = new Dictionary<int, IReadOnlyList<PackedMxfp4Expert>>();
     }
@@ -66,6 +69,45 @@ public sealed class ErgoHfLoader : IDisposable
             ErgoWeightMap.Check(config, shards.Inventory.Select(static kv => new CheckpointTensorInfo(kv.Key, DTypeName(kv.Value.DType), Dims(kv.Value.Shape), kv.Value.ByteLength))).RequireComplete();
             loader.RequireExpertCopyBudget();
             loader.ReadAll();
+        }
+        catch
+        {
+            if (loader is not null) loader.Dispose();
+            else shards.Dispose();
+            throw;
+        }
+        return loader;
+    }
+
+    /// <summary>Opens only the shard files that hold layers <paramref name="firstLayer"/> to <paramref name="firstLayer"/> + <paramref name="count"/> - 1 of a (possibly partly downloaded) checkpoint and
+    /// reads those layers as a <paramref name="count"/>-layer stack: layer <c>firstLayer</c> becomes engine layer 0, with stand-ins for the embedding, final norm and head that are never read: the embedding and head are filled with NaN, so logits taken from such a stack are visibly invalid, and the layers are meant to be driven with <c>ForwardEmbeds(..., applyFinalNorm: false)</c> only.
+    /// For checking real weights a layer at a time against the reference, before the whole checkpoint is on disk.</summary>
+    public static ErgoHfLoader LoadLayers(string directory, int firstLayer, int count, ErgoLoadOptions? options = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        ErgoHfConfig config = ErgoHfConfig.Load(Path.Combine(directory, "config.json"));
+        ArgumentOutOfRangeException.ThrowIfNegative(firstLayer);
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(firstLayer + count, config.NumHiddenLayers);
+        using System.Text.Json.JsonDocument index = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "model.safetensors.index.json")));
+        HashSet<string> files = new(StringComparer.Ordinal);
+        foreach (System.Text.Json.JsonProperty entry in index.RootElement.GetProperty("weight_map").EnumerateObject())
+        {
+            if (!entry.Name.StartsWith("layers.", StringComparison.Ordinal)) continue;
+            int dot = entry.Name.IndexOf('.', 7);
+            if (dot > 0 && int.TryParse(entry.Name.AsSpan(7, dot - 7), out int layer) && layer >= firstLayer && layer < firstLayer + count) files.Add(entry.Value.GetString()!);
+        }
+        string[] paths = [.. files.Select(f => Path.Combine(directory, f))];
+        foreach (string path in paths)
+            if (!File.Exists(path)) throw new HartsyInferenceException($"Layers {firstLayer} to {firstLayer + count - 1} are in {Path.GetFileName(path)}, which is not in '{directory}'.");
+        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenFiles(paths);
+        ErgoHfLoader? loader = null;
+        try
+        {
+            loader = new ErgoHfLoader(shards, config, options ?? new ErgoLoadOptions(), firstLayer, count);
+            loader.RequireExpertCopyBudget();
+            loader.ReadStandIns();
+            for (int layer = firstLayer; layer < firstLayer + count; layer++) loader.ReadLayer(layer);
         }
         catch
         {
@@ -120,9 +162,25 @@ public sealed class ErgoHfLoader : IDisposable
         for (int layer = 0; layer < Config.NumHiddenLayers; layer++) ReadLayer(layer);
     }
 
+    /// <summary>Stand-ins for the tensors a layer-range load does not read: a 4-row NaN embedding and head (never a plausible-looking one) and a unit final norm.</summary>
+    private void ReadStandIns()
+    {
+        int hidden = Config.HiddenSize;
+        Tensor embed = Own(new Tensor(new TensorShape(4, hidden), DType.F32));
+        Tensor head = Own(new Tensor(new TensorShape(4, hidden), DType.F32));
+        Tensor norm = Own(new Tensor(new TensorShape(hidden), DType.F32));
+        embed.AsSpan<float>().Fill(float.NaN);
+        head.AsSpan<float>().Fill(float.NaN);
+        norm.AsSpan<float>().Fill(1f);
+        Weights["model.embed_tokens.weight"] = embed;
+        Weights["lm_head.weight"] = head;
+        Weights["model.norm.weight"] = norm;
+    }
+
     private void ReadLayer(int layer)
     {
-        string n = $"layers.{layer}.", e = $"model.layers.{layer}.";
+        // A layer-range load numbers its engine layers from 0.
+        string n = $"layers.{layer}.", e = $"model.layers.{layer - _firstLayer}.";
         Weights[e + "self_attn.qkv_proj.weight"] = Matrix(n + "attention.wqkv.weight");
         Weights[e + "self_attn.o_proj.weight"] = Matrix(n + "attention.wo.weight");
         Weights[e + "self_attn.q_norm.weight"] = Borrow(n + "attention.q_norm.weight");
@@ -148,7 +206,7 @@ public sealed class ErgoHfLoader : IDisposable
         Weights[m + "shared_expert.up_proj.weight"] = Own(Transposed(Borrow(f + "shared_up_proj"), _options.WidenToF32));
         Weights[m + "shared_expert.down_proj.weight"] = Own(Transposed(Borrow(f + "shared_down_proj"), _options.WidenToF32));
         Weights[m + "shared_expert.norm.weight"] = Borrow(f + "shared_expert_output_norm.scale");
-        if (Config.Quantization == ErgoQuantization.Mxfp4) PackedExperts[layer] = PackedLayerExperts(f);
+        if (Config.Quantization == ErgoQuantization.Mxfp4) PackedExperts[layer - _firstLayer] = PackedLayerExperts(f);
         else BfloatExperts(layer, f, m);
     }
 
