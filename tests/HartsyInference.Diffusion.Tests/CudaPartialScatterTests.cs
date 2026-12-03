@@ -51,6 +51,14 @@ public sealed class CudaPartialScatterTests
         using Tensor a = Filled(part, 1f), b = Filled(part, -7f);
         using Tensor cudaOut = new(whole, DType.F32);
         using Tensor cpuOut = new(whole, DType.F32);
+        // Dirty the device pool first: a 4 MiB buffer is filled with non-zero values and freed, so the scatter's fresh output is likely to reuse it. A dropped zero-fill would leave these
+        // values in the unwritten rows, and the comparison with the CPU below would fail.
+        using (Tensor junkA = Filled(whole, 5f), junkB = Filled(whole, 7f), junk = new(whole, DType.F32))
+        {
+            cuda.Add(junk, junkA, junkB);
+            Assert.Equal(12f, junk.AsReadOnlySpan<float>()[0]);
+        }
+        cuda.Sync();
         try
         {
             NvtxRange.ResetProfile();
@@ -113,5 +121,44 @@ public sealed class CudaPartialScatterTests
         StridedCopies.ScatterAxis(cpu, cpuOut, a, 1, 32);
 
         Assert.True(cpuOut.AsReadOnlySpan<float>().SequenceEqual(cudaOut.AsReadOnlySpan<float>()));
+    }
+
+    [CudaDeviceFact]
+    public void AnOutputADeviceOpAlreadyWroteKeepsItsDataThroughAPartialScatter()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using IBackend cpu = new CpuBackend();
+        TensorShape whole = new(1L, 1024, 8, 32), part = new(1L, 128, 8, 32);
+        using Tensor a = Filled(part, 3f);
+        using Tensor x = Filled(whole, 1f), y = Filled(whole, 2f);
+        using Tensor cudaOut = new(whole, DType.F32);   // never touched on the host, but a device op writes it first: its data lives only on the device
+        using Tensor cpuOut = new(whole, DType.F32);
+        cuda.Add(cudaOut, x, y);
+        cpu.Add(cpuOut, x, y);
+
+        StridedCopies.ScatterAxis(cuda, cudaOut, a, 1, 64);
+        StridedCopies.ScatterAxis(cpu, cpuOut, a, 1, 64);
+
+        Assert.True(cpuOut.AsReadOnlySpan<float>().SequenceEqual(cudaOut.AsReadOnlySpan<float>()));
+        Assert.Equal(3f, cudaOut.AsReadOnlySpan<float>()[0]);   // 1 + 2 outside the scattered rows
+    }
+
+    [CudaDeviceFact]
+    public void AnF16FreshOutputIsZeroOutsideTheScatteredRows()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using IBackend cpu = new CpuBackend();
+        TensorShape whole = new(1L, 512, 8, 32), part = new(1L, 64, 8, 32);
+        using Tensor a = new(part, DType.F16);
+        Span<Half> values = a.AsSpan<Half>();
+        for (int i = 0; i < values.Length; i++) values[i] = (Half)(1 + i % 7);
+        using Tensor cudaOut = new(whole, DType.F16);
+        using Tensor cpuOut = new(whole, DType.F16);
+
+        StridedCopies.ScatterAxis(cuda, cudaOut, a, 1, 32);
+        StridedCopies.ScatterAxis(cpu, cpuOut, a, 1, 32);
+
+        Assert.True(cpuOut.AsReadOnlySpan<Half>().SequenceEqual(cudaOut.AsReadOnlySpan<Half>()));
+        Assert.Equal((Half)0, cudaOut.AsReadOnlySpan<Half>()[0]);
     }
 }
