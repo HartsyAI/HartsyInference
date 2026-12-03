@@ -391,7 +391,7 @@ public sealed class ErgoMoeMathTests
 
         Assert.Equal(2 * Experts, block.EnumerateExpertWeights().Count());
         Assert.Equal(2, block.EnumerateExpertGroups().Count());
-        // router, bias, shared up and down, shared norm, the [E, hidden] scale and its ones vector, one scale row per expert
-        Assert.Equal(1 + 1 + 2 + 1 + 2 + Experts, block.EnumerateDenseWeights().Count());
+        // router, bias, shared up and down, shared norm, the ones vector, one scale row per expert (the [E, hidden] matrix is not listed beside its rows)
+        Assert.Equal(1 + 1 + 2 + 1 + 1 + Experts, block.EnumerateDenseWeights().Count());
     }
 }

@@ -402,7 +402,12 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_latentDown is not null) yield return _latentDown;
         if (_latentNorm is not null) yield return _latentNorm;
         if (_latentUp is not null) yield return _latentUp;
-        if (_postExpertNorm is not null) { yield return _postExpertNorm; yield return _postExpertOnes!; }
+        // The per-expert scale is read through its row views only, so the [E, hidden] matrix is not listed beside them (a preload would hold it twice).
+        if (_postExpertNorm is not null)
+        {
+            if (_expertScaleRows is null) yield return _postExpertNorm;
+            yield return _postExpertOnes!;
+        }
         if (_expertScaleRows is not null) foreach (Tensor row in _expertScaleRows) yield return row;
     }
 
