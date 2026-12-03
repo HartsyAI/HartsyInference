@@ -156,9 +156,9 @@ def run_image(args, path: Path, out: Path, runner) -> None:
     def on_transformer(_module, _args, _kwargs, output):
         sync()
         now = time.perf_counter()
+        tensors[f"velocity_{len(step_times)}"] = output[0].detach().float().cpu().contiguous()  # index = this call's step, before it is counted
         if clock["last"] is not None:
             step_times.append(now - clock["last"])
-        tensors[f"velocity_{len(step_times)}"] = output[0].detach().float().cpu().contiguous()
         clock["last"] = None
 
     def before_transformer(_module, _args, _kwargs):
