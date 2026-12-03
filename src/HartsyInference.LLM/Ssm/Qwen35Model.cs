@@ -216,6 +216,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <summary>Tokens the full-attention KV cache holds now: the capacity the model was built with (8 192 for a GGUF load) until <see cref="ReserveContext"/> raised it for a longer request.</summary>
     public int ContextCapacity => _kvCache.MaxSequenceLength;
 
+    /// <summary>The tokens to reserve for a prompt of <paramref name="promptTokens"/> and a reply limit of <paramref name="maxTokens"/>: both, with the reply counted up to 8 192 tokens, so a
+    /// request that asks for an absurd limit (a million tokens) does not size the cache for it; a reply that outgrows the reservation meets the cache's overflow error as before.</summary>
+    public static int ContextFor(int promptTokens, int maxTokens) => (int)Math.Min(int.MaxValue / 2, (long)promptTokens + Math.Clamp(maxTokens, 0, 8192) + 8);
+
     /// <summary>Sizes the KV cache for a generation of up to <paramref name="tokens"/> tokens. A request that fits the built capacity keeps the F32 cache it always had, so its output
     /// is unchanged; a longer one gets a cache of that many tokens (to a multiple of 1 024) in F16 where the backend can attend over F16 (a 12 GB card holds about 4x the context
     /// of the F32 cache), and the cache returns to the built size on the next short request. <c>vram.textKvF16=true</c> asks for F16 at every length.

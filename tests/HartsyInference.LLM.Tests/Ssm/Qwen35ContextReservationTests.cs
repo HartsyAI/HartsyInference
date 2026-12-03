@@ -35,6 +35,15 @@ public sealed class Qwen35ContextReservationTests
     }
 
     [Fact]
+    public void TheReplyLimitCountsUpTo8192Tokens()
+    {
+        Assert.Equal(100 + 4000 + 8, Qwen35Model.ContextFor(100, 4000));
+        Assert.Equal(100 + 8192 + 8, Qwen35Model.ContextFor(100, 1_000_000));
+        Assert.Equal(100 + 8, Qwen35Model.ContextFor(100, -5));
+        Assert.Equal(int.MaxValue / 2, Qwen35Model.ContextFor(int.MaxValue, int.MaxValue));
+    }
+
+    [Fact]
     public void ARequestThatFitsKeepsTheBuiltCapacity()
     {
         using CpuBackend backend = new();
