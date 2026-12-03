@@ -61,7 +61,11 @@ public sealed class SsmGenerationPipeline
         // Reset carried state, then prefill (whole prompt) and decode (exactly one new token per step) — the
         // model advances its own recurrent state, so each step after the prefill is O(1), not O(context length).
         _model.ResetState();
-        _model.ReserveContext(Qwen35Model.ContextFor(promptIds.Length, request.MaxTokens), _backend);
+        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
+            && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
+            && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value;
+        // The KV cache is sized by the prompt; the eager decode grows it as the reply needs. Graph decode captures fixed device buffers, so it reserves the reply budget up front.
+        _model.ReserveContext(promptIds.Length, useGraph ? request.MaxTokens : 0, _backend);
         int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
         bool stopped = false;
 
@@ -69,9 +73,6 @@ public sealed class SsmGenerationPipeline
         // the transformer pipeline's design. The pre-capture warmup step is a REAL eager device step
         // (capture only records; execution happens at LaunchGraph), so it both primes every buffer
         // into the device caches (no memcpy nodes) and produces the second token.
-        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
-            && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
-            && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value;
         if (useGraph && !stops.Contains(next) && request.MaxTokens > 0)
         {
             ISsmGraphDecodable g = (ISsmGraphDecodable)_model;
