@@ -355,18 +355,27 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         DType act = BranchActivation(backend, singleGroup: true);
         ConstantKvCache[]? textKv = _textKv is { } scope && scope.Activation == act ? scope.Caches : null;
 
+        // A frame's tables sit under the auto-promotion size, so without the preload every block's rotary re-uploads them.
+        backend.PreloadWeights([cos, sin]);
         Tensor cur = hidden;
-        for (int i = 0; i < _blocks.Length; i++)
+        try
         {
-            BeforeBlockForward?.Invoke(i);
-            Tensor next = _blocks[i].Forward(backend, cur, encoderProj, timestepProj, _rope, cos, sin, s,
-                selfAttnKvRewrite: cache.RewriteFor(i, frameIndex), textKv: textKv?[i], branchDType: act);
-            cur.Dispose();
-            cur = next;
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                BeforeBlockForward?.Invoke(i);
+                Tensor next = _blocks[i].Forward(backend, cur, encoderProj, timestepProj, _rope, cos, sin, s,
+                    selfAttnKvRewrite: cache.RewriteFor(i, frameIndex), textKv: textKv?[i], branchDType: act);
+                cur.Dispose();
+                cur = next;
+            }
+        }
+        finally
+        {
+            backend.FreeWeights([cos, sin]);
+            cos.Dispose();
+            sin.Dispose();
         }
         timestepProj.Dispose();
-        cos.Dispose();
-        sin.Dispose();
 
         Tensor projected = WanDitOps.FinalLayer(backend, cur, temb, _finalScaleShift!, _projOutW!, _projOutB, s, dim, _config.Eps, s);
         Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, 1, gh, gw, _config.PatchSize);
