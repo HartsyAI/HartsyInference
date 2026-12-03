@@ -1,5 +1,6 @@
 using System.Globalization;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
@@ -164,7 +165,7 @@ public sealed class FastFramesPipeline : IDisposable
         // A pinned prefix from an earlier clip is still on the device, so the free VRAM read here does not show what the placement
         // will have free. The placement releases or keeps that prefix; the check after it decides, so skip this one.
         // Auto (null) decides the mode in the rollout and checks that mode there; only a forced resident cache is refused at admission.
-        if (!_generatorPin.Resident && OffloadFrameCache == false)
+        if (!_generatorPin.Resident && CacheMode == false)
             CheckKvFitsNow(latentFrames, offload: false);
     }
 
@@ -196,7 +197,7 @@ public sealed class FastFramesPipeline : IDisposable
     /// check after it does; one the placement releases counts as free. A backend that reports no VRAM is not offloaded.</summary>
     private bool ResolveFrameCacheOffload(int latentFrames)
     {
-        if (OffloadFrameCache is bool forced)
+        if (CacheMode is bool forced)
             return forced;
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
         if (totalBytes <= 0)
@@ -290,7 +291,7 @@ public sealed class FastFramesPipeline : IDisposable
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
         (long allowance, long unprimed) = PlacedTerms(placed);
         CheckPlacedFits(_config.Name, KvNeedFor(latentFrames, offload), allowance, unprimed, latentFrames,
-            cacheForcedResident: OffloadFrameCache == false, freeBytes, totalBytes);
+            cacheForcedResident: CacheMode == false, freeBytes, totalBytes);
     }
 
     /// <summary>Whether <see cref="CheckPlacedFitsNow"/> would pass now, without throwing.</summary>
@@ -305,7 +306,7 @@ public sealed class FastFramesPipeline : IDisposable
     /// placement sized the prefix from free memory in the automatic cache mode; none otherwise.</summary>
     private (long Allowance, long Unprimed) PlacedTerms(BlockStreamingScope placed)
     {
-        bool placementTerms = placed.PrefixSized && OffloadFrameCache is null && StreamingHeadroomOverride is null;
+        bool placementTerms = placed.PrefixSized && CacheMode is null && StreamingHeadroomOverride is null;
         return placementTerms
             ? (DefaultStreamingHeadroomBytes,
                 UnprimedWindowBytes(placed.StreamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer)))
@@ -401,7 +402,7 @@ public sealed class FastFramesPipeline : IDisposable
             // The automatic choice reads free VRAM before the placement uploads its prefix, so a resident cache that passed it can still miss the
             // check after the placement by what the placement and its uploads took beyond their terms. That clip runs with the cache offloaded,
             // placed again from scratch, as it would have been had the choice seen it, rather than being refused.
-            if (!offload && OffloadFrameCache is null && !PlacedFitsNow(latentFrames, offload: false, placed))
+            if (!offload && CacheMode is null && !PlacedFitsNow(latentFrames, offload: false, placed))
             {
                 Logs.Info($"[VRAM] {_config.Name}/denoise: the resident frame cache ({ByteFormat.Mb(kvNeed)}) does not fit beside the placed generator; "
                     + "placing the generator again with the frame cache offloaded.");
@@ -586,6 +587,9 @@ public sealed class FastFramesPipeline : IDisposable
     /// (each written slot leaves the device; a block's join stages back what it reads), true always offloads, false keeps it resident and refuses
     /// a clip that does not fit. The output is the same in every mode.</summary>
     public bool? OffloadFrameCache { get; set; }
+
+    /// <summary>The cache mode a clip runs in: <see cref="OffloadFrameCache"/> when set, else <c>vram.frameCacheOffload</c>, else auto (null).</summary>
+    private bool? CacheMode => OffloadFrameCache ?? EngineKnobs.FrameCacheOffload.Value;
 
     /// <summary>Blocks the last clip streamed (the generator's block count when every block streams). Zero before the first clip.</summary>
     public int LastStreamedBlocks { get; private set; }
