@@ -15,7 +15,7 @@ internal abstract class Expr
 
 /// <summary>Dynamic-typed value helpers (string / bool / long / double / null / list / dict).</summary>
 /// <summary>How <see cref="Values.ToJson(object?, JsonStyle)"/> writes JSON: the options of Python's <c>json.dumps</c> that chat templates pass to <c>tojson</c>.</summary>
-internal sealed record JsonStyle(bool EnsureAscii, string ItemSeparator, string KeySeparator, bool SortKeys)
+internal sealed record JsonStyle(bool EnsureAscii, string ItemSeparator, string KeySeparator, bool SortKeys, int? Indent = null)
 {
     /// <summary>What <c>tojson</c> does with no arguments in transformers: non-ASCII kept, Python's default separators, keys in insertion order.</summary>
     public static JsonStyle Default { get; } = new(false, ", ", ": ", false);
@@ -40,7 +40,7 @@ internal static class Values
         bool b => b ? "True" : "False",
         string s => s,
         long l => l.ToString(CultureInfo.InvariantCulture),
-        double d => d.ToString(CultureInfo.InvariantCulture),
+        double d => PyFloat(d),
         _ => v.ToString() ?? string.Empty,
     };
 
@@ -96,13 +96,48 @@ internal static class Values
             case JsonValueKind.False:
                 return false;
             case JsonValueKind.Number:
-                return element.TryGetInt64(out long whole) ? whole : element.GetDouble();
+                return element.TryGetInt64(out long whole) ? (object)whole : element.GetDouble();
             default:
                 return null;
         }
     }
 
-    private static void WriteJson(StringBuilder sb, object? v, JsonStyle style)
+    /// <summary>Python's <c>repr(float)</c>: the shortest digits that round-trip, <c>1.0</c> for a whole number, an exponent only below 1e-4 or from 1e16 (<c>1e-05</c>, <c>1e+16</c>), <c>nan</c> and <c>inf</c>.</summary>
+    internal static string PyFloat(double d)
+    {
+        if (double.IsNaN(d)) return "nan";
+        if (double.IsInfinity(d)) return d > 0 ? "inf" : "-inf";
+        if (d == 0) return double.IsNegative(d) ? "-0.0" : "0.0";
+        string r = Math.Abs(d).ToString("R", CultureInfo.InvariantCulture);
+        int e = r.IndexOf('E');
+        int exponent = e < 0 ? 0 : int.Parse(r[(e + 1)..], CultureInfo.InvariantCulture);
+        string mantissa = e < 0 ? r : r[..e];
+        int dot = mantissa.IndexOf('.');
+        string whole = dot < 0 ? mantissa : mantissa[..dot], fraction = dot < 0 ? "" : mantissa[(dot + 1)..];
+        string digits = whole + fraction;
+        int point = whole.Length + exponent;
+        int lead = 0;
+        while (lead < digits.Length - 1 && digits[lead] == '0') lead++;
+        digits = digits[lead..];
+        point -= lead;
+        digits = digits.TrimEnd('0');
+        if (digits.Length == 0) digits = "0";
+        int scientific = point - 1;
+        string text;
+        if (scientific >= -4 && scientific < 16)
+        {
+            text = point <= 0 ? "0." + new string('0', -point) + digits
+                : digits.Length <= point ? digits + new string('0', point - digits.Length) + ".0"
+                : digits[..point] + "." + digits[point..];
+        }
+        else
+        {
+            text = digits[..1] + (digits.Length > 1 ? "." + digits[1..] : "") + "e" + (scientific < 0 ? "-" : "+") + Math.Abs(scientific).ToString("00", CultureInfo.InvariantCulture);
+        }
+        return d < 0 ? "-" + text : text;
+    }
+
+    private static void WriteJson(StringBuilder sb, object? v, JsonStyle style, int level = 0)
     {
         switch (v)
         {
@@ -110,9 +145,12 @@ internal static class Values
             case bool b: sb.Append(b ? "true" : "false"); break;
             case long l: sb.Append(l.ToString(CultureInfo.InvariantCulture)); break;
             case int i: sb.Append(i.ToString(CultureInfo.InvariantCulture)); break;
-            case double d: sb.Append(d.ToString("R", CultureInfo.InvariantCulture)); break;
+            case double d:
+                sb.Append(double.IsNaN(d) ? "NaN" : double.IsInfinity(d) ? (d > 0 ? "Infinity" : "-Infinity") : PyFloat(d));
+                break;
             case string s: WriteJsonString(sb, s, style.EnsureAscii); break;
             case Dictionary<string, object?> dict:
+                if (dict.Count == 0) { sb.Append("{}"); break; }
                 sb.Append('{');
                 bool firstK = true;
                 IEnumerable<KeyValuePair<string, object?>> entries = style.SortKeys ? dict.OrderBy(static kv => kv.Key, StringComparer.Ordinal) : dict;
@@ -120,24 +158,36 @@ internal static class Values
                 {
                     if (!firstK) sb.Append(style.ItemSeparator);
                     firstK = false;
+                    NewLine(sb, style, level + 1);
                     WriteJsonString(sb, kv.Key, style.EnsureAscii);
                     sb.Append(style.KeySeparator);
-                    WriteJson(sb, kv.Value, style);
+                    WriteJson(sb, kv.Value, style, level + 1);
                 }
+                NewLine(sb, style, level);
                 sb.Append('}');
                 break;
             default:
+                List<object?> items = AsList(v);
+                if (items.Count == 0) { sb.Append("[]"); break; }
                 sb.Append('[');
                 bool firstE = true;
-                foreach (object? e in AsList(v))
+                foreach (object? e in items)
                 {
                     if (!firstE) sb.Append(style.ItemSeparator);
                     firstE = false;
-                    WriteJson(sb, e, style);
+                    NewLine(sb, style, level + 1);
+                    WriteJson(sb, e, style, level + 1);
                 }
+                NewLine(sb, style, level);
                 sb.Append(']');
                 break;
         }
+    }
+
+    /// <summary>With an indent, a line break and the indent for <paramref name="level"/>; without one, nothing.</summary>
+    private static void NewLine(StringBuilder sb, JsonStyle style, int level)
+    {
+        if (style.Indent is { } width) sb.Append('\n').Append(' ', width * level);
     }
 
     private static void WriteJsonString(StringBuilder sb, string s, bool ensureAscii)
@@ -154,8 +204,8 @@ internal static class Values
                 case '\b': sb.Append("\\b"); break;
                 case '\f': sb.Append("\\f"); break;
                 default:
-                    // Python's json.dumps writes every control character and, with ensure_ascii, every non-ASCII one as \uXXXX (DEL stays).
-                    if (c < 0x20 || (ensureAscii && c > 0x7F)) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                    // Python's json.dumps writes every control character and, with ensure_ascii, every non-ASCII one as \uXXXX (DEL only with ensure_ascii).
+                    if (c < 0x20 || (ensureAscii && c >= 0x7F)) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
                     else sb.Append(c);
                     break;
             }
@@ -416,7 +466,7 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
         return (positional, named);
     }
 
-    /// <summary>The options of transformers' <c>tojson</c> override (<c>ensure_ascii</c>, <c>indent</c>, <c>separators</c>, <c>sort_keys</c>, in that positional order). An indent is refused, not ignored.</summary>
+    /// <summary>The options of transformers' <c>tojson</c> override (<c>ensure_ascii</c>, <c>indent</c>, <c>separators</c>, <c>sort_keys</c>, in that positional order).</summary>
     private JsonStyle ReadJsonStyle(JinjaEngine.Scope scope)
     {
         (List<object?> positional, Dictionary<string, object?> named) = Evaluate(scope);
@@ -434,7 +484,9 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
                 case "ensure_ascii": style = style with { EnsureAscii = Values.Truthy(option.Value) }; break;
                 case "sort_keys": style = style with { SortKeys = Values.Truthy(option.Value) }; break;
                 case "indent":
-                    if (option.Value is not null) throw new NotSupportedException("Jinja 'tojson' with an indent is not implemented.");
+                    if (option.Value is null) break;
+                    if (!Values.IsNum(option.Value) || Values.ToD(option.Value) < 0) throw new FormatException("Jinja 'tojson' indent must be a non-negative number.");
+                    style = style with { Indent = (int)Values.ToD(option.Value) };
                     break;
                 case "separators":
                     if (option.Value is null) break;
@@ -444,6 +496,8 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
                 default: throw new NotSupportedException($"Jinja 'tojson' argument '{option.Key}'");
             }
         }
+        // json.dumps with an indent and no separators drops the space after the item comma.
+        if (style.Indent is not null && !named.ContainsKey("separators")) style = style with { ItemSeparator = "," };
         return style;
     }
 

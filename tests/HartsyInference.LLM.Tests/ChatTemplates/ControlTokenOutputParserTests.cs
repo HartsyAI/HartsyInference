@@ -177,4 +177,15 @@ public sealed class ControlTokenOutputParserTests
         Assert.Throws<InvalidOperationException>(() => new ControlTokenOutputParser(plain, odd, OutputParserState.Content));
         Assert.False(ControlTokenOutputParser.Handles(null, plain));
     }
+
+    [Fact]
+    public void ObjectArguments_AreKeptAsCompactJson_WhateverWhitespaceTheModelWrote()
+    {
+        SentencePieceBpeTokenizer t = Tokenizer();
+        string body = "{\"name\":\"f\",\"arguments\": {\"a\": 1, \"b\": \"\u00e9\"}}";
+
+        (_, ParsedAssistant result) = Run(OutputParserState.Content, [Id(t, "<ctrl3>")], Text(t, body), [Id(t, "<ctrl4>")], [Id(t, "<ctrl100>")]);
+
+        Assert.Equal("{\"a\":1,\"b\":\"\u00e9\"}", Assert.Single(result.ToolCalls).ArgumentsJson);
+    }
 }

@@ -10,6 +10,9 @@ namespace HartsyInference.LLM.OutputParsing;
 /// stop token ends the turn. Text outside the markers goes through <see cref="IncrementalDetokenizer"/>, so streamed deltas equal a one-shot decode.</summary>
 public sealed class ControlTokenOutputParser : IOutputParser
 {
+    // The arguments are API JSON, not HTML: non-ASCII text and quotes stay readable.
+    private static readonly JsonSerializerOptions CompactJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
     private readonly IncrementalDetokenizer _detok;
     private readonly int _reasoningOpen, _reasoningClose, _toolOpen, _toolClose;
     private readonly HashSet<int> _stops;
@@ -131,7 +134,7 @@ public sealed class ControlTokenOutputParser : IOutputParser
             }
             name = toolName;
             arguments = !root.TryGetProperty("arguments", out JsonElement args) || args.ValueKind == JsonValueKind.Null ? "{}"
-                : args.ValueKind == JsonValueKind.String ? args.GetString()! : args.GetRawText();
+                : args.ValueKind == JsonValueKind.String ? args.GetString()! : JsonSerializer.Serialize(args, CompactJson);
         }
         catch (JsonException)
         {

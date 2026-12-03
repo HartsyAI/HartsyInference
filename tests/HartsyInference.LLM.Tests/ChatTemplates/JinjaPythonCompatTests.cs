@@ -9,6 +9,9 @@ public sealed class JinjaPythonCompatTests
     {
         ["items"] = Values.ParseJson("""[{"id":"a","role":"user","n":1},{"id":"B","role":"system","n":2},{"role":"tool","n":3},{"id":"b","role":"user","n":4}]"""),
         ["d"] = Values.ParseJson("""{"x":1,"y":[1,2],"z":"café"}"""),
+        ["fl"] = Values.ParseJson("[1.0,0.1,0.00001,1e16,123456789.125,1.5e-7,100.0,2.5,-3.0e20,1e15,0.0001]"),
+        ["one"] = Values.ParseJson("1.0"),
+        ["nested"] = Values.ParseJson("""{"a":[1,2,{"b":null}],"c":{},"d":[],"e":"x"}"""),
     };
 
     private static string Render(string template) => new JinjaEngine(template, hfWhitespace: true).Render(Context());
@@ -47,13 +50,16 @@ public sealed class JinjaPythonCompatTests
     [InlineData("{{ 'tab\\tq\"\\\\ \u0008\u000c\u001f\u007f' | tojson }}", "\"tab\\tq\\\"\\\\ \\b\\f\\u001f\u007f\"")]
     public void ToJsonOptions(string template, string expected) => Assert.Equal(expected, Render(template));
 
-    [Fact]
-    public void ToJsonWithAnIndent_IsRefusedByName()
-    {
-        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => Render("{{ d | tojson(indent=2) }}"));
-
-        Assert.Contains("indent", ex.Message, StringComparison.Ordinal);
-    }
+    [Theory]
+    [InlineData("{{ fl | tojson }}", "[1.0, 0.1, 1e-05, 1e+16, 123456789.125, 1.5e-07, 100.0, 2.5, -3e+20, 1000000000000000.0, 0.0001]")]
+    [InlineData("{{ one }}", "1.0")]
+    [InlineData("{{ fl | map('string') | join(' ') }}", "1.0 0.1 1e-05 1e+16 123456789.125 1.5e-07 100.0 2.5 -3e+20 1000000000000000.0 0.0001")]
+    [InlineData("{{ nested | tojson(indent=2) }}", "{\n  \"a\": [\n    1,\n    2,\n    {\n      \"b\": null\n    }\n  ],\n  \"c\": {},\n  \"d\": [],\n  \"e\": \"x\"\n}")]
+    [InlineData("{{ nested | tojson(indent=2, separators=(',',':')) }}", "{\n  \"a\":[\n    1,\n    2,\n    {\n      \"b\":null\n    }\n  ],\n  \"c\":{},\n  \"d\":[],\n  \"e\":\"x\"\n}")]
+    [InlineData("{{ nested | tojson(indent=0) }}", "{\n\"a\": [\n1,\n2,\n{\n\"b\": null\n}\n],\n\"c\": {},\n\"d\": [],\n\"e\": \"x\"\n}")]
+    [InlineData("{{ 'a\u007fb' | tojson(ensure_ascii=true) }}", "\"a\\u007fb\"")]
+    [InlineData("{{ 'a\u007fb' | tojson }}", "\"a\u007fb\"")]
+    public void IndentFloatsAndDelMatchPython(string template, string expected) => Assert.Equal(expected, Render(template));
 
     [Fact]
     public void UnknownToJsonArgumentsAndSelectTests_AreRefusedByName()
