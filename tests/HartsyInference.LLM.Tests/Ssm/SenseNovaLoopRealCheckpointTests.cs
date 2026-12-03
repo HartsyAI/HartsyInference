@@ -143,6 +143,7 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
     }
 
     [Trait("Category", "GpuIntegration")]
+    [Trait("Category", "Integration")]
     [RealWeightsCudaFact(GgufVariable, ReferenceVariable)]
     public void Gguf_OnCuda_AgreesWithTheLayerwiseTorchReference()
     {
@@ -152,7 +153,7 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
         // Provisional bounds by quantization (see the remarks): the mean KL stays near what was measured.
         string file = Path.GetFileName(Environment.GetEnvironmentVariable(GgufVariable)!);
         double bound = file.Contains("Q8_0", StringComparison.OrdinalIgnoreCase) ? 3e-3 : file.Contains("Q4_K_M", StringComparison.OrdinalIgnoreCase) ? 0.15 : 0.5;
-        RunAndCompare(model, cuda, bf16, f32, bound, file);
+        RunAndCompare(model, cuda, bf16, f32, bound, file, stepDecode: true);
     }
 
     /// <summary>The release's own BF16 shards (<c>SENSENOVA_LOOP_HF_DIR</c>, a folder holding <c>config.json</c> and the safetensors) through
@@ -160,23 +161,25 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
     /// BF16 (19.3 GB), so this needs a 24 GB card. The bound is provisional: the reference's own BF16 rounding measured KL 6.0e-4 from F32, and the device's TF32
     /// GEMMs add to it.</summary>
     [Trait("Category", "GpuIntegration")]
+    [Trait("Category", "Integration")]
     [RealWeightsCudaFact("SENSENOVA_LOOP_HF_DIR", ReferenceVariable)]
     public void HuggingFaceBf16_OnCuda_AgreesWithTheLayerwiseTorchReference()
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        CompareHuggingFace(cuda, 5e-3, "HF BF16 shards on CUDA");
+        CompareHuggingFace(cuda, 5e-3, "HF BF16 shards on CUDA", stepDecode: true, gateAgainstF32: false);
     }
 
     /// <summary>The same Hugging Face route on the CPU backend, which needs no card: the BF16 weights are memory-mapped and read through, so it needs the
     /// page cache (up to 19.3 GB) rather than a device. Slow (every weight is widened per use). Bound provisional as above, without TF32.</summary>
+    [Trait("Category", "Integration")]
     [RealWeightsCudaFact(false, "SENSENOVA_LOOP_HF_DIR", ReferenceVariable)]
     public void HuggingFaceBf16_OnCpu_AgreesWithTheLayerwiseTorchReference()
     {
         using HartsyInference.Core.Backends.Cpu.CpuBackend cpu = new();
-        CompareHuggingFace(cpu, 3e-3, "HF BF16 shards on CPU");
+        CompareHuggingFace(cpu, 3e-3, "HF BF16 shards on CPU", stepDecode: false, gateAgainstF32: true);
     }
 
-    private void CompareHuggingFace(IBackend backend, double meanKlBound, string label)
+    private void CompareHuggingFace(IBackend backend, double meanKlBound, string label, bool stepDecode, bool gateAgainstF32)
     {
         (Reference bf16, Reference? f32) = ReadReferences();
         string dir = Environment.GetEnvironmentVariable("SENSENOVA_LOOP_HF_DIR")!;
@@ -194,7 +197,7 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
                     weights[name] = loader.GetTensor(name);
             }
             using Qwen35Model model = Qwen35Model.FromHuggingFace(weights, Qwen35HfConfig.FromJson(json), bf16.Ids.Length + 64, loop: SenseNovaLoopConfig.FromJson(json));
-            RunAndCompare(model, backend, bf16, f32, meanKlBound, label);
+            RunAndCompare(model, backend, bf16, f32, meanKlBound, label, stepDecode, gateAgainstF32 ? 1e-4 : null);
         }
         finally
         {
@@ -202,7 +205,7 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
         }
     }
 
-    private void RunAndCompare(Qwen35Model model, IBackend cuda, Reference bf16, Reference? f32, double meanKlBound, string label)
+    private void RunAndCompare(Qwen35Model model, IBackend cuda, Reference bf16, Reference? f32, double meanKlBound, string label, bool stepDecode = false, double? slotBoundAgainstF32 = null)
     {
         int seq = bf16.Ids.Length, vocab = bf16.Vocab;
         Assert.NotNull(model.LoopPlan);
@@ -238,9 +241,39 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
         }
         output.WriteLine("per-slot relRMS (slot:value) " + string.Join(" ", profile));
         results.Add(new Dictionary<string, object> { ["against"] = "per-slot relRMS", ["slots"] = profile });
+        double worstSlot = 0;
+        foreach ((int slot, float[] want) in slotRef.Slots)
+            if (taps.TryGetValue(slot, out float[]? got) && got.Length == want.Length) worstSlot = Math.Max(worstSlot, RelRms(want, got));
+        output.WriteLine($"worst per-slot relRMS {worstSlot:G3}");
+        model.SlotTap = null;
+        if (stepDecode)
+        {
+            // The decode path on the real weights: prefill the first part of the prompt, then feed the rest one token at a time (per-slot KV and recurrent state,
+            // the one-token device steps), and compare each stepped row with the reference's logits for that position and with this model's own prefill row.
+            int split = Math.Max(1, seq - 24);
+            model.ResetState();
+            using (Tensor head = new(new TensorShape(1, split, model.DModel), DType.F32))
+            {
+                model.EmbedLookup(head, bf16.Ids[..split]);
+                using Tensor discarded = model.ForwardEmbedsHidden(cuda, head, split);
+            }
+            int rows = seq - split;
+            float[] stepped = new float[rows * vocab];
+            for (int i = split; i < seq; i++) model.ForwardLastLogits(cuda, [bf16.Ids[i]]).CopyTo(stepped, (i - split) * vocab);
+            float[] prefillRows = gotLogits.AsSpan(split * vocab, rows * vocab).ToArray();
+            Reference stepRef = f32 ?? bf16;
+            Dictionary<string, object> stepResult = Compare($"{label}: {rows} decode steps against the {(f32 is null ? "bf16" : "f32")} reference", stepRef.Hidden.AsSpan(split * model.DModel, rows * model.DModel).ToArray(), stepRef.Logits.AsSpan(split * vocab, rows * vocab).ToArray(),
+                new float[rows * model.DModel], stepped, rows, vocab, output);
+            stepResult.Remove("hiddenRelRms");   // decode steps carry no hidden-state reference
+            stepResult["steppedVsOwnPrefillLogitsRelRms"] = RelRms(prefillRows, stepped);
+            output.WriteLine($"stepped rows against this model's own prefill rows: logits relRMS {stepResult["steppedVsOwnPrefillLogitsRelRms"]}");
+            results.Add(stepResult);
+            Assert.True((double)stepResult["meanKl"] < meanKlBound, $"decode steps: mean KL {stepResult["meanKl"]}, bound {meanKlBound}");
+        }
         string? result = Environment.GetEnvironmentVariable(ResultVariable);
         if (!string.IsNullOrWhiteSpace(result)) File.WriteAllText(result, JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
 
+        if (slotBoundAgainstF32 is double slotBound && f32 is not null) Assert.True(worstSlot < slotBound, $"worst per-slot relRMS against the F32 reference {worstSlot}, bound {slotBound}");
         Assert.Equal(Argmax(bf16.Logits.AsSpan((seq - 1) * vocab, vocab)), Argmax(gotLogits.AsSpan((seq - 1) * vocab, vocab)));
         Assert.True((double)results[0]["meanKl"] < meanKlBound, $"mean KL against the BF16 reference {results[0]["meanKl"]}, bound {meanKlBound} for {label}");
     }
