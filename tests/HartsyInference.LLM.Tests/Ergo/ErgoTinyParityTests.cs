@@ -159,7 +159,20 @@ public sealed class ErgoTinyParityTests(ITestOutputHelper output)
         Assert.Contains("budget", ex.Message, StringComparison.Ordinal);
     }
 
-    // Negative controls: each wrong convention must move the result far past the bounds above, or the parity numbers would not be evidence.
+    [Fact]
+    public void TheCopyBudget_CountsEveryMoeLayerTogether()
+    {
+        // One layer's per-expert copies are 8 x 64 x 96 x 2 x 2 bytes = 196608; seven MoE layers need 1376256. A budget that holds one layer but not seven must refuse.
+        HartsyInference.Core.Exceptions.HartsyInferenceException ex = Assert.Throws<HartsyInference.Core.Exceptions.HartsyInferenceException>(
+            () => ErgoHfLoader.Load(Dir("bf16"), new ErgoLoadOptions { MaxExpertCopyBytes = 300_000 }));
+
+        Assert.Contains("7 MoE layers", ex.Message, StringComparison.Ordinal);
+    }
+
+    // The MXFP4 parity above proves the engine reads the nibble order and scale layout make_tiny.py writes (low nibble = even column, E8M0 bias 127, scales [E, out, in/32]); that those are the
+    // bytes Amazon's repo holds is checked against the real BF16 repo in phase 8, not here.
+
+    // Negative controls: each wrong convention must move the result far past the bounds above (measured 7.7e-2 to 4.3e0 against a bound of 5e-5), or the parity numbers would not be evidence.
     private float PrefillLogitDifference(Engine engine)
     {
         int[] tokens = Tokens();
@@ -177,7 +190,15 @@ public sealed class ErgoTinyParityTests(ITestOutputHelper output)
     [InlineData("no expert output norm")]
     [InlineData("ReLU instead of ReLU squared")]
     [InlineData("gate floor 1e-3")]
-    public void AWrongConvention_IsFarOutsideTheParityBounds(string control)
+    public void AWrongConvention_IsFarOutsideTheParityBounds(string control) => AssertControl("bf16", control);
+
+    [Theory]
+    [InlineData("window 7")]
+    [InlineData("rope on global layers")]
+    [InlineData("no expert output norm")]
+    public void AWrongConvention_IsFarOutsideTheParityBounds_OnThePackedExpertsToo(string control) => AssertControl("mxfp4", control);
+
+    private void AssertControl(string layout, string control)
     {
         Func<TransformerConfig, TransformerConfig>? alter = control switch
         {
@@ -189,7 +210,7 @@ public sealed class ErgoTinyParityTests(ITestOutputHelper output)
             "ReLU instead of ReLU squared" => static c => c with { Activation = ActivationKind.Relu, Moe = c.Moe! with { Activation = ActivationKind.Relu } },
             _ => null,
         };
-        using Engine engine = new("bf16", alter: alter, gateFloor: control == "gate floor 1e-3" ? 1e-3f : 0f);
+        using Engine engine = new(layout, alter: alter, gateFloor: control == "gate floor 1e-3" ? 1e-3f : 0f);
 
         float worst = PrefillLogitDifference(engine);
 
