@@ -68,8 +68,40 @@ def load_transformer(args):
     return transformer, time.perf_counter() - t0
 
 
+SCHEDULER_CONFIG = {  # ml-resources/Fibo-2.0-edit-turbo @ fce030b scheduler/scheduler_config.json (the original repo is gated)
+    "base_image_seq_len": 256, "base_shift": 0.5, "invert_sigmas": False, "max_image_seq_len": 4096, "max_shift": 1.15,
+    "num_train_timesteps": 1000, "shift": 3.0, "shift_terminal": None, "stochastic_sampling": False, "time_shift_type": "exponential",
+    "use_beta_sigmas": False, "use_dynamic_shifting": True, "use_exponential_sigmas": False, "use_karras_sigmas": False}
+FIBO_IMAGE_SIZE = {"longest_edge": 1605632, "shortest_edge": 3136}  # processor_config.json of the same mirror
+
+
+def local_components(args, with_encoder: bool) -> dict:
+    """Scheduler, VAE and (when asked) Qwen3-VL encoder and processor built from local single files and small ungated configs, no gated repo:
+    the VAE from --vae-dir (a diffusers-layout folder: black-forest-labs/FLUX.2-klein-4B's ungated vae/, whose 250 float tensors equal the Comfy flux2-vae.safetensors
+    rounded to bf16, checked), the encoder from --encoder-file (HF key names) with the config of
+    --encoder-config-repo, the processor from that repo with Fibo's image size limits."""
+    from diffusers import AutoencoderKLFlux2, FlowMatchEulerDiscreteScheduler
+    from safetensors.torch import load_file
+    parts = {"scheduler": FlowMatchEulerDiscreteScheduler(**SCHEDULER_CONFIG)}
+    parts["vae"] = AutoencoderKLFlux2.from_pretrained(str(args.vae_dir), torch_dtype=torch.bfloat16)
+    if with_encoder:
+        from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
+        config = AutoConfig.from_pretrained(args.encoder_config_repo)
+        encoder = Qwen3VLForConditionalGeneration._from_config(config, torch_dtype=torch.bfloat16)
+        result = encoder.load_state_dict(load_file(str(args.encoder_file)), strict=False)
+        print("encoder load: missing", result.missing_keys[:6], "unexpected", result.unexpected_keys[:6], flush=True)
+        encoder.tie_weights()
+        parts["text_encoder"] = encoder.eval()
+        parts["processor"] = AutoProcessor.from_pretrained(args.encoder_config_repo, size=FIBO_IMAGE_SIZE)
+    else:
+        parts.update(text_encoder=None, processor=None)
+    return parts
+
+
 def load_pipeline(args, transformer, with_encoder: bool):
     from diffusers import BriaFibo2Pipeline
+    if args.encoder_file:
+        return BriaFibo2Pipeline(transformer=transformer, **local_components(args, with_encoder))
     parts = {"transformer": transformer}
     if not with_encoder:
         parts.update(text_encoder=None, processor=None)
@@ -215,6 +247,9 @@ def main() -> None:
     parser.add_argument("--transformer-repo", default="briaai/RMBG-3.0")
     parser.add_argument("--transformer-dir", help="a local diffusers-layout transformer folder instead of the repo")
     parser.add_argument("--pipeline-repo", default="briaai/Fibo-2.0-edit-turbo")
+    parser.add_argument("--encoder-file", type=Path, help="local Qwen3-VL-4B bf16 safetensors (HF key names): builds the pipeline from local files, no gated repo")
+    parser.add_argument("--vae-dir", type=Path, help="diffusers-layout FLUX.2 VAE folder (config.json + diffusion_pytorch_model.safetensors); needed with --encoder-file")
+    parser.add_argument("--encoder-config-repo", default="Qwen/Qwen3-VL-4B-Instruct", help="ungated repo for the encoder config and the processor")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if not torch.cuda.is_available():
