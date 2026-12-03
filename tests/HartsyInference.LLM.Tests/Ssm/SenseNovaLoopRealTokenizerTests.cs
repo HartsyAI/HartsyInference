@@ -14,6 +14,7 @@ namespace HartsyInference.LLM.Tests.Ssm;
 /// checkpoint's own chat template, thinking off) against the engine as the service builds it: the chat template and tokenizer read from the GGUF's own
 /// metadata (<see cref="GgufLanguageModel.BuildTemplate"/>, <see cref="GgufLanguageModel.BuildTokenizer"/>) must encode the same message to the same ids.
 /// Metadata only, no GPU. Variables: <c>SENSENOVA_LOOP_GGUF</c> and <c>SENSENOVA_LOOP_REFERENCE</c> (<c>reference_bf16.safetensors</c>, with its json beside it).</summary>
+[Trait("Category", "Integration")]
 public sealed unsafe class SenseNovaLoopRealTokenizerTests(ITestOutputHelper output)
 {
     [RealWeightsFact("SENSENOVA_LOOP_GGUF", "SENSENOVA_LOOP_REFERENCE")]

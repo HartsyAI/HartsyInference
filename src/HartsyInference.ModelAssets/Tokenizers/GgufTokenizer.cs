@@ -106,10 +106,17 @@ public sealed class GgufTokenizer : ILlmTokenizer
     /// <inheritdoc/>
     public IReadOnlyList<string> SpecialLiterals => _specialLiterals;
 
+    /// <summary>NFC-composes <paramref name="text"/>; text that is not valid Unicode (a lone surrogate) is left as it is, where <see cref="string.Normalize()"/> would throw.</summary>
+    private static string ComposeNfc(string text)
+    {
+        try { return text.Normalize(System.Text.NormalizationForm.FormC); }
+        catch (ArgumentException) { return text; }
+    }
+
     public int[] EncodeOrdinary(string text)
     {
         if (text.Length == 0) return [];
-        if (_normalizeNfc) text = text.Normalize(System.Text.NormalizationForm.FormC);
+        if (_normalizeNfc) text = ComposeNfc(text);
         List<int> ids = [];
         if (_pipeline is not null)
         {

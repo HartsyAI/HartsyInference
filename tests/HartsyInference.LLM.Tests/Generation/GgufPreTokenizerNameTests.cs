@@ -27,6 +27,15 @@ public sealed class GgufPreTokenizerNameTests
     }
 
     [Fact]
+    public void Nfc_LeavesTextThatIsNotValidUnicodeAlone()
+    {
+        GgufTokenizer tokenizer = new(["a", "b", "ab"], ["a b"], null, null, null, preTokenizerRegex: GgufTokenizer.Qwen35PreTokenRegex, normalizeNfc: true);
+        string loneSurrogate = new((char)0xD83D, 1);   // invalid UTF-16 on its own: string.Normalize throws on it, encoding must not
+        Assert.Throws<ArgumentException>(() => loneSurrogate.Normalize(System.Text.NormalizationForm.FormC));
+        _ = tokenizer.EncodeOrdinary("ab" + loneSurrogate);
+    }
+
+    [Fact]
     public void Qwen35Regex_KeepsCombiningMarksWithTheirWord_WhereQwen2DoesNot()
     {
         const string hindi = "हिन्दी";   // Devanagari letters and vowel signs

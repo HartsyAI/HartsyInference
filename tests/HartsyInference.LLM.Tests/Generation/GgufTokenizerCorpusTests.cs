@@ -10,6 +10,7 @@ namespace HartsyInference.LLM.Tests.Generation;
 /// <c>tokenizers</c> library gives a mixed corpus (<c>tools/sensenova_loop/tokenizer_corpus.py</c>: paragraph breaks, digits, code, CRLF, CJK, emoji,
 /// combining marks, Indic and Thai text, chat-template and tool-call markup). Two reference files: the Qwen3.5 base tokenizer (<c>Qwen/Qwen3.5-0.8B</c>) and
 /// the SenseNova-Loop-9B release's own <c>tokenizer.json</c>, whose split regex lacks the <c>\p{M}</c> the base and llama.cpp's <c>qwen35</c> have.</summary>
+[Trait("Category", "Integration")]
 public sealed class GgufTokenizerCorpusTests(ITestOutputHelper output)
 {
     private const string GgufVariable = "SENSENOVA_LOOP_GGUF";
@@ -43,6 +44,11 @@ public sealed class GgufTokenizerCorpusTests(ITestOutputHelper output)
         Assert.Empty(Differences("tokenizer_corpus_qwen35_base.json"));
 
     [RealWeightsFact(GgufVariable)]
-    public void Qwen35GgufTokenizer_AgainstTheSenseNovaReleaseTokenizer_ReportsDifferences() =>
-        output.WriteLine($"{Differences("tokenizer_corpus_sensenova_release.json").Count} texts differ (reported, not asserted)");
+    public void Qwen35GgufTokenizer_AgainstTheSenseNovaReleaseTokenizer_DiffersOnlyOnTheIndicAndThaiText()
+    {
+        // The release tokenizer.json's split regex lacks the combining-mark class; that text is the only one allowed to differ.
+        List<string> different = Differences("tokenizer_corpus_sensenova_release.json");
+        Assert.Single(different);
+        Assert.Contains("ह", different[0], StringComparison.Ordinal);   // ordinal: a culture-sensitive search will not match a base letter inside a grapheme
+    }
 }
