@@ -6,6 +6,7 @@ using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Pipelines.MovieRoll;
 
@@ -109,6 +110,15 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             Backend.Sync();
             Backend.FreeWeights(_dit.EnumerateWeights());
         }
+    }
+
+    /// <summary>Writes the sampled latents as safetensors (<c>diagnostics.movieRollDumpLatents</c>, key <c>latents</c>), the file the decode fact reads.</summary>
+    private static void DumpLatents(string path, Tensor latents)
+    {
+        string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>(StringComparer.Ordinal) { ["latents"] = latents });
+        Logs.Info($"[MovieRollPipeline] Wrote the sampled latents {latents.Shape} to {path}.");
     }
 
     /// <summary>Runs <paramref name="body"/>; with <c>diagnostics.profile</c> on, the backend's per-op profile is reset first and written afterwards under
@@ -222,6 +232,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             using Tensor latents = Profiled(Backend, "sampling",
                 () => SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise));
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
+            if (EngineKnobs.MovieRollDumpLatents.Value is { Length: > 0 } dumpPath) DumpLatents(dumpPath, latents);
             long decodeStart = Stopwatch.GetTimestamp();
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
             using Tensor unscaled = new(latents.Shape, DType.F32);

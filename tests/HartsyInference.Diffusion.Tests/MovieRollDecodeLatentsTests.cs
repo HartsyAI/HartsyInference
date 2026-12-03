@@ -16,7 +16,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// divided by the scaling factor, in the chunks the pipeline's activation budget picks (<see cref="MovieRollPipeline.DecodeActivationBytes"/>), on the CUDA device.
 /// Environment: <c>MOVIEROLL_VAE_PATH</c> the released <c>diffusion_pytorch_model.safetensors</c>, <c>MOVIEROLL_LATENTS</c> a safetensors file with a <c>latents</c>
 /// tensor <c>[1, 32, T, H, W]</c>. Optional: <c>MOVIEROLL_DECODE_OUT</c> the folder for <c>frame-0001.png</c> and on (default: a <c>decoded</c> folder beside the
-/// latent file). Not a test of anything: it asserts the frame count, and is skipped (reported, not passed) when an input is unset or no CUDA device opens.</summary>
+/// latent file), <c>MOVIEROLL_DECODE_CHUNK</c> the latent frames per decode chunk (default: the pipeline's rule). Not a test of anything: it asserts the frame count, and is skipped (reported, not passed) when an input is unset or no CUDA device opens.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class MovieRollDecodeLatentsTests(ITestOutputHelper output)
 {
@@ -39,7 +39,9 @@ public sealed class MovieRollDecodeLatentsTests(ITestOutputHelper output)
         Assert.Equal(5, latents.Shape.Rank);
         using Tensor unscaled = new(latents.Shape, DType.F32);
         backend.Scale(unscaled, latents, 1f / config.ScalingFactor);
-        int chunk = vae.ChunkFramesFor((int)latents.Shape[3], (int)latents.Shape[4], MovieRollPipeline.DecodeActivationBytes);
+        // The pipeline's chunk unless MOVIEROLL_DECODE_CHUNK names one (latent frames per chunk): the decode on its own, at another chunk size.
+        int chunk = int.TryParse(Environment.GetEnvironmentVariable("MOVIEROLL_DECODE_CHUNK"), out int named) && named > 0
+            ? named : vae.ChunkFramesFor((int)latents.Shape[3], (int)latents.Shape[4], MovieRollPipeline.DecodeActivationBytes);
         System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
         using Tensor rgb = vae.Decode(backend, unscaled, chunk);
         backend.Sync();
