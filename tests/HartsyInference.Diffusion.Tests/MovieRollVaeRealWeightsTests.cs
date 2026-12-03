@@ -16,8 +16,9 @@ namespace HartsyInference.Diffusion.Tests;
 /// not passed) when either is unset or no CUDA device opens (the CUDA fact).</summary>
 public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
 {
-    /// <summary>The bound on the relative RMS of the decoded frames, set from the measured figure on first run (see the PARITY row).</summary>
-    private const double RelativeRmsBound = 1e-3;
+    /// <summary>The bound on the relative RMS of the decoded frames: the CPU F32 chunked decode measured 1.7e-6 on 2026-12-03 (the PARITY row), so the bound is
+    /// 1e-5, with room for a device's accumulation order.</summary>
+    private const double RelativeRmsBound = 1e-5;
 
     [RealWeightsFact("MOVIEROLL_VAE_PATH", "MOVIEROLL_VAE_REF")]
     public void CpuDecode_MatchesUpstreamsStreamingDecode()

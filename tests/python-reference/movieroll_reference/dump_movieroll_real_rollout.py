@@ -22,10 +22,37 @@ import time
 import types
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import save_file
 
 QWEN_DIM, BYT5_DIM = 3584, 1472
+
+
+class FileReader:
+    """The released safetensors file read tensor by tensor with positional reads. `safetensors.safe_open` maps the whole 33 GB file copy-on-write, which
+    Windows charges against the commit limit; a read per tensor does not, and the OS file cache keeps what fits."""
+
+    _DTYPES = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+
+    def __init__(self, path):
+        self._file = open(path, "rb", buffering=0)
+        length = int.from_bytes(self._file.read(8), "little")
+        self._header = json.loads(self._file.read(length))
+        self._base = 8 + length
+        self._header.pop("__metadata__", None)
+
+    def keys(self):
+        return list(self._header.keys())
+
+    def get_tensor(self, key):
+        entry = self._header[key]
+        start, end = entry["data_offsets"]
+        self._file.seek(self._base + start)
+        data = bytearray(end - start)
+        view = memoryview(data)
+        read = 0
+        while read < len(data):
+            read += self._file.readinto(view[read:])
+        return torch.frombuffer(data, dtype=self._DTYPES[entry["dtype"]]).reshape(entry["shape"])
 
 
 def main():
@@ -67,7 +94,7 @@ def main():
         model = load_model(MODEL_TYPE, {"device": None, "dtype": dtype, "streaming_config": streaming_config})
     model.eval()
 
-    reader = safe_open(args.dit, framework="pt", device="cpu")
+    reader = FileReader(args.dit)
     keys = list(reader.keys())
 
     def fill(module, prefix, strict_keys):
