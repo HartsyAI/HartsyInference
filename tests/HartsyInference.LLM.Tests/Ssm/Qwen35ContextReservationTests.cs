@@ -114,6 +114,17 @@ public sealed class Qwen35ContextReservationTests
         Assert.Throws<InvalidOperationException>(() => model.ReserveContext(100, 0, backend));
     }
 
+    [Fact]
+    public void ACacheBiggerThanTheFreeDeviceMemoryIsRefusedInPlainWords()
+    {
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => Qwen35Model.RequireKvFits(200_000, DType.F16, 11L << 30, 4L << 30));
+        Assert.Contains("200,000", error.Message);
+        Assert.Contains("11.0 GiB", error.Message);
+        Assert.Contains("4.0 GiB free", error.Message);
+        Qwen35Model.RequireKvFits(200_000, DType.F16, 11L << 30, 0);       // a backend that reports no free memory refuses nothing
+        Qwen35Model.RequireKvFits(1_000, DType.F32, 1L << 30, 4L << 30);
+    }
+
     /// <summary>Stands in for a model whose cache is not the point: it records what the pipeline asks it to reserve.</summary>
     private sealed class RecordingModel : ISsmModel
     {

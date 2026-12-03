@@ -256,16 +256,21 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         ReplaceCache(backend, Math.Max(capacity, needed), _kvCache.StorageDType, copy: true);
     }
 
+    /// <summary>Refuses a KV cache that does not fit the <paramref name="freeBytes"/> of device memory (0 or less means the backend does not report any, so nothing is refused).</summary>
+    internal static void RequireKvFits(int capacity, DType dtype, long bytes, long freeBytes)
+    {
+        if (freeBytes > 0 && bytes > freeBytes)
+            throw new InvalidOperationException(
+                $"A context of {capacity:N0} tokens needs {bytes / 1073741824.0:F1} GiB of KV cache ({(dtype == DType.F16 ? "F16" : "F32")}) and the device has {freeBytes / 1073741824.0:F1} GiB free. " +
+                "Shorten the prompt or the reply limit (max tokens), or free GPU memory.");
+    }
+
     private void ReplaceCache(IBackend backend, int capacity, DType dtype, bool copy)
     {
         int attentionLayers = 0;
         for (int i = 0; i < _isLinear.Length; i++) if (!_isLinear[i]) attentionLayers++;
         long bytes = (long)attentionLayers * 2 * NumKvHeads * AttnHeadDim * capacity * (dtype == DType.F16 ? 2 : 4);
-        long free = backend.FreeMemoryBytes();
-        if (free > 0 && bytes > free)
-            throw new InvalidOperationException(
-                $"A context of {capacity:N0} tokens needs {bytes / 1073741824.0:F1} GiB of KV cache ({(dtype == DType.F16 ? "F16" : "F32")}) and the device has {free / 1073741824.0:F1} GiB free. " +
-                "Shorten the prompt or the reply limit (max tokens), or free GPU memory.");
+        RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes());
         FixedKvCache replacement = copy ? _kvCache.CopyWithCapacity(capacity) : new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, capacity, dtype);
         _kvCache.Dispose();
         _kvCache = replacement;
