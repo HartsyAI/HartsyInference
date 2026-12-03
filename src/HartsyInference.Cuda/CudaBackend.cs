@@ -8643,7 +8643,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             for (int t = 0; t < inputs.Length; t++)
             {
-                gpuInputs[t] = GpuTransferHelper.CopyToDevice(inputs[t]);
+                // An empty input has no host buffer to upload and contributes nothing; its pointer stays 0.
+                if (inputs[t].ElementCount > 0)
+                    gpuInputs[t] = GpuTransferHelper.CopyToDevice(inputs[t]);
             }
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -8656,6 +8658,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 for (int t = 0; t < inputs.Length; t++)
                 {
                     nuint byteSize = (nuint)(inputs[t].ElementCount * elemSize);
+                    if (byteSize == 0)
+                        continue;
                     // Stream-ordered (async) DtoD: the sync cuMemcpyDtoD serialized the host against the null
                     // stream per slice AND invalidated CUDA-graph capture (the Krea2 step-graph 901).
                     CudaMemory.CopyDeviceToDeviceAsync(pOut + offset, gpuInputs[t], byteSize, _stream.Handle);
@@ -8710,6 +8714,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         long inputDimSize = inputs[t].Shape[dim];
                         long sliceSize = inputDimSize * innerSize;
                         nuint sliceBytes = (nuint)(sliceSize * elemSize);
+                        if (sliceBytes == 0)
+                            continue;
 
                         long inDimStride = inputDimSize * innerSize;
                         ulong srcOffset = (ulong)((outer * inDimStride) * elemSize);

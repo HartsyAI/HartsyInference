@@ -19,6 +19,7 @@ public sealed class CudaConcatGpuTests
         { [33, 10], [[33, 1], [33, 2], [33, 3], [33, 4]], 1, DType.I8 },
         // An empty input among non-empty ones writes no band.
         { [40, 12], [[40, 4], [40, 0], [40, 8]], 1, DType.F32 },
+        { [2, 8], [[2, 4], [2, 0], [2, 4]], 1, DType.F32 },
         // Few rows: the per-row copies.
         { [2, 12], [[2, 4], [2, 4], [2, 4]], 1, DType.F32 },
         // Two inputs: the dedicated kernel.
@@ -61,6 +62,8 @@ public sealed class CudaConcatGpuTests
             foreach (Tensor input in inputs)
             {
                 int band = (int)(input.Shape[dim] * inner);
+                if (band == 0)
+                    continue;
                 result.AddRange(input.AsReadOnlySpan<byte>().Slice((int)(row * band), band).ToArray());
             }
         }
@@ -71,6 +74,8 @@ public sealed class CudaConcatGpuTests
     private static Tensor Pattern(TensorShape shape, DType dtype, int seed)
     {
         Tensor tensor = new(shape, dtype);
+        if (tensor.ElementCount == 0)
+            return tensor;   // no host buffer exists for an empty tensor
         Span<byte> bytes = tensor.AsSpan<byte>();
         for (int i = 0; i < bytes.Length; i++)
             bytes[i] = (byte)(i * 31 + seed * 97 + (i >> 8));
