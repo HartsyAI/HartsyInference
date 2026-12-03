@@ -88,6 +88,19 @@ public sealed class MovieRollWindowTests
     }
 
     [Fact]
+    public void TheTextRowsNeverSeeTheCacheButTheImageRowsDo()
+    {
+        // MovieRoll's inference attention (chunk_inference_attention): with a cache, image rows attend [cache, window, text] and text rows only [window, text]. Two different caches at the same
+        // packed positions must therefore leave the block's text output identical and change its image output.
+        using Fixture fixture = new();
+        using MovieRollWindowOutput overA = fixture.Denoise(fixture.Ref("win.encode.k"), fixture.Ref("win.encode.v"));
+        using MovieRollWindowOutput overB = fixture.Denoise(fixture.Ref("win.encode_b.k"), fixture.Ref("win.encode_b.v"));
+
+        Assert.True(overA.Text!.AsReadOnlySpan<float>().SequenceEqual(overB.Text!.AsReadOnlySpan<float>()), "the text rows changed with the cache");
+        Assert.False(overA.Image.AsReadOnlySpan<float>().SequenceEqual(overB.Image.AsReadOnlySpan<float>()), "the image rows ignored the cache");
+    }
+
+    [Fact]
     public void RotateRowsMatchesTheReferenceTables()
     {
         using Fixture fixture = new();

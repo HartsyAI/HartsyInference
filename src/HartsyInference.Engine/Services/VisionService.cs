@@ -578,7 +578,7 @@ public sealed class VisionService : IVisionService, IDisposable
     private async Task<VisionResult> Rmbg3(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         ImageData image = request.Image;
-        byte[] alpha = await Rmbg3Matte.AlphaAsync(_engine, spec, image, cancel).ConfigureAwait(false);
+        byte[] alpha = await Rmbg3Matte.AlphaAsync(_engine, spec, image, cancel, request.Seed ?? Rmbg3Matte.Seed).ConfigureAwait(false);
         float[] coverage = new float[alpha.Length];
         for (int i = 0; i < coverage.Length; i++)
             coverage[i] = alpha[i] / 255f;

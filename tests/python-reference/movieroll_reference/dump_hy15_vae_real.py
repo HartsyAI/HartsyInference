@@ -34,10 +34,15 @@ def main():
     parser.add_argument("--chunk", type=int, default=2)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--device", default="cpu", help="cpu (the default, as the PARITY rows) or cuda: F32 with TF32 off for matmuls and convolutions, for sizes the host RAM cannot hold")
+    parser.add_argument("--skip-whole", action="store_true",
+                        help="skip the whole-clip decode (it holds every level's activations at once: tens of GB at 864x480) and save only the streaming decode")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    device = torch.device(args.device)
 
     from movieroll.models.autoencoders.streaming_vae import AutoencoderKLConv3D, decode_latent_chunks_streaming
 
@@ -47,6 +52,7 @@ def main():
     vae = AutoencoderKLConv3D.from_config(config)
     vae.load_state_dict(load_file(args.vae_weights), strict=True)
     vae.eval()
+    vae.to(device)
     scale = float(vae.config.scaling_factor)
     shift = vae.config.shift_factor
     print(f"scaling_factor {scale} shift_factor {shift}", flush=True)
@@ -56,21 +62,25 @@ def main():
     z = latent / scale
     if shift is not None:
         z = z + float(shift)
+    z = z.to(device)
+
+    whole = None
+    if not args.skip_whole:
+        start = time.time()
+        with torch.no_grad():
+            whole = vae.decode(z, return_dict=False, streaming_mode=False)[0].float().cpu()
+        print(f"whole decode {time.time() - start:.1f}s {tuple(whole.shape)}", flush=True)
 
     start = time.time()
-    with torch.no_grad():
-        whole = vae.decode(z, return_dict=False, streaming_mode=False)[0]
-    print(f"whole decode {time.time() - start:.1f}s {tuple(whole.shape)}", flush=True)
-
-    start = time.time()
-    chunks = decode_latent_chunks_streaming(vae, z.split(args.chunk, dim=2), vae_dtype=torch.float32, device=torch.device("cpu"))
-    streamed = torch.cat(chunks, dim=2)
+    chunks = decode_latent_chunks_streaming(vae, z.split(args.chunk, dim=2), vae_dtype=torch.float32, device=device)
+    streamed = torch.cat(chunks, dim=2).float().cpu()
     print(f"streaming decode {time.time() - start:.1f}s {tuple(streamed.shape)}", flush=True)
 
-    diff = (whole - streamed).abs().max().item()
-    print(f"whole vs streaming max abs {diff:.3e}", flush=True)
-    save_file({"latent": latent.contiguous(), "decoded_whole": whole.contiguous(), "decoded_streaming": streamed.contiguous(),
-               "scaling_factor": torch.tensor([scale])}, args.out)
+    tensors = {"latent": latent.contiguous(), "decoded_streaming": streamed.contiguous(), "scaling_factor": torch.tensor([scale])}
+    if whole is not None:
+        print(f"whole vs streaming max abs {(whole - streamed).abs().max().item():.3e}", flush=True)
+        tensors["decoded_whole"] = whole.contiguous()
+    save_file(tensors, args.out)
     print("wrote", args.out)
 
 

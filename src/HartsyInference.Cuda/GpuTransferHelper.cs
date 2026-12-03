@@ -1021,6 +1021,31 @@ internal static unsafe class GpuTransferHelper
     /// the stream-ordered copy and the H2D profiling.</remarks>
     public static ulong CopyToDevice(Tensor cpuTensor) => Resolve().CopyToDevice(cpuTensor);
 
+    /// <summary>The device buffer a PARTIAL write into <paramref name="output"/> starts from, which must hold the output's current contents (the write keeps the rest). A tensor with no device buffer
+    /// whose host storage was never materialised (<see cref="Tensor.HostStorageNeverMaterialized"/>) holds exactly zeros, so it gets a device buffer zero-filled on <paramref name="stream"/>
+    /// instead of an upload of its zeroed host buffer (tens of MB of zeros per call, and the host buffer itself, avoided). A later host read still sees the written data: the output is bound as a
+    /// cached activation afterwards, so the host read syncs it back as it does for any op output. Everything else (a cached or host-touched tensor) takes <see cref="CopyToDevice"/>.</summary>
+    public static ulong CopyToDeviceForPartialWrite(Tensor output, nint stream)
+    {
+        State state = Resolve();
+        long bytes = GpuResidencyCache<ulong>.ByteSize(output);
+        if (bytes > 0 && output.HostStorageNeverMaterialized && !state.TryGetCached(output, out _))
+        {
+            ulong zeroed = AllocateDeviceFor(state, (nuint)bytes);
+            try
+            {
+                CudaDriverApi.cuMemsetD8Async(zeroed, 0, (nuint)bytes, stream).ThrowOnError();
+            }
+            catch
+            {
+                FreeDevice(zeroed);
+                throw;
+            }
+            return zeroed;
+        }
+        return state.CopyToDevice(output);
+    }
+
 
     /// <summary>Copies data from a GPU buffer back into a CPU tensor.</summary>
     public static void CopyToHost(Tensor cpuTensor, ulong gpuPtr, nuint byteSize)

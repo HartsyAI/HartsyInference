@@ -114,6 +114,10 @@ internal static class MovieRollMemoryPlan
         // The attention joins the history and the window in F32 whatever the cache stores. An F16 cache widens its chunks to F32 and joins them with one concat, so the widened history of one
         // operand (K, then V) exists beside the joined tensors: half a frame-layer per cached frame; an F32 cache adds nothing here (its own re-concatenation is bounded by the join's size).
         long concat = (peakCached + peakWindow) * frameLayerBytes;
+        // Not counted, covered by SafetyBytes: the joins' own second copy (the joined [cache, window] keys and values are concatenated with the text, so each exists twice for an instant: half a
+        // join more), and, with a cache and a text stream, the text rows' window K and V (a window frame-layer; the block builds them, attends and frees them before the image rows' joins exist, so
+        // about one and a half window frame-layers beside the first join). At the default clip's fullest window (21 frames of 1,620 tokens, hidden 2048, F32) a frame-layer is 26.5 MiB, so the
+        // uncounted transient is at most 0.5 x 38 + 1.5 x 21 - 38 = about 12.5 frame-layers = 330 MiB beyond the join, well under the 1 GiB of SafetyBytes.
         if (kvStorage == DType.F16) concat += peakCached * frameLayerBytes / 2;
         long activations = peakWindow * tokensPerFrame * (ResidualElementsPerHidden * (long)hidden + 2L * mlpDim) * BytesPerElement;
         long headroom = Math.Max(FloorBytes, SafetyBytes + activations + kv + concat);

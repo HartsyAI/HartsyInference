@@ -17,6 +17,10 @@ public partial interface IBackend : IDisposable
     /// anything notices.</remarks>
     string DeviceKey => Device.ToString().ToLowerInvariant();
 
+    /// <summary>The bound GPU's multiprocessor count and threads per multiprocessor, for reproducing a framework's per-card launch layout; null when the device
+    /// exposes neither (CPU, Vulkan).</summary>
+    GpuLaunchLimits? LaunchLimits => null;
+
     /// <summary>Count of lazy device-to-host syncs since <see cref="ResetD2hSyncCount"/>; ~0 GPU-resident, 0 with no device sync.</summary>
     long GetD2hSyncCount() => 0;
 

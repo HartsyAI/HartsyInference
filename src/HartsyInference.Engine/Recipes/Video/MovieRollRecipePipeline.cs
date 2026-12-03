@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
@@ -13,6 +14,7 @@ using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.Video;
 
@@ -75,6 +77,7 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
 
             glyphFeatures = EncodeGlyphText(prompt, cancel);
             Logs.Info($"[MovieRollRecipePipeline] Text encoding took {Stopwatch.GetElapsedTime(textStart).TotalSeconds:F1} s.");
+            if (EngineKnobs.MovieRollDumpText.Value is { Length: > 0 } dumpPath) DumpTextFeatures(dumpPath, text, glyphFeatures);
 
             Func<int, Tensor> noise = SeededNoise(seed, HunyuanVideo15Config.Full.LatentChannels, latentHeight, latentWidth);
             long generateStart = Stopwatch.GetTimestamp();
@@ -95,6 +98,34 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
         {
             text?.Dispose();
             glyphFeatures?.Dispose();
+        }
+    }
+
+    /// <summary>Writes the run's text features (<c>qwen</c>, and <c>byt5</c> when the prompt has glyph text) to <paramref name="path"/> as safetensors
+    /// (<c>diagnostics.movieRollDumpText</c>): the reference's text encoders cannot run on the boxes that time it, so it reads these.</summary>
+    private static unsafe void DumpTextFeatures(string path, Tensor qwenFeatures, Tensor? byt5Features)
+    {
+        Dictionary<string, Tensor> tensors = new(StringComparer.Ordinal);
+        List<Tensor> copies = [];
+        try
+        {
+            foreach ((string name, Tensor? source) in new (string, Tensor?)[] { ("qwen", qwenFeatures), ("byt5", byt5Features) })
+            {
+                if (source is null) continue;
+                long bytes = Tensor.ComputeByteSize(source.Shape, source.DType);
+                Tensor copy = new(source.Shape, source.DType);
+                copies.Add(copy);
+                Buffer.MemoryCopy(source.DataPointer, copy.DataPointer, bytes, bytes);
+                tensors[name] = copy;
+            }
+            string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            SafeTensorsWriter.Save(path, tensors);
+            Logs.Info($"[MovieRollRecipePipeline] Wrote the text features ({string.Join(", ", tensors.Select(pair => $"{pair.Key} {pair.Value.Shape} {pair.Value.DType}"))}) to {path}.");
+        }
+        finally
+        {
+            foreach (Tensor copy in copies) copy.Dispose();
         }
     }
 
