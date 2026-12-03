@@ -155,8 +155,8 @@ public sealed class MovieRollMemoryPlanTests
         // 81 frames at 480x272 on that 12 GB card: 1,577 MiB left beside the 7,423 MiB headroom: F32, every block streamed. At 864x480 the same card has no room for the headroom: F16.
         Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 480, 272), 9_000 * Mb, block, 54));
         Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), 9_000 * Mb, block, 54));
-        // The 24 GB plan of the default clip is unchanged: F16 headroom 14,718 MiB, 23 of 54 resident (asserted in TheDefaultClipsF16Cache... below).
-        Assert.Equal(14_718, PlanFor(81, 864, 480, DType.F16).HeadroomBytes / Mb);
+        // The 24 GB plan of the default clip is unchanged: F16 headroom 14,806 MiB (14,718 before the widened-history term), 23 of 54 resident (asserted in TheDefaultClipsF16Cache... below).
+        Assert.Equal(14_806, PlanFor(81, 864, 480, DType.F16).HeadroomBytes / Mb);
     }
 
     [Fact]
@@ -225,11 +225,11 @@ public sealed class MovieRollMemoryPlanTests
         Assert.Equal(534L * 13_271_040, f16.KvBytes);
         Assert.Equal(f32.KvBytes / 2, f16.KvBytes);
         Assert.InRange(f16.KvBytes / Mb, 6_750, 6_770);
-        // The join stays F32; the F16 cache adds the largest chunk's (5 frames) widened K and V.
-        Assert.Equal(f32.ConcatBytes + 5L * 1620 * 2048 * 2 * 4, f16.ConcatBytes);
+        // The join stays F32; the F16 cache adds the widened history of one operand (K, then V): half a frame-layer per cached frame, 17 frames.
+        Assert.Equal(f32.ConcatBytes + 17L * 1620 * 2048 * 2 * 4 / 2, f16.ConcatBytes);
         Assert.Equal(f32.ActivationBytes, f16.ActivationBytes);
         Assert.Equal(MovieRollMemoryPlan.SafetyBytes + f16.ActivationBytes + f16.KvBytes + f16.ConcatBytes, f16.HeadroomBytes);
-        Assert.InRange(f16.HeadroomBytes / Mb, 14_710, 14_725);
+        Assert.InRange(f16.HeadroomBytes / Mb, 14_800, 14_812);
 
         int prefix = PrefixFor(f16.HeadroomBytes);
         long free = CardBytes - OtherBytes - SharedBytes;
