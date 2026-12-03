@@ -34,7 +34,7 @@ public static partial class EngineKnobs
     /// backend can. Audio decoders and other cache users follow <see cref="KvF16"/> only. Writes into an F16 cache saturate at the F16 maximum, so an extreme key
     /// or value cannot become infinity. The paged KV pool of the opt-in continuous-batching scheduler stays F32.</remarks>
     public static readonly Knob<bool?> TextKvF16 =
-        BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type.");
+        BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type. Qwen3.5-family models (Qwen3.5, Clef, SenseNova-Loop) keep F32 for any prompt that fits their built 8 192 tokens, take F16 past it where the backend supports it, and false keeps F32 at every length. A KV cache too large for a 12 GB Windows card does not always fail with an out-of-memory error: the driver can page it into shared system memory and every attention step then runs 10 to 100 times slower; the Qwen3.5-family reservation checks the cache size against the free device memory first, other model types do not.");
 
     /// <summary>The element type of MovieRoll's KV cache: unset or <c>auto</c>, <c>f32</c> or <c>f16</c>.</summary>
     /// <remarks>Auto keeps F32 (the parity lane) and narrows to F16 only to fit: for a clip over the flat 6 GiB margin MovieRoll always kept free (17 and 33 frames at 480x272 stay F32 on any
