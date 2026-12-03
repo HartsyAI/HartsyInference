@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.456
+
+- FastFrames S is about 3x faster per frame on an RTX 4090 and uses about 33% less VRAM, and FastFrames L now runs on a 24 GB card.
+
 ## alpha.455
 
 - FLUX.2 Klein 9B and Open Vision Banana 9B default to an FP8 Qwen3-8B text encoder (`nvidia/Qwen3-8B-FP8`, Apache-2.0, two shards, 9.44 GB) in place of the fp4-mixed file, whose NVFP4 weights are 9.5% from bf16: on 40 COCO images the 9B's mIoU rises from 0.683 to 0.736 (diffusers with the bf16 encoder: 0.725). `numerics.flux2Qwen8bEncoder` selects `fp8`, `fp8-l6bf16` or `fp4mixed`; an install that already has the fp4-mixed file keeps using it, with a notice, until the setting names another build. An FP8 text-encoder weight with a scale companion the loader does not recognise is now refused instead of loaded unscaled.
