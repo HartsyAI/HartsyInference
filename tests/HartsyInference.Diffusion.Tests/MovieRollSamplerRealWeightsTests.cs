@@ -1,0 +1,199 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Vram.Streaming;
+using HartsyInference.Core.Runtime;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Pipelines.MovieRoll;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Diffusion.Tests;
+
+/// <summary>The released MovieRoll DiT and its rolling sampler on CUDA, as the product runs them (the recipe's own DiT load: F16 weights, exact GEMMs, F32 block
+/// attention), against MovieRoll's own distilled pipeline at <c>0b5f73e</c> run by <c>dump_movieroll_real_rollout.py</c> on the same seeded text features (F32,
+/// TF32 off, torch SDPA in place of FlashAttention-3, KV cache stored in F32). Two facts:
+/// <list type="bullet">
+/// <item>every forward the reference ran is replayed on the engine with the reference's own window and timesteps (teacher forced, so one forward's error is not
+/// inherited from the one before), and the velocity is compared by relative RMS;</item>
+/// <item>the whole rollout is run on the engine with the reference's noise replayed in call order (chunk noise and context noise), and the clean latents are
+/// compared by relative RMS over the clip and per latent frame.</item>
+/// </list>
+/// Environment: <c>MOVIEROLL_DIT_PATH</c> the released file, <c>MOVIEROLL_ROLLOUT_REF</c> the dumper's <c>rollout.safetensors</c>. Skipped (reported, not passed)
+/// when either is unset or no CUDA device opens. Bounds: forward <c>1e-3</c> (the released-weights forward bound); rollout <c>5e-3</c>, which is the measured
+/// figure's room, set on first measurement and recorded in the PARITY row.</summary>
+[Trait("Category", "GpuIntegration")]
+public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
+{
+    private const double ForwardBound = 1e-3;
+    private const double RolloutBound = 5e-3;
+    private const int Channels = 32;
+
+    [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
+    public void CudaTeacherForcedForwards_MatchTheReferencesVelocities()
+    {
+        using Run run = new(output);
+        List<double> errors = [];
+        for (int i = 0; run.Reference.Weights.ContainsKey($"forward_{i:000}.window"); i++)
+        {
+            Tensor window = run.Reference.Weights[$"forward_{i:000}.window"];
+            float[] timesteps = [.. run.Reference.Weights[$"forward_{i:000}.t"].AsReadOnlySpan<float>().ToArray()];
+            Tensor expected = run.Reference.Weights[$"forward_{i:000}.velocity"];
+            using Tensor actual = run.Denoise(window, timesteps);
+            double error = RelativeRms(expected.AsReadOnlySpan<float>(), actual.AsReadOnlySpan<float>());
+            errors.Add(error);
+            output.WriteLine($"FORWARD {i}: window {window.Shape} relative RMS {error:E3}");
+        }
+        Assert.NotEmpty(errors);
+        Assert.True(errors.Max() <= ForwardBound, $"worst forward relative RMS {errors.Max():E3} exceeds {ForwardBound:E0}.");
+    }
+
+    [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
+    public void CudaRollout_MatchesTheReferencesLatents()
+    {
+        using Run run = new(output);
+        using Tensor actual = run.Rollout();
+        Tensor expected = run.Reference.Weights["latents"];
+        Assert.Equal(expected.Shape, actual.Shape);
+        double whole = RelativeRms(expected.AsReadOnlySpan<float>(), actual.AsReadOnlySpan<float>());
+        int frames = (int)actual.Shape[2];
+        int perFrame = (int)(actual.Shape[1] * actual.Shape[3] * actual.Shape[4]);
+        List<double> perFrameErrors = [];
+        for (int f = 0; f < frames; f++)
+        {
+            // Latents are [1, C, T, H, W]: frame f is a strided slice, so compare channel by channel and combine.
+            double squares = 0, differences = 0;
+            ReadOnlySpan<float> e = expected.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> a = actual.AsReadOnlySpan<float>();
+            int plane = (int)(actual.Shape[3] * actual.Shape[4]);
+            for (int c = 0; c < Channels; c++)
+            {
+                int start = (c * frames + f) * plane;
+                for (int k = 0; k < plane; k++)
+                {
+                    double d = a[start + k] - e[start + k];
+                    squares += (double)e[start + k] * e[start + k];
+                    differences += d * d;
+                }
+            }
+            perFrameErrors.Add(Math.Sqrt(differences / squares));
+        }
+        output.WriteLine($"ROLLOUT latents {actual.Shape}: relative RMS {whole:E3}; per latent frame max {perFrameErrors.Max():E3}, "
+            + $"values {string.Join(" ", perFrameErrors.Select(v => v.ToString("E2")))} ({perFrame} values per frame)");
+        Assert.True(whole <= RolloutBound, $"rollout relative RMS {whole:E3} exceeds {RolloutBound:E0}.");
+    }
+
+    private static double RelativeRms(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double squares = 0, differences = 0;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            double d = actual[i] - expected[i];
+            squares += (double)expected[i] * expected[i];
+            differences += d * d;
+        }
+        return Math.Sqrt(differences / squares);
+    }
+
+    /// <summary>The engine's DiT, backend and the reference file, placed the way the recipe and the pipeline place them.</summary>
+    private sealed class Run : IDisposable
+    {
+        private readonly List<IDisposable> _loaders = [];
+        private readonly ITestOutputHelper _output;
+        private readonly IBackend _backend;
+        private readonly HunyuanVideo15Dit _dit;
+        private readonly Tensor _qwen;
+        private readonly Tensor _byt5;
+        private readonly int _latentHeight;
+        private readonly int _latentWidth;
+
+        public Run(ITestOutputHelper output)
+        {
+            _output = output;
+            string ditPath = Environment.GetEnvironmentVariable("MOVIEROLL_DIT_PATH")!;
+            CheckpointSource reference = CheckpointSource.Open(Environment.GetEnvironmentVariable("MOVIEROLL_ROLLOUT_REF")!);
+            _loaders.Add(reference);
+            Reference = reference;
+            _backend = GpuDevices.OpenCuda();
+            _backend.CacheWeightCasts = false;
+            CheckpointSource ditSource = CheckpointSource.Open(ditPath);
+            _loaders.Add(ditSource);
+            _dit = MovieRollRecipe.LoadDit(_backend, ditSource, HunyuanVideo15Config.Full, _loaders, out HunyuanVideo15BlockLoader? _);
+            _qwen = Reference.Weights["qwen"];
+            _byt5 = Reference.Weights["byt5"];
+            Tensor latents = Reference.Weights["latents"];
+            _latentHeight = (int)latents.Shape[3];
+            _latentWidth = (int)latents.Shape[4];
+            _output.WriteLine($"MOVIEROLL exactGemm={EngineKnobs.MovieRollExactGemm.Value} attentionF16={_dit.AllowF16Attention} streamBlocks={EngineKnobs.MovieRollStreamBlocks.Value}");
+        }
+
+        public CheckpointSource Reference { get; }
+
+        /// <summary>One denoise forward over an empty cache, with the DiT's blocks placed as the pipeline places them.</summary>
+        public Tensor Denoise(Tensor window, float[] frameTimesteps)
+        {
+            using MovieRollKvCache cache = new(_backend);
+            cache.Init(_dit.StreamLayerNames(), _latentHeight, _latentWidth);
+            if (_dit.StreamsBlockWeights)
+            {
+                _backend.PreloadWeights(_dit.EnumerateSharedWeights());
+                return _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], _qwen, _byt5, cache, MovieRollRecipe.FullHistoryBlocks);
+            }
+            BlockStreamingScope stream = BlockStreamingScope.Open(new BlockStreamingOptions
+            {
+                Backend = _backend, Denoiser = _dit, ModelName = "MovieRoll", HeadroomBytes = 6L << 30,
+            });
+            try
+            {
+                return _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], _qwen, _byt5, cache, MovieRollRecipe.FullHistoryBlocks);
+            }
+            finally
+            {
+                stream.Dispose();
+                _backend.Sync();
+            }
+        }
+
+        /// <summary>The whole rollout through the pipeline, with the reference's noise replayed in call order.</summary>
+        public Tensor Rollout()
+        {
+            Tensor latents = Reference.Weights["latents"];
+            int totalFrames = (int)latents.Shape[2];
+            int chunks = (totalFrames - 1) / MovieRollRecipe.ChunkFrames;
+            MovieRollSamplerOptions options = new()
+            {
+                ChunkFrames = MovieRollRecipe.ChunkFrames, FirstChunkFrames = MovieRollRecipe.FirstChunkFrames, NumChunks = chunks,
+                FullHistoryBlocks = MovieRollRecipe.FullHistoryBlocks, ContextNoise = MovieRollRecipe.ContextNoise, KvRecomputeEnabled = true,
+                KvRecomputeThreshold = MovieRollRecipe.KvRecomputeThreshold, KvRecomputeRecentK = MovieRollRecipe.KvRecomputeRecentK, Cfg = null,
+            };
+            int draw = 0;
+            Tensor Noise(int frames)
+            {
+                Tensor recorded = Reference.Weights[$"noise_{draw++:000}"];
+                Assert.Equal(frames, (int)recorded.Shape[2]);
+                Tensor copy = new(recorded.Shape, DType.F32);
+                recorded.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
+                return copy;
+            }
+            using HunyuanVideo15Vae vae = new(HunyuanVideo15VaeConfig.Default);
+            MovieRollPipeline pipeline = new(_backend, _dit, vae, MovieRollSchedule.Distilled(MovieRollRecipe.DenoisingSteps, MovieRollRecipe.DenoisingSteps.Length,
+                MovieRollRecipe.TimestepShift));
+            Tensor result = pipeline.SampleLatents(options, _qwen, _byt5, null, null, _latentHeight, _latentWidth, Noise);
+            Assert.Equal(Reference.Weights.Keys.Count(k => k.StartsWith("noise_", StringComparison.Ordinal)), draw);
+            return result;
+        }
+
+        public void Dispose()
+        {
+            _dit.Dispose();
+            _backend.Dispose();
+            new CompositeDisposable([.. _loaders]).Dispose();
+        }
+    }
+}

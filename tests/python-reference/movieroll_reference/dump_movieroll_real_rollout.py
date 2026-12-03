@@ -1,0 +1,211 @@
+"""Released-weight rollout of MovieRoll's own distilled pipeline at 0b5f73e, for the engine's real-weight sampler parity test.
+
+Runs `MovieRollDMDPipeline.execute(RollingMode.SAMPLING)` unchanged on the released distilled T2V DiT, with three substitutions that are stated, not hidden:
+  1. FlashAttention-3 (Hopper only) is replaced by torch SDPA (`fa_shim/`, F32 math). The rest of the model code is MovieRoll's.
+  2. The text encoders are not run: `encode_text_condition` returns seeded features of the real shapes (Qwen 3584-wide, ByT5 1472-wide) which are saved
+     with the output, so the engine is fed the same features. The text-encoder gap is measured separately.
+  3. The DiT's 54 blocks are not all resident: each block is built on the meta device and filled from the released file just before its forward and
+     dropped after it (a forward pre-hook and a forward hook), so an 8.3B F32 DiT runs on a 12 GB card. The weights are the file's, F32, unchanged.
+Everything the sampler draws (`torch.randn` with a generator: the chunk noise and the context noise) is recorded in call order, and every transformer
+forward's input window, timesteps and velocity are recorded, so the engine replays the same draws and a failure can be placed at a forward.
+
+TF32 is off. The KV cache is stored in F32 (`--kv-dtype float32`, the engine's own storage; MovieRoll's default is bf16, so a bf16 run is a separate row).
+
+  PYTHONPATH="<fa_shim>;<MovieRoll 0b5f73e>" python dump_movieroll_real_rollout.py --dit <model.safetensors> --height 272 --width 480 --frames 17 \
+      --seed 7 --out <dir>
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import types
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+QWEN_DIM, BYT5_DIM = 3584, 1472
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dit", required=True)
+    parser.add_argument("--height", type=int, default=272)
+    parser.add_argument("--width", type=int, default=480)
+    parser.add_argument("--frames", type=int, default=17)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--qwen-tokens", type=int, default=96)
+    parser.add_argument("--byt5-tokens", type=int, default=64)
+    parser.add_argument("--kv-dtype", default="float32")
+    parser.add_argument("--recompute", type=int, default=1, help="1 enables KV recompute at the released threshold (18 chunks); 0 disables it")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--speed", action="store_true",
+                        help="timing run as MovieRoll ships it on one card: the whole DiT resident in bf16, TF32 on, bf16 autocast, nothing recorded; "
+                             "needs a card that holds 16.6 GB of weights plus activations. Writes only rollout.json")
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    torch.backends.cuda.matmul.allow_tf32 = bool(args.speed)
+    torch.backends.cudnn.allow_tf32 = bool(args.speed)
+    device = torch.device(args.device)
+
+    from movieroll.commons.constants import MODEL_TYPE
+    from movieroll.commons.streaming_config import StreamingConfig
+    from movieroll.models.transformers.model_configs import load_model
+    from movieroll.pipelines.movieroll_dmd_pipeline import MovieRollDMDPipeline
+    from movieroll.pipelines.rolling_dmd_runtime import RollingMode
+    from movieroll.schedulers.scheduling_flow_match_streaming import FlowMatchStreamingScheduler
+
+    streaming_config = StreamingConfig(
+        max_num_latent_frames=120, chunk_size=4, window_size=5, full_history_block_num=6,
+        kv_recompute_enabled=bool(args.recompute), kv_recompute_threshold=18, kv_recompute_recent_k=3,
+        kv_cache_save_dtype=torch.bfloat16 if args.speed else getattr(torch, args.kv_dtype),
+    )
+    dtype = torch.bfloat16 if args.speed else torch.float32
+    with torch.device("meta"):
+        model = load_model(MODEL_TYPE, {"device": None, "dtype": dtype, "streaming_config": streaming_config})
+    model.eval()
+
+    reader = safe_open(args.dit, framework="pt", device="cpu")
+    keys = list(reader.keys())
+
+    def fill(module, prefix, strict_keys):
+        module.to_empty(device=device)
+        state = {k[len(prefix):]: reader.get_tensor(k).to(device=device, dtype=dtype) for k in strict_keys}
+        module.load_state_dict(state, strict=True)
+
+    shared = [k for k in keys if not k.startswith("double_blocks.")]
+    # The top-level modules are resident for the whole run; every block is loaded around its own forward.
+    for name, module in model.named_children():
+        if name == "double_blocks":
+            continue
+        own = [k for k in shared if k.startswith(name + ".")]
+        if own:
+            fill(module, name + ".", own)
+    leftover = [n for n, _ in model.named_parameters() if not n.startswith("double_blocks.") and getattr(dict(model.named_parameters())[n], "is_meta", False)]
+    if leftover:
+        raise RuntimeError(f"top-level parameters left on meta: {leftover[:5]}")
+    # cond_type_embedding is a top-level parameter-holding module too (an nn.Embedding): it is in `named_children` and filled above.
+
+    loaded = {"blocks": 0}
+
+    def pre(block_index):
+        def hook(module, _args, _kwargs):
+            prefix = f"double_blocks.{block_index}."
+            own = [k for k in keys if k.startswith(prefix)]
+            fill(module, prefix, own)
+            loaded["blocks"] += 1
+        return hook
+
+    def post(module, _args, _kwargs, _output):
+        module.to("meta")
+
+    for index, block in enumerate(model.double_blocks):
+        if args.speed:
+            fill(block, f"double_blocks.{index}.", [k for k in keys if k.startswith(f"double_blocks.{index}.")])
+            continue
+        block.register_forward_pre_hook(pre(index), with_kwargs=True)
+        block.register_forward_hook(post, with_kwargs=True)
+
+    # The pipeline's constructor reads the glyph prompt format's font and colour tables (Glyph-SDXL-v2 assets); the text path is replaced below, so the
+    # formatter is stubbed rather than downloaded.
+    import movieroll.pipelines.movieroll_pipeline as movieroll_pipeline
+    movieroll_pipeline.MultilingualPromptFormat = lambda *_, **__: None
+    scheduler = FlowMatchStreamingScheduler(num_train_timesteps=1000, shift=5.0)
+
+    class StubVae(torch.nn.Module):
+        """Only the config the pipeline reads at construction; the rollout returns latents and never decodes."""
+
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(block_out_channels=[128, 256, 512, 1024, 1024], scaling_factor=1.03682)
+
+    pipeline = MovieRollDMDPipeline(
+        vae=StubVae(), text_encoder=None, transformer=model, scheduler=scheduler, precision="bf16" if args.speed else "fp32", vae_precision="fp32",
+        prompt_format_font_path=None, prompt_format_color_path=None,
+        byt5_kwarg={"byt5_max_length": 256, "byt5_model": None, "byt5_tokenizer": None},
+        text_len=1000, streaming_config=streaming_config, device=device, is_eval=False,
+    )
+    pipeline.vae_scale_factor = 16
+
+    text_generator = torch.Generator(device="cpu").manual_seed(args.seed + 1000)
+    qwen = torch.randn(1, args.qwen_tokens, QWEN_DIM, generator=text_generator)
+    byt5 = torch.randn(1, args.byt5_tokens, BYT5_DIM, generator=text_generator)
+    qwen_mask = torch.ones(1, args.qwen_tokens, dtype=torch.int64)
+    byt5_mask = torch.ones(1, args.byt5_tokens, dtype=torch.int64)
+
+    def encode_text_condition(_prompt):
+        return (qwen.to(device), qwen_mask.to(device), None,
+                {"byt5_text_states": byt5.to(device), "byt5_text_mask": byt5_mask.to(device)})
+
+    pipeline.encode_text_condition = encode_text_condition
+
+    draws = []
+    real_randn = torch.randn
+
+    def recording_randn(*size, **kwargs):
+        out = real_randn(*size, **kwargs)
+        if kwargs.get("generator") is not None:
+            draws.append(out.detach().to("cpu", torch.float32).contiguous().clone())
+        return out
+
+    if not args.speed:
+        torch.randn = recording_randn
+
+    forwards = []
+    real_forward = model.forward
+
+    def recording_forward(latent_model_input, t_expand, *a, **kw):
+        started = time.time()
+        result = real_forward(latent_model_input, t_expand, *a, **kw)
+        velocity = result[0]
+        forwards.append((latent_model_input.detach().to("cpu", torch.float32).clone(), t_expand.detach().to("cpu", torch.float32).clone(),
+                         velocity.detach().to("cpu", torch.float32).clone(), time.time() - started))
+        print(f"forward {len(forwards)}: window {tuple(latent_model_input.shape)} {forwards[-1][3]:.1f}s", flush=True)
+        return result
+
+    if not args.speed:
+        model.forward = recording_forward
+
+    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    if args.speed:
+        torch.cuda.synchronize()
+    start = time.time()
+    with torch.no_grad():
+        result = pipeline.execute(
+            mode=RollingMode.SAMPLING, prompt="reference", event_prompts=["reference"], height=args.height, width=args.width,
+            video_length=args.frames, denoising_step_list=[1000, 800, 600, 400, 200], context_noise=0.15, generator=generator,
+            multitask_type="t2v", cond_latents=None,
+        )
+    if args.speed:
+        torch.cuda.synchronize()
+    torch.randn = real_randn
+    wall = time.time() - start
+    latents = result.generated_latents.detach().to("cpu", torch.float32).contiguous()
+    print(f"rollout {wall:.1f}s, {len(forwards)} forwards, {len(draws)} draws, {loaded['blocks']} block loads, latents {tuple(latents.shape)}", flush=True)
+
+    if args.speed:
+        with open(os.path.join(args.out, "rollout.json"), "w") as handle:
+            json.dump({"mode": "speed", "frames": args.frames, "height": args.height, "width": args.width, "seed": args.seed, "wall_s": wall,
+                       "peak_mib": torch.cuda.max_memory_allocated() // (1 << 20), "torch": torch.__version__, "upstream": "0b5f73e",
+                       "note": "bf16 resident DiT, TF32 on, bf16 autocast, SDPA in place of FlashAttention-3, text features seeded, rollout only (no VAE)"}, handle, indent=1)
+        print("speed rollout", wall, "s")
+        return
+    tensors = {"latents": latents, "qwen": qwen.contiguous(), "byt5": byt5.contiguous(), "qwen_mask": qwen_mask.to(torch.float32), "byt5_mask": byt5_mask.to(torch.float32)}
+    for i, draw in enumerate(draws):
+        tensors[f"noise_{i:03d}"] = draw
+    for i, (window, t, velocity, _) in enumerate(forwards):
+        tensors[f"forward_{i:03d}.window"] = window.contiguous()
+        tensors[f"forward_{i:03d}.t"] = t.contiguous()
+        tensors[f"forward_{i:03d}.velocity"] = velocity.contiguous()
+    save_file(tensors, os.path.join(args.out, "rollout.safetensors"))
+    with open(os.path.join(args.out, "rollout.json"), "w") as handle:
+        json.dump({"frames": args.frames, "height": args.height, "width": args.width, "seed": args.seed, "kv_dtype": args.kv_dtype,
+                   "recompute": args.recompute, "draws": len(draws), "forwards": len(forwards), "wall_s": wall,
+                   "forward_s": [f[3] for f in forwards], "torch": torch.__version__, "upstream": "0b5f73e"}, handle, indent=1)
+    print("wrote", args.out)
+
+
+if __name__ == "__main__":
+    main()
