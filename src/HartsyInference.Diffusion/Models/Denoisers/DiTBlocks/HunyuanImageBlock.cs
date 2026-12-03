@@ -641,23 +641,32 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
             StridedCopies.SliceAxis(backend, txtKCopy, textK, 1, 0, st);
             StridedCopies.SliceAxis(backend, txtVCopy, textV, 1, 0, st);
 
-            kImg = ConcatTokens(backend, imgK!, textK, sc + sw + st);
-            imgK = null; txtK = null;
-            vImg = ConcatTokens(backend, imgV!, textV, sc + sw + st);
-            imgV = null; txtV = null;
+            // The text rows first, so their operands (a window of K and V and the text's) are gone before the image rows' joined [cache, window, text] keys and values exist: the two
+            // sets never coexist, which keeps the transient beside the joins at about one and a half window frame-layers (see MovieRollMemoryPlan).
             kTxt = ConcatTokens(backend, winK, txtKCopy, sw + st);
             winK = null; txtKCopy = null;
             vTxt = ConcatTokens(backend, winV, txtVCopy, sw + st);
             winV = null; txtVCopy = null;
-
-            Tensor q = imgQ!;
-            imgQ = null;
-            Tensor k = kImg!, v = vImg!;
-            kImg = vImg = null;   // Attend takes the operands
-            imgAttended = attend.Attend(backend, q, k, v, new TensorShape(1, sw, _hiddenSize), default(AttentionCallContext));
             Tensor tq = txtQ!, tk = kTxt!, tv = vTxt!;
-            txtQ = null; kTxt = vTxt = null;
+            txtQ = null; kTxt = vTxt = null;   // Attend takes the operands
             Tensor txtAttended = attend.Attend(backend, tq, tk, tv, new TensorShape(1, st, _hiddenSize), default(AttentionCallContext));
+            try
+            {
+                kImg = ConcatTokens(backend, imgK!, textK, sc + sw + st);
+                imgK = null; txtK = null;
+                vImg = ConcatTokens(backend, imgV!, textV, sc + sw + st);
+                imgV = null; txtV = null;
+                Tensor q = imgQ!;
+                imgQ = null;
+                Tensor k = kImg!, v = vImg!;
+                kImg = vImg = null;   // Attend takes the operands
+                imgAttended = attend.Attend(backend, q, k, v, new TensorShape(1, sw, _hiddenSize), default(AttentionCallContext));
+            }
+            catch
+            {
+                txtAttended.Dispose();
+                throw;
+            }
             Tensor result = imgAttended!;
             imgAttended = null;
             return (result, txtAttended);
