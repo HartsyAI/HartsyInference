@@ -19,6 +19,9 @@ public sealed partial class AttentionLayer
     // The cast row a narrowed cache was stored for, per backend: the only row its prefix calls may run on.
     private (IBackend? Backend, string? RowId) _castRow;
 
+    // The next prefix length this layer last asked a backend to prepare, so each length is asked for once.
+    private (IBackend? Backend, int Tokens) _prepared;
+
     /// <summary>The prefix calls over narrowed buffers that did not run on the cast row and fell back to the widened copy.</summary>
     internal int NarrowFallbacks => Volatile.Read(ref _narrowFallbacks);
 
@@ -131,6 +134,7 @@ public sealed partial class AttentionLayer
             pin = cast.RowId;
         }
         Tensor? qx = null, ox = null;
+        AttentionCall call;
         try
         {
             if (kv != act)
@@ -139,7 +143,7 @@ public sealed partial class AttentionLayer
                 CastTo(backend, qx, q);
             }
             ox = new Tensor(outShape, kv);
-            AttentionCall call = TokenMajorCall(ox, qx ?? q, prefix.Keys, prefix.Values, 1, in context) with
+            call = TokenMajorCall(ox, qx ?? q, prefix.Keys, prefix.Values, 1, in context) with
             {
                 Key = AttentionOperand.LeadingRows(prefix.Keys, prefix.Tokens, _config.KvHeads, _config.HeadDim),
                 Value = AttentionOperand.LeadingRows(prefix.Values, prefix.Tokens, _config.KvHeads, _config.HeadDim),
@@ -164,6 +168,7 @@ public sealed partial class AttentionLayer
             q.Dispose();
             throw;
         }
+        PrepareNextPrefix(backend, in call, in prefix);
         qx?.Dispose();
         q.Dispose();
         if (kv == act)
@@ -187,6 +192,23 @@ public sealed partial class AttentionLayer
         }
         context.Probe?.Observe("attention", flat);
         return flat;
+    }
+
+    /// <summary>Asks the backend to prepare the call this layer's next pass makes over the same buffers (<see cref="KvPrefix.NextTokens"/>
+    /// rows), once per length: <paramref name="call"/> with only the key and value rows changed. Nothing runs, so the output is the one it
+    /// would be without the hint.</summary>
+    private void PrepareNextPrefix(IBackend backend, in AttentionCall call, in KvPrefix prefix)
+    {
+        int next = prefix.NextTokens;
+        long row = (long)_config.KvHeads * _config.HeadDim;
+        if (next <= 0 || next == prefix.Tokens || (long)next * row > prefix.Keys.ElementCount || _prepared == (backend, next))
+            return;
+        _prepared = (backend, next);
+        backend.PrepareAttention(call with
+        {
+            Key = AttentionOperand.LeadingRows(prefix.Keys, next, _config.KvHeads, _config.HeadDim),
+            Value = AttentionOperand.LeadingRows(prefix.Values, next, _config.KvHeads, _config.HeadDim),
+        });
     }
 
     /// <summary>The leading rows of the rewrite's buffers as fresh tensors in <paramref name="act"/>, for an entry or a backend that

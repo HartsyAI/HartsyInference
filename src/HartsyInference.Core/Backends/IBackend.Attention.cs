@@ -31,6 +31,11 @@ public partial interface IBackend
         return new(null, null, "no attention rows; call AttentionHostReference.Run explicitly for host execution", null);
     }
 
+    /// <summary>Says that a call shaped like <paramref name="call"/> will run soon, so the backend may prepare what the kernel it would
+    /// plan needs (on CUDA, the cuDNN execution plan of that shape, built on a worker thread). Launches nothing, reads no operand data and
+    /// changes no result: the call later runs as it would have. The operands only give the shape and views. The default does nothing.</summary>
+    void PrepareAttention(in AttentionCall call) { }
+
     /// <summary>Whether <see cref="DecodeTreeMerge"/> runs on this backend. False by default: a caller then merges some other
     /// way, and a call made anyway is refused.</summary>
     bool HasDecodeMerge => false;

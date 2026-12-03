@@ -6027,6 +6027,61 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Only a call the planner would run on a cuDNN row whose plan depends on the shape alone (<see cref="CudnnPrepareTarget"/>) is
+    /// prepared: its execution plan is built ahead on a worker thread (<see cref="CudnnSdpa.BuildAhead"/>), so the call's own first run does not
+    /// finalize it. The plan is the one that run would build, so the output is the same. A shape the breaker or the health state would refuse is
+    /// not built. Nothing is prepared before the session's first fused call has created the cuDNN session.</remarks>
+    public void PrepareAttention(in AttentionCall call)
+    {
+        if (_cudnnSdpaDead || !SdpaCudnnOn || _cudnnSdpa is null)
+            return;
+        AttentionCall prepared;
+        AttentionPlan plan;
+        try
+        {
+            prepared = AttentionExecution.Prepare(in call);
+            plan = AttentionExecution.PlanValidated(RowsFor(prepared.Route), in prepared);
+        }
+        catch (Exception error) when (error is AttentionUnsupportedException or ArgumentException or NotSupportedException)
+        {
+            return;
+        }
+        if (plan.Row?.Capability.Id is not { } id || CudnnPrepareTarget(id) is not { } castTarget)
+            return;
+        CudnnSdpa.View q = CudnnSdpa.View.Of(prepared.Query), k = CudnnSdpa.View.Of(prepared.Key), v = CudnnSdpa.View.Of(prepared.Value);
+        CudnnSdpa.View o = CudnnSdpa.View.Of(prepared.Output);
+        long d = prepared.QkHeadDim;
+        lock (_cudnnSdpaLock)
+        {
+            if (_cudnnSdpa is not { } session || Volatile.Read(ref _lifecycleState) != LifecycleActive
+                || !CudnnBias.TryFrom(prepared.Mask.Bias, q.B, q.H, q.S, k.S, out CudnnBias bias))
+                return;
+            CudnnSdpaSignature signature = CudnnSdpaSignature.For(CudnnSdpaRows.Compute(prepared.Query.DType, castTarget), q.H, k.H, d, bias,
+                CudnnSdpa.IsStrided(d, q, k, v, o, CudnnSdpa.Offsets.Of(in prepared)));
+            CudnnSdpa.PlanKey key = CudnnSdpa.PlanKey.Of(signature.Dtype, d, q, k, v, o, bias);
+            if (!_cudnnSdpaHealth.Eligible(signature, Environment.TickCount64)
+                || _cudnnSdpaHealth.Refused(new CudnnSdpaShape(signature, prepared.Query.DType, key)))
+                return;
+            session.BuildAhead(key, _context.EnsureCurrent);
+        }
+    }
+
+    /// <summary>The cast target of a cuDNN row that runs <see cref="TryCudnnSdpa(in AttentionCall, CudnnSdpa.SdpaDtype)"/> on the call's own
+    /// views, whose plan is then a function of the call's shape; null for every other row (the causal row builds a mask of its own).</summary>
+    private static CudnnSdpa.SdpaDtype? CudnnPrepareTarget(string rowId) => rowId switch
+    {
+        "cudnn.f16" or "cudnn.f32.sat" or "cudnn.tokenmajor" or "cudnn.tokenmajor.gqa" => CudnnSdpa.SdpaDtype.F16,
+        "cudnn.f32.bf16" => CudnnSdpa.SdpaDtype.BF16,
+        _ => null,
+    };
+
+    /// <summary>Plans the cuDNN session finished ahead of their first call (<see cref="PrepareAttention"/>), for tests.</summary>
+    internal int CudnnPlansBuiltAhead => _cudnnSdpa?.PlansBuiltAhead ?? 0;
+
+    /// <summary>Execution plans the cuDNN session holds, for tests.</summary>
+    internal int CudnnPlanCount => _cudnnSdpa?.PlanCount ?? 0;
+
     private unsafe bool TryCudnnSdpaLocked(
         Tensor output, Tensor query, Tensor key, Tensor value, Tensor? mask, float scale,
         in CudnnSdpa.PlanKey plan, in CudnnSdpa.Offsets offsets, CudnnSdpaSignature signature)

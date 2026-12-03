@@ -62,8 +62,10 @@ public interface IKvRewrite
 }
 
 /// <summary>Keys and values a rewrite keeps in buffers of its own, token-major <c>[rows, kvHeads·D]</c>: the attention reads the
-/// first <paramref name="Tokens"/> rows of each. Both buffers are borrowed for the call.</summary>
-public readonly record struct KvPrefix(Tensor Keys, Tensor Values, int Tokens);
+/// first <paramref name="Tokens"/> rows of each. Both buffers are borrowed for the call. <paramref name="NextTokens"/> is the prefix the
+/// rewrite expects the layer's next pass to read from the same buffers (0: none known), so the layer can have the backend prepare that
+/// call while this one runs (<see cref="IBackend.PrepareAttention"/>).</summary>
+public readonly record struct KvPrefix(Tensor Keys, Tensor Values, int Tokens, int NextTokens = 0);
 
 /// <summary>A rewrite that writes the call's K and V into buffers it owns and has the attention read a leading run of their rows in
 /// place, so the history is not copied for every call. The buffers may hold a narrower dtype than the call computes in (the one the
