@@ -148,9 +148,10 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
   `IInferenceEngine.Recipes`, speech and transcription recipes.
 
 - [ ] 3D and world-model UI extensions, thin over Engine.
-- [ ] Swarm surfaces for vision outputs (metric depth, geometry, pose, matting, face, tracking) and frame
+- [ ] Swarm surfaces for vision outputs (geometry, pose, matting, face, tracking) and frame
   interpolation. These were deferred on 2026-11-01: the [Comfy-Org rollout](COMFY_ORG_ROLLOUT.md) ships them through
-  CLI and HTTP API first.
+  CLI and HTTP API first. Metric depth is the one exception (2026-12-03): the extension's `HartsyInferenceMetricDepth`
+  route runs Depth Pro 2 on one image (extension PR #63); multi-view and video depth stay CLI and API.
 - [ ] Validate package/extension compatibility for newly exposed features; H3 gates live in video status.
 
 ## 9. CLI / API
