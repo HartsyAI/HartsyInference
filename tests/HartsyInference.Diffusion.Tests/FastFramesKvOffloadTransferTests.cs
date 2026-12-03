@@ -48,6 +48,9 @@ public sealed class FastFramesKvOffloadTransferTests
             }
             for (int layer = 0; layer < Layers; layer++)
             {
+                // The refinement network reads the slot it replaces, right after the pass wrote it.
+                Assert.Equal(resident.Keys(layer, frame).AsReadOnlySpan<float>().ToArray(), offloaded.Keys(layer, frame).AsReadOnlySpan<float>().ToArray());
+                Assert.Equal(resident.Values(layer, frame).AsReadOnlySpan<float>().ToArray(), offloaded.Values(layer, frame).AsReadOnlySpan<float>().ToArray());
                 float refined = frame * 100 + 50 + layer;
                 resident.Set(layer, frame, Slot(refined), Slot(-refined));
                 offloaded.Set(layer, frame, Slot(refined), Slot(-refined));
@@ -55,13 +58,17 @@ public sealed class FastFramesKvOffloadTransferTests
         }
     }
 
+    /// <summary>With copies that land only when the contract requires them (<see cref="RecordingHostTransfer.Late"/>), the same holds: a read of the
+    /// host rows waits for the copies that wrote them, a layer's read awaits its ahead upload, and the cache's dispose waits for its own copies.</summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void TheRowsEachLayerReadsAreTheResidentCachesWithOrWithoutPageLockedMemory(bool pins)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void TheRowsEachLayerReadsAreTheResidentCachesWithOrWithoutPageLockedMemory(bool pins, bool late)
     {
         using CpuBackend cpu = new();
-        RecordingHostTransfer transfer = new() { Pins = pins };
+        RecordingHostTransfer transfer = new() { Pins = pins, Late = late };
         IBackend backend = transfer.Wrap(cpu);
         using FrameKvCache resident = new(cpu, Layers, Frames);
         using (FrameKvCache offloaded = new(backend, Layers, Frames, offload: true, pinnedBudgetBytes: long.MaxValue))
@@ -79,9 +86,29 @@ public sealed class FastFramesKvOffloadTransferTests
             }
             Assert.Equal(pins ? 2L * Layers * Frames * Tokens * Width * 4 : 0, offloaded.PinnedBytes);
         }
-        // Every token was consumed and every page-locked block freed.
+        // Every token was consumed, every copy landed before the memory was freed, and every page-locked block freed.
         Assert.Empty(transfer.Outstanding);
+        Assert.Equal(0, transfer.Pending);
         Assert.Equal(0, transfer.PinnedBytes);
+    }
+
+    /// <summary>A slot read right after its write sees the write, also when the copy to the host lands late; F16 rows under F32 writes read the
+    /// last pair as written.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("F16")]
+    public void ASlotReadRightAfterItsWriteWaitsForTheCopyToTheHost(string? storageName)
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new() { Late = true };
+        IBackend backend = transfer.Wrap(cpu);
+        DType? storage = storageName is null ? null : DType.F16;
+        using FrameKvCache offloaded = new(backend, layers: 1, maxFrames: 2, offload: true, storage: storage, pinnedBudgetBytes: long.MaxValue);
+        Tensor keys = Slot(3f);
+        float[] written = keys.AsSpan<float>().ToArray();
+        offloaded.Set(0, 0, keys, Slot(-3f));
+        Assert.True(transfer.Pending > 0);
+        Assert.Equal(written, offloaded.Keys(0, 0).AsReadOnlySpan<float>().ToArray());
     }
 
     /// <summary>Page-locked rows upload ahead: in a three-layer rollout only the first read of frame 1's first layer uploads in compute order (its

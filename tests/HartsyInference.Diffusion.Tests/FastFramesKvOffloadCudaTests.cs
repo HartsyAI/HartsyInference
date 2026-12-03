@@ -19,18 +19,26 @@ public sealed class FastFramesKvOffloadCudaTests
     private const int Layers = 5, Frames = 8, Tokens = 1024, Width = 1024;
 
     [CudaDeviceFact]
-    public void TheF32RowsEachLayerReadsMatchTheResidentCache() => RowsMatch(f16Rows: false);
+    public void TheF32RowsEachLayerReadsMatchTheResidentCache() => RowsMatch(f16Rows: false, pinnedBudget: long.MaxValue);
 
     [CudaDeviceFact]
-    public void TheF16RowsEachLayerReadsMatchTheResidentCache() => RowsMatch(f16Rows: true);
+    public void TheF16RowsEachLayerReadsMatchTheResidentCache() => RowsMatch(f16Rows: true, pinnedBudget: long.MaxValue);
 
-    private static void RowsMatch(bool f16Rows)
+    /// <summary>A budget for two layers' rows: those two upload ahead from page-locked memory, the other three in compute order from ordinary
+    /// memory, in one rollout.</summary>
+    [CudaDeviceFact]
+    public void MixedPageLockedAndOrdinaryRowsMatchTheResidentCache() => RowsMatch(f16Rows: false, pinnedBudget: TwoLayerRowBytes(DType.F32));
+
+    /// <summary>Keys and values of two layers' rows.</summary>
+    private static long TwoLayerRowBytes(DType dtype) => 2L * 2 * Frames * Tokens * Width * dtype.ComputeByteCount(1);
+
+    private static void RowsMatch(bool f16Rows, long pinnedBudget)
     {
         using IBackend cuda = HartsyInference.Engine.BackendFactory.CreateCuda(0);
         Assert.NotNull(cuda.HostRowTransfer);
         DType storage = f16Rows ? DType.F16 : DType.F32;
         using FrameKvCache resident = new(cuda, Layers, Frames, storage: storage);
-        using FrameKvCache offloaded = new(cuda, Layers, Frames, offload: true, storage: storage, pinnedBudgetBytes: long.MaxValue);
+        using FrameKvCache offloaded = new(cuda, Layers, Frames, offload: true, storage: storage, pinnedBudgetBytes: pinnedBudget);
         for (int frame = 0; frame < Frames; frame++)
         {
             for (int pass = 0; pass < 2; pass++)
@@ -65,8 +73,8 @@ public sealed class FastFramesKvOffloadCudaTests
                 Assert.Equal(Host(resident.Keys(layer, frame)), Host(offloaded.Keys(layer, frame)));
             }
         }
-        Assert.Equal(2L * Layers * Frames * Tokens * Width * storage.ComputeByteCount(1)
-            + (f16Rows ? 2L * Layers * Tokens * Width * 4 : 0), offloaded.PinnedBytes);
+        long everything = 2L * Layers * Frames * Tokens * Width * storage.ComputeByteCount(1) + (f16Rows ? 2L * Layers * Tokens * Width * 4 : 0);
+        Assert.Equal(Math.Min(everything, pinnedBudget), offloaded.PinnedBytes);
     }
 
     /// <summary>A slot of random F32 keys or values, written by a device op so it is an activation like the attention's.</summary>

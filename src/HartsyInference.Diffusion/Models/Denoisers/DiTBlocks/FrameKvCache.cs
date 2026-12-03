@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -50,6 +51,7 @@ public sealed partial class FrameKvCache : IDisposable
         {
             _transfer = BackendHostRowTransfer.For(backend);
             _pinnedBudget = pinnedBudgetBytes;
+            _processPinCap = pinnedBudgetBytes > 0 ? PinnedHostMemory.ProcessCapBytes(HostMemoryInfo.TotalBytes()) : 0;
             _host = new HostLayer[layers];
             for (int i = 0; i < layers; i++)
                 _host[i] = new HostLayer(maxFrames);

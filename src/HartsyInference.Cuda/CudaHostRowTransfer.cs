@@ -135,14 +135,6 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
         CudaDriverApi.cuEventDestroy(token.Handle).ThrowOnError();
     }
 
-    /// <inheritdoc/>
-    public void Synchronize()
-    {
-        Enter();
-        CudaDriverApi.cuStreamSynchronize(_uploadStream).ThrowOnError();
-        CudaDriverApi.cuStreamSynchronize(_computeStream).ThrowOnError();
-    }
-
     private static long RowBytes(Tensor tensor) => tensor.DType.ComputeByteCount(tensor.Shape[1]);
 
     private static nint Record(nint stream)

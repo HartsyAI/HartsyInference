@@ -62,6 +62,7 @@ public sealed partial class AttentionLayer
         if (kv != act)
             return act == DType.F32 && kv == DType.F16 && KvReadDType(backend, act, queryTokens, maxKeyTokens) == kv;
         long qWidth = (long)_config.Heads * _config.HeadDim, kvWidth = (long)_config.KvHeads * _config.HeadDim;
+        // Shape only, as in CastRowServesView: a new tensor allocates host memory on first touch, and planning never touches the storage.
         using Tensor q = new(new TensorShape(queryTokens, qWidth), act), output = new(new TensorShape(queryTokens, qWidth), act);
         using Tensor keysBuffer = new(new TensorShape(maxKeyTokens, kvWidth), kv), valuesBuffer = new(new TensorShape(maxKeyTokens, kvWidth), kv);
         foreach (int keys in (ReadOnlySpan<int>)[queryTokens, maxKeyTokens])

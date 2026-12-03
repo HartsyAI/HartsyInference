@@ -120,6 +120,20 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Assert.Contains("24.0 GB", fit.Reason);
     }
 
+    /// <summary>Memory this process holds page-locked (another clip's offloaded frame cache) cannot be paged out, so it comes off the machine's
+    /// RAM: copies that fit 24 GB less the reserve are refused once 6 GB is locked.</summary>
+    [Fact]
+    public void PageLockedMemoryComesOffTheMachinesRam()
+    {
+        HostMemoryEstimate need = Estimate(owned: 16 * GiB, mapped: 0);
+        Assert.Equal(HostMemoryVerdict.Fits, HostMemoryJudge.Judge(need, 24 * GiB, 20 * GiB, null, 0).Verdict);
+
+        HostMemoryFit fit = HostMemoryJudge.Judge(need, 24 * GiB, 20 * GiB, null, 0, pinnedBytes: 6 * GiB);
+
+        Assert.Equal(HostMemoryVerdict.Infeasible, fit.Verdict);
+        Assert.Contains("6.0 GB is page-locked by another run", fit.Reason);
+    }
+
     [Fact]
     public void CopiesThatAreNotFirmOnlyWarn()
     {

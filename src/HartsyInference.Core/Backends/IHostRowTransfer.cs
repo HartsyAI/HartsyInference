@@ -13,7 +13,8 @@ public interface IHostRowTransfer
     /// or refuses it (the caller then uses ordinary memory). Free it with <see cref="FreePinned"/>.</summary>
     nint TryAllocatePinned(long bytes);
 
-    /// <summary>Frees memory from <see cref="TryAllocatePinned"/>. Every copy that touches it must be finished (<see cref="Synchronize"/>).</summary>
+    /// <summary>Frees memory from <see cref="TryAllocatePinned"/>. Every copy that touches it must be finished: wait on host for the tokens of the
+    /// ahead copies that read it and for a <see cref="Fence"/> after the last copy queued in compute order.</summary>
     void FreePinned(nint host);
 
     /// <summary>Queues a copy of rows <c>[firstRow, firstRow + rowCount)</c> of <paramref name="source"/> to <paramref name="host"/>. The host
@@ -24,7 +25,8 @@ public interface IHostRowTransfer
     /// <paramref name="target"/>, which must already hold device storage (written by an op). In compute order it returns
     /// <see cref="HostTransferToken.None"/>. With <paramref name="ahead"/> on a backend that can, the copy runs beside the compute queued after it,
     /// once the compute queued before it is done, and the returned token must reach <see cref="AwaitOnDevice"/> before an op reads the rows
-    /// (or <see cref="Release"/> when the rows are abandoned); a backend that cannot returns <see cref="HostTransferToken.None"/> in compute order.</summary>
+    /// (or <see cref="Release"/> when the rows are abandoned); a backend that cannot returns <see cref="HostTransferToken.None"/> in compute order.
+    /// Ahead copies complete in the order they were queued, so a later ahead token covers an earlier one.</summary>
     HostTransferToken Upload(nint host, Tensor target, long firstRow, long rowCount, bool ahead);
 
     /// <summary>A point in compute order after everything queued so far; <see cref="HostTransferToken.None"/> when every copy is already done.</summary>
@@ -38,7 +40,4 @@ public interface IHostRowTransfer
 
     /// <summary>Consumes <paramref name="token"/> without waiting.</summary>
     void Release(HostTransferToken token);
-
-    /// <summary>Blocks until every queued copy and op is done.</summary>
-    void Synchronize();
 }

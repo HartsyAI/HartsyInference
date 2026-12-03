@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Video.Pipelines;
@@ -119,16 +120,36 @@ public sealed class FastFramesOffloadBoundaryTests
             FastFramesPipeline.CheckHostFits("FastFrames S", sRows + sLastPairs, 21, availableBytes: sRows));
     }
 
-    /// <summary>The cache page-locks what is available beyond the reserve, at most itself; nothing when the host reports no available memory.</summary>
+    /// <summary>The cache page-locks what is available beyond the reserve (the larger of 6 GiB and a quarter of the RAM), at most itself, and at
+    /// most what half the RAM leaves beside what the process already locks; nothing when the host reports no available or total memory.</summary>
     [Fact]
-    public void ThePinnedBudgetLeavesTheReserveAndNeverExceedsTheCache()
+    public void ThePinnedBudgetLeavesTheReserveAndNeverExceedsTheCacheOrTheProcessCap()
     {
-        long reserve = FastFramesPipeline.PinnedReserveBytes;
-        Assert.Equal(4L << 30, reserve);
-        Assert.Equal(1000 * Mb, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: reserve + 5000 * Mb));
-        Assert.Equal(300 * Mb, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: reserve + 300 * Mb));
-        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: reserve - 1));
-        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(hostNeedBytes: 1000 * Mb, availableBytes: null));
+        const long Gb = 1L << 30;
+        Assert.Equal(6 * Gb, FastFramesPipeline.PinnedReserveBytes(16 * Gb));
+        Assert.Equal(16 * Gb, FastFramesPipeline.PinnedReserveBytes(64 * Gb));
+        // The 3060 PC (49 GB) with 9 GB free locks nothing: the reserve is about 12 GB.
+        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: 9 * Gb, totalBytes: 49 * Gb, pinnedNowBytes: 0));
+        // With 20 GB free it locks S's whole 4 GB cache.
+        Assert.Equal(4 * Gb, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: 20 * Gb, totalBytes: 49 * Gb, pinnedNowBytes: 0));
+        // L's 26 GB cache on a 64 GB host with 40 GB free: 24 GB, what is left above the 16 GB reserve.
+        Assert.Equal(24 * Gb, FastFramesPipeline.PinnedBudgetBytes(26 * Gb, availableBytes: 40 * Gb, totalBytes: 64 * Gb, pinnedNowBytes: 0));
+        // Another clip holding 30 GB locked leaves 2 GB under the 32 GB process cap.
+        Assert.Equal(2 * Gb, FastFramesPipeline.PinnedBudgetBytes(26 * Gb, availableBytes: 60 * Gb, totalBytes: 64 * Gb, pinnedNowBytes: 30 * Gb));
+        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: null, totalBytes: 64 * Gb, pinnedNowBytes: 0));
+        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: 40 * Gb, totalBytes: null, pinnedNowBytes: 0));
+    }
+
+    /// <summary>The process-wide accountant: a reservation past the cap is refused and changes nothing; a release returns it.</summary>
+    [Fact]
+    public void TheProcessWidePinAccountantRefusesPastItsCap()
+    {
+        // Other tests may lock and release concurrently, so only caps no concurrent figure can cross are used.
+        Assert.False(PinnedHostMemory.TryReserve(10, capBytes: 9));
+        Assert.True(PinnedHostMemory.TryReserve(10, capBytes: long.MaxValue / 2));
+        PinnedHostMemory.Release(10);
+        Assert.Equal(32L << 30, PinnedHostMemory.ProcessCapBytes(64L << 30));
+        Assert.Equal(0, PinnedHostMemory.ProcessCapBytes(null));
     }
 
     [Fact]

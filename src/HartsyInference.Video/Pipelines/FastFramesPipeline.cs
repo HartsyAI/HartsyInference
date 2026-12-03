@@ -261,23 +261,34 @@ public sealed class FastFramesPipeline : IDisposable
             return 0;
         long need = FrameKvCache.OffloadedHostBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
             CacheDType(latentFrames), BranchDType);
-        long? available = HostMemoryInfo.AvailableBytes();
-        CheckHostFits(_config.Name, need, latentFrames, available, HostMemoryInfo.TotalBytes());
-        long budget = PinnedBudgetBytes(need, available);
+        long? available = HostMemoryInfo.AvailableBytes(), total = HostMemoryInfo.TotalBytes();
+        CheckHostFits(_config.Name, need, latentFrames, available, total);
+        long budget = PinnedBudgetBytes(need, available, total, PinnedHostMemory.Bytes);
         Logs.Info($"[VRAM] {_config.Name}/denoise: frame cache on the host {ByteFormat.Mb(need)} ({CacheDType(latentFrames)}), "
             + $"page-locked up to {ByteFormat.Mb(budget)}" + (available is long a ? $" of {ByteFormat.Mb(a)} available." : "."));
         return budget;
     }
 
-    /// <summary>Host memory an offloaded frame cache leaves unlocked for the system and other programs: page-locked memory cannot be paged out
-    /// or reclaimed, so it must not take the last of what is available.</summary>
-    public const long PinnedReserveBytes = 4L << 30;
+    /// <summary>The smallest reserve an offloaded frame cache leaves unlocked: the 3060 runs slowed sharply once free memory fell to about
+    /// 5 GB, so a pin never takes the host below 6 GiB available.</summary>
+    public const long MinPinnedReserveBytes = 6L << 30;
+
+    /// <summary>Host memory an offloaded frame cache leaves unlocked for the system, the mapped weights and other programs: the larger of
+    /// <see cref="MinPinnedReserveBytes"/> and a quarter of the machine's RAM (16 GB on a 64 GB host, about the page cache L's 21 streamed blocks
+    /// re-read every pass). Page-locked memory cannot be paged out or reclaimed, so it must not take what the rest of the run reads.</summary>
+    public static long PinnedReserveBytes(long totalBytes) => Math.Max(MinPinnedReserveBytes, totalBytes / 4);
 
     /// <summary>The host bytes an offloaded cache of <paramref name="hostNeedBytes"/> may page-lock: what is available beyond
-    /// <see cref="PinnedReserveBytes"/>, at most the cache. The rest of the cache stays in ordinary memory, read without overlap. Zero when the
-    /// host reports no available memory.</summary>
-    public static long PinnedBudgetBytes(long hostNeedBytes, long? availableBytes) =>
-        availableBytes is long available ? Math.Clamp(available - PinnedReserveBytes, 0, Math.Max(0, hostNeedBytes)) : 0;
+    /// <see cref="PinnedReserveBytes"/>, at most the cache, and at most what the process-wide cap (<see cref="PinnedHostMemory.ProcessCapBytes"/>,
+    /// half the RAM) leaves beside the <paramref name="pinnedNowBytes"/> already locked. The rest of the cache stays in ordinary memory, read
+    /// without overlap. Zero when the host reports no available or total memory.</summary>
+    public static long PinnedBudgetBytes(long hostNeedBytes, long? availableBytes, long? totalBytes, long pinnedNowBytes)
+    {
+        if (availableBytes is not long available || totalBytes is not long total || total <= 0)
+            return 0;
+        long room = Math.Min(available - PinnedReserveBytes(total), PinnedHostMemory.ProcessCapBytes(total) - pinnedNowBytes);
+        return Math.Clamp(room, 0, Math.Max(0, hostNeedBytes));
+    }
 
     /// <summary>Throws when an offloaded cache's host bytes exceed the host's available bytes (no check when the host reports none).</summary>
     /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
@@ -455,7 +466,8 @@ public sealed class FastFramesPipeline : IDisposable
         {
             long need = KvNeedFor(latentFrames, offloadCache);
             long pinnedBudget = CheckHostCacheFits(latentFrames, offloadCache);
-            // An offloaded cache keeps two blocks' rows on the device and the rest on the host, page-locked within the budget.
+            // An offloaded cache keeps two blocks' rows on the device and the rest on the host, page-locked within the budget. Both modes store
+            // in CacheDType: F16 only where the attention's planned row casts every prefix length to F16 with saturation, else the branch dtype.
             FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache, CacheDType(latentFrames), pinnedBudget);
             try
             {

@@ -29,6 +29,8 @@ public sealed unsafe class BackendHostRowTransfer(IBackend backend) : IHostRowTr
         CheckRows(source, firstRow, rowCount, host);
         using Tensor rows = new(new TensorShape(rowCount, source.Shape[1]), source.DType);
         StridedCopies.SliceAxis(_backend, rows, source, axis: 0, firstRow, rowCount);
+        // A backend that records ops for a later submit has run the slice once this returns.
+        _backend.Sync();
         ReadOnlySpan<byte> bytes = rows.AsReadOnlySpan<byte>();
         bytes.CopyTo(new Span<byte>((void*)host, bytes.Length));
     }
@@ -39,6 +41,8 @@ public sealed unsafe class BackendHostRowTransfer(IBackend backend) : IHostRowTr
         CheckRows(target, firstRow, rowCount, host);
         using Tensor view = new((void*)host, new TensorShape(rowCount, target.Shape[1]), target.DType);
         StridedCopies.ScatterAxis(_backend, target, view, axis: 0, firstRow);
+        // The host rows may be written by the next download as soon as this returns, so the scatter must have read them.
+        _backend.Sync();
         return HostTransferToken.None;
     }
 
@@ -53,9 +57,6 @@ public sealed unsafe class BackendHostRowTransfer(IBackend backend) : IHostRowTr
 
     /// <inheritdoc/>
     public void Release(HostTransferToken token) { }
-
-    /// <inheritdoc/>
-    public void Synchronize() => _backend.Sync();
 
     /// <summary>Checks a rows call against a token-major <c>[rows, width]</c> tensor.</summary>
     /// <exception cref="ArgumentException">The tensor is not rank 2, the range leaves it, or the host pointer is null.</exception>
