@@ -1,0 +1,6 @@
+# hartsy-ref:cpu plus diffusers at the commit the RMBG 3.0 reference is pinned to (pipeline_bria_fibo2.py, image_processor.py).
+# Build:  docker build -f tools/rmbg3-parity/Dockerfile.ref -t hartsy-ref:rmbg3 tools/rmbg3-parity
+# CPU only: it runs prep_reference.py (preprocessing, sigmas, prompt, tokens). The 8B transformer run is dump_reference.py on a GPU.
+FROM hartsy-ref:cpu
+RUN pip install --no-cache-dir https://github.com/huggingface/diffusers/archive/98dfc1aa4146e0d8bcbdb2d00ff68e698ce3304c.zip \
+ && python -c "import diffusers;from diffusers.pipelines.bria_fibo2.image_processor import BriaFibo2ImageProcessor;print(diffusers.__version__)"
