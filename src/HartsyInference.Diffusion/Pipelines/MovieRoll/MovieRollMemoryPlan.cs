@@ -44,16 +44,28 @@ internal static class MovieRollMemoryPlan
 
     /// <summary>The storage type of this run's KV cache. <paramref name="setting"/> is <c>vram.movieRollKv</c>: <c>f32</c> and <c>f16</c> force the choice. Auto (null,
     /// empty or <c>auto</c>) keeps F32, the parity lane, unless the F32 estimate needs more than the flat margin (<see cref="FloorBytes"/>) and the card cannot
-    /// then hold the whole DiT beside it: <paramref name="deviceFreeBytes"/> less the shared weights and the F32 headroom is under <paramref name="blockBytes"/>.
-    /// A backend with no device memory to report (<paramref name="deviceFreeBytes"/> not positive) stays F32. Every clip the flat margin covered, on any card, stays F32.</summary>
-    internal static DType ChooseKvStorage(string? setting, Estimate f32, long deviceFreeBytes, long sharedBytes, long blockBytes)
+    /// then hold what the DiT keeps on it beside that headroom: <paramref name="freeAfterSharedBytes"/> (see <see cref="FreeAfterShared"/>) less the F32 headroom is
+    /// under <paramref name="blockBytes"/> (all the DiT's blocks when they stay resident, the widest one when a loader feeds them). A backend with no device
+    /// memory to report (<paramref name="freeAfterSharedBytes"/> not positive) stays F32. Every clip the flat margin covered, on any card, stays F32.</summary>
+    internal static DType ChooseKvStorage(string? setting, Estimate f32, long freeAfterSharedBytes, long blockBytes)
     {
         if (string.Equals(setting, KvF32, StringComparison.OrdinalIgnoreCase)) return DType.F32;
         if (string.Equals(setting, KvF16, StringComparison.OrdinalIgnoreCase)) return DType.F16;
-        if (deviceFreeBytes <= 0) return DType.F32;
+        if (freeAfterSharedBytes <= 0) return DType.F32;
         bool beyondTheFlatMargin = f32.HeadroomBytes > FloorBytes;
-        bool wholeDitFits = deviceFreeBytes - sharedBytes - f32.HeadroomBytes >= blockBytes;
+        bool wholeDitFits = freeAfterSharedBytes - f32.HeadroomBytes >= blockBytes;
         return beyondTheFlatMargin && !wholeDitFits ? DType.F16 : DType.F32;
+    }
+
+    /// <summary>The device's free bytes after the DiT's shared weights are placed and the allocator pool is trimmed, as <c>BlockStreamingScope</c> measures them
+    /// before it sizes the resident prefix (free memory counts pool-retained buffers as used, so an untrimmed read carries earlier generations' transients). The
+    /// auto choice of the cache type reads this, so one request on one card gets one answer whatever ran before it. The scope preloads the same weights next,
+    /// which finds them placed.</summary>
+    internal static long FreeAfterShared(HartsyInference.Core.Backends.IBackend backend, IEnumerable<Tensor> sharedWeights)
+    {
+        backend.PreloadWeights(sharedWeights);
+        backend.TrimMemoryPool();
+        return backend.FreeMemoryBytes();
     }
 
     /// <summary>Estimates the run <paramref name="options"/> describes on a latent grid of <paramref name="latentHeight"/> × <paramref name="latentWidth"/>

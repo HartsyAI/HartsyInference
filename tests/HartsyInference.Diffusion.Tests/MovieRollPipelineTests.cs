@@ -113,7 +113,7 @@ public sealed class MovieRollPipelineTests(ITestOutputHelper output)
     }
 
     /// <summary>The bound on the relative RMS of the clean latents of the whole rolling run (tiny DiT, CPU, F32 weights, 5 chunks, a recompute, CFG) between an
-    /// F16-KV cache and an F32-KV cache on the same noise. Measured 2026-12-04 on seeds 7, 11 and 23: 5.66e-6, 6.09e-6 and 5.60e-6 (one F16 rounding of a stored value is
+    /// F16-KV cache and an F32-KV cache on the same noise. Measured 2026-12-03 on seeds 7, 11 and 23: 5.66e-6, 6.09e-6 and 5.60e-6 (one F16 rounding of a stored value is
     /// 2^-11 = 4.9e-4 relative; the rollout averages it over every value a window attends); the bound is 5e-5, about eight times the worst. The tiny
     /// config says the cache is read back right at every kind of step; it does not measure the released model, whose rollout amplifies a small difference
     /// (the F16 weights alone move the final latents by 0.56, PARITY_VERIFICATION.md), so a real-weight comparison is a separate run.</summary>

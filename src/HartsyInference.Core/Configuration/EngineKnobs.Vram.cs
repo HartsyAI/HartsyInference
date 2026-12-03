@@ -37,12 +37,15 @@ public static partial class EngineKnobs
         BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type.");
 
     /// <summary>The element type of MovieRoll's KV cache: unset or <c>auto</c>, <c>f32</c> or <c>f16</c>.</summary>
-    /// <remarks>Auto keeps F32 (the parity lane) for every clip whose estimated need beside the DiT is within the flat 6 GiB margin MovieRoll always kept free, and
-    /// for a card that holds the whole DiT beside the F32 cache; it narrows the cache to F16 (half the bytes, values rounded to F16 and saturated at 65504) only
-    /// when the F32 cache would push the DiT's blocks off the card. <c>f32</c> and <c>f16</c> force the choice, for a parity run or a card-size experiment.</remarks>
+    /// <remarks>Auto keeps F32 (the parity lane) for every clip whose estimated need beside the DiT is within the flat 6 GiB margin MovieRoll always kept free (17 and 33
+    /// frames at 480x272 on any card), and for a clip over it when the card holds what the DiT keeps on it (all its blocks, or the one in flight when a loader feeds
+    /// them) beside the F32 headroom, measured as the block streamer measures free memory (shared weights placed, pool trimmed). A clip over the margin that the card
+    /// cannot hold that way gets an F16 cache (half the bytes, values rounded to F16 and saturated at 65504): for example 81 frames at 480x272 on a 12 GB card, or the
+    /// default 81 frames at 864x480 on a 24 GB card. A parity or reference run of such a clip needs <c>vram.movieRollKv=f32</c> to reproduce the F32 cache. <c>f32</c>
+    /// and <c>f16</c> force the choice on any card.</remarks>
     public static readonly Knob<string?> MovieRollKv =
         Choice("vram.movieRollKv", KnobScope.Runtime, KnobDomain.Vram,
-            "Element type of MovieRoll's KV cache: auto (the default: F32, F16 only when the F32 cache would push DiT blocks off the card), f32, or f16.",
+            "Element type of MovieRoll's KV cache: auto (the default: F32, F16 only for a clip over the 6 GiB flat margin whose F32 cache the card cannot hold beside the DiT; set f32 to reproduce F32 numbers for such a clip), f32, or f16.",
             "auto", "f32", "f16");
 
     /// <summary>Makes LLMs keep GGUF weights compressed and use QuantizedMatMul instead of caching an F16 dequant.</summary>

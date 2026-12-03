@@ -100,7 +100,7 @@ public sealed class MovieRollMemoryPlanTests
 
     /// <summary>Auto's choice on a card: the sizes of the 24,082 MB card's plan lines (22,504 MB free after the 438 MB of shared weights) and the DiT's 54 blocks.</summary>
     private static DType Choose(int frames, int width, int height, long freeAfterOthersBytes, string? setting = null) =>
-        MovieRollMemoryPlan.ChooseKvStorage(setting, PlanFor(frames, width, height), freeAfterOthersBytes, SharedBytes, Blocks * BlockBytes);
+        MovieRollMemoryPlan.ChooseKvStorage(setting, PlanFor(frames, width, height), freeAfterOthersBytes > 0 ? freeAfterOthersBytes - SharedBytes : 0, Blocks * BlockBytes);
 
     [Fact]
     public void AutoKeepsF32ForEveryClipTheFlatMarginCoveredOnAnyCard()
@@ -129,6 +129,52 @@ public sealed class MovieRollMemoryPlanTests
         Assert.Equal(DType.F32, Choose(81, 864, 480, card24, "f32"));
         Assert.Equal(DType.F16, Choose(17, 480, 272, 70_000 * Mb, "F16"));
         Assert.Equal(DType.F16, Choose(81, 864, 480, card24, "auto"));
+    }
+
+    [Fact]
+    public void TheAutoChoiceReadsFreeMemoryAsTheScopeDoesAndDoesNotDependOnWhatThePoolHolds()
+    {
+        // The 864x480 clip's F32 headroom is 21,350 MiB: the whole DiT (54 x 280 MB) fits beside it only on a card with 36,908 MiB free before the shared weights.
+        long f32Headroom = PlanFor(81, 864, 480).HeadroomBytes;
+        long enough = OtherBytes + SharedBytes + 54 * BlockBytes + f32Headroom;
+        foreach (long pool in new[] { 0L, 2048 * Mb, 5120 * Mb })
+        {
+            // Exactly enough: F32 whatever earlier generations left in the allocator pool (an untrimmed read would see the pool as used and flip to F16).
+            Assert.Equal(DType.F32, ChooseOnADevice(enough, pool));
+            // One MiB short: F16, the same for every pool.
+            Assert.Equal(DType.F16, ChooseOnADevice(enough - Mb, pool));
+        }
+        // The reading itself is the same: shared weights placed, pool trimmed.
+        long reading = ReadFreeAfterShared(enough, pool: 0);
+        Assert.Equal(reading, ReadFreeAfterShared(enough, pool: 3072 * Mb));
+        Assert.Equal(enough - OtherBytes - SharedBytes, reading);
+    }
+
+    [Fact]
+    public void ALoaderFedDitIsComparedOnTheBlockInFlightNotAlwaysNarrowed()
+    {
+        // With a loader the DiT keeps one block on the card: 48 GB free holds the F32 headroom beside it, so F32; a card without room narrows.
+        MovieRollMemoryPlan.Estimate f32 = PlanFor(81, 864, 480);
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, f32, f32.HeadroomBytes + BlockBytes, BlockBytes));
+        Assert.Equal(DType.F16, MovieRollMemoryPlan.ChooseKvStorage(null, f32, f32.HeadroomBytes + BlockBytes - 1, BlockBytes));
+        Assert.Equal(DType.F32, MovieRollMemoryPlan.ChooseKvStorage(null, f32, 48_000 * Mb, BlockBytes));
+    }
+
+    private static DType ChooseOnADevice(long capacityBytes, long poolBytes)
+    {
+        FakeDevice device = new(capacityBytes) { PoolBytes = poolBytes };
+        device.Upload([device.Marker(OtherBytes)]);
+        FakeDenoiser denoiser = new(device, Blocks, BlockBytes, SharedBytes);
+        long free = MovieRollMemoryPlan.FreeAfterShared(device.Backend, denoiser.EnumerateSharedWeights());
+        return MovieRollMemoryPlan.ChooseKvStorage(null, PlanFor(81, 864, 480), free, Blocks * BlockBytes);
+    }
+
+    private static long ReadFreeAfterShared(long capacityBytes, long pool)
+    {
+        FakeDevice device = new(capacityBytes) { PoolBytes = pool };
+        device.Upload([device.Marker(OtherBytes)]);
+        FakeDenoiser denoiser = new(device, Blocks, BlockBytes, SharedBytes);
+        return MovieRollMemoryPlan.FreeAfterShared(device.Backend, denoiser.EnumerateSharedWeights());
     }
 
     [Fact]
@@ -205,7 +251,10 @@ public sealed class MovieRollMemoryPlanTests
 
         public long UsedBytes { get; private set; }
 
-        public long FreeBytes => _capacity - UsedBytes;
+        /// <summary>Bytes the allocator pool retains from earlier work: counted as used by <see cref="FreeBytes"/> until the pool is trimmed.</summary>
+        public long PoolBytes { get; set; }
+
+        public long FreeBytes => _capacity - UsedBytes - PoolBytes;
 
         public long Capacity => _capacity;
 
@@ -251,6 +300,9 @@ public sealed class MovieRollMemoryPlanTests
                     return null;
                 case "FreeWeights":
                     device.Free((IEnumerable<Tensor>)args![0]!);
+                    return null;
+                case "TrimMemoryPool":
+                    device.PoolBytes = 0;
                     return null;
                 default:
                     return null;

@@ -127,18 +127,19 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         else
         {
             string? setting = EngineKnobs.MovieRollKv.Value;
-            // A device memory figure only where blocks can stream (a backend with a streaming cache): the CPU backend keeps F32. A loader-fed DiT holds no
-            // block beside the cache, so no whole-DiT fit is possible there.
-            long free = Backend.StreamingCache is null ? 0 : Backend.FreeMemoryBytes();
-            long shared = 0, blockBytes = 0;
-            if (free > 0)
+            bool auto = string.IsNullOrEmpty(setting) || string.Equals(setting, "auto", StringComparison.OrdinalIgnoreCase);
+            // Only auto reads the card, and only where blocks can stream (a backend with a streaming cache; the CPU backend keeps F32). The reading is the
+            // streaming scope's own (shared weights placed, pool trimmed), so a request gets the same choice whatever the pool held from earlier runs.
+            long freeAfterShared = auto && Backend.StreamingCache is not null ? MovieRollMemoryPlan.FreeAfterShared(Backend, _dit.EnumerateSharedWeights()) : 0;
+            // What the DiT keeps on the card beside the headroom: every block when they stay resident, the one block in flight when a loader feeds them.
+            long blockBytes = 0;
+            if (freeAfterShared > 0)
             {
-                foreach (Tensor weight in _dit.EnumerateSharedWeights()) shared += weight.DType.ComputeByteCount(weight.ElementCount);
-                for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
-                if (ditStreamsFromTheLoader) blockBytes = long.MaxValue;
+                if (ditStreamsFromTheLoader) blockBytes = StreamingWindow.WidestBlockBytes(_dit);
+                else for (int i = 0; i < blocks; i++) blockBytes += _dit.GetBlock(i).EstimatedWeightBytes;
             }
-            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, free, shared, blockBytes);
-            why = string.IsNullOrEmpty(setting) || string.Equals(setting, "auto", StringComparison.OrdinalIgnoreCase) ? "auto" : $"vram.movieRollKv={setting}";
+            storage = MovieRollMemoryPlan.ChooseKvStorage(setting, f32, freeAfterShared, blockBytes);
+            why = auto ? "auto" : $"vram.movieRollKv={setting}";
         }
         MovieRollMemoryPlan.Estimate memory = storage == DType.F32 ? f32 : MovieRollMemoryPlan.Plan(options, window, blocks, latentHeight, latentWidth, hidden, mlp, storage);
         Logs.Info($"[MovieRollPipeline] Memory estimate: window {memory.PeakWindowFrames} latent frames {memory.ActivationBytes >> 20} MiB of activations, "
