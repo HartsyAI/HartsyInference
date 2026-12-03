@@ -2,6 +2,7 @@ using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -210,6 +211,9 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             using Tensor latents = SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise);
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
             long decodeStart = Stopwatch.GetTimestamp();
+            // The host's available memory at the start of the decode, so a slow decode carries its own explanation: a decode measured at 364 s against 24 s on a PC with 1 to 2 GB free paged.
+            if (HostMemoryInfo.AvailableBytes() is long hostAvailable)
+                Logs.Info($"[MovieRollPipeline] Host memory available at the start of the decode: {hostAvailable >> 20} MB.");
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
             using Tensor unscaled = new(latents.Shape, DType.F32);
             Backend.Scale(unscaled, latents, 1f / _vae.Config.ScalingFactor);
