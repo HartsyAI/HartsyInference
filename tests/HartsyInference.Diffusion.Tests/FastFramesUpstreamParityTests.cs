@@ -99,19 +99,35 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
     [Trait("Category", "GpuIntegration")]
     public void AnOffloadedFrameCacheGivesTheSameClipOnCuda()
     {
+        using IBackend cuda = HartsyInference.Engine.BackendFactory.CreateCuda(0);
+        AssertOffloadedClipMatchesResident(cuda);
+    }
+
+    /// <summary>The same on Vulkan, whose offloaded cache copies through ordinary ops (<see cref="BackendHostRowTransfer"/>): no page-locked
+    /// memory, no ahead uploads, the same bytes.</summary>
+    [VulkanDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void AnOffloadedFrameCacheGivesTheSameClipOnVulkan()
+    {
+        using IBackend vulkan = HartsyInference.Engine.BackendFactory.CreateVulkan();
+        Assert.Null(vulkan.HostRowTransfer);
+        AssertOffloadedClipMatchesResident(vulkan);
+    }
+
+    private void AssertOffloadedClipMatchesResident(IBackend backend)
+    {
         using TinyModel model = new();
         using Tensor prompt = PaddedPrompt(model);
         SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
 
-        using IBackend cuda = HartsyInference.Engine.BackendFactory.CreateCuda(0);
-        List<FastFramesFrame> expected = new FastFramesPipeline(cuda, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        List<FastFramesFrame> expected = new FastFramesPipeline(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
         {
             StreamingMode = LowVramMode.ForceOff, OffloadFrameCache = false,
         }.Rollout(prompt, noise, Frames).ToList();
         foreach (LowVramMode mode in (LowVramMode[])[LowVramMode.ForceOff, LowVramMode.ForceOn])
         {
-            cuda.FreeWeights(model.Transformer.EnumerateWeights());
-            using FastFramesPipeline offloaded = new(cuda, model.Transformer, model.Refiner, model.Decoder, Tiny)
+            backend.FreeWeights(model.Transformer.EnumerateWeights());
+            using FastFramesPipeline offloaded = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
             {
                 StreamingMode = mode, OffloadFrameCache = true,
             };
