@@ -628,7 +628,15 @@ public sealed partial class AttentionLayer
         }
         context.Tap?.Observe(backend, q, k, v);
         RotateQk(backend, q, k, in context);
-        if (context.KvRewrite is { } rewrite)
+        if (context.KvRewrite is IKvPrefixRewrite prefixRewrite)
+        {
+            KvPrefix prefix = AppendPrefix(backend, q, k, v, prefixRewrite, batch, in context);
+            if (TryAttendPrefixInPlace(backend, q, in prefix, sq, act, tokenMajorShape, in context) is { } attended)
+                return attended;
+            (k, v) = CopyPrefix(backend, q, in prefix, act);
+            skv = prefix.Tokens;
+        }
+        else if (context.KvRewrite is { } rewrite)
         {
             try
             {
