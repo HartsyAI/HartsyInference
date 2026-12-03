@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
@@ -91,6 +92,45 @@ public sealed class MovieRollPipelineTests(ITestOutputHelper output)
         ReadOnlySpan<float> a = frames.AsReadOnlySpan<float>();
         ReadOnlySpan<float> b = expected.AsReadOnlySpan<float>();
         for (int i = 0; i < a.Length; i++) Assert.Equal(b[i], a[i]);
+    }
+
+    [Fact]
+    public void GenerateWritesTheSampledLatentsWhenTheDumpKnobIsSet()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"movieroll-latents-{Guid.NewGuid():N}", "latents.safetensors");
+        try
+        {
+            KnobStore.Set(EngineKnobs.MovieRollDumpLatents, path);
+            using Fixture fixture = new();
+            using SafeTensorsLoader vaeWeights = new();
+            vaeWeights.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "hy15_vae_tiny_z4.safetensors"));
+            HunyuanVideo15VaeConfig config = new()
+            {
+                LatentChannels = Channels, BlockOutChannels = [4, 8, 16, 32, 32], LayersPerBlock = 2,
+                SpatialCompression = 16, TemporalCompression = 4, ScalingFactor = 2f,
+            };
+            HunyuanVideo15Vae vae = new(config);
+            vae.LoadWeights(vaeWeights.GetAllTensors()
+                .Where(pair => pair.Key.StartsWith("encoder.", StringComparison.Ordinal) || pair.Key.StartsWith("decoder.", StringComparison.Ordinal))
+                .ToDictionary(pair => pair.Key, pair => pair.Value));
+            using MovieRollPipeline pipeline = new(fixture.Backend, fixture.Dit, vae, MovieRollSchedule.Base(4, 2, 5.0));
+
+            using Tensor frames = pipeline.Generate(Options, fixture.Qwen, fixture.ByT5, fixture.NegativeQwen, fixture.NegativeByt5, Height, Width, SeededNoise(7));
+
+            using SafeTensorsLoader written = new();
+            written.Load(path);
+            using Tensor dumped = written.GetTensor("latents");
+            using Tensor direct = fixture.DirectSample(SeededNoise(7));
+            Assert.Equal(direct.Shape, dumped.Shape);
+            ReadOnlySpan<float> a = dumped.AsReadOnlySpan<float>();
+            ReadOnlySpan<float> b = direct.AsReadOnlySpan<float>();
+            for (int i = 0; i < a.Length; i++) Assert.Equal(b[i], a[i]);
+        }
+        finally
+        {
+            KnobStore.ResetOverrides();
+            if (File.Exists(path)) File.Delete(path);
+        }
     }
 
     [Theory]
