@@ -81,6 +81,9 @@ def main():
                         help="safetensors with the engine's real text features (`qwen` [1, tokens, 3584] and, when the prompt has quoted glyph text, `byt5` [1, tokens, 1472]), "
                              "written by `--set diagnostics.movieRollDumpText=<file>`: used instead of the seeded stand-ins, so the rollout answers the prompt. "
                              "Without `byt5`, the ByT5 input is 256 zero tokens with a zero mask (no glyph text). The text encoders are not run here")
+    parser.add_argument("--keep-blocks", type=int, default=0,
+                        help="keep the first N blocks on the device after their first load (F32: 0.6 GB each) instead of reloading every block from the file around every forward: "
+                             "fewer reads of the 33 GB file per forward; the rest still stream. 0 (the default) reloads every block")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -129,8 +132,13 @@ def main():
 
     loaded = {"blocks": 0}
 
+    kept = {}
+
     def pre(block_index):
         def hook(module, _args, _kwargs):
+            if block_index < args.keep_blocks and kept.get(block_index):
+                return
+            kept[block_index] = True
             prefix = f"double_blocks.{block_index}."
             own = [k for k in keys if k.startswith(prefix)]
             fill(module, prefix, own)
@@ -145,7 +153,8 @@ def main():
             fill(block, f"double_blocks.{index}.", [k for k in keys if k.startswith(f"double_blocks.{index}.")])
             continue
         block.register_forward_pre_hook(pre(index), with_kwargs=True)
-        block.register_forward_hook(post, with_kwargs=True)
+        if index >= args.keep_blocks:
+            block.register_forward_hook(post, with_kwargs=True)
 
     # The pipeline's constructor reads the glyph prompt format's font and colour tables (Glyph-SDXL-v2 assets); the text path is replaced below, so the
     # formatter is stubbed rather than downloaded.
@@ -232,10 +241,12 @@ def main():
     def recording_forward(latent_model_input, t_expand, *a, **kw):
         started = time.time()
         result = real_forward(latent_model_input, t_expand, *a, **kw)
-        velocity = result[0]
+        # A KV encode call (return_kv) returns no velocity: it is recorded with its input and the frame index it writes at, so the engine can replay it into its own cache.
+        encode = bool(kw.get("return_kv", False))
+        velocity = None if encode or result[0] is None else result[0].detach().to("cpu", torch.float32).clone()
         forwards.append((latent_model_input.detach().to("cpu", torch.float32).clone(), t_expand.detach().to("cpu", torch.float32).clone(),
-                         velocity.detach().to("cpu", torch.float32).clone(), time.time() - started))
-        print(f"forward {len(forwards)}: window {tuple(latent_model_input.shape)} {forwards[-1][3]:.1f}s", flush=True)
+                         velocity, time.time() - started, encode, int(kw.get("current_frame_index", 0))))
+        print(f"forward {len(forwards)}: {'encode' if encode else 'denoise'} window {tuple(latent_model_input.shape)} at frame {forwards[-1][5]} {forwards[-1][3]:.1f}s", flush=True)
         return result
 
     if not args.speed:
@@ -271,10 +282,13 @@ def main():
     tensors = {"latents": latents, "qwen": qwen.contiguous(), "byt5": byt5.contiguous(), "qwen_mask": qwen_mask.to(torch.float32), "byt5_mask": byt5_mask.to(torch.float32)}
     for i, draw in enumerate(draws):
         tensors[f"noise_{i:03d}"] = draw
-    for i, (window, t, velocity, _) in enumerate(forwards):
+    for i, (window, t, velocity, _, encode, frame) in enumerate(forwards):
         tensors[f"forward_{i:03d}.window"] = window.contiguous()
         tensors[f"forward_{i:03d}.t"] = t.contiguous()
-        tensors[f"forward_{i:03d}.velocity"] = velocity.contiguous()
+        if encode:
+            tensors[f"forward_{i:03d}.encode"] = torch.tensor([float(frame)])   # present only for an encode call; its value is the frame index the chunk is written at
+        else:
+            tensors[f"forward_{i:03d}.velocity"] = velocity.contiguous()
     save_file(tensors, os.path.join(args.out, "rollout.safetensors"))
     with open(os.path.join(args.out, "rollout.json"), "w") as handle:
         json.dump({"frames": args.frames, "height": args.height, "width": args.width, "seed": args.seed, "kv_dtype": args.kv_dtype,
