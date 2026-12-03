@@ -9,6 +9,10 @@ public static partial class EngineKnobs
         Bool("diagnostics.threeDPhase", false, KnobScope.Runtime, KnobDomain.Diagnostics, "Prints per-stage wall-clock timings (with a device sync) for the Hunyuan3D and TripoSR mesh pipelines.");
 
     /// <summary>Directory where Wan-Animate's first forward writes per-stage tensor dumps; unset disables dumping.</summary>
+    /// <summary>File where a MovieRoll run writes its text features, for a reference run that cannot run the text encoders itself.</summary>
+    public static readonly Knob<string?> MovieRollDumpText =
+        Str("diagnostics.movieRollDumpText", null, KnobScope.Runtime, KnobDomain.Diagnostics, "File where a MovieRoll run writes its text features as safetensors (qwen [1, tokens, 3584], and byt5 [1, tokens, 1472] when the prompt has quoted glyph text), so a reference run can use them; unset writes nothing.");
+
     public static readonly Knob<string?> AnimateDump =
         Str("diagnostics.animateDump", null, KnobScope.Runtime, KnobDomain.Diagnostics, "Directory where Wan-Animate's first forward writes per-stage tensor dumps; unset disables dumping.");
 
