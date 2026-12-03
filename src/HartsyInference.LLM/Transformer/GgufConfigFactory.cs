@@ -337,7 +337,7 @@ public static class GgufConfigFactory
                 LatentSize = (int)metadata.GetUInt32($"{arch}.moe_latent_size", 0u),
                 LatentNormEps = rmsEps,
                 // Read from the first sparse layer: leading dense layers carry no expert norm.
-                PostExpertNorm = weights.ContainsKey($"model.layers.{firstDense}.mlp.post_expert_norm.weight"),
+                ExpertOutputNorm = weights.ContainsKey($"model.layers.{firstDense}.mlp.post_expert_norm.weight") ? ExpertOutputNorm.ScaleThenRms : ExpertOutputNorm.None,
                 PostExpertNormEps = postNormEps > 0f ? postNormEps : rmsEps,
             };
         }

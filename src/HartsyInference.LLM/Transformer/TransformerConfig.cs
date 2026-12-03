@@ -158,11 +158,29 @@ public sealed record MoeConfig
     /// <summary>Epsilon of the <see cref="LatentSize"/> norm.</summary>
     public float LatentNormEps { get; init; } = 1e-6f;
 
-    /// <summary>Muse Spark's per-expert output norm: each routed row is scaled by <c>post_expert_norm</c> and then RMS-normalized, before its routing weight applies.</summary>
-    public bool PostExpertNorm { get; init; }
+    /// <summary>The norm each routed row passes through before its routing weight applies (Muse Spark scales then normalizes; Ergo normalizes then applies its own expert's scale).</summary>
+    public ExpertOutputNorm ExpertOutputNorm { get; init; }
 
-    /// <summary>Epsilon of the <see cref="PostExpertNorm"/> RMSNorm.</summary>
+    /// <summary>Epsilon of the <see cref="ExpertOutputNorm"/> RMSNorm.</summary>
     public float PostExpertNormEps { get; init; } = 1e-6f;
+
+    /// <summary>Whether each routed expert is gated, <c>down(act(gate(x)) * up(x))</c>; false (Ergo) runs <c>down(act(up(x)))</c> and the checkpoint carries no gate projection.</summary>
+    public bool GatedRoutedExperts { get; init; } = true;
+
+    /// <summary>Whether the shared expert is gated like <see cref="GatedRoutedExperts"/> says of the routed ones; false (Ergo) runs <c>down(act(up(x)))</c>.</summary>
+    public bool GatedSharedExpert { get; init; } = true;
+
+    /// <summary>Whether the shared expert's output passes through a learned RMSNorm (<c>shared_expert.norm.weight</c>) before it joins the routed sum (Ergo).</summary>
+    public bool SharedExpertOutputNorm { get; init; }
+
+    /// <summary>Epsilon of the <see cref="SharedExpertOutputNorm"/> RMSNorm.</summary>
+    public float SharedExpertOutputNormEps { get; init; } = 1e-6f;
+
+    /// <summary>How the routing weights are divided by their sum under <see cref="NormTopKProb"/>; <see cref="RenormConvention.MaxClamp"/> is what every model before Ergo uses.</summary>
+    public RenormConvention RenormConvention { get; init; } = RenormConvention.MaxClamp;
+
+    /// <summary>The epsilon of <see cref="RenormConvention.AddEpsilon"/>.</summary>
+    public float RenormEpsilon { get; init; } = 1e-20f;
 
     /// <summary>Width the routed experts read and write: <see cref="LatentSize"/> when set, else <paramref name="hiddenSize"/>.</summary>
     public int ExpertWidth(int hiddenSize) => LatentSize > 0 ? LatentSize : hiddenSize;
@@ -464,7 +482,7 @@ public sealed record TransformerConfig
 
     /// <summary>True when the layer shape uses any of the Muse Spark block features, none of which the graph-decode, dual-stream or tensor-parallel layer steps implement.</summary>
     public bool UsesGatedResidualBlock => EmbeddingRmsNorm || AttnHeadOutputNorm || AttnOutputGate || PostAttnNormWeightless
-        || PostFfnNormScalesInput || ResidualGates || Moe is { LatentSize: > 0 } or { PostExpertNorm: true };
+        || PostFfnNormScalesInput || ResidualGates || Moe is { LatentSize: > 0 } or { ExpertOutputNorm: not ExpertOutputNorm.None };
 
     /// <summary>Computes the per-head ALiBi slopes (llama.cpp / the original ALiBi paper's geometric schedule): with <c>n2 = 2^floor(log2(nHead))</c>, <c>m0 = 2^(−maxBias/n2)</c>, <c>m1 = 2^(−maxBias/2/n2)</c>, head <c>h</c> gets <c>m0^(h+1)</c> for <c>h &lt; n2</c> else <c>m1^(2(h−n2)+1)</c> (handles non-power-of-two head counts).</summary>
     public static float[] ComputeAlibiSlopes(int nHead, float maxBias)
