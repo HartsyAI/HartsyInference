@@ -131,13 +131,13 @@ public sealed class Rmbg3PrepParityTests(ITestOutputHelper output)
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public void CoverCrop_AndVisionCopy_HaveDiffusersSizesAndTokenCounts(string name)
+    public void CoverCrop_AndVisionCopy_AreDiffusersImageProcessorOutputs(string name)
     {
         JsonElement c = Case(name);
         (int sw, int sh) = Pair(c.GetProperty("source"));
         (int w, int h) = Pair(c.GetProperty("trained"));
         Qwen3VlImageProcessor processor = new(Qwen3VlVisionConfig.Qwen3Vl8B, 3136, 1605632, imageMean: [0.5f, 0.5f, 0.5f], imageStd: [0.5f, 0.5f, 0.5f]);
-        using Fibo2EditImages.Prepared prepared = Fibo2EditImages.Prepare([Synth(sw, sh)], w, h, processor, 32);
+        using Fibo2EditImages.Prepared prepared = Fibo2EditImages.Prepare([Synth(sw, sh)], w, h, processor, 32, pilResampling: true);
 
         byte[] crop = FromTensor(prepared.Pixels[0], static v => (v + 1f) * 127.5f);
         byte[] vision = FromTensor(prepared.Vision[0], static v => v * 255f, hwc: true);
@@ -150,9 +150,15 @@ public sealed class Rmbg3PrepParityTests(ITestOutputHelper output)
         double visionGap = BlockGap(vision, vw, vh, c.GetProperty("vision").GetProperty("blocks"));
         output.WriteLine($"{name}: crop {w}x{h} block-mean gap {cropGap:F2}, vision {vw}x{vh} block-mean gap {visionGap:F2}; "
             + $"crop exact {Sha(crop) == c.GetProperty("crop").GetProperty("sha256").GetString()}, vision exact {Sha(vision) == c.GetProperty("vision").GetProperty("sha256").GetString()}");
-        // The pixels are not asserted yet: the engine's cover-crop is bicubic where diffusers' is PIL Lanczos (see the gated per-pixel test and
-        // docs/Research/RMBG3_EVALUATION.md). The sizes and the vision token count are the part that already agrees.
-        Assert.True(cropGap < 1.0 && visionGap < 1.0, $"block means differ by {cropGap:F2} / {visionGap:F2} levels");
+        Assert.Equal(c.GetProperty("crop").GetProperty("sha256").GetString(), Sha(crop));
+        if (Pair(c.GetProperty("thumbnail")) == (vw, vh))
+            Assert.Equal(c.GetProperty("vision").GetProperty("sha256").GetString(), Sha(vision));
+        else
+        {
+            // The processor then resizes the thumbnail to the 32-pixel grid. transformers 5 does that with torchvision's uint8 bicubic, which
+            // differs from PIL's fixed-point bicubic (the engine's) by at most one level on a few pixels (measured: mean 0.002 on the test picture).
+            Assert.True(visionGap < 0.05, $"vision block means differ by {visionGap:F3} levels");
+        }
     }
 
     private static unsafe byte[] FromTensor(Tensor tensor, Func<float, float> toLevel, bool hwc = false)
@@ -210,10 +216,12 @@ public sealed class Rmbg3PrepParityTests(ITestOutputHelper output)
             JsonElement c = Case(name);
             (int sw, int sh) = Pair(c.GetProperty("source"));
             (int w, int h) = Pair(c.GetProperty("trained"));
-            using Fibo2EditImages.Prepared prepared = Fibo2EditImages.Prepare([Synth(sw, sh)], w, h, processor, 32);
+            using Fibo2EditImages.Prepared prepared = Fibo2EditImages.Prepare([Synth(sw, sh)], w, h, processor, 32, pilResampling: true);
             byte[] crop = FromTensor(prepared.Pixels[0], static v => (v + 1f) * 127.5f);
             byte[] vision = FromTensor(prepared.Vision[0], static v => v * 255f);
             output.WriteLine($"{name}: crop {Diff(crop, dir, name + ".crop.npy")}; vision {Diff(vision, dir, name + ".vision.npy")}");
+            File.WriteAllBytes(Path.Combine(dir, name + ".engine-crop.bin"), crop);
+            File.WriteAllBytes(Path.Combine(dir, name + ".engine-vision.bin"), vision);
         }
     }
 
