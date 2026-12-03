@@ -1,5 +1,7 @@
 using System.Text.Json.Nodes;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Imaging;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Dispatch;
@@ -19,14 +21,31 @@ public static class Rmbg3Matte
     /// <summary>The card's seed, so a cutout is reproducible.</summary>
     public const int Seed = 0;
 
-    /// <summary>The card whose torch generator layout the starting noise follows: an NVIDIA L40S (142 multiprocessors, 1,536 threads each), the card the model card quotes its
+    /// <summary>The layout the starting noise follows when the device exposes no multiprocessor count (see <see cref="LayoutFor"/>): an NVIDIA L40S (142 multiprocessors, 1,536 threads each), the card the model card quotes its
     /// memory and speed on. PyTorch's CUDA <c>randn</c> lays a large tensor out by the card (see <see cref="TorchCudaNoise"/>), so "seed 0" is one tensor per card model; this is
     /// the one for the card the card's figures come from, and it is also the layout of every card with at least 85 multiprocessors of 1,536 threads or 64 of 2,048 on a 1 MP latent
     /// whose block count it does not cap. It is an assumption about which card produced any given upstream output, not a measurement.</summary>
     public static readonly TorchCudaNoise.Geometry UpstreamGpu = new(142, 1536);
 
-    /// <summary>The starting noise of a matte for <paramref name="seed"/>: torch's CUDA generator on <see cref="UpstreamGpu"/>. The caller disposes the tensor.</summary>
-    public static Tensor Noise(TensorShape shape, int seed) => TorchCudaNoise.Randn(shape, seed, UpstreamGpu);
+    /// <summary>The layout the noise follows on a device with the given <paramref name="limits"/>: the card's own (so seed 0 is what torch draws on that card), or
+    /// <see cref="UpstreamGpu"/> when the device exposes none (CPU, Vulkan). <paramref name="own"/> says which was taken.</summary>
+    public static TorchCudaNoise.Geometry LayoutFor(GpuLaunchLimits? limits, out bool own)
+    {
+        own = limits is { MultiprocessorCount: > 0, MaxThreadsPerMultiprocessor: >= 256 };
+        return own ? new TorchCudaNoise.Geometry(limits!.Value.MultiprocessorCount, limits.Value.MaxThreadsPerMultiprocessor) : UpstreamGpu;
+    }
+
+    /// <summary>The starting noise of a matte for <paramref name="seed"/>: torch's CUDA generator in the layout of the card the denoiser runs on
+    /// (<paramref name="limits"/>), else on <see cref="UpstreamGpu"/>; the layout used is logged. The caller disposes the tensor.</summary>
+    public static Tensor Noise(TensorShape shape, int seed, GpuLaunchLimits? limits = null)
+    {
+        TorchCudaNoise.Geometry layout = LayoutFor(limits, out bool own);
+        Logs.Info(own
+            ? $"[Rmbg3] Matte noise: torch's CUDA generator in this card's layout ({layout.MultiProcessorCount} multiprocessors x {layout.MaxThreadsPerMultiProcessor} threads), seed {seed}."
+            : $"[Rmbg3] Matte noise: torch's CUDA generator in the fixed layout of an L40S ({layout.MultiProcessorCount} multiprocessors x {layout.MaxThreadsPerMultiProcessor} threads; "
+              + $"this device reports no multiprocessor count), seed {seed}.");
+        return TorchCudaNoise.Randn(shape, seed, layout);
+    }
 
     /// <summary>Whether <paramref name="spec"/> is one of the RMBG 3.0 catalog entries.</summary>
     public static bool Handles(ModelSpec spec)

@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Features;
@@ -32,4 +33,38 @@ public sealed class Rmbg3MatteNoiseTests
 
     [Fact]
     public void TheDefaultSeedIsTheCardsZero() => Assert.Equal(0, Rmbg3Matte.Seed);
+
+    [Fact]
+    public void ADeviceThatReportsItsLaunchLimits_GetsItsOwnLayout()
+    {
+        TorchCudaNoise.Geometry layout = Rmbg3Matte.LayoutFor(new GpuLaunchLimits(28, 1536), out bool own);
+        Assert.True(own);
+        Assert.Equal(new TorchCudaNoise.Geometry(28, 1536), layout);
+        using Tensor matte = Rmbg3Matte.Noise(Latent, 0, new GpuLaunchLimits(28, 1536));
+        using Tensor own3060 = TorchCudaNoise.Randn(Latent, 0, new TorchCudaNoise.Geometry(28, 1536));
+        using Tensor fixedLayout = Rmbg3Matte.Noise(Latent, 0);
+        Assert.Equal(own3060.AsReadOnlySpan<float>().ToArray(), matte.AsReadOnlySpan<float>().ToArray());
+        Assert.NotEqual(fixedLayout.AsReadOnlySpan<float>().ToArray(), matte.AsReadOnlySpan<float>().ToArray());
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0, 1536)]
+    [InlineData(28, 0)]
+    public void ADeviceWithoutUsableLaunchLimits_FallsBackToTheFixedLayout(int? sms, int? threads)
+    {
+        GpuLaunchLimits? limits = sms is null ? null : new GpuLaunchLimits(sms.Value, threads!.Value);
+        Assert.Equal(Rmbg3Matte.UpstreamGpu, Rmbg3Matte.LayoutFor(limits, out bool own));
+        Assert.False(own);
+    }
+
+    [Fact]
+    public void ACudaContext_ReportsItsMultiprocessorsAndThreadsPerMultiprocessor()
+    {
+        if (!HartsyInference.Cuda.CudaContext.IsAvailable() || HartsyInference.Cuda.CudaContext.GetDeviceCount() == 0)
+            return; // No CUDA device in this lane: nothing to read.
+        using HartsyInference.Cuda.CudaContext context = new(0);
+        Assert.InRange(context.MultiprocessorCount, 1, 1024);
+        Assert.InRange(context.MaxThreadsPerMultiprocessor, 256, 4096);
+    }
 }
