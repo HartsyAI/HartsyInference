@@ -112,6 +112,49 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
+    /// <summary>The decode's live activations as multiples of the largest one (one latent frame's last level): the decoder holds many at once (a resnet's input, its conv outputs, the norms, the
+    /// residual, the level before). Measured on 2026-12-03: 864x480, chunk 2, RTX 4090: the process held about 21.6 GiB, so (21.6 GiB less the decoder's 3.2 GiB of weights and about 0.6 GiB of
+    /// context) / 2 latent frames / 0.8 GiB = 10.9 times; 480x272, chunk 1, RTX 3060: 7.1 GiB whole-card, about 12 times. 11 is the figure used.</summary>
+    internal const int DecodeLiveActivationMultiple = 11;
+
+    /// <summary>The device bytes a decode at this latent grid needs: the decoder's weights plus <see cref="DecodeLiveActivationMultiple"/> largest activations of the chunk the pipeline picks.</summary>
+    internal static long DecodeDeviceBytes(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames) =>
+        decoderWeightBytes + DecodeLiveActivationMultiple * activationBytesPerLatentFrame * chunkFrames;
+
+    /// <summary>Why a decode at <paramref name="width"/> x <paramref name="height"/> cannot run on a device of <paramref name="totalDeviceBytes"/>, or null when it can or when the
+    /// device reports no memory (the CPU backend, an unreadable device). Compared with the device's total, not its free memory: a driver may page the rest, and what is free now says
+    /// little about what is free once the DiT is freed, so only a clip that cannot fit even an empty card is refused.</summary>
+    internal static string? DecodeRefusal(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames, long totalDeviceBytes, int width, int height)
+    {
+        if (totalDeviceBytes <= 0) return null;
+        long need = DecodeDeviceBytes(decoderWeightBytes, activationBytesPerLatentFrame, chunkFrames);
+        if (need <= totalDeviceBytes) return null;
+        // The largest area that fits, at this clip's aspect ratio and in multiples of 16: weights + multiple x (bytes per output pixel) x pixels <= total.
+        double bytesPerPixel = activationBytesPerLatentFrame / (double)Math.Max(1L, (long)width * height);
+        double maxPixels = Math.Max(0, totalDeviceBytes - decoderWeightBytes) / (DecodeLiveActivationMultiple * bytesPerPixel);
+        double scale = Math.Sqrt(maxPixels / ((double)width * height));
+        int exampleWidth = Math.Max(16, (int)(width * scale) / 16 * 16), exampleHeight = Math.Max(16, (int)(height * scale) / 16 * 16);
+        return $"MovieRoll cannot decode a {width}x{height} clip on this device: the decode needs about {need >> 20} MiB (the VAE decoder's {decoderWeightBytes >> 20} MiB of weights "
+            + $"plus about {DecodeLiveActivationMultiple} times the largest activation of one latent frame, {activationBytesPerLatentFrame >> 20} MiB at this size) and the device has "
+            + $"{totalDeviceBytes >> 20} MiB. The largest size it decodes is about {maxPixels / 1e6:F1} megapixels, for example {exampleWidth}x{exampleHeight} at this aspect ratio. "
+            + "Request a smaller size.";
+    }
+
+    /// <summary>Refuses, before any text encoding or sampling, a clip whose decode cannot fit the device (see <see cref="DecodeRefusal"/>); a request that would otherwise sample for minutes
+    /// and fail at the end fails in seconds. Does nothing on a backend that reports no device memory.</summary>
+    public void RequireDecodeFits(int latentHeight, int latentWidth)
+    {
+        long total = Backend.GetVramInfo().TotalBytes;
+        if (total <= 0) return;
+        long weights = 0;
+        foreach (Tensor weight in _vae.EnumerateWeights()) weights += weight.DType.ComputeByteCount(weight.ElementCount);
+        long perFrame = _vae.LargestActivationBytesPerLatentFrame(latentHeight, latentWidth);
+        int chunk = _vae.ChunkFramesFor(latentHeight, latentWidth, DecodeActivationBytes);
+        int compression = _vae.Config.SpatialCompression;
+        string? refusal = DecodeRefusal(weights, perFrame, chunk, total, latentWidth * compression, latentHeight * compression);
+        if (refusal is not null) throw new NotSupportedException(refusal);
+    }
+
     /// <summary>The run's memory estimate with its KV cache type chosen, logged. The F32 estimate decides whether F16 is needed (<see cref="MovieRollMemoryPlan.ChooseKvStorage"/>);
     /// the estimate returned is for the chosen type.</summary>
     private MovieRollMemoryPlan.Estimate PlanMemory(MovieRollSamplerOptions options, int latentHeight, int latentWidth, bool ditStreamsFromTheLoader)
@@ -205,6 +248,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         // the two, which this pipeline does not do yet, so it is refused rather than silently ignored.
         if (!ReferenceEquals(VaeBackend, Backend))
             throw new NotSupportedException("MovieRollPipeline decodes on the DiT backend only; a separate VaeBackend is not wired.");
+        RequireDecodeFits(latentHeight, latentWidth);
         try
         {
             long sampleStart = Stopwatch.GetTimestamp();
