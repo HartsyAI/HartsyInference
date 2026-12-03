@@ -51,8 +51,8 @@ public sealed class Flux2EditStreamingTests
 
         fixture.Edit(LowVramMode.ForceOn);
 
-        // The first forward loads every block, and each later
-        // one loads all but the last, which no later block's forward evicts.
+        // The first forward loads every block; each later one loads all but the last, which lies inside the next forward's prefetch
+        // window (all three blocks do), so the eviction at block 0 keeps it.
         Assert.Equal(blocks + (Forwards - 1) * (blocks - 1), fixture.Cache.Loads);
         Assert.Equal(fixture.Cache.Loads, fixture.Cache.Releases);
         Assert.Empty(fixture.Cache.Held);

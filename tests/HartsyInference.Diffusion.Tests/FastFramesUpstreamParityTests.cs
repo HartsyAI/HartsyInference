@@ -489,6 +489,79 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         Assert.True(relative < tolerance, $"{what}: relative RMS error {relative:E2} (max abs {maxAbs:E2}) against upstream, tolerance {tolerance:E1}");
     }
 
+    /// <summary>Paths that skip the prefix sizing keep the cache-only check after the placement: a clip whose tiny cache fits 64 MB free still
+    /// runs there, though 64 MB is short of the 1 GiB activation allowance the sized path requires.</summary>
+    [Theory]
+    [InlineData(LowVramMode.ForceOn, false)]
+    [InlineData(LowVramMode.ForceOn, null)]
+    [InlineData(LowVramMode.Auto, false)]
+    public void AClipOnAPathThatSkipsTheSizingIsCheckedForItsCacheOnly(LowVramMode mode, bool? offloadFrameCache)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend cpu = new();
+        IBackend backend = ReportedVramBackend.Wrap(cpu, freeBytes: 64L << 20, totalBytes: 80L << 30, out _);
+
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = mode,
+            OffloadFrameCache = offloadFrameCache,
+        };
+
+        Assert.Equal(Frames, pipeline.Rollout(prompt, noise, Frames).Count());
+    }
+
+    /// <summary>A warm pinned prefix reused while still resident skips the sizing, so the second clip is checked for its cache only even when the
+    /// free memory has fallen below the activation allowance since the first.</summary>
+    [Fact]
+    public void AWarmPrefixReusedWhileResidentIsCheckedForItsCacheOnly()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend cpu = new();
+        IBackend backend = ReportedVramBackend.Wrap(cpu, freeBytes: 64L << 30, totalBytes: 80L << 30, out ReportedVramBackend reported);
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = LowVramMode.Auto,
+        };
+        Assert.Equal(Frames, pipeline.Rollout(prompt, noise, Frames).Count());
+        Assert.True(pipeline.GeneratorResident);
+
+        reported.FreeBytes = 64L << 20;
+
+        Assert.Equal(Frames, pipeline.Rollout(prompt, noise, Frames).Count());
+    }
+
+    /// <summary>Where the placement sized the prefix and the cache mode is automatic, a clip the placement could not make room for even at prefix 0
+    /// is refused before its first frame, in MB, with the retry named.</summary>
+    [Fact]
+    public void ASizedPlacementThatCannotHoldTheActivationAllowanceIsRefusedBeforeTheFirstFrame()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend cpu = new();
+        IBackend backend = ReportedVramBackend.Wrap(cpu, freeBytes: 64L << 20, totalBytes: 80L << 30, out _);
+        int frames = 0;
+
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = LowVramMode.Auto,
+        };
+
+        InvalidOperationException refused = Assert.Throws<InvalidOperationException>(() =>
+        {
+            foreach (FastFramesFrame _ in pipeline.Rollout(prompt, noise, Frames)) frames++;
+        });
+        Assert.Equal(0, frames);
+        Assert.Contains("MB free after placing the generator", refused.Message);
+        Assert.Contains("activations 1024 MB", refused.Message);
+        Assert.Contains("a retry places the generator again", refused.Message);
+        Assert.False(pipeline.GeneratorResident);
+    }
+
     /// <summary>The fixture's checkpoints, loaded once per test. The sources stay open until the components are gone, because a
     /// loaded component may read the checkpoint's memory.</summary>
     private sealed class TinyModel : IDisposable
