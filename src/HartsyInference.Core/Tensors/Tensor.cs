@@ -400,6 +400,20 @@ public sealed unsafe class Tensor : IDisposable
     /// <remarks>True even before the lazy host buffer is allocated, since it reflects how the tensor was constructed.</remarks>
     public bool OwnsMemory => _ownsLazy;
 
+    /// <summary>True while this tensor owns its memory lazily, no host buffer has ever been allocated for it, and no backend holds a device copy that was written since: nothing has read or
+    /// written it anywhere, so its contents are exactly the zeros the first host access would see (<see cref="EnsureHostBuffer"/> zeroes). A tensor last written on ANOTHER backend (a second
+    /// device, CFG-parallel, Vulkan) has no host buffer either but carries a pending sync callback or an extra binding: its device copy is the data, so it is not "never materialised" and a
+    /// host read would copy that copy back first. A backend uses this to give a never-materialised tensor a zero-filled device buffer instead of uploading those zeros.</summary>
+    internal bool HostStorageNeverMaterialized
+    {
+        get
+        {
+            if (_dataPointer != 0 || !_ownsLazy || _disposed || _gpuSyncCallback is not null || _gpuDisposeCallback is not null || _staleBehindWrite != 0) return false;
+            lock (this)
+                return _extraGpuBindings is not { Count: > 0 } && _gpuSyncCallback is null;
+        }
+    }
+
     /// <summary>Ensures the owned host buffer exists (zeroed on first call) and returns its pointer; borrowed tensors return as-is.</summary>
     /// <remarks>This is the single lazy-allocation chokepoint: GPU activations that are never read on the host
     /// skip it entirely and so never allocate host memory. The CUDA D2H sync callback also calls this to obtain a
