@@ -214,7 +214,7 @@ public sealed class Qwen35ContextReservationTests
     public void OnCuda_TheCacheGrowsMoreThanOnce_InF32AndInF16()
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        foreach ((int prompt, int total, DType expected, double bound) in new[] { (20, 120, DType.F32, 5e-3), (1000, 1200, DType.F16, 4e-2) })
+        foreach ((int prompt, int total, DType expected, double bound) in new[] { (20, 1100, DType.F32, 1e-4), (1000, 2200, DType.F16, 4e-2) })
         {
             using Qwen35Model grown = Tiny(Built);
             using Qwen35Model reference = Tiny(4096);
@@ -238,8 +238,16 @@ public sealed class Qwen35ContextReservationTests
             }
             Assert.True(growths >= 2, $"{expected}: the cache grew {growths} time(s)");
             Assert.Equal(expected, grown.KvStorageDType);   // the dtype never changes mid-request
+            // The reference takes the same steps on a cache that never grows, so the comparison isolates the growth (F32: same arithmetic; F16: only the cache rounding).
             reference.ResetState();
-            float[] want = reference.ForwardLastLogits(cuda, ids);
+            reference.ReserveContext(prompt, 0, cuda);
+            using (Tensor head = new(new TensorShape(1, prompt, reference.DModel), DType.F32))
+            {
+                reference.EmbedLookup(head, ids[..prompt]);
+                using Tensor discarded = reference.ForwardEmbedsHidden(cuda, head, prompt);
+            }
+            float[] want = [];
+            for (int i = prompt; i < total; i++) want = reference.ForwardLastLogits(cuda, [ids[i]]);
             double num = 0, den = 0;
             for (int i = 0; i < want.Length; i++) { num += (want[i] - (double)last[i]) * (want[i] - last[i]); den += (double)want[i] * want[i]; }
             Assert.True(Math.Sqrt(num / den) < bound, $"{expected}: decoded across {growths} growths, relRMS {Math.Sqrt(num / den)}");
