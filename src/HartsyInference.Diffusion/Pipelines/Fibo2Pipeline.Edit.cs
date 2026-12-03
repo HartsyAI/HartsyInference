@@ -105,7 +105,7 @@ public sealed unsafe partial class Fibo2Pipeline
             }
             AfterWeightRelease(() => _transformer.EnumerateWeights(), "denoiser");
             DeviceMemoryTrace.Record(Backend, "fibo2: before VAE decode");
-            using Tensor decoded = DecodeLatent(latent);
+            using Tensor decoded = DecodeLatent(latent, dump);
             DeviceMemoryTrace.Record(Backend, "fibo2: after VAE decode");
             dump?.Write("decoded", decoded);
             return (ImagePostProcessor.TensorToRgbBytes(decoded), (int)decoded.Shape[3], (int)decoded.Shape[2], resolvedSeed);
