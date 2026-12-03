@@ -5,10 +5,10 @@ using HartsyInference.Diffusion.Models.Denoisers;
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>One recorded call of the reference's transformer: a denoise of a window (its velocity is the expected answer) or a KV encode of a clean chunk (it writes the engine's cache at <see cref="Frame"/>).</summary>
-internal sealed record ReplayCall(bool Encode, Tensor Window, float[] Timesteps, int Frame, Tensor? Velocity);
+internal sealed record ReplayCall(bool Encode, Tensor Window, float[] Timesteps, int Frame, Tensor? Velocity, int[]? RecomputeSizes = null, int ExpectedFrame = -1);
 
 /// <summary>What the engine did with one call: the frames its cache held before the call, the window's frames, and for a denoise the relative RMS of its velocity against the recorded one, and that error per latent frame of the window (the newest chunk is the last frames).</summary>
-internal sealed record ReplayResult(int Index, bool Encode, int CachedFramesBefore, int WindowFrames, int DenoiseRound, double? RelativeRms, double[]? PerFrameRms = null);
+internal sealed record ReplayResult(int Index, bool Encode, int CachedFramesBefore, int WindowFrames, int DenoiseRound, double? RelativeRms, double[]? PerFrameRms = null, bool Recompute = false, int RecomputeFrame = -1);
 
 /// <summary>Replays a reference's recorded sequence of transformer calls in order on the engine, teacher forced: each encode call runs <see cref="HunyuanVideo15Dit.StreamEncode"/> on the RECORDED clean chunk, so the
 /// engine's cache follows the reference's inputs and not the engine's own rollout, and each denoise call runs <see cref="HunyuanVideo15Dit.StreamDenoise"/> over that cache and is compared with the recorded velocity. The
@@ -29,6 +29,18 @@ internal static class MovieRollSequenceReplay
             ReplayCall call = calls[i];
             int cached = cache.FrameRanges(firstLayer).Sum(range => range.End - range.Start);
             int frames = (int)call.Window.Shape[2];
+            if (call.RecomputeSizes is not null)
+            {
+                // A KV recompute rebuilds the cache from the recorded clean chunks (upstream's _forward_kv_recompute) and returns the frame the next window starts at.
+                int returned = 0;
+                placed(() =>
+                {
+                    returned = dit.StreamRecompute(backend, call.Window, call.RecomputeSizes, cache, fullHistoryBlocks);
+                    return null;
+                });
+                results.Add(new ReplayResult(i, false, cached, frames, -1, null, null, Recompute: true, RecomputeFrame: returned));
+                continue;
+            }
             if (call.Encode)
             {
                 placed(() =>

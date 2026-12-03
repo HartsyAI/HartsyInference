@@ -10,7 +10,7 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The sequence replay against MovieRoll's OWN transformer class and rolling pipeline at a tiny shape (<c>dump_movieroll_tiny_rollout.py</c>: 4 blocks, 32 wide, seeded random weights, 81 frames of a 2x3 latent grid:
 /// 5 encode-free rounds, 4 encode calls, 4 cached drain windows), on the CPU in seconds. Unlike the older tiny fixtures (a transcription of the upstream blocks), this compares the engine with the real upstream code,
-/// the multi-chunk cache path included. Environment: <c>MOVIEROLL_TINY_DIR</c> the dumper's output folder (<c>tiny_dit.safetensors</c> and <c>rollout.safetensors</c>). Skipped when it is unset. Prints every call;
+/// the multi-chunk cache path and, when the recording has one (a clip of 449 frames reaches the 18-chunk threshold), the KV recompute included. Environment: <c>MOVIEROLL_TINY_DIR</c> the dumper's output folder (<c>tiny_dit.safetensors</c> and <c>rollout.safetensors</c>). Skipped when it is unset. Prints every call;
 /// the bound is <c>MOVIEROLL_TINY_BOUND</c> (default 1e-4: F32 on both sides).</summary>
 public sealed class MovieRollTinyUpstreamReplayTests(ITestOutputHelper output)
 {
@@ -64,18 +64,29 @@ public sealed class MovieRollTinyUpstreamReplayTests(ITestOutputHelper output)
         for (int i = 0; rollout.GetAllTensors().ContainsKey($"forward_{i:000}.window"); i++)
         {
             bool encode = rollout.GetAllTensors().ContainsKey($"forward_{i:000}.encode");
+            bool recompute = rollout.GetAllTensors().ContainsKey($"forward_{i:000}.recompute");
             Tensor window = LatentChannels(rollout.GetTensor($"forward_{i:000}.window"));
             float[] timesteps = rollout.GetTensor($"forward_{i:000}.t").AsReadOnlySpan<float>().ToArray();
+            if (recompute)
+            {
+                int[] sizes = rollout.GetTensor($"forward_{i:000}.recompute").AsReadOnlySpan<float>().ToArray().Select(v => (int)v).ToArray();
+                calls.Add(new ReplayCall(false, window, timesteps, 0, null, sizes, (int)rollout.GetTensor($"forward_{i:000}.recompute_frame").AsReadOnlySpan<float>()[0]));
+                continue;
+            }
             calls.Add(new ReplayCall(encode, window, timesteps, encode ? (int)rollout.GetTensor($"forward_{i:000}.encode").AsReadOnlySpan<float>()[0] : 0,
                 encode ? null : rollout.GetTensor($"forward_{i:000}.velocity")));
         }
 
         List<ReplayResult> results = MovieRollSequenceReplay.Run(backend, dit, calls, qwen, byt5, (int)latents.Shape[3], (int)latents.Shape[4], FullHistory, run => run(), Relative);
         foreach (ReplayResult r in results)
-            output.WriteLine(r.Encode
+            output.WriteLine(r.Recompute
+                ? $"REPLAY {r.Index}: RECOMPUTE of {r.WindowFrames} frames from cache {r.CachedFramesBefore}, returned frame {r.RecomputeFrame} (upstream {calls[r.Index].ExpectedFrame})"
+                : r.Encode
                 ? $"REPLAY {r.Index}: encode at cache {r.CachedFramesBefore}, chunk {r.WindowFrames} frames"
                 : $"REPLAY {r.Index}: denoise cache {r.CachedFramesBefore} window {r.WindowFrames} relative RMS {r.RelativeRms:E3} per frame {string.Join(" ", r.PerFrameRms!.Select(v => v.ToString("E1")))}");
-        double worst = results.Where(r => !r.Encode).Max(r => r.RelativeRms!.Value);
+        foreach (ReplayResult r in results.Where(r => r.Recompute))
+            Assert.Equal(calls[r.Index].ExpectedFrame, r.RecomputeFrame);
+        double worst = results.Where(r => !r.Encode && !r.Recompute).Max(r => r.RelativeRms!.Value);
         Assert.True(worst <= bound, $"worst replayed denoise relative RMS {worst:E3} exceeds {bound:E0}.");
     }
 }
