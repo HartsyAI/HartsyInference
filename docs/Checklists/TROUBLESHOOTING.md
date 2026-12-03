@@ -1493,6 +1493,10 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   times per step because the later steps have larger `dt` and the network is sensitive to its input: MovieRoll's rollout on the same noise and text features ends
   0.125 (F32 weights) and 0.56 (F16 weights) from upstream's, and upstream's own bf16 differs from its F32 by 0.36 and 0.16 on its first two forwards. Compare each forward on
   the reference's own window (teacher forced), compare the Euler algebra, and report the rollout.
+- **A video clip plans every DiT block resident, then runs out of memory in the first KV-cache write.** A flat headroom does not cover a cache that grows with the clip: MovieRoll's F32 cache is 13.5 GiB at 864x480 and 81 frames (26.5 MB per latent frame per block), beside a 15.2 GiB DiT, and the plan line printed "prefix 54 of 54".
+  Read the plan line (`[VRAM] .../denoise plan: ... headroom ... prefix N of M`) against the clip's cache and activation estimate; size the headroom from the clip and let blocks stream (PR #1546; `vram.movieRollKv` forces the cache's type).
+- **An SDPA stand-in for FlashAttention that runs out of memory at a few thousand tokens.** Torch's fused SDPA kernels need four-dimensional inputs; a 3-D `[H, L, D]` call takes the math kernel and builds the full `[H, Lq, Lk]` score matrix (3.6 GiB for an 11,000-token window in bf16).
+  Call it on `[1, H, L, D]` and take the queries in chunks (`fa_shim/flash_attn_interface.py`).
 - **A slow MovieRoll load is the disk.** The engine reads the DiT's 33 GB (F32 file), Qwen's 9.4 GB and the VAE's 5 GB at every process start: 453 s at 105 MB/s from an
   HDD. No engine setting shortens it; keep the models on an SSD and give the host RAM for the page cache. A load reading the whole DiT again at every forward
   (`numerics.movieRollStreamBlocks` on) is slower still on an HDD.
