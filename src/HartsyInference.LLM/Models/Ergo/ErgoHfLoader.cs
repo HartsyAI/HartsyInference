@@ -1,0 +1,238 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Transformer;
+using HartsyInference.LLM.Transformer.Quant;
+using HartsyInference.ModelAssets.SafeTensors;
+
+namespace HartsyInference.LLM.Models.Ergo;
+
+/// <summary>How <see cref="ErgoHfLoader"/> materializes weights.</summary>
+public sealed record ErgoLoadOptions
+{
+    /// <summary>Widen every BF16 matrix to F32 (the CPU backend, and the exact-math comparison against the reference). Off keeps BF16 matrices as views of the mapped shards.</summary>
+    public bool WidenToF32 { get; init; }
+
+    /// <summary>The most bytes the BF16 repo's in-major expert stacks may be transposed into per-expert copies (the engine reads <c>[out, in]</c>). The MXFP4 repo needs no copy.</summary>
+    public long MaxExpertCopyBytes { get; init; } = 4L << 30;
+
+    /// <summary>Lower bound on the residual weight's square (<c>alpha²</c>); Ergo has none, so 0. Tests raise it to show the floor matters.</summary>
+    internal float ResidualAlphaSquaredFloor { get; init; }
+}
+
+/// <summary>An Ergo checkpoint directory (<c>config.json</c> plus safetensors shards in Amazon's native layout, MXFP4 or BF16) as what <see cref="GenericTransformer"/> reads: engine-named
+/// weights, and for the MXFP4 layout the routed experts as <see cref="PackedMxfp4Expert"/>s that are views of the mapped stacks, never copied or widened.</summary>
+/// <remarks>The checkpoint's key set, shapes and dtypes are verified against the config before anything is read (<see cref="ErgoWeightMap"/>). Tensors the engine reads as stored are borrowed views of the
+/// mapped shards, so this object owns them until it is disposed; the router and shared-expert projections the checkpoint stores as <c>(in, out)</c> are transposed copies.</remarks>
+public sealed class ErgoHfLoader : IDisposable
+{
+    private readonly ShardedSafeTensorSet _shards;
+    private readonly List<Tensor> _owned = [];
+    private readonly ErgoLoadOptions _options;
+
+    private ErgoHfLoader(ShardedSafeTensorSet shards, ErgoHfConfig config, ErgoLoadOptions options)
+    {
+        _shards = shards;
+        _options = options;
+        Config = config;
+        Transformer = ErgoTransformerConfig.From(config);
+        Weights = new Dictionary<string, Tensor>(StringComparer.Ordinal);
+        PackedExperts = new Dictionary<int, IReadOnlyList<PackedMxfp4Expert>>();
+    }
+
+    /// <summary>The checkpoint's config.</summary>
+    public ErgoHfConfig Config { get; }
+
+    /// <summary>The engine config <see cref="GenericTransformer"/> runs.</summary>
+    public TransformerConfig Transformer { get; }
+
+    /// <summary>The weights by the names <see cref="GenericTransformer.LoadWeights"/> reads under the <c>model</c> prefix (the head as <c>lm_head.weight</c>).</summary>
+    public Dictionary<string, Tensor> Weights { get; }
+
+    /// <summary>For the MXFP4 layout, every MoE layer's experts by layer index, for <see cref="GenericTransformer.LoadPackedExperts"/>; empty for the BF16 layout, whose experts are in <see cref="Weights"/>.</summary>
+    public Dictionary<int, IReadOnlyList<PackedMxfp4Expert>> PackedExperts { get; }
+
+    /// <summary>Opens <paramref name="directory"/> and reads its weights.</summary>
+    /// <exception cref="HartsyInferenceException">The config is not an Ergo layout the engine runs, or the checkpoint's keys, shapes or dtypes do not match it.</exception>
+    public static ErgoHfLoader Load(string directory, ErgoLoadOptions? options = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        ErgoHfConfig config = ErgoHfConfig.Load(Path.Combine(directory, "config.json"));
+        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(directory);
+        ErgoHfLoader loader = new(shards, config, options ?? new ErgoLoadOptions());
+        try
+        {
+            ErgoWeightMap.Check(config, shards.Inventory.Select(static kv => new CheckpointTensorInfo(kv.Key, DTypeName(kv.Value.DType), Dims(kv.Value.Shape), kv.Value.ByteLength))).RequireComplete();
+            loader.ReadAll();
+        }
+        catch
+        {
+            loader.Dispose();
+            throw;
+        }
+        return loader;
+    }
+
+    /// <summary>A <see cref="GenericTransformer"/> loaded with these weights and experts. It borrows this loader's tensors: dispose it first, then this.</summary>
+    public GenericTransformer CreateTransformer() => CreateTransformer(Transformer);
+
+    /// <summary>As <see cref="CreateTransformer()"/> over <paramref name="config"/>, which tests alter to show a wrong convention is caught.</summary>
+    internal GenericTransformer CreateTransformer(TransformerConfig config)
+    {
+        GenericTransformer transformer = new(config);
+        try
+        {
+            transformer.LoadWeights(Weights, "model", "lm_head.weight");
+            foreach ((int layer, IReadOnlyList<PackedMxfp4Expert> experts) in PackedExperts) transformer.LoadPackedExperts(layer, experts);
+        }
+        catch
+        {
+            transformer.Dispose();
+            throw;
+        }
+        return transformer;
+    }
+
+    private static long[] Dims(TensorShape shape) => [.. Enumerable.Range(0, shape.Rank).Select(i => shape[i])];
+
+    private static string DTypeName(DType type) =>
+        type == DType.F32 ? "F32" : type == DType.BF16 ? "BF16" : type == DType.U8 ? "U8" : type.Name;
+
+    private void ReadAll()
+    {
+        Weights["model.embed_tokens.weight"] = Borrow("tok_embeddings.weight");
+        Weights["model.norm.weight"] = Borrow("norm.weight");
+        Weights["lm_head.weight"] = Matrix("output.weight");
+        for (int layer = 0; layer < Config.NumHiddenLayers; layer++) ReadLayer(layer);
+    }
+
+    private void ReadLayer(int layer)
+    {
+        string n = $"layers.{layer}.", e = $"model.layers.{layer}.";
+        Weights[e + "self_attn.qkv_proj.weight"] = Matrix(n + "attention.wqkv.weight");
+        Weights[e + "self_attn.o_proj.weight"] = Matrix(n + "attention.wo.weight");
+        Weights[e + "self_attn.q_norm.weight"] = Borrow(n + "attention.q_norm.weight");
+        Weights[e + "self_attn.k_norm.weight"] = Borrow(n + "attention.k_norm.weight");
+        Weights[e + "input_layernorm.weight"] = Borrow(n + "attention_norm.weight");
+        Weights[e + "post_attention_layernorm.weight"] = Borrow(n + "post_attention_norm.weight");
+        Weights[e + "pre_feedforward_layernorm.weight"] = Borrow(n + "ffn_norm.weight");
+        Weights[e + "post_feedforward_layernorm.weight"] = Borrow(n + "post_ffn_norm.weight");
+        Gate(e + "post_attention_residual_gate", Borrow(n + "post_attention_residual.scale"));
+        Gate(e + "post_feedforward_residual_gate", Borrow(n + "post_ffn_residual.scale"));
+        if (!Config.IsMoeLayer(layer))
+        {
+            Weights[e + "mlp.up_proj.weight"] = Matrix(n + "feed_forward.up.weight");
+            Weights[e + "mlp.down_proj.weight"] = Matrix(n + "feed_forward.down.weight");
+            return;
+        }
+        string f = n + "feed_forward.", m = e + "mlp.";
+        // The router is read in F32; the checkpoint stores it (hidden, experts).
+        Weights[m + "gate.weight"] = Own(Transposed(Borrow(f + "gate_kernel"), toF32: true));
+        Weights[m + "gate.e_score_correction_bias"] = Borrow(f + "router_bias");
+        Weights[m + "post_expert_norm.weight"] = Borrow(f + "expert_output_norm.scale");
+        // The shared projections are stored (in, out); the engine reads (out, in).
+        Weights[m + "shared_expert.up_proj.weight"] = Own(Transposed(Borrow(f + "shared_up_proj"), _options.WidenToF32));
+        Weights[m + "shared_expert.down_proj.weight"] = Own(Transposed(Borrow(f + "shared_down_proj"), _options.WidenToF32));
+        Weights[m + "shared_expert.norm.weight"] = Borrow(f + "shared_expert_output_norm.scale");
+        if (Config.Quantization == ErgoQuantization.Mxfp4) PackedExperts[layer] = PackedLayerExperts(f);
+        else BfloatExperts(layer, f, m);
+    }
+
+    /// <summary>The learned residual-gate parameter as the <c>alpha</c> and <c>beta</c> vectors the residual join reads: <c>beta = σ(g)</c> and <c>alpha = sqrt(σ(−g)(1 + β))</c>, with no floor.</summary>
+    private void Gate(string key, Tensor scale)
+    {
+        (Tensor alpha, Tensor beta) = ResidualGateWeights.Resolve(scale, temperature: 1f, alphaSquaredFloor: _options.ResidualAlphaSquaredFloor);
+        Weights[key + ".alpha"] = Own(alpha);
+        Weights[key + ".beta"] = Own(beta);
+    }
+
+    /// <summary>Each expert's up and down projection as views of the packed stacks <c>[E, out, in / 2]</c> and their scales <c>[E, out, in / 32]</c>: nothing is read, copied or widened.</summary>
+    private List<PackedMxfp4Expert> PackedLayerExperts(string f)
+    {
+        long experts = Config.NumExperts, hidden = Config.HiddenSize, moe = Config.MoeIntermediateSize;
+        Tensor up = Borrow(f + "up_proj"), upScale = Borrow(f + "up_proj_scale"), down = Borrow(f + "down_proj"), downScale = Borrow(f + "down_proj_scale");
+        List<PackedMxfp4Expert> result = new((int)experts);
+        for (int i = 0; i < experts; i++)
+        {
+            PackedMxfp4Projection upProjection = PackedMxfp4Projection.Create(Slice(up, i, moe, hidden / 2), Slice(upScale, i, moe, hidden / 32), moe, hidden, $"{f}up_proj[{i}]");
+            PackedMxfp4Projection downProjection = PackedMxfp4Projection.Create(Slice(down, i, hidden, moe / 2), Slice(downScale, i, hidden, moe / 32), hidden, moe, $"{f}down_proj[{i}]");
+            result.Add(new PackedMxfp4Expert(null, upProjection, downProjection));
+        }
+        return result;
+    }
+
+    private Tensor Slice(Tensor stack, long expert, long rows, long cols) => Own(Own(stack.SliceRows(expert, 1)).Reshape(new TensorShape(rows, cols)));
+
+    /// <summary>The BF16 repo's experts: stacks <c>[E, in, out]</c> become one <c>[out, in]</c> copy per expert (the tiny fixtures only; the real repo is refused by the byte budget).</summary>
+    private void BfloatExperts(int layer, string f, string m)
+    {
+        long experts = Config.NumExperts, hidden = Config.HiddenSize, moe = Config.MoeIntermediateSize;
+        long elementBytes = _options.WidenToF32 ? 4 : 2;
+        long needed = 2 * experts * hidden * moe * elementBytes;
+        if (needed > _options.MaxExpertCopyBytes)
+            throw new HartsyInferenceException($"Layer {layer}'s BF16 expert stacks need {needed >> 20} MiB as per-expert [out, in] copies, over the {_options.MaxExpertCopyBytes >> 20} MiB budget. "
+                + "Use the MXFP4 checkpoint, which the engine reads in place.");
+        Tensor up = Borrow(f + "up_proj"), down = Borrow(f + "down_proj");
+        for (int i = 0; i < experts; i++)
+        {
+            Weights[$"{m}experts.{i}.up_proj.weight"] = Own(Transposed(Own(Own(up.SliceRows(i, 1)).Reshape(new TensorShape(hidden, moe))), _options.WidenToF32));
+            Weights[$"{m}experts.{i}.down_proj.weight"] = Own(Transposed(Own(Own(down.SliceRows(i, 1)).Reshape(new TensorShape(moe, hidden))), _options.WidenToF32));
+        }
+    }
+
+    private Tensor Borrow(string name) => Own(_shards.GetTensor(name));
+
+    private Tensor Own(Tensor tensor)
+    {
+        _owned.Add(tensor);
+        return tensor;
+    }
+
+    /// <summary>A matrix as the engine reads it: the stored BF16 view, or an F32 copy when widening was asked for.</summary>
+    private Tensor Matrix(string name)
+    {
+        Tensor stored = Borrow(name);
+        return _options.WidenToF32 && stored.DType == DType.BF16 ? Own(GenericTransformer.EnsureF32(stored)) : stored;
+    }
+
+    /// <summary>A transposed copy of the <c>[a, b]</c> F32 or BF16 matrix <paramref name="source"/> as <c>[b, a]</c>, in F32 when asked or when the source is F32.</summary>
+    private static unsafe Tensor Transposed(Tensor source, bool toF32)
+    {
+        if (source.Shape.Rank != 2) throw new InvalidDataException($"Cannot transpose a rank-{source.Shape.Rank} tensor.");
+        if (source.DType != DType.F32 && source.DType != DType.BF16) throw new InvalidDataException($"Cannot transpose a {source.DType} tensor.");
+        long a = source.Shape[0], b = source.Shape[1];
+        bool wide = toF32 || source.DType == DType.F32;
+        Tensor result = new(new TensorShape(b, a), wide ? DType.F32 : DType.BF16);
+        if (source.DType == DType.F32)
+        {
+            float* from = (float*)source.DataPointer;
+            float* to = (float*)result.DataPointer;
+            for (long i = 0; i < a; i++)
+                for (long j = 0; j < b; j++) to[j * a + i] = from[i * b + j];
+        }
+        else if (wide)
+        {
+            ushort* from = (ushort*)source.DataPointer;
+            float* to = (float*)result.DataPointer;
+            for (long i = 0; i < a; i++)
+                for (long j = 0; j < b; j++) to[j * a + i] = BitConverter.Int32BitsToSingle(from[i * b + j] << 16);
+        }
+        else
+        {
+            ushort* from = (ushort*)source.DataPointer;
+            ushort* to = (ushort*)result.DataPointer;
+            for (long i = 0; i < a; i++)
+                for (long j = 0; j < b; j++) to[j * a + i] = from[i * b + j];
+        }
+        return result;
+    }
+
+    /// <summary>Releases every tensor this loader made or borrowed, and the mapped shards.</summary>
+    public void Dispose()
+    {
+        foreach (Tensor tensor in _owned) tensor.Dispose();
+        _owned.Clear();
+        Weights.Clear();
+        PackedExperts.Clear();
+        _shards.Dispose();
+    }
+}
