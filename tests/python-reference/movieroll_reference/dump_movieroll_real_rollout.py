@@ -238,15 +238,22 @@ def main():
     forwards = []
     real_forward = model.forward
 
-    def recording_forward(latent_model_input, t_expand, *a, **kw):
+    def recording_forward(*a, **kw):
         started = time.time()
-        result = real_forward(latent_model_input, t_expand, *a, **kw)
+        # The KV recompute call passes hidden_states and timestep (None) by keyword; the others pass them positionally.
+        latent_model_input = kw["hidden_states"] if "hidden_states" in kw else a[0]
+        t_expand = kw["timestep"] if "timestep" in kw else (a[1] if len(a) > 1 else None)
+        result = real_forward(*a, **kw)
+        # A KV recompute call (kv_recompute) rebuilds the cache from clean chunks: it is recorded with its input, the chunk sizes and the new frame index it returns.
+        recompute = bool(kw.get("kv_recompute", False))
         # A KV encode call (return_kv) returns no velocity: it is recorded with its input and the frame index it writes at, so the engine can replay it into its own cache.
         encode = bool(kw.get("return_kv", False))
-        velocity = None if encode or result[0] is None else result[0].detach().to("cpu", torch.float32).clone()
-        forwards.append((latent_model_input.detach().to("cpu", torch.float32).clone(), t_expand.detach().to("cpu", torch.float32).clone(),
-                         velocity, time.time() - started, encode, int(kw.get("current_frame_index", 0))))
-        print(f"forward {len(forwards)}: {'encode' if encode else 'denoise'} window {tuple(latent_model_input.shape)} at frame {forwards[-1][5]} {forwards[-1][3]:.1f}s", flush=True)
+        velocity = None if recompute or encode or result[0] is None else result[0].detach().to("cpu", torch.float32).clone()
+        t_record = t_expand.detach().to("cpu", torch.float32).clone() if t_expand is not None else torch.zeros(1)
+        frame = int(result) if recompute else int(kw.get("current_frame_index", 0))
+        sizes = [int(v) for v in kw["recompute_chunk_sizes"]] if recompute else None
+        forwards.append((latent_model_input.detach().to("cpu", torch.float32).clone(), t_record, velocity, time.time() - started, encode, frame, sizes))
+        print(f"forward {len(forwards)}: {'recompute' if recompute else 'encode' if encode else 'denoise'} window {tuple(latent_model_input.shape)} at frame {forwards[-1][5]} {forwards[-1][3]:.1f}s", flush=True)
         return result
 
     if not args.speed:
@@ -282,10 +289,13 @@ def main():
     tensors = {"latents": latents, "qwen": qwen.contiguous(), "byt5": byt5.contiguous(), "qwen_mask": qwen_mask.to(torch.float32), "byt5_mask": byt5_mask.to(torch.float32)}
     for i, draw in enumerate(draws):
         tensors[f"noise_{i:03d}"] = draw
-    for i, (window, t, velocity, _, encode, frame) in enumerate(forwards):
+    for i, (window, t, velocity, _, encode, frame, sizes) in enumerate(forwards):
         tensors[f"forward_{i:03d}.window"] = window.contiguous()
         tensors[f"forward_{i:03d}.t"] = t.contiguous()
-        if encode:
+        if sizes is not None:
+            tensors[f"forward_{i:03d}.recompute"] = torch.tensor([float(v) for v in sizes])   # present only for a KV recompute call: the chunk sizes of its window
+            tensors[f"forward_{i:03d}.recompute_frame"] = torch.tensor([float(frame)])   # the frame index the recompute returns: the next window starts there
+        elif encode:
             tensors[f"forward_{i:03d}.encode"] = torch.tensor([float(frame)])   # present only for an encode call; its value is the frame index the chunk is written at
         else:
             tensors[f"forward_{i:03d}.velocity"] = velocity.contiguous()
