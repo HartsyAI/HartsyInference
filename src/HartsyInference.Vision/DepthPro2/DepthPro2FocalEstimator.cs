@@ -34,7 +34,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     {
         ArgumentNullException.ThrowIfNull(weights);
         _trunkPreset = DepthPro2Preset.TimmBackbone(Dinov2Preset.V3Small16);
-        _trunk = new Dinov3VisionEncoder(_trunkPreset);
+        _trunk = new Dinov3VisionEncoder(_trunkPreset, DepthPro2Attention.FromKnob());
         _trunk.LoadWeights(Dinov3TimmKeys.ToHuggingFace(weights, "trunk.", _trunkPreset));
         try
         {
@@ -71,7 +71,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         (int fullH, int fullW) = InputSize(height, width);
         (int cropH, int cropW, int offH, int offW) = CenterCrop(fullH, fullW);
 
-        using ExactGemmScope exact = new(backend);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
         Tensor input;
         using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.resize")) input = ResizeAndCrop(pixels, fullH, fullW, cropH, cropW, offH, offW);
         using Tensor inputOwner = input;
@@ -154,7 +154,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     /// <summary>The four tapped trunk outputs concatenated on channels: <c>[1, 5 + patches, 4·384]</c>.</summary>
     public Tensor EncodeTaps(IBackend backend, Tensor input)
     {
-        using ExactGemmScope exact = new(backend);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
         Tensor[] taps = _trunk.EncodeIntermediates(backend, input, TappedBlocks, PrefixResetBlocks, _rope);
         try
         {

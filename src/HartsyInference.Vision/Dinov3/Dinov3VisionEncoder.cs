@@ -29,7 +29,8 @@ public sealed class Dinov3VisionEncoder : IDisposable
     private readonly List<Tensor> _owned = [];   // the F32 copies made at load
     private bool _loaded, _disposed;
 
-    public Dinov3VisionEncoder(Dinov2Preset preset)
+    /// <param name="attention">The precision the attention may run in; <see cref="Dinov3AttentionPrecision.Exact"/> keeps F32.</param>
+    public Dinov3VisionEncoder(Dinov2Preset preset, Dinov3AttentionPrecision attention = Dinov3AttentionPrecision.Exact)
     {
         ArgumentNullException.ThrowIfNull(preset);
         if (!preset.UsesRotaryPositionEmbedding)
@@ -39,7 +40,7 @@ public sealed class Dinov3VisionEncoder : IDisposable
         _preset = preset;
         _layers = new Dinov3Layer[preset.NumLayers];
         for (int i = 0; i < preset.NumLayers; i++)
-            _layers[i] = new Dinov3Layer(preset.HiddenSize, preset.NumHeads, preset.IntermediateSize, preset.LayerNormEps, preset.GatedMlp, preset.AttentionQkvBias);
+            _layers[i] = new Dinov3Layer(preset.HiddenSize, preset.NumHeads, preset.IntermediateSize, preset.LayerNormEps, preset.GatedMlp, preset.AttentionQkvBias, attention);
     }
 
     public Dinov2Preset Preset => _preset;

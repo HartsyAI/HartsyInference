@@ -12,6 +12,7 @@ internal sealed class Dinov3Layer
     private readonly int _hidden, _numHeads, _headDim, _inter;
     private readonly float _eps;
     private readonly bool _gated, _qvBias;
+    private readonly Dinov3AttentionPrecision _attention;
     private Tensor? _n1W, _n1B, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2;
     private Tensor? _gateW, _gateB;   // SwiGLU only: silu(gate_proj(x)) * up_proj(x)
     private AttentionLayer? _attn;
@@ -19,8 +20,9 @@ internal sealed class Dinov3Layer
 
     /// <param name="qvBias">Whether the query and value projections carry a bias (every <c>facebook/dinov3</c> checkpoint). False reads none and
     /// refuses a checkpoint that has one, as <paramref name="gated"/> does for the MLP.</param>
-    public Dinov3Layer(int hidden, int numHeads, int inter, float eps, bool gated, bool qvBias = true)
+    public Dinov3Layer(int hidden, int numHeads, int inter, float eps, bool gated, bool qvBias = true, Dinov3AttentionPrecision attention = Dinov3AttentionPrecision.Exact)
     {
+        _attention = attention;
         _hidden = hidden; _numHeads = numHeads; _headDim = hidden / numHeads; _inter = inter; _eps = eps; _gated = gated; _qvBias = qvBias;
     }
 
@@ -69,7 +71,11 @@ internal sealed class Dinov3Layer
             _gateB = Take("mlp.gate_proj.bias", i);
         }
         _attn = new AttentionLayer(
-            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32 },
+            new AttentionLayerConfig
+            {
+                Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32,
+                AllowF16 = _attention == Dinov3AttentionPrecision.F16, AllowBf16 = _attention == Dinov3AttentionPrecision.Bf16,
+            },
             new AttentionLayerWeights
             {
                 Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = null, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,

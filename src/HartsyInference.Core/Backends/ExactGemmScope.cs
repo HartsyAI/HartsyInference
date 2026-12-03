@@ -12,18 +12,26 @@ namespace HartsyInference.Core.Backends;
 /// </summary>
 public readonly struct ExactGemmScope : IDisposable
 {
-    private readonly IBackend _backend;
+    private readonly IBackend? _backend;
     private readonly bool _previous;
 
     /// <summary>Switches <paramref name="backend"/> to exact GEMMs until the scope is disposed.</summary>
-    public ExactGemmScope(IBackend backend)
+    public ExactGemmScope(IBackend backend) : this(backend, exact: true)
+    {
+    }
+
+    /// <summary>With <paramref name="exact"/> false the scope changes nothing: the backend keeps its own GEMM precision (TF32 by default on CUDA).</summary>
+    public ExactGemmScope(IBackend backend, bool exact)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        _backend = backend;
+        _backend = exact ? backend : null;
         _previous = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
+        if (exact) backend.HighPrecisionGemm = true;
     }
 
     /// <summary>Restores the setting the backend had when the scope began.</summary>
-    public void Dispose() => _backend.HighPrecisionGemm = _previous;
+    public void Dispose()
+    {
+        if (_backend is not null) _backend.HighPrecisionGemm = _previous;
+    }
 }
