@@ -58,6 +58,55 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>The reference's whole recorded call sequence replayed in order on one engine cache (see <see cref="MovieRollSequenceReplay"/>): encode calls run on the recorded clean chunk, denoise calls
+    /// over the engine's own cache are compared with the recorded velocity. This is where the cache, the sink trim, the packed RoPE positions and the drain-chunk windows meet the reference; the
+    /// single-forward fact above only covers the first windows. Needs a recording made with <c>--keep-blocks</c>-era dumper (it writes <c>forward_i.encode</c>). Reports relative RMS per call
+    /// and by bucket (first windows over an empty cache, windows over a non-empty cache, drain-chunk windows) and asserts every denoise against <c>MOVIEROLL_PARITY_BOUND</c> (default: F16 weights 5e-2, F32 1e-3).</summary>
+    [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
+    public void CudaMultiChunkReplayMatchesUpstream()
+    {
+        using Run run = new(output);
+        try
+        {
+            bool f32 = string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase);
+            double bound = double.TryParse(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_BOUND"), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double parsedBound) ? parsedBound : f32 ? ForwardBoundF32 : ForwardBoundF16;
+            List<ReplayCall> calls = [];
+            for (int i = 0; run.Reference.Weights.ContainsKey($"forward_{i:000}.window"); i++)
+            {
+                bool encode = run.Reference.Weights.TryGetValue($"forward_{i:000}.encode", out Tensor? frame);
+                Tensor window = LatentChannels(run.Reference.Weights[$"forward_{i:000}.window"]);
+                float[] timesteps = run.Reference.Weights[$"forward_{i:000}.t"].AsReadOnlySpan<float>().ToArray();
+                calls.Add(new ReplayCall(encode, window, timesteps, encode ? (int)frame!.AsReadOnlySpan<float>()[0] : 0, encode ? null : run.Reference.Weights[$"forward_{i:000}.velocity"]));
+            }
+            Assert.Contains(calls, c => c.Encode);
+            int chunks = ((int)run.Reference.Weights["latents"].Shape[2] - 1) / MovieRollRecipe.ChunkFrames;
+            List<ReplayResult> results = run.Replay(calls);
+            foreach (ReplayResult r in results)
+                output.WriteLine(r.Encode
+                    ? $"REPLAY {r.Index}: encode, cache held {r.CachedFramesBefore} frames, chunk {r.WindowFrames} frames"
+                    : $"REPLAY {r.Index}: denoise round {r.DenoiseRound}, cache held {r.CachedFramesBefore} frames, window {r.WindowFrames} frames, relative RMS {r.RelativeRms:E3}");
+            foreach (ReplayCall call in calls) call.Window.Dispose();
+
+            List<ReplayResult> denoises = [.. results.Where(r => !r.Encode)];
+            // Buckets: the first windows (empty cache), windows over a non-empty cache, and the drain-chunk rounds (rounds after the real chunks have been denoised, where the queue only drains).
+            // One denoise per round: rounds 0..chunks-1 add a real chunk to the queue, the rounds after them only drain it (a tail chunk the size of the last real one).
+            ReplayResult[] first = [.. denoises.Where(r => r.CachedFramesBefore == 0)];
+            ReplayResult[] cached = [.. denoises.Where(r => r.CachedFramesBefore > 0 && r.DenoiseRound < chunks)];
+            ReplayResult[] drain = [.. denoises.Where(r => r.CachedFramesBefore > 0 && r.DenoiseRound >= chunks)];
+            foreach ((string name, ReplayResult[] bucket) in new[] { ("first windows (empty cache)", first), ("non-empty cache", cached), ("drain chunks", drain) })
+                output.WriteLine(bucket.Length == 0
+                    ? $"REPLAY BUCKET {name}: none"
+                    : $"REPLAY BUCKET {name}: n={bucket.Length} max {bucket.Max(r => r.RelativeRms!.Value):E3} mean {bucket.Average(r => r.RelativeRms!.Value):E3} (bound {bound:E0})");
+            Assert.Contains(denoises, r => r.CachedFramesBefore > 0);
+            Assert.True(denoises.Max(r => r.RelativeRms!.Value) <= bound, $"worst replayed denoise relative RMS {denoises.Max(r => r.RelativeRms!.Value):E3} exceeds {bound:E0}.");
+        }
+        finally
+        {
+            KnobStore.ResetOverrides();
+        }
+    }
+
     private void TeacherForcedForwards(Run run)
     {
         List<double> errors = [];
@@ -65,7 +114,8 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
         bool f32 = string.Equals(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_WEIGHTS"), "f32", StringComparison.OrdinalIgnoreCase);
         double bound = double.TryParse(Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_BOUND"), System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture, out double parsedBound) ? parsedBound : f32 ? ForwardBoundF32 : ForwardBoundF16;
-        for (int i = 0; i < limit && run.Reference.Weights.ContainsKey($"forward_{i:000}.window"); i++)
+        // The single-forward comparison runs over an empty cache, so it ends at the first call the reference made with a non-empty one: its first KV encode.
+        for (int i = 0; i < limit && run.Reference.Weights.ContainsKey($"forward_{i:000}.window") && !run.Reference.Weights.ContainsKey($"forward_{i:000}.encode"); i++)
         {
             using Tensor window = LatentChannels(run.Reference.Weights[$"forward_{i:000}.window"]);
             float[] timesteps = [.. run.Reference.Weights[$"forward_{i:000}.t"].AsReadOnlySpan<float>().ToArray()];
@@ -196,6 +246,32 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             try
             {
                 return _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], _qwen, _byt5, cache, MovieRollRecipe.FullHistoryBlocks);
+            }
+            finally
+            {
+                stream.Dispose();
+                _backend.Sync();
+            }
+        }
+
+        /// <summary>The recorded call sequence on one cache, each call inside the block placement as the pipeline places it.</summary>
+        public List<ReplayResult> Replay(IReadOnlyList<ReplayCall> calls) =>
+            MovieRollSequenceReplay.Run(_backend, _dit, calls, _qwen, _byt5, _latentHeight, _latentWidth, MovieRollRecipe.FullHistoryBlocks, Placed, RelativeRms);
+
+        private Tensor? Placed(Func<Tensor?> call)
+        {
+            if (_dit.StreamsBlockWeights)
+            {
+                _backend.PreloadWeights(_dit.EnumerateSharedWeights());
+                return call();
+            }
+            BlockStreamingScope stream = BlockStreamingScope.Open(new BlockStreamingOptions
+            {
+                Backend = _backend, Denoiser = _dit, ModelName = "MovieRoll", HeadroomBytes = 6L << 30,
+            });
+            try
+            {
+                return call();
             }
             finally
             {
