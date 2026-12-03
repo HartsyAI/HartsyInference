@@ -24,6 +24,14 @@ internal static class WanStageLabels
     /// <summary>The frame cache's slot write and prefix join for one block (inside <see cref="SelfAttention"/>).</summary>
     public const string KvAppend = "kvAppend";
 
+    /// <summary>An offloaded frame cache's uploads for one block (inside <see cref="KvAppend"/>): the rows its device buffer lacks, the wait for
+    /// an ahead upload, and the next block's ahead upload queued.</summary>
+    public const string KvUpload = "kvUpload";
+
+    /// <summary>Block streaming before a block of a frame-wise forward: the wait for the block's weights and the next blocks' uploads queued,
+    /// file reads included.</summary>
+    public const string BlockStream = "blockStream";
+
     /// <summary>The projected text context of a frame-wise forward (built once per prompt, then a cache hit).</summary>
     public const string TextContext = "textContext";
 
