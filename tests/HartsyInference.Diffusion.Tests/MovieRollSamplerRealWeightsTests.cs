@@ -207,6 +207,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
         private readonly Tensor _byt5;
         private readonly int _latentHeight;
         private readonly int _latentWidth;
+        private readonly long _headroomBytes;
 
         public Run(ITestOutputHelper output)
         {
@@ -227,7 +228,13 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             Tensor latents = Reference.Weights["latents"];
             _latentHeight = (int)latents.Shape[3];
             _latentWidth = (int)latents.Shape[4];
-            _output.WriteLine($"MOVIEROLL exactGemm={EngineKnobs.MovieRollExactGemm.Value} attentionF16={_dit.AllowF16Attention} streamBlocks={EngineKnobs.MovieRollStreamBlocks.Value} halfCast={halfCast}");
+            // The streamer keeps this much free beside the resident blocks: the pipeline's own estimate for this clip (the window's activations, the F32 cache at its largest, the join) but never less than 6 GiB,
+            // so a clip like 864x480 (a 34k-token window, 7 GB of cache) does not let the resident prefix take what the cache needs. The recording's frame count sizes the estimate.
+            int chunks = ((int)latents.Shape[2] - 1) / MovieRollRecipe.ChunkFrames;
+            MovieRollMemoryPlan.Estimate plan = MovieRollMemoryPlan.Plan(MovieRollRecipe.SamplerOptions(chunks), MovieRollRecipe.DenoisingSteps.Length, _dit.BlockCount,
+                _latentHeight, _latentWidth, _dit.Config.HiddenSize, _dit.Config.MlpDim, DType.F32);
+            _headroomBytes = Math.Max(6L << 30, plan.HeadroomBytes);
+            _output.WriteLine($"MOVIEROLL headroom={_headroomBytes >> 20} MiB exactGemm={EngineKnobs.MovieRollExactGemm.Value} attentionF16={_dit.AllowF16Attention} streamBlocks={EngineKnobs.MovieRollStreamBlocks.Value} halfCast={halfCast}");
         }
 
         public CheckpointSource Reference { get; }
@@ -244,7 +251,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             }
             BlockStreamingScope stream = BlockStreamingScope.Open(new BlockStreamingOptions
             {
-                Backend = _backend, Denoiser = _dit, ModelName = "MovieRoll", HeadroomBytes = 6L << 30,
+                Backend = _backend, Denoiser = _dit, ModelName = "MovieRoll", HeadroomBytes = _headroomBytes,
             });
             try
             {
@@ -270,7 +277,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             }
             BlockStreamingScope stream = BlockStreamingScope.Open(new BlockStreamingOptions
             {
-                Backend = _backend, Denoiser = _dit, ModelName = "MovieRoll", HeadroomBytes = 6L << 30,
+                Backend = _backend, Denoiser = _dit, ModelName = "MovieRoll", HeadroomBytes = _headroomBytes,
             });
             try
             {
