@@ -33,18 +33,18 @@ namespace HartsyInference.Diffusion.Tests;
 /// exact lane 3.3e-5 to 2.2e-4, bound <c>1e-3</c>; the product's F16 weights 5.7e-3 to 3.0e-2, bound <c>5e-2</c> (upstream's own bf16 differs from its F32 by 0.36 and 0.16
 /// on the first two forwards, so the F16 lane is the closer one). Rollout: the sampler amplifies a small velocity difference by a large factor per step (the engine's F16
 /// windows differ from the reference's by 1.4e-3, 8.4e-3, 4.5e-2, 9.6e-2 on successive forwards; the final latents by 0.125 with F32 weights and 0.56 with F16), so the
-/// rollout is reported and only required to stay correlated with the reference (relative RMS below 1).</para></summary>
+/// rollout is reported and only sanity-checked (relative RMS below 1: the output is not unrelated to the reference); it is not a parity bound. The parity assertion is the forwards.</para></summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
 {
     private const double ForwardBoundF32 = 1e-3;
     private const double ForwardBoundF16 = 5e-2;
-    private const double RolloutBound = 1.0;
+    private const double RolloutSanityBound = 1.0;
     private const int Channels = 32;
 
     /// <summary>One fact for both comparisons: the DiT load is minutes of disk reads, so both run on one load.</summary>
     [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
-    public void CudaForwardsAndRollout_MatchUpstream()
+    public void CudaForwardsMatchUpstream_RolloutIsReported()
     {
         using Run run = new(output);
         try
@@ -75,7 +75,12 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
             errors.Add(error);
             output.WriteLine($"FORWARD {i}: window {window.Shape} relative RMS {error:E3}");
         }
-        if (limit == 0) return;
+        if (limit == 0)
+        {
+            if (Environment.GetEnvironmentVariable("MOVIEROLL_PARITY_ROLLOUT") == "0")
+                throw new InvalidOperationException("MOVIEROLL_PARITY_FORWARDS=0 with MOVIEROLL_PARITY_ROLLOUT=0 compares nothing.");
+            return;
+        }
         Assert.NotEmpty(errors);
         Assert.True(errors.Max() <= bound, $"worst forward relative RMS {errors.Max():E3} exceeds {bound:E0}.");
     }
@@ -110,7 +115,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
         }
         output.WriteLine($"ROLLOUT latents {actual.Shape}: relative RMS {whole:E3}; per latent frame max {perFrameErrors.Max():E3}, "
             + $"values {string.Join(" ", perFrameErrors.Select(v => v.ToString("E2")))} ({perFrame} values per frame)");
-        Assert.True(whole <= RolloutBound, $"rollout relative RMS {whole:E3} exceeds {RolloutBound:E0}.");
+        Assert.True(whole <= RolloutSanityBound, $"rollout relative RMS {whole:E3} exceeds {RolloutSanityBound:E0}.");
     }
 
     /// <summary>The reference records the transformer's input, <c>[1, 65, F, H, W]</c>: the 32 latent channels, then the zero conditioning latents and the mask

@@ -33,8 +33,8 @@ public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
     public void CudaDecode_MatchesUpstreamsStreamingDecode()
     {
         using IBackend backend = GpuDevices.OpenCuda();
-        // MOVIEROLL_VAE_CHUNKS lists the chunk sizes to run (0 is the whole clip); the default runs both the whole clip and chunks of two.
-        string chunks = Environment.GetEnvironmentVariable("MOVIEROLL_VAE_CHUNKS") ?? "0,2";
+        // MOVIEROLL_VAE_CHUNKS lists the chunk sizes to run (0 is the whole clip); the default runs the whole clip, chunks of two and chunks of one (the size the pipeline uses at 480x272 and above).
+        string chunks = Environment.GetEnvironmentVariable("MOVIEROLL_VAE_CHUNKS") ?? "0,2,1";
         foreach (int chunk in chunks.Split(',').Select(int.Parse)) Decode(backend, chunk);
     }
 
