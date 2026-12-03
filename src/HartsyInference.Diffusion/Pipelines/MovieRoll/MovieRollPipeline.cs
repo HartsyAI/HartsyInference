@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -22,6 +24,10 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
 
     /// <summary>Activation headroom the block streamer keeps free, as the HunyuanVideo pipeline's: the sampler's windows and the decode's tiles.</summary>
     private const long ActivationHeadroomBytes = 6L << 30;
+
+    /// <summary>The largest single decoder activation the VAE decode may hold, in bytes: the decode runs in as few latent-frame chunks as keep the last
+    /// level's activation under it (a whole-clip decode when the clip fits). One gibibyte keeps the decoder's peak, with its weights, inside a 12 GB card.</summary>
+    internal const long DecodeActivationBytes = 1L << 30;
 
     /// <param name="kvByteBudget">The most K and V bytes a run may hold in its cache; <see cref="long.MaxValue"/> means unbounded.
     /// A run that would exceed it is refused before any write.</param>
@@ -106,7 +112,18 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         {
             // The pool keeps freed block buffers warm (vram.mempoolKeep, on by default); the engine's streaming scope trims it after each step
             // (BlockStreamingOptions.PerStepTrim). This path has no scope, so it trims after each step too.
-            MovieRollSampler sampler = new(Backend, _dit, _schedule) { StepCompleted = _trimEachStep ? ReleaseStreamedPool : null };
+            long stepStart = Stopwatch.GetTimestamp();
+            int step = 0;
+            MovieRollSampler sampler = new(Backend, _dit, _schedule)
+            {
+                StepCompleted = () =>
+                {
+                    Backend.Sync();
+                    Logs.Info($"[MovieRollPipeline] Denoise step {++step}: {Stopwatch.GetElapsedTime(stepStart).TotalSeconds:F1} s.");
+                    if (_trimEachStep) ReleaseStreamedPool();
+                    stepStart = Stopwatch.GetTimestamp();
+                },
+            };
             return sampler.Sample(cache, options, qwen, byt5, negativeQwen, negativeByt5, noise);
         }
         finally
@@ -129,7 +146,10 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             throw new NotSupportedException("MovieRollPipeline decodes on the DiT backend only; a separate VaeBackend is not wired.");
         try
         {
+            long sampleStart = Stopwatch.GetTimestamp();
             using Tensor latents = SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise);
+            Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
+            long decodeStart = Stopwatch.GetTimestamp();
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
             using Tensor unscaled = new(latents.Shape, DType.F32);
             Backend.Scale(unscaled, latents, 1f / _vae.Config.ScalingFactor);
@@ -137,7 +157,11 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             _vaeResidency.Preload();
             try
             {
-                return _vae.Decode(Backend, unscaled);
+                int chunk = _vae.ChunkFramesFor((int)unscaled.Shape[3], (int)unscaled.Shape[4], DecodeActivationBytes);
+                Tensor frames = _vae.Decode(Backend, unscaled, chunk);
+                Backend.Sync();
+                Logs.Info($"[MovieRollPipeline] VAE decode took {Stopwatch.GetElapsedTime(decodeStart).TotalSeconds:F1} s.");
+                return frames;
             }
             finally
             {

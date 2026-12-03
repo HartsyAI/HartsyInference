@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
@@ -22,7 +23,8 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// Each request runs the rolling sampler over the latent grid and decodes the result. Takes ownership of every disposable it is given.</summary>
 public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline pipeline, HunyuanVideo15Dit dit, HunyuanVideo15Vae vae, LlamaStyleEncoder llama,
     HunyuanImageQwenTextEncoder qwen, Qwen2Tokenizer tokenizer,
-    Func<CancellationToken, (T5TextEncoder Encoder, IDisposable Loader)> glyphFactory, List<IDisposable> loaders) : IVideoRecipePipeline
+    Func<CancellationToken, (T5TextEncoder Encoder, IDisposable Loader)> glyphFactory, List<IDisposable> loaders,
+    HunyuanVideo15BlockLoader? blockLoader = null) : IVideoRecipePipeline
 {
     private readonly object _glyphLock = new();
     private readonly ResidentWeights _llamaResidency = new(backend, () => llama.EnumerateWeights());
@@ -69,6 +71,7 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
             string prompt = request.Prompt;
             (int[] ids, int crop) = HunyuanVideo15Prompt.Tokenize(tokenizer, prompt);
             // The text encoder needs the room for the sampling run, so its weights are released even when the profile keeps models resident.
+            long textStart = Stopwatch.GetTimestamp();
             _llamaResidency.Preload();
             try
             {
@@ -81,9 +84,12 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
             }
 
             glyphFeatures = EncodeGlyphText(prompt, cancel);
+            Logs.Info($"[MovieRollRecipePipeline] Text encoding took {Stopwatch.GetElapsedTime(textStart).TotalSeconds:F1} s.");
 
             Func<int, Tensor> noise = SeededNoise(seed, HunyuanVideo15Config.Full.LatentChannels, latentHeight, latentWidth);
+            long generateStart = Stopwatch.GetTimestamp();
             using Tensor rgb = pipeline.Generate(options, text, glyphFeatures, null, null, latentHeight, latentWidth, noise);
+            Logs.Info($"[MovieRollRecipePipeline] Sampling and decode took {Stopwatch.GetElapsedTime(generateStart).TotalSeconds:F1} s.{BlockLoadReport()}");
 
             byte[][] decoded = VideoRgbFrames.ExtractAllFrames(rgb);
             int w = (int)rgb.Shape[4], h = (int)rgb.Shape[3];
@@ -101,6 +107,11 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
             glyphFeatures?.Dispose();
         }
     }
+
+    /// <summary>The block loader's totals, as a suffix for the timing line; empty when the DiT's blocks are not streamed from the checkpoint.</summary>
+    private string BlockLoadReport() => blockLoader is null ? ""
+        : $" Block loads {blockLoader.BlockLoads}: read {blockLoader.ReadTime.TotalSeconds:F1} s ({blockLoader.BytesRead / (1L << 30)} GiB), "
+        + $"convert {blockLoader.ConvertTime.TotalSeconds:F1} s, upload {blockLoader.UploadTime.TotalSeconds:F1} s.";
 
     /// <summary>The glyph text's ByT5 features, or null when the prompt quotes nothing (the DiT then sees no byT5 rows, as the reference).</summary>
     private Tensor? EncodeGlyphText(string prompt, CancellationToken cancel)
@@ -135,11 +146,12 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
         }
     }
 
-    /// <summary>Draws the sampler's noise from one seed: each call takes the next seed, so a request is reproducible.</summary>
+    /// <summary>Draws the sampler's noise from one generator seeded once, as the reference does: each draw (a chunk's noise or a context-noise pass)
+    /// continues the same stream, so a seed reproduces the reference's noise sequence and a request is reproducible.</summary>
     private static Func<int, Tensor> SeededNoise(long seed, int channels, int height, int width)
     {
-        long next = seed;
-        return frames => TorchCompatibleNoise.Randn(new TensorShape([1L, channels, frames, height, width]), next++);
+        TorchCompatibleNoise.Stream stream = new(seed);
+        return frames => stream.Randn(new TensorShape([1L, channels, frames, height, width]));
     }
 
     /// <inheritdoc/>
