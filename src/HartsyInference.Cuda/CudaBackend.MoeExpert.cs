@@ -332,12 +332,12 @@ public sealed unsafe partial class CudaBackend
             if (freeBytes <= 0 || freeBytes - (long)castBytes >= headroom)
             {
                 ulong cast = GpuTransferHelper.AllocateDevice(castBytes);
-                CastOnGpu(cast, deviceWeight, weight.DType, gemmDtype, (int)weight.ElementCount);
+                CastOnGpu(cast, deviceWeight, weight.DType, gemmDtype, weight.ElementCount);
                 GpuTransferHelper.CacheWeightCast(weight, gemmDtype, cast, castBytes);
                 return cast;
             }
         }
-        CastOnGpu(workspace, deviceWeight, weight.DType, gemmDtype, (int)weight.ElementCount);
+        CastOnGpu(workspace, deviceWeight, weight.DType, gemmDtype, weight.ElementCount);
         return workspace;
     }
 
@@ -439,7 +439,7 @@ public sealed unsafe partial class CudaBackend
                 try
                 {
                     // The stacks are flat runs of quant blocks: one dequant launch per projection covers every expert.
-                    CastOnGpu(ws, basePtr, first.DType, gemmDtype, (int)(matElems * experts));
+                    CastOnGpu(ws, basePtr, first.DType, gemmDtype, matElems * experts);
                 }
                 catch
                 {
