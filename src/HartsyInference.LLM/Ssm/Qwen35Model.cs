@@ -522,6 +522,13 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return logits;
     }
 
+    /// <summary>Receives each slot's output after a trunk pass: the hidden state <c>[seq, DModel]</c>, or inside the hyper-connection range the residual
+    /// streams <c>[seq, streams, DModel]</c>. A diagnostic for comparing a model with a reference layer by layer; null in normal use.</summary>
+    internal delegate void SlotTapHandler(int slot, ReadOnlySpan<float> state);
+
+    /// <summary>The slot-output observer of <see cref="SlotTapHandler"/>; set only by tests that bisect a numerical difference.</summary>
+    internal SlotTapHandler? SlotTap { get; set; }
+
     private Tensor RunTrunk(IBackend backend, Tensor h, int seq, Tensor? ropeCos = null, Tensor? ropeSin = null)
     {
         int d = DModel;
@@ -551,10 +558,21 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 {
                     h.Dispose(); h = left;
                 }
+                if (SlotTap is { } mhcTap)
+                {
+                    backend.Sync();
+                    ReadOnlySpan<float> state = streams is null ? new ReadOnlySpan<float>((void*)h.DataPointer, seq * d) : streams;
+                    mhcTap(i, state);
+                }
                 continue;
             }
             Tensor next = _isLinear[i] ? BlockLinear(backend, h, i, seq) : BlockAttn(backend, h, i, seq, stepCos, stepSin, ropeCos, ropeSin);
             h.Dispose(); h = next;
+            if (SlotTap is { } tap)
+            {
+                backend.Sync();
+                tap(i, new ReadOnlySpan<float>((void*)h.DataPointer, seq * d));
+            }
         }
         if (ownsStep)
         {
