@@ -100,11 +100,16 @@ public sealed class DepthPro2Network : IDisposable
     {
         int patch = _preset.Backbone.PatchSize, prefix = 1 + _preset.Backbone.NumRegisterTokens;
         int frames = (int)padded.Shape[0], gridH = (int)padded.Shape[2] / patch, gridW = (int)padded.Shape[3] / patch;
-        Tensor[] taps = frames == 1 && ring is null ? EncodeTaps(backend, padded)
-            : _encoder.EncodeFrameIntermediates(backend, padded, _preset.ReassembledBlocks, _preset.CrossFrameBlocks, ring, rope);
+        Tensor[] taps;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "encoder"))
+            taps = frames == 1 && ring is null ? EncodeTaps(backend, padded)
+                : _encoder.EncodeFrameIntermediates(backend, padded, _preset.ReassembledBlocks, _preset.CrossFrameBlocks, ring, rope);
         try
         {
-            if (frames == 1) return _head.Forward(backend, taps, prefix, gridH, gridW, observe);
+            if (frames == 1)
+            {
+                using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "head")) return _head.Forward(backend, taps, prefix, gridH, gridW, observe);
+            }
             Tensor result = new(new TensorShape(frames, 1, padded.Shape[2], padded.Shape[3]), DType.F32);
             Tensor[] frameTaps = new Tensor[taps.Length];
             try
