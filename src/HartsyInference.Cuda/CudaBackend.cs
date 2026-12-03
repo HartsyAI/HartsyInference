@@ -10,6 +10,7 @@ using HartsyInference.Core.Backends.Gpu;
 using HartsyInference.Cuda.Profiling;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Memory.Host;
@@ -8642,7 +8643,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             for (int t = 0; t < inputs.Length; t++)
             {
-                gpuInputs[t] = GpuTransferHelper.CopyToDevice(inputs[t]);
+                // An empty input has no host buffer to upload and contributes nothing; its pointer stays 0.
+                if (inputs[t].ElementCount > 0)
+                    gpuInputs[t] = GpuTransferHelper.CopyToDevice(inputs[t]);
             }
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -8655,6 +8658,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 for (int t = 0; t < inputs.Length; t++)
                 {
                     nuint byteSize = (nuint)(inputs[t].ElementCount * elemSize);
+                    if (byteSize == 0)
+                        continue;
                     // Stream-ordered (async) DtoD: the sync cuMemcpyDtoD serialized the host against the null
                     // stream per slice AND invalidated CUDA-graph capture (the Krea2 step-graph 901).
                     CudaMemory.CopyDeviceToDeviceAsync(pOut + offset, gpuInputs[t], byteSize, _stream.Handle);
@@ -8693,6 +8698,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
                 long outDimStride = output.Shape[dim] * innerSize;
 
+                // Many rows: one strided-copy kernel per input instead of one memcpy per row and input.
+                if (outerSize * inputs.Length > 16 && CopyStridedConcat(pOut, gpuInputs, output, inputs, outerSize, innerSize, outDimStride, dim))
+                {
+                    GpuTransferHelper.CacheActivation(output, pOut, outBytes);
+                    cachedOutput = true;
+                    return;
+                }
+
                 for (long outer = 0; outer < outerSize; outer++)
                 {
                     long dimOffset = 0;
@@ -8701,6 +8714,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         long inputDimSize = inputs[t].Shape[dim];
                         long sliceSize = inputDimSize * innerSize;
                         nuint sliceBytes = (nuint)(sliceSize * elemSize);
+                        if (sliceBytes == 0)
+                            continue;
 
                         long inDimStride = inputDimSize * innerSize;
                         ulong srcOffset = (ulong)((outer * inDimStride) * elemSize);
@@ -8723,6 +8738,42 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
         }
+    }
+
+    /// <summary>Writes each input into its column band of the concat output with one strided-copy kernel: the band is
+    /// <c>[outer, inputDim·inner]</c> rows of <paramref name="outRowStride"/>, offset by the bands before it. False, with nothing
+    /// launched, when an input's dtype differs from the output's or is not a 1, 2, 4 or 8-byte element.</summary>
+    private bool CopyStridedConcat(ulong pOut, ulong[] gpuInputs, Tensor output, ReadOnlySpan<Tensor> inputs, long outerSize, long innerSize,
+        long outRowStride, int dim)
+    {
+        int size = output.DType.SizeInBytes;
+        if (output.DType.IsQuantized || (size != 1 && size != 2 && size != 4 && size != 8))
+            return false;
+        foreach (Tensor input in inputs)
+        {
+            if (input.DType != output.DType)
+                return false;
+        }
+        EnsureKernels();
+        long columnOffset = 0;
+        Span<long> dims = stackalloc long[2];
+        Span<long> strides = stackalloc long[2];
+        for (int t = 0; t < inputs.Length; t++)
+        {
+            long band = inputs[t].Shape[dim] * innerSize;
+            // An empty input has no band to write, and a zero-extent launch is refused.
+            if (band == 0)
+                continue;
+            dims[0] = outerSize;
+            dims[1] = band;
+            strides[0] = outRowStride;
+            strides[1] = 1;
+            StridedCopySpec spec = StridedCopySpec.Scatter(new StridedView(dims, strides, columnOffset));
+            StridedCopyGeometry g = StridedCopyContract.ValidateCopy(output, inputs[t], spec);
+            _kernels!.LaunchCopyStrided(pOut, gpuInputs[t], g, _stream.Handle);
+            columnOffset += band;
+        }
+        return true;
     }
 
     /// <summary>Splits <paramref name="input"/> into device-resident <paramref name="outputs"/> along <paramref name="dim"/>, preserving every F32/F16/BF16 payload bit.</summary>
