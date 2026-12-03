@@ -93,6 +93,54 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         }
     }
 
+    /// <summary>The frame cache's placement does not change the clip on CUDA either: offloaded to page-locked host memory, with every block
+    /// resident and with every block streamed (both on the upload stream), the latents and pixels are the resident cache's, bit for bit.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void AnOffloadedFrameCacheGivesTheSameClipOnCuda()
+    {
+        using IBackend cuda = HartsyInference.Engine.BackendFactory.CreateCuda(0);
+        AssertOffloadedClipMatchesResident(cuda);
+    }
+
+    /// <summary>The same on Vulkan, whose offloaded cache copies through ordinary ops (<see cref="BackendHostRowTransfer"/>): no page-locked
+    /// memory, no ahead uploads, the same bytes.</summary>
+    [VulkanDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void AnOffloadedFrameCacheGivesTheSameClipOnVulkan()
+    {
+        using IBackend vulkan = HartsyInference.Engine.BackendFactory.CreateVulkan();
+        Assert.Null(vulkan.HostRowTransfer);
+        AssertOffloadedClipMatchesResident(vulkan);
+    }
+
+    private void AssertOffloadedClipMatchesResident(IBackend backend)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        List<FastFramesFrame> expected = new FastFramesPipeline(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            StreamingMode = LowVramMode.ForceOff, OffloadFrameCache = false,
+        }.Rollout(prompt, noise, Frames).ToList();
+        foreach (LowVramMode mode in (LowVramMode[])[LowVramMode.ForceOff, LowVramMode.ForceOn])
+        {
+            backend.FreeWeights(model.Transformer.EnumerateWeights());
+            using FastFramesPipeline offloaded = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+            {
+                StreamingMode = mode, OffloadFrameCache = true,
+            };
+            List<FastFramesFrame> actual = offloaded.Rollout(prompt, noise, Frames).ToList();
+            Assert.Equal(Frames, actual.Count);
+            for (int f = 0; f < Frames; f++)
+            {
+                Assert.Equal(expected[f].Latent, actual[f].Latent);
+                Assert.Equal(expected[f].Pixels, actual[f].Pixels);
+            }
+        }
+    }
+
     /// <summary>A cached pipeline runs clip after clip: the second clip reproduces the first from the same inputs. On CPU the placement is
     /// resident-only, so this checks the bookkeeping between clips; the CUDA variants below stream.</summary>
     [Fact]
@@ -550,6 +598,34 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         Assert.Equal(Frames, offloaded.Count);
         for (int f = 0; f < Frames; f++)
             Assert.Equal(resident[f].Latent, offloaded[f].Latent);
+    }
+
+    /// <summary>The same on a CPU backend that page-locks the cache and copies ahead like CUDA's: the frames are the resident cache's, the cache is
+    /// page-locked within the host budget, and every copy token is consumed by the end of the clip.</summary>
+    [Fact]
+    public void APageLockedOffloadedFrameCacheGivesTheSameFramesAsAResidentOne()
+    {
+        using TinyModel model = new(f16Branches: false);
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend cpu = new();
+        List<FastFramesFrame> resident = new FastFramesPipeline(cpu, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = false,
+        }.Rollout(prompt, noise, Frames).ToList();
+        RecordingHostTransfer transfer = new();
+        List<FastFramesFrame> offloaded = new FastFramesPipeline(transfer.Wrap(cpu), model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = true,
+        }.Rollout(prompt, noise, Frames).ToList();
+
+        Assert.Equal(Frames, offloaded.Count);
+        for (int f = 0; f < Frames; f++)
+            Assert.Equal(resident[f].Latent, offloaded[f].Latent);
+        Assert.Empty(transfer.Outstanding);
+        Assert.Equal(0, transfer.PinnedBytes);
+        Assert.True(transfer.DownloadedRows > 0);
     }
 
     private static Tensor PaddedPrompt(TinyModel model) =>

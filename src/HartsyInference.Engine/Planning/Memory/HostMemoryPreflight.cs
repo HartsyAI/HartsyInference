@@ -59,7 +59,7 @@ internal static class HostMemoryPreflight
             ? Math.Min(device.UsableBytes, onDevice.PeakResidentBytes)
             : 0;
         return HostMemoryJudge.Judge(estimate, machine.TotalBytes, machine.AvailableBytes, machine.AvailableCommitBytes, deviceCharge,
-            streamed, refusalOn);
+            streamed, refusalOn, machine.PinnedBytes);
     }
 
     /// <summary>Whether the placement streams the denoiser: the policy forces it, or the model fits the device only by streaming. A device
