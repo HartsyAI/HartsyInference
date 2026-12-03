@@ -111,6 +111,25 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
+    /// <summary>Runs <paramref name="body"/>; with <c>diagnostics.profile</c> on, the backend's per-op profile is reset first and written afterwards under
+    /// <paramref name="label"/> (<c>IBackend.DumpOpProfile</c>: <c>&lt;diagnostics.profileOut&gt;.&lt;label&gt;</c>), with a device sync on each side so the window holds only this
+    /// body's work. Profile off: the body alone, no backend call.</summary>
+    internal static T Profiled<T>(IBackend backend, string label, Func<T> body)
+    {
+        if (!EngineKnobs.Profile.Value) return body();
+        backend.Sync();
+        backend.ResetOpProfile();
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            backend.Sync();
+            backend.DumpOpProfile(label);
+        }
+    }
+
     /// <summary>The run's memory estimate with its KV cache type chosen, logged. The F32 estimate decides whether F16 is needed (<see cref="MovieRollMemoryPlan.ChooseKvStorage"/>);
     /// the estimate returned is for the chosen type.</summary>
     private MovieRollMemoryPlan.Estimate PlanMemory(MovieRollSamplerOptions options, int latentHeight, int latentWidth, bool ditStreamsFromTheLoader)
@@ -198,7 +217,10 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         try
         {
             long sampleStart = Stopwatch.GetTimestamp();
-            using Tensor latents = SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise);
+            // With diagnostics.profile on, the per-op table is windowed: reset at the start of sampling and written at its end (`<profileOut>.sampling`), then again for
+            // the decode (`<profileOut>.decode`), so one run separates the load, the sampling and the decode. Off, nothing is called.
+            using Tensor latents = Profiled(Backend, "sampling",
+                () => SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise));
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
             long decodeStart = Stopwatch.GetTimestamp();
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
@@ -209,7 +231,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             try
             {
                 int chunk = _vae.ChunkFramesFor((int)unscaled.Shape[3], (int)unscaled.Shape[4], DecodeActivationBytes);
-                Tensor frames = _vae.Decode(Backend, unscaled, chunk);
+                Tensor frames = Profiled(Backend, "decode", () => _vae.Decode(Backend, unscaled, chunk));
                 Backend.Sync();
                 Logs.Info($"[MovieRollPipeline] VAE decode took {Stopwatch.GetElapsedTime(decodeStart).TotalSeconds:F1} s.");
                 return frames;
