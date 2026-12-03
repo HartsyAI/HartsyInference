@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.457
+
+- RMBG 3.0 background removal now matches the diffusers reference on a 12 GB card: the cutout no longer comes out slightly translucent, and images are prepared the way diffusers does.
+
 ## alpha.456
 
 - FastFrames S is about 3x faster per frame on an RTX 4090 and uses about 33% less VRAM, and FastFrames L now runs on a 24 GB card.
