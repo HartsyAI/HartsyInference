@@ -66,12 +66,18 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         (int cropH, int cropW, int offH, int offW) = CenterCrop(fullH, fullW);
 
         using ExactGemmScope exact = new(backend);
-        using Tensor input = ResizeAndCrop(pixels, fullH, fullW, cropH, cropW, offH, offW);
+        Tensor input;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.resize")) input = ResizeAndCrop(pixels, fullH, fullW, cropH, cropW, offH, offW);
+        using Tensor inputOwner = input;
         observe?.Invoke("fov_input", input);
         int patch = _trunkPreset.PatchSize, gridH = cropH / patch, gridW = cropW / patch;
-        using Tensor taps = EncodeTaps(backend, input);
+        Tensor taps;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.trunk")) taps = EncodeTaps(backend, input);
+        using Tensor tapsOwner = taps;
         observe?.Invoke("fov_taps", taps);
-        using Tensor logits = _head.Forward(backend, taps, gridH, gridW, observe);
+        Tensor logits;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.head")) logits = _head.Forward(backend, taps, gridH, gridW, observe);
+        using Tensor logitsOwner = logits;
         observe?.Invoke("fov_logits", logits);
 
         ReadOnlySpan<float> l = logits.AsReadOnlySpan<float>();
