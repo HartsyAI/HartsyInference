@@ -5,6 +5,14 @@ namespace HartsyInference.ModelAssets.Tokenizers;
 /// <summary>Builds the engine's byte-level BPE core (<see cref="GgufTokenizer"/>) from a HuggingFace <c>tokenizer.json</c> file — the single artifact the Llama-3 / Qwen / Mistral repos actually ship. Reuses the existing BPE implementation rather than depending on the two-file <c>vocab.json</c> + <c>merges.txt</c> split (which has to be extracted out-of-band). Reads the <c>model.vocab</c> / <c>model.merges</c> / <c>added_tokens</c> arrays, the <c>ignore_merges</c> flag, and the full <c>pre_tokenizer</c> stage sequence (Split behaviors, invert, ByteLevel) via <see cref="PreTokenizerPipeline"/> so the family-specific tokenization (e.g. Llama-3's digit grouping) is reproduced exactly.</summary>
 public static class HfTokenizerJson
 {
+    /// <summary>Whether the <c>tokenizer.json</c> declares a BPE model with <c>byte_fallback</c>, the SentencePiece-style layout <see cref="SentencePieceBpeTokenizer"/> reads; a byte-level BPE file does not.</summary>
+    public static bool DeclaresByteFallback(ReadOnlySpan<byte> json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json.ToArray());
+        return doc.RootElement.TryGetProperty("model", out JsonElement model) && model.ValueKind == JsonValueKind.Object
+            && model.TryGetProperty("byte_fallback", out JsonElement fallback) && fallback.ValueKind == JsonValueKind.True;
+    }
+
     /// <summary>Parses a byte-level-BPE <c>tokenizer.json</c> stream into a ready <see cref="GgufTokenizer"/>. The caller owns <paramref name="json"/> (this does not dispose it). <paramref name="extraStopIds"/> is forwarded to the tokenizer for end-of-turn handling. <paramref name="bosToken"/> / <paramref name="eosToken"/> name the added-token literals for families that do not use the Llama-3 names.</summary>
     public static GgufTokenizer LoadByteLevelBpe(Stream json, IReadOnlyList<int>? extraStopIds = null,
         string? bosToken = null, string? eosToken = null)
