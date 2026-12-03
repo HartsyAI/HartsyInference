@@ -122,15 +122,15 @@ internal sealed class PrefixRig(int heads, int headDim, int queryRows, int histo
         Run(backend, new JoinRewrite(Rounded(_historyK, rounding), Rounded(_historyV, rounding), rounding));
 
     /// <summary>The output through buffers of <paramref name="storage"/> that hold the history in their leading rows.</summary>
-    public float[] Prefixed(IBackend backend, DType storage, Tensor? bias = null)
+    public float[] Prefixed(IBackend backend, DType storage, Tensor? bias = null, AttentionLayer? layer = null)
     {
         using Tensor keys = Buffer(_historyK, storage), values = Buffer(_historyV, storage);
-        return Run(backend, new BufferRewrite(keys, values, historyRows), bias);
+        return Run(backend, new BufferRewrite(keys, values, historyRows), bias, layer);
     }
 
-    private float[] Run(IBackend backend, IKvRewrite rewrite, Tensor? bias = null)
+    private float[] Run(IBackend backend, IKvRewrite rewrite, Tensor? bias = null, AttentionLayer? layer = null)
     {
-        AttentionLayer layer = Layer(heads, headDim);
+        layer ??= Layer(heads, headDim);
         Tensor q = Rows(_q, queryRows), k = Rows(_k, queryRows), v = Rows(_v, queryRows);
         using Tensor output = layer.AttendFlat(backend, q, k, v, new TensorShape(queryRows, _width),
             new AttentionCallContext { KvRewrite = rewrite, Bias = bias });

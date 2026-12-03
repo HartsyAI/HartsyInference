@@ -358,7 +358,8 @@ public sealed class FastFramesPipeline : IDisposable
     /// <summary>A resident frame cache that stores in <paramref name="storage"/> what the attention writes in <paramref name="written"/>:
     /// the cache in <paramref name="storage"/>, every layer's last pair as written when the storage is narrower
     /// (<see cref="FrameKvCache.LastPairBytes"/>), and one block's prefix copied in <paramref name="written"/>, which a backend that does
-    /// not read the cache in place attends over.</summary>
+    /// not read the cache in place attends over. Not counted: the slot copies <see cref="FrameKvCache.Keys"/> hands a reader of an earlier
+    /// slot (one slot each, freed on the layer's next write); the refinement reads only the slot just written, which is the last pair.</summary>
     public static long KvNeedBytes(int blocks, int latentFrames, int tokensPerFrame, int hidden, DType storage, DType written) =>
         FrameKvCache.EstimateBytes(blocks, latentFrames, tokensPerFrame, hidden, storage)
         + FrameKvCache.LastPairBytes(blocks, tokensPerFrame, hidden, written, storage)
@@ -403,10 +404,14 @@ public sealed class FastFramesPipeline : IDisposable
             {
                 Logs.Info($"[VRAM] {_config.Name}/denoise: the resident frame cache ({ByteFormat.Mb(kvNeed)}) does not fit beside the placed generator; "
                     + "placing the generator again with the frame cache offloaded.");
+                // Order: the scope's Dispose evicts the window and drains the upload stream (EvictAll → DrainAndReleasePool, before it
+                // releases the pinned host copies); Sync then drains the compute stream. Only after both does FreeGenerator free the
+                // generator's device weights, so no upload or kernel still in flight reads freed memory. No frame has run yet.
                 placed.Dispose();
                 placed = null;
                 cache.Dispose();
                 cache = null;
+                _backend.Sync();
                 FreeGenerator();
                 // The prefix was sized for the resident cache's headroom; the offloaded placement sizes it again for its own.
                 _generatorPin.Forget();

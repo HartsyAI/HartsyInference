@@ -202,7 +202,8 @@ public sealed class FrameKvCache : IDisposable
             if (keys.DType != storage && keys.DType != DType.F32)
                 throw new ArgumentException($"The cache stores {storage}; a slot arrives in F32 or {storage}, not {keys.DType}.", nameof(keys));
             _tokens = (int)keys.Shape[0];
-            _width = (int)keys.Shape[1];            rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage);
+            _width = (int)keys.Shape[1];
+            rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage);
             long at = (long)frame * _tokens;
             WriteRows(rows.Keys!, keys, at);
             WriteRows(rows.Values!, values, at);

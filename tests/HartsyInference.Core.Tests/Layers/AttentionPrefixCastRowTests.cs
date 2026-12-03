@@ -68,6 +68,51 @@ public sealed class AttentionPrefixCastRowTests
         AssertClose(expected, got, 2e-3);
     }
 
+    /// <summary>The route is lost mid-run: the cache was planned F16 for the cast row, the first call ran there in place, then the cast row
+    /// stops admitting (CUDA's breaker) while another row would take the F16 view. The prefix call is pinned, so it does not run on that
+    /// row: it falls back to the widened F32 copy on the other row, and the layer counts (and warns about) the fallback.</summary>
+    [Fact]
+    public void ALostCastRowSendsTheNarrowedPrefixToTheWidenedCopyNeverToAnotherRow()
+    {
+        using CastRowBackend rig = new(CastRowBackend.Row.Cast, otherRow: true);
+        AttentionLayer layer = PrefixRig.Layer(2, 8);
+        Assert.Equal(DType.F16, layer.KvReadDType(rig.Backend, DType.F32, queryTokens: 3, maxKeyTokens: 33));
+        PrefixRig prefix = new(heads: 2, headDim: 8, queryRows: 3, historyRows: 5, maxRows: 11, seed: 11);
+        float[] expected = prefix.Joined(rig.Cpu, DType.F16);
+
+        prefix.Prefixed(rig.Backend, DType.F16, layer: layer);
+        Assert.Equal(["test.tokenmajor"], rig.RowsRun);
+        Assert.Equal(0, layer.NarrowFallbacks);
+
+        rig.CastRowDown = true;
+        rig.Calls.Clear();
+        rig.RowsRun.Clear();
+        float[] got = prefix.Prefixed(rig.Backend, DType.F16, layer: layer);
+
+        Assert.Equal(["test.other"], rig.RowsRun);
+        AttentionCall call = Assert.Single(rig.Calls);
+        Assert.True(call.Key.IsPlain);
+        Assert.Equal(DType.F32, call.Key.DType);
+        Assert.Equal(DType.F32, call.Query.DType);
+        Assert.Equal(1, layer.NarrowFallbacks);
+        AssertClose(expected, got, 1e-5);
+    }
+
+    /// <summary>The cast row is already down at the layer's first call: the planned row now computes F32 in F32, so the narrowed cache is
+    /// widened and the fallback counted.</summary>
+    [Fact]
+    public void ACastRowDownAtTheFirstCallWidensTheNarrowedPrefix()
+    {
+        using CastRowBackend rig = new(CastRowBackend.Row.Cast, otherRow: true) { CastRowDown = true };
+        AttentionLayer layer = PrefixRig.Layer(2, 8);
+        PrefixRig prefix = new(heads: 2, headDim: 8, queryRows: 3, historyRows: 5, maxRows: 11, seed: 12);
+        prefix.Prefixed(rig.Backend, DType.F16, layer: layer);
+
+        Assert.Equal(["test.other"], rig.RowsRun);
+        Assert.Equal(DType.F32, Assert.Single(rig.Calls).Key.DType);
+        Assert.Equal(1, layer.NarrowFallbacks);
+    }
+
     /// <summary>A row that refuses the view sends the call to the copy, which attends over plain F32 rows.</summary>
     [Fact]
     public void AnF16PrefixTheRowsRefuseIsCopiedAndWidened()
@@ -116,7 +161,7 @@ internal sealed class CastRowBackend : IDisposable
         F32,
     }
 
-    public CastRowBackend(Row row)
+    public CastRowBackend(Row row, bool otherRow = false)
     {
         RowKind = row;
         Backend = DispatchProxy.Create<IBackend, Proxy>();
@@ -128,8 +173,25 @@ internal sealed class CastRowBackend : IDisposable
             Layouts = AttentionLayouts.TokenMajor, StridedViews = row == Row.Cast,
             Lowering = row == Row.F32 ? AttentionLowering.None : AttentionLowering.Cast, Saturates = row != Row.F32,
         };
-        Rows = [new DelegateAttentionRow(capability, null, Admits, Run)];
+        List<AttentionKernelRow> rows = [new DelegateAttentionRow(capability, null, Admits, (in AttentionCall c) => Run(in c, capability.Id))];
+        if (otherRow)
+        {
+            // A later row that takes any operand in its own dtype through any view and casts nothing: what a call reaches when the cast
+            // row stops admitting (CUDA's breaker), and the row a narrowed cache must never reach silently.
+            AttentionKernelCapability other = capability with
+            {
+                Id = "test.other", StridedViews = true, Lowering = AttentionLowering.None, Saturates = false,
+            };
+            rows.Add(new DelegateAttentionRow(other, null, static (in AttentionCall _) => true, (in AttentionCall c) => Run(in c, other.Id)));
+        }
+        Rows = rows;
     }
+
+    /// <summary>When set, the cast row stops admitting calls, as CUDA's cast row does while its health breaker is open.</summary>
+    public bool CastRowDown { get; set; }
+
+    /// <summary>The id of the row each recorded call ran on.</summary>
+    public List<string> RowsRun { get; } = [];
 
     public CpuBackend Cpu { get; } = new();
 
@@ -145,12 +207,13 @@ internal sealed class CastRowBackend : IDisposable
     private IReadOnlyList<AttentionKernelRow> Rows { get; }
 
     // F32 operands are cast whole, as cuDNN's F32 path requires; half operands are read in place.
-    private bool Admits(in AttentionCall c) => c.KeyTokens <= MaxKeys
+    private bool Admits(in AttentionCall c) => !CastRowDown && c.KeyTokens <= MaxKeys
         && (c.Query.DType == DType.F16 || (c.Query.IsPlain && c.Key.IsPlain && c.Value.IsPlain && c.Output.IsPlain));
 
-    private bool Run(in AttentionCall c)
+    private bool Run(in AttentionCall c, string row)
     {
         Calls.Add(c);
+        RowsRun.Add(row);
         Cpu.Attention(in c);
         return true;
     }

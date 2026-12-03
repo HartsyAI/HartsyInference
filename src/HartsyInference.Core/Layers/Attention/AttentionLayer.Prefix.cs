@@ -13,17 +13,25 @@ public sealed partial class AttentionLayer
     // The backend whose rows refused the in-place prefix call; later calls on it copy the rows without asking again.
     private IBackend? _prefixViewRefusedBy;
 
-    // Layers whose prefix call over narrowed buffers fell back to the copy, warned about once each.
-    private int _narrowFallbackWarned;
+    // The prefix calls over narrowed buffers that fell back to the copy; the first one is warned about.
+    private int _narrowFallbacks;
+
+    // The cast row a narrowed cache was stored for, per backend: the only row its prefix calls may run on.
+    private (IBackend? Backend, string? RowId) _castRow;
+
+    /// <summary>The prefix calls over narrowed buffers that did not run on the cast row and fell back to the widened copy.</summary>
+    internal int NarrowFallbacks => Volatile.Read(ref _narrowFallbacks);
 
     /// <summary>The dtype a cache of this layer's keys and values should store them in on <paramref name="backend"/> when they arrive
     /// in <paramref name="act"/>, for calls of <paramref name="queryTokens"/> query rows over <paramref name="queryTokens"/> up to
     /// <paramref name="maxKeyTokens"/> keys: F16 when, at both lengths, the row the backend plans for the F32 call casts its operands to
     /// F16 with saturation (cuDNN's cast row on CUDA) and the same row takes the F16 call over a leading-rows view in place. Else
     /// <paramref name="act"/>. Under F16 the cast moves from every read to the one write, and the row reads the values it read before.
-    /// A row health and refusals can change at run time; a call the row then does not serve attends over the F16 history widened to
-    /// <paramref name="act"/>, a rounding change the layer logs (see <see cref="TryAttendPrefixInPlace"/>). CPU and Vulkan, whose F32
-    /// calls compute in F32, keep <paramref name="act"/>.</summary>
+    /// Only the two ends are planned: a row's limits (head dim, key count, workspace) are monotone in the key length, so a row that takes
+    /// the shortest and the longest prefix takes every one between; no row today admits a band of lengths. A row's health and refusals
+    /// can change at run time; the prefix call is pinned to that row, and a call it then does not serve attends over the F16 keys and
+    /// values widened to <paramref name="act"/>, a rounding change the layer logs (see <see cref="TryAttendPrefixInPlace"/>). CPU and
+    /// Vulkan rows that compute F32 in F32 keep <paramref name="act"/>.</summary>
     public DType KvReadDType(IBackend backend, DType act, int queryTokens, int maxKeyTokens)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -43,14 +51,9 @@ public sealed partial class AttentionLayer
     /// rows of a <paramref name="bufferRows"/>-row buffer plans to that same row.</summary>
     private bool CastRowServesView(IBackend backend, DType act, int queryTokens, int keys, int bufferRows)
     {
-        // Shape only: planning never touches the storage, which a new tensor allocates on first touch.
-        long qWidth = (long)_config.Heads * _config.HeadDim, kvWidth = (long)_config.KvHeads * _config.HeadDim;
-        using Tensor q = new(new TensorShape(queryTokens, qWidth), act), output = new(new TensorShape(queryTokens, qWidth), act);
-        using Tensor k = new(new TensorShape(keys, kvWidth), act), v = new(new TensorShape(keys, kvWidth), act);
-        AttentionKernelCapability? wide = backend.PlanAttention(TokenMajorCall(output, q, k, v, 1, default)).Row?.Capability;
-        if (wide is null || (wide.Lowering & AttentionLowering.Cast) == 0 || !wide.Saturates
-            || (wide.QueryTypes & AttentionDTypes.F16) == 0 || (wide.KvTypes & AttentionDTypes.F16) == 0)
+        if (CastRowId(backend, act, queryTokens, keys) is not { } wide)
             return false;
+        long qWidth = (long)_config.Heads * _config.HeadDim, kvWidth = (long)_config.KvHeads * _config.HeadDim;
         using Tensor q16 = new(new TensorShape(queryTokens, qWidth), DType.F16), output16 = new(new TensorShape(queryTokens, qWidth), DType.F16);
         using Tensor buffer = new(new TensorShape(bufferRows, kvWidth), DType.F16), buffer2 = new(new TensorShape(bufferRows, kvWidth), DType.F16);
         AttentionCall view = TokenMajorCall(output16, q16, buffer, buffer2, 1, default) with
@@ -58,7 +61,21 @@ public sealed partial class AttentionLayer
             Key = AttentionOperand.LeadingRows(buffer, keys, _config.KvHeads, _config.HeadDim),
             Value = AttentionOperand.LeadingRows(buffer2, keys, _config.KvHeads, _config.HeadDim),
         };
-        return backend.PlanAttention(in view).Row?.Capability.Id == wide.Id;
+        return backend.PlanAttention(in view).Row?.Capability.Id == wide;
+    }
+
+    /// <summary>The id of the row the backend plans for the F32 call of <paramref name="keys"/> keys when that row casts the operands to F16
+    /// with saturation; null for any other row.</summary>
+    private string? CastRowId(IBackend backend, DType act, int queryTokens, int keys)
+    {
+        // Shape only: planning never touches the storage, which a new tensor allocates on first touch.
+        long qWidth = (long)_config.Heads * _config.HeadDim, kvWidth = (long)_config.KvHeads * _config.HeadDim;
+        using Tensor q = new(new TensorShape(queryTokens, qWidth), act), output = new(new TensorShape(queryTokens, qWidth), act);
+        using Tensor k = new(new TensorShape(keys, kvWidth), act), v = new(new TensorShape(keys, kvWidth), act);
+        AttentionKernelCapability? wide = backend.PlanAttention(TokenMajorCall(output, q, k, v, 1, default)).Row?.Capability;
+        return wide is null || (wide.Lowering & AttentionLowering.Cast) == 0 || !wide.Saturates
+            || (wide.QueryTypes & AttentionDTypes.F16) == 0 || (wide.KvTypes & AttentionDTypes.F16) == 0
+            ? null : wide.Id;
     }
 
     /// <summary>Hands K and V to the prefix rewrite. A batch, a bias or a capture is refused, with Q, K and V disposed.</summary>
@@ -89,8 +106,10 @@ public sealed partial class AttentionLayer
 
     /// <summary>The token-major call over the leading rows of the rewrite's buffers, read in place. Buffers narrower than the call
     /// (F16 or BF16 under an F32 call) are met by casting Q to their dtype and the output back, which is what the backend's cast row
-    /// does with F32 operands. Null, with Q kept, when the layer is not on the token-major entry or the backend's rows do not read
-    /// the view; Q is disposed otherwise.</summary>
+    /// does with F32 operands; that call is pinned to the cast row (<see cref="AttentionCall.PinnedRowId"/>), so it runs there or not at
+    /// all, never silently on another row. Null, with Q kept, when the layer is not on the token-major entry, the backend's rows do not
+    /// read the view, or (narrowed buffers) the cast row does not serve the call; Q is disposed otherwise. A refusal by every row (an open
+    /// cuDNN breaker leaves the pinned row unadmitted, which is one) sends this layer to the copy for the rest of the run; a decline, one call.</summary>
     private Tensor? TryAttendPrefixInPlace(IBackend backend, Tensor q, in KvPrefix prefix, int sq, DType act, TensorShape outShape,
         in AttentionCallContext context)
     {
@@ -98,6 +117,19 @@ public sealed partial class AttentionLayer
         if (ReferenceEquals(Volatile.Read(ref _prefixViewRefusedBy), backend) || !TokenMajorServed(backend, 1, sq, prefix.Tokens, act, in context)
             || (kv != act && !(act == DType.F32 && (kv == DType.F16 || kv == DType.BF16))) || q.DType != act)
             return null;
+        string? pin = null;
+        if (kv != act)
+        {
+            (IBackend? Backend, string? RowId) cast = _castRow;
+            if (!ReferenceEquals(cast.Backend, backend))
+            {
+                cast = (backend, CastRowId(backend, act, sq, prefix.Tokens));
+                _castRow = cast;
+            }
+            if (cast.RowId is null)
+                return null;
+            pin = cast.RowId;
+        }
         Tensor? qx = null, ox = null;
         try
         {
@@ -111,6 +143,7 @@ public sealed partial class AttentionLayer
             {
                 Key = AttentionOperand.LeadingRows(prefix.Keys, prefix.Tokens, _config.KvHeads, _config.HeadDim),
                 Value = AttentionOperand.LeadingRows(prefix.Values, prefix.Tokens, _config.KvHeads, _config.HeadDim),
+                PinnedRowId = pin,
             };
             using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaTokenMajor))
                 backend.Attention(in call);
@@ -160,12 +193,13 @@ public sealed partial class AttentionLayer
     /// does not read them in place. Q is disposed when this throws.</summary>
     private (Tensor K, Tensor V) CopyPrefix(IBackend backend, Tensor q, in KvPrefix prefix, DType act)
     {
-        // Narrowed buffers reach here only when the row KvReadDType planned no longer serves the call (a cuDNN breaker, a decline):
-        // the history was rounded for that row, and the row that runs now would have read it unrounded. Not silent.
-        if (prefix.Keys.DType != act && Interlocked.Exchange(ref _narrowFallbackWarned, 1) == 0)
-            Logs.Warning($"[Attention] A {prefix.Keys.DType} key/value cache was stored for a row that cast to it, but this {act} call "
-                + $"({prefix.Tokens} keys) did not run on that row; it attends over the {prefix.Keys.DType}-rounded history widened to {act}, "
-                + $"which differs in rounding from an uncached {act} history. Logged once per layer.");
+        // Narrowed buffers reach here only when the cast row KvReadDType planned no longer serves the call (a cuDNN breaker, a refusal,
+        // a decline): the keys and values, this frame's included, were rounded for that row, and the row that runs now would have read
+        // them unrounded. Not silent.
+        if (prefix.Keys.DType != act && Interlocked.Increment(ref _narrowFallbacks) == 1)
+            Logs.Warning($"[Attention] A {prefix.Keys.DType} key/value cache was stored for a row that casts to it, but this {act} call "
+                + $"({prefix.Tokens} keys) did not run on that row; it attends over the {prefix.Keys.DType}-rounded keys and values (the "
+                + $"history and this call's own) widened to {act}, which differs in rounding from an uncached {act} call. Logged once per layer.");
         Tensor? keys = null;
         try
         {
