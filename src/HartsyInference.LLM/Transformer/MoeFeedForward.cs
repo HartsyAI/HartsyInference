@@ -374,11 +374,14 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         }
         else
         {
+            // A packed projection is its bytes and its scales: a preload that listed only the bytes would leave every scale to upload on each call.
             foreach (PackedMxfp4Expert x in _packed)
             {
-                if (x.Gate is { } gate) yield return gate.Packed;
+                if (x.Gate is { } gate) { yield return gate.Packed; yield return gate.Recipe.Scale!; }
                 yield return x.Up.Packed;
+                yield return x.Up.Recipe.Scale!;
                 yield return x.Down.Packed;
+                yield return x.Down.Recipe.Scale!;
             }
         }
     }
@@ -416,6 +419,21 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// projection's experts in one device allocation (<see cref="IBackend.PreloadWeightGroups"/>).</summary>
     public IEnumerable<IReadOnlyList<Tensor>> EnumerateExpertGroups()
     {
+        if (_packed is not null)
+        {
+            // Packed experts: per projection, one group of every expert's packed bytes and one of their scales, in expert order, so each stack
+            // (4 GiB for Ergo's up projections) lands in one allocation and the scales are resident beside the bytes.
+            if (_moe.GatedRoutedExperts)
+            {
+                yield return [.. _packed.Select(static x => x.Gate!.Value.Packed)];
+                yield return [.. _packed.Select(static x => x.Gate!.Value.Recipe.Scale!)];
+            }
+            yield return [.. _packed.Select(static x => x.Up.Packed)];
+            yield return [.. _packed.Select(static x => x.Up.Recipe.Scale!)];
+            yield return [.. _packed.Select(static x => x.Down.Packed)];
+            yield return [.. _packed.Select(static x => x.Down.Recipe.Scale!)];
+            yield break;
+        }
         if (_moe.GatedRoutedExperts) yield return _gateW;
         yield return _upW;
         yield return _downW;
