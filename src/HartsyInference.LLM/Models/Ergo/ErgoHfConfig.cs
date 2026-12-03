@@ -109,6 +109,8 @@ public sealed record ErgoHfConfig
         }
         using (document)
         {
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+                throw new HartsyInferenceException("Ergo config: the JSON root is not an object.");
             return Read(document.RootElement);
         }
     }
@@ -134,7 +136,8 @@ public sealed record ErgoHfConfig
 
         Require(heads > 0 && kvHeads > 0 && heads % kvHeads == 0, $"num_attention_heads {heads} must be a positive multiple of num_key_value_heads {kvHeads}.");
         Require(hidden > 0 && hidden % heads == 0 && headDim == hidden / heads, $"head_dim {headDim} must equal hidden_size {hidden} / num_attention_heads {heads}; the model derives it.");
-        Require(layers > 0 && every >= 1 && every <= layers, $"global_attention_every_n_layers {every} must be in [1, num_hidden_layers {layers}].");
+        Require(layers > 0, $"num_hidden_layers {layers} must be positive.");
+        Require(every >= 1 && every <= layers, $"global_attention_every_n_layers {every} must be in [1, num_hidden_layers {layers}].");
         Require(dense >= 0 && dense < layers, $"num_dense_blocks {dense} must be in [0, num_hidden_layers {layers}).");
         Require(experts > 0 && topK > 0 && topK <= experts, $"num_experts_per_tok {topK} must be in [1, num_experts {experts}].");
         if (quantization == ErgoQuantization.Mxfp4)
@@ -142,25 +145,30 @@ public sealed record ErgoHfConfig
 
         int window = f.OptionalInt("local_attention_window") ?? f.Int("sliding_window");
         Require(window >= 1, $"local_attention_window {window} must be at least 1.");
+        int vocab = f.Int("vocab_size"), maxPositions = f.Int("max_position_embeddings"), sharedWidth = f.Int("shared_intermediate_size");
+        int denseWidth = dense > 0 ? f.Int("first_dense_intermediate_size") : f.Int("first_dense_intermediate_size", 0);
+        Require(vocab > 0 && maxPositions > 0, $"vocab_size {vocab} and max_position_embeddings {maxPositions} must be positive.");
+        Require(moeWidth > 0 && sharedWidth > 0, $"moe_intermediate_size {moeWidth} and shared_intermediate_size {sharedWidth} must be positive.");
+        Require(dense == 0 || denseWidth > 0, $"first_dense_intermediate_size {denseWidth} must be positive when num_dense_blocks is {dense}.");
         ErgoHfConfig config = new()
         {
-            VocabSize = f.Int("vocab_size"),
+            VocabSize = vocab,
             HiddenSize = hidden,
             NumHiddenLayers = layers,
             NumAttentionHeads = heads,
             NumKeyValueHeads = kvHeads,
             HeadDim = headDim,
-            MaxPositionEmbeddings = f.Int("max_position_embeddings"),
-            RmsNormEps = f.Double("rms_norm_eps", 1e-6),
-            RopeTheta = f.Double("rope_theta", 1_000_000d),
+            MaxPositionEmbeddings = maxPositions,
+            RmsNormEps = f.Double("rms_norm_eps", 1e-12),
+            RopeTheta = ReadRopeTheta(root, f),
             SlidingWindow = window,
             GlobalAttentionEveryNLayers = every,
             NumDenseBlocks = dense,
-            FirstDenseIntermediateSize = f.Int("first_dense_intermediate_size"),
+            FirstDenseIntermediateSize = denseWidth,
             NumExperts = experts,
             NumExpertsPerTok = topK,
             MoeIntermediateSize = moeWidth,
-            SharedIntermediateSize = f.Int("shared_intermediate_size"),
+            SharedIntermediateSize = sharedWidth,
             RoutedScalingFactor = f.Double("moe_routed_scaling_factor"),
             Quantization = quantization,
         };
@@ -222,16 +230,44 @@ public sealed record ErgoHfConfig
         }
     }
 
-    private static string[]? TryStrings(JsonElement root, string name) =>
-        Has(root, name) && root.GetProperty(name).ValueKind == JsonValueKind.Array
-            ? [.. root.GetProperty(name).EnumerateArray().Select(static e => e.GetString() ?? string.Empty)]
-            : null;
+    private static string[]? TryStrings(JsonElement root, string name)
+    {
+        if (!Has(root, name)) return null;
+        JsonElement value = root.GetProperty(name);
+        if (value.ValueKind != JsonValueKind.Array) throw new HartsyInferenceException($"Ergo config: {name} must be an array of strings.");
+        List<string> items = [];
+        foreach (JsonElement element in value.EnumerateArray())
+        {
+            if (element.ValueKind != JsonValueKind.String) throw new HartsyInferenceException($"Ergo config: {name} must be an array of strings.");
+            items.Add(element.GetString()!);
+        }
+        return [.. items];
+    }
 
+    /// <summary>The reference accepts <c>rope_parameters</c> flat (describing sliding attention) or keyed by layer type, with full attention <c>null</c>
+    /// (no position embedding on global layers). Both default-type shapes are accepted; anything else is scaling this engine does not implement.</summary>
     private static bool IsDefaultRope(JsonElement rope)
     {
         if (rope.ValueKind != JsonValueKind.Object) return false;
+        if (rope.TryGetProperty("sliding_attention", out JsonElement sliding) || rope.TryGetProperty("full_attention", out _))
+        {
+            bool fullOk = !rope.TryGetProperty("full_attention", out JsonElement full) || full.ValueKind == JsonValueKind.Null;
+            return fullOk && (sliding.ValueKind == JsonValueKind.Undefined || sliding.ValueKind == JsonValueKind.Null || IsDefaultRope(sliding));
+        }
         return !rope.TryGetProperty("rope_type", out JsonElement type) || type.ValueKind != JsonValueKind.String
             || string.Equals(type.GetString(), "default", StringComparison.Ordinal);
+    }
+
+    /// <summary>The RoPE base: <c>rope_parameters.rope_theta</c> (flat, or under <c>sliding_attention</c>) when present, else the top-level
+    /// <c>rope_theta</c>, else the reference default of 1e6.</summary>
+    private static double ReadRopeTheta(JsonElement root, HfConfigFields f)
+    {
+        if (Has(root, "rope_parameters") && root.GetProperty("rope_parameters") is { ValueKind: JsonValueKind.Object } rope)
+        {
+            JsonElement holder = rope.TryGetProperty("sliding_attention", out JsonElement sliding) && sliding.ValueKind == JsonValueKind.Object ? sliding : rope;
+            if (holder.TryGetProperty("rope_theta", out JsonElement theta) && theta.ValueKind == JsonValueKind.Number) return theta.GetDouble();
+        }
+        return f.Double("rope_theta", 1_000_000d);
     }
 
     private static bool Has(JsonElement root, string name) => root.TryGetProperty(name, out JsonElement value) && value.ValueKind != JsonValueKind.Null;

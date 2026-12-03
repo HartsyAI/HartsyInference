@@ -121,4 +121,100 @@ public sealed class ErgoHfConfigTests
     {
         Assert.Throws<HartsyInferenceException>(() => ErgoHfConfig.Parse("{ not json"));
     }
+
+    [Fact]
+    public void RopeTheta_ComesFromRopeParametersFlatOrKeyedByLayerType_BeforeTheTopLevelValue()
+    {
+        string flat = Mutated(static r =>
+        {
+            r.Remove("rope_theta");
+            r["rope_parameters"] = new JsonObject { ["rope_type"] = "default", ["rope_theta"] = 500000.0 };
+        });
+        string nested = Mutated(static r =>
+        {
+            r.Remove("rope_theta");
+            r["rope_parameters"] = new JsonObject
+            {
+                ["sliding_attention"] = new JsonObject { ["rope_type"] = "default", ["rope_theta"] = 250000.0 },
+                ["full_attention"] = null,
+            };
+        });
+
+        Assert.Equal(500000d, ErgoHfConfig.Parse(flat).RopeTheta);
+        Assert.Equal(250000d, ErgoHfConfig.Parse(nested).RopeTheta);
+    }
+
+    [Fact]
+    public void NestedRopeParameters_WithScalingOrARopeOnGlobalLayers_AreRefused()
+    {
+        string scaled = Mutated(static r => r["rope_parameters"] = new JsonObject
+        {
+            ["sliding_attention"] = new JsonObject { ["rope_type"] = "yarn", ["factor"] = 4.0 },
+            ["full_attention"] = null,
+        });
+        string globalRope = Mutated(static r => r["rope_parameters"] = new JsonObject
+        {
+            ["sliding_attention"] = new JsonObject { ["rope_type"] = "default" },
+            ["full_attention"] = new JsonObject { ["rope_type"] = "default" },
+        });
+
+        Assert.Throws<HartsyInferenceException>(() => ErgoHfConfig.Parse(scaled));
+        Assert.Throws<HartsyInferenceException>(() => ErgoHfConfig.Parse(globalRope));
+    }
+
+    [Fact]
+    public void ATrimmedConfig_TakesTheReferenceDefaultNormEpsilon()
+    {
+        ErgoHfConfig c = ErgoHfConfig.Parse(Mutated(static r => r.Remove("rms_norm_eps")));
+
+        Assert.Equal(1e-12, c.RmsNormEps);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("5")]
+    [InlineData("\"ergo\"")]
+    public void ARootThatIsNotAnObject_IsRefusedByName(string json)
+    {
+        HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => ErgoHfConfig.Parse(json));
+
+        Assert.Contains("Ergo config", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LayerTypesThatAreNotStrings_AreRefusedByName()
+    {
+        string json = Mutated(static r => r["layer_types"] = new JsonArray(1, 2));
+
+        Assert.Throws<HartsyInferenceException>(() => ErgoHfConfig.Parse(json));
+    }
+
+    [Theory]
+    [InlineData("vocab_size")]
+    [InlineData("max_position_embeddings")]
+    [InlineData("moe_intermediate_size")]
+    [InlineData("shared_intermediate_size")]
+    [InlineData("first_dense_intermediate_size")]
+    [InlineData("num_hidden_layers")]
+    public void AZeroSize_IsRefusedByName(string field)
+    {
+        string json = Mutated(r => r[field] = 0);
+
+        HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => ErgoHfConfig.Parse(json));
+
+        Assert.Contains(field, ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NoDenseBlocks_NeedNoDenseWidth()
+    {
+        ErgoHfConfig c = ErgoHfConfig.Parse(Mutated(static r =>
+        {
+            r["num_dense_blocks"] = 0;
+            r.Remove("first_dense_intermediate_size");
+        }));
+
+        Assert.Equal(0, c.NumDenseBlocks);
+        Assert.True(c.IsMoeLayer(0));
+    }
 }
