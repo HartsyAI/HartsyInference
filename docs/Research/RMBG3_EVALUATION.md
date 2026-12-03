@@ -37,7 +37,12 @@ of the public mirror's `processor_config.json` (`ml-resources/Fibo-2.0-edit-turb
 | Token ids with the vision pads expanded | equal (length and sha256 of the int64 ids), 12 cases |
 | Vision token count and vision copy size | equal |
 | Matte: PIL luma then Lanczos to the source size | byte-equal to Pillow |
-| **Cover-crop** (engine: bicubic; diffusers: PIL Lanczos with ceil-sized scale) | **differs**: on the high-frequency test picture the mean absolute difference is 4.2 to 6.9 levels (max 27 to 47, 76 to 81 % of pixels above 1 level) for every case except the 1024x1024 one (where the source is already the trained size) |
-| **Vision copy** (engine: bicubic thumbnail then bicubic to the 32-pixel grid; diffusers: PIL `thumbnail` then the processor's resize) | **differs**: mean 0.5 to 6.4 levels, up to 42; at 1024x1024 mean 0.23 (0.4 % of pixels above 1 level) with the crop equal |
+| Cover-crop, before the fix (engine: bicubic; diffusers: PIL Lanczos with ceil-sized scale) | differed: mean 4.2 to 6.9 levels (max 27 to 47, 76 to 81 % of pixels above 1 level) on the high-frequency test picture, every case but the 1024x1024 one |
+| Vision copy, before the fix | differed: mean 0.5 to 6.4 levels, up to 42 |
+| **Cover-crop and vision copy with `pilResampling` (the RMBG 3.0 path since PR for this change)** | **byte-equal to the reference on all 12 crops.** Vision copies byte-equal except the two whose thumbnail is not on the 32-pixel grid (777x555, 1920x1080): there the processor resizes again, transformers 5.25 does that with torchvision's uint8 bicubic, and the engine's PIL bicubic differs by at most 1 level on about 0.1 % of pixels (mean 0.002) |
+
+Two PIL details the fix needed, both now in `Resample`: `BicubicPil8` (PIL's fixed-point BICUBIC, for `thumbnail` and the grid resize) and Pillow's pass order. Pillow (`Resample.c`, `ImagingResampleInner`) runs the vertical pass first when the height
+shrinks by more than twice what the width does; the 8-bit rounding between the passes makes that visible (1000x3000 to 592x1776 differed by up to 21 levels until `LanczosPil8` followed it). `PilThumbnailSize` reproduces `Image.thumbnail`'s size rule; its
+`reducing_gap` pre-shrink never applies to a trained-size crop except at extreme aspect ratios (a side over 1,536 pixels with a 768 limit at 1:20 or more), which is not handled.
 
 The test picture is a worst case for resampling filters; a photograph differs less. How much a crop difference moves the matte is not measured: that needs the GPU run.
