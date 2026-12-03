@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Prompting;
@@ -112,6 +113,11 @@ public sealed unsafe partial class Fibo2Pipeline
             {
                 _denoiserWeights.Release(force: true);
                 AfterWeightRelease(() => _transformer.EnumerateWeights(), "denoiser (freed for the one-pass VAE decode)");
+                if (_vaeDecoder.FullResolutionBlockedByMemory(Backend, 1, latentHeight, latentWidth))
+                {
+                    Logs.Warning("[Fibo2] The one-pass VAE decode still does not fit after the denoiser was freed (another process or this engine's other models hold the card): "
+                        + "the picture is decoded in tiles, which lifts the black level by about 1.7 levels (a matte's background is not exactly zero).");
+                }
             }
             DeviceMemoryTrace.Record(Backend, "fibo2: before VAE decode");
             using Tensor decoded = DecodeLatent(latent, dump);

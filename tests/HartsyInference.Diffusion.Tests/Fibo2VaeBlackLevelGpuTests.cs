@@ -53,16 +53,11 @@ public sealed class Fibo2VaeBlackLevelGpuTests(ITestOutputHelper output)
 
     /// <summary>The full 1152 x 864 engine latent through the production decode (tile 64, overlap 8) and through the single-pass attempt (tile 512), against diffusers' float32 decode of the
     /// same latent (<c>diffusers_f32_of_engine_latent.npy</c>, <c>[1, 3, 864, 1152]</c>, from <c>tools/rmbg3-parity/vae_floor.py --out</c>) and <c>full_latent.npy</c> (<c>[1, 32, 108, 144]</c>).</summary>
-    [ProbeFact]
+    [FullProbeFact]
     [Trait("Category", "GpuIntegration")]
     public void FullLatent_TiledAndSinglePassAgainstDiffusersFloat32()
     {
         string folder = Environment.GetEnvironmentVariable("RMBG3_VAE_PROBE")!;
-        if (!File.Exists(Path.Combine(folder, "full_latent.npy")) || !File.Exists(Path.Combine(folder, "diffusers_f32_of_engine_latent.npy")))
-        {
-            output.WriteLine("full_latent.npy or diffusers_f32_of_engine_latent.npy is missing; nothing run.");
-            return;
-        }
         string vaePath = Environment.GetEnvironmentVariable("HARTSY_FLUX2_VAE")!;
         using Flux2VaeComponents vae = Flux2VaeComponents.Load(vaePath, "fibo2");
         using Tensor latent = SavedNoise.LoadFloat32Npy(Path.Combine(folder, "full_latent.npy"), new TensorShape(1, 32, 108, 144));
@@ -93,20 +88,15 @@ public sealed class Fibo2VaeBlackLevelGpuTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>The decode a Fibo 2.0 edit asks for when the VRAM policy keeps the denoiser on the device. With most of the card taken (a ballast weight stands in for the
+    /// <summary>The decode a Fibo 2.0 edit asks for when the VRAM policy keeps the denoiser on the device. With most of the card taken (a device-only ballast stands in for the
     /// denoiser) the one-pass decode is blocked by memory and the decoder reports it; once the ballast is freed it is not blocked and the decode matches diffusers' float32
     /// decode of the same latent. The bounds come from that comparison (measured RMS 0.0006, mean offset 0.0005 on the whole picture), taken at about three and four times
     /// the measurement, not from the tiled decode's error (+0.014 mean).</summary>
-    [ProbeFact]
+    [FullProbeFact]
     [Trait("Category", "GpuIntegration")]
     public void OnePassDecode_AfterTheBallastIsFreed_MatchesDiffusersFloat32()
     {
         string folder = Environment.GetEnvironmentVariable("RMBG3_VAE_PROBE")!;
-        if (!File.Exists(Path.Combine(folder, "full_latent.npy")) || !File.Exists(Path.Combine(folder, "diffusers_f32_of_engine_latent.npy")))
-        {
-            output.WriteLine("full_latent.npy or diffusers_f32_of_engine_latent.npy is missing; nothing run.");
-            return;
-        }
         string vaePath = Environment.GetEnvironmentVariable("HARTSY_FLUX2_VAE")!;
         using Flux2VaeComponents vae = Flux2VaeComponents.Load(vaePath, "fibo2");
         using Tensor latent = SavedNoise.LoadFloat32Npy(Path.Combine(folder, "full_latent.npy"), new TensorShape(1, 32, 108, 144));
@@ -116,15 +106,15 @@ public sealed class Fibo2VaeBlackLevelGpuTests(ITestOutputHelper output)
         cuda.TrimMemoryPool();
         long ballastBytes = cuda.FreeMemoryBytes() - (2L << 30);
         Assert.True(ballastBytes > (1L << 30), "the card has too little free memory to stage the ballast");
-        using Tensor ballast = new(new TensorShape(ballastBytes / 4), DType.F32);
-        cuda.PreloadWeights([ballast]);
+        // A device-only allocation (the driver allocator, no host copy): a host tensor of this size would cost as much host memory as the card has free.
+        ulong ballast = CudaMemory.AllocatePersistent((nuint)ballastBytes);
         try
         {
             Assert.True(vae.Decoder.FullResolutionBlockedByMemory(cuda, 1, 108, 144), "with the card nearly full the one-pass decode should be blocked by memory");
         }
         finally
         {
-            cuda.FreeWeights([ballast]);
+            CudaMemory.Free(ballast);
         }
         cuda.TrimMemoryPool();
         Assert.False(vae.Decoder.FullResolutionBlockedByMemory(cuda, 1, 108, 144), "with the ballast freed nothing should block the one-pass decode");
@@ -159,6 +149,22 @@ public sealed class Fibo2VaeBlackLevelGpuTests(ITestOutputHelper output)
         float[] values = new float[(bytes.Length - header) / 4];
         Buffer.BlockCopy(bytes, header, values, 0, values.Length * 4);
         return values;
+    }
+
+    /// <summary><see cref="ProbeFactAttribute"/> that also needs <c>full_latent.npy</c> and <c>diffusers_f32_of_engine_latent.npy</c> in the probe folder: skipped, not passed, without them.</summary>
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+    public sealed class FullProbeFactAttribute : FactAttribute
+    {
+        public FullProbeFactAttribute()
+        {
+            string? vae = Environment.GetEnvironmentVariable("HARTSY_FLUX2_VAE");
+            string? dir = Environment.GetEnvironmentVariable("RMBG3_VAE_PROBE");
+            if (string.IsNullOrWhiteSpace(vae) || !File.Exists(vae) || string.IsNullOrWhiteSpace(dir)
+                || !File.Exists(Path.Combine(dir, "full_latent.npy")) || !File.Exists(Path.Combine(dir, "diffusers_f32_of_engine_latent.npy")))
+                Skip = "SKIPPED: HARTSY_FLUX2_VAE, or RMBG3_VAE_PROBE with full_latent.npy and diffusers_f32_of_engine_latent.npy, is not set; the probe did not run.";
+            else if (GpuDevices.CudaFailure is { } failure)
+                Skip = $"SKIPPED: no usable CUDA device ({failure}); the probe did not run.";
+        }
     }
 
     private static unsafe string Decode(IBackend backend, Flux2VaeComponents vae, Tensor latent)

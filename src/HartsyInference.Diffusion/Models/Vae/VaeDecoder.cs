@@ -409,12 +409,15 @@ public sealed class VaeDecoder
 
     /// <summary>Whether a decode of a <paramref name="latentH"/> x <paramref name="latentW"/> latent would be tiled only for lack of free device
     /// memory: a one-pass decode is allowed (switched on, not failed before at this size, workspace within its cap) but the memory free after a
-    /// pool trim is below the workspace plus headroom. A tiled decode is not the one-pass decode: GroupNorm and the mid-block attention see one tile
+    /// pool trim is below the workspace plus headroom. A latent that fits one <paramref name="tileLatentSize"/> tile is always decoded in one pass
+    /// (<see cref="DecodeTiled"/> takes that shortcut before any memory check), so it is never blocked. A tiled decode is not the one-pass decode: GroupNorm and the mid-block attention see one tile
     /// instead of the picture, which lifts the black level of a Fibo 2.0 / RMBG 3.0 picture by about 0.014 (1.7 of 255 levels). A caller that needs
     /// the exact decode frees memory when this is true and decodes again. The pool is trimmed as a side effect, as the decode itself would.</summary>
-    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW)
+    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = 64)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        if (latentH <= tileLatentSize && latentW <= tileLatentSize)
+            return false;
         DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
         long workspace = FullResolutionWorkspaceBytes(backend, weightDtype, latentH, latentW);
         if (!FullResEnabled || (long)batch * latentH * latentW >= _fullResFailedArea || workspace > FullResWorkspaceCapBytes)
