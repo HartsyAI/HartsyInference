@@ -7602,17 +7602,18 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     private const int CastChunkElements = 1 << 30;
 
     /// <summary>Casts <paramref name="count"/> elements in launches of at most <see cref="CastChunkElements"/>, so no kernel count overflows <c>int</c>.
-    /// A block-quantized source dequantizes in one launch (pieces would have to be block aligned), so it must fit.</summary>
+    /// A block-quantized source dequantizes in one launch (pieces would have to be block aligned), so it must fit an <c>int</c>.</summary>
     private void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, long count)
     {
         if (srcDtype == dstDtype) return;
-        if (count <= CastChunkElements)
+        // A block-quantized source is one launch (its pieces would have to be block aligned): up to what an int counts, as before.
+        if (count <= CastChunkElements || (srcDtype.IsQuantized && count <= int.MaxValue))
         {
             CastOnGpuChunk(output, input, srcDtype, dstDtype, (int)count);
             return;
         }
         if (srcDtype.IsQuantized)
-            throw new NotSupportedException($"GPU dequantization of {count} {srcDtype} elements exceeds the {CastChunkElements}-element launch limit.");
+            throw new NotSupportedException($"GPU dequantization of {count} {srcDtype} elements exceeds the {int.MaxValue}-element launch limit.");
         for (long done = 0; done < count; done += CastChunkElements)
         {
             int piece = (int)Math.Min(CastChunkElements, count - done);
