@@ -37,15 +37,14 @@ public static partial class EngineKnobs
         BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type.");
 
     /// <summary>The element type of MovieRoll's KV cache: unset or <c>auto</c>, <c>f32</c> or <c>f16</c>.</summary>
-    /// <remarks>Auto keeps F32 (the parity lane) for every clip whose estimated need beside the DiT is within the flat 6 GiB margin MovieRoll always kept free (17 and 33
-    /// frames at 480x272 on any card), and for a clip over it whenever the F32 plan keeps at least two thirds of the DiT's blocks resident, with free memory measured as the
-    /// block streamer measures it (shared weights placed, pool trimmed): for example 81 frames at 480x272 on a 24 GB card. A clip over the margin whose F32 plan would keep fewer
-    /// than two thirds resident gets an F16 cache (half the bytes, values rounded to F16 and saturated at 65504): the default 81 frames at 864x480 on a 24 GB card, or 81
-    /// frames at 480x272 on a 12 GB card. A parity or reference run of such a clip needs <c>vram.movieRollKv=f32</c> to reproduce the F32 cache. <c>f32</c> and <c>f16</c>
-    /// force the choice on any card.</remarks>
+    /// <remarks>Auto keeps F32 (the parity lane) and narrows to F16 only to fit: for a clip over the flat 6 GiB margin MovieRoll always kept free (17 and 33 frames at 480x272 stay F32 on any
+    /// card), when the F32 headroom alone does not fit the card, with free memory measured as the block streamer measures it (shared weights placed, pool trimmed). Streaming every block is
+    /// cheaper than F16's widening of the cache on every read (measured: 81 frames at 864x480, F32 with nothing resident 354 s, F16 with 23 blocks resident 384 s), so a card that can run the
+    /// F32 plan, even with every block streamed, keeps F32. A parity or reference run of a clip that did get F16 (a card too small or too busy for the F32 headroom) needs
+    /// <c>vram.movieRollKv=f32</c> to reproduce the F32 cache. <c>f32</c> and <c>f16</c> force the choice on any card.</remarks>
     public static readonly Knob<string?> MovieRollKv =
         Choice("vram.movieRollKv", KnobScope.Runtime, KnobDomain.Vram,
-            "Element type of MovieRoll's KV cache: auto (the default: F32, F16 only for a clip over the 6 GiB flat margin whose F32 plan keeps under two thirds of the DiT's blocks resident; set f32 to reproduce F32 numbers for such a clip), f32, or f16.",
+            "Element type of MovieRoll's KV cache: auto (the default: F32; F16 only when the F32 headroom alone does not fit the card; set f32 to reproduce F32 numbers for a clip that got F16), f32, or f16.",
             "auto", "f32", "f16");
 
     /// <summary>Makes LLMs keep GGUF weights compressed and use QuantizedMatMul instead of caching an F16 dequant.</summary>

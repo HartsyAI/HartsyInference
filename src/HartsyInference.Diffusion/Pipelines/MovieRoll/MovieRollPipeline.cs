@@ -141,10 +141,15 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
-    /// <summary>The decode's live activations as multiples of the largest one (one latent frame's last level): the decoder holds many at once (a resnet's input, its conv outputs, the norms, the
-    /// residual, the level before). Measured on 2026-12-03: 864x480, chunk 2, RTX 4090: the process held about 21.6 GiB, so (21.6 GiB less the decoder's 3.2 GiB of weights and about 0.6 GiB of
-    /// context) / 2 latent frames / 0.8 GiB = 10.9 times; 480x272, chunk 1, RTX 3060: 7.1 GiB whole-card, about 12 times. 11 is the figure used.</summary>
-    internal const int DecodeLiveActivationMultiple = 11;
+    /// <summary>The decode's live activations as a multiple of the largest one (one latent frame's last level): the decoder holds many at once (a resnet's input, its conv outputs, the norms, the
+    /// residual, the level before). Measured on 2026-12-03 with the engine's own allocator accounting (RTX 3060, real decoder, a 3-latent-frame decode): the pool-used peak was 16.1 times the
+    /// largest activation at 480x272 chunk 1 (4,098 MiB over 255 MiB), 14.6 at chunk 2 and 14.2 at 640x384 chunk 1 (6,816 MiB over 480 MiB): 14.2 to 16.1, and it did not grow with the chunk on
+    /// that decode, so 16 is the figure used (the chunk the pipeline picks is 1 from 480x272 up). An earlier 11 came from a whole-card reading at 864x480 chunk 2 on a 4090 (about 10.9 times the
+    /// chunk's activations, 21.6 GiB held with the pool's reserve counted), a different base: it stays as the evidence that chunk 2 does not fit a 24 GB card at 864x480, and the pipeline
+    /// does not pick it. The guard compares the device's TOTAL memory: there is no process-budget API to read here (the engine only detects, after the fact, that Windows is paging, and says so
+    /// in its log), so on a Windows card the process gets about two thirds of the total and a clip that passes can still page: a 640x384 decode on a 12 GiB card passed this arithmetic
+    /// (11 GiB of 12) and took 1,262 s.</summary>
+    internal const int DecodeLiveActivationMultiple = 16;
 
     /// <summary>The device bytes a decode at this latent grid needs: the decoder's weights plus <see cref="DecodeLiveActivationMultiple"/> largest activations of the chunk the pipeline picks.</summary>
     internal static long DecodeDeviceBytes(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames) =>
