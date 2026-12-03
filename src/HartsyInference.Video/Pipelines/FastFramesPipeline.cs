@@ -168,15 +168,25 @@ public sealed class FastFramesPipeline : IDisposable
             CheckKvFitsNow(latentFrames, offload: false);
     }
 
-    /// <summary>The frame-cache need of a clip of <paramref name="latentFrames"/> on this pipeline: the cache in the slot dtype, plus one
-    /// block's joined prefix. Used by both checks and by the block placement's headroom, so they agree.</summary>
+    /// <summary>The dtype the attention branches compute in, which an offloaded cache's slots keep.</summary>
+    private DType BranchDType => _transformer.BranchActivation(_backend, singleGroup: true);
+
+    /// <summary>The dtype a resident cache stores in: the one the self-attention reads its keys and values in (F16 for S on CUDA, whose
+    /// branches are F32).</summary>
+    private DType ResidentCacheDType => _transformer.FrameCacheDType(_backend, _gridHeight * _gridWidth);
+
+    /// <summary>The slot dtype of the cache mode, for the messages and the totals line.</summary>
+    private DType CacheDType(bool offload) => offload ? BranchDType : ResidentCacheDType;
+
+    /// <summary>The frame-cache need of a clip of <paramref name="latentFrames"/> on this pipeline with a resident cache: the cache in its
+    /// storage dtype, every layer's last pair as written when that is narrower, and one block's prefix copied in the branch dtype. Used by
+    /// both checks and by the block placement's headroom, so they agree.</summary>
     private long ClipKvNeedBytes(int latentFrames) =>
-        KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
-            _transformer.BranchActivation(_backend, singleGroup: true));
+        KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, ResidentCacheDType, BranchDType);
 
     /// <summary>The device bytes of a clip whose frame cache is offloaded: one block's cache and its join, the most a block's attention holds.</summary>
     private long OffloadedKvNeedBytes(int latentFrames) =>
-        KvNeedBytes(1, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, _transformer.BranchActivation(_backend, singleGroup: true));
+        KvNeedBytes(1, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, BranchDType);
 
     /// <summary>The frame cache's device need in the mode the clip runs in: the whole cache, or one block's share when offloaded.</summary>
     private long KvNeedFor(int latentFrames, bool offload) => offload ? OffloadedKvNeedBytes(latentFrames) : ClipKvNeedBytes(latentFrames);
@@ -241,7 +251,7 @@ public sealed class FastFramesPipeline : IDisposable
     {
         if (!offload)
             return;
-        DType slot = _transformer.BranchActivation(_backend, singleGroup: true);
+        DType slot = BranchDType;
         int tokens = _gridHeight * _gridWidth, hidden = _transformer.Config.InnerDim;
         long cache = FrameKvCache.EstimateBytes(_transformer.BlockCount, latentFrames, tokens, hidden, slot);
         long oneBlockJoin = FrameKvCache.EstimateBytes(1, latentFrames, tokens, hidden, slot);
@@ -268,8 +278,7 @@ public sealed class FastFramesPipeline : IDisposable
     private void CheckKvFitsNow(int latentFrames, bool offload)
     {
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
-        DType slot = _transformer.BranchActivation(_backend, singleGroup: true);
-        CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, slot, freeBytes, totalBytes);
+        CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, CacheDType(offload), freeBytes, totalBytes);
     }
 
     /// <summary>The check after the placement. Where this placement sized the prefix from free memory and the cache mode is automatic, it uses the
@@ -327,8 +336,16 @@ public sealed class FastFramesPipeline : IDisposable
     /// <summary>The frame cache of a clip in <paramref name="slot"/> plus one block's joined prefix (the copy the rewrite makes per
     /// block): the bytes the clip needs before attention scratch, the decoder and the refiner.</summary>
     public static long KvNeedBytes(int blocks, int latentFrames, int tokensPerFrame, int hidden, DType slot) =>
-        FrameKvCache.EstimateBytes(blocks, latentFrames, tokensPerFrame, hidden, slot)
-        + FrameKvCache.EstimateBytes(1, latentFrames, tokensPerFrame, hidden, slot);
+        KvNeedBytes(blocks, latentFrames, tokensPerFrame, hidden, slot, slot);
+
+    /// <summary>A resident frame cache that stores in <paramref name="storage"/> what the attention writes in <paramref name="written"/>:
+    /// the cache in <paramref name="storage"/>, every layer's last pair as written when the storage is narrower
+    /// (<see cref="FrameKvCache.LastPairBytes"/>), and one block's prefix copied in <paramref name="written"/>, which a backend that does
+    /// not read the cache in place attends over.</summary>
+    public static long KvNeedBytes(int blocks, int latentFrames, int tokensPerFrame, int hidden, DType storage, DType written) =>
+        FrameKvCache.EstimateBytes(blocks, latentFrames, tokensPerFrame, hidden, storage)
+        + FrameKvCache.LastPairBytes(blocks, tokensPerFrame, hidden, written, storage)
+        + FrameKvCache.EstimateBytes(1, latentFrames, tokensPerFrame, hidden, written);
 
     private static void CheckFits(string name, long need, int latentFrames, DType slot, long freeBytes, long totalBytes)
     {
@@ -364,7 +381,7 @@ public sealed class FastFramesPipeline : IDisposable
             kvNeed = KvNeedFor(latentFrames, offload);
             CheckHostCacheFits(latentFrames, offload);
             // An offloaded cache keeps only the slots a block's join stages on the device.
-            cache = new FrameKvCache(_backend, _transformer.BlockCount, latentFrames, offload);
+            cache = new FrameKvCache(_backend, _transformer.BlockCount, latentFrames, offload, offload ? null : ResidentCacheDType);
             // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
             // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
             // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
@@ -491,10 +508,10 @@ public sealed class FastFramesPipeline : IDisposable
     /// <summary>The cache and branch path a clip ran, for the stage timer's totals line.</summary>
     private string DescribePath(FrameKvCache cache, int streamedBlocks)
     {
-        DType branch = _transformer.BranchActivation(_backend, singleGroup: true);
+        DType branch = BranchDType;
         string where = cache.Offloaded ? "offloaded" : "resident";
         return string.Create(CultureInfo.InvariantCulture,
-            $"cache {branch} {where}, branches {branch}, streamed blocks {streamedBlocks} of {_transformer.BlockCount}");
+            $"cache {cache.Storage ?? branch} {where}, branches {branch}, streamed blocks {streamedBlocks} of {_transformer.BlockCount}");
     }
 
     /// <summary>Frees the device copies of the generator, the refiner and the decoder, so a dropped pipeline gives the VRAM back. The pipeline

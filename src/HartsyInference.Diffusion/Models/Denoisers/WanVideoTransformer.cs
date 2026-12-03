@@ -56,6 +56,13 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         singleGroup && EngineKnobs.WanF16.Value && _config.F16Branches && !_config.IsMixtureOfExperts && backend.SupportsF16Activations
             ? DitDtype.Act : DType.F32;
 
+    /// <summary>The dtype a resident <see cref="FrameKvCache"/> for <see cref="ForwardFrame"/> stores in on <paramref name="backend"/>,
+    /// at <paramref name="tokensPerFrame"/> tokens per frame: the dtype the self-attention reads its keys and values in. That is the
+    /// branch dtype, except under F32 branches on a backend that casts the attention's F32 operands to F16 (CUDA's cuDNN row), where
+    /// it is F16: the attention reads the same values either way, and the cache takes half the memory and no per-step cast.</summary>
+    public DType FrameCacheDType(IBackend backend, int tokensPerFrame) =>
+        _blocks[0].SelfAttentionKvDType(backend, BranchActivation(backend, singleGroup: true), tokensPerFrame);
+
     /// <summary>The dtype one forward's branches compute in: <see cref="BranchActivation"/>, or F32 for a forward with an image
     /// context, whose path is F32-only, or the step cache, which keeps today's path. Context parallelism runs the same dtype
     /// as one GPU: <see cref="CpKvExchange"/> trades the K/V rows in whatever dtype the branch computes.</summary>
@@ -350,8 +357,8 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
         Tensor encoderProj;
         using (StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.TextContext))
             (encoderProj, _) = GetOrBuildContext(backend, encoder, null, dim);
-        // On a GPU backend this runs the F16 attention and FFN branches when BranchActivation picks F16 (L; S is F32 at inner width 1536);
-        // the F32 oracle (ForwardFrameCausal) does not cover that path.
+        // On a GPU backend this runs the F16 attention and FFN branches when BranchActivation picks F16 (L; S is F32 at inner width 1536,
+        // with its cache in FrameCacheDType); the F32 oracle (ForwardFrameCausal) does not cover that path.
         DType act = BranchActivation(backend, singleGroup: true);
         ConstantKvCache[]? textKv = _textKv is { } scope && scope.Activation == act ? scope.Caches : null;
 
