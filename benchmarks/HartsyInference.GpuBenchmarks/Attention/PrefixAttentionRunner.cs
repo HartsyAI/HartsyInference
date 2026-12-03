@@ -34,16 +34,16 @@ public static class PrefixAttentionRunner
         int width = heads * dim;
         float scale = 1f / MathF.Sqrt(dim);
 
+        using BenchmarkFixture fx = new();
+        IBackend be = fx.Backend;
         if (o.TryGetValue("engine", out string? engine))
         {
             (int, long)[] knobs = o.GetValueOrDefault("knobs", "").Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(x => x.Split(':'))
                 .Select(x => (int.Parse(x[0], CultureInfo.InvariantCulture), long.Parse(x[1], CultureInfo.InvariantCulture))).ToArray();
-            Cuda.CudnnSdpa.ForcedChoice = new Cuda.EngineChoice(long.Parse(engine, CultureInfo.InvariantCulture), knobs);
+            fx.CudaBackend.CudnnSdpaForcedChoice = new Cuda.EngineChoice(long.Parse(engine, CultureInfo.InvariantCulture), knobs);
             Console.WriteLine($"cuDNN engine {engine} knobs [{o.GetValueOrDefault("knobs", "")}]");
         }
-        using BenchmarkFixture fx = new();
-        IBackend be = fx.Backend;
         Console.WriteLine($"device {be.Capabilities.DeviceName} layout {layout} q {q} heads {heads} dim {dim} buffer rows {rows} trials {trials}");
         Random rng = new(seed);
         using Tensor query = Fill(new Tensor(new TensorShape(q, width), DType.F16), rng);
@@ -51,7 +51,7 @@ public static class PrefixAttentionRunner
         using Tensor values = Fill(new Tensor(new TensorShape(rows, width), DType.F16), rng);
         be.PreloadWeights([query, keys, values]);
         be.Sync();
-        Console.WriteLine("kv\tfirst_ms\tsteady_ms\tp10_ms\tp90_ms\ttflops\tplan_ms\tdigest");
+        Console.WriteLine("kv\tfirst_ms\tsteady_ms\tp10_ms\tp90_ms\ttflops\tplan_ms\tdigest\tfree_mb");
         foreach (int kv in kvs)
         {
             using Tensor output = new(new TensorShape(q, width), DType.F16);
@@ -91,7 +91,7 @@ public static class PrefixAttentionRunner
             double tflops = 4.0 * heads * q * (double)kv * dim / (median * 1e-3) / 1e12;
             string digest = Convert.ToHexString(SHA256.HashData(output.AsReadOnlySpan<byte>()))[..16].ToLowerInvariant();
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"{kv}\t{first:F2}\t{median:F3}\t{ms[trials / 10]:F3}\t{ms[trials * 9 / 10]:F3}\t{tflops:F1}\t{first - median:F1}\t{digest}"));
+                $"{kv}\t{first:F2}\t{median:F3}\t{ms[trials / 10]:F3}\t{ms[trials * 9 / 10]:F3}\t{tflops:F1}\t{first - median:F1}\t{digest}\t{be.FreeMemoryBytes() >> 20}"));
         }
         return 0;
     }

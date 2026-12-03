@@ -478,10 +478,11 @@ public sealed class FastFramesPipeline : IDisposable
         bool streamed = streaming.StreamedBlocks > 0;
         FastFramesStageTimer? timer = FastFramesStageTimer.StartIfEnabled(_backend);
         LastStageTimer = timer;
-        // Opened after the placement, so it never takes VRAM the placement reserved; disposed with the clip.
-        IDisposable? textKv = OpenTextKvCache(promptEmbeds, streamed, kvNeed);
+        IDisposable? textKv = null;
         try
         {
+            // Opened after the placement, so it never takes VRAM the placement reserved; disposed with the clip, also when opening it throws.
+            textKv = OpenTextKvCache(promptEmbeds, streamed, kvNeed);
             for (int frame = 0; frame < latentFrames; frame++)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -529,27 +530,29 @@ public sealed class FastFramesPipeline : IDisposable
     /// it was. Null when it is not opened.</summary>
     private IDisposable? OpenTextKvCache(Tensor promptEmbeds, bool streamed, long kvNeedBytes)
     {
-        if (streamed)
+        if (!CacheTextKv || streamed)
             return null;
         DType branch = BranchDType;
         long textKvBytes = _transformer.TextCrossAttentionKvBytes((int)promptEmbeds.Shape[0], contexts: 1, branch);
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
-        if (totalBytes > 0 && freeBytes < kvNeedBytes + DefaultStreamingHeadroomBytes + textKvBytes)
+        if (!TextKvCacheFits(streamed, freeBytes, totalBytes, kvNeedBytes, textKvBytes))
         {
             Logs.Info($"[VRAM] {_config.Name}/denoise: text cross-attention K/V cache off ({ByteFormat.Mb(textKvBytes)} does not fit beside the frame cache "
                 + $"and the activations in {ByteFormat.Mb(freeBytes)} free).");
             return null;
         }
-        try
-        {
-            return _transformer.CacheTextCrossAttentionKv(branch);
-        }
-        catch (InvalidOperationException)
-        {
-            // Another rollout on the same transformer holds it open; this clip projects per pass, as before.
-            return null;
-        }
+        // Null when another rollout on the same transformer holds it open: this clip then projects per pass, as before.
+        return _transformer.TryCacheTextCrossAttentionKv(branch);
     }
+
+    /// <summary>The text K/V cache's gate: no streamed block, and (on a backend that reports VRAM) free bytes for the frame cache still to be
+    /// written, the activation allowance and the text keys and values.</summary>
+    internal static bool TextKvCacheFits(bool streamed, long freeBytes, long totalBytes, long kvNeedBytes, long textKvBytes) =>
+        !streamed && (totalBytes <= 0 || freeBytes >= kvNeedBytes + DefaultStreamingHeadroomBytes + textKvBytes);
+
+    /// <summary>Whether a clip may keep the text cross-attention K/V (<see cref="OpenTextKvCache"/>); false projects them in every pass. The
+    /// output is the same either way; tests compare the two.</summary>
+    internal bool CacheTextKv { get; set; } = true;
 
     /// <summary>After a clip. A streamed clip frees the generator's device weights, the resident prefix included, so the next clip and the
     /// decoder get the VRAM back. The pin keeps the count it was sized to, so the next placement uploads that prefix only as far as it

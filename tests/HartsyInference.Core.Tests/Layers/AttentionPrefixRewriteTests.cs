@@ -38,6 +38,31 @@ public sealed class AttentionPrefixRewriteTests
         Assert.Equal(DType.F32, PrefixRig.Layer(2, 128).KvReadDType(cpu, DType.F32, queryTokens: 64, maxKeyTokens: 640));
     }
 
+    /// <summary>The layer hands the backend the next pass's call once per length: the call it ran with only the key and value rows set to the
+    /// rewrite's <see cref="KvPrefix.NextTokens"/>. A backend that records it stands in for CUDA; no attention is computed.</summary>
+    [Fact]
+    public void TheLayerAsksTheBackendToPrepareTheNextPrefixOncePerLength()
+    {
+        using CpuBackend cpu = new();
+        RecordingBackend recorder = RecordingBackend.Create(cpu);
+        IBackend backend = (IBackend)(object)recorder;
+        PrefixRig rig = new(heads: 2, headDim: 8, queryRows: 3, historyRows: 5, maxRows: 11, seed: 11);
+        AttentionLayer layer = PrefixRig.Layer(2, 8);
+
+        rig.Prefixed(backend, DType.F32, layer: layer, nextTokens: 11);
+        rig.Prefixed(backend, DType.F32, layer: layer, nextTokens: 11);
+        rig.Prefixed(backend, DType.F32, layer: layer);
+        rig.Prefixed(backend, DType.F32, layer: layer, nextTokens: 8);
+
+        Assert.Equal(4, recorder.Attended);
+        AttentionCall prepared = Assert.Single(recorder.Prepared);
+        Assert.Equal(11, prepared.Key.Tokens);
+        Assert.Equal(11, prepared.Value.Tokens);
+        Assert.Equal(3, prepared.Query.Tokens);
+        Assert.Equal(recorder.LastAttended.Scale, prepared.Scale);
+        Assert.Equal(recorder.LastAttended.PinnedRowId, prepared.PinnedRowId);
+    }
+
     [Fact]
     public void APrefixRewriteRefusesABias()
     {
@@ -102,6 +127,37 @@ public sealed class AttentionPrefixRewriteGpuTests
         Assert.Equal(0, cold.CudnnPlansBuiltAhead);
     }
 
+    /// <summary>A build ahead that fails is recorded once and its key is not asked for again, however many layers hint it; the next pass then
+    /// builds the plan on its own call and runs. The failure is forced with an engine index no cuDNN build has.</summary>
+    [CudaFact]
+    public void AFailedBuildAheadIsRecordedOnceAndNotRetried()
+    {
+        PrefixRig hinting = new(heads: 2, headDim: 128, queryRows: 40, historyRows: 120, maxRows: 400, seed: 12);
+        PrefixRig next = new(heads: 2, headDim: 128, queryRows: 40, historyRows: 160, maxRows: 400, seed: 13);
+        using CudaBackend cuda = new(0, PtxDirectory());
+        hinting.Prefixed(cuda, DType.F16);
+        try
+        {
+            cuda.CudnnSdpaForcedChoice = new EngineChoice(9999, []);
+            // Three layers hint the same next length, each its own layer object, as the blocks of a model do.
+            for (int layer = 0; layer < 3; layer++)
+            {
+                hinting.Prefixed(cuda, DType.F16, layer: PrefixRig.Layer(2, 128), nextTokens: 200);
+                Assert.True(SpinWait.SpinUntil(() => cuda.CudnnPlansFailedAhead == 1, TimeSpan.FromSeconds(30)), "The failed build was not recorded.");
+            }
+        }
+        finally
+        {
+            cuda.CudnnSdpaForcedChoice = null;
+        }
+        Assert.Equal(1, cuda.CudnnPlansFailedAhead);
+        Assert.Equal(0, cuda.CudnnPlansBuiltAhead);
+        Assert.Equal(1, cuda.CudnnPlanCount);
+        float[] built = next.Prefixed(cuda, DType.F16);
+        using CudaBackend cold = new(0, PtxDirectory());
+        Assert.Equal(next.Prefixed(cold, DType.F16), built);
+    }
+
     /// <summary>A rewrite that names no next pass, or the length this pass reads, has nothing built ahead.</summary>
     [CudaFact]
     public void NoNextPrefixBuildsNothingAhead()
@@ -131,6 +187,45 @@ public sealed class AttentionPrefixRewriteGpuTests
         public CudaFactAttribute()
         {
             if (!CudaContext.IsAvailable()) Skip = "SKIPPED: CUDA unavailable.";
+        }
+    }
+}
+
+/// <summary>A CPU backend that says it serves token-major attention, takes every attention call without computing it, and records the calls
+/// and the <see cref="IBackend.PrepareAttention"/> hints it is given.</summary>
+public class RecordingBackend : System.Reflection.DispatchProxy
+{
+    private CpuBackend? _cpu;
+
+    public List<AttentionCall> Prepared { get; } = [];
+
+    public int Attended { get; private set; }
+
+    public AttentionCall LastAttended { get; private set; }
+
+    public static RecordingBackend Create(CpuBackend cpu)
+    {
+        IBackend backend = Create<IBackend, RecordingBackend>();
+        RecordingBackend proxy = (RecordingBackend)(object)backend;
+        proxy._cpu = cpu;
+        return proxy;
+    }
+
+    protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+    {
+        switch (targetMethod!.Name)
+        {
+            case "get_SupportsTokenMajorAttention":
+                return true;
+            case nameof(IBackend.PrepareAttention):
+                Prepared.Add((AttentionCall)args![0]!);
+                return null;
+            case nameof(IBackend.Attention):
+                Attended++;
+                LastAttended = (AttentionCall)args![0]!;
+                return null;
+            default:
+                return targetMethod.Invoke(_cpu, args);
         }
     }
 }

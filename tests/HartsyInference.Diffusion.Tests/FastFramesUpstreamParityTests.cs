@@ -114,6 +114,91 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
             Assert.True(first[f].Latent.AsSpan().SequenceEqual(second[f].Latent), $"latent frame {f} changed between clips.");
     }
 
+    /// <summary>The text cross-attention K/V kept for the clip give the bytes of projecting them in every pass, and the cache is open only
+    /// while the clip runs.</summary>
+    [Fact]
+    public void TheTextKvCacheGivesTheBytesOfThePerPassProjectionAndClosesWithTheClip()
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend perPassBackend = new();
+        FastFramesPipeline perPass = new(perPassBackend, model.Transformer, model.Refiner, model.Decoder, Tiny) { CacheTextKv = false };
+        (List<FastFramesFrame> expected, bool openPerPass) = Collect(perPass.Rollout(prompt, noise, Frames), model);
+
+        using CpuBackend backend = new();
+        FastFramesPipeline cached = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+        (List<FastFramesFrame> actual, bool openCached) = Collect(cached.Rollout(prompt, noise, Frames), model);
+
+        Assert.False(openPerPass);
+        Assert.True(openCached, "the clip did not keep the text K/V");
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen, "the text K/V cache outlived the clip");
+        AssertSameClip(expected, actual, "cached text K/V");
+    }
+
+    /// <summary>The text K/V cache is keyed on the projected context's identity and cleared at the end of each clip, so a later clip on the same
+    /// pipeline reads its own text: another prompt gives what a pipeline that never cached gives for it, a new tensor holding the first prompt's
+    /// values gives the first clip again, and a prompt rewritten in place between clips gives what the per-pass projection gives in the same
+    /// sequence (the projected context itself is cached per prompt tensor, with or without the K/V cache).</summary>
+    [Fact]
+    public void ALaterClipOnThePipelineReadsItsOwnText()
+    {
+        using TinyModel model = new();
+        using Tensor promptA = PaddedPrompt(model);
+        using Tensor promptB = PaddedPrompt(model);
+        using Tensor promptA2 = PaddedPrompt(model);
+        Span<float> b = promptB.AsSpan<float>();
+        for (int i = 0; i < b.Length; i++)
+            b[i] = b[i] * 0.5f + 0.1f;
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+
+        using CpuBackend backend = new();
+        FastFramesPipeline cached = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+        List<FastFramesFrame> clipA = cached.Rollout(promptA, noise, Frames).ToList();
+        List<FastFramesFrame> clipB = cached.Rollout(promptB, noise, Frames).ToList();
+        List<FastFramesFrame> clipA2 = cached.Rollout(promptA2, noise, Frames).ToList();
+
+        using CpuBackend referenceBackend = new();
+        FastFramesPipeline perPass = new(referenceBackend, model.Transformer, model.Refiner, model.Decoder, Tiny) { CacheTextKv = false };
+        List<FastFramesFrame> referenceA = perPass.Rollout(promptA, noise, Frames).ToList();
+        List<FastFramesFrame> referenceB = perPass.Rollout(promptB, noise, Frames).ToList();
+
+        AssertSameClip(referenceB, clipB, "second prompt");
+        AssertSameClip(clipA, clipA2, "first prompt's values in a new tensor");
+        Assert.False(clipA[0].Latent.AsSpan().SequenceEqual(clipB[0].Latent), "the two prompts gave the same clip, so the test proves nothing");
+
+        Span<float> a = promptA.AsSpan<float>();
+        for (int i = 0; i < a.Length; i++)
+            a[i] = -a[i];
+        List<FastFramesFrame> rewritten = cached.Rollout(promptA, noise, Frames).ToList();
+        List<FastFramesFrame> referenceRewritten = perPass.Rollout(promptA, noise, Frames).ToList();
+        AssertSameClip(referenceRewritten, rewritten, "prompt rewritten in place");
+        AssertSameClip(referenceA, clipA, "first prompt");
+    }
+
+    private static (List<FastFramesFrame> Frames, bool CacheOpen) Collect(IEnumerable<FastFramesFrame> rollout, TinyModel model)
+    {
+        List<FastFramesFrame> frames = [];
+        bool open = false;
+        foreach (FastFramesFrame frame in rollout)
+        {
+            open |= model.Transformer.TextCrossAttentionKvOpen;
+            frames.Add(frame);
+        }
+        return (frames, open);
+    }
+
+    private static void AssertSameClip(List<FastFramesFrame> expected, List<FastFramesFrame> actual, string what)
+    {
+        Assert.Equal(expected.Count, actual.Count);
+        for (int f = 0; f < expected.Count; f++)
+        {
+            Assert.True(expected[f].Latent.AsSpan().SequenceEqual(actual[f].Latent), $"{what}: latent frame {f} differs.");
+            Assert.True(expected[f].Pixels.AsSpan().SequenceEqual(actual[f].Pixels), $"{what}: pixels of latent frame {f} differ.");
+        }
+    }
+
     /// <summary>The stage timer is instrumentation only: with <c>diagnostics.stageProfile</c> on the clip is bit-identical to the clip with it
     /// off, and it logs one line per latent frame and one totals line; with it off the pipeline holds no timer.</summary>
     [Fact]

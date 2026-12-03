@@ -409,15 +409,20 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
     /// <summary>Keeps every block's text cross-attention K/V, per backend and context, pinned across the per-step activation
     /// sweep until the returned scope is disposed, for the forwards whose blocks carry <paramref name="activation"/>. The contexts
     /// must not be rewritten in place while it is open.</summary>
-    public IDisposable CacheTextCrossAttentionKv(DType activation)
+    public IDisposable CacheTextCrossAttentionKv(DType activation) =>
+        TryCacheTextCrossAttentionKv(activation) ?? throw new InvalidOperationException("The text cross-attention K/V cache is already open.");
+
+    /// <summary><see cref="CacheTextCrossAttentionKv"/>, or null when the cache is already open.</summary>
+    public IDisposable? TryCacheTextCrossAttentionKv(DType activation)
     {
         ConstantKvCache[] caches = new ConstantKvCache[_blocks.Length];
         for (int i = 0; i < caches.Length; i++) caches[i] = new ConstantKvCache(contextsPerBackend: 2, pinned: true);
         TextKvScope scope = new(this, caches, activation);
-        if (Interlocked.CompareExchange(ref _textKv, scope, null) is not null)
-            throw new InvalidOperationException("The text cross-attention K/V cache is already open.");
-        return scope;
+        return Interlocked.CompareExchange(ref _textKv, scope, null) is null ? scope : null;
     }
+
+    /// <summary>True while a text cross-attention K/V cache is open, for tests.</summary>
+    internal bool TextCrossAttentionKvOpen => Volatile.Read(ref _textKv) is not null;
 
     /// <summary>Device bytes the cache holds for <paramref name="contexts"/> contexts of <paramref name="contextTokens"/> rows on one
     /// backend, in the <paramref name="activation"/> dtype.</summary>

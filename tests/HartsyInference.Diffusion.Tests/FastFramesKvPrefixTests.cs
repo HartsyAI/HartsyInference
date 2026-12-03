@@ -215,6 +215,25 @@ public sealed class FastFramesKvPrefixPlanTests
         Assert.InRange(FastFramesPipeline.KvNeedBytes(30, 21, 1560, 1536, DType.F32) / Mb, 11895, 11905);
     }
 
+    /// <summary>The text K/V cache's gate. S on a 24 GB card at 81 frames: every block resident, 6.5 GiB of frame cache still to be written and
+    /// 189 MB of F32 text K/V (30 blocks, 512 tokens, 1536 wide) fit. L on 24 GB streams, so the cache stays off and the placement is as before.
+    /// Too little free VRAM keeps it off; a backend that reports no VRAM (the CPU) keeps it.</summary>
+    [Fact]
+    public void TheTextKvCacheOpensOnlyWhenEveryBlockIsResidentAndItFits()
+    {
+        long sKv = FastFramesPipeline.KvNeedBytes(30, 21, 1560, 1536, DType.F16, DType.F32);
+        long sText = 30L * 2 * 512 * 1536 * 4;
+        Assert.True(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: 14_000 * Mb, totalBytes: 24_564 * Mb, sKv, sText));
+        Assert.False(FastFramesPipeline.TextKvCacheFits(streamed: true, freeBytes: 14_000 * Mb, totalBytes: 24_564 * Mb, sKv, sText));
+        long lText = 40L * 2 * 512 * 5120 * 2;
+        Assert.False(FastFramesPipeline.TextKvCacheFits(streamed: true, freeBytes: 6_000 * Mb, totalBytes: 24_564 * Mb,
+            FastFramesPipeline.KvNeedBytes(1, 21, 1560, 5120, DType.F16), lText));
+        long exact = sKv + FastFramesPipeline.DefaultStreamingHeadroomBytes + sText;
+        Assert.True(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: exact, totalBytes: 24_564 * Mb, sKv, sText));
+        Assert.False(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: exact - 1, totalBytes: 24_564 * Mb, sKv, sText));
+        Assert.True(FastFramesPipeline.TextKvCacheFits(streamed: false, freeBytes: 0, totalBytes: 0, sKv, sText));
+    }
+
     [Fact]
     public void AStorageEqualToTheBranchDtypeKeepsTheEarlierNeed()
     {

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
+using HartsyInference.Core.Logging;
 using static HartsyInference.Cuda.CudnnApi;
 
 namespace HartsyInference.Cuda;
@@ -15,6 +16,8 @@ internal sealed class CudnnSdpa : IDisposable
     // thread at a time, and the compute handle stays with the thread that executes.
     private readonly ConcurrentDictionary<PlanKey, Task> _ahead = new();
     private readonly object _aheadLock = new();
+    private readonly object _aheadBuildLock = new();
+    private readonly ConcurrentDictionary<PlanKey, byte> _aheadFailed = new();
     private nint _aheadHandle;
     private int _aheadBuilt;
     private bool _disposed;
@@ -116,11 +119,15 @@ internal sealed class CudnnSdpa : IDisposable
 
     /// <summary>An engine config (global index and knob choices) every plan built from now on takes instead of the heuristic's first pick, for
     /// a benchmark that compares configs (<c>prefix-attention --engine</c>); a shape the config does not plan then fails. Null, the default,
-    /// asks the heuristic. Not for production code: the heuristic's pick is the one the parity evidence covers.</summary>
-    internal static EngineChoice? ForcedChoice { get; set; }
+    /// asks the heuristic. Not for production code: the heuristic's pick is the one the parity evidence covers. Per session, so a test that
+    /// forces a failure does not reach another backend's plans.</summary>
+    internal EngineChoice? ForcedChoice { get; set; }
 
     /// <summary>Plans <see cref="BuildAhead"/> finished on its worker thread.</summary>
     internal int PlansBuiltAhead => Volatile.Read(ref _aheadBuilt);
+
+    /// <summary>Keys whose build ahead failed; they are not asked for again.</summary>
+    internal int PlansFailedAhead => _aheadFailed.Count;
 
     public CudnnSdpa(nint stream)
     {
@@ -210,13 +217,14 @@ internal sealed class CudnnSdpa : IDisposable
     /// <summary>Starts building the plan for <paramref name="key"/> on a worker thread, so a later <see cref="Execute"/> of that shape finds
     /// it ready instead of finalizing it (a runtime compile of tens of milliseconds) on the thread that enqueues the work. The plan is the one
     /// <see cref="Execute"/> would build: the same graph, heuristic and engine config, finalized with a second handle on the same stream, so
-    /// the kernel and the output are the same. Nothing happens when the plan is cached or already being built. A build that fails is dropped,
-    /// and the shape's first <see cref="Execute"/> builds it the usual way and reports what goes wrong there. <paramref name="bindContext"/>
-    /// makes the device context current on the worker thread.</summary>
+    /// the kernel and the output are the same. Nothing happens when the plan is cached, already being built, or failed to build ahead before.
+    /// Builds run one at a time on the second handle (a handle serves one thread at a time), whatever the number of keys asked for. A build that
+    /// fails is logged once and its key is not asked for again; the shape's first <see cref="Execute"/> builds it the usual way and reports what
+    /// goes wrong there. <paramref name="bindContext"/> makes the device context current on the worker thread.</summary>
     public void BuildAhead(in PlanKey key, Action bindContext)
     {
         ArgumentNullException.ThrowIfNull(bindContext);
-        if (_disposed || _plans.ContainsKey(key) || _ahead.ContainsKey(key))
+        if (_disposed || _plans.ContainsKey(key) || _ahead.ContainsKey(key) || _aheadFailed.ContainsKey(key))
             return;
         try
         {
@@ -229,7 +237,7 @@ internal sealed class CudnnSdpa : IDisposable
         PlanKey planKey = key;
         lock (_aheadLock)
         {
-            if (_disposed || _plans.ContainsKey(key) || _ahead.ContainsKey(key))
+            if (_disposed || _plans.ContainsKey(key) || _ahead.ContainsKey(key) || _aheadFailed.ContainsKey(key))
                 return;
             nint handle = AheadHandle();
             // The build is registered before it can finish, so its own removal never runs ahead of the registration.
@@ -240,15 +248,20 @@ internal sealed class CudnnSdpa : IDisposable
                 try
                 {
                     bindContext();
-                    Plan plan = BuildPlan(planKey, handle);
+                    Plan plan;
+                    // One build at a time on the second handle.
+                    lock (_aheadBuildLock)
+                        plan = BuildPlan(planKey, handle);
                     if (_plans.TryAdd(planKey, new Lazy<Plan>(plan)))
                         Interlocked.Increment(ref _aheadBuilt);
                     else
                         DestroyPlan(plan);
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
-                    // Dropped: the shape's first Execute builds it on the compute handle and reports any failure there.
+                    // Not asked for again; the shape's first Execute builds it on the compute handle and reports any failure there.
+                    if (_aheadFailed.TryAdd(planKey, 0))
+                        Logs.Info($"[cuDNN SDPA] building a plan ahead failed for {planKey}; that shape is built on its first call instead: {error.Message}");
                 }
                 finally
                 {

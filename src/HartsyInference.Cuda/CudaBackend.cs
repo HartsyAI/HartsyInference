@@ -6079,6 +6079,26 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Plans the cuDNN session finished ahead of their first call (<see cref="PrepareAttention"/>), for tests.</summary>
     internal int CudnnPlansBuiltAhead => _cudnnSdpa?.PlansBuiltAhead ?? 0;
 
+    /// <summary>The cuDNN engine config this backend's SDPA plans take instead of the heuristic's pick (<see cref="CudnnSdpa.ForcedChoice"/>),
+    /// for benchmarks and tests; it reaches a session created later too. Null asks the heuristic.</summary>
+    internal EngineChoice? CudnnSdpaForcedChoice
+    {
+        get => _cudnnSdpaForcedChoice;
+        set
+        {
+            lock (_cudnnSdpaLock)
+            {
+                _cudnnSdpaForcedChoice = value;
+                if (_cudnnSdpa is not null) _cudnnSdpa.ForcedChoice = value;
+            }
+        }
+    }
+
+    private EngineChoice? _cudnnSdpaForcedChoice;
+
+    /// <summary>Plan keys whose build ahead failed and are not asked for again, for tests.</summary>
+    internal int CudnnPlansFailedAhead => _cudnnSdpa?.PlansFailedAhead ?? 0;
+
     /// <summary>Execution plans the cuDNN session holds, for tests.</summary>
     internal int CudnnPlanCount => _cudnnSdpa?.PlanCount ?? 0;
 
@@ -6094,7 +6114,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (_cudnnSdpa is null)
             {
-                _cudnnSdpa = new CudnnSdpa(_stream.Handle);
+                _cudnnSdpa = new CudnnSdpa(_stream.Handle) { ForcedChoice = _cudnnSdpaForcedChoice };
             }
 
             // Checked right after real (or already-cached) engine construction, so an injected failure is
