@@ -22,12 +22,17 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
     private readonly IStreamingWeightCache? _poolCache;
     private readonly bool _trimEachStep;
 
+    /// <summary>Called with each forward's window and per-frame timesteps (see <see cref="MovieRollSampler.WindowObserver"/>); null does nothing.</summary>
+    public Action<Tensor, float[]>? WindowObserver { get; init; }
+
     /// <summary>Activation headroom the block streamer keeps free, as the HunyuanVideo pipeline's: the sampler's windows and the decode's tiles.</summary>
     private const long ActivationHeadroomBytes = 6L << 30;
 
     /// <summary>The largest single decoder activation the VAE decode may hold, in bytes: the decode runs in as few latent-frame chunks as keep the last
-    /// level's activation under it (a whole-clip decode when the clip fits). One gibibyte keeps the decoder's peak, with its weights, inside a 12 GB card.</summary>
-    internal const long DecodeActivationBytes = 1L << 30;
+    /// level's activation under it (a whole-clip decode when the clip fits). Measured on the RTX 3060 (released VAE, 17 frames at 480x272, whole-card peak):
+    /// whole clip 7,990 MiB and 42.5 s, chunks of two latent frames 8,929 MiB and 16.6 s, chunks of one 7,123 MiB and 13.9 s; the second size crosses the
+    /// 8 GiB the driver gives the process and spills. 256 MiB is one latent frame at 480x272 and above.</summary>
+    internal const long DecodeActivationBytes = 256L << 20;
 
     /// <param name="kvByteBudget">The most K and V bytes a run may hold in its cache; <see cref="long.MaxValue"/> means unbounded.
     /// A run that would exceed it is refused before any write.</param>
@@ -87,7 +92,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         });
         try
         {
-            MovieRollSampler sampler = new(Backend, _dit, _schedule) { StepCompleted = stream.EndStep };
+            MovieRollSampler sampler = new(Backend, _dit, _schedule) { StepCompleted = stream.EndStep, WindowObserver = WindowObserver };
             return sampler.Sample(cache, options, qwen, byt5, negativeQwen, negativeByt5, noise);
         }
         finally
@@ -116,6 +121,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             int step = 0;
             MovieRollSampler sampler = new(Backend, _dit, _schedule)
             {
+                WindowObserver = WindowObserver,
                 StepCompleted = () =>
                 {
                     Backend.Sync();

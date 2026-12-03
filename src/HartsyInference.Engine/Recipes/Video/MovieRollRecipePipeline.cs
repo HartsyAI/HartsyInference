@@ -48,19 +48,7 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
         int latentHeight = height / 16;
         int latentWidth = width / 16;
 
-        MovieRollSamplerOptions options = new()
-        {
-            ChunkFrames = MovieRollRecipe.ChunkFrames,
-            FirstChunkFrames = MovieRollRecipe.FirstChunkFrames,
-            NumChunks = chunks,
-            FullHistoryBlocks = MovieRollRecipe.FullHistoryBlocks,
-            ContextNoise = MovieRollRecipe.ContextNoise,
-            KvRecomputeEnabled = true,
-            KvRecomputeThreshold = MovieRollRecipe.KvRecomputeThreshold,
-            KvRecomputeRecentK = MovieRollRecipe.KvRecomputeRecentK,
-            // The distilled chain has no classifier-free guidance: a null Cfg is the no-CFG path.
-            Cfg = null,
-        };
+        MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks);
 
         // An unset seed draws a fresh one, and the log line records it so the run can be repeated.
         long seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next();
