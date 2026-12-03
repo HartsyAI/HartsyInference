@@ -16,9 +16,10 @@ namespace HartsyInference.Diffusion.Tests;
 /// not passed) when either is unset or no CUDA device opens (the CUDA fact).</summary>
 public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
 {
-    /// <summary>The bound on the relative RMS of the decoded frames: the CPU F32 chunked decode measured 1.7e-6 on 2026-12-03 (the PARITY row), so the bound is
-    /// 1e-5, with room for a device's accumulation order.</summary>
-    private const double RelativeRmsBound = 1e-5;
+    /// <summary>The bounds on the relative RMS of the decoded frames: the CPU F32 chunked decode measured 1.7e-6 on 2026-12-03, so 1e-5; the CUDA decode measured 1.2e-4
+    /// to 1.3e-4 (whole clip, chunks of two and of one, RTX 3060, the same day; its convs run TF32), so 5e-4. Both are in the PARITY row.</summary>
+    private const double CpuRelativeRmsBound = 1e-5;
+    private const double CudaRelativeRmsBound = 5e-4;
 
     [RealWeightsFact("MOVIEROLL_VAE_PATH", "MOVIEROLL_VAE_REF")]
     public void CpuDecode_MatchesUpstreamsStreamingDecode()
@@ -32,8 +33,9 @@ public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
     public void CudaDecode_MatchesUpstreamsStreamingDecode()
     {
         using IBackend backend = GpuDevices.OpenCuda();
-        Decode(backend, chunkFrames: 0);
-        Decode(backend, chunkFrames: 2);
+        // MOVIEROLL_VAE_CHUNKS lists the chunk sizes to run (0 is the whole clip); the default runs both the whole clip and chunks of two.
+        string chunks = Environment.GetEnvironmentVariable("MOVIEROLL_VAE_CHUNKS") ?? "0,2";
+        foreach (int chunk in chunks.Split(',').Select(int.Parse)) Decode(backend, chunk);
     }
 
     /// <param name="chunkFrames">Latent frames per chunk of the streaming decode; 0 decodes the whole clip in one pass.</param>
@@ -53,7 +55,10 @@ public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
         using Tensor latent = reference.GetTensor("latent");
         using Tensor unscaled = new(latent.Shape, DType.F32);
         backend.Scale(unscaled, latent, 1f / config.ScalingFactor);
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
         using Tensor decoded = chunkFrames == 0 ? vae.Decode(backend, unscaled) : vae.Decode(backend, unscaled, chunkFrames);
+        backend.Sync();
+        output.WriteLine($"VAE_TIME backend={backend.GetType().Name} chunkFrames={chunkFrames} decode {clock.Elapsed.TotalSeconds:F1} s");
 
         Tensor expected = reference.GetTensor("decoded_streaming");
         Tensor whole = reference.GetTensor("decoded_whole");
@@ -75,6 +80,7 @@ public sealed class MovieRollVaeRealWeightsTests(ITestOutputHelper output)
         double relative = Math.Sqrt(diffSquares / squares);
         output.WriteLine($"VAE_REAL backend={backend.GetType().Name} chunkFrames={chunkFrames} shape=[{string.Join(",", decoded.Shape)}] relativeRms={relative:E3} maxAbs={max:E3} "
             + $"vsWholeRelativeRms={Math.Sqrt(wholeDiffSquares / squares):E3} referenceRms={Math.Sqrt(squares / e.Length):F4}");
-        Assert.True(relative <= RelativeRmsBound, $"relative RMS {relative:E3} exceeds {RelativeRmsBound:E0}.");
+        double bound = backend is CpuBackend ? CpuRelativeRmsBound : CudaRelativeRmsBound;
+        Assert.True(relative <= bound, $"relative RMS {relative:E3} exceeds {bound:E0}.");
     }
 }

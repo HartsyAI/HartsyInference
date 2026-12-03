@@ -71,13 +71,16 @@ def main():
                         help="precision floor: replay the forwards recorded in this rollout.safetensors on the DiT in bf16 with TF32 and bf16 autocast "
                              "(as MovieRoll ships), block by block from the file, and print each velocity's relative RMS against the recorded F32 one")
     parser.add_argument("--floor-forwards", type=int, default=2, help="how many recorded forwards --floor-from replays")
+    parser.add_argument("--shipped-offload", action="store_true",
+                        help="the full rollout in the precision MovieRoll ships (bf16 weights, TF32, bf16 autocast) with the blocks loaded around their forward, "
+                             "recording as the F32 run does: the precision floor of the rollout (latents bf16 against latents F32, same seed)")
     parser.add_argument("--speed", action="store_true",
                         help="timing run as MovieRoll ships it on one card: the whole DiT resident in bf16, TF32 on, bf16 autocast, nothing recorded; "
                              "needs a card that holds 16.6 GB of weights plus activations. Writes only rollout.json")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    shipped = bool(args.speed or args.floor_from)
+    shipped = bool(args.speed or args.floor_from or args.shipped_offload)
     torch.backends.cuda.matmul.allow_tf32 = shipped
     torch.backends.cudnn.allow_tf32 = shipped
     device = torch.device(args.device)
@@ -92,7 +95,7 @@ def main():
     streaming_config = StreamingConfig(
         max_num_latent_frames=120, chunk_size=4, window_size=5, full_history_block_num=6,
         kv_recompute_enabled=bool(args.recompute), kv_recompute_threshold=18, kv_recompute_recent_k=3,
-        kv_cache_save_dtype=torch.bfloat16 if args.speed else getattr(torch, args.kv_dtype),
+        kv_cache_save_dtype=torch.bfloat16 if shipped else getattr(torch, args.kv_dtype),
     )
     dtype = torch.bfloat16 if shipped else torch.float32
     with torch.device("meta"):
@@ -174,7 +177,7 @@ def main():
             self.config = types.SimpleNamespace(block_out_channels=[128, 256, 512, 1024, 1024], scaling_factor=1.03682)
 
     pipeline = MovieRollDMDPipeline(
-        vae=StubVae(), text_encoder=None, transformer=model, scheduler=scheduler, precision="bf16" if args.speed else "fp32", vae_precision="fp32",
+        vae=StubVae(), text_encoder=None, transformer=model, scheduler=scheduler, precision="bf16" if shipped else "fp32", vae_precision="fp32",
         prompt_format_font_path=None, prompt_format_color_path=None,
         byt5_kwarg={"byt5_max_length": 256, "byt5_model": None, "byt5_tokenizer": None},
         text_len=1000, streaming_config=streaming_config, device=device, is_eval=False,
