@@ -252,42 +252,81 @@ public sealed class FastFramesPipeline : IDisposable
         return bytes;
     }
 
-    /// <summary>Refuses an offloaded clip whose frame cache does not fit the host's available memory, before any frame is denoised, and returns the
-    /// host bytes the cache may page-lock (<see cref="PinnedBudgetBytes"/>). A host with unknown memory is not checked and page-locks nothing.</summary>
-    /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
-    private long CheckHostCacheFits(int latentFrames, bool offload)
-    {
-        if (!offload)
-            return 0;
-        long need = FrameKvCache.OffloadedHostBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
+    /// <summary>The offloaded cache's host bytes: its rows in the storage dtype and the last pairs as written.</summary>
+    private long OffloadedHostNeedBytes(int latentFrames) =>
+        FrameKvCache.OffloadedHostBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
             CacheDType(latentFrames), BranchDType);
-        long? available = HostMemoryInfo.AvailableBytes(), total = HostMemoryInfo.TotalBytes();
-        CheckHostFits(_config.Name, need, latentFrames, available, total);
-        long budget = PinnedBudgetBytes(need, available, total, PinnedHostMemory.Bytes);
-        Logs.Info($"[VRAM] {_config.Name}/denoise: frame cache on the host {ByteFormat.Mb(need)} ({CacheDType(latentFrames)}), "
-            + $"page-locked up to {ByteFormat.Mb(budget)}" + (available is long a ? $" of {ByteFormat.Mb(a)} available." : "."));
-        return budget;
+
+    /// <summary>Refuses an offloaded clip whose frame cache does not fit the host's available memory, before any frame is denoised. A host with
+    /// unknown memory is not checked.</summary>
+    /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
+    private void CheckHostCacheFits(int latentFrames, bool offload)
+    {
+        if (offload)
+            CheckHostFits(_config.Name, OffloadedHostNeedBytes(latentFrames), latentFrames, HostMemoryInfo.AvailableBytes(), HostMemoryInfo.TotalBytes());
     }
 
-    /// <summary>The smallest reserve an offloaded frame cache leaves unlocked: the 3060 runs slowed sharply once free memory fell to about
-    /// 5 GB, so a pin never takes the host below 6 GiB available.</summary>
+    /// <summary>Once the placement knows which blocks stream, plans the offloaded cache's host memory beside the streamed blocks
+    /// (<see cref="PlanOffloadHost"/>): gives the cache its page-lock budget, has the streaming cache keep RAM copies of the streamed blocks when
+    /// both fit, and logs the arithmetic.</summary>
+    private void PlanHostMemory(int latentFrames, FrameKvCache cache, BlockStreamingScope placed)
+    {
+        long need = OffloadedHostNeedBytes(latentFrames), streamed = StreamedBlockBytes(placed.StreamedBlocks);
+        long? available = HostMemoryInfo.AvailableBytes(), total = HostMemoryInfo.TotalBytes();
+        OffloadHostPlan plan = PlanOffloadHost(need, streamed, available, total, PinnedHostMemory.Bytes);
+        cache.PinnedBudgetBytes = plan.PinnedBytes;
+        // The cap carries 1/32 over the blocks' estimated bytes, so a block a little over its estimate is still copied; the plan counted the estimate.
+        if (plan.StreamedCopyBytes > 0 && _backend.StreamingCache is { } streaming)
+            streaming.HostCopyCapBytes = Math.Max(streaming.HostCopyCapBytes, plan.StreamedCopyBytes + plan.StreamedCopyBytes / 32);
+        string where = available is long a ? $" of {ByteFormat.Mb(a)} available" : "";
+        Logs.Info($"[VRAM] {_config.Name}/denoise: frame cache on the host {ByteFormat.Mb(need)} ({CacheDType(latentFrames)}), page-locked up to "
+            + $"{ByteFormat.Mb(plan.PinnedBytes)}{where}; streamed blocks {ByteFormat.Mb(streamed)} per forward, "
+            + (streamed == 0 ? "none." : plan.StreamedCopyBytes > 0 ? "kept as host copies (read from the file once)."
+                : "not kept: they are re-read through the page cache every forward."));
+        if (streamed > 0 && !plan.StreamedSetFits)
+        {
+            Logs.Warning($"[VRAM] {_config.Name}/denoise: the frame cache ({ByteFormat.Mb(need)}) and the streamed blocks ({ByteFormat.Mb(streamed)}) do "
+                + $"not both fit the host memory available{where} beside a {ByteFormat.Mb(MinPinnedReserveBytes)} reserve, so the streamed blocks "
+                + "may be read from disk every forward. Generate fewer frames, or free host memory first.");
+        }
+    }
+
+    /// <summary>Weight bytes of the generator's last <paramref name="streamedBlocks"/> blocks, the ones the placement streams.</summary>
+    private long StreamedBlockBytes(int streamedBlocks)
+    {
+        long bytes = 0;
+        for (int b = Math.Max(0, _transformer.BlockCount - streamedBlocks); b < _transformer.BlockCount; b++)
+            bytes += _transformer.GetBlock(b).EstimatedWeightBytes;
+        return bytes;
+    }
+
+    /// <summary>The smallest host memory an offloaded frame cache leaves to the system, the engine's own growth and other programs: the 3060
+    /// runs slowed sharply once free memory fell to about 5 GB.</summary>
     public const long MinPinnedReserveBytes = 6L << 30;
 
-    /// <summary>Host memory an offloaded frame cache leaves unlocked for the system, the mapped weights and other programs: the larger of
-    /// <see cref="MinPinnedReserveBytes"/> and a quarter of the machine's RAM (16 GB on a 64 GB host, about the page cache L's 21 streamed blocks
-    /// re-read every pass). Page-locked memory cannot be paged out or reclaimed, so it must not take what the rest of the run reads.</summary>
-    public static long PinnedReserveBytes(long totalBytes) => Math.Max(MinPinnedReserveBytes, totalBytes / 4);
+    /// <summary>How an offloaded clip uses host memory: the bytes of its frame cache to page-lock, the bytes of host copies to keep of the
+    /// streamed blocks (0: they are read through the page cache), and whether the cache and the streamed blocks' working set both fit.</summary>
+    public readonly record struct OffloadHostPlan(long PinnedBytes, long StreamedCopyBytes, bool StreamedSetFits);
 
-    /// <summary>The host bytes an offloaded cache of <paramref name="hostNeedBytes"/> may page-lock: what is available beyond
-    /// <see cref="PinnedReserveBytes"/>, at most the cache, and at most what the process-wide cap (<see cref="PinnedHostMemory.ProcessCapBytes"/>,
-    /// half the RAM) leaves beside the <paramref name="pinnedNowBytes"/> already locked. The rest of the cache stays in ordinary memory, read
-    /// without overlap. Zero when the host reports no available or total memory.</summary>
-    public static long PinnedBudgetBytes(long hostNeedBytes, long? availableBytes, long? totalBytes, long pinnedNowBytes)
+    /// <summary>Plans an offloaded clip's host memory from what is available when the placement is known. Every forward reads the
+    /// <paramref name="streamedBytes"/> of streamed blocks again, so they must stay in RAM, as host copies or as page cache; the frame cache,
+    /// pinned or not, is never paged out (anonymous memory with no swap to spare). When the cache, the streamed blocks and
+    /// <see cref="MinPinnedReserveBytes"/> fit the available memory, the streamed blocks are kept as host copies (read once; no page cache to
+    /// lose under a cyclic scan) and the cache may page-lock what is left. When they do not, no copies are kept, the cache page-locks only what
+    /// leaves the streamed working set room as page cache, and the plan says the set does not fit. The pin never passes the process-wide cap
+    /// (<see cref="PinnedHostMemory.ProcessCapBytes"/>) beside <paramref name="pinnedNowBytes"/>. Nothing is pinned or copied when the host
+    /// reports no available or total memory.</summary>
+    public static OffloadHostPlan PlanOffloadHost(long cacheBytes, long streamedBytes, long? availableBytes, long? totalBytes, long pinnedNowBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(cacheBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(streamedBytes);
         if (availableBytes is not long available || totalBytes is not long total || total <= 0)
-            return 0;
-        long room = Math.Min(available - PinnedReserveBytes(total), PinnedHostMemory.ProcessCapBytes(total) - pinnedNowBytes);
-        return Math.Clamp(room, 0, Math.Max(0, hostNeedBytes));
+            return new OffloadHostPlan(0, 0, StreamedSetFits: streamedBytes == 0);
+        long room = available - MinPinnedReserveBytes;
+        bool fits = streamedBytes == 0 || room >= cacheBytes + streamedBytes;
+        long copies = fits ? streamedBytes : 0;
+        long pin = Math.Min(room - streamedBytes, PinnedHostMemory.ProcessCapBytes(total) - pinnedNowBytes);
+        return new OffloadHostPlan(Math.Clamp(pin, 0, cacheBytes), copies, fits);
     }
 
     /// <summary>Throws when an offloaded cache's host bytes exceed the host's available bytes (no check when the host reports none).</summary>
@@ -451,6 +490,8 @@ public sealed class FastFramesPipeline : IDisposable
             LastStreamedBlocks = placed.StreamedBlocks;
             // Free VRAM is read again now that the placement has uploaded its prefix and primed the window; the admission check ran before that.
             CheckPlacedFitsNow(latentFrames, offload, placed);
+            if (offload)
+                PlanHostMemory(latentFrames, cache, placed);
         }
         catch
         {
@@ -465,10 +506,11 @@ public sealed class FastFramesPipeline : IDisposable
         (BlockStreamingScope Placed, FrameKvCache Cache, long KvNeed) Place(bool offloadCache)
         {
             long need = KvNeedFor(latentFrames, offloadCache);
-            long pinnedBudget = CheckHostCacheFits(latentFrames, offloadCache);
-            // An offloaded cache keeps two blocks' rows on the device and the rest on the host, page-locked within the budget. Both modes store
-            // in CacheDType: F16 only where the attention's planned row casts every prefix length to F16 with saturation, else the branch dtype.
-            FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache, CacheDType(latentFrames), pinnedBudget);
+            CheckHostCacheFits(latentFrames, offloadCache);
+            // An offloaded cache keeps two blocks' rows on the device and the rest on the host; its page-lock budget is set once the placement is
+            // known (PlanHostMemory). Both modes store in CacheDType: F16 only where the attention's planned row casts every prefix length to F16
+            // with saturation, else the branch dtype.
+            FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache, CacheDType(latentFrames));
             try
             {
                 // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how

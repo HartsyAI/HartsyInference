@@ -379,7 +379,11 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
             backend.PreloadWeights([cos, sin]);
             for (int i = 0; i < _blocks.Length; i++)
             {
-                BeforeBlockForward?.Invoke(i);
+                if (BeforeBlockForward is { } beforeBlock)
+                {
+                    using StageProfiler.Scope _ = StageProfiler.Begin(backend, WanStageLabels.FrameWise, WanStageLabels.BlockStream);
+                    beforeBlock(i);
+                }
                 Tensor next = _blocks[i].Forward(backend, cur, encoderProj, timestepProj, _rope, cos, sin, s,
                     selfAttnKvRewrite: cache.RewriteFor(i, frameIndex), textKv: textKv?[i], branchDType: act);
                 cur.Dispose();

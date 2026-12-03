@@ -1386,11 +1386,19 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   and the GPU waited on the host. With the cache forced to host (`vram.frameCacheOffload=true`) on the 3060 (S, 49
   frames) the staging took 52 s of 64 s of step time, the process faulted in about 2 GB/s of fresh pages, and two frames
   took 18-21 s when free RAM fell to about 5 GB. The offloaded cache now keeps the rows in host memory in the cache's
-  storage dtype, page-locked within a budget (`FastFramesPipeline.PinnedBudgetBytes`), uploads only the rows a device
-  buffer lacks into one of two staged buffers the attention reads in place, copies just the written slot back, and
-  uploads the next block's rows on the upload stream while the current block computes (`IHostRowTransfer`). Measure
-  with `diagnostics.stageProfile=true` (the `kv-append` share of each step) beside `nvidia-smi dmon -s pucvmet` and a
-  host-memory sampler.
+  storage dtype, uploads only the rows a device buffer lacks into one of two staged buffers the attention reads in place,
+  copies just the written slot back, and uploads the next block's rows on the upload stream while the current block
+  computes (`IHostRowTransfer`). The second half of L's slowdown is host RAM: a streamed block is read from the DiT file
+  through the page cache every forward (`MmapHandle.ReadAt`, 14 GB per forward for 21 streamed blocks), and the frame
+  cache is anonymous memory that never pages out (swap full), so as it grows the page cache drops below the streamed set
+  and a cyclic scan just above the cache's size hits almost nothing. Allocating and page-locking the whole 25.6 GB cache
+  at the first frame made that happen from frame 2 (4090, 2026-12-03: 112 s per frame, SM 5%, 361 GB read from disk,
+  the step's unprofiled time 97% of it). `FastFramesPipeline.PlanOffloadHost` now counts the streamed blocks: when the
+  cache, the streamed blocks and a 6 GiB reserve fit what is available, the streamed blocks are kept as host copies
+  (read from the file once) and the cache page-locks the rest; otherwise the cache leaves the streamed set its page
+  cache and a warning says the blocks will be re-read. Measure with `diagnostics.stageProfile=true`: `cache upload`
+  and `block stream` are now their own buckets, beside `nvidia-smi dmon -s pucvmet`, `vmstat 1` (`bi`) and a host-memory
+  sampler.
 - **A 2-5 s idle gap made host-bound synthesis 20-35 ms slower while the GPU stayed in P2 at full clock.** Kokoro's
   plan heuristics, NSF DSP and kernel launches run on the host, and the `schedutil` governor plus C6 had clocked the
   cores down during the gap (the CPU-only heuristic time rose from 61 to 73 ms per sentence with it). Sample host

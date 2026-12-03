@@ -120,24 +120,48 @@ public sealed class FastFramesOffloadBoundaryTests
             FastFramesPipeline.CheckHostFits("FastFrames S", sRows + sLastPairs, 21, availableBytes: sRows));
     }
 
-    /// <summary>The cache page-locks what is available beyond the reserve (the larger of 6 GiB and a quarter of the RAM), at most itself, and at
-    /// most what half the RAM leaves beside what the process already locks; nothing when the host reports no available or total memory.</summary>
+    /// <summary>The 4090 run that failed (L, 81 frames, 62.6 GiB RAM, 2 GiB swap full): 48 717 MiB available at the clip's start, a 25 593 MiB
+    /// frame cache and 21 streamed blocks of 14 077 MiB per forward (the 28.6 GB DiT read through the page cache). Before, the whole cache was
+    /// page-locked and nothing left the streamed blocks room, so every forward re-read them from disk. Now the plan keeps the streamed blocks as
+    /// host copies, read once, because the cache, the copies and the 6 GiB reserve fit (39 670 + 6 144 = 45 814 of 48 717 MiB), and the cache
+    /// page-locks whole: 2 903 MiB stays free beyond the reserve.</summary>
     [Fact]
-    public void ThePinnedBudgetLeavesTheReserveAndNeverExceedsTheCacheOrTheProcessCap()
+    public void TheFailedL81RunKeepsTheStreamedBlocksAsHostCopiesBesideTheWholeCache()
+    {
+        const long MiB = 1L << 20;
+        FastFramesPipeline.OffloadHostPlan plan = FastFramesPipeline.PlanOffloadHost(cacheBytes: 25_593 * MiB, streamedBytes: 14_077 * MiB,
+            availableBytes: 48_717 * MiB, totalBytes: 64_102 * MiB, pinnedNowBytes: 0);
+        Assert.Equal(25_593 * MiB, plan.PinnedBytes);
+        Assert.Equal(14_077 * MiB, plan.StreamedCopyBytes);
+        Assert.True(plan.StreamedSetFits);
+        Assert.Equal(2_903 * MiB, 48_717 * MiB - FastFramesPipeline.MinPinnedReserveBytes - plan.PinnedBytes - plan.StreamedCopyBytes);
+    }
+
+    /// <summary>When the cache and the streamed blocks do not both fit, no copies are kept and the cache page-locks only what leaves the streamed
+    /// working set room as page cache, and the plan says so: 40 000 MiB available leaves 33 856 beyond the reserve, short of 39 670, so the pin
+    /// is 33 856 - 14 077 = 19 779 MiB.</summary>
+    [Fact]
+    public void TooLittleMemoryLeavesTheStreamedSetItsPageCacheAndSaysItDoesNotFit()
+    {
+        const long MiB = 1L << 20;
+        FastFramesPipeline.OffloadHostPlan plan = FastFramesPipeline.PlanOffloadHost(25_593 * MiB, 14_077 * MiB, 40_000 * MiB, 64_102 * MiB, 0);
+        Assert.Equal(new FastFramesPipeline.OffloadHostPlan(19_779 * MiB, 0, StreamedSetFits: false), plan);
+        // Even less: nothing is locked.
+        Assert.Equal(0, FastFramesPipeline.PlanOffloadHost(25_593 * MiB, 14_077 * MiB, 18_000 * MiB, 64_102 * MiB, 0).PinnedBytes);
+    }
+
+    /// <summary>No streamed blocks (S on the 3060, all resident): the cache page-locks what is available beyond the 6 GiB reserve, at most itself
+    /// and at most what half the RAM leaves beside what the process already locks; nothing when the host does not report its memory.</summary>
+    [Fact]
+    public void WithoutStreamingTheCacheLocksWhatTheReserveAndTheProcessCapLeave()
     {
         const long Gb = 1L << 30;
-        Assert.Equal(6 * Gb, FastFramesPipeline.PinnedReserveBytes(16 * Gb));
-        Assert.Equal(16 * Gb, FastFramesPipeline.PinnedReserveBytes(64 * Gb));
-        // The 3060 PC (49 GB) with 9 GB free locks nothing: the reserve is about 12 GB.
-        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: 9 * Gb, totalBytes: 49 * Gb, pinnedNowBytes: 0));
-        // With 20 GB free it locks S's whole 4 GB cache.
-        Assert.Equal(4 * Gb, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: 20 * Gb, totalBytes: 49 * Gb, pinnedNowBytes: 0));
-        // L's 26 GB cache on a 64 GB host with 40 GB free: 24 GB, what is left above the 16 GB reserve.
-        Assert.Equal(24 * Gb, FastFramesPipeline.PinnedBudgetBytes(26 * Gb, availableBytes: 40 * Gb, totalBytes: 64 * Gb, pinnedNowBytes: 0));
+        Assert.Equal(new FastFramesPipeline.OffloadHostPlan(3 * Gb, 0, true), FastFramesPipeline.PlanOffloadHost(4 * Gb, 0, 9 * Gb, 49 * Gb, 0));
+        Assert.Equal(4 * Gb, FastFramesPipeline.PlanOffloadHost(4 * Gb, 0, 20 * Gb, 49 * Gb, 0).PinnedBytes);
         // Another clip holding 30 GB locked leaves 2 GB under the 32 GB process cap.
-        Assert.Equal(2 * Gb, FastFramesPipeline.PinnedBudgetBytes(26 * Gb, availableBytes: 60 * Gb, totalBytes: 64 * Gb, pinnedNowBytes: 30 * Gb));
-        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: null, totalBytes: 64 * Gb, pinnedNowBytes: 0));
-        Assert.Equal(0, FastFramesPipeline.PinnedBudgetBytes(4 * Gb, availableBytes: 40 * Gb, totalBytes: null, pinnedNowBytes: 0));
+        Assert.Equal(2 * Gb, FastFramesPipeline.PlanOffloadHost(26 * Gb, 0, 60 * Gb, 64 * Gb, pinnedNowBytes: 30 * Gb).PinnedBytes);
+        Assert.Equal(new FastFramesPipeline.OffloadHostPlan(0, 0, true), FastFramesPipeline.PlanOffloadHost(4 * Gb, 0, null, 64 * Gb, 0));
+        Assert.Equal(new FastFramesPipeline.OffloadHostPlan(0, 0, false), FastFramesPipeline.PlanOffloadHost(4 * Gb, 1 * Gb, 40 * Gb, null, 0));
     }
 
     /// <summary>The process-wide accountant: a reservation past the cap is refused and changes nothing; a release returns it.</summary>

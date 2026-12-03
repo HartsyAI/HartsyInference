@@ -17,13 +17,33 @@ public sealed partial class FrameKvCache
     private readonly IHostRowTransfer? _transfer;
     private readonly HostLayer[]? _host;
     private readonly StagingRows[]? _staging;
-    private readonly long _pinnedBudget;
-    private readonly long _processPinCap;
     private long _pinnedBytes;
+    private long _pinnedBudget;
+    private long _processPinCap = -1;
     private StagingRows? _lastStaged;
 
     /// <summary>Host bytes of an offloaded cache that are page-locked; zero for a resident cache.</summary>
     public long PinnedBytes => _pinnedBytes;
+
+    /// <summary>The most host memory an offloaded cache page-locks; rows past it stay in ordinary memory. It applies to the rows allocated
+    /// after it is set (each layer's on its first write), so a caller sets it before the first frame.</summary>
+    public long PinnedBudgetBytes
+    {
+        get => _pinnedBudget;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _pinnedBudget = value;
+        }
+    }
+
+    /// <summary>The process-wide page-lock cap (<see cref="PinnedHostMemory.ProcessCapBytes"/>), read once.</summary>
+    private long ProcessPinCap()
+    {
+        if (_processPinCap < 0)
+            _processPinCap = PinnedHostMemory.ProcessCapBytes(HostMemoryInfo.TotalBytes());
+        return _processPinCap;
+    }
 
     /// <summary>Bytes an offloaded cache holds on the host: its rows in <paramref name="storage"/> and, when that is narrower than
     /// <paramref name="written"/>, every layer's last pair as written.</summary>
@@ -44,7 +64,8 @@ public sealed partial class FrameKvCache
             RequireLayer(layer);
             Accept(keys, values);
             EnsureStaging();
-            slot = Stage(layer, frame);
+            using (StageProfiler.Begin(_backend, WanStageLabels.FrameWise, WanStageLabels.KvUpload))
+                slot = Stage(layer, frame);
         }
         catch
         {
@@ -53,7 +74,8 @@ public sealed partial class FrameKvCache
             throw;
         }
         WriteOffloaded(layer, frame, keys, values);
-        Prefetch(layer + 1 < Layers ? layer + 1 : 0, layer, frame);
+        using (StageProfiler.Begin(_backend, WanStageLabels.FrameWise, WanStageLabels.KvUpload))
+            Prefetch(layer + 1 < Layers ? layer + 1 : 0, layer, frame);
         return Prefix(slot.Keys!, slot.Values!, frame);
     }
 
@@ -272,7 +294,7 @@ public sealed partial class FrameKvCache
         long bytes = checked(rows * rowBytes);
         // Page-locked within this cache's budget and the process-wide cap (PinnedHostMemory), so concurrent clips cannot together lock what one
         // reading of free memory allowed each; a refused reservation or allocation falls back to ordinary memory.
-        if (_pinnedBytes + bytes <= _pinnedBudget && PinnedHostMemory.TryReserve(bytes, _processPinCap))
+        if (_pinnedBytes + bytes <= PinnedBudgetBytes && PinnedHostMemory.TryReserve(bytes, ProcessPinCap()))
         {
             if (_transfer!.TryAllocatePinned(bytes) is var pinned and not 0)
             {
