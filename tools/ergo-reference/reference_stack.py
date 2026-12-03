@@ -35,9 +35,10 @@ def main():
     tokens = [int(t) for t in args.tokens.split(",")]
     layers = args.layers or cfg.num_hidden_layers
 
-    shard1 = safe_open(os.path.join(args.dir, index["tok_embeddings.weight"]), framework="pt")
-    table = shard1.get_slice("tok_embeddings.weight")
-    x = torch.stack([table[t:t + 1][0] for t in tokens]).to(torch.float32).unsqueeze(0)
+    shard1_path = os.path.join(args.dir, index["tok_embeddings.weight"])
+    with safe_open(shard1_path, framework="pt") as shard1:
+        table = shard1.get_slice("tok_embeddings.weight")
+        x = torch.stack([table[t:t + 1][0] for t in tokens]).to(torch.float32).unsqueeze(0)
     rotary = ErgoRotaryEmbedding(cfg)
     started = time.time()
     for L in range(layers):
@@ -47,16 +48,17 @@ def main():
             np.save(os.path.join(args.out, f"topk_{L}.npy"), np.sort(indices.numpy(), axis=-1))
         print(f"layer {L}: max {float(x.abs().max()):.3f}, {time.time() - started:.0f} s", flush=True)
     if layers == cfg.num_hidden_layers:
-        norm = ErgoRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        norm.weight.copy_(shard1.get_tensor("norm.weight").to(torch.float32))
-        hidden = norm(x)
-        np.save(os.path.join(args.out, "final_hidden.npy"), hidden.squeeze(0).numpy())
-        head = shard1.get_slice("output.weight")
-        vocab = head.get_shape()[0]
-        logits = torch.empty(len(tokens), vocab)
-        for start in range(0, vocab, 8192):
-            logits[:, start:start + 8192] = hidden.squeeze(0) @ head[start:start + 8192].to(torch.float32).t()
-        np.save(os.path.join(args.out, "logits.npy"), logits.numpy())
+        with safe_open(shard1_path, framework="pt") as shard1:
+            norm = ErgoRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+            norm.weight.copy_(shard1.get_tensor("norm.weight").to(torch.float32))
+            hidden = norm(x)
+            np.save(os.path.join(args.out, "final_hidden.npy"), hidden.squeeze(0).numpy())
+            head = shard1.get_slice("output.weight")
+            vocab = head.get_shape()[0]
+            logits = torch.empty(len(tokens), vocab)
+            for start in range(0, vocab, 8192):
+                logits[:, start:start + 8192] = hidden.squeeze(0) @ head[start:start + 8192].to(torch.float32).t()
+            np.save(os.path.join(args.out, "logits.npy"), logits.numpy())
     import transformers
     with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump({"tokens": tokens, "layers": layers, "transformers": transformers.__version__, "seconds": time.time() - started}, f, indent=1)

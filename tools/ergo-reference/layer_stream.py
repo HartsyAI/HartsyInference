@@ -36,7 +36,11 @@ def dequant(packed, scales):
 def run_layer(cfg, directory, index, L, x, rotary, cache=None):
     """One real decoder layer L on x [1, T, h] (float32). Returns (output, attention_out, selections or None)."""
     shard = index[f"layers.{L}.attention.wqkv.weight"]
-    t = safe_open(os.path.join(directory, shard), framework="pt")
+    with safe_open(os.path.join(directory, shard), framework="pt") as t:
+        return _run_layer(cfg, t, index, L, x, rotary)
+
+
+def _run_layer(cfg, t, index, L, x, rotary):
     p = f"layers.{L}."
 
     def get(name):
@@ -99,11 +103,13 @@ def run_layer(cfg, directory, index, L, x, rotary, cache=None):
         flat = z.reshape(-1, h)
         _, weights, indices = router(flat)
         routed = torch.zeros_like(flat)
+        dequantized = {}   # each selected expert is dequantized once, not once per token that picks it
         for tok in range(T):
             for slot in range(indices.shape[1]):
                 e = int(indices[tok, slot])
-                up = dequant(up_all[e], up_scale[e])        # [moe, h]
-                down = dequant(down_all[e], down_scale[e])  # [h, moe]
+                if e not in dequantized:
+                    dequantized[e] = (dequant(up_all[e], up_scale[e]), dequant(down_all[e], down_scale[e]))
+                up, down = dequantized[e]                   # [moe, h], [h, moe]
                 row = (torch.relu(flat[tok] @ up.t()) ** 2) @ down.t()
                 row = expert_norm(row[None], torch.tensor([e]))[0]
                 routed[tok] += weights[tok, slot] * row

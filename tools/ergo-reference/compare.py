@@ -26,7 +26,11 @@ def main():
     ap.add_argument("--bound", type=float, default=0.999)
     args = ap.parse_args()
     failed = False
+    if not os.path.isdir(args.reference) or not os.path.isdir(args.engine):
+        sys.exit("both --reference and --engine must be existing directories")
     layers = sorted(int(os.path.basename(p)[6:-4]) for p in glob.glob(os.path.join(args.reference, "layer_*.npy")))
+    if not layers:
+        sys.exit(f"no layer_*.npy in {args.reference}: nothing to compare")
     for L in layers:
         ref = np.load(os.path.join(args.reference, f"layer_{L}.npy"))
         path = os.path.join(args.engine, f"layer_{L}.npy")
@@ -35,6 +39,10 @@ def main():
             failed = True
             continue
         got = np.load(path)
+        if ref.shape != got.shape or not np.isfinite(got).all() or not np.isfinite(ref).all():
+            print(f"layer {L}: shapes {ref.shape} vs {got.shape} or non-finite values  <-- FAILED")
+            failed = True
+            continue
         per_position = [cosine(ref[p], got[p]) for p in range(ref.shape[0])]
         worst = min(per_position)
         note = ""
@@ -49,6 +57,10 @@ def main():
         rp, gp = os.path.join(args.reference, name + ".npy"), os.path.join(args.engine, name + ".npy")
         if os.path.exists(rp) and os.path.exists(gp):
             ref, got = np.load(rp), np.load(gp)
+            if ref.shape != got.shape or not np.isfinite(got).all() or not np.isfinite(ref).all():
+                print(f"{name}: shapes {ref.shape} vs {got.shape} or non-finite values  <-- FAILED")
+                failed = True
+                continue
             line = f"{name}: cosine {min(cosine(ref[p], got[p]) for p in range(ref.shape[0])):.6f}"
             if name == "logits":
                 same = bool((ref.argmax(-1) == got.argmax(-1)).all())

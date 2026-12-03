@@ -10,6 +10,10 @@ public static class ErgoTransformerConfig
     /// <summary>The engine config for layers <paramref name="first"/> to <paramref name="first"/> + <paramref name="count"/> - 1 as a <paramref name="count"/>-layer stack (layer <paramref name="first"/> is its layer 0).</summary>
     public static TransformerConfig ForLayers(ErgoHfConfig config, int first, int count)
     {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentOutOfRangeException.ThrowIfNegative(first);
+        ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(first + count, config.NumHiddenLayers);
         TransformerConfig whole = From(config);
         return whole with
         {

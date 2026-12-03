@@ -144,4 +144,4 @@ Result: the low nibble holds the even column; a scale byte `s` means `2^(s−127
 | 1 (sliding MoE) | CUDA, RTX 3060, default GEMMs | 1.1e-2 | 46.67 | 0.99999997 |
 | 3 (global NoPE MoE) | CPU (F32) | 1.5e-5 | 16.74 | 1.00000000 |
 
-This covers the real shapes and dtypes the tiny model cannot (BF16 matrices, the F32 router, 2^32-byte stacks viewed in place) for the three layer kinds. It does not cover the embedding and head, a run across several layers, or the other 60 layers (assumed to use the same writer).
+This covers the real shapes and values the tiny model cannot (the real BF16 matrices' numbers, the router, 2^32-byte stacks viewed in place) for the three layer kinds. The BF16 matrices are read and widened to float32 for these runs (`WidenToF32`); the engine's unwidened BF16 path on real matrices was not run here, and no activation-rounding mode that mimics a BF16 reference exists. It does not cover the embedding and head (the layer-range loader fills them with NaN stand-ins), a run across several layers, or the other 60 layers (assumed to use the same writer).

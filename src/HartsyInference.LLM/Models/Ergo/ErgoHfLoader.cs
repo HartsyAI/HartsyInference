@@ -80,7 +80,7 @@ public sealed class ErgoHfLoader : IDisposable
     }
 
     /// <summary>Opens only the shard files that hold layers <paramref name="firstLayer"/> to <paramref name="firstLayer"/> + <paramref name="count"/> - 1 of a (possibly partly downloaded) checkpoint and
-    /// reads those layers as a <paramref name="count"/>-layer stack: layer <c>firstLayer</c> becomes engine layer 0, with small stand-ins for the embedding, final norm and head that are never read.
+    /// reads those layers as a <paramref name="count"/>-layer stack: layer <c>firstLayer</c> becomes engine layer 0, with stand-ins for the embedding, final norm and head that are never read: the embedding and head are filled with NaN, so logits taken from such a stack are visibly invalid, and the layers are meant to be driven with <c>ForwardEmbeds(..., applyFinalNorm: false)</c> only.
     /// For checking real weights a layer at a time against the reference, before the whole checkpoint is on disk.</summary>
     public static ErgoHfLoader LoadLayers(string directory, int firstLayer, int count, ErgoLoadOptions? options = null)
     {
@@ -162,13 +162,15 @@ public sealed class ErgoHfLoader : IDisposable
         for (int layer = 0; layer < Config.NumHiddenLayers; layer++) ReadLayer(layer);
     }
 
-    /// <summary>Stand-ins for the tensors a layer-range load does not read: a 4-row embedding and head and a unit final norm.</summary>
+    /// <summary>Stand-ins for the tensors a layer-range load does not read: a 4-row NaN embedding and head (never a plausible-looking one) and a unit final norm.</summary>
     private void ReadStandIns()
     {
         int hidden = Config.HiddenSize;
         Tensor embed = Own(new Tensor(new TensorShape(4, hidden), DType.F32));
         Tensor head = Own(new Tensor(new TensorShape(4, hidden), DType.F32));
         Tensor norm = Own(new Tensor(new TensorShape(hidden), DType.F32));
+        embed.AsSpan<float>().Fill(float.NaN);
+        head.AsSpan<float>().Fill(float.NaN);
         norm.AsSpan<float>().Fill(1f);
         Weights["model.embed_tokens.weight"] = embed;
         Weights["lm_head.weight"] = head;
