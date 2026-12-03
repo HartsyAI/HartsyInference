@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
@@ -126,6 +127,8 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
         HunyuanVideo15Dit? dit = null;
         HunyuanVideo15Vae? vae = null;
         LlamaStyleEncoder? llama = null;
+        HunyuanVideo15BlockLoader? streamLoader = null;
+        long loadStart = Stopwatch.GetTimestamp();
         try
         {
             Logs.Info($"[MovieRollRecipe] Loading + converting DiT: {Path.GetFileName(context.CheckpointPath)}.");
@@ -150,6 +153,7 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
                 blockLoader.LoadShared();
                 dit.LoadBlock = blockLoader.LoadBlock;
                 dit.UnloadBlock = blockLoader.UnloadBlock;
+                streamLoader = blockLoader;
             }
             else
             {
@@ -201,8 +205,8 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
             // The window is one chunk per denoising step (the DMD rollout requires window == len(denoising_step_list)).
             MovieRollPipeline pipeline = new MovieRollPipeline(context.Backend, dit!, vae!,
                 MovieRollSchedule.Distilled(DenoisingSteps, windowSize: DenoisingSteps.Length, TimestepShift));
-            Logs.Info("[MovieRollRecipe] MovieRoll ready (distilled text-to-video).");
-            return new MovieRollRecipePipeline(context.Backend, pipeline, dit!, vae!, llama!, qwen, new Qwen2Tokenizer(), glyphFactory, loaders);
+            Logs.Info($"[MovieRollRecipe] MovieRoll ready (distilled text-to-video) after {Stopwatch.GetElapsedTime(loadStart).TotalSeconds:F1} s.");
+            return new MovieRollRecipePipeline(context.Backend, pipeline, dit!, vae!, llama!, qwen, new Qwen2Tokenizer(), glyphFactory, loaders, streamLoader);
         }
         catch (Exception ex)
         {
