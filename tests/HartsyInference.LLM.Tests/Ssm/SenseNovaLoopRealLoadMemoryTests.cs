@@ -7,6 +7,7 @@ namespace HartsyInference.LLM.Tests.Ssm;
 
 /// <summary>Loading the real SenseNova-Loop-9B Q4_K_M (<c>SENSENOVA_LOOP_GGUF</c>) keeps its quantized embedding table quantized: the process commits well under the
 /// 4.07 GB an F32 copy of the 248 320 x 4096 table would take. No GPU; the file is memory-mapped, so only what the load itself allocates counts.</summary>
+[Trait("Category", "Integration")]
 public sealed class SenseNovaLoopRealLoadMemoryTests(ITestOutputHelper output)
 {
     [RealWeightsFact("SENSENOVA_LOOP_GGUF")]
