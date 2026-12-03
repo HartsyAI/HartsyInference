@@ -120,7 +120,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     // Regular-attention layers' KV cache (unused slots for linear-attn layers are simply never touched).
     // ISsmModel has no "expected max length" input, so this is a practical fixed cap, not a general solution.
     private const int MaxAttnSeqLen = 8192;
-    private readonly FixedKvCache _kvCache;
+    private FixedKvCache _kvCache;
+    private readonly int _baseContext;   // the capacity the model was built with: a reservation never goes below it, so a request that fits it runs on the cache it always had
     private readonly AttentionLayer? _attn;   // the attention operator and KV stage of every full-attention layer; null when there are none
     private int _pos;
     private int _disposed;
@@ -190,6 +191,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             _deltaState[i] = new float[NumVHeads * HeadVDim * HeadVDim];
         }
         _kvCache = new FixedKvCache(layers, 1, numKvHeads, attnHeadDim, maxAttnSeqLen);
+        _baseContext = maxAttnSeqLen;
         if (Array.Exists(_isLinear, linear => !linear))
         {
             _attn = new AttentionLayer(new AttentionLayerConfig
@@ -209,6 +211,27 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         _kvCache.Reset();
         _pos = 0;
         RopePositionOffset = 0;
+    }
+
+    /// <summary>Tokens the full-attention KV cache holds now: the capacity the model was built with (8 192 for a GGUF load) until <see cref="ReserveContext"/> raised it for a longer request.</summary>
+    public int ContextCapacity => _kvCache.MaxSequenceLength;
+
+    /// <summary>Sizes the KV cache for a generation of up to <paramref name="tokens"/> tokens. A request that fits the built capacity keeps the F32 cache it always had, so its output
+    /// is unchanged; a longer one gets a cache of that many tokens (to a multiple of 1 024) in F16 where the backend can attend over F16 (a 12 GB card holds about 4x the context
+    /// of the F32 cache), and the cache returns to the built size on the next short request. <c>vram.textKvF16=true</c> asks for F16 at every length.
+    /// Call after <see cref="ResetState"/>: the cache must be empty. The device buffer is allocated at its full size on the first append, so a context the card cannot hold
+    /// fails there with the backend's out-of-memory error.</summary>
+    public void ReserveContext(int tokens, IBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        if (_pos != 0 || _kvCache.CurrentLength != 0) throw new InvalidOperationException("The context is reserved on an empty cache: call ResetState first.");
+        int capacity = tokens <= _baseContext ? _baseContext : (tokens + 1023) / 1024 * 1024;
+        bool f16 = backend.SupportsF16KvCache && (capacity > _baseContext || EngineKnobs.TextKvF16.Value == true);
+        DType dtype = f16 ? DType.F16 : DType.F32;
+        if (capacity == _kvCache.MaxSequenceLength && _kvCache.StorageDType == dtype) return;
+        FixedKvCache replacement = new(NumLayers, 1, NumKvHeads, AttnHeadDim, capacity, dtype);
+        _kvCache.Dispose();
+        _kvCache = replacement;
     }
 
     /// <summary>Gathers token embeddings for <paramref name="ids"/> into <paramref name="dst"/> (<c>[1, ids.Count, DModel]</c>, host F32) from the F32 embedding copy — the text-token half of a VLM's spliced <c>[pre][image][post]</c> embedding sequence (image rows are memcpy'd in by the caller).</summary>

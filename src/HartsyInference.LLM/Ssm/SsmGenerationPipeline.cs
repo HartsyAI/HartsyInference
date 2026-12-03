@@ -61,6 +61,7 @@ public sealed class SsmGenerationPipeline
         // Reset carried state, then prefill (whole prompt) and decode (exactly one new token per step) — the
         // model advances its own recurrent state, so each step after the prefill is O(1), not O(context length).
         _model.ResetState();
+        _model.ReserveContext(promptIds.Length + request.MaxTokens + 8, _backend);
         int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
         bool stopped = false;
 
@@ -74,7 +75,7 @@ public sealed class SsmGenerationPipeline
         if (useGraph && !stops.Contains(next) && request.MaxTokens > 0)
         {
             ISsmGraphDecodable g = (ISsmGraphDecodable)_model;
-            int maxSeq = Math.Min(promptIds.Length + request.MaxTokens + 8, 8192);
+            int maxSeq = Math.Min(promptIds.Length + request.MaxTokens + 8, g is Qwen35Model sized ? sized.ContextCapacity : 8192);
             (HartsyInference.Core.Tensors.Tensor cos, HartsyInference.Core.Tensors.Tensor sin,
                 HartsyInference.Core.Tensors.Tensor embed) = g.EnsureGraphDecodeResident(_backend, maxSeq);
             ulong devicePos = _backend.AllocDevicePos();
