@@ -9,6 +9,7 @@ using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Gguf.Codecs;
 
 namespace HartsyInference.LLM.Ssm;
 
@@ -37,6 +38,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             if (untiedHead && kv.Key == "token_embd.weight") continue;
             if (yielded.Add(kv.Value)) yield return kv.Value;
         }
+        foreach (Tensor t in _mhcDeviceTensors) yield return t;   // the mHC routers and their constants
         if (_moe is not null)
             foreach (MoeFeedForward? ff in _moe)
                 if (ff is not null)
@@ -217,10 +219,16 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         float* dp = (float*)dst.DataPointer;
         // A GGUF load keeps an F32 copy for the gather; a HuggingFace load reads the stored table's rows directly.
         Tensor table = _w.TryGetValue("__embed_f32", out Tensor? f32) ? f32 : W("token_embd.weight");
+        // A table kept in its GGUF quantization (SenseNova-Loop) is decoded one row at a time: rows are whole blocks of the codec.
+        IGgufCodec? codec = table.DType.IsQuantized ? GgufCodecRegistry.Get(table.DType) : null;
+        long rowBytes = codec is null ? 0 : (long)d / table.DType.BlockElementCount * table.DType.BlockByteSize;
+        if (codec is not null && d % table.DType.BlockElementCount != 0)
+            throw new NotSupportedException($"The {table.DType} embedding rows of {d} values are not whole blocks.");
         for (int s = 0; s < ids.Count; s++)
         {
             if ((uint)ids[s] >= (uint)VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[s]} is outside the {VocabSize}-token vocabulary.");
-            CopyEmbeddingRow(table, ids[s], d, dp + (long)s * d);
+            if (codec is not null) codec.DequantizeToF32((byte*)table.DataPointer + ids[s] * rowBytes, dp + (long)s * d, d);
+            else CopyEmbeddingRow(table, ids[s], d, dp + (long)s * d);
         }
     }
 
@@ -337,11 +345,18 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             // Embedding gather runs host-side over F32 rows: keep a dedicated F32 copy; the dict
             // entry stays QUANT so the (tied) lm-head Linear uses the fused quant GEMV.
+            // A SenseNova-Loop model never graph-decodes (its mHC runs on the host), so nothing else needs the whole table in F32 and a gather
+            // dequantizes just the rows it reads: 4 GB of host memory the 9B file does not take.
             Tensor embQ = w["token_embd.weight"];
-            Tensor embF32 = embQ.DType == DType.F32 ? embQ
-                : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
-                : embQ.CastTo(DType.F32);
-            w["__embed_f32"] = embF32;
+            bool gatherQuantizedRows = embQ.DType.IsQuantized
+                && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
+            if (!gatherQuantizedRows)
+            {
+                Tensor embF32 = embQ.DType == DType.F32 ? embQ
+                    : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
+                    : embQ.CastTo(DType.F32);
+                w["__embed_f32"] = embF32;
+            }
             GgufMetadata m = handle.Metadata;
             // "qwen35" (dense) or "qwen35moe" — the same hybrid GDN/full-attention trunk; qwen35moe adds a routed MoE
             // FFN + gated shared expert on every trunk layer (built below) and appends an MTP/NextN draft block.
@@ -508,6 +523,13 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return logits;
     }
 
+    /// <summary>Receives each slot's output after a trunk pass: the hidden state <c>[seq, DModel]</c>, or inside the hyper-connection range the residual
+    /// streams <c>[seq, streams, DModel]</c>. A diagnostic for comparing a model with a reference layer by layer; null in normal use.</summary>
+    internal delegate void SlotTapHandler(int slot, ReadOnlySpan<float> state);
+
+    /// <summary>The slot-output observer of <see cref="SlotTapHandler"/>; set only by tests that bisect a numerical difference.</summary>
+    internal SlotTapHandler? SlotTap { get; set; }
+
     private Tensor RunTrunk(IBackend backend, Tensor h, int seq, Tensor? ropeCos = null, Tensor? ropeSin = null)
     {
         int d = DModel;
@@ -527,7 +549,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             BuildRope(stepCos, stepSin, 1, _pos, AttnHeadDim, RotaryDim, RopeTheta);
             ownsStep = true;
         }
-        float[]? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
+        Tensor? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
         for (int i = 0; i < NumLayers; i++)
         {
             if (_loop is { } loop && loop.IsMhcSlot(i))
@@ -537,10 +559,21 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 {
                     h.Dispose(); h = left;
                 }
+                if (SlotTap is { } mhcTap)
+                {
+                    backend.Sync();
+                    ReadOnlySpan<float> state = streams is null ? new ReadOnlySpan<float>((void*)h.DataPointer, seq * d) : streams.AsReadOnlySpan<float>();
+                    mhcTap(i, state);
+                }
                 continue;
             }
             Tensor next = _isLinear[i] ? BlockLinear(backend, h, i, seq) : BlockAttn(backend, h, i, seq, stepCos, stepSin, ropeCos, ropeSin);
             h.Dispose(); h = next;
+            if (SlotTap is { } tap)
+            {
+                backend.Sync();
+                tap(i, new ReadOnlySpan<float>((void*)h.DataPointer, seq * d));
+            }
         }
         if (ownsStep)
         {
@@ -1069,7 +1102,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _kvCache.Dispose();
-        _hostBackend?.Dispose();
+        foreach (Tensor t in _mhcDeviceTensors) t.Dispose();
         _handle?.Dispose();
         foreach (Tensor t in _ownedTensors) t.Dispose();
     }

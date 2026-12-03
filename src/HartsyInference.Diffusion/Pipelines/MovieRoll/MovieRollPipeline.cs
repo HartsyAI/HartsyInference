@@ -7,6 +7,7 @@ using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Pipelines.MovieRoll;
 
@@ -109,6 +110,34 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             stream.Dispose();
             Backend.Sync();
             Backend.FreeWeights(_dit.EnumerateWeights());
+        }
+    }
+
+    /// <summary>Writes the sampled latents as safetensors (<c>diagnostics.movieRollDumpLatents</c>, key <c>latents</c>), the file the decode fact reads.</summary>
+    private static void DumpLatents(string path, Tensor latents)
+    {
+        string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>(StringComparer.Ordinal) { ["latents"] = latents });
+        Logs.Info($"[MovieRollPipeline] Wrote the sampled latents {latents.Shape} to {path}.");
+    }
+
+    /// <summary>Runs <paramref name="body"/>; with <c>diagnostics.profile</c> on, the backend's per-op profile is reset first and written afterwards under
+    /// <paramref name="label"/> (<c>IBackend.DumpOpProfile</c>: <c>&lt;diagnostics.profileOut&gt;.&lt;label&gt;</c>), with a device sync on each side so the window holds only this
+    /// body's work. Profile off: the body alone, no backend call.</summary>
+    internal static T Profiled<T>(IBackend backend, string label, Func<T> body)
+    {
+        if (!EngineKnobs.Profile.Value) return body();
+        backend.Sync();
+        backend.ResetOpProfile();
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            backend.Sync();
+            backend.DumpOpProfile(label);
         }
     }
 
@@ -257,8 +286,12 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         try
         {
             long sampleStart = Stopwatch.GetTimestamp();
-            using Tensor latents = SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise);
+            // With diagnostics.profile on, the per-op table is windowed: reset at the start of sampling and written at its end (`<profileOut>.sampling`), then again for
+            // the decode (`<profileOut>.decode`), so one run separates the load, the sampling and the decode. Off, nothing is called.
+            using Tensor latents = Profiled(Backend, "sampling",
+                () => SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise));
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
+            if (EngineKnobs.MovieRollDumpLatents.Value is { Length: > 0 } dumpPath) DumpLatents(dumpPath, latents);
             long decodeStart = Stopwatch.GetTimestamp();
             // The host's available memory at the start of the decode, so a slow decode carries its own explanation: a decode measured at 364 s against 24 s on a PC with 1 to 2 GB free paged.
             if (HostMemoryInfo.AvailableBytes() is long hostAvailable)
@@ -271,7 +304,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             try
             {
                 int chunk = _vae.ChunkFramesFor((int)unscaled.Shape[3], (int)unscaled.Shape[4], DecodeActivationBytes);
-                Tensor frames = _vae.Decode(Backend, unscaled, chunk);
+                Tensor frames = Profiled(Backend, "decode", () => _vae.Decode(Backend, unscaled, chunk));
                 Backend.Sync();
                 Logs.Info($"[MovieRollPipeline] VAE decode took {Stopwatch.GetElapsedTime(decodeStart).TotalSeconds:F1} s.");
                 return frames;

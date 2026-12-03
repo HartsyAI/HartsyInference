@@ -284,6 +284,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// asks for is the one it gets.</remarks>
     public string DeviceKey => $"cuda:{_context.DeviceOrdinal}";
 
+    /// <inheritdoc/>
+    public GpuLaunchLimits? LaunchLimits => new(_context.MultiprocessorCount, _context.MaxThreadsPerMultiprocessor);
+
     /// <summary>The default compute stream.</summary>
     public CudaStream Stream => _stream;
 

@@ -16,6 +16,7 @@ using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.ModelAssets.Lora;
 using HartsyInference.Video;
@@ -106,10 +107,52 @@ internal static class LongCatRecipeSupport
             backend.TrimMemoryPool();
             RequireRoom(backend.FreeMemoryBytes(), 0, headroom - cacheBytes, cacheBytes, "The chain's later run");
         }
-        return BlockStreamingScope.Open(new BlockStreamingOptions
+        BlockStreamingScope scope = BlockStreamingScope.Open(new BlockStreamingOptions
         {
             Backend = backend, Denoiser = parts.Dit, ModelName = modelName, HeadroomBytes = headroom,
         });
+        if (scope.Streaming && backend.StreamingCache is { } cache)
+            KeepStreamedBlocksInRam(cache, parts.Dit, scope.ResidentPrefixBlocks, modelName);
+        return scope;
+    }
+
+    /// <summary>Has the streaming cache keep host copies of as many streamed blocks as host memory allows. Every forward reads every streamed
+    /// block again, and the checkpoint is a file mapping: without copies each read goes through the page cache, which a cyclic scan larger than the
+    /// cache it gets misses on every block, so the weights come from the disk each forward. Measured on the 3060 box (1.6 INT8, 15,042 MB
+    /// streamed, an HDD holding the checkpoint): 130 s of a 146 s forward was that read, at the disk's 100 MB/s. A copy is read from the file once
+    /// and uploaded from RAM afterwards: with 6 GB of copies (19 of 48 blocks) a copied block's upload took under 30 ms instead of 3.1 s, and the
+    /// second forward 99.7 s instead of 146 s. When the whole set does not fit, the first blocks get copies and the rest stay on the file path: a part
+    /// that is always in RAM beats a page cache that a cyclic scan evicts before reuse. Raises the cap the scope set from
+    /// <c>vram.streamHostCopyMb</c>, never lowers it.</summary>
+    private static void KeepStreamedBlocksInRam(IStreamingWeightCache cache, LongCatTransformer dit, int residentPrefix, string modelName)
+    {
+        long streamed = 0;
+        for (int b = residentPrefix; b < dit.BlockCount; b++)
+            streamed += dit.GetBlock(b).EstimatedWeightBytes;
+        long? available = HostMemoryInfo.AvailableBytes();
+        long copies = StreamedCopyBytes(streamed, available, HostReserveBytes);
+        if (copies > cache.HostCopyCapBytes)
+            cache.HostCopyCapBytes = copies;
+        string where = available is long a ? $" of {MiB(a)} MiB available" : " (host memory unknown)";
+        Logs.Info($"[VRAM] {modelName}/denoise: streamed blocks {MiB(streamed)} MiB per forward; host copies up to {MiB(cache.HostCopyCapBytes)} MiB"
+            + $"{where}, {MiB(HostReserveBytes)} MiB left to the system" + (cache.HostCopyCapBytes >= streamed ? "."
+                : "; the rest is re-read from the checkpoint file every forward (slow on a hard disk)."));
+    }
+
+    /// <summary>The host memory the streamed-block copies leave to the system, the engine's own growth and other programs (FastFrames keeps the same
+    /// reserve beside its offloaded cache, <c>FastFramesPipeline.MinPinnedReserveBytes</c>: the 3060 box slowed sharply once free memory fell to
+    /// about 5 GB).</summary>
+    internal const long HostReserveBytes = 6L << 30;
+
+    /// <summary>The host-copy cap for <paramref name="streamedBytes"/> of streamed blocks: the available memory less <paramref name="reserveBytes"/>,
+    /// at most the streamed bytes and 1/32 over them (a block a little over its estimate is still copied), and 0 when the host reports no
+    /// available memory.</summary>
+    internal static long StreamedCopyBytes(long streamedBytes, long? availableBytes, long reserveBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(streamedBytes);
+        if (availableBytes is not long available || streamedBytes == 0)
+            return 0;
+        return Math.Clamp(available - reserveBytes, 0, streamedBytes + streamedBytes / 32);
     }
 
     /// <summary>The device bytes a cached step holds for one block beyond its activations: the staged pair of the cached keys and values, and the joined
