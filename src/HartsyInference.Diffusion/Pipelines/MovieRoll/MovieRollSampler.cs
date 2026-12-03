@@ -58,6 +58,10 @@ public sealed class MovieRollSampler
     /// <summary>Called after each denoise step of the queue; the block streamer's per-step trim hooks here.</summary>
     public Action? StepCompleted { get; init; }
 
+    /// <summary>Called with each forward's window (the queue's chunks joined) and its per-frame timesteps just before the DiT runs; the tensor is borrowed.
+    /// For tests that compare the rollout with a reference forward by forward.</summary>
+    public Action<Tensor, float[]>? WindowObserver { get; init; }
+
     /// <summary>KV recomputes that fired in the most recent <see cref="Sample"/> call (reset at its start).</summary>
     public int RecomputeCount { get; private set; }
 
@@ -176,6 +180,7 @@ public sealed class MovieRollSampler
 
         // The text stream takes the first frame's timestep, which is the queue's head (slot 0), as MovieRoll's rolling forward does.
         using Tensor window = Concat(queue);
+        WindowObserver?.Invoke(window, frameTimesteps);
         using Tensor velocity = _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], qwen, byt5, cache, options.FullHistoryBlocks);
         Tensor? unconditional = options.Cfg is null
             ? null

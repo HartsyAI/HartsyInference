@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 
 namespace HartsyInference.Diffusion.Models.Vae;
 
@@ -253,7 +254,7 @@ internal static class HunyuanVideo15VaeShuffle
 
     /// <summary>Upsample main path. <paramref name="h"/> has <c>factor·cout</c> channels; the result has <c>cout</c> channels and twice the spatial
     /// size, and with <paramref name="temporal"/> the first frame alone then frame pairs unpacked.</summary>
-    public static Tensor UnpackUpsample(IBackend backend, Tensor h, int cout, bool temporal)
+    public static Tensor UnpackUpsample(IBackend backend, Tensor h, int cout, bool temporal, bool hasFirstFrame = true)
     {
         (int ch, int t, int hh, int ww) = Dims(h);
         if (!temporal)
@@ -262,6 +263,8 @@ internal static class HunyuanVideo15VaeShuffle
             return Unshuffle(backend, h, cout, 1, 2, 2);
         }
         if (ch != 8 * cout) throw new ArgumentException($"temporal upsample: channels {ch} must be 8·{cout}.");
+        // A later chunk of a stream has no first frame: every frame is unpacked as a pair.
+        if (!hasFirstFrame) return Unshuffle(backend, h, cout, 2, 2, 2);
         // h_first is packed (r2 r3 c) with 2·cout channels; the first cout are kept.
         Tensor firstFrame = Frames(backend, h, 0, 1);
         Tensor firstUnpacked = Unshuffle(backend, firstFrame, 2 * cout, 1, 2, 2);
@@ -280,7 +283,7 @@ internal static class HunyuanVideo15VaeShuffle
 
     /// <summary>Upsample shortcut: <paramref name="x"/> unpacked the way <see cref="UnpackUpsample"/> unpacks the main path, then each channel repeated,
     /// as the reference does. The repeat is explicit on both paths: <c>ChannelRepeat</c> needs the channel axis outermost, and this packing has it innermost.</summary>
-    public static Tensor UpsampleShortcut(IBackend backend, Tensor x, int cout, bool temporal)
+    public static Tensor UpsampleShortcut(IBackend backend, Tensor x, int cout, bool temporal, bool hasFirstFrame = true)
     {
         (int cin, int t, int hh, int ww) = Dims(x);
         if (!temporal)
@@ -295,6 +298,13 @@ internal static class HunyuanVideo15VaeShuffle
         int rep2 = Quotient(8 * cout, cin, "temporal upsample rest repeat");
         int cFirst = Quotient(cin, 4, "temporal upsample first-frame pack");
         int cRest = Quotient(cin, 8, "temporal upsample rest pack");
+        if (!hasFirstFrame)
+        {
+            Tensor allUnpacked = Unshuffle(backend, x, cRest, 2, 2, 2);
+            Tensor allRepeated = RepeatChannels(backend, allUnpacked, rep2);
+            allUnpacked.Dispose();
+            return allRepeated;
+        }
         Tensor firstFrame = Frames(backend, x, 0, 1);
         Tensor firstUnpacked = Unshuffle(backend, firstFrame, cFirst, 1, 2, 2);
         firstFrame.Dispose();
@@ -355,17 +365,104 @@ internal static class HunyuanVideo15VaeShuffle
         int hw = hh * ww;
         long n = (long)t * hw;
         RequireFrameAttention(c, t, hw);
-        Tensor? qt = null, kt = null, vt = null, tokens = null;
+        Tensor? qt = null, kt = null, vt = null;
         try
         {
             qt = TokenMajorTokens(backend, q, c, n);
             kt = TokenMajorTokens(backend, k, c, n);
             vt = TokenMajorTokens(backend, v, c, n);
+            return AttendFrames(backend, qt, kt, vt, c, t, 0, hh, ww);
+        }
+        finally
+        {
+            qt?.Dispose();
+            kt?.Dispose();
+            vt?.Dispose();
+        }
+    }
+
+    /// <summary>One chunk of a stream of frame-causal attention: the chunk's <c>[1, C, T, H, W]</c> q, k and v, with the keys and values of every earlier
+    /// frame in <paramref name="history"/>. A query frame sees the history and its own and earlier chunk frames, exactly the rows a whole-clip pass gives
+    /// those frames. The chunk's keys and values are appended to the history. The caller disposes the result.</summary>
+    public static Tensor FrameCausalAttentionChunk(IBackend backend, Tensor q, Tensor k, Tensor v, AttentionHistory history)
+    {
+        (int c, int t, int hh, int ww) = Dims(q);
+        int hw = hh * ww;
+        int past = history.Frames;
+        RequireFrameAttention(c, past + t, hw);
+        long tokens = (long)t * hw;
+        Tensor? qt = null, kt = null, vt = null;
+        try
+        {
+            qt = TokenMajorTokens(backend, q, c, tokens);
+            kt = TokenMajorTokens(backend, k, c, tokens);
+            vt = TokenMajorTokens(backend, v, c, tokens);
+            history.Append(backend, kt, vt, t, hw, c);
+            return AttendFrames(backend, qt, history.Keys!, history.Values!, c, t, past, hh, ww);
+        }
+        finally
+        {
+            qt?.Dispose();
+            kt?.Dispose();
+            vt?.Dispose();
+        }
+    }
+
+    /// <summary>The keys and values a stream's mid attention has seen, token-major <c>[1, 1, N, C]</c>, grown one chunk at a time.</summary>
+    internal sealed class AttentionHistory : IDisposable
+    {
+        public Tensor? Keys { get; private set; }
+
+        public Tensor? Values { get; private set; }
+
+        /// <summary>Frames held.</summary>
+        public int Frames { get; private set; }
+
+        /// <summary>Appends a chunk's token-major keys and values behind the history; the chunk stays the caller's.</summary>
+        public void Append(IBackend backend, Tensor keys, Tensor values, int frames, int hw, int c)
+        {
+            long past = (long)Frames * hw;
+            long total = past + (long)frames * hw;
+            Tensor newKeys = new(new TensorShape([1L, 1L, total, c]), DType.F32);
+            Tensor newValues = new(new TensorShape([1L, 1L, total, c]), DType.F32);
+            if (Keys is not null)
+            {
+                StridedCopies.ScatterAxis(backend, newKeys, Keys, 2, 0);
+                StridedCopies.ScatterAxis(backend, newValues, Values!, 2, 0);
+            }
+            StridedCopies.ScatterAxis(backend, newKeys, keys, 2, past);
+            StridedCopies.ScatterAxis(backend, newValues, values, 2, past);
+            Keys?.Dispose();
+            Values?.Dispose();
+            Keys = newKeys;
+            Values = newValues;
+            Frames += frames;
+        }
+
+        public void Dispose()
+        {
+            Keys?.Dispose();
+            Values?.Dispose();
+            Keys = null;
+            Values = null;
+            Frames = 0;
+        }
+    }
+
+    /// <summary>One head-major SDPA per query frame over the keys that frame may see. Query frame <c>f</c> (global frame <c>past + f</c>) sees the first
+    /// <c>(past + f + 1)·H·W</c> rows of <paramref name="kt"/> and <paramref name="vt"/>, which hold every frame from the start of the stream.</summary>
+    private static Tensor AttendFrames(IBackend backend, Tensor qt, Tensor kt, Tensor vt, int c, int t, int past, int hh, int ww)
+    {
+        int hw = hh * ww;
+        long n = (long)t * hw;
+        Tensor? tokens = null;
+        try
+        {
             tokens = new Tensor(new TensorShape([1L, 1L, n, c]), DType.F32);
             float scale = 1f / MathF.Sqrt(c);
             for (int f = 0; f < t; f++)
             {
-                long visible = (long)(f + 1) * hw;
+                long visible = (long)(past + f + 1) * hw;
                 Tensor? qf = null, kf = null, vf = null, of = null;
                 try
                 {
@@ -391,9 +488,6 @@ internal static class HunyuanVideo15VaeShuffle
         }
         finally
         {
-            qt?.Dispose();
-            kt?.Dispose();
-            vt?.Dispose();
             tokens?.Dispose();
         }
     }
@@ -449,14 +543,15 @@ internal sealed class HunyuanVideo15VaeResnet
         if (cin != cout) _shortcut = w.Conv($"{prefix}.nin_shortcut");
     }
 
-    public Tensor Forward(IBackend backend, Tensor x)
+    /// <summary>The block on <paramref name="x"/>; with a <paramref name="cache"/> the convs run as one chunk of a stream (their left context is the cache's).</summary>
+    public Tensor Forward(IBackend backend, Tensor x, CausalStreamCache? cache = null)
     {
         Tensor h = Silu(backend, _norm1.Forward(backend, x));
-        Tensor c1 = _conv1.Forward(backend, h);
+        Tensor c1 = _conv1.ForwardStreaming(backend, h, cache);
         h.Dispose();
         Tensor h2 = Silu(backend, _norm2.Forward(backend, c1));
         c1.Dispose();
-        Tensor c2 = _conv2.Forward(backend, h2);
+        Tensor c2 = _conv2.ForwardStreaming(backend, h2, cache);
         h2.Dispose();
         Tensor residual = _shortcut is null ? x : _shortcut.Forward(backend, x);
         Tensor output = new(c2.Shape, DType.F32);
@@ -490,12 +585,15 @@ internal sealed class HunyuanVideo15VaeMidAttention
         _proj = w.Conv($"{prefix}.proj_out");
     }
 
-    public Tensor Forward(IBackend backend, Tensor x)
+    /// <summary>The block on <paramref name="x"/>; with a <paramref name="history"/> it is one chunk of a stream, whose frames also see the earlier chunks'.</summary>
+    public Tensor Forward(IBackend backend, Tensor x, HunyuanVideo15VaeShuffle.AttentionHistory? history = null)
     {
         Tensor hn = _norm.Forward(backend, x);
         Tensor q = _q.Forward(backend, hn), k = _k.Forward(backend, hn), v = _v.Forward(backend, hn);
         hn.Dispose();
-        Tensor attn = HunyuanVideo15VaeShuffle.FrameCausalAttention(backend, q, k, v);
+        Tensor attn = history is null
+            ? HunyuanVideo15VaeShuffle.FrameCausalAttention(backend, q, k, v)
+            : HunyuanVideo15VaeShuffle.FrameCausalAttentionChunk(backend, q, k, v, history);
         q.Dispose(); k.Dispose(); v.Dispose();
         Tensor projected = _proj.Forward(backend, attn);
         attn.Dispose();
@@ -547,12 +645,15 @@ internal sealed class HunyuanVideo15VaeUpsample
         _temporal = temporal;
     }
 
-    public Tensor Forward(IBackend backend, Tensor x)
+    /// <summary>The upsample on <paramref name="x"/>; with a <paramref name="cache"/> it is one chunk of a stream: the conv takes its left context from the
+    /// cache, and a temporal upsample treats the stream's first frame alone (once) and every later frame as a pair.</summary>
+    public Tensor Forward(IBackend backend, Tensor x, CausalStreamCache? cache = null)
     {
-        Tensor h = _conv.Forward(backend, x);
-        Tensor main = HunyuanVideo15VaeShuffle.UnpackUpsample(backend, h, _cout, _temporal);
+        Tensor h = _conv.ForwardStreaming(backend, x, cache);
+        bool hasFirstFrame = cache is null || !_temporal || cache.NextFirstUse();
+        Tensor main = HunyuanVideo15VaeShuffle.UnpackUpsample(backend, h, _cout, _temporal, hasFirstFrame);
         h.Dispose();
-        Tensor shortcut = HunyuanVideo15VaeShuffle.UpsampleShortcut(backend, x, _cout, _temporal);
+        Tensor shortcut = HunyuanVideo15VaeShuffle.UpsampleShortcut(backend, x, _cout, _temporal, hasFirstFrame);
         Tensor output = new(main.Shape, DType.F32);
         backend.Add(output, main, shortcut);
         main.Dispose(); shortcut.Dispose();
