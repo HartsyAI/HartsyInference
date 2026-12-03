@@ -1396,7 +1396,9 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   the step's unprofiled time 97% of it). `FastFramesPipeline.PlanOffloadHost` now counts the streamed blocks: when the
   cache, the streamed blocks and a 6 GiB reserve fit what is available, the streamed blocks are kept as host copies
   (read from the file once) and the cache page-locks the rest; otherwise the cache leaves the streamed set its page
-  cache and a warning says the blocks will be re-read. Measure with `diagnostics.stageProfile=true`: `cache upload`
+  cache and a warning says the blocks will be re-read. With both changes the L 81-frame clip ran in 419 s on the 4090
+  (engine `0019bb086`, 2026-12-03; the earlier measurement was 928 s), with 30.5 GB read from disk in all, nearly all of
+  it in the first forward. Measure with `diagnostics.stageProfile=true`: `cache upload`
   and `block stream` are now their own buckets, beside `nvidia-smi dmon -s pucvmet`, `vmstat 1` (`bi`) and a host-memory
   sampler.
 - **A 2-5 s idle gap made host-bound synthesis 20-35 ms slower while the GPU stayed in P2 at full clock.** Kokoro's

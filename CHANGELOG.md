@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.458
+
+- FastFrames L generates an 81-frame clip in about 7 minutes on a 24 GB RTX 4090 (about 15 minutes before) and uses host memory more carefully.
+
 ## alpha.457
 
 - RMBG 3.0 background removal now matches the diffusers reference on a 12 GB card: the cutout no longer comes out slightly translucent, and images are prepared the way diffusers does.

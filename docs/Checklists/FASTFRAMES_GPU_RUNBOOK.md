@@ -11,10 +11,10 @@ work is already merged or in review; this file covers only the runs that need a 
 | Decoder GPU parity, exact lane | any CUDA card | Synthetic decoder, small |
 | Streamed vs resident test | any CUDA card | Tiny model |
 | Renorm device-sync test (#1209) | any CUDA card | Tiny refiner; asserts zero device-to-host syncs |
-| L clip (81 frames) | 24 GB with block streaming (RTX 4090, defaults: 9 and 81 frames complete); the 80 GB H100 run is the 2026-11-26 reference | Generator 28.6 GB BF16. On the H100 the cache was about 27 GB F16 at 81 frames (peak 79.5 GB). On the 4090 at 81 frames the frame cache is offloaded (1.3 GB resident), peak 23.3 GB, 928 s |
+| L clip (81 frames) | 24 GB with block streaming (RTX 4090, defaults: 9 and 81 frames complete); the 80 GB H100 run is the 2026-11-26 reference | Generator 28.6 GB BF16. On the H100 the cache was about 27 GB F16 at 81 frames (peak 79.5 GB). On the 4090 at 81 frames the frame cache is offloaded (25.6 GB F16 on the host, page-locked), peak 23.3 GB, 419 s at #1530 (earlier 928 s measurement at #1521) |
 
-L runs 81 frames on a 24 GB card with block streaming (RTX 4090, defaults, 928 s before #1530; the slowdown in frames 16–21 matches the offloaded cache's per-block staging reproduced on the
-3060, see [troubleshooting](TROUBLESHOOTING.md); the L rerun on the fixed path is still to be made), and 9 frames in 140 s with seven recovered out-of-memory retries. Those are measured results. The H100 run is the reference for the 80 GB path.
+L runs 81 frames on a 24 GB card with block streaming (RTX 4090, defaults): 419 s at engine `0019bb086` (#1530, 2026-12-03), against an earlier
+928 s measurement at #1521; see [troubleshooting](TROUBLESHOOTING.md) for the cause of that run's frames 16–21 slowdown. 9 frames ran in 140 s with seven recovered out-of-memory retries at #1521. Those are measured results; the L frames were not compared with another build or a reference. The H100 run is the reference for the 80 GB path.
 frames), because the cache is not streamed. That is a fallback, not the target.
 
 Disk: about 50 GB for the seven files, the build and the clips. Host RAM: 64 GB is enough for the loaders.
