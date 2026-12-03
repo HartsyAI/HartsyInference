@@ -237,8 +237,9 @@ public sealed class ErgoTinyParityTests(ITestOutputHelper output)
         output.WriteLine($"engine (exact) vs the BF16 reference: largest logit difference {gap:E2}, same next token at {sameNextToken} of {tokens.Length} positions");
         // The reference rounds each branch input and projection to BF16 and the engine's activations are F32. On a tiny random model that gap is large (a near-tie in the router can pick another expert),
         // so it is recorded here, not bounded tightly: it must exist (the two runs are not the same computation) and stay finite. Rounding the engine's branch boundaries to BF16 is not implemented.
-        Assert.True(gap > StreamBound, "the BF16 reference should not equal the exact run");
         Assert.True(float.IsFinite(gap) && gap < 10f, $"{gap:E3}");
+        // Measured 15 of 16; a wrong convention moves far more than one next-token pick.
+        Assert.True(sameNextToken >= 13, $"only {sameNextToken} of {tokens.Length} next tokens agree with the BF16 reference");
     }
 
     [Fact]

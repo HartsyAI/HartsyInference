@@ -36,30 +36,55 @@ public sealed partial class TextService
         }
     }
 
-    /// <summary>Plans an Ergo load from the checkpoint's own byte counts and each device's free memory, before the slot's model is unloaded. A plan that does not fit is refused by name here, and explicit
-    /// split ratios are checked the same way, so no request can place a stage on a device that cannot hold it.</summary>
+    /// <summary>Plans an Ergo load from the checkpoint's own byte counts and each device's free memory. A plan that does not fit is refused by name, and explicit split ratios are checked the same way,
+    /// so no request can place a stage on a device that cannot hold it. Callers whose slot holds a model unload it first (see <see cref="LoadHfDirectory"/>): the free figures must not count memory
+    /// the model being replaced still holds.</summary>
     private ErgoLoadPlan PlanErgo(string deviceKey, HfCheckpointInfo checkpoint)
     {
         string[] split = ResolveShardDevices(deviceKey);
         string[] devices = split.Length >= 2 ? split : [deviceKey];
         RequireRunnableErgoPlacement(devices, _engine.Placement.TensorParallelDegree);
-        ErgoHfConfig config = ErgoHfConfig.Load(checkpoint.ConfigPath);
-        bool cpu = string.Equals(BackendFactory.Kind(devices[0]), "cpu", StringComparison.OrdinalIgnoreCase);
-        ErgoLayerBytes bytes = ErgoLayerBytes.Read(checkpoint.Root, config, widenToF32: cpu);
-        ErgoAdmission admission = ErgoAdmission.For(config);
-        long[] free = cpu ? [ReadAvailableMemoryKb() is var kb and >= 0 ? kb * 1024 : long.MaxValue] : [.. devices.Select(FreeCudaBytes)];
-        IReadOnlyList<float>? ratios = devices.Length >= 2 && !deviceKey.Contains('+') ? _engine.Placement.ShardRatios : null;
-        SplitPlan plan = ByteWeightedSplitPlanner.Plan(devices, free, bytes.Layers, bytes.HeadBytes, cpu ? 0 : ErgoStageReserveBytes, admission.KvBytesPerLayerAtMaxContext, ratios);
-        if (!plan.Feasible)
-            throw new HartsyInferenceException($"Cannot load Ergo '{Path.GetFileName(checkpoint.Root.TrimEnd(Path.DirectorySeparatorChar))}': {plan.Reason}.");
-        Logs.Info($"[TextService] Ergo placement: {plan.Reason}");
-        return new ErgoLoadPlan(plan, bytes, admission, cpu);
+        try
+        {
+            ErgoHfConfig config = ErgoHfConfig.Load(checkpoint.ConfigPath);
+            bool cpu = string.Equals(BackendFactory.Kind(devices[0]), "cpu", StringComparison.OrdinalIgnoreCase);
+            ErgoLayerBytes bytes = ErgoLayerBytes.Read(checkpoint.Root, config, widenToF32: cpu);
+            ErgoAdmission admission = ErgoAdmission.For(config);
+            long[] free;
+            if (cpu)
+            {
+                long availableKb = ReadAvailableMemoryKb();
+                if (availableKb < 0) Logs.Warning("[TextService] Free host memory is unknown, so the Ergo memory guard is off; a load larger than RAM will not be refused.");
+                free = [availableKb < 0 ? long.MaxValue : availableKb * 1024];
+            }
+            else
+            {
+                IReadOnlyList<GpuTopologyInfo> topology = CudaTopology.Probe();
+                free = [.. devices.Select(d => FreeCudaBytes(topology, d))];
+            }
+            IReadOnlyList<float>? ratios = devices.Length >= 2 && !deviceKey.Contains('+') ? _engine.Placement.ShardRatios : null;
+            // On the CPU the mapped embedding is resident too, so it counts with the head.
+            SplitPlan plan = PlanErgoFit(devices, free, bytes, admission, ratios, cpu);
+            if (!plan.Feasible)
+                throw new HartsyInferenceException($"Cannot load Ergo '{Path.GetFileName(checkpoint.Root.TrimEnd(Path.DirectorySeparatorChar))}': {plan.Reason}.");
+            Logs.Info($"[TextService] Ergo placement: {plan.Reason}");
+            return new ErgoLoadPlan(plan, bytes, admission, cpu);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or InvalidOperationException)
+        {
+            throw new HartsyInferenceException($"Cannot plan the Ergo load of '{checkpoint.Root}': {ex.Message}", ex);
+        }
     }
 
-    private static long FreeCudaBytes(string device)
+    /// <summary>The fit check of an Ergo load: <paramref name="bytes"/> over <paramref name="devices"/> with <paramref name="free"/> bytes each, the admitted context's KV charged to every layer. Pure, so the
+    /// planner's refusals are testable without a device.</summary>
+    internal static SplitPlan PlanErgoFit(IReadOnlyList<string> devices, IReadOnlyList<long> free, ErgoLayerBytes bytes, ErgoAdmission admission, IReadOnlyList<float>? ratios, bool cpu) =>
+        ByteWeightedSplitPlanner.Plan(devices, free, bytes.Layers, bytes.HeadBytes + (cpu ? bytes.HostBytes : 0), cpu ? 0 : ErgoStageReserveBytes, admission.KvBytesPerLayerAtMaxContext, ratios);
+
+    private static long FreeCudaBytes(IReadOnlyList<GpuTopologyInfo> topology, string device)
     {
         int ordinal = BackendFactory.ParseOrdinal(device);
-        foreach (GpuTopologyInfo gpu in CudaTopology.Probe())
+        foreach (GpuTopologyInfo gpu in topology)
             if (gpu.Ordinal == ordinal) return gpu.FreeMemoryBytes;
         throw new HartsyInferenceException($"CUDA device '{device}' was not found, so an Ergo layer split cannot be planned onto it.");
     }
@@ -105,12 +130,13 @@ public sealed partial class TextService
         }
         catch
         {
-            model?.Dispose();
+            // Backends first (they free device memory that may hold copies of the mapped weights), then the model that owns the mapping: UnloadSlot's order.
             foreach (IBackend backend in backends)
             {
                 try { backend.Dispose(); }
                 catch (Exception ex) { Logs.Debug($"[TextService] Disposing an Ergo stage backend failed: {ex.Message}"); }
             }
+            model?.Dispose();
             throw;
         }
         Logs.Info($"[TextService] Loaded Ergo '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}': "
