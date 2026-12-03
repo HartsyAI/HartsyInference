@@ -369,6 +369,20 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
     public MovieRollWindowOutput ForwardWindow(IBackend backend, Tensor image, Tensor? text, Tensor? txtTemb, Tensor frameTemb,
         TokenSegmentLayout layout, HunyuanImageRope rope, float[] positions, Tensor? cacheKeys, Tensor? cacheValues, bool returnKv)
     {
+        if ((cacheKeys is null) != (cacheValues is null))
+            throw new ArgumentException("The cache's keys and values come together.", nameof(cacheKeys));
+        KvHistory? whole = cacheKeys is null ? null : new KvHistory(cacheKeys, cacheValues, null, null, cacheKeys.Shape.Rank == 4 ? cacheKeys.Shape[1] : 0);
+        return ForwardWindow(backend, image, text, txtTemb, frameTemb, layout, rope, positions, whole, returnKv);
+    }
+
+    /// <summary>The window of <see cref="ForwardWindow(IBackend, Tensor, Tensor?, Tensor?, Tensor, TokenSegmentLayout, HunyuanImageRope, float[], Tensor?, Tensor?, bool)"/>
+    /// over a cache history that may be stored in F16: each F16 chunk is widened to F32 into its place in the joined keys and values, so the history is read once
+    /// (the join the F32 path makes already) and no F32 copy of it exists beside the join.</summary>
+    public MovieRollWindowOutput ForwardWindow(IBackend backend, Tensor image, Tensor? text, Tensor? txtTemb, Tensor frameTemb,
+        TokenSegmentLayout layout, HunyuanImageRope rope, float[] positions, KvHistory? history, bool returnKv)
+    {
+        Tensor? cacheKeys = history?.Keys, cacheValues = history?.Values;
+        IReadOnlyList<Tensor>? keyChunks = history?.KeyChunks, valueChunks = history?.ValueChunks;
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(image);
         ArgumentNullException.ThrowIfNull(frameTemb);
@@ -389,16 +403,32 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
             throw new ArgumentException("A denoising window takes its text stream; pass returnKv to encode a window without text.", nameof(text));
         if (text is not null && (text.Shape.Rank != 3 || text.Shape[0] != 1 || text.Shape[2] != _hiddenSize || text.DType != DType.F32))
             throw new ArgumentException($"The text stream is [1, St, {_hiddenSize}] F32; got {text.Shape} {text.DType}.", nameof(text));
-        if ((cacheKeys is null) != (cacheValues is null))
-            throw new ArgumentException("The cache's keys and values come together.", nameof(cacheKeys));
         int sc = 0;
         if (cacheKeys is not null && cacheValues is not null)
         {
             if (cacheKeys.Shape.Rank != 4 || cacheKeys.Shape[0] != 1 || cacheKeys.Shape[2] != _numHeads || cacheKeys.Shape[3] != _headDim
                 || cacheKeys.DType != DType.F32 || !cacheValues.Shape.Equals(cacheKeys.Shape) || cacheValues.DType != DType.F32)
                 throw new ArgumentException($"The cache is [1, Sc, {_numHeads}, {_headDim}] F32 keys and values; got {cacheKeys.Shape} and {cacheValues.Shape}.",
-                    nameof(cacheKeys));
+                    nameof(history));
             sc = (int)cacheKeys.Shape[1];
+        }
+        else if (keyChunks is not null && valueChunks is not null)
+        {
+            if (keyChunks.Count != valueChunks.Count)
+                throw new ArgumentException("The cache's key and value chunks come together.", nameof(history));
+            for (int i = 0; i < keyChunks.Count; i++)
+            {
+                Tensor k = keyChunks[i], v = valueChunks[i];
+                if (k.Shape.Rank != 4 || k.Shape[0] != 1 || k.Shape[2] != _numHeads || k.Shape[3] != _headDim
+                    || k.DType != DType.F16 || !v.Shape.Equals(k.Shape) || v.DType != DType.F16)
+                    throw new ArgumentException($"A cache chunk is [1, tokens, {_numHeads}, {_headDim}] F16 keys and values; got {k.Shape} {k.DType} and {v.Shape} {v.DType}.",
+                        nameof(history));
+                sc = checked(sc + (int)k.Shape[1]);
+            }
+        }
+        else if (history is not null && (keyChunks is not null || cacheKeys is not null))
+        {
+            throw new ArgumentException("The cache's keys and values come together.", nameof(history));
         }
         int axes = rope.AxesDim.Length;
         if (positions.Length != checked((sc + sw) * axes))
@@ -447,6 +477,11 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
                 // headOwned false: the cache belongs to the caller, so only the window's own K and V are consumed here.
                 imgK = ConcatTokens(backend, cacheKeys, imgK!, sc + sw, headOwned: false);
                 imgV = ConcatTokens(backend, cacheValues, imgV!, sc + sw, headOwned: false);
+            }
+            else if (keyChunks is not null && valueChunks is not null && sc > 0)
+            {
+                imgK = JoinNarrowedHistory(backend, keyChunks, imgK!, sc + sw);
+                imgV = JoinNarrowedHistory(backend, valueChunks, imgV!, sc + sw);
             }
             // Separate slots: the query and key tables keep their own signatures, so every block of this window reuses them.
             rope.RotateRows(backend, imgQ!, positions.AsSpan(sc * axes), sw, _numHeads, slot: 0);
@@ -589,6 +624,35 @@ public sealed unsafe class HunyuanImageBlock : IStreamingBlock
         finally
         {
             if (headOwned) head.Dispose();
+            tail.Dispose();
+        }
+    }
+
+    /// <summary>The F32 keys or values of a cache stored in F16 followed by <paramref name="tail"/>: each chunk is widened into a chunk-sized temporary and
+    /// scattered into its rows of the joined tensor, so the history is read once and never exists whole in F32 beside the join. The tail is released.</summary>
+    private Tensor JoinNarrowedHistory(IBackend backend, IReadOnlyList<Tensor> chunks, Tensor tail, int totalTokens)
+    {
+        Tensor joined = new(new TensorShape(1, totalTokens, _numHeads, _headDim), DType.F32);
+        try
+        {
+            long offset = 0;
+            foreach (Tensor chunk in chunks)
+            {
+                using Tensor wide = new(chunk.Shape, DType.F32);
+                backend.CastToF32(wide, chunk);
+                StridedCopies.ScatterAxis(backend, joined, wide, 1, offset);
+                offset += chunk.Shape[1];
+            }
+            StridedCopies.ScatterAxis(backend, joined, tail, 1, offset);
+            return joined;
+        }
+        catch
+        {
+            joined.Dispose();
+            throw;
+        }
+        finally
+        {
             tail.Dispose();
         }
     }
