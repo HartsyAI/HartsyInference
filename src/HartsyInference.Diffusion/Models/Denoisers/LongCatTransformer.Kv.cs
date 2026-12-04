@@ -57,6 +57,9 @@ public sealed class LongCatKvCache : IDisposable
     /// <summary>The values of block <paramref name="layer"/>, <c>[1, heads, Tokens, headDim]</c>, borrowed.</summary>
     internal Tensor Values(int layer) => _store.Values(layer, 0);
 
+    /// <summary>SCRATCH PROBE (not for commit): the store itself, so the memory probe can read its counts after dispose.</summary>
+    internal KvSegmentStore Store => _store;
+
     /// <inheritdoc/>
     public void Dispose() => _store.Dispose();
 }

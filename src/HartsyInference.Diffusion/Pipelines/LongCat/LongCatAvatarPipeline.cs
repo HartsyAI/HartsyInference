@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Requests;
@@ -130,9 +131,20 @@ public sealed class LongCatAvatarPipeline
         }
         finally
         {
+            // SCRATCH PROBE (not for commit): where the memory stays after this segment's cache is released.
+            long probeCacheBytes = cache?.Bytes ?? -1;
+            LongCatMemProbe.Print(_backend, "denoise.finally.start", probeCacheBytes);
+            KvSegmentStore? probeStore = cache?.Store;
             cache?.Dispose();
+            LongCatMemProbe.Print(_backend, "denoise.after.cacheDispose");
             condClip?.Dispose();
             state.Dispose();
+            _backend.Sync();
+            LongCatMemProbe.Print(_backend, "denoise.after.sync");
+            if (probeStore is not null)
+                LongCatMemProbe.KvCheck(_backend, probeStore, "denoise.after.sync");
+            _backend.TrimMemoryPool();
+            LongCatMemProbe.Print(_backend, "denoise.after.trim");
         }
     }
 

@@ -153,12 +153,21 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         }
 
         // Segment 0: an ordinary generation in its own streaming scope.
+        int probeSeg = 0; // SCRATCH PROBE (not for commit): segment labels for the memory probe.
         float[] first = LongCatRecipeSupport.RunDenoiseStreamed(_backend, _parts.Dit,
-            () => LongCatRecipeSupport.OpenDenoiseStream(_backend, _parts, "longcat-avatar",
-                LongCatRecipeSupport.TokenCount(latentFrames, latentHeight, latentWidth)),
+            () =>
+            {
+                LongCatMemProbe.Print(_backend, "seg0.beforeOpen");
+                BlockStreamingScope opened = LongCatRecipeSupport.OpenDenoiseStream(_backend, _parts, "longcat-avatar",
+                    LongCatRecipeSupport.TokenCount(latentFrames, latentHeight, latentWidth));
+                LongCatMemProbe.SetScope($"resident={opened.ResidentPrefixBlocks} streamed={opened.StreamedBlocks}");
+                LongCatMemProbe.Print(_backend, "seg0.afterOpen");
+                return opened;
+            },
             onStep => _pipeline.Denoise(SegmentRun(latentFrames, latentHeight, latentWidth, noise, positive, negative, firstAudio,
                 firstUnconditionalAudio, settings, mode, condLatents, firstFrame, onStep, cancel)).Latents,
             bridge);
+        LongCatMemProbe.Print(_backend, "seg0.afterRun");
 
         // The later segments: each run is denoised in its own scope, so the decode and the encode between runs are outside any scope.
         LongCatAvatarRun template = new(channels, runLatents, latentHeight, latentWidth, laterNoise[0],
@@ -180,11 +189,24 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         };
 
         // The later runs: each in its own streaming scope, so the reservations are returned before the decode and the encode.
-        Func<LongCatAvatarRun, float[]> denoiseSegment = run => LongCatRecipeSupport.RunDenoiseStreamed(_backend, _parts.Dit,
-            () => LongCatRecipeSupport.OpenDenoiseStream(_backend, _parts, "longcat-avatar",
-                LongCatRecipeSupport.TokenCount(runLatents, latentHeight, latentWidth)),
-            onStep => _pipeline.Denoise(run with { OnProgress = onStep }).Latents,
-            bridge);
+        Func<LongCatAvatarRun, float[]> denoiseSegment = run =>
+        {
+            int segIndex = ++probeSeg; // SCRATCH PROBE
+            float[] result = LongCatRecipeSupport.RunDenoiseStreamed(_backend, _parts.Dit,
+                () =>
+                {
+                    LongCatMemProbe.Print(_backend, $"seg{segIndex}.beforeOpen");
+                    BlockStreamingScope opened = LongCatRecipeSupport.OpenDenoiseStream(_backend, _parts, "longcat-avatar",
+                        LongCatRecipeSupport.TokenCount(runLatents, latentHeight, latentWidth));
+                    LongCatMemProbe.SetScope($"resident={opened.ResidentPrefixBlocks} streamed={opened.StreamedBlocks}");
+                    LongCatMemProbe.Print(_backend, $"seg{segIndex}.afterOpen");
+                    return opened;
+                },
+                onStep => _pipeline.Denoise(run with { OnProgress = onStep }).Latents,
+                bridge);
+            LongCatMemProbe.Print(_backend, $"seg{segIndex}.afterRun");
+            return result;
+        };
 
         _pipeline.Chain(template, plan.ContextLatents, first, laterAudio, laterNoise, contextFromSegment, denoiseSegment);
         if (output.Segments != plan.Segments || output.Frames.Length != plan.TotalPixelFrames)
