@@ -776,12 +776,16 @@ public sealed unsafe class ZImageTransformer : IDisposable
     /// <summary>Computes the timestep embedding [B, adaLNEmbedDim] via sinusoidal × 1000 → Linear → SiLU → Linear.</summary>
     private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, int batch)
     {
-        int adaLNDim = _config.AdaLNEmbedDim;
+        // The sinusoid width is mlp.0's input (256 for Z-Image; the frequency embedding), and the output width is mlp.2's
+        // output, which is min(hidden, 256) — the AdaLN input width. The two differ for narrow DiTs (the Ming fixture is 256 → 64),
+        // so both come from the weights rather than from AdaLNEmbedDim. For Z-Image-Turbo/Base both are 256.
+        int sinDim = (int)_tEmbLinear1Weight!.Shape[1];
+        int adaLNDim = (int)_tEmbLinear2Weight!.Shape[0];
         float scaled = sigma * _config.TimestepScale;
 
-        TensorShape sinShape = new TensorShape(batch, adaLNDim);
+        TensorShape sinShape = new TensorShape(batch, sinDim);
         Tensor sinEmb = new Tensor(sinShape, DType.F32);
-        DiTUtils.SinusoidalTimestepEmbedding(sinEmb, scaled, batch, adaLNDim);
+        DiTUtils.SinusoidalTimestepEmbedding(sinEmb, scaled, batch, sinDim);
 
         // mlp.0 projects sinusoidal[adaLNDim] → mlp_hidden (1024 in Z-Image-Turbo). Read the dim from the actual weight shape.
         int mlpHidden = (int)_tEmbLinear1Weight!.Shape[0];
@@ -1244,7 +1248,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         int patchOutDim = _config.InChannels * _config.PatchSize * _config.PatchSize * _config.FramePatchSize;
 
         // SiLU first (final_layer's adaLN_modulation Sequential is `[SiLU, Linear]`).
-        TensorShape tShape = new TensorShape(batch, _config.AdaLNEmbedDim);
+        TensorShape tShape = new TensorShape(batch, tEmb.Shape[1]);
         Tensor activated = new Tensor(tShape, tEmb.DType);
         backend.Silu(activated, tEmb);
 
