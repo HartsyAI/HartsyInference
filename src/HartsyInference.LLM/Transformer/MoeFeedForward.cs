@@ -38,6 +38,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     private Tensor[]? _namedRouterBiasT;             // the same biases as tensors, for EnumerateDenseWeights
     /// <summary>Test hook: called after each group-limited routing call with its host router logits and the chosen experts, <c>topK</c> per row in slot order.</summary>
     internal Action<float[], int[]>? RouteTap { get; set; }
+    /// <summary>Test hook: the experts each row must take, <c>topK</c> per row in slot order, overriding the router's picks (teacher forcing). Null routes normally.</summary>
+    internal int[]? ForcedPicks { get; set; }
     private float[]? _routedScale;                   // learned per-expert routed scale [E]
     private Tensor? _routedScaleT;
     private Tensor? _latentDown, _latentNorm, _latentUp;            // latent entry/exit (optional)
@@ -1707,6 +1709,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     if (already) continue;
                     if (tmp[i] > bestVal) { bestVal = tmp[i]; best = i; }
                 }
+                if (ForcedPicks is not null) best = ForcedPicks[t * topK + kk];
                 if (best < 0) throw new InvalidOperationException($"Group-limited routing found fewer than {topK} eligible experts for row {t}.");
                 pick[kk] = best;
                 if (picksAll is not null) picksAll[t * topK + kk] = best;
