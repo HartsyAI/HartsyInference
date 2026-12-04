@@ -19,12 +19,15 @@ public static class DepthPro2Preprocessor
         Tensor pixels = new(new TensorShape(1, 3, height, width), DType.F32);
         Span<float> o = pixels.AsSpan<float>();
         int plane = width * height;
+        // One table per channel, each entry the same expression the pixel loop evaluated, so a lookup gives the identical float.
+        Span<float> lut = stackalloc float[256];
         for (int c = 0; c < 3; c++)
         {
             float mean = Mean[c], std = Std[c];
+            for (int v = 0; v < 256; v++) lut[v] = (v / 255f - mean) / std;
             Span<float> channel = o.Slice(c * plane, plane);
             for (int i = 0; i < plane; i++)
-                channel[i] = (rgb[i * 3 + c] / 255f - mean) / std;
+                channel[i] = lut[rgb[i * 3 + c]];
         }
 
         return pixels;
