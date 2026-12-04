@@ -72,4 +72,8 @@
   <ItemGroup>
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
+  </ItemGroup>
 </Project>

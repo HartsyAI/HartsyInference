@@ -14,7 +14,8 @@ namespace HartsyInference.Engine.Features;
 /// <summary>The Ming-Image-0.2 text encoder as a diffusion conditioning source: the Ling-mini-2.0 text decoder (with the query tokens and
 /// <c>MultiRouter</c>), the bidirectional Qwen2.5-1.5B connector, and the directvlm projection, loaded from the Comfy-Org text-encoder file
 /// (<c>thinker.*</c>, <c>connector.*</c>, <c>proj_in</c>, <c>proj_out</c>, <c>proj_directvlm</c>, <c>query_tokens</c>, and the embedded
-/// <c>tokenizer_json</c>). Audio is not an input: the encoder takes prompts only, and the upstream audio router is dropped by name in the mapper.</summary>
+/// <c>tokenizer_json</c>). Audio is not an input: the encoder takes prompts only, and the upstream audio router is dropped by name in the mapper. The
+/// <c>vision.*</c> and <c>linear_proj.*</c> tensors are not loaded: text-to-image does not use them (the reference-image edit milestone does).</summary>
 /// <remarks>Streams: <see cref="ConnectorStream"/> <c>[B, 256, 2560]</c> and <see cref="DirectVlmStream"/> <c>[B, L, 3840]</c>. Results are cached per
 /// prompt batch in an <see cref="EncodedPromptCache"/> with two slots, one per stream.</remarks>
 public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
@@ -53,6 +54,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         if (!File.Exists(path)) throw new FileNotFoundException("The Ming-Image text encoder file is missing.", path);
         CheckpointSource source = CheckpointSource.Open(path);
         List<Tensor> owned = [];
+        GenericTransformer? textModel = null, connector = null;
         try
         {
             IReadOnlyDictionary<string, Tensor> w = source.Weights;
@@ -65,7 +67,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
             // The text decoder: thinker.* mapped to the engine names (W4A8 decoded to int8, expert stacks split), then the headless load.
             TransformerConfig textCfg = BailingMoeV2ConfigFactory.MingImageTextEncoder;
             Dictionary<string, Tensor> text = BailingMoeV2CheckpointMapper.Map(w, textCfg, owned);
-            GenericTransformer textModel = new(textCfg);
+            textModel = new GenericTransformer(textCfg);
             textModel.LoadWeightsNoLmHead(text, "model");
 
             // The connector: Qwen2.5-1.5B, int8 ConvRot per layer, loaded headless under connector.* with the int8 companions attached.
@@ -76,12 +78,12 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
                 if (key.StartsWith("connector.", StringComparison.Ordinal)) connectorSource[key] = tensor;
             }
             Dictionary<string, Tensor> connectorWeights = CheckpointConvertUtils.AttachInt8QuantInfo(connectorSource);
-            GenericTransformer connector = new(connectorCfg);
+            connector = new GenericTransformer(connectorCfg);
             connector.LoadWeightsHeadless(connectorWeights, "connector");
 
             MingConditioningEncoder encoder = new(new MingConditioningWeights(
                 textModel, textCfg, connector, connectorCfg,
-                HostF32(w, "query_tokens", owned),
+                HostF32(w, "query_tokens", owned), MingTokens.Real,
                 F32(w, "proj_in.weight", owned), F32(w, "proj_in.bias", owned),
                 F32(w, "proj_out.weight", owned), F32(w, "proj_out.bias", owned),
                 F32(w, "proj_directvlm.0.weight", owned), F32(w, "proj_directvlm.1.weight", owned), F32(w, "proj_directvlm.1.bias", owned)));
@@ -92,6 +94,9 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         }
         catch
         {
+            // The transformers are disposed here only when they were not handed to an encoder; an encoder owns them once built.
+            textModel?.Dispose();
+            connector?.Dispose();
             foreach (Tensor t in owned) t.Dispose();
             source.Dispose();
             throw;
@@ -116,8 +121,9 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         }
         int discriminator = prompts.Count;
         int[] keyIds = [.. key];
-        // The directvlm length of each prompt is its real prompt length: the rows the kept-row rule keeps (MingConditioningStreams.DirectVlmLengths).
-        IReadOnlyList<int> directvlmLengths = ids.Select(static i => MingPrompt.RealLength(i)).ToArray();
+        // The lengths are a function of the ids, so they are computed once here for cached and fresh results alike: the connector's is the
+        // query rows, the directvlm's is each prompt's real length (the rows the kept-row rule keeps).
+        IReadOnlyList<int> directvlmLengths = ids.Select(i => MingPrompt.RealLength(i, MingTokens.Real)).ToArray();
         IReadOnlyList<int> connectorLengths = Enumerable.Repeat(MingPrompt.QueryRows, prompts.Count).ToArray();
         if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm))
             return Result(connector!, directvlm!, connectorLengths, directvlmLengths);
@@ -125,7 +131,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         MingConditioningStreams streams = _encoder.Encode(backend, ids);
         _cache.Store(0, keyIds, discriminator, streams.Connector);
         _cache.Store(1, keyIds, discriminator, streams.DirectVlm);
-        return Result(streams.Connector, streams.DirectVlm, connectorLengths, streams.DirectVlmLengths);
+        return Result(streams.Connector, streams.DirectVlm, connectorLengths, directvlmLengths);
     }
 
     private static NamedConditioning Result(Tensor connector, Tensor directvlm, IReadOnlyList<int> connectorLengths, IReadOnlyList<int> directvlmLengths) =>

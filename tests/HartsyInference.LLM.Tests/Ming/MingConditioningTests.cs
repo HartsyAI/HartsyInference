@@ -1,5 +1,4 @@
 using System.Text;
-using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Ming;
@@ -16,6 +15,9 @@ namespace HartsyInference.LLM.Tests.Ming;
 public sealed class MingConditioningTests
 {
     private const float Bound = 1e-3f;
+
+    /// <summary>The directvlm bound: the RMSNorm epsilon is 1e-5 (upstream), so the stream matches the fixture to about 4e-7.</summary>
+    private const float DirectVlmBound = 1e-5f;
     private const string ComfyDir = @"E:\Models\Ming-Image\text_encoders";
     private const string ComfyTextEncoder = "ming_image_0.2_ling_mini_2.0_w4a8.safetensors";
 
@@ -170,9 +172,9 @@ public sealed class MingConditioningTests
 
         using CpuBackend backend = new();
         using Tensor output = MingDirectVlm.Stream(backend, final, tap4, tap11, kept,
-            directW["proj_directvlm.0.weight"], 1e-6f, directW["proj_directvlm.1.weight"], directW["proj_directvlm.1.bias"]);
+            directW["proj_directvlm.0.weight"], MingConditioningEncoder.DirectVlmRmsEps, directW["proj_directvlm.1.weight"], directW["proj_directvlm.1.bias"]);
         Assert.Equal(12, output.Shape[1]);
-        Assert.True(MaxDifference(output.AsReadOnlySpan<float>(), expected) <= Bound, $"directvlm stream differs from upstream (max {MaxDifference(output.AsReadOnlySpan<float>(), expected)})");
+        Assert.True(MaxDifference(output.AsReadOnlySpan<float>(), expected) <= DirectVlmBound, $"directvlm stream differs from upstream (max {MaxDifference(output.AsReadOnlySpan<float>(), expected)})");
     }
 
     [Fact]
@@ -194,14 +196,14 @@ public sealed class MingConditioningTests
         Assert.Equal(new[] { 12, 7 }, lengths);
 
         using CpuBackend backend = new();
-        using Tensor batched = MingDirectVlm.Stream(backend, final, tap4, tap11, kept, norm, 1e-6f, weight, bias);
+        using Tensor batched = MingDirectVlm.Stream(backend, final, tap4, tap11, kept, norm, MingConditioningEncoder.DirectVlmRmsEps, weight, bias);
         float[] batchedHost = batched.AsReadOnlySpan<float>().ToArray();
         int cut = (int)batched.Shape[1];
         Assert.Equal(12, cut);
 
         for (int b = 0; b < 2; b++)
         {
-            using Tensor alone = MingDirectVlm.Stream(backend, [final[b]], [tap4[b]], [tap11[b]], [kept[b]], norm, 1e-6f, weight, bias);
+            using Tensor alone = MingDirectVlm.Stream(backend, [final[b]], [tap4[b]], [tap11[b]], [kept[b]], norm, MingConditioningEncoder.DirectVlmRmsEps, weight, bias);
             float[] aloneHost = alone.AsReadOnlySpan<float>().ToArray();
             Assert.Equal(lengths[b], (int)alone.Shape[1]);
             for (int r = 0; r < lengths[b]; r++)
@@ -230,7 +232,7 @@ public sealed class MingConditioningTests
 
         using CpuBackend backend = new();
         using Tensor output = MingDirectVlm.Stream(backend, final, tap4, tap11, kept,
-            directW["proj_directvlm.0.weight"], 1e-6f, directW["proj_directvlm.1.weight"], directW["proj_directvlm.1.bias"]);
+            directW["proj_directvlm.0.weight"], MingConditioningEncoder.DirectVlmRmsEps, directW["proj_directvlm.1.weight"], directW["proj_directvlm.1.bias"]);
         float[] o = output.AsReadOnlySpan<float>().ToArray();
         for (int r = 12; r < 32; r++)
             for (int k = 0; k < 64; k++)
@@ -245,44 +247,27 @@ public sealed class MingConditioningTests
         Assert.StartsWith("<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|><role>HUMAN</role>a red apple<|role_end|>", text, StringComparison.Ordinal);
         Assert.EndsWith("<role>ASSISTANT</role>", text, StringComparison.Ordinal);
 
-        int[] ids = MingPrompt.WithQueryBlock([10, 11, 12]);
+        int[] ids = MingPrompt.WithQueryBlock([10, 11, 12], MingTokens.Real);
         Assert.Equal(3 + 258, ids.Length);
-        Assert.Equal(3, MingPrompt.RealLength(ids));
-        Assert.Equal(MingPrompt.ImageStartToken, ids[3]);
-        Assert.All(ids[4..260], static id => Assert.Equal(MingPrompt.ImagePatchToken, id));
-        Assert.Equal(MingPrompt.ImageEndToken, ids[260]);
+        Assert.Equal(3, MingPrompt.RealLength(ids, MingTokens.Real));
+        Assert.Equal(MingTokens.Real.ImageStart, ids[3]);
+        Assert.All(ids[4..260], static id => Assert.Equal(MingTokens.Real.ImagePatch, id));
+        Assert.Equal(MingTokens.Real.ImageEnd, ids[260]);
         Assert.Equal(MingDirectVlm.LabelBlock, MingDirectVlm.Labels(3, 261)[3]);
         Assert.Equal(MingDirectVlm.LabelIgnored, MingDirectVlm.Labels(3, 261)[0]);
-    }
-
-    /// <summary>Reads one entry of a safetensors header and its raw bytes (the file's own format), for the embedded tokenizer.</summary>
-    private static byte[] ReadRawTensor(string path, string name)
-    {
-        using FileStream fs = File.OpenRead(path);
-        byte[] lenBuf = new byte[8];
-        fs.ReadExactly(lenBuf);
-        long headerLength = BitConverter.ToInt64(lenBuf);
-        byte[] header = new byte[headerLength];
-        fs.ReadExactly(header);
-        using JsonDocument doc = JsonDocument.Parse(header);
-        JsonElement entry = doc.RootElement.GetProperty(name);
-        long start = entry.GetProperty("data_offsets")[0].GetInt64(), end = entry.GetProperty("data_offsets")[1].GetInt64();
-        fs.Position = 8 + headerLength + start;
-        byte[] data = new byte[end - start];
-        fs.ReadExactly(data);
-        return data;
     }
 
     [RequiresFileFact(ComfyDir, ComfyTextEncoder)]
     public void RealTokenizerEncodesTheTemplateAsSpecified()
     {
-        byte[] json = ReadRawTensor(Path.Combine(ComfyDir, ComfyTextEncoder), "tokenizer_json");
+        using SafeTensorFile file = SafeTensorFile.Open(Path.Combine(ComfyDir, ComfyTextEncoder));
+        byte[] json = file.ReadBytes("tokenizer_json");
         ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(new MemoryStream(json));
         int[] real = tokenizer.Encode(MingPrompt.Render("a red apple on a white table"), addSpecial: true);
         Assert.Equal(33, real.Length);
         Assert.Equal(157151, real[0]);
         int[] full = MingPrompt.Build(tokenizer, "a red apple on a white table");
         Assert.Equal(33 + 258, full.Length);
-        Assert.Equal(33, MingPrompt.RealLength(full));
+        Assert.Equal(33, MingPrompt.RealLength(full, MingTokens.Real));
     }
 }
