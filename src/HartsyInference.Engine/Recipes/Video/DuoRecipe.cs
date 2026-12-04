@@ -161,7 +161,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             }
             if (assets.Merged)
             {
-                Logs.Info($"[DuoRecipe] Reading the merged repack in '{Path.GetDirectoryName(assets.BackboneShards[0])}'; no load-time merge.");
+                Logs.Info($"[DuoRecipe] Reading the {(assets.Quantized ? "int8 quantized" : "merged")} repack in "
+                    + $"'{Path.GetDirectoryName(assets.BackboneShards[0])}'; no load-time merge.");
             }
             else
             {
@@ -169,6 +170,10 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 // Merged before LoadWeights, since device caches are keyed on the tensor a layer captured.
                 DuoMergeOptions options = new() { Heads = config.NumAttentionHeads, HeadDim = config.AttentionHeadDim };
                 loaders.AddRange(DuoRepacker.MergeInto(weights, lora, options, line => Logs.Info($"[DuoRecipe] {line}")));
+            }
+            if (assets.Quantized)
+            {
+                PrepareQuantized(context, weights, loaders);
             }
             transformer.LoadWeights(weights);
 
@@ -259,6 +264,34 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 
     private static bool IsBlockAdalnProj(string key) =>
         key.StartsWith("blocks.", StringComparison.Ordinal) && key.Contains(".adaln_proj.", StringComparison.Ordinal);
+
+    /// <summary>Checks that every block linear of a quantized repack loaded as int8 with its scale folded on, then widens on the host what the
+    /// backend cannot hold packed (CUDA keeps the int8 rows; a backend without an int8 path gets BF16). The widened copies join
+    /// <paramref name="loaders"/>.</summary>
+    /// <exception cref="InvalidDataException">A block linear is not an int8 weight with a row scale.</exception>
+    private static void PrepareQuantized(RecipeContext context, Dictionary<string, Tensor> weights, List<IDisposable> loaders)
+    {
+        int int8 = 0;
+        foreach ((string key, Tensor weight) in weights)
+        {
+            if (!DuoQuantizer.IsQuantizedLinear(key, out _))
+            {
+                continue;
+            }
+            if (weight.DType != DType.I8 || weight.QuantInfo?.RowScale is null)
+            {
+                throw new InvalidDataException(
+                    $"'{key}' of the quantized repack loaded as {weight.DType} without an int8 row scale; the folder is not a DuoRepack quantize output.");
+            }
+            int8++;
+        }
+        // BF16, the backbone's own dtype, rather than the policy's F16 default, so a widened weight adds no rounding beyond the int8 step.
+        QuantizedWeightPolicy.PreparedWeights prepared = QuantizedWeightPolicy.PrepareForBackend(weights, context.Backend, DType.BF16);
+        loaders.Add(prepared);
+        RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe", onlyWithoutNativeFp8Gemm: true);
+        Logs.Info($"[DuoRecipe] Quantized repack: {int8} int8 block linears, {prepared.WidenedCount} widened to BF16 on the host for "
+            + $"{context.Backend.Capabilities.Name}.");
+    }
 
     private DuoLoraSource OpenLora(string directory)
     {

@@ -9,8 +9,8 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// <c>realization/backbone</c> (the MiniMax-H3 Ref2VA shards), <c>codec/video_vae/model.safetensors</c> and
 /// <c>codec/audio_vae/diffusion_pytorch_model.safetensors</c>. The distilled release ships the LoRA alone, so the causal release's
 /// backbone and codec go beside it. A request's VAE overrides replace the codec files.
-/// Two optional folders this engine adds: <c>realization/merged</c>, a <c>DuoRepack merge</c> of this release's LoRA, read in place of the
-/// backbone and the load-time merge (<see cref="Merged"/>); and <c>realization/adaln_tables/duo_adaln_tables.safetensors</c>, a
+/// Two optional folders this engine adds: <c>realization/merged</c>, a <c>DuoRepack merge</c> of this release's LoRA or its int8
+/// <c>DuoRepack quantize</c>, read in place of the backbone and the load-time merge (<see cref="Merged"/>); and <c>realization/adaln_tables/duo_adaln_tables.safetensors</c>, a
 /// <c>DuoRepack tables</c> output read in place of computing the AdaLN tables at load.</summary>
 internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> BackboneShards, string VideoVae, string AudioVae)
 {
@@ -23,6 +23,9 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
     /// <summary>True when <see cref="BackboneShards"/> are a <c>DuoRepack merge</c> of this release's LoRA: qkv already in block order and the
     /// LoRA already merged, so the recipe merges nothing.</summary>
     public bool Merged { get; init; }
+
+    /// <summary>True when the merged repack is a <c>DuoRepack quantize</c> output: the block linears are int8 ConvRot.</summary>
+    public bool Quantized { get; init; }
 
     /// <summary>For a merged release, the heads and head dim the merge reordered qkv with; the recipe checks them against the model.</summary>
     public (int Heads, int HeadDim)? MergedGeometry { get; init; }
@@ -60,7 +63,8 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
             MergedRelease release = ReadMerged(merged, dcp, distilled ? DuoRecipe.DistilledFamilyPrefix : DuoRecipe.CausalFamilyPrefix);
             return new DuoAssets(dcp, release.Shards, videoVae, audioVae)
             {
-                Merged = true, MergedGeometry = (release.Heads, release.HeadDim), BackboneIdentity = release.BackboneIdentity, AdalnTables = tableFile,
+                Merged = true, Quantized = release.Quantized, MergedGeometry = (release.Heads, release.HeadDim), BackboneIdentity = release.BackboneIdentity,
+                AdalnTables = tableFile,
             };
         }
         string backbone = Path.Combine(realization, "backbone");
@@ -68,7 +72,7 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
         return new DuoAssets(dcp, shards, videoVae, audioVae) { BackboneIdentity = DuoRepackManifest.BackboneIdentity(backbone), AdalnTables = tableFile };
     }
 
-    private sealed record MergedRelease(IReadOnlyList<string> Shards, int Heads, int HeadDim, string BackboneIdentity);
+    private sealed record MergedRelease(IReadOnlyList<string> Shards, int Heads, int HeadDim, string BackboneIdentity, bool Quantized);
 
     /// <summary>A <c>DuoRepack merge</c> output, accepted only when its manifest records the merge of this release's own LoRA data (the 1.0 and 1.2
     /// causal releases differ in that file alone) under <paramref name="family"/>, with alpha equal to the rank and per-head qkv input (what the
@@ -83,9 +87,19 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
                 $"'{folder}' has no {DuoRepackManifest.FileName}; a merged release folder must be the output of 'DuoRepack merge'.");
         }
         DuoRepackManifest.Contents manifest = DuoRepackManifest.Read(folder);
-        if (manifest.Notes.GetValueOrDefault(DuoRepackManifest.ToolNote) != "DuoRepack merge")
+        string? tool = manifest.Notes.GetValueOrDefault(DuoRepackManifest.ToolNote);
+        bool quantized = tool == DuoRepackManifest.QuantizeTool;
+        if (tool != DuoRepackManifest.MergeTool && !quantized)
         {
-            throw new NotSupportedException($"'{folder}' was written by '{manifest.Notes.GetValueOrDefault(DuoRepackManifest.ToolNote)}', not 'DuoRepack merge'.");
+            throw new NotSupportedException(
+                $"'{folder}' was written by '{tool}', not '{DuoRepackManifest.MergeTool}' or '{DuoRepackManifest.QuantizeTool}'.");
+        }
+        if (quantized && (manifest.Notes.GetValueOrDefault(DuoRepackManifest.QuantNote) != DuoQuantizer.QuantFormat
+            || manifest.Notes.GetValueOrDefault(DuoRepackManifest.DropAdalnNote) != "true"))
+        {
+            throw new NotSupportedException(
+                $"'{folder}' is a quantized repack of format '{manifest.Notes.GetValueOrDefault(DuoRepackManifest.QuantNote)}' with drop_adaln "
+                + $"'{manifest.Notes.GetValueOrDefault(DuoRepackManifest.DropAdalnNote)}'; this recipe reads {DuoQuantizer.QuantFormat} of a --drop-adaln merge.");
         }
         string? recorded = manifest.Sources.GetValueOrDefault(DuoRepackManifest.LoraSha256Source);
         if (recorded is null)
@@ -129,7 +143,7 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
         {
             throw new NotSupportedException($"'{stray}' is not a file of the merge in '{folder}'; the folder was changed after the merge.");
         }
-        return new MergedRelease(shards, heads, headDim, backbone);
+        return new MergedRelease(shards, heads, headDim, backbone, quantized);
     }
 
     /// <summary>Where the backbone of the release at <paramref name="checkpointPath"/> belongs: the release folder, its LoRA folder or a

@@ -22,6 +22,15 @@ public static class DuoRepackManifest
     public const string FamilyNote = "family", AlphaNote = "alpha", InputQkvNote = "input_qkv", HeadsNote = "heads", HeadDimNote = "head_dim",
         DropAdalnNote = "drop_adaln";
 
+    /// <summary>The <see cref="ToolNote"/> values of a BF16 merge and of its int8 quantization.</summary>
+    public const string MergeTool = "DuoRepack merge", QuantizeTool = "DuoRepack quantize";
+
+    /// <summary>The <c>notes</c> keys of a quantized repack: its weight format, ConvRot group and the block linears that keep a dense product.</summary>
+    public const string QuantNote = "quant", ConvRotGroupNote = "convrot_group", FullPrecisionNote = "full_precision";
+
+    /// <summary>The <c>sources</c> keys of a quantized repack: the merge it read and the sha256 of that merge's manifest.</summary>
+    public const string MergedSource = "merged", MergedManifestSource = "merged_manifest_sha256";
+
     /// <summary>What a manifest records: notes, sources and the written files.</summary>
     public sealed record Contents(IReadOnlyDictionary<string, string> Notes, IReadOnlyDictionary<string, string> Sources, IReadOnlyList<DuoRepackFile> Files);
 
@@ -61,7 +70,7 @@ public static class DuoRepackManifest
         ArgumentNullException.ThrowIfNull(notes);
         Dictionary<string, string> allNotes = new(notes, StringComparer.Ordinal)
         {
-            [ToolNote] = "DuoRepack merge",
+            [ToolNote] = MergeTool,
             [FamilyNote] = lora.FamilyPrefix ?? "",
             [AlphaNote] = options.Alpha?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "",
             [InputQkvNote] = options.InputQkv.ToString(),
@@ -74,6 +83,31 @@ public static class DuoRepackManifest
             ["backbone"] = backboneDir, ["lora"] = loraPath, [LoraSha256Source] = LoraDataSha256(loraPath),
             [BackboneIdentitySource] = BackboneIdentity(backboneDir),
         }, allNotes);
+    }
+
+    /// <summary>Writes the manifest of a <see cref="DuoQuantizer.QuantizeMerged"/> output: the files, the merge's sources (LoRA data and backbone
+    /// identity) and merge settings carried over unchanged, the merge folder with its manifest's sha256, and the quantization settings.</summary>
+    public static IReadOnlyList<DuoRepackFile> WriteQuantized(string outputDir, IEnumerable<string> written, string mergedDir,
+        DuoQuantizeOptions options, IReadOnlyDictionary<string, string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(notes);
+        Contents merge = Read(mergedDir);
+        Dictionary<string, string> allNotes = new(notes, StringComparer.Ordinal);
+        foreach (string key in new[] { FamilyNote, AlphaNote, InputQkvNote, HeadsNote, HeadDimNote, DropAdalnNote })
+        {
+            allNotes[key] = merge.Notes.TryGetValue(key, out string? value) ? value
+                : throw new InvalidDataException($"'{mergedDir}' does not record '{key}'; merge again with this DuoRepack.");
+        }
+        allNotes[ToolNote] = QuantizeTool;
+        allNotes[QuantNote] = DuoQuantizer.QuantFormat;
+        allNotes[ConvRotGroupNote] = options.GroupSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        allNotes[FullPrecisionNote] = string.Join(',', options.FullPrecision.Order(StringComparer.Ordinal));
+        Dictionary<string, string> sources = new(merge.Sources, StringComparer.Ordinal)
+        {
+            [MergedSource] = mergedDir, [MergedManifestSource] = HashFile(Path.Combine(mergedDir, FileName)),
+        };
+        return Write(outputDir, written, sources, allNotes);
     }
 
     /// <summary>Reads the manifest in <paramref name="folder"/>.</summary>

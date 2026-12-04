@@ -17,6 +17,13 @@ USAGE
       as [Q; K; V] blocks, the order the engine reads. --drop-adaln leaves out the 50 per-block adaln_proj layers (26 GB) for use
       with the tables below. Needs disk for a full copy of the backbone (about 40 GB with --drop-adaln). The Duo recipe reads
       the output in place of the load-time merge when it is <release>/realization/merged, merged from that release's dcp.
+  DuoRepack quantize --merged <dir> --out <dir> [--group 256] [--full-precision none|<layer,...>]
+      Quantizes a 'merge --drop-adaln' output to int8 ConvRot (the published MiniMax-H3 int8 layout): the four linears of the
+      50 blocks (attn.qkv_proj, attn.out_proj, mlp.fc1, mlp.fc2, about 19.3B weights) become I8 rows with a per-row scale;
+      everything else is copied as stored. About 21 GB. On CUDA the int8 GEMM also quantizes activations per token.
+      --full-precision names block linears (for example mlp.fc2) stored unrotated whose product stays dense: dequantized on
+      the device, activations not quantized (default none, as in the published H3 int8 build). The output records the
+      merge's LoRA hash and settings; the Duo recipe reads it as realization/merged like a BF16 merge, with the tables below.
   DuoRepack tables --backbone <dir> --out <dir> (--stage distill|causal | --times 0,0.0625,...) [--precision bf16|f32]
       The exact AdaLN tables of a fixed time list as <dir>/duo_adaln_tables.safetensors. distill is 5 times, causal 51.
       The Duo recipe reads <release>/realization/adaln_tables/duo_adaln_tables.safetensors when present, else computes the
@@ -91,6 +98,19 @@ try
             IReadOnlyList<string> written = DuoRepacker.MergeBackbone(backbone, lora, outDir, merge, Console.WriteLine);
             // The recipe accepts this folder only for the release whose LoRA data and merge settings it records.
             DuoRepackManifest.WriteMerge(outDir, written, backbone, loraPath, lora, merge, notes);
+            break;
+        }
+        case "quantize":
+        {
+            string merged = Path.GetFullPath(Require("--merged"));
+            string fullPrecision = options.GetValueOrDefault("--full-precision", "none");
+            DuoQuantizeOptions quantize = new()
+            {
+                GroupSize = int.Parse(options.GetValueOrDefault("--group", "256"), CultureInfo.InvariantCulture),
+                FullPrecision = fullPrecision == "none" ? [] : fullPrecision.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            };
+            IReadOnlyList<string> written = DuoQuantizer.QuantizeMerged(merged, outDir, quantize, Console.WriteLine);
+            DuoRepackManifest.WriteQuantized(outDir, written, merged, quantize, notes);
             break;
         }
         case "tables":
