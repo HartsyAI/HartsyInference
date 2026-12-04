@@ -176,6 +176,42 @@ public sealed class MingConditioningTests
     }
 
     [Fact]
+    public void BatchedPromptsMatchEachPromptAloneOnItsOwnRowsAndReportTheirLengths()
+    {
+        Dictionary<string, Tensor> directW = Load("directvlm.safetensors");
+        Tensor norm = directW["proj_directvlm.0.weight"], weight = directW["proj_directvlm.1.weight"], bias = directW["proj_directvlm.1.bias"];
+        const int hidden = 64, rows = 40;
+        Random rng = new(11);
+        float[] Rand(int n) => Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        bool[] Keep(int total, int n) => Enumerable.Range(0, total).Select(r => r < n).ToArray();
+
+        // Two prompts with different own lengths: 12 and 7. The batch cut is 12; prompt B's rows 7..11 are batch padding.
+        float[][] final = [Rand(rows * hidden), Rand(rows * hidden)];
+        float[][] tap4 = [Rand(rows * hidden), Rand(rows * hidden)];
+        float[][] tap11 = [Rand(rows * hidden), Rand(rows * hidden)];
+        bool[][] kept = [Keep(rows, 12), Keep(rows, 7)];
+        int[] lengths = kept.Select(static k => MingDirectVlm.CutLength([k])).ToArray();
+        Assert.Equal(new[] { 12, 7 }, lengths);
+
+        using CpuBackend backend = new();
+        using Tensor batched = MingDirectVlm.Stream(backend, final, tap4, tap11, kept, norm, 1e-6f, weight, bias);
+        float[] batchedHost = batched.AsReadOnlySpan<float>().ToArray();
+        int cut = (int)batched.Shape[1];
+        Assert.Equal(12, cut);
+
+        for (int b = 0; b < 2; b++)
+        {
+            using Tensor alone = MingDirectVlm.Stream(backend, [final[b]], [tap4[b]], [tap11[b]], [kept[b]], norm, 1e-6f, weight, bias);
+            float[] aloneHost = alone.AsReadOnlySpan<float>().ToArray();
+            Assert.Equal(lengths[b], (int)alone.Shape[1]);
+            for (int r = 0; r < lengths[b]; r++)
+                for (int k = 0; k < 64; k++)
+                    Assert.True(Math.Abs(batchedHost[(b * cut + r) * 64 + k] - aloneHost[r * 64 + k]) <= 1e-5f,
+                        $"prompt {b}, row {r}, column {k}: the batched row differs from the prompt encoded alone");
+        }
+    }
+
+    [Fact]
     public void ZeroedRowsProjectToTheBiasAtCutLengthsOnAndOffAMultipleOf32()
     {
         Dictionary<string, Tensor> directW = Load("directvlm.safetensors");

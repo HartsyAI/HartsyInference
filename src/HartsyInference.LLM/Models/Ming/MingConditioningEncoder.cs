@@ -17,8 +17,8 @@ public sealed record MingConditioningWeights(
 
 /// <summary>The two conditioning streams of a batch: the connector stream <c>[B, 256, 2560]</c>, and the directvlm stream <c>[B, L, 3840]</c>, where
 /// <c>L</c> is the longest prompt's cut length and shorter prompts are padded with zero-input rows (their projected value is the bias).
-/// <see cref="DirectVlmRows"/> is each prompt's own cut length. The caller owns both tensors.</summary>
-public sealed record MingConditioningStreams(Tensor Connector, Tensor DirectVlm, int[] DirectVlmRows);
+/// <see cref="DirectVlmLengths"/> is each prompt's own cut length (its last kept row plus one); the rows past it are batch padding. The caller owns both tensors.</summary>
+public sealed record MingConditioningStreams(Tensor Connector, Tensor DirectVlm, int[] DirectVlmLengths);
 
 /// <summary>Encodes Ming-Image prompts into their two conditioning streams (upstream <c>modeling_bailingmm2.py:661-740</c>, commit
 /// <c>041945f5c36d20cbf0fc6debc0a810a747e19644</c>). Each prompt runs alone through the causal text decoder, so no padding reaches the
@@ -101,7 +101,8 @@ public sealed class MingConditioningEncoder : IDisposable
             kept[b] = MingDirectVlm.KeptRows(labels, attention);
         }
         Tensor directvlm = MingDirectVlm.Stream(backend, final, tap4, tap11, kept, _w.DirectNorm, _w.TextConfig.RmsNormEps, _w.DirectWeight, _w.DirectBias);
-        return new MingConditioningStreams(connectorStream, directvlm, [.. real]);
+        int[] lengths = kept.Select(static k => MingDirectVlm.CutLength([k])).ToArray();
+        return new MingConditioningStreams(connectorStream, directvlm, lengths);
     }
 
     /// <summary>Every tensor the encoder holds: the text decoder's and the connector's weights and the projections, for the pipeline to free.</summary>
