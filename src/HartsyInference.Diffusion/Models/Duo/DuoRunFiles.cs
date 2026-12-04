@@ -113,6 +113,26 @@ public static class DuoRunFiles
         return new DuoRunShape(shared, body) { ReferenceImage = image, ReferenceLatent = !string.IsNullOrEmpty(manifest.ReferenceVideo) };
     }
 
+    /// <summary>Whether the manifest in <paramref name="directory"/> names a reference (<c>referenceVideo</c> or <c>referenceImage</c>); null when
+    /// the folder holds no manifest that reads, which the full read reports.</summary>
+    internal static bool? NamesReference(string directory)
+    {
+        string path = Path.Combine(directory, "manifest.json");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            DuoRunManifest manifest = ReadManifest(path);
+            return !string.IsNullOrEmpty(manifest.ReferenceVideo) || !string.IsNullOrEmpty(manifest.ReferenceImage);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>A folder gives the reference as encoded rows or as a portrait, not both.</summary>
     private static void RequireOneReference(DuoRunManifest manifest, string manifestPath)
     {

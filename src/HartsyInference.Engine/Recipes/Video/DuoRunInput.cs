@@ -111,7 +111,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or InvalidDataException)
         {
-            throw new InvalidDataException($"referenceImage: '{Path.GetFileName(path)}' is not a PNG or baseline JPEG the engine decodes. {ex.Message}", ex);
+            throw new InvalidDataException($"referenceImage: '{Path.GetFileName(path)}' is not an image this engine can decode (8-bit RGB or RGBA PNG, or baseline JPEG). {ex.Message}", ex);
         }
     }
 
@@ -252,6 +252,12 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         if (request.ReferenceImages is { Count: > 1 })
         {
             return $"Duo takes one reference image, the assistant's portrait; got {request.ReferenceImages.Count}.";
+        }
+        // A relative folder is resolved later (under the models root over HTTP), so only an absolute one is read here.
+        if (request.ReferenceImages is { Count: 1 } && Option(request, DuoRecipePipeline.RunFolderKey) is { } folder && Path.IsPathRooted(folder)
+            && DuoRunFiles.NamesReference(folder) == true)
+        {
+            return "Duo takes one reference; the run folder already names referenceVideo or referenceImage, so leave the request's reference image out.";
         }
         if (settings.Width <= 0 || settings.Height <= 0 || settings.Width % SizeMultiple != 0 || settings.Height % SizeMultiple != 0)
         {

@@ -102,11 +102,12 @@ def tiny(args):
 
     os.makedirs(args.out, exist_ok=True)
     tensors = {}
-    # Wide source (crops top and bottom, fractional box) and tall source (crops the sides).
-    for tag, (w, h, seed) in {"wide": (257, 98, 1), "tall": (101, 113, 2)}.items():
+    # Wide source (crops top and bottom, fractional box), tall source (crops the sides), and a towering source that Pillow resizes
+    # vertical pass first (its height shrinks by more than twice what its width does), fitted to its own 96x128 output.
+    for tag, (w, h, seed) in {"wide": (257, 98, 1), "tall": (101, 113, 2), "towering": (150, 500, 3)}.items():
         path = os.path.join(args.out, f"duo_l3_portrait_{tag}.png")
         Image.fromarray(portrait(w, h, seed)).save(path)
-        fitted = read_image(path, TINY_HEIGHT, TINY_WIDTH)
+        fitted = read_image(path, *((128, 96) if tag == "towering" else (TINY_HEIGHT, TINY_WIDTH)))
         tensors[f"{tag}.fitted"] = torch.from_numpy(np.ascontiguousarray(fitted))
         if tag == "wide":
             f32, bf16, rows = encode(args.src, model, fitted)

@@ -31,16 +31,17 @@ public sealed class DuoReferenceEncodeParityTests(ITestOutputHelper output)
     }
 
     /// <summary><c>ImageOps.fit(..., LANCZOS)</c> crops with a fractional box and resamples in PIL's fixed point; the bytes must be equal for a
-    /// source wider than the output (crop top and bottom) and one taller (crop the sides).</summary>
+    /// source wider than the output (crop top and bottom), one taller (crop the sides), and one Pillow resizes vertical pass first.</summary>
     [Theory]
-    [InlineData("wide")]
-    [InlineData("tall")]
-    public void FitMatchesPilByteForByte(string tag)
+    [InlineData("wide", Width, Height)]
+    [InlineData("tall", Width, Height)]
+    [InlineData("towering", 96, 128)]
+    public void FitMatchesPilByteForByte(string tag, int width, int height)
     {
         using SafeTensorsLoader io = Open("duo_l3_reference_io.safetensors");
         ImageData image = ImageDataCodec.DecodeUpright(File.ReadAllBytes(Path.Combine(Folder, $"duo_l3_portrait_{tag}.png")));
 
-        byte[] fitted = DuoReferenceImage.Fit(image.Rgb, image.Width, image.Height, Width, Height);
+        byte[] fitted = DuoReferenceImage.Fit(image.Rgb, image.Width, image.Height, width, height);
 
         using Tensor expected = io.GetTensor($"{tag}.fitted");
         Assert.Equal(DType.U8, expected.DType);

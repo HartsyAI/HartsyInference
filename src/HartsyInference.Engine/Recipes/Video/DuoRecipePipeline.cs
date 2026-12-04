@@ -77,7 +77,7 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
 
         try
         {
-            // Encoded first, while nothing else is resident, and its weights freed before the DiT and the history take the device.
+            // Encoded before this run's preloads and the history allocation, and its weights freed straight after; a DiT kept from an earlier run may still be resident.
             DuoRun run = input.Portrait is { } portrait
                 ? input.Run with { ReferenceVideo = EncodeReference(portrait, settings, input.Sample.Reference.VideoRows) }
                 : input.Run;

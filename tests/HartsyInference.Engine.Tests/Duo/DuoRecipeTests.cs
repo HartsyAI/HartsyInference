@@ -554,6 +554,8 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
         ArgumentException twice = Assert.Throws<ArgumentException>(
             () => pipeline.Generate(request with { ReferenceImages = [image] }, settings, null, default));
         Assert.Contains("one reference", twice.Message, StringComparison.Ordinal);
+        // Both refusals are blocking plan issues, before any weights load.
+        Assert.False((await Plan(request with { ReferenceImages = [image] })).IsValid);
         Assert.False((await Plan(request with { ReferenceImages = [image, image] })).IsValid);
 
         File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"",
