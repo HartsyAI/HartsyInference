@@ -1,6 +1,6 @@
 # Duo v1 weights: pins, formats, layout traps, licence
 
-inclusionAI Duo v1 is MiniMax-H3's Ref2VA video+audio DiT plus a rank-128 LoRA. This page keeps the weight-side facts the code cannot recover; the code is `ModelAssets/Dcp` and `ModelAssets/Duo`. Source snapshot 2026-11-23, upstream code `inclusionAI/Duo` @ `068e357ede2bdea233b408645301e522f560da73`.
+inclusionAI Duo v1 is MiniMax-H3's Ref2VA video+audio DiT plus a rank-128 LoRA. This page keeps the weight-side facts the code cannot recover; the code is `ModelAssets/Dcp` and `ModelAssets/Duo`. Source snapshot 2026-11-23, re-read 2026-12-04 with no change to a pin; upstream code `inclusionAI/Duo` @ `068e357ede2bdea233b408645301e522f560da73`.
 
 ## Pins and Duo-specific files
 
@@ -13,6 +13,10 @@ Each repo ships the same backbone, Intent base, codecs and ASR; only the realiza
 | `inclusionAI/Duo-1.2-causal-base` @ `d65767bc` | `05332963e83056c3b3352329fdd55e84fb46881170f7889ddebf7ce7eede88a7` | same as 1.0 causal |
 
 Stage defaults: causal `grid(51, shift 1.0)`, distill `grid(5, shift 5.0)`.
+
+**Re-pin, 2026-12-04: unchanged since 2026-11-23.** Upstream `main` is still `068e357` (HEAD of `main`, GitHub API). The four repos' HF revisions, file counts, total sizes, and the `__0_0.distcp` and `.metadata` LFS sha256 values in the table all read the same from the API (`?blobs=true`). The search for `inclusionAI` models matching "Duo" finds only these four repos: there is no 1.2 distill and no v2.0. The upstream README still says both are coming. A maintainer reply on upstream issue #4 (2026-12-01) says v1.2 is planned for December and that it addresses the leftward drift and error accumulation reported in issue #3 (open). Issue #4 (open) asks about fine-tuning and gets no answer on training code. Re-read this page when a 1.2 distill or a `v1.2` tag appears, since the 1.2 LoRA (`d65767bc`) is a different file from the 1.0 LoRA.
+
+Not a parity target but moved: the serving branch `inference/vllm-omni-duo` went from `34a4648` to `543e548` (2026-12-01 to 2026-12-03). Its `e6cd5ed` makes Realization KV resets keep visual anchors, extends absolute Intent positions while keeping the sliding window, and applies a 1.1 repetition factor to recent assistant speech by default. `main`, which the recipe follows, has none of this.
 
 ## Distributed checkpoint format
 
