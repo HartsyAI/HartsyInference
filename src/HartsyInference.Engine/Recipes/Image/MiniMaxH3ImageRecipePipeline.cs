@@ -98,6 +98,7 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
             {
                 (Tensor stackedWeight, Tensor stackedBias) = StackedHead();
                 // x is passed by ref so this frame always holds the live latent, even if a later step is cancelled.
+                if (H3Profile.Enabled) H3Profile.Begin(_vaeBackend);
                 RunSteps(ref x, sigmas, (current, sigma, sigmaNext) => DenoiseStep(current, layout, encoded, cos, sin,
                     stackedWeight, stackedBias, sigma, sigmaNext), progress, cancel);
                 // TODO(gpu): live latent previews (LatentArchitecture.MiniMaxH3) are not wired yet; progress ticks are.
@@ -271,6 +272,11 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
         // The 2D decoder returns [1, 3, 1, H, W]; the RGB converter takes [1, 3, H, W].
         using Tensor image = frame.Reshape(new TensorShape(1, 3, height, width));
         byte[] rgb = ImagePostProcessor.TensorToRgbBytes(image);
+        if (H3Profile.Enabled)
+        {
+            string? profile = H3Profile.End(_vaeBackend);
+            if (profile is not null) Logs.Info(profile);
+        }
 
         return new ImageResult
         {
