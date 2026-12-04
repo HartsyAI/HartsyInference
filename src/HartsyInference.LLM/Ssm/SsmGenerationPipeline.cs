@@ -54,6 +54,7 @@ public sealed class SsmGenerationPipeline
     {
         (_, _, HartsyInference.Core.Tensors.Tensor embed) = model.EnsureGraphDecodeResident(_backend, capacity);
         if (_backend.FreeMemoryBytes() <= 0 || _backend.IsWeightResident(embed)) return true;
+        model.ReleaseGraphDecodeTables();   // a host copy that nothing will read (1.9 GB for a quantized Loop table) goes now
         HartsyInference.Core.Logging.Logs.Warning("[SsmGraph] The device did not keep the graph-decode embedding table resident (not enough free memory); decoding without graph capture, which is faster here than uploading it every step.");
         return false;
     }

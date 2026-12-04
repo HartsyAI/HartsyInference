@@ -904,9 +904,20 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private Tensor BuildGraphEmbedF16()
     {
         Tensor table = W("token_embd.weight");
+        // The device gather reads F32, F16 and BF16 tables as they are (a Hugging Face load keeps its BF16 table: no copy, and no overflow from narrowing it); only a quantized table is widened.
+        if (table.DType == DType.F32 || table.DType == DType.F16 || table.DType == DType.BF16) return table;
         Tensor f16 = table.DType.IsQuantized ? GgufDequantizer.Dequantize(table, DType.F16) : table.CastTo(DType.F16);
         _ownedTensors.Add(f16);
         return f16;
+    }
+
+    /// <inheritdoc/>
+    public void ReleaseGraphDecodeTables()
+    {
+        Tensor? copy = _graphEmbedF16;
+        _graphEmbedF16 = null;
+        if (copy is null || !_ownedTensors.Remove(copy)) return;
+        copy.Dispose();
     }
 
     /// <summary>Uploads the F32 embed table and builds device rope tables for graph decode.</summary>

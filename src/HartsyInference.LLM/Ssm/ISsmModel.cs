@@ -16,6 +16,9 @@ public interface ISsmGraphDecodable
 
     /// <summary>Whether the fully-device graph-capture decode path is currently usable; default true, but a model returns false when a configuration can't be captured (e.g. Qwen3.5-MoE's host-side top-k expert routing) so the pipeline falls back to eager decode.</summary>
     bool GraphDecodeReady => true;
+
+    /// <summary>Drops what <see cref="EnsureGraphDecodeResident"/> built when the device would not keep it, so a pipeline that decodes eagerly instead holds no copy of it.</summary>
+    void ReleaseGraphDecodeTables() { }
 }
 
 /// <summary>Common shape of the recurrent (non-transformer) decoder models — <see cref="MambaModel"/>, <see cref="Mamba2Model"/>, <see cref="RwkvModel"/>, <see cref="Rwkv7Model"/> — so <see cref="SsmLanguageModel"/> and <see cref="SsmGenerationPipeline"/> can drive any of them uniformly.</summary>

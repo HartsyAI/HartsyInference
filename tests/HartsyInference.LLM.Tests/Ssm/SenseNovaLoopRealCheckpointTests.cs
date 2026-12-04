@@ -156,10 +156,6 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
         RunAndCompare(model, cuda, bf16, f32, bound, file, stepDecode: true);
     }
 
-    /// <summary>The release's own BF16 shards (<c>SENSENOVA_LOOP_HF_DIR</c>, a folder holding <c>config.json</c> and the safetensors) through
-    /// <see cref="Qwen35Model.FromHuggingFace"/> on the CUDA backend: the HF route on the real checkpoint, which no tiny file can stand for. The BF16 weights stay
-    /// BF16 (19.3 GB), so this needs a 24 GB card. The bound is provisional: the reference's own BF16 rounding measured KL 6.0e-4 from F32, and the device's TF32
-    /// GEMMs add to it.</summary>
     /// <summary>Graph decode of the real GGUF against its own eager decode, teacher-forced: both prefill the first part of the reference prompt, then take the reference tokens one at a time, and the
     /// greedy token each step predicts is compared (the graph step returns an argmax, so tokens are what can be compared). Also compared with the F32 reference's argmax at those positions.
     /// The bound is provisional (the graph step reads an F16 copy of the embedding table and runs its own kernels): measured on 2026-12-03, see the PR.</summary>
@@ -233,9 +229,13 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
             if (eager[i] == want) eagerRef++;
         }
         output.WriteLine($"graph decode vs eager decode: {agreeEager}/{steps} tokens equal; graph vs the {(f32 is null ? "bf16" : "f32")} reference {agreeRef}/{steps}; eager vs the reference {eagerRef}/{steps}");
-        Assert.True(agreeEager >= steps - 3, $"graph decode agrees with eager decode on {agreeEager} of {steps} steps");
+        Assert.True(agreeEager >= steps - 1, $"graph decode agrees with eager decode on {agreeEager} of {steps} steps");
     }
 
+    /// <summary>The release's own BF16 shards (<c>SENSENOVA_LOOP_HF_DIR</c>, a folder holding <c>config.json</c> and the safetensors) through
+    /// <see cref="Qwen35Model.FromHuggingFace"/> on the CUDA backend: the HF route on the real checkpoint, which no tiny file can stand for. The BF16 weights stay
+    /// BF16 (19.3 GB), so this needs a 24 GB card. The bound is provisional: the reference's own BF16 rounding measured KL 6.0e-4 from F32, and the device's TF32
+    /// GEMMs add to it.</summary>
     [Trait("Category", "GpuIntegration")]
     [Trait("Category", "Integration")]
     [RealWeightsCudaFact("SENSENOVA_LOOP_HF_DIR", ReferenceVariable)]

@@ -85,7 +85,7 @@ public sealed unsafe partial class Qwen35Model
     /// <summary>Derives one router's pre, post and comb coefficients from the streams: the flattened stream normalized by its RMS (epsilon inside the
     /// square root), projected to the mixes, then split and Sinkhorn-normalized (<c>MHCRouter.forward</c>). <c>comb</c> comes back transposed, the layout
     /// <see cref="IBackend.HcPostMix"/> takes, because the checkpoint mixes with <c>matmul(mix, residual)</c>.</summary>
-    private (Tensor Pre, Tensor Post, Tensor Comb) Route(IBackend backend, ref Tensor streams, MhcRouterTensors router, int seq, bool capture)
+    private (Tensor Pre, Tensor Post, Tensor Comb) Route(IBackend backend, ref Tensor streams, MhcRouterTensors router, int seq)
     {
         SenseNovaLoopConfig loop = _loop!;
         HyperConnectionConfig config = loop.HyperConnection(DModel, Eps);
@@ -157,8 +157,7 @@ public sealed unsafe partial class Qwen35Model
         (MhcRouterTensors attnRouter, MhcRouterTensors ffnRouter) = _mhcRouters[physical];
 
         // Attention half: collapse, norm (inside the core), attention, mix and write back.
-        bool capture = graph is not null;
-        (Tensor pre, Tensor post, Tensor comb) = Route(backend, ref streams, attnRouter, seq, capture);
+        (Tensor pre, Tensor post, Tensor comb) = Route(backend, ref streams, attnRouter, seq);
         using (pre) using (post) using (comb)
         {
             using Tensor branchIn = Collapse(backend, streams, pre, seq);
@@ -171,7 +170,7 @@ public sealed unsafe partial class Qwen35Model
         }
 
         // Feed-forward half.
-        (pre, post, comb) = Route(backend, ref streams, ffnRouter, seq, capture);
+        (pre, post, comb) = Route(backend, ref streams, ffnRouter, seq);
         using (pre) using (post) using (comb)
         {
             using Tensor collapsed = Collapse(backend, streams, pre, seq);
