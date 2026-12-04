@@ -34,6 +34,7 @@ public sealed class LongCatDeviceResidencyGpuTests
             long longRun = CountVideoReads(cuda, transformer, config, steps: 6);
 
             // Two forwards and one sums read per guided step, plus one read of slack: four per step.
+            System.Console.WriteLine($"READS video short={shortRun} long={longRun} over3={longRun - shortRun} perStep={(longRun - shortRun) / 3.0}");
             Assert.True(longRun - shortRun <= 3 * 4, $"{longRun - shortRun} reads over three extra steps");
         }
         finally
@@ -58,6 +59,7 @@ public sealed class LongCatDeviceResidencyGpuTests
             long longRun = CountAvatarReads(cuda, transformer, config, steps: 6);
 
             // Three forwards per guided step, plus one read of slack: four per step.
+            System.Console.WriteLine($"READS avatar short={shortRun} long={longRun} over3={longRun - shortRun} perStep={(longRun - shortRun) / 3.0}");
             Assert.True(longRun - shortRun <= 3 * 4, $"{longRun - shortRun} reads over three extra steps");
         }
         finally
