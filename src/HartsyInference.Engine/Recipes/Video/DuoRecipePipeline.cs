@@ -141,10 +141,8 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         }
     }
 
-    /// <summary>Places the codec weights for one round of decodes and takes them off again after it, whatever the VRAM profile says: they take
-    /// 10 GB, re-uploading them costs about a second per 17-frame block, and held through the denoise they ran a 640x832 run out of memory on
-    /// 24 GB. Before they come in, a streamed DiT's weights that CUDA made resident on a second upload are freed and the pool is trimmed, so the
-    /// decode has the memory the plan counted. The MovieRoll decode does the same (#1608).</summary>
+    /// <summary>Places the codec weights for one round of decodes, whatever the VRAM profile says, so the denoise never holds them. A streamed
+    /// DiT's weights that CUDA made resident on a second upload are freed and the pool trimmed first, so the decode has what the plan counted.</summary>
     private IDisposable DecodeScope()
     {
         _backend.Sync();
@@ -153,8 +151,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
             _backend.FreeWeights(_transformer.EnumerateWeights());
         }
         _backend.TrimMemoryPool();
+        long start = Stopwatch.GetTimestamp();
         TryPreload(_codecWeights, "codec");
-        Logs.Info($"[Duo] Device memory at a decode (codec weights placed): {_backend.GetDeviceMemoryUsage().Describe()}.");
+        Logs.Info($"[Duo] Device memory at a decode (codec weights placed in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms): "
+            + $"{_backend.GetDeviceMemoryUsage().Describe()}.");
         return new DecodeEnd(this);
     }
 
@@ -172,11 +172,6 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
             _backend.FreeWeights(_codecs.Weights());
         }
         _backend.TrimMemoryPool();
-    }
-
-    private sealed class DecodeEnd(DuoRecipePipeline owner) : IDisposable
-    {
-        public void Dispose() => owner.EndDecode();
     }
 
     /// <summary>Releases a preloaded model as the VRAM profile says. One that was not preloaded can still have weights on the device, because
@@ -290,5 +285,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
                 _owned[i].Dispose();
             }
         }
+    }
+
+    private sealed class DecodeEnd(DuoRecipePipeline owner) : IDisposable
+    {
+        public void Dispose() => owner.EndDecode();
     }
 }

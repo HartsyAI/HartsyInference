@@ -78,9 +78,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
         Tensor stream = BuildDuoStream(backend, layout, refinerGroups, DuoAttentionMode.Causal, textStates, videoRows, audioRows,
             hidden, layout.TextRows.Length, layout.VideoRows.Length, layout.AudioRows.Length);
-        // The rows a commit keeps, sliced from each block's keys and values as the block finishes; the full keys and values are freed
-        // there, so a commit holds one copy of its rows (it held every block's full rows and then a second, sliced copy, which ran a
-        // 640x832 block out of memory on 24 GB).
+        // Sliced as each block finishes and its full keys and values freed, so a commit holds one copy of the rows it keeps.
         List<DuoGroup> keptGroups = commit ? layout.Groups.Where(g => IsRetained(g.Kind)).ToList() : [];
         List<(Tensor Keys, Tensor Values)>?[] kept = new List<(Tensor Keys, Tensor Values)>?[_config.NumLayers];
         bool committed = false;

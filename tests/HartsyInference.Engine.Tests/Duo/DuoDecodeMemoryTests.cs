@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
@@ -96,6 +97,44 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         Assert.Contains("needs about", error.Message, StringComparison.Ordinal);
         Assert.Contains(DuoRecipePipeline.WindowFramesKey, error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(device.Events, e => e.Kind.StartsWith("step", StringComparison.Ordinal) || e.Kind.StartsWith("place", StringComparison.Ordinal));
+    }
+
+    /// <summary>Codecs whose placement runs out of memory decode with their weights uploaded per call, and still leave the device afterwards.</summary>
+    [Fact]
+    public async Task CodecsThatDoNotFitDecodeUnplacedAndAreFreedAfterEachRound()
+    {
+        Device device = new(_cpu, _codecWeight) { FitTestFree = 1, RefuseCodecs = true };
+        using DuoRecipePipeline pipeline = Build(device);
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = await Settings(request);
+
+        VideoGenerationResult result = pipeline.Generate(request, settings, null, default);
+
+        Assert.Equal(DuoReleaseFixture.Frames, result.Frames.Count);
+        Assert.All(device.Events.Where(e => e.Kind.StartsWith("decode", StringComparison.Ordinal)), e => Assert.False(e.CodecPlaced));
+        // The refused placement frees what it uploaded, and each round's end frees the codecs by name.
+        Assert.True(device.Events.Count(e => e.Kind == "free codecs") >= 2 * (DuoReleaseFixture.Blocks + 1));
+        Assert.Equal(0, device.ResidentBytes);
+    }
+
+    /// <summary>A service-bound request is planned before the merge: the distilled LoRA here fails the merge with another error, so a memory
+    /// refusal that arrives instead was made before it, without a load's worth of work.</summary>
+    [Fact]
+    public async Task AServiceBoundRunThatDoesNotFitIsRefusedBeforeTheMerge()
+    {
+        File.Delete(Path.Combine(_release.Release, "realization", "complete.json"));
+        DuoReleaseFixture.WriteLora(_release.Dcp, "models.generator.");
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = "duo-v1-causal", Modality = Modality.Video, LocalPath = _release.Release };
+        VideoPlan plan = await engine.VideoPlanning.PlanAsync(spec, Request());
+        Device device = new(_cpu, _codecWeight) { Capacity = 1L << 20 };
+
+        ArgumentException error = Assert.Throws<ArgumentException>(() => new DuoRecipe().Build(
+            new RecipeContext { CheckpointPath = _release.Release, Backend = device.Backend, VideoPlan = plan },
+            (_, _) => DuoReleaseFixture.Codecs() with { Weights = () => [_codecWeight] }));
+
+        Assert.Contains("needs about", error.Message, StringComparison.Ordinal);
+        Assert.Empty(device.Events);
     }
 
     /// <summary>The released model (50 blocks of 56 heads of 128, F32 history), one 17-frame block with a 34-frame window, on the 4090 reading.
@@ -221,6 +260,9 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         /// <summary>What the DiT fit test (<see cref="IBackend.GetVramInfo"/>) reads; null reads the books.</summary>
         public long? FitTestFree { get; init; }
 
+        /// <summary>A placement that includes the codec weights runs out of memory.</summary>
+        public bool RefuseCodecs { get; init; }
+
         public long ResidentBytes { get; private set; }
 
         public long PoolBytes { get; private set; }
@@ -235,6 +277,10 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         {
             Tensor[] all = [.. weights];
             Log(all.Contains(_codec) ? "place codecs" : "place");
+            if (RefuseCodecs && all.Contains(_codec))
+            {
+                throw new OutOfVramException("refused by the test");
+            }
             foreach (Tensor weight in all)
             {
                 long bytes = weight.DType.ComputeByteCount(weight.ElementCount);
