@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Features;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -77,6 +78,19 @@ public sealed unsafe class Qwen3VlChatModelParityTests : IDisposable
         });
         AssertClose("logits", Floats("logits"), logits, Bound);
         AssertClose("hidden_states[4]", Floats("hidden_4"), session.CapturedHiddenStates(0, ids.Length), Bound);
+    }
+
+    /// <summary>transformers' video <c>smart_resize</c> (4.57.1) with Qwen3-VL-4B's video bounds sizes a clip from its unpadded frame count;
+    /// sizing from the count padded to whole temporal patches gives the second size in each pair.</summary>
+    [Theory]
+    [InlineData(31, 720, 1280, 672, 1184)]      // padded 32: 640x1152
+    [InlineData(33, 1080, 1920, 640, 1152)]     // padded 34: 640x1120
+    [InlineData(5, 2160, 3840, 1664, 2976)]     // padded 6: 1536x2720
+    [InlineData(7, 2160, 3840, 1408, 2528)]     // padded 8: 1312x2336
+    public void ClipSize_UsesTheUnpaddedFrameCount(int frames, int height, int width, int wantHeight, int wantWidth)
+    {
+        Qwen3VlVisionConfig vision = new() { PatchSize = 16, SpatialMergeSize = 2, TemporalPatchSize = 2 };
+        Assert.Equal((wantHeight, wantWidth), Qwen3VlChatModel.ClipSize(frames, height, width, vision, 4096, 25_165_824));
     }
 
     public void Dispose()

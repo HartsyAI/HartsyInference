@@ -171,9 +171,10 @@ public sealed class Qwen3VlDecodeSession : IDisposable
         visualRows = new bool[t];
         for (int i = 0; i < t; i++)
         {
-            bool visual = ids[i] == config.ImageTokenId || ids[i] == config.VideoTokenId;
+            // A segment without vision blocks is text: a sampled placeholder id takes a text position, as in transformers' decode.
+            bool visual = visuals.Count > 0 && (ids[i] == config.ImageTokenId || ids[i] == config.VideoTokenId);
             visualRows[i] = visual;
-            layout[i] = visual ? config.ImageTokenId : ids[i];
+            layout[i] = visual ? 1 : 0;
         }
         MRopeImageGrid[] grids = new MRopeImageGrid[visuals.Count];
         for (int v = 0; v < visuals.Count; v++)
@@ -183,7 +184,7 @@ public sealed class Qwen3VlDecodeSession : IDisposable
                 throw new ArgumentException($"Vision block {v} has an empty {block.MergedHeight}x{block.MergedWidth} grid.", nameof(visuals));
             grids[v] = new MRopeImageGrid(1, block.MergedHeight, block.MergedWidth);
         }
-        int[] positions = MRopePositions.Build(layout, config.ImageTokenId, grids, out nextPosition);
+        int[] positions = MRopePositions.Build(layout, 1, grids, out nextPosition);
         if (start != 0)
         {
             for (int i = 0; i < positions.Length; i++) positions[i] += start;

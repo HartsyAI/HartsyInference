@@ -53,6 +53,21 @@ public sealed class Qwen3VlPromptTests
         Assert.Throws<HartsyInferenceException>(() => Qwen3VlConfig.FromJson(doc.RootElement));
     }
 
+    /// <summary>transformers 4.57.1 ties by <c>get_text_config().tie_word_embeddings</c>, whose default is false; the top-level flag is not read.</summary>
+    [Theory]
+    [InlineData("""{"tie_word_embeddings":true}""", false, true)]
+    [InlineData("""{"tie_word_embeddings":false}""", true, false)]
+    [InlineData("""{}""", true, false)]
+    public void Config_TiesByTheTextConfig(string textTie, bool topTie, bool expected)
+    {
+        string text = textTie.TrimEnd('}') + (textTie == "{}" ? "" : ",")
+            + "\"hidden_size\":64,\"num_attention_heads\":4,\"num_hidden_layers\":2,\"intermediate_size\":96,\"vocab_size\":320,"
+            + "\"rope_scaling\":{\"mrope_section\":[6,5,5],\"mrope_interleaved\":true}}";
+        string json = $$"""{"model_type":"qwen3_vl","tie_word_embeddings":{{(topTie ? "true" : "false")}},"text_config":{{text}},"vision_config":{"deepstack_visual_indexes":[1,2,3]},"image_token_id":1,"video_token_id":2,"vision_start_token_id":3,"vision_end_token_id":4}""";
+        using JsonDocument doc = JsonDocument.Parse(json);
+        Assert.Equal(expected, Qwen3VlConfig.FromJson(doc.RootElement).Text.TieWordEmbeddings);
+    }
+
     [Fact]
     public void Decoder_RefusesAnUntiedCheckpointWithoutLmHead()
     {

@@ -88,7 +88,11 @@ public sealed unsafe class Qwen3VlImageProcessor
     public (Tensor pixelValues, int gridT, int gridH, int gridW) Preprocess(IReadOnlyList<Tensor> frames)
     {
         ArgumentNullException.ThrowIfNull(frames);
-        if (frames.Count == 0) throw new ArgumentException("A vision block needs frames.", nameof(frames));
+        int temporal = _config.TemporalPatchSize;
+        if (frames.Count != temporal)
+            throw new ArgumentException($"A vision block takes exactly {temporal} frames, got {frames.Count}.", nameof(frames));
+        if (frames[0].Shape.Rank != 3 || frames[0].Shape[0] != 3)
+            throw new ArgumentException($"Expected RGB [3, H, W], got {frames[0].Shape}.", nameof(frames));
         (int dstH, int dstW) = SmartResize((int)frames[0].Shape[1], (int)frames[0].Shape[2]);
         return Preprocess(frames, dstH, dstW);
     }
@@ -138,6 +142,8 @@ public sealed unsafe class Qwen3VlImageProcessor
             throw new ArgumentException($"{numFrames} frames is fewer than one {temporalFactor}-frame temporal patch.", nameof(numFrames));
         if (height < factor || width < factor)
             throw new ArgumentException($"{height}x{width} is smaller than one {factor}-pixel merged patch.", nameof(height));
+        if (Math.Max(height, width) / (double)Math.Min(height, width) > 200)
+            throw new ArgumentException($"{height}x{width} has an aspect ratio above 200.", nameof(height));
         int hBar = (int)Math.Round(height / (double)factor, MidpointRounding.ToEven) * factor;
         int wBar = (int)Math.Round(width / (double)factor, MidpointRounding.ToEven) * factor;
         long tBar = (long)Math.Round(numFrames / (double)temporalFactor, MidpointRounding.ToEven) * temporalFactor;

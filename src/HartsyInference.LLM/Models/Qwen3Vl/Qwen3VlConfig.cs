@@ -48,8 +48,9 @@ public sealed record Qwen3VlConfig
         HfConfigFields rope = text.Object(HasObject(textElement, "rope_scaling") ? "rope_scaling" : "rope_parameters");
         int hiddenSize = text.Int("hidden_size");
         int numHeads = text.Int("num_attention_heads");
-        // The top-level flag is the one transformers ties the head by; a text_config copy may be absent.
-        bool tied = top.Bool("tie_word_embeddings", text.Bool("tie_word_embeddings", false));
+        // transformers ties the head by get_text_config().tie_word_embeddings; Qwen3VLTextConfig defaults it to false (4.57.1, checked) and
+        // ignores the top-level flag.
+        bool tied = text.Bool("tie_word_embeddings", false);
         TransformerConfig textConfig = new()
         {
             HiddenSize = hiddenSize,

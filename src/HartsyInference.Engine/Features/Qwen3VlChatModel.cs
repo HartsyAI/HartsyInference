@@ -136,10 +136,8 @@ public sealed class Qwen3VlChatModel : IDisposable
         ArgumentNullException.ThrowIfNull(frames);
         int temporal = VisionConfig.TemporalPatchSize;
         if (frames.Count == 0) throw new ArgumentException("A video needs at least one frame.", nameof(frames));
+        (int h, int w) = ClipSize(frames.Count, (int)frames[0].Shape[1], (int)frames[0].Shape[2], VisionConfig, _videoMinPixels, _videoMaxPixels);
         Tensor[] padded = [.. frames, .. Enumerable.Repeat(frames[^1], (temporal - frames.Count % temporal) % temporal)];
-        int height = (int)frames[0].Shape[1], width = (int)frames[0].Shape[2];
-        (int h, int w) = Qwen3VlImageProcessor.VideoSmartResize(padded.Length, height, width, temporal,
-            VisionConfig.PatchSize * VisionConfig.SpatialMergeSize, _videoMinPixels, _videoMaxPixels);
         List<Qwen3VlVisualFeatures> blocks = [];
         List<Tensor> owned = [];
         try
@@ -161,7 +159,15 @@ public sealed class Qwen3VlChatModel : IDisposable
         }
     }
 
-    /// <summary>Encodes processor output <c>[gridT Â· gridH Â· gridW, patchDim]</c> (transformers' <c>pixel_values</c> or
+    /// <summary>The one size every frame of a clip of <paramref name="frameCount"/> frames is resized to. transformers sizes the clip from
+    /// its frame count before padding it to whole temporal patches, so the count here is the unpadded one. A single frame, which
+    /// transformers' video resize refuses, is sized as one full temporal patch.</summary>
+    internal static (int Height, int Width) ClipSize(int frameCount, int height, int width, Qwen3VlVisionConfig vision, long minPixels,
+        long maxPixels) =>
+        Qwen3VlImageProcessor.VideoSmartResize(Math.Max(frameCount, vision.TemporalPatchSize), height, width, vision.TemporalPatchSize,
+            vision.PatchSize * vision.SpatialMergeSize, minPixels, maxPixels);
+
+    /// <summary>Encodes processor output <c>[gridT · gridH · gridW, patchDim]</c> (transformers' <c>pixel_values</c> or
     /// <c>pixel_values_videos</c> for one image or video) as <paramref name="gridT"/> vision blocks, one per temporal patch.</summary>
     public unsafe Qwen3VlEncodedVision EncodePatches(Tensor pixelValues, int gridT, int gridH, int gridW)
     {
