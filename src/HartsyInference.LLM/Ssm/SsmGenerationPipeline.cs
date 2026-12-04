@@ -16,6 +16,7 @@ public sealed class SsmGenerationPipeline
     private readonly IChatTemplate _template;
     private readonly IBackend _backend;
     private readonly HashSet<int> _stopIds;
+    private bool _graphTablesRefused;   // the device would not keep the graph-decode tables resident: this pipeline decodes eagerly
 
     public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template = null)
     {
@@ -46,6 +47,17 @@ public sealed class SsmGenerationPipeline
         catch (Exception ex) { HartsyInference.Core.Logging.Logs.Warning($"ssm weight preload failed (continuing lazy): {ex.Message}"); }
     }
 
+    /// <summary>Uploads the tables graph decode reads (the F32 embedding table, 3.9 GB for a 248 K-token vocabulary) and says whether the device kept them resident. On Windows the
+    /// engine's preload guard leaves a table that would take the free memory below <c>vram.preloadHeadroomMb</c> on the host, and the captured gather then uploads it on every step:
+    /// Qwen3.5-9B Q4_K_M measured 1.3 tok/s with graph decode against 41 eager on an RTX 3060. A backend that reports no device memory is not asked.</summary>
+    private bool GraphTablesStayResident(ISsmGraphDecodable model, int capacity)
+    {
+        (_, _, HartsyInference.Core.Tensors.Tensor embed) = model.EnsureGraphDecodeResident(_backend, capacity);
+        if (_backend.FreeMemoryBytes() <= 0 || _backend.IsWeightResident(embed)) return true;
+        HartsyInference.Core.Logging.Logs.Warning("[SsmGraph] The device did not keep the graph-decode embedding table resident (not enough free memory); decoding without graph capture, which is faster here than uploading it every step.");
+        return false;
+    }
+
     /// <summary>Whether graph decode may run a request of <paramref name="promptTokens"/> and <paramref name="maxTokens"/>: always for a model that does not size its cache, and for a Qwen3.5-family
     /// model only when prompt, reply limit and the 8-token margin fit the capacity it was built with (so the cache it runs on is the one it always had).</summary>
     internal static bool GraphDecodeFits(ISsmModel model, int promptTokens, int maxTokens) =>
@@ -70,6 +82,12 @@ public sealed class SsmGenerationPipeline
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
             && GraphDecodeFits(_model, promptIds.Length, request.MaxTokens);
+        if (useGraph && !_graphTablesRefused && !GraphTablesStayResident((ISsmGraphDecodable)_model, Math.Min(promptIds.Length + request.MaxTokens + 8, _model is Qwen35Model built ? built.BuiltContext : 8192)))
+        {
+            _graphTablesRefused = true;
+            useGraph = false;
+        }
+        useGraph &= !_graphTablesRefused;
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
         _model.ReserveContext(promptIds.Length, 0, _backend);
