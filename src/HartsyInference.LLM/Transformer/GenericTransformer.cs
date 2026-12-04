@@ -301,6 +301,17 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <inheritdoc/>
     public int ExpertHiddenSize => _cfg.HiddenSize;
 
+    /// <summary>Per-row router indices (BailingMoeV2 named routers: 0 gate, 1 image_gate) for the next forward, one entry per row of its token batch;
+    /// null (default) sends every row to the first router. Set by the caller before the forward. The MoE blocks refuse a length that does not match the rows.</summary>
+    public int[]? MoeRowRouters
+    {
+        get => _layers.Length > 0 ? _layers[0].MoeRowRouters : null;
+        set { foreach (Layer layer in _layers) layer.MoeRowRouters = value; }
+    }
+
+    /// <summary>The MoE block of a layer (test access to its routing), or null for a dense layer.</summary>
+    internal MoeFeedForward? MoeBlockOf(int layer) => _layers[layer].MoeBlock;
+
     /// <inheritdoc/>
     public int ExpertIntermediateSize => _cfg.Moe?.MoeIntermediateSize ?? 0;
 
@@ -1311,6 +1322,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     private sealed class Layer
     {
+        /// <summary>The MoE block of this layer, or null for a dense layer.</summary>
+        internal MoeFeedForward? MoeBlock => _moe;
+
+        /// <summary>Per-row router indices for the next forward (see <see cref="GenericTransformer.MoeRowRouters"/>); set by the owner, read by the MoE block.</summary>
+        internal int[]? MoeRowRouters;
+
         private readonly TransformerConfig _cfg;
         private Tensor? _inNorm, _postNorm;       // pre-attn norm; pre-MLP norm (Gemma: pre_feedforward)
         private Tensor? _postAttnNorm, _postFfnNorm;   // Gemma sandwich norms (post-attn / post-FFN, pre-residual)
@@ -1462,7 +1479,9 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 if (_cfg.AttentionBias) throw new NotSupportedException("A fused qkv_proj checkpoint with attention biases is not supported; the biases would have to be fused with it.");
                 Tensor fused = w[$"{prefix}.self_attn.qkv_proj.weight"];
-                if (fused.QuantInfo is not null) throw new NotSupportedException($"{prefix}.self_attn.qkv_proj.weight carries per-row quantization scales; row views of it would lose them.");
+                // Per-row scales narrow with their rows (QuantWeightInfo.SliceRows); only int8_tensorwise is sliced. Every other format keeps the refusal.
+                if (fused.QuantInfo is { } fusedQuant && fusedQuant.Format != "int8_tensorwise")
+                    throw new NotSupportedException($"{prefix}.self_attn.qkv_proj.weight is {fusedQuant.Format}; its row views would lose the per-row scales. Only int8_tensorwise splits.");
                 long qRows = (long)_cfg.NumHeads * _cfg.HeadDimFor(layerIndex), kvRows = (long)_cfg.NumKvHeads * _cfg.HeadDimFor(layerIndex);
                 if (fused.Shape.Rank != 2 || fused.Shape[0] != qRows + 2 * kvRows)
                     throw new InvalidDataException($"{prefix}.self_attn.qkv_proj.weight must have {qRows + 2 * kvRows} rows (q {qRows} + k {kvRows} + v {kvRows}), got {fused.Shape}.");
@@ -1470,6 +1489,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 _qW = fused.SliceRows(0, qRows);
                 _kW = fused.SliceRows(qRows, kvRows);
                 _vW = fused.SliceRows(qRows + kvRows, kvRows);
+                if (fused.QuantInfo is { } qkvInfo)
+                {
+                    string key = $"{prefix}.self_attn.qkv_proj.weight";
+                    _qW.QuantInfo = qkvInfo.SliceRows(0, qRows, key);
+                    _kW.QuantInfo = qkvInfo.SliceRows(qRows, kvRows, key);
+                    _vW.QuantInfo = qkvInfo.SliceRows(qRows + kvRows, kvRows, key);
+                }
                 _qkvSplitsAreViews = true;
             }
             else
@@ -1650,7 +1676,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         {
             if (_moe is not null)
             {
-                Tensor moeOut = _moe.Forward(backend, preMlp, n);
+                Tensor moeOut = _moe.Forward(backend, preMlp, n, null, MoeRowRouters);
                 preMlp.Dispose();
                 return moeOut;
             }
