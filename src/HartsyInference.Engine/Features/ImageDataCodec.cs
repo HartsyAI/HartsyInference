@@ -19,6 +19,19 @@ public static class ImageDataCodec
         return new ImageData { Rgb = rgb, Width = width, Height = height };
     }
 
+    /// <summary>Decodes PNG or baseline JPEG bytes upright, as PIL's <c>ImageOps.exif_transpose(image).convert("RGB")</c> reads them: the EXIF
+    /// orientation (a JPEG APP1 block or a PNG <c>eXIf</c> chunk) is applied and any alpha is dropped.</summary>
+    public static ImageData DecodeUpright(ReadOnlySpan<byte> encoded)
+    {
+        if (JpegDecoder.IsJpeg(encoded))
+        {
+            return Decode(encoded);
+        }
+        RequirePng(encoded);
+        DecodedPng png = PngDecoder.DecodeWithAlpha(encoded);
+        return new ImageData { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
+    }
+
     /// <summary>Decodes a base64 payload, tolerating a <c>data:image/png;base64,</c> prefix since browser clients send data URIs verbatim.</summary>
     public static ImageData DecodeBase64(string base64) => Decode(Base64Payload(base64));
 

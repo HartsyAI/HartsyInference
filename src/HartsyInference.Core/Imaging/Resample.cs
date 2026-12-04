@@ -169,55 +169,62 @@ public static class Resample
     /// double-precision taps normalized per output pixel, converted to 22-bit fixed point, a horizontal pass rounded and clipped
     /// to 8 bits, then the vertical pass. A pass whose size does not change is skipped, as PIL skips it.</summary>
     public static void LanczosPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
-        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, 3.0, PilLanczos);
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 3.0, PilLanczos);
+
+    /// <summary>PIL's <c>Image.resize(size, LANCZOS, box=...)</c>: the source region <paramref name="box"/> (left, top, right, bottom in
+    /// source pixels, fractional allowed; PIL passes it to C as single precision) is resampled to the destination size. The filter is
+    /// centred on the box, but taps near its edges still read the pixels just outside it, as PIL's do. <c>ImageOps.fit</c> crops this way.</summary>
+    public static void LanczosPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
+        (float Left, float Top, float Right, float Bottom) box)
+    {
+        if (!(box.Left >= 0 && box.Top >= 0 && box.Right <= srcW && box.Bottom <= srcH && box.Right > box.Left && box.Bottom > box.Top))
+        {
+            throw new ArgumentOutOfRangeException(nameof(box), box, $"The box must lie inside the {srcW}x{srcH} source and not be empty.");
+        }
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, box, 3.0, PilLanczos);
+    }
 
     /// <summary>PIL's <c>Image.resize(..., BICUBIC)</c> (the <c>a = -0.5</c> cubic, support 2) for interleaved 8-bit pixels, in the same
     /// integer arithmetic as <see cref="LanczosPil8"/>. <c>Image.thumbnail</c> resizes this way too when its pre-shrink (<c>reducing_gap</c>) does not apply.</summary>
     public static void BicubicPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
-        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, 2.0, static x => CubicKernel(x, -0.5));
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 2.0, static x => CubicKernel(x, -0.5));
 
     private static void ResizePil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
-        double supportRadius, Func<double, double> kernel)
+        (float Left, float Top, float Right, float Bottom) box, double supportRadius, Func<double, double> kernel)
     {
         ValidateArgs(src.Length, srcW, srcH, dst.Length, dstW, dstH, channels);
-        // Pillow (Resample.c, ImagingResampleInner) runs the vertical pass first when the height shrinks by more than twice what the width does,
-        // so that the horizontal pass has fewer rows; the 8-bit rounding between the passes makes the order visible in the output.
+        // Pillow (Resample.c, ImagingResampleInner) runs a pass only when its axis changes: a new size, or a box that is not the whole axis
+        // (its right/bottom edge compared with the destination size, as Pillow does).
+        bool needHorizontal = dstW != srcW || box.Left != 0 || box.Right != dstW;
+        bool needVertical = dstH != srcH || box.Top != 0 || box.Bottom != dstH;
+        // It runs the vertical pass first when the height shrinks by more than twice what the width does, so that the horizontal pass has
+        // fewer rows; the 8-bit rounding between the passes makes the order visible in the output.
         bool horizontalFirst = !(srcH - dstH > 0 && srcH - dstH > (srcW - dstW) * 2);
         ReadOnlySpan<byte> pixels = src;
-        byte[]? intermediate = null;
-        if (horizontalFirst)
+        int width = srcW, height = srcH;
+        foreach (bool horizontal in horizontalFirst ? new[] { true, false } : new[] { false, true })
         {
-            if (dstW != srcW)
+            if (horizontal ? !needHorizontal : !needVertical)
             {
-                intermediate = ResamplePassPil8(pixels, srcW, srcH, channels, dstW, srcH, horizontal: true, supportRadius, kernel);
-                pixels = intermediate;
+                continue;
             }
-            if (dstH == srcH)
-            {
-                pixels.CopyTo(dst);
-                return;
-            }
-            ResamplePassPil8(pixels, dstW, srcH, channels, dstW, dstH, horizontal: false, supportRadius, kernel).CopyTo(dst);
-            return;
+            int outW = horizontal ? dstW : width, outH = horizontal ? height : dstH;
+            pixels = ResamplePassPil8(pixels, width, height, channels, outW, outH, horizontal,
+                horizontal ? (box.Left, box.Right) : (box.Top, box.Bottom), supportRadius, kernel);
+            (width, height) = (outW, outH);
         }
-        // Vertical first (only reached when the height shrinks, so the vertical pass always runs).
-        intermediate = ResamplePassPil8(pixels, srcW, srcH, channels, srcW, dstH, horizontal: false, supportRadius, kernel);
-        if (dstW == srcW)
-        {
-            intermediate.CopyTo(dst);
-            return;
-        }
-        ResamplePassPil8(intermediate, srcW, dstH, channels, dstW, dstH, horizontal: true, supportRadius, kernel).CopyTo(dst);
+        pixels.CopyTo(dst);
     }
 
-    /// <summary>One PIL resample pass over interleaved 8-bit pixels: the taps of one axis in 22-bit fixed point, rounded and clipped to 8 bits.</summary>
+    /// <summary>One PIL resample pass over interleaved 8-bit pixels: the taps of one axis over the source span <paramref name="span"/> in 22-bit
+    /// fixed point, rounded and clipped to 8 bits.</summary>
     private static byte[] ResamplePassPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, int dstW, int dstH, bool horizontal,
-        double supportRadius, Func<double, double> kernel)
+        (float In0, float In1) span, double supportRadius, Func<double, double> kernel)
     {
         byte[] result = new byte[(long)dstW * dstH * channels];
         if (horizontal)
         {
-            (int[] start, int[] count, int[] weights, int taps) = BuildPilWeights(srcW, dstW, supportRadius, kernel);
+            (int[] start, int[] count, int[] weights, int taps) = BuildPilWeights(srcW, span.In0, span.In1, dstW, supportRadius, kernel);
             for (int y = 0; y < srcH; y++)
             {
                 ReadOnlySpan<byte> row = src.Slice(y * srcW * channels, srcW * channels);
@@ -234,7 +241,7 @@ public static class Resample
             }
             return result;
         }
-        (int[] yStart, int[] yCount, int[] yWeights, int yTaps) = BuildPilWeights(srcH, dstH, supportRadius, kernel);
+        (int[] yStart, int[] yCount, int[] yWeights, int yTaps) = BuildPilWeights(srcH, span.In0, span.In1, dstH, supportRadius, kernel);
         for (int y = 0; y < dstH; y++)
         {
             for (int x = 0; x < dstW; x++)
@@ -366,12 +373,14 @@ public static class Resample
         return (starts, counts, weights, taps);
     }
 
-    /// <summary>PIL <c>precompute_coeffs</c> plus <c>normalize_coeffs_8bpc</c> for its Lanczos filter: taps in double, normalized by
-    /// their sum, then scaled to <see cref="PilPrecisionBits"/>-bit fixed point rounding half away from zero.</summary>
-    private static (int[] Starts, int[] Counts, int[] Weights, int Taps) BuildPilWeights(int srcLen, int dstLen, double supportRadius,
-        Func<double, double> kernel)
+    /// <summary>PIL <c>precompute_coeffs</c> plus <c>normalize_coeffs_8bpc</c> over the source span <c>[in0, in1)</c>: taps in double,
+    /// normalized by their sum, then scaled to <see cref="PilPrecisionBits"/>-bit fixed point rounding half away from zero. The span is
+    /// single precision and its width is taken in single precision, as PIL's C code does.</summary>
+    private static (int[] Starts, int[] Counts, int[] Weights, int Taps) BuildPilWeights(int srcLen, float in0, float in1, int dstLen,
+        double supportRadius, Func<double, double> kernel)
     {
-        double scale = (double)srcLen / dstLen;
+        float width = in1 - in0;
+        double scale = (double)width / dstLen;
         double filterScale = Math.Max(scale, 1.0);
         double support = supportRadius * filterScale;
         int taps = (int)Math.Ceiling(support) * 2 + 1;
@@ -382,7 +391,7 @@ public static class Resample
         double inverseScale = 1.0 / filterScale;
         for (int i = 0; i < dstLen; i++)
         {
-            double center = (i + 0.5) * scale;
+            double center = in0 + (i + 0.5) * scale;
             int lo = Math.Max((int)(center - support + 0.5), 0);
             int count = Math.Min((int)(center + support + 0.5), srcLen) - lo;
             double sum = 0.0;
