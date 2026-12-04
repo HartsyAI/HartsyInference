@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using HartsyInference.Audio.Models.Qwen3Asr;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Tests.Shared;
 using Xunit.Abstractions;
 
@@ -49,6 +51,26 @@ public sealed class Qwen3AsrDuoUserSpeechRealWeightsTests(ITestOutputHelper outp
     [Qwen3AsrWeightsFact(cuda: false)]
     [Trait("Category", "Integration")]
     public void Cpu_WholeClip_AndStream() => Run("cpu");
+
+    /// <summary>The recogniser's config ties its head to the embedding but ships both; the engine reads the stored head, which
+    /// is only the same model if every byte equals the embedding's.</summary>
+    [Qwen3AsrWeightsFact(cuda: false)]
+    [Trait("Category", "Integration")]
+    public unsafe void Released_RecognizerHead_EqualsItsEmbedding()
+    {
+        (string recognizer, _) = Qwen3AsrDuoUserSpeechTranscriber.BundleFolders(Environment.GetEnvironmentVariable(RootVariable)!);
+        string[] shards = Directory.GetFiles(recognizer, "*.safetensors");
+        using CheckpointSource source = CheckpointSource.OpenShards(shards);
+        Tensor head = source.Weights["thinker.lm_head.weight"];
+        Tensor embed = source.Weights["thinker.model.embed_tokens.weight"];
+        Assert.Equal(embed.Shape, head.Shape);
+        Assert.Equal(embed.DType, head.DType);
+        long bytes = Tensor.ComputeByteSize(head.Shape, head.DType);
+        bool equal = new ReadOnlySpan<byte>(head.DataPointer, checked((int)bytes))
+            .SequenceEqual(new ReadOnlySpan<byte>(embed.DataPointer, checked((int)bytes)));
+        output.WriteLine($"lm_head equals embed_tokens byte for byte: {equal} ({bytes:N0} bytes each)");
+        Assert.True(equal, "the stored lm_head differs from embed_tokens");
+    }
 
     [Qwen3AsrWeightsFact(cuda: true)]
     [Trait("Category", "GpuIntegration")]

@@ -22,6 +22,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
     private readonly Qwen3AsrAudioConfig _cfg;
     private readonly WhisperEncoderLayer[] _layers;
     private readonly Tensor _positions;
+    private readonly List<Tensor> _casts = [];
     private Tensor[] _deviceWeights = [];
     private Tensor? _conv1Weight;
     private Tensor? _conv1Bias;
@@ -111,20 +112,30 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
             throw new InvalidOperationException(
                 $"Qwen3-ASR audio tower weights are invalid ({problems.Count} problems): {string.Join("; ", problems.Take(8))}");
         }
-        _conv1Weight = WhisperOps.EnsureF32(weights[$"{prefix}.conv2d1.weight"]);
-        _conv1Bias = WhisperOps.EnsureF32(weights[$"{prefix}.conv2d1.bias"]);
-        _conv2Weight = WhisperOps.EnsureF32(weights[$"{prefix}.conv2d2.weight"]);
-        _conv2Bias = WhisperOps.EnsureF32(weights[$"{prefix}.conv2d2.bias"]);
-        _conv3Weight = WhisperOps.EnsureF32(weights[$"{prefix}.conv2d3.weight"]);
-        _conv3Bias = WhisperOps.EnsureF32(weights[$"{prefix}.conv2d3.bias"]);
-        _convOutWeight = WhisperOps.EnsureF32(weights[$"{prefix}.conv_out.weight"]);
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(weights, $"{prefix}.layers.{i}");
-        _lnPostWeight = WhisperOps.EnsureF32(weights[$"{prefix}.ln_post.weight"]);
-        _lnPostBias = WhisperOps.EnsureF32(weights[$"{prefix}.ln_post.bias"]);
-        _proj1Weight = WhisperOps.EnsureF32(weights[$"{prefix}.proj1.weight"]);
-        _proj1Bias = WhisperOps.EnsureF32(weights[$"{prefix}.proj1.bias"]);
-        _proj2Weight = WhisperOps.EnsureF32(weights[$"{prefix}.proj2.weight"]);
-        _proj2Bias = WhisperOps.EnsureF32(weights[$"{prefix}.proj2.bias"]);
+        // Cast once into tensors this tower owns, so Dispose releases the F32 copies of a BF16 checkpoint.
+        ReleaseCasts();
+        Dictionary<string, Tensor> f32 = new(StringComparer.Ordinal);
+        foreach ((string key, long[] _) in ExpectedWeights())
+        {
+            Tensor source = weights[$"{prefix}.{key}"];
+            Tensor cast = WhisperOps.EnsureF32(source);
+            if (!ReferenceEquals(cast, source)) _casts.Add(cast);
+            f32[key] = cast;
+        }
+        _conv1Weight = f32["conv2d1.weight"];
+        _conv1Bias = f32["conv2d1.bias"];
+        _conv2Weight = f32["conv2d2.weight"];
+        _conv2Bias = f32["conv2d2.bias"];
+        _conv3Weight = f32["conv2d3.weight"];
+        _conv3Bias = f32["conv2d3.bias"];
+        _convOutWeight = f32["conv_out.weight"];
+        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(f32, $"layers.{i}");
+        _lnPostWeight = f32["ln_post.weight"];
+        _lnPostBias = f32["ln_post.bias"];
+        _proj1Weight = f32["proj1.weight"];
+        _proj1Bias = f32["proj1.bias"];
+        _proj2Weight = f32["proj2.weight"];
+        _proj2Bias = f32["proj2.bias"];
         List<Tensor> device = [_conv1Weight, _conv1Bias, _conv2Weight, _conv2Bias, _conv3Weight, _conv3Bias, _convOutWeight,
             _lnPostWeight, _lnPostBias, _proj1Weight, _proj1Bias, _proj2Weight, _proj2Bias];
         foreach (WhisperEncoderLayer layer in _layers) device.AddRange(layer.EnumerateWeights());
@@ -329,9 +340,19 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         return output;
     }
 
-    /// <summary>Releases the position table. Weight tensors are owned by <see cref="LoadWeights"/>'s caller.</summary>
+    private void ReleaseCasts()
+    {
+        foreach (Tensor cast in _casts) cast.Dispose();
+        _casts.Clear();
+        _loaded = false;
+    }
+
+    /// <summary>Releases the position table and the F32 copies cast from a 16-bit checkpoint; an F32 checkpoint's tensors stay
+    /// with <see cref="LoadWeights"/>'s caller.</summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0) _positions.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _positions.Dispose();
+        ReleaseCasts();
     }
 }

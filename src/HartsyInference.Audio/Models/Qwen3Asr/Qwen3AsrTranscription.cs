@@ -17,4 +17,8 @@ public sealed record Qwen3AsrTranscription
 
     /// <summary>True when a chunk's decoding stopped at the token limit instead of an end token.</summary>
     public required bool HitTokenLimit { get; init; }
+
+    /// <summary>True when a chunk was detected as a language the aligner cannot split into words (Japanese, Korean), so its
+    /// text has no word times.</summary>
+    public bool AlignmentSkipped { get; init; }
 }

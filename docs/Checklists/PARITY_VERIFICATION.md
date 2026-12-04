@@ -616,44 +616,53 @@ On the 4090 box on 2026-12-04 `DuoReferenceEncodeRealWeightParityTests` was not 
 
 **Intent protocol against upstream's own code, no model numerics (`DuoIntentProtocolTraceTests`, `DuoIntentRealTokenizerTests`, B5, PR #1614, measured at `b2746d4d7`, 2026-12-04, CPU, Windows PC).** Upstream's `StreamingIntent` (`duo/models/intent/streaming.py` at `068e357`, the path the released demo runs), its `alignment.py` and `speech_crop`, imported unmodified by `tests/python-reference/duo_intent_protocol_oracle.py` on the host's Python 3.12 (torch 2.6.0, transformers 4.41.0 for the tokenizer only) with the model replaced by a scripted stand-in whose rows are (token id, cache position). Two scenarios, 24 chunks in all (forced waits under the speech gate, speaking, a wait followed by text, an empty reply, an invalid first token, a truncated reply, a cache rebuild after a decoded reply re-tokenizes differently, the four-wait reply end, a second request): every forwarded segment (ids, start, stop, selected rows, which chunks' video), every committed and raw token list, decision source, gate, reply count and selected row equal the engine's `DuoIntentStream`, as do the system prefix ids and its 51 and 78 shared rows, and the 1,800 user-turn timestamps (Python's half-even `.1f`). With the released tokenizer (`intent_adapter/tokenizer.json` of Duo-1.0-causal-base@345945e, sha256 `08a5d3b4…`, not committed): the system prefix and its selected rows for a Chinese and an English description (16 of 74 and 26 of 82 tokens), two rendered conversation turns with video runs (228 and 375 ids, and their decoding), two decomposed-Unicode strings (NFC normalizer), and the alignment, chunk texts, crop and gate of an English and a Chinese transcript equal upstream's. The real adapter file reads (257 LoRA modules, rank 8, alpha 16, 4 trained rows) and passes the manifest's checks (`DuoIntentAdapterTests`, `DUO_INTENT_ADAPTER_DIR`). *What it does not show:* any model output. The LoRA, the vocabulary cut and the replaced rows are checked only against the engine's own F32 merge on the tiny Qwen3-VL (`Qwen3VlTextAdapterTests`, relRMS 0.8 to 4.1e-7, bound 1e-5), and the stream's rows (incremental, with rewinds and fallbacks) equal one forward over its final tokens bit for bit on a tiny random model (`DuoIntentStreamModelTests`); no transformers + PEFT tiny-model run exists (it needs transformers ≥ 4.57 and peft, not installed here), and the 32B Intent has not run on released weights. The video frames reach the Intent through the engine's bilinear resize where upstream's processor is bicubic, so frame-path token identity is not claimed. The LoRA adjuncts have run only on the CPU backend; on CUDA and Vulkan the graph-decode composed path and the low-VRAM `QuantizedMatMul` route have not been checked to apply an adjunct. **Intent fit (B8, 2026-12-04, PR #1618 head `14168acf7`, CPU, Windows PC, tiny random models, `Qwen3VlQuantizedLoadTests`, `DuoIntentModelOpenTests`):** the adapter on a Q4_K base (cut vocabulary, replaced rows, LoRA on q, k, v, o and the head) equals a hand merge into the cache's own rounded weights at relRMS 2.0 to 2.8e-7 (bound 1e-5); a CPU widening, so a packed GEMM with an adjunct is still unchecked on any device (a CUDA test is written, not run). No released-weight Intent run yet ([details](../Research/DUO_V1_WEIGHTS.md#intent-fit-b8-built-2026-12-04-not-yet-run-on-released-weights)).
 
-**Speech front end, Qwen3-ASR and Qwen3-ForcedAligner, against upstream's own modeling code on tiny random checkpoints (`Qwen3AsrReferenceTests`, `Qwen3AsrTextTests`, B6b, PR #1627, measured at `d386ad7ed`, 2026-12-04, CPU, Windows PC).**
+**Speech front end, Qwen3-ASR and Qwen3-ForcedAligner, against upstream's own modeling code on tiny random checkpoints (`Qwen3AsrReferenceTests`, `Qwen3AsrTextTests`, `Qwen3AsrRecognizerTests`, B6b, PR #1627, measured at `@HEAD@`, 2026-12-04, CPU, Windows PC).**
 
 How the oracle ran (`tools/qwen3asr/qwen3_asr_reference.py`):
 - The code under test is upstream's `modeling_qwen3_asr.py` from QwenLM/Qwen3-ASR at `7c6daf7`, byte-identical to the `qwen-asr==0.0.6` wheel Duo pins. Only its transformers import block is replaced, by shims: an additive causal mask, eager attention, the erf GELU and SiLU, default RoPE inverse frequencies, and identity decorators.
 - It ran on the host's Python 3.12 with torch 2.6.0, on the CPU in F32.
 - Two random thinkers: a recogniser (tower d 32, two layers, three 8-channel convs over 32 mel bins, decoder hidden 48) and an aligner (30 classes). Weights are rounded to BF16 values.
 - Upstream's pure helpers ran from their source text: `detect_and_fix_repetitions`, `parse_asr_output`, `tokenize_space_lang`, `fix_timestamp` and `split_audio_into_chunks`.
-- The log-mel came from `WhisperFeatureExtractor(feature_size=128)`, called as the processor calls it.
+- The log-mel came from `WhisperFeatureExtractor(feature_size=128)`, called as the processor calls it, under transformers 4.41.0. Duo's speech environment pins 4.57.6.
 - Tokenizer ids came from transformers 4.41.0's `Qwen2TokenizerFast` on the released aligner tokenizer files.
 
 Results:
 
 | Check | Result |
 |---|---|
-| Audio tower, full attention, at 37, 100, 250, 300 and 437 mel frames (one short chunk, one whole chunk, whole chunks plus a tail) | relative max error 2.4e-7 to 3.9e-7 |
-| Audio tower, windowed attention, same frame counts | relative max error 2.4e-7 to 4.0e-7 |
+| Audio tower, full attention, at 37, 100, 250, 300, 437 and 1,737 mel frames (one short chunk, one whole chunk, whole chunks plus a tail, and 18 chunks, past the 16-chunk conv group) | relative max error 2.4e-7 to 4.8e-7 |
+| Audio tower, windowed attention, same frame counts | relative max error 2.4e-7 to 4.1e-7 |
 | Recogniser prompt logits | 5.7e-7 |
 | Recogniser teacher-forced logits | 4.8e-7 |
 | Recogniser greedy tokens (8) | equal |
-| Aligner logits | 5.5e-7 |
+| Aligner logits | 5.6e-7 |
 | Aligner timestamp classes | equal |
 | Log-mel at the clip's own length (11,333 samples, 70 frames) | max abs 7.3e-5 |
 | Every helper case, and the recogniser and aligner prompt ids and decodes | equal |
 
-On full against windowed attention: in the fixture the two disagree by up to 0.56 for clips past one window, so each span is checked on its own. The default is full attention, which is what upstream's eager and SDPA paths compute and what Duo's `speech.py` loads.
+The windowed reference is not flash attention. It is upstream's own `_prepare_attention_mask`, a block-diagonal mask over `cu_seqlens` that approximates the flash-attention varlen path. In the fixture the full and windowed spans disagree by up to 0.56 past one window, so each span is checked on its own. The default is full attention, which is what upstream's eager and SDPA paths compute and what Duo's `speech.py` loads.
 
 The tokenizer was also checked from checkpoint files (`Tokenizer_FromCheckpointFiles_MatchesTheReleasedTokenizer`, Integration, run once on the PC against the released files): ids equal.
 
-CPU lanes at `d386ad7ed`: Audio, LLM, ModelAssets and Engine tests, as given in the PR.
+Engine-side checks, not against upstream (`Qwen3AsrRecognizerTests`, tiny models with small stand-in token ids):
+- The whole recognition path runs. A clip cut at its quiet point gives each chunk's words shifted by the chunk's offset, equal to recognising the chunks one by one.
+- A chunk detected as Japanese keeps its text without word times, and forced-Japanese word times are refused.
+- A cancelled call stops.
+- The Duo chunk transcriber steps the clock and advances for English and Japanese windows, capped at its live token limit.
+- A BF16-stored checkpoint gives the F32 encoder rows (2e-5), logits within 1e-2 and the same greedy tokens.
+
+CPU lanes at `@HEAD@`: Audio, LLM, ModelAssets and Engine tests, as given in the PR.
 
 *What this shows:* for those geometries the tower matches upstream's modeling code, including:
-- the chunked Conv2D stem with the tail padded to the longest chunk;
-- channel-major flattening, positions that restart per chunk, and the q, k and v biases;
+- the chunked Conv2D stem with the tail padded to the longest chunk, and its conv grouping;
+- channel-major flattening, positions that restart per chunk, and the q and v biases;
 - both attention spans, and the head.
+
+The k bias is applied but cannot be observed: softmax cancels `q·b_k`.
 
 It also matches the placeholder splice, the decoder with its untied head, greedy stopping, the aligner's timestamp read-out and repair, and the processor's mel length.
 
-*What it does not show:* the released weights (1.7B and 0.6B at hidden 2,048 and 1,024); BF16 against F32 numerics; transcripts or word times on real speech; CUDA or Vulkan. No upstream reference has run on the released checkpoints, and the GPU job that runs the engine on them was handed to the manager.
+*What it does not show:* the released weights (1.7B and 0.6B at hidden 2,048 and 1,024); upstream BF16 numerics against the engine's F32 towers; transcripts or word times on real speech; upstream's batching of several >180 s chunks in one padded batch (Duo uses a batch of one, as the engine does); CUDA or Vulkan. No upstream reference has run on the released checkpoints, and the GPU job that runs the engine on them was handed to the manager.
 
 The engine recipe has run the 1.0 causal release's weights on CUDA from random inputs (JOB BL, RTX 4090, 2026-11-27, commit `981965f36`; [run](../Research/DUO_V1_WEIGHTS.md#first-run-on-released-weights-2026-11-27)). The distilled and the 1.2 causal releases have run the same way (2026-12-04, RTX 4090, engine main `cd1651d31`, LoRA merged at load, AdaLN tables from file, 320x384, shared 64 plus body 16 text rows; [run](../Research/DUO_V1_WEIGHTS.md#rerun-with-the-adaln-tables-distilled-and-12-releases-2026-12-04)): `duo-v1-distill` (4 steps) at 17 frames 314.6 s wall, GPU peak 15,777 MiB, and 34 frames 339.9 s, 15,893 MiB; `duo-v1-2-causal` (2 steps) at 17 frames 305.5 s, 14,945 MiB, and 34 frames 322.1 s, 15,973 MiB; every run exit 0 with 317 LoRA modules merged into 213 weights. The 1.0 causal release also ran on both host-memory routes (JOB B1, 2026-12-04, PR #1606 head `0707382`, 2 steps): load-time merge 424.8 s and 440.3 s at 53.85 and 54.11 GiB max RSS, merged-on-disk route 271.4 s and 223.9 s at 2.93 GiB, with the merged route's PNGs and audio byte-identical to the load-time route's (17 of 17 and 34 of 34) and its denoise calls slower (11 to 27 s against 4.6 s; [run](../Research/DUO_V1_WEIGHTS.md#job-b1-the-10-causal-release-both-host-memory-routes-2026-12-04)). The merged route then ran for the 1.2 causal and distilled releases (JOB B1b, 2026-12-04, engine main `cd1651d31`, `MemoryMax 40G`): 17 and 34 frames, all exit 0, max RSS 2.98 to 3.37 GiB, PNGs and audio byte-identical to the merge-at-load runs, denoise calls about 106 s for 1.2 and about 11 s for the distilled ([run](../Research/DUO_V1_WEIGHTS.md#job-b1b-the-12-causal-and-distilled-releases-on-the-merged-route-2026-12-04)). JOB B1c (2026-12-04, RTX 4090, engine main `cd1651d31`, 17 frames) repeated the merged route with host disk reads sampled: 1.2 under 40G took 288.8, 144.9 and 79.6 s wall (denoise step 14,595, 13,385 and 11,184 ms), 1.2 under 54G warm 66.6 s (11,647 ms), and the distilled release (4 steps, 40G, cold after the 1.2 runs) 881.5 s with denoise calls of about 142 s each, 235.1 GB read during denoise; the denoise time depends on whether the 38 GB of merged shards are resident in the host page cache (warm 11 to 15 s per step, cold about 140 s), and the 40 GiB cap itself is not shown to be the cause ([run](../Research/DUO_V1_WEIGHTS.md#job-b1c-the-merged-route-repeated-with-host-disk-reads-sampled-2026-12-04)). JOB B1d (2026-12-04, RTX 4090, engine main `cd1651d31`, merge-at-load, 1.2 causal, 2 steps, `MemoryMax 54G`): 320x384 and 448x640 completed (denoise 5,210 and 5,507 ms, GPU peaks 15,812 and 20,510 MiB), 640x832 failed during the decode with `OutOfVramException`, 640x1024 not run, so sizes above 448x640 do not yet fit on the 4090 and a fix is in progress ([run](../Research/DUO_V1_WEIGHTS.md#job-b1d-the-merge-at-load-route-at-three-sizes-2026-12-04)). That is not parity: it has no upstream comparison, and the pictures are not quality evidence. Qwen3-ASR on released weights, Vulkan and quantization are not built or not run, and the Intent model has not run on released weights; see `MODEL_STATUS_VIDEO.md`.
 

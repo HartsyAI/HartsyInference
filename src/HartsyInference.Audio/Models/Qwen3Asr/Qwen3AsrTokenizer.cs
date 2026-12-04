@@ -8,10 +8,12 @@ namespace HartsyInference.Audio.Models.Qwen3Asr;
 /// <c>tokenizer_config.json</c>), and the two prompts upstream builds: the recogniser's chat turn and the aligner's word list.</summary>
 /// <remarks>Every added token, special or not, is matched as a literal before BPE, as the Hugging Face tokenizer does. Decoding
 /// drops special tokens and keeps the others' literals, which is how <c>&lt;asr_text&gt;</c> survives to the parser.</remarks>
-public sealed class Qwen3AsrTokenizer : IDisposable
+public sealed class Qwen3AsrTokenizer : IQwen3AsrPrompts, IDisposable
 {
     /// <summary>The recogniser's end tokens (<c>&lt;|im_end|&gt;</c>, <c>&lt;|endoftext|&gt;</c>), upstream's <c>generate</c> default.</summary>
     public static readonly int[] StopIds = [151_645, 151_643];
+
+    int[] IQwen3AsrPrompts.StopIds => StopIds;
 
     private const string AudioStart = "<|audio_start|>";
     private const string AudioPad = "<|audio_pad|>";

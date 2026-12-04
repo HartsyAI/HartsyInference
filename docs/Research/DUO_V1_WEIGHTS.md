@@ -176,6 +176,19 @@ There is no `tokenizer.json`.
 - `Engine/Services/Qwen3AsrDuoUserSpeechTranscriber` steps the 0.708 s chunk clock over `DuoUserSpeechWindow`, which it shares with the
   Whisper stand-in. Duo `main` recognises a whole recording once; the per-chunk window is an engine choice for the live route.
 - Weights are F32 on the towers and as stored (BF16) on the decoders. The embedding table is an F32 host gather.
+- **Device memory and residency:** about 6.8 GB on the device (towers 2.5 GB F32, decoders 3.4 + 0.9 GB BF16). The transcriber opens the
+  checkpoints from their folders, outside the engine's model cache and placement. On a 24 GB card that does not fit beside the Duo DiT at
+  448x640 (20.5 GB peak, JOB B1d). The conversation service (B7) has to sequence the two or put the recogniser on the second card.
+- **Live route:**
+  - Each step re-recognises the window of at most `ContextChunks` chunks (5.7 s by default) and caps decoding at
+    `16 + ceil(20 · window seconds)` tokens: 130 by default, against Duo's offline 1,024. The cap also sizes the KV cache.
+  - 20 tokens a second is about 2.5 times fast speech: about 4 English words or 8 CJK characters a second, at most about 2 tokens
+    per word and 1 per character. The 16 cover the `language X<asr_text>` prefix and the end token.
+  - A session cancellation token stops a decode.
+  - Upstream's repetition repair (`detect_and_fix_repetitions`) runs on every output, but after decoding, so it does not bound a
+    loop. The cap does.
+  - A window detected as Japanese or Korean keeps its text and gets no word times; only word times asked for a forced Japanese or
+    Korean are refused.
 
 **Verified (CPU, Windows PC, 2026-12-04, tiny random checkpoints; fixtures from `tools/qwen3asr/qwen3_asr_reference.py`).** That script
 runs upstream's modeling file with only its transformers imports replaced by shims, on torch 2.6.0 F32. Results are in

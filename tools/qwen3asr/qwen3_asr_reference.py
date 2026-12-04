@@ -9,6 +9,13 @@ Every model body, the audio chunking, RoPE and the aligner's timestamp repair ar
 The shims: an additive causal mask in place of `create_causal_mask` (batch of one, no padding), eager attention, the
 erf GELU / SiLU activations, the default RoPE inverse frequencies, and identity decorators.
 
+The "windowed" encoder outputs use upstream's own `_prepare_attention_mask` (a block-diagonal additive mask over
+`cu_seqlens`), which approximates the flash-attention varlen path; flash attention itself is not run.
+
+Dependencies: torch and safetensors for the model fixtures, numpy, and transformers for the log-mel case
+(`WhisperFeatureExtractor`) and the tokenizer ids (`Qwen2TokenizerFast`). The committed fixtures were made with torch 2.6.0
+and transformers 4.41.0; Duo's speech environment pins transformers 4.57.6 (through qwen-asr 0.0.6).
+
 Usage (from the repo root, with a torch install; no other dependency):
     python -I tools/qwen3asr/qwen3_asr_reference.py --upstream <checkout of QwenLM/Qwen3-ASR at the SHA above> \
         --tokenizer <folder with vocab.json, merges.txt, tokenizer_config.json, chat_template.json of
@@ -226,7 +233,7 @@ def encoder_cases(modeling, thinker, windowed_mask, g):
     """Encoder outputs for several mel lengths, full attention (the default sdpa/eager path) and windowed (FA2 varlen)."""
     tower = thinker.audio_tower
     out = {}
-    for frames in (37, 100, 250, 300, 437):
+    for frames in (37, 100, 250, 300, 437, 1737):
         mel = torch.randn((tower.num_mel_bins, frames), generator=g)
         out[f"mel_{frames}"] = mel
         with torch.no_grad():
@@ -412,7 +419,7 @@ def main():
     with open(os.path.join(args.out, "logic_expected.json"), "w", encoding="utf-8") as f:
         json.dump(cases, f, ensure_ascii=False, indent=1)
     print("greedy", asr_out["asr_greedy"].tolist(), "aligner classes", aligner_out["aligner_classes"].tolist())
-    for frames in (37, 100, 250, 300, 437):
+    for frames in (37, 100, 250, 300, 437, 1737):
         full, win = asr_out[f"enc_full_{frames}"], asr_out[f"enc_windowed_{frames}"]
         print(frames, tuple(full.shape), "full vs windowed max diff", float((full - win).abs().max()))
 

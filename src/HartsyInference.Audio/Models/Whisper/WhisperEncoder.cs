@@ -28,9 +28,8 @@ namespace HartsyInference.Audio.Models.Whisper;
 /// <c>head_dim^(-0.5)</c> on QK^T. We use the standard form via
 /// <see cref="IBackend.ScaledDotProductAttention"/> and the weights load unchanged.</para>
 ///
-/// <para><b>Key projection has no bias</b>: HF safetensors omit
-/// <c>self_attn.k_proj.bias</c>; <see cref="WhisperOps.ProjectLinear"/> handles a null
-/// bias by skipping the broadcast-add.</para></remarks>
+/// <para><b>Key projection has no bias</b> in Whisper: HF safetensors omit <c>self_attn.k_proj.bias</c>, and the
+/// shared layer applies one only when a checkpoint stores it (Qwen3-ASR's audio tower does).</para></remarks>
 public sealed unsafe class WhisperEncoder : IDisposable
 {
     private readonly WhisperConfig _cfg;
@@ -264,7 +263,8 @@ public sealed unsafe class WhisperEncoder : IDisposable
     }
 }
 
-/// <summary>Single Whisper encoder block: pre-norm self-attention → residual → pre-norm MLP → residual; identical structure to GPT-2 / CLIP — Whisper diverges only in the lack of a key bias and (in OpenAI's reference) the split Q/K scaling, both handled at the projection / SDPA level.</summary>
+/// <summary>Single Whisper encoder block: pre-norm self-attention, residual, pre-norm MLP, residual (the GPT-2 / CLIP structure).
+/// A key bias is applied only when the checkpoint stores one (Whisper has none; Qwen3-ASR's audio tower does).</summary>
 internal sealed unsafe class WhisperEncoderLayer
 {
     private readonly WhisperConfig _cfg;

@@ -30,7 +30,8 @@ public sealed class Qwen3AsrRecognizer : IDisposable
 
     private readonly Qwen3AsrThinker _recognizer;
     private readonly Qwen3AsrThinker? _aligner;
-    private readonly Qwen3AsrTokenizer _tokenizer;
+    private readonly IQwen3AsrPrompts _prompts;
+    private readonly IDisposable? _tokenizer;
     private readonly MelSpectrogramExtractor _mel;
     private readonly IDisposable? _owned;
     private int _disposed;
@@ -38,9 +39,15 @@ public sealed class Qwen3AsrRecognizer : IDisposable
     /// <summary>Wraps loaded models and the tokenizer, which this recognizer then owns, as it owns <paramref name="owned"/> (the
     /// sources of their weights, released after the models).</summary>
     public Qwen3AsrRecognizer(Qwen3AsrThinker recognizer, Qwen3AsrThinker? aligner, Qwen3AsrTokenizer tokenizer, IDisposable? owned = null)
+        : this(recognizer, aligner, (IQwen3AsrPrompts)tokenizer, owned)
+    {
+    }
+
+    /// <summary>Wraps loaded models with any prompt builder (tests use small token ids for tiny models).</summary>
+    internal Qwen3AsrRecognizer(Qwen3AsrThinker recognizer, Qwen3AsrThinker? aligner, IQwen3AsrPrompts prompts, IDisposable? owned)
     {
         ArgumentNullException.ThrowIfNull(recognizer);
-        ArgumentNullException.ThrowIfNull(tokenizer);
+        ArgumentNullException.ThrowIfNull(prompts);
         if (recognizer.Config.IsForcedAligner) throw new ArgumentException("The recogniser checkpoint is a forced aligner.", nameof(recognizer));
         if (aligner is { Config.IsForcedAligner: false })
             throw new ArgumentException("The aligner checkpoint is not a forced aligner.", nameof(aligner));
@@ -48,7 +55,8 @@ public sealed class Qwen3AsrRecognizer : IDisposable
             throw new ArgumentException("The recogniser and the aligner take different mel bins.", nameof(aligner));
         _recognizer = recognizer;
         _aligner = aligner;
-        _tokenizer = tokenizer;
+        _prompts = prompts;
+        _tokenizer = prompts as IDisposable;
         _owned = owned;
         _mel = new MelSpectrogramExtractor(MelSpectrogramExtractor.WhisperConfig(recognizer.Config.Audio.NumMelBins));
     }
@@ -86,7 +94,9 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         _aligner is null ? _recognizer.EnumerateWeights() : _recognizer.EnumerateWeights().Concat(_aligner.EnumerateWeights());
 
     /// <summary>Transcribes <paramref name="pcm16k"/> (mono, <see cref="SampleRate"/>); word times need the aligner and are
-    /// skipped when <paramref name="options"/> turns them off.</summary>
+    /// skipped when <paramref name="options"/> turns them off. A chunk detected as a language the aligner cannot split into
+    /// words (Japanese, Korean) keeps its text and gets no word times (<see cref="Qwen3AsrTranscription.AlignmentSkipped"/>).</summary>
+    /// <exception cref="NotSupportedException">Word times are asked for a forced Japanese or Korean.</exception>
     public Qwen3AsrTranscription Transcribe(IBackend backend, ReadOnlySpan<float> pcm16k, Qwen3AsrOptions? options = null,
         CancellationToken cancel = default)
     {
@@ -97,15 +107,18 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         if (timed && _aligner is null) throw new InvalidOperationException("Word times need the forced aligner, which was not loaded.");
         if (pcm16k.IsEmpty) throw new ArgumentException("The recording contains no audio samples.", nameof(pcm16k));
         string? forced = string.IsNullOrWhiteSpace(opts.Language) ? null : Qwen3AsrText.NormalizeLanguageName(opts.Language);
+        if (timed && forced is not null && !Qwen3AsrText.CanSplitWords(forced))
+            throw new NotSupportedException($"Word times for {forced} need upstream's word tokeniser, which is not ported.");
 
         float[] audio = Qwen3AsrText.NormalizeRange(pcm16k);
-        IReadOnlyList<(float[] Samples, double OffsetSeconds)> chunks =
-            Qwen3AsrText.SplitAudio(audio, SampleRate, timed ? MaxAlignedChunkSeconds : MaxTextChunkSeconds);
+        double maxChunk = opts.MaxChunkSeconds ?? (timed ? MaxAlignedChunkSeconds : MaxTextChunkSeconds);
+        IReadOnlyList<(float[] Samples, double OffsetSeconds)> chunks = Qwen3AsrText.SplitAudio(audio, SampleRate, maxChunk);
         List<string> languages = [];
         List<string> texts = [];
         List<Qwen3AsrWord> words = [];
         int generated = 0;
         bool truncated = false;
+        bool skipped = false;
         foreach ((float[] samples, double offset) in chunks)
         {
             cancel.ThrowIfCancellationRequested();
@@ -115,7 +128,11 @@ public sealed class Qwen3AsrRecognizer : IDisposable
             truncated |= hitLimit;
             languages.Add(language);
             texts.Add(text);
-            if (timed && text.Trim().Length > 0)
+            if (timed && text.Trim().Length > 0 && !Qwen3AsrText.CanSplitWords(language))
+            {
+                skipped = true;
+            }
+            else if (timed && text.Trim().Length > 0)
             {
                 foreach (Qwen3AsrWord word in Align(backend, mel, frames, text, language, opts, cancel))
                 {
@@ -134,6 +151,7 @@ public sealed class Qwen3AsrRecognizer : IDisposable
             Words = words,
             GeneratedTokens = generated,
             HitTokenLimit = truncated,
+            AlignmentSkipped = skipped,
         };
     }
 
@@ -176,10 +194,10 @@ public sealed class Qwen3AsrRecognizer : IDisposable
     {
         int audioTokens = _recognizer.Config.Audio.AudioTokens(frames);
         if (audioTokens < 1) throw new ArgumentException($"{frames} mel frames yield no audio token.");
-        int[] prompt = _tokenizer.RecognizerPrompt(audioTokens, opts.Context, forced);
+        int[] prompt = _prompts.RecognizerPrompt(audioTokens, opts.Context, forced);
         using Tensor rows = _recognizer.EncodeAudio(backend, mel, frames, opts.AttentionSpan);
-        int[] ids = _recognizer.Greedy(backend, prompt, rows, Qwen3AsrTokenizer.StopIds, opts.MaxNewTokens, out bool hitLimit, cancel);
-        (string language, string text) = Qwen3AsrText.ParseOutput(_tokenizer.Decode(ids), forced);
+        int[] ids = _recognizer.Greedy(backend, prompt, rows, _prompts.StopIds, opts.MaxNewTokens, out bool hitLimit, cancel);
+        (string language, string text) = Qwen3AsrText.ParseOutput(_prompts.Decode(ids), forced);
         return (language, text, ids.Length, hitLimit);
     }
 
@@ -190,7 +208,7 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         IReadOnlyList<string> units = Qwen3AsrText.SplitWords(text, language);
         if (units.Count == 0) return [];
         int audioTokens = aligner.Config.Audio.AudioTokens(frames);
-        int[] ids = _tokenizer.AlignerPrompt(audioTokens, units);
+        int[] ids = _prompts.AlignerPrompt(audioTokens, units);
         using Tensor rows = aligner.EncodeAudio(backend, mel, frames, opts.AttentionSpan);
         float[] logits = aligner.Logits(backend, ids, rows, cancel);
         int classes = aligner.Config.Text.VocabSize;
@@ -232,7 +250,7 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _recognizer.Dispose();
         _aligner?.Dispose();
-        _tokenizer.Dispose();
+        _tokenizer?.Dispose();
         _owned?.Dispose();
     }
 

@@ -87,8 +87,7 @@ public static class Qwen3AsrText
     public static IReadOnlyList<string> SplitWords(string text, string? language = null)
     {
         ArgumentNullException.ThrowIfNull(text);
-        if (language is not null && (language.Equals("japanese", StringComparison.OrdinalIgnoreCase)
-            || language.Equals("korean", StringComparison.OrdinalIgnoreCase)))
+        if (!CanSplitWords(language))
         {
             throw new NotSupportedException($"Forced alignment of {language} needs upstream's word tokeniser, which is not ported.");
         }
@@ -120,6 +119,12 @@ public static class Qwen3AsrText
         }
         return words;
     }
+
+    /// <summary>False for the languages <see cref="SplitWords"/> refuses: Japanese and Korean, which upstream splits with nagisa
+    /// and soynlp.</summary>
+    public static bool CanSplitWords(string? language) =>
+        language is null || !(language.Equals("japanese", StringComparison.OrdinalIgnoreCase)
+            || language.Equals("korean", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Upstream <c>fix_timestamp</c>: values outside the longest non-decreasing run are replaced, one or two in a row
     /// by the nearer kept neighbour, longer runs by linear interpolation between the kept values around them; results are

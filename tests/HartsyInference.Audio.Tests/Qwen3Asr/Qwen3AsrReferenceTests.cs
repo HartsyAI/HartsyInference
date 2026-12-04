@@ -22,6 +22,7 @@ public sealed unsafe class Qwen3AsrReferenceTests(ITestOutputHelper output)
     [InlineData(250)]
     [InlineData(300)]
     [InlineData(437)]
+    [InlineData(1737)]
     public void AudioTower_MatchesUpstream_FullAndWindowed(int frames)
     {
         using Loaded asr = Loaded.Open("asr");
