@@ -67,6 +67,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         ArgumentNullException.ThrowIfNull(noise);
         if (latentHeight <= 0) throw new ArgumentOutOfRangeException(nameof(latentHeight), "The latent height is positive.");
         if (latentWidth <= 0) throw new ArgumentOutOfRangeException(nameof(latentWidth), "The latent width is positive.");
+        LogDeviceMemory("before the denoise plan");
 
         if (_dit.StreamsBlockWeights)
         {
@@ -271,6 +272,27 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
+    /// <summary>Logs the device's memory at <paramref name="when"/>, after a sync so stream-ordered frees have landed: what the driver reports free and the
+    /// allocator pool's, the weights' and the activations' shares. Nothing on a backend that reports no device memory.</summary>
+    private void LogDeviceMemory(string when)
+    {
+        DeviceMemoryUsage usage = Backend.GetDeviceMemoryUsage();
+        if (usage.TotalBytes <= 0) return;
+        Backend.Sync();
+        usage = Backend.GetDeviceMemoryUsage();
+        Logs.Info($"[MovieRollPipeline] Device memory {when}: {DescribeDeviceMemory(usage)}.");
+    }
+
+    /// <summary>One reading as a log fragment, in MiB; a figure the backend does not report is left out.</summary>
+    internal static string DescribeDeviceMemory(DeviceMemoryUsage usage)
+    {
+        string text = $"free {usage.FreeBytes >> 20} MiB of {usage.TotalBytes >> 20} MiB";
+        if (usage.PoolReservedBytes >= 0) text += $", pool reserved {usage.PoolReservedBytes >> 20} MiB (used {usage.PoolUsedBytes >> 20} MiB)";
+        if (usage.WeightBytes >= 0) text += $", weights {usage.WeightBytes >> 20} MiB";
+        if (usage.ActivationBytes >= 0) text += $", activations {usage.ActivationBytes >> 20} MiB";
+        return text;
+    }
+
     /// <summary>Returns the device memory the streamed blocks freed to the stream-ordered pool, so the card holds only what is live.</summary>
     private void ReleaseStreamedPool() => (_poolCache ?? Backend.StreamingCache)?.DrainAndReleasePool();
 
@@ -304,6 +326,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             try
             {
                 int chunk = _vae.ChunkFramesFor((int)unscaled.Shape[3], (int)unscaled.Shape[4], DecodeActivationBytes);
+                LogDeviceMemory("at the start of the decode (decoder weights placed)");
                 Tensor frames = Profiled(Backend, "decode", () => _vae.Decode(Backend, unscaled, chunk));
                 Backend.Sync();
                 Logs.Info($"[MovieRollPipeline] VAE decode took {Stopwatch.GetElapsedTime(decodeStart).TotalSeconds:F1} s.");

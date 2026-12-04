@@ -9,7 +9,7 @@ using Spectre.Console.Cli;
 namespace HartsyInference.Cli;
 
 /// <summary>Entry point for the unified <c>hartsy</c> CLI: registers every per-modality generate command plus the catalog/cache commands.</summary>
-/// <remarks>Launches the interactive REPL when run with no arguments.</remarks>
+/// <remarks>Launches the interactive REPL when run with no arguments other than knob flags.</remarks>
 public static class Program
 {
     /// <summary>The configured minimum log level, or Warning when unset or unparsable.</summary>
@@ -60,7 +60,8 @@ public static class Program
 
         using IDisposable? refused = ModelAcquisition.RefuseAtStart(InteractivePrompt.CanAsk);
 
-        if (args.Length == 0)
+        // Knob flags alone (--set, --profile, --settings-file) still start the REPL, so one process can run several generations under the same settings.
+        if (WithoutKnobArgs(args).Length == 0)
         {
             using ReplSession repl = new ReplSession();
             return repl.Run();
