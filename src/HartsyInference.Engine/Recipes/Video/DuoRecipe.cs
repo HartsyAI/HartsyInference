@@ -20,9 +20,10 @@ namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>Duo v1 (inclusionAI) recipe: MiniMax-H3's Ref2VA video and audio DiT with the Duo LoRA merged at load, the H3 video and
 /// audio VAE decoders, and a <see cref="DuoSession"/> per generation. One instance serves the causal releases (Euler steps) and one the
-/// distilled release (<paramref name="distilled"/>: clean estimate and re-noise). No Intent model and no speech recognizer run: the Intent rows, the
-/// reference latent and the noise come from a run folder (see <see cref="DuoRecipePipeline.RunFolderKey"/>), so no text encoder is loaded.
-/// Not verified on released weights.</summary>
+/// distilled release (<paramref name="distilled"/>: clean estimate and re-noise). No Intent model and no speech recognizer run: the Intent rows and
+/// the noise come from a run folder (see <see cref="DuoRecipePipeline.RunFolderKey"/>), so no text encoder is loaded. The reference is the
+/// folder's encoded rows, or a portrait (the request's one reference image, or the folder's <c>referenceImage</c>) that the video VAE's
+/// encoder encodes. Not verified on released weights.</summary>
 public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 {
     /// <summary>The LoRA key prefix of a causal checkpoint.</summary>
@@ -60,7 +61,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
     public VideoConstraints Constraints { get; } = new VideoConstraints { Frames = new FrameGrid(17, 17, FrameNormalization.Reject) };
 
     /// <inheritdoc/>
-    public VideoFeatures Supports => VideoFeatures.None;
+    /// <remarks>One reference image: the assistant's portrait, encoded into the reference rows.</remarks>
+    public VideoFeatures Supports => VideoFeatures.ReferenceImages;
 
     /// <inheritdoc/>
     /// <remarks>The run folder, its keys and the history size are checked when the pipeline reads them.</remarks>
@@ -274,7 +276,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 
     private static DuoCodecs LoadCodecs(DuoAssets assets, List<IDisposable> loaders)
     {
-        (MiniMaxH3VideoVaeDecoder video, _) = MiniMaxH3Recipe.LoadVideoVae(assets.VideoVae, loaders);
+        // The encoder borrows the same mapped file as the decoder and owns nothing of its own.
+        (MiniMaxH3VideoVaeDecoder video, MiniMaxH3VideoVaeEncoder? encoder) = MiniMaxH3Recipe.LoadVideoVae(assets.VideoVae, loaders);
         loaders.Add(video);
         (MiniMaxH3AudioVaeDecoder? audio, MiniMaxH3AudioVaeEncoder? audioEncoder) = MiniMaxH3Recipe.LoadAudioVae(assets.AudioVae, loaders);
         audioEncoder?.Dispose();
@@ -284,6 +287,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         // Upstream decodes each audio block on its own, so the stream takes no context and no lookahead.
         return new DuoCodecs(backend => DuoVideoStreamDecoder.ForH3(video, backend),
             backend => DuoAudioStreamDecoder.ForH3(audio, backend, spec, lookaheadSteps: 0, contextSteps: 0),
-            () => video.EnumerateWeights().Concat(audio.EnumerateWeights()));
+            () => video.EnumerateWeights().Concat(audio.EnumerateWeights()))
+        {
+            ReferenceEncoder = encoder,
+        };
     }
 }

@@ -2,6 +2,7 @@ using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Duo;
@@ -9,11 +10,16 @@ using HartsyInference.ModelAssets.Duo;
 namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>One Duo generation's input, checked against the request before anything is computed: the packed sample, the run read from its
-/// folder, and the history rows the cache must hold.</summary>
+/// folder, and the history rows the cache must hold. The reference comes one of three ways: pre-encoded rows in the folder
+/// (<c>referenceVideo</c>, the expert and parity input), a portrait the folder names (<c>referenceImage</c>), or the request's one reference image.
+/// For a portrait, <see cref="Portrait"/> holds it decoded upright and <see cref="DuoRun.ReferenceVideo"/> is empty until the pipeline encodes it.</summary>
 internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheRows)
 {
     private const int PixelsPerLatent = 16;
     private const int SizeMultiple = 32;
+
+    /// <summary>The portrait to encode into the reference rows, or null when the folder holds them.</summary>
+    public ImageData? Portrait { get; init; }
 
     /// <summary>Reads the run folder named by the request. The geometry comes from the settings and the Intent row counts from the folder's
     /// file lengths; <see cref="DuoRunFiles.Read"/> then checks every file.</summary>
@@ -58,7 +64,8 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         };
 
         int cacheRows = HistoryRows(sample, window == -1 ? blocks : Math.Min((window / codec.Frames) - 1, blocks));
-        DuoRun run = DuoRunFiles.Read(folder, sample, config.TextDim, config.VideoPatchDim, config.AudioLatentsDim);
+        ImageData? portrait = ResolvePortrait(request, shape);
+        DuoRun run = DuoRunFiles.Read(folder, sample, config.TextDim, config.VideoPatchDim, config.AudioLatentsDim, encodedReference: portrait is null);
         if (distilled != (run.Renoise is not null))
         {
             throw new ArgumentException(distilled
@@ -73,7 +80,39 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
                 nameof(settings));
         }
         RequireStageGrid(run.Steps, run.Shift, distilled);
-        return new DuoRunInput(sample, run, cacheRows);
+        return new DuoRunInput(sample, run, cacheRows) { Portrait = portrait };
+    }
+
+    /// <summary>The portrait to encode, from the request or the folder; null when the folder holds encoded rows. Exactly one source is accepted.</summary>
+    /// <exception cref="ArgumentException">No reference, or more than one.</exception>
+    /// <exception cref="InvalidDataException">The folder's portrait is not a PNG or JPEG the engine decodes.</exception>
+    private static ImageData? ResolvePortrait(VideoRequest request, DuoRunShape shape)
+    {
+        ImageData? requested = request.ReferenceImages is { Count: > 0 } images ? images[0] : null;
+        int sources = (requested is null ? 0 : 1) + (shape.ReferenceImage is null ? 0 : 1) + (shape.ReferenceLatent ? 1 : 0);
+        if (sources != 1)
+        {
+            throw new ArgumentException(sources == 0
+                ? "Duo needs a reference: a reference image on the request, or referenceImage or referenceVideo in the run folder's manifest."
+                : "Duo takes one reference; the request's reference image, the folder's referenceImage and its referenceVideo are alternatives. Give one.",
+                nameof(request));
+        }
+        if (requested is not null)
+        {
+            return requested;
+        }
+        if (shape.ReferenceImage is not { } path)
+        {
+            return null;
+        }
+        try
+        {
+            return ImageDataCodec.DecodeUpright(File.ReadAllBytes(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or InvalidDataException)
+        {
+            throw new InvalidDataException($"referenceImage: '{Path.GetFileName(path)}' is not an image this engine can decode (8-bit RGB or RGBA PNG, or baseline JPEG). {ex.Message}", ex);
+        }
     }
 
     /// <summary>The flow times of the release's own sampler, which the AdaLN tables hold: <c>grid(51, shift 1)</c> for the causal releases,
@@ -209,6 +248,16 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         if (request.TrimVideoStartFrames != 0 || request.TrimVideoEndFrames != 0 || request.VideoBoomerang)
         {
             return "Duo returns audio on the video clock; trim and boomerang would break the sync.";
+        }
+        if (request.ReferenceImages is { Count: > 1 })
+        {
+            return $"Duo takes one reference image, the assistant's portrait; got {request.ReferenceImages.Count}.";
+        }
+        // A relative folder is resolved later (under the models root over HTTP), so only an absolute one is read here.
+        if (request.ReferenceImages is { Count: 1 } && Option(request, DuoRecipePipeline.RunFolderKey) is { } folder && Path.IsPathRooted(folder)
+            && DuoRunFiles.NamesReference(folder) == true)
+        {
+            return "Duo takes one reference; the run folder already names referenceVideo or referenceImage, so leave the request's reference image out.";
         }
         if (settings.Width <= 0 || settings.Height <= 0 || settings.Width % SizeMultiple != 0 || settings.Height % SizeMultiple != 0)
         {

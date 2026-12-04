@@ -107,6 +107,7 @@ Desktop.ini
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s2_*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/encoder/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/LtxVideo2VaeEncoder/*.safetensors
+!/tests/HartsyInference.Diffusion.Tests/Fixtures/Duo/duo_l3_*.safetensors
 *.gguf
 *.ckpt
 *.pt

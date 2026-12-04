@@ -3,6 +3,8 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes;
@@ -488,6 +490,90 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
         Refused(Request((DuoRecipePipeline.WindowFramesKey, 17)), settings);
         // A history past the cached forward's row limit is refused before any work.
         Refused(request, settings with { Width = 2048, Height = 2048 });
+    }
+
+    /// <summary>A portrait named by the run folder, or given as the request's reference image, is fitted and encoded by the video VAE's encoder at
+    /// generation, and gives the clip of the same portrait encoded ahead into the folder's referenceVideo (the expert input). Another portrait
+    /// gives another clip, so the reference reaches the output.</summary>
+    [Fact]
+    public async Task APortraitInTheFolderOrOnTheRequestGivesTheClipOfItsEncodedRows()
+    {
+        MiniMaxH3VideoVaeEncoder encoder = DuoReleaseFixture.ReferenceEncoder();
+        using DuoRecipePipeline pipeline = new DuoRecipe().Build(
+            new RecipeContext { CheckpointPath = _release.Release, Backend = _backend }, (_, _) => DuoReleaseFixture.Codecs(encoder));
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        const int width = 90, height = 70;
+        byte[] portrait = DuoReleaseFixture.Portrait(width, height, seed: 3);
+        byte[] fitted = DuoReferenceImage.Fit(portrait, width, height, DuoReleaseFixture.Size, DuoReleaseFixture.Size);
+        float[] rows = DuoReferenceImage.EncodeRows(_backend, encoder, fitted, DuoReleaseFixture.Size, DuoReleaseFixture.Size, new MiniMaxH3Config());
+        byte[] bytes = new byte[rows.Length * sizeof(float)];
+        Buffer.BlockCopy(rows, 0, bytes, 0, bytes.Length);
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "reference.bin"), bytes);
+        VideoGenerationResult encoded = pipeline.Generate(request, settings, null, default);
+
+        string manifestPath = Path.Combine(_release.RunFolder, "manifest.json");
+        string manifest = File.ReadAllText(manifestPath);
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "portrait.png"), PngEncoder.Encode(portrait, width, height));
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"", "\"referenceImage\": \"portrait.png\"",
+            StringComparison.Ordinal));
+        VideoGenerationResult fromFolder = pipeline.Generate(request, settings, null, default);
+
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\", ", "", StringComparison.Ordinal));
+        VideoRequest withImage = request with { ReferenceImages = [new ImageData { Rgb = portrait, Width = width, Height = height }] };
+        VideoPlan plan = await Plan(withImage);
+        Assert.True(plan.IsValid, string.Join("; ", plan.Issues.Select(i => i.Message)));
+        VideoGenerationResult fromRequest = pipeline.Generate(withImage, plan.EffectiveSettings, null, default);
+
+        VideoRequest other = request with
+        {
+            ReferenceImages = [new ImageData { Rgb = DuoReleaseFixture.Portrait(width, height, seed: 4), Width = width, Height = height }],
+        };
+        VideoGenerationResult fromOther = pipeline.Generate(other, plan.EffectiveSettings, null, default);
+
+        foreach (VideoGenerationResult result in new[] { fromFolder, fromRequest })
+        {
+            Assert.Equal(encoded.Frames.SelectMany(f => f.Rgb), result.Frames.SelectMany(f => f.Rgb));
+            Assert.Equal(encoded.Audio!.Channels[0], result.Audio!.Channels[0]);
+        }
+        Assert.NotEqual(encoded.Audio!.Channels[0], fromOther.Audio!.Channels[0]);
+    }
+
+    /// <summary>The reference comes one way only, a portrait needs an encoder, and the folder's portrait must decode.</summary>
+    [Fact]
+    public async Task AReferenceGivenTwiceOrNotAtAllOrUnencodableIsRefused()
+    {
+        using DuoRecipePipeline pipeline = Build();
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        ImageData image = new() { Rgb = DuoReleaseFixture.Portrait(64, 64, seed: 5), Width = 64, Height = 64 };
+        string manifestPath = Path.Combine(_release.RunFolder, "manifest.json");
+        string manifest = File.ReadAllText(manifestPath);
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "portrait.png"), PngEncoder.Encode(image.Rgb, 64, 64));
+
+        ArgumentException twice = Assert.Throws<ArgumentException>(
+            () => pipeline.Generate(request with { ReferenceImages = [image] }, settings, null, default));
+        Assert.Contains("one reference", twice.Message, StringComparison.Ordinal);
+        // Both refusals are blocking plan issues, before any weights load.
+        Assert.False((await Plan(request with { ReferenceImages = [image] })).IsValid);
+        Assert.False((await Plan(request with { ReferenceImages = [image, image] })).IsValid);
+
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"",
+            "\"referenceVideo\": \"reference.bin\", \"referenceImage\": \"portrait.png\"", StringComparison.Ordinal));
+        Assert.Contains("both", Assert.Throws<InvalidDataException>(() => pipeline.Generate(request, settings, null, default)).Message,
+            StringComparison.Ordinal);
+
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\", ", "", StringComparison.Ordinal));
+        Assert.Contains("needs a reference", Assert.Throws<ArgumentException>(() => pipeline.Generate(request, settings, null, default)).Message,
+            StringComparison.Ordinal);
+
+        // The fake codecs carry no encoder, as a decode-only VAE file would.
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"", "\"referenceImage\": \"portrait.png\"",
+            StringComparison.Ordinal));
+        Assert.Throws<NotSupportedException>(() => pipeline.Generate(request, settings, null, default));
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "portrait.png"), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        Assert.Contains("referenceImage", Assert.Throws<InvalidDataException>(() => pipeline.Generate(request, settings, null, default)).Message,
+            StringComparison.Ordinal);
     }
 
     /// <summary>The outside file holds 3 bytes, so a reader that sized it would complain about its rows and not its place.</summary>
