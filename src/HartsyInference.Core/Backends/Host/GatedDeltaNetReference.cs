@@ -87,7 +87,7 @@ public static class GatedDeltaNetReference
         AdvanceHistory(hist, mixed, seq, kernel, convDim);
     }
 
-    /// <summary>Host <see cref="IBackend.SsmDeltaPrefill"/>.</summary>
+    /// <summary>Host <see cref="IBackend.SsmDeltaPrefill"/>; <paramref name="sigmoidGate"/> gives the Qwen4 output gate of <see cref="IBackend.SsmDeltaPrefillSigmoidGate"/>.</summary>
     public static unsafe void DeltaScan(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
         Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps, bool sigmoidGate = false)
     {
@@ -243,7 +243,7 @@ public static class GatedDeltaNetReference
         for (int c = 0; c < dim; c++) x[c] = x[c] * inv * postScale;
     }
 
-    /// <summary>Qwen3.5's gated norm, norm first then gate: <c>o = rmsnorm(o)·normW·silu(z)</c>.</summary>
+    /// <summary>Qwen3.5's gated norm, norm first then gate: <c>o = rmsnorm(o)·normW·silu(z)</c>, or <c>sigmoid(z)</c> when <paramref name="sigmoidGate"/> is set (Qwen4).</summary>
     private static unsafe void GatedNorm(float* o, float* z, float* normW, int dim, float eps, bool sigmoidGate)
     {
         float var = 0f;

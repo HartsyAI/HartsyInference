@@ -37,7 +37,8 @@ public partial interface IBackend
         GatedDeltaNetReference.DeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps);
 
     /// <summary>The Qwen4 delta-rule prefill: <see cref="SsmDeltaPrefill"/> with the output gate <c>rmsnorm(o)·normW·sigmoid(z)</c>.
-    /// The default refuses the call: only a backend that implements it runs it.</summary>
+    /// The default refuses rather than falling back to the host: the gate is a Qwen4 kernel path, and a silent SiLU fallback would be wrong.
+    /// Kept as a separate op until the GPU phase, when it folds into <see cref="SsmDeltaPrefill"/> behind a gate argument.</summary>
     void SsmDeltaPrefillSigmoidGate(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
         Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps) =>
         throw NotSupportedPrimitive(nameof(SsmDeltaPrefillSigmoidGate));
