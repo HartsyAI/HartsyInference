@@ -42,12 +42,25 @@ public sealed class Qwen3AsrTokenizer : IDisposable
         }
     }
 
-    /// <summary>Loads <c>vocab.json</c>, <c>merges.txt</c> and <c>tokenizer_config.json</c> from a checkpoint folder.</summary>
-    public static Qwen3AsrTokenizer FromDirectory(string directory)
+    /// <summary>Loads <c>vocab.json</c> and <c>merges.txt</c> from the first folder and the union of the folders'
+    /// <c>tokenizer_config.json</c> added tokens: the aligner's adds <c>&lt;timestamp&gt;</c> to the recogniser's.</summary>
+    /// <exception cref="InvalidDataException">Two folders give one id different contents.</exception>
+    public static Qwen3AsrTokenizer FromDirectories(params string[] directories)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
-        IReadOnlyDictionary<int, (string, bool)> added = ReadAddedTokens(File.ReadAllText(Path.Combine(directory, "tokenizer_config.json")));
-        Qwen2Tokenizer bpe = new(Path.Combine(directory, "vocab.json"), Path.Combine(directory, "merges.txt"));
+        ArgumentNullException.ThrowIfNull(directories);
+        if (directories.Length == 0) throw new ArgumentException("At least one folder is needed.", nameof(directories));
+        Dictionary<int, (string Content, bool Special)> added = [];
+        foreach (string directory in directories)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+            foreach ((int id, (string Content, bool Special) token) in ReadAddedTokens(File.ReadAllText(Path.Combine(directory, "tokenizer_config.json"))))
+            {
+                if (added.TryGetValue(id, out (string Content, bool Special) seen) && seen != token)
+                    throw new InvalidDataException($"Added token {id} is '{seen.Content}' in one tokenizer and '{token.Content}' in another.");
+                added[id] = token;
+            }
+        }
+        Qwen2Tokenizer bpe = new(Path.Combine(directories[0], "vocab.json"), Path.Combine(directories[0], "merges.txt"));
         try
         {
             return new Qwen3AsrTokenizer(bpe, added);
@@ -123,6 +136,8 @@ public sealed class Qwen3AsrTokenizer : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(audioTokens, 1);
         ArgumentNullException.ThrowIfNull(words);
+        if (!_literals.ContainsKey(Timestamp))
+            throw new InvalidOperationException("The tokenizer has no <timestamp> token; load the aligner's tokenizer_config.json too.");
         StringBuilder sb = new();
         sb.Append(AudioStart).Insert(sb.Length, AudioPad, audioTokens).Append(AudioEnd);
         foreach (string word in words) sb.Append(word).Append(Timestamp).Append(Timestamp);

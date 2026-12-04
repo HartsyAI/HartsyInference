@@ -111,6 +111,16 @@ public sealed class Qwen3AsrTextTests
     }
 
     [Fact]
+    public void Tokenizer_OfTheRecognizerAlone_RefusesTheAlignerPrompt()
+    {
+        IReadOnlyDictionary<int, (string Content, bool Special)> added =
+            Qwen3AsrTokenizer.ReadAddedTokens(File.ReadAllText(Path.Combine(Dir, "released_recognizer_tokenizer_config.json")));
+        Assert.False(added.ContainsKey(151_705));
+        using Qwen3AsrTokenizer tokenizer = new(new Qwen2Tokenizer(), added);
+        Assert.Throws<InvalidOperationException>(() => tokenizer.AlignerPrompt(2, ["Hello"]));
+    }
+
+    [Fact]
     public void Config_ReadsTheReleasedRecognizerAndAligner()
     {
         Qwen3AsrConfig asr = Qwen3AsrConfig.FromJson(File.ReadAllText(Path.Combine(Dir, "released_recognizer_config.json")));

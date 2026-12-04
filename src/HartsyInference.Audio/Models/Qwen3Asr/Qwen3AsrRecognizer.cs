@@ -66,7 +66,9 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         {
             Qwen3AsrThinker recognizer = OpenThinker(recognizerDirectory, sources, models);
             Qwen3AsrThinker? aligner = alignerDirectory is null ? null : OpenThinker(alignerDirectory, sources, models);
-            Qwen3AsrTokenizer tokenizer = Qwen3AsrTokenizer.FromDirectory(recognizerDirectory);
+            Qwen3AsrTokenizer tokenizer = alignerDirectory is null
+                ? Qwen3AsrTokenizer.FromDirectories(recognizerDirectory)
+                : Qwen3AsrTokenizer.FromDirectories(recognizerDirectory, alignerDirectory);
             models.Add(tokenizer);
             return new Qwen3AsrRecognizer(recognizer, aligner, tokenizer, new DisposeAll(sources));
         }
