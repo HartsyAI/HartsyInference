@@ -983,6 +983,9 @@ public sealed unsafe class HunyuanVideo15Dit : IDisposable, IStreamableDenoiser
     private static Tensor F32(IReadOnlyDictionary<string, Tensor> w, string key) =>
         w.TryGetValue(key, out Tensor? tensor) ? TensorCasts.EnsureF32(tensor) : throw new KeyNotFoundException($"HunyuanVideo-1.5 DiT is missing '{key}'.");
 
+    /// <summary>Frees the RoPE tables this DiT placed on <paramref name="backend"/> (see <see cref="HunyuanImageRope.ReleaseDeviceTables"/>); the next forward places them again.</summary>
+    public void ReleaseRopeTables(IBackend backend) => _rope.ReleaseDeviceTables(backend);
+
     /// <inheritdoc/>
     public void Dispose()
     {

@@ -67,6 +67,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         ArgumentNullException.ThrowIfNull(noise);
         if (latentHeight <= 0) throw new ArgumentOutOfRangeException(nameof(latentHeight), "The latent height is positive.");
         if (latentWidth <= 0) throw new ArgumentOutOfRangeException(nameof(latentWidth), "The latent width is positive.");
+        ReleaseBeforeDenoise();
         LogDeviceMemory("before the denoise plan");
 
         if (_dit.StreamsBlockWeights)
@@ -111,6 +112,8 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             stream.Dispose();
             Backend.Sync();
             Backend.FreeWeights(_dit.EnumerateWeights());
+            // The RoPE tables are cached on the device between forwards; kept past the denoise they would sit beside the decode and in the next request's plan.
+            _dit.ReleaseRopeTables(Backend);
         }
     }
 
@@ -269,7 +272,23 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         {
             Backend.Sync();
             Backend.FreeWeights(_dit.EnumerateSharedWeights());
+            _dit.ReleaseRopeTables(Backend);
         }
+    }
+
+    /// <summary>Frees what an earlier generation left on the device that the denoise does not use, so the plan (the KV cache type and the resident prefix) reads the
+    /// same free memory on every run of one instance: the VAE decoder's weights, which the decode places and a profile that keeps models resident
+    /// (<c>vram.keepModels</c>, the default) leaves on the card (3,324 MiB for the released decoder, F32), then the allocator pool. Measured on the 4090 through
+    /// SwarmUI: the second generation of the default clip read 3,432 MB less free memory after the shared weights than the first, chose an F16 cache instead of
+    /// F32 and produced a different clip from the same seed. The decode places the decoder again (a host-to-device copy).</summary>
+    private void ReleaseBeforeDenoise()
+    {
+        if (_vaeResidency.IsResident)
+        {
+            Backend.Sync();
+            _vaeResidency.Release(force: true);
+        }
+        Backend.TrimMemoryPool();
     }
 
     /// <summary>Logs the device's memory at <paramref name="when"/>, after a sync so stream-ordered frees have landed: what the driver reports free and the
@@ -313,6 +332,11 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             using Tensor latents = Profiled(Backend, "sampling",
                 () => SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise));
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
+            // The DiT's weights, the streamed window and the KV cache are freed by now, but on the resident-prefix path their buffers sit in the allocator pool,
+            // which counts them as used: the decode's large allocations then fail once and recover only through the allocator's out-of-memory retry. Returning
+            // them to the driver here gives the decode the memory its guard (RequireDecodeFits) assumed.
+            Backend.Sync();
+            Backend.TrimMemoryPool();
             if (EngineKnobs.MovieRollDumpLatents.Value is { Length: > 0 } dumpPath) DumpLatents(dumpPath, latents);
             long decodeStart = Stopwatch.GetTimestamp();
             // The host's available memory at the start of the decode, so a slow decode carries its own explanation: a decode measured at 364 s against 24 s on a PC with 1 to 2 GB free paged.
