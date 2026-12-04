@@ -60,6 +60,29 @@ public sealed class Qwen3VlDecodeSession : IDisposable
     /// <summary>The rotary position the next text token takes.</summary>
     public int Position => _nextPosition;
 
+    /// <summary>Where the stream stands now, for a later <see cref="Rewind"/>.</summary>
+    public Qwen3VlSessionMark Mark()
+    {
+        ThrowIfUnusable();
+        return new Qwen3VlSessionMark(_length, _nextPosition);
+    }
+
+    /// <summary>Drops every token after <paramref name="mark"/>: the KV cache, the token count, the next rotary position and the captured rows
+    /// return to where they stood. Rows past it are overwritten by the next forward.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The mark lies past the stream's current length.</exception>
+    public void Rewind(Qwen3VlSessionMark mark)
+    {
+        ThrowIfUnusable();
+        if (mark.Length < 0 || mark.Length > _length || mark.Position < 0)
+            throw new ArgumentOutOfRangeException(nameof(mark), $"Mark at {mark.Length} tokens; the session holds {_length}.");
+        _cache.Truncate(mark.Length);
+        _length = mark.Length;
+        _nextPosition = mark.Position;
+    }
+
+    /// <summary>Empties the stream: no tokens, position 0. The cache keeps its capacity.</summary>
+    public void Reset() => Rewind(new Qwen3VlSessionMark(0, 0));
+
     /// <summary>Appends one segment, <paramref name="ids"/> with the vision blocks <paramref name="visuals"/> its placeholder runs hold (in
     /// order), and runs <paramref name="read"/> over the final-normed hidden state <c>[1, ids.Length, hidden]</c> of its rows.</summary>
     /// <exception cref="ArgumentException">An empty segment, a placeholder run that does not match its block, or deepstack features that do

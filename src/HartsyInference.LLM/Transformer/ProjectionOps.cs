@@ -38,15 +38,17 @@ internal static class ProjectionOps
         if (layerNorm) backend.LayerNorm(output, input, weight, bias!, eps);
         else backend.RmsNorm(output, input, weight, eps);
     }
-    /// <summary>True when every part can be byte-concatenated without losing a quantization companion.</summary>
+    /// <summary>True when every part can be byte-concatenated without losing a quantization companion or a LoRA adjunct.</summary>
     /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight keeps its dequant scale on <see cref="Tensor.QuantInfo"/>,
-    /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale.
-    /// Fusion is a decode-time dispatch saving; the separate projections are already the packed-weight fast path.</remarks>
+    /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale. A weight carrying a
+    /// <see cref="Tensor.LowRankAdjunct"/> would lose it the same way: the concatenation copies bytes, not the adjunct, and the LoRA would
+    /// silently drop out of the projection. Fusion is a decode-time dispatch saving; the separate projections are already the
+    /// packed-weight fast path, and each applies its own adjunct.</remarks>
     public static bool Fusable(params Tensor?[] parts)
     {
         foreach (Tensor? part in parts)
         {
-            if (part?.QuantInfo is not null) return false;
+            if (part?.QuantInfo is not null || part?.LowRankAdjunct is not null) return false;
         }
         return true;
     }
