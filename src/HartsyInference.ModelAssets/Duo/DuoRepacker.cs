@@ -14,7 +14,7 @@ public static class DuoRepacker
     /// <summary>The table file's metadata key naming its <see cref="DuoAdalnPrecision"/>; the backbone it was computed from is under
     /// <see cref="DuoRepackManifest.BackboneIdentitySource"/>.</summary>
     public const string PrecisionMetadata = "precision";
-    private const string IndexFileName = "model.safetensors.index.json";
+    internal const string IndexFileName = "model.safetensors.index.json";
 
     /// <summary>Writes the LoRA as an F32 safetensors file with the module names it has upstream, sorted, so a consumer needs neither torch nor a pickle reader.</summary>
     public static void WriteLoraSafetensors(DuoLoraSource lora, string outputPath)
@@ -348,7 +348,7 @@ public static class DuoRepacker
         return shards;
     }
 
-    private static void WriteIndex(string path, Dictionary<string, string> weightMap, long totalSize)
+    internal static void WriteIndex(string path, Dictionary<string, string> weightMap, long totalSize)
     {
         using FileStream stream = File.Create(path);
         using Utf8JsonWriter json = new(stream, new JsonWriterOptions { Indented = true });

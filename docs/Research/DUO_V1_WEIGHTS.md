@@ -80,7 +80,124 @@ Files of `inclusionAI/Duo-1.0-causal-base` @ `345945e9` (LFS sha256 checked agai
   data downloaded; script not committed).** 1,058 tensors: 64 text layers, final norm present, embedding and `lm_head` both [151936, 5120]
   BF16, 351 `model.visual.*` tensors. All 514 LoRA factors fit their base weight (A's columns equal the weight's inputs, B's rows its
   outputs, the head's B the cut 151,681), and the token delta's width equals the embedding's.
-- **Fit.** The base is 66.7 GB of BF16 (14 shards, byte-identical to MiniMax-H3's `text_encoder`). The engine's Qwen3-VL decoder loads every tensor (F32 on the CPU, 16-bit on a device), so the Intent fits neither the 4090 nor the GPU box's 62 GiB of host RAM today; a quantized or streamed Intent is phase B8.
+- **Fit.** The base is 66.7 GB of BF16 (14 shards, byte-identical to MiniMax-H3's `text_encoder`). Loaded as stored it fits neither the 4090 nor the GPU box's 62 GiB of host RAM; the route below re-quantizes it at load.
+
+## Intent fit (B8, built 2026-12-04; not yet run on released weights)
+
+**Route.** `DuoIntentModel.Open(intent, adapter, backend, new Qwen3VlChatModelOptions { ProjectionPrecision, HeadPrecision, QuantCachePath, ExtraStageBackends, StageLayers })`. The text decoder's projections (q, k, v, o, gate, up, down of all 64 layers) and optionally the head are converted once to a GGUF block type through the engine's existing converted-weight cache (`HfQuantCheckpoint` + `HfQuantWeightCache`, the MOSS-VL route): one tensor at a time is decoded from the mapped BF16 shards, quantized and appended to a cache file, which later loads map without converting. On CUDA the packed weights stay packed (CUDA has resident kernels for Q8_0, Q6_K, Q5_K and Q4_K); on the CPU they are widened to F32 after the round trip, so a CPU run computes with the rounded values a device holds. The Duo adapter is applied after the cache, as before: vocabulary cut to 151,681 rows (a row slice of the packed head), four embedding rows replaced in the stored BF16, and the rank-8 LoRA carried as unmerged F32 adjuncts on the packed projections and head, as PEFT runs it. The embedding is never quantized: it is a host gather table (F32, 2.9 GiB). The head stays BF16 unless `HeadPrecision` is set, because it alone gives the `<speak>`/`<wait>` logits. Layers split over the opening backend and `ExtraStageBackends` (an `LlmPlacement`; the hidden state is handed over through the host, the vision tower stays on the first device, the final norm and head go to the last), in proportion to free device memory or by explicit `StageLayers`. Each stage preloads what fits its device less 2 GiB; the rest is uploaded when an op reads it. A packed load turns off cached 16-bit casts on its device stages (`KeepPackedWeightCasts` keeps them), so a prefill GEMM dequantizes each packed weight transiently and the room stays with the KV cache. The split charges each layer its F32 KV cache at `PlannedTokens` (default 4,096) and logs a warning when a stage's share exceeds its room. Only a plain float checkpoint converts: an FP8, NF4 or GPTQ checkpoint is refused, since converting it would drop its scales. Nothing new was written for quantization itself: the cache, the GGUF quantizers, the packed CUDA kernels, the adjunct GEMM and the staged forward already existed; this phase connected them to the Qwen3-VL decoder and passed the M-RoPE tables and deepstack through the staged forward.
+
+**Why.** The engine already re-quantizes Hugging Face checkpoints at load with bounded memory, so no offline tool is needed: the cache write is the conversion, and it goes wherever `QuantCachePath` points. The default is the repository convention (`_gguf-cache` inside the checkpoint folder, as for MOSS-VL); a folder that cannot be written (a read-only release, a Hugging Face snapshot) is refused with a message naming `QuantCachePath`, rather than a 16 to 31 GiB cache landing in the home directory. The GPU jobs pass an explicit path under the scratch folder. Keeping the LoRA unmerged keeps upstream's numerics for the delta (F32, `2 · B(A x)`), and a rank-8 delta merged into a 4- to 8-bit grid would be rounded away.
+
+**Memory budget** (computed from the config, 2026-12-04; 1 GiB = 2³⁰ B; nothing measured on released weights). Per layer 487,587,840 projection weights; head and embedding 151,681 × 5,120 each after the cut; KV F32 0.5 MiB per token (64 layers, 8 KV heads of 128).
+
+| Projections | Layers on device | Per layer | Head (BF16 / Q8_0) | Placement on the box | Host, steady (computed) | Cache file |
+|---|---|---|---|---|---|---|
+| Q8_0 | 30.88 GiB | 0.48 GiB | 1.45 / 0.77 GiB | does not fit 4090 + 3060 with the 2 GiB per-stage reserve: about 54 of 64 layers resident, the rest uploaded per use | about 24 GiB | 30.9 GiB |
+| Q6_K | 23.84 GiB | 0.37 GiB | 1.45 / 0.77 GiB | 4090 + 3060, 45 + 19 layers, head BF16 on the 3060 (tight there: see below; 46 + 18 is the fallback) | about 20 GiB | 23.8 GiB |
+| Q5_K | 19.98 GiB | 0.31 GiB | 1.45 / 0.77 GiB | 4090 + 3060 with room (not the 4090 alone: about 24.4 GiB with a Q8_0 head, vision and KV) | about 18 GiB | 20.0 GiB |
+| Q4_K | 16.35 GiB | 0.26 GiB | 1.45 / 0.77 GiB | the 4090 alone at the edge (about 21 to 22 GiB with a Q8_0 head, vision, a 4,096-token KV and the CUDA context), or 4090 + 3060 | about 15 GiB | 16.3 GiB |
+
+Host column: the fused gate/up copies `GenericTransformer` makes at the packed size (12.8 GiB at Q6_K, 16.6 at Q8_0, 8.8 at Q4_K; q, k and v are not fused because they carry adjuncts), the F32 embedding (2.9 GiB), its BF16 cut copy (1.45 GiB) and the vision tower (about 1.2 GB of BF16 on disk, derived from the shard total). The first load also holds up to `GgufQuantCache.ParallelProduceAhead` (at most 4) tensors in F32 while it writes the cache (read from `GgufWriter`, which produces that many at a time and disposes each once written; not measured) (0.49 GiB per MLP projection, 2.9 GiB for the head when it converts). Mapped shard and cache pages count in RSS as file pages and are reclaimable. KV: F32, 32 MiB per layer at 4,096 tokens (2 GiB in all, over the stages in proportion to their layers). A session that outgrows its cache doubles it by copy, and the old and new caches coexist during the copy: 4,096 to 8,192 tokens peaks at 2 + 4 = 6 GiB across the stages. The jobs plan and cap the session at 4,096 tokens, so it never doubles. **The 3060 stage at Q6_K 45 + 19 is tight:** 19 layers (7.08 GiB) + the BF16 head (1.45 GiB) + its KV share (0.59 GiB) is about 9.1 GiB, against about 9.5 GiB left on a 12 GiB card after the CUDA context and the 2 GiB reserve. The fallback is 46 + 18 (8.7 GiB on the 3060; the 4090 then holds 46 layers, 18.6 GiB with KV, plus the vision tower), not 44 + 20, which would load the 3060 further. A layer the preload cannot fit is uploaded per use rather than failing. Quantize time on this PC (i7-9700K, 8 threads, one 25,600 × 5,120 tensor, 2026-12-04): Q8_0 0.78 s, Q6_K 2.69 s, Q5_K 2.25 s, Q4_K 1.36 s, so the 238 projection-sized tensors of the decoder take about 3 to 11 minutes of CPU before disk time.
+
+**Rejected.** (1) BF16 streamed from the host: 62.4 GB of BF16 layers do not fit the box's host RAM either, so every token would read them from disk. (2) An offline conversion tool beside `DuoRepack`: the load-time cache already is a one-time conversion to a file of the caller's choosing. (3) Merging the LoRA into the base and quantizing the sum: upstream never merges, and the delta would be rounded. (4) The engine's int8 ConvRot H3 text-encoder file: it stops at layer 49 and has no final norm or head. (5) Q8_0 fully resident: about 31 GiB of layers plus the head, vision tower, KV and two 2 GiB reserves exceed the two cards; it can run partly uploaded per use (optional job), and Q6_K is the largest type that fits resident. (6) A CPU stage for the layers that do not fit: the CPU has no packed GEMM, so those layers would widen to F32 (about 2 GiB per layer); a split that mixes CPU and device stages is refused.
+
+**Verified (CPU, Windows PC, i7-9700K, 2026-12-04, PR #1618 head `14168acf7`, tiny random models; the reference is the engine's own BF16 load or F32 merge, not upstream).** `Qwen3VlQuantizedLoadTests` (LLM tests) and `DuoIntentModelOpenTests.SplitAndQuantizedOpens_RunTheSameRequest` (Engine tests):
+- Re-quantized load against the BF16 load of the same multi-shard checkpoint, relative RMS: on the B4 fixture (hidden 64, Q8_0 only, with its image and video rows) prefill logits 1.54e-2, layer-4 rows 1.20e-2, decode logits 1.45e-2; on a wider model (hidden 256, MLP 512, 4 layers, head quantized too) prefill logits Q8_0 4.9e-3, Q6_K 2.2e-2, Q5_K 3.7e-2, Q4_K 8.1e-2, layer-3 rows 3.0e-3, 1.4e-2, 2.4e-2 and 4.8e-2, and 16 of 16 greedy steps pick the BF16 load's token for every type (the test holds it at 15 or more). The cache holds the requested type for every projection (and the head when asked); a second open maps it without rewriting it, and another block type on the same path rebuilds it.
+- The adapter on a Q4_K base (vocabulary cut, two replaced rows, LoRA on q, k, v, o of every layer and on the head) against the cache's own rounded weights widened to F32 with each delta merged by hand: prefill logits 2.7e-7, rows 2.0e-7, decode logits 2.8e-7 (bound 1e-5). On the CPU the packed weights are widened, so this checks the load order and that the adjuncts survive, not a packed GEMM with an adjunct.
+- A two-stage CPU split (layers 0-1 and 2-5, so a deepstack addend lands on the second stage) gives the one-backend logits, rows and decode step bit for bit; through `DuoIntentModel.Open` on a tiny synthetic release, the split gives the same chunk tokens and rows bit for bit, and a Q8_0 split runs the same three chunks.
+- The device route on a 4-shard checkpoint with a backend stub that keeps Q8_0 packed: every projection and the head stay views of the mapped cache (no 16- or 32-bit copy); the owned host bytes among the weights are the norms and the fused packed concatenations, at most one packed copy of the projections.
+- Refusals: a checkpoint with an FP8 projection (per-row scale) is refused by the conversion, before any cache is written, and by the as-stored load; a default cache path in a folder that cannot be written; a one-stage placement on a backend other than the decoder's.
+
+**Not verified.** Anything on released weights (load time, host peak, VRAM placement, `<speak>`/`<wait>` decisions, speed); the packed GEMM with an adjunct on CUDA (`Qwen3VlQuantizedLoadTests.Cuda_PackedBaseWithAdapter_TracksTheCpuLoad` is written, GpuIntegration, not run); Vulkan (not attempted); how far the decisions move at each block type on the real model (the tiny-model figures above are random weights and say nothing about it); parity with upstream (BF16 needs an 80 GB card for a reference). The GPU jobs that measure these were handed to the GPU test session.
+
+## Speech front end (B6b, read 2026-12-04)
+
+**Files.** The `speech/` files of `inclusionAI/Duo-1.0-causal-base` @ `345945e9` match `Qwen/Qwen3-ASR-1.7B` @
+`7278e1e70fe206f11671096ffdd38061171dd6e5` and `Qwen/Qwen3-ForcedAligner-0.6B` @ `c7cbfc2048c462b0d63a45797104fc9db3ad62b7`. This was
+checked file by file against the HF listings: LFS sha256 for the weights, git blob ids for the rest. Duo adds only a 56 B
+`forced-aligner/configuration.json`.
+
+| File | Size | sha256 |
+|---|---|---|
+| `speech/recognizer/model-00001-of-00002.safetensors` | 4,220,320,824 B | `a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6` |
+| `speech/recognizer/model-00002-of-00002.safetensors` | 478,200,688 B | `6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc` |
+| `speech/forced-aligner/model.safetensors` | 1,835,544,544 B | `47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7` |
+
+Both checkpoints use the same vocabulary. `vocab.json` and `merges.txt` are git-blob-identical to the engine's embedded Qwen3 tokenizer files.
+There is no `tokenizer.json`.
+
+**Sources read.**
+- QwenLM/Qwen3-ASR @ `7c6daf77a2421100f5fb066495372c00129d39ff` (2026-06-26): `qwen_asr/core/transformers_backend/{modeling,configuration,processing}_qwen3_asr.py` and `qwen_asr/inference/{qwen3_asr,qwen3_forced_aligner,utils}.py`.
+- Duo @ `068e357`: `duo/preprocessing/speech.py` and `alignment.py`.
+- transformers v4.57.6, the version the configs name: `feature_extraction_whisper.py` and `integrations/sdpa_attention.py`.
+- Both `config.json` files, and the safetensors headers read by HTTP range requests (no weight data).
+
+**Architecture.**
+- **Shared audio tower** (`thinker.audio_tower`):
+  - Input: a 128-bin Whisper log-mel at the clip's own length, so `floor(samples / 160)` frames. The processor passes `padding=True` and
+    `truncation=False`, and the max−8 clamp spans the clip.
+  - Chunks of 100 frames (`2·n_window`), the tail zero-padded to the longest chunk, go through three Conv2D layers. Each layer is
+    3×3, stride 2, pad 1, 480 channels, followed by erf GELU. So 128×100 becomes 16×13.
+  - Then `conv_out`: Linear 7,680→1,024 with no bias, flattened channel-major. Then sinusoids that restart in every chunk.
+  - 24 pre-norm layers: d 1,024, 16 heads, FFN 4,096, GELU, **q, k and v all biased**.
+  - The head is `ln_post`, `proj1` (1,024→1,024), GELU, then `proj2` to 2,048 for the recogniser or 1,024 for the aligner.
+  - Tokens: 13 per whole chunk plus the tail's three-conv length (`_get_feat_extract_output_lengths`).
+  - **Attention span:** the encoder passes no mask, so the eager and SDPA paths attend across the whole clip. Only an explicit
+    `flash_attention_2` uses the `n_window_infer` (800 frames, 104-token) windows through varlen. `speech.py` sets no
+    `attn_implementation`, so Duo `main` runs full attention whichever of eager or SDPA transformers picks. The two spans agree for clips
+    up to 8 s; the engine implements both, with full as the default.
+  - **Version:** Duo pins `qwen-asr==0.0.6` (`pyproject.toml` @ `068e357`, extra `speech`), which requires `transformers==4.57.6`. The
+    six source files read above are byte-identical to those in the PyPI wheel `qwen_asr-0.0.6-py3-none-any.whl` (sha256 `b9c55a38…`).
+- **Recogniser:**
+  - Decoder: Qwen3-1.7B (28 layers, hidden 2,048, 16 heads, 8 KV heads of 128, MLP 6,144, θ 1e6, q/k RMSNorm).
+  - `lm_head` [151,936, 2,048] is stored. Six sampled rows are byte-equal to `embed_tokens`.
+  - Interleaved M-RoPE `[24,20,20]`, but `get_rope_index` gives all three axes the token position, so it reduces to 1D RoPE.
+  - Prompt: ChatML with an empty system turn, then `<|audio_start|>`, the `<|audio_pad|>`×N tokens, `<|audio_end|>`, then the opened
+    assistant turn.
+  - Greedy decoding with at most 1,024 new tokens (Duo's setting), stopping at 151645 or 151643.
+  - Output: `language X<asr_text>text`. `<asr_text>` (151704) is a non-special added token, so it survives `skip_special_tokens`.
+- **Forced aligner:**
+  - Decoder: Qwen3-0.6B (28 layers, hidden 1,024, MLP 3,072, embedding 152,064 rows), untied, with a 5,000-class `lm_head`.
+  - It is the same causal stack run once. The input has no chat template: `<|audio_start|>`, the audio pads, `<|audio_end|>`, then each
+    word followed by `<timestamp><timestamp>` (151705, only in the aligner's `tokenizer_config.json`).
+  - For each word, the argmax class at each `<timestamp>` position, times 80 ms, gives the start and end.
+  - `fix_timestamp` replaces values off the longest non-decreasing run.
+  - Words: whitespace split, keeping letters, numbers and `'`, with each CJK ideograph its own unit. Japanese and Korean need nagisa and
+    soynlp; the engine refuses them.
+- **Long audio:** chunks of at most 180 s with timestamps on (1,200 s without), cut at the quietest 100 ms within ±5 s.
+- **Duo's call:** `transcribe(audio, language=None, return_time_stamps=True)` on the recording's 16 kHz mono f32 (ffmpeg), BF16 on
+  `cuda:0`. It writes `{language, text, aligned_items[{text, start_ms, end_ms}]}`, which `alignment.py` maps onto Intent tokens
+  (`DuoUserSpeech` on the engine side).
+
+**Engine.**
+- `Audio/Models/Qwen3Asr`:
+  - `Qwen3AsrAudioEncoder` on the shared `WhisperEncoderLayer`, which now applies a `k_proj.bias` when one is stored.
+  - `Qwen3AsrThinker` on `GenericTransformer`, with the audio rows spliced in by `QwenOmniProcessor.SpliceAudioRows`.
+  - `Qwen3AsrRecognizer`, which is upstream's `transcribe`.
+  - `Qwen3AsrTokenizer` and `Qwen3AsrText`.
+- `Engine/Services/Qwen3AsrDuoUserSpeechTranscriber` steps the 0.708 s chunk clock over `DuoUserSpeechWindow`, which it shares with the
+  Whisper stand-in. Duo `main` recognises a whole recording once; the per-chunk window is an engine choice for the live route.
+- Weights are F32 on the towers and as stored (BF16) on the decoders. The embedding table is an F32 host gather.
+- **Device memory and residency:** about 6.8 GB on the device (towers 2.5 GB F32, decoders 3.4 + 0.9 GB BF16). The transcriber opens the
+  checkpoints from their folders, outside the engine's model cache and placement. On a 24 GB card that does not fit beside the Duo DiT at
+  448x640 (20.5 GB peak, JOB B1d). The conversation service (B7) has to sequence the two or put the recogniser on the second card.
+- **Live route:**
+  - Each step re-recognises the window of at most `ContextChunks` chunks (5.7 s by default) and caps decoding at
+    `16 + ceil(20 · window seconds)` tokens: 130 by default, against Duo's offline 1,024. The cap also sizes the KV cache.
+  - 20 tokens a second is about 2.5 times fast speech: about 4 English words or 8 CJK characters a second, at most about 2 tokens
+    per word and 1 per character. The 16 cover the `language X<asr_text>` prefix and the end token.
+  - A session cancellation token stops a decode.
+  - Upstream's repetition repair (`detect_and_fix_repetitions`) runs on every output, but after decoding, so it does not bound a
+    loop. The cap does.
+  - A window detected as Japanese or Korean keeps its text and gets no word times; only word times asked for a forced Japanese or
+    Korean are refused.
+
+**Verified (CPU, Windows PC, 2026-12-04, tiny random checkpoints; fixtures from `tools/qwen3asr/qwen3_asr_reference.py`).** That script
+runs upstream's modeling file with only its transformers imports replaced by shims, on torch 2.6.0 F32. Results are in
+[parity](../Checklists/PARITY_VERIFICATION.md#duo-v1--upstream-comparison-on-tiny-geometries-and-the-released-video-vae-encoder-no-dit-parity-on-released-weights).
+
+**Not verified.** Anything on the released weights: text, word times, speed and memory. Upstream on the released weights was not run either.
+The job texts are with the manager.
 
 ## First run on released weights (2026-11-27)
 
@@ -217,6 +334,39 @@ An earlier head of the same PR (`777cac217`, before the 1.5 GiB placement margin
 
 **Not verified:** two blocks at 640x832 or 640x1024 (JOB J6 did not run), a conditioned generation, picture or audio quality, parity with upstream, and the default with auto-promotion on. The recipe turns auto-promotion off for its own run; the logs quoted here do not show the knob, so that is not shown on the GPU.
 
+## Int8 repack of the Realization DiT (B8, 2026-12-04)
+
+`DuoRepack quantize --merged <dir> --out <dir> [--group 256] [--full-precision none|<layer,...>]` reads a `DuoRepack merge --drop-adaln` output (the LoRA already merged and rounded into BF16 as upstream merges it) and writes it in the layout of the published MiniMax-H3 image int8 build. The four linears of each of the 50 blocks (`attn.qkv_proj`, `attn.out_proj`, `mlp.fc1`, `mlp.fc2`) become ConvRot-rotated I8 rows (`.weight`), an F32 per-row `.weight_scale [rows, 1]` and a `.comfy_quant` descriptor `{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}`. Every other tensor is copied byte for byte. The output folder must be new or empty; the merge it reads is checked against its manifest and never written.
+
+**Kept as stored (BF16 or F32):** norms and q/k norms, both patch projections, `condition_proj`, the time embedder, the two token-refiner blocks (text rows only), the final layer (its `adaln_proj` and both heads), `rope.inv_freq`. The block `adaln_proj` layers are absent; the AdaLN tables replace them. This set matches the header of the published H3 image int8 build (read 2026-12-04: the same four linears of the 50 blocks are I8, token refiner and final layer BF16/F32) and the `ignore` list of the ModelOpt FP8 release (plan §2.2).
+
+**Size, computed from the shapes, not measured:** 50 × (21,504 × 5,376 + 5,376 × 7,168 + 28,672 × 5,376 + 5,376 × 14,336) = 19,267,584,000 int8 weights (19.27 GB) plus 12 MB of scales, plus about 0.84B BF16/F32 parameters (about 1.7 GB on disk): about 21.0 GB on disk, against 40.2 GB for the BF16 `--drop-adaln` merge (the 38 GB JOB B1 recorded is 37.5 GiB; this section counts GB as 10^9 bytes). In memory the engine holds those 0.84B parameters as F32 (about 3.4 GB), so the int8 DiT takes about 22.6 GB of weights, against 42.0 GB for the BF16 one (38.5 + 3.4; the runs logged 42.04 GB).
+
+**Loader.** The recipe reads it in `realization/merged` like a BF16 merge: the manifest names `DuoRepack quantize`, format `int8_tensorwise` and `drop_adaln true`, and carries the merge's `lora_sha256`, `backbone_identity`, family, alpha, qkv input, heads and head dim, checked as for a merge (another release's LoRA or family is refused). It also records the merge folder and the sha256 of the merge's manifest as provenance; nothing checks that hash at load. The table file is required. A block linear that does not arrive as `int8_tensorwise` I8 with its row scale, a repack without the four linears of every block, and int8 weights in a folder whose manifest names a BF16 merge are refused at load. CUDA keeps the rows packed: its resident int8 GEMM rotates the activations and quantizes them per token (W8A8). A backend without an int8 path (the CPU) widens them to BF16 on the host.
+
+`--full-precision` (none by default, as in the published H3 image int8 build) stores the named layers unrotated with `full_precision_matrix_mult`. CUDA then dequantizes them on the device and runs a dense GEMM, so their activations are not quantized. They are unrotated because the device unpack takes unrotated rows only (and needs the device dequant kernels); a rotated full-precision layer would be dequantized on the host on every call. The H3 MLP calls fc2 through a plain linear, which that unpack serves (read from the code, not run).
+
+**Measured on the CPU (this PC, 2026-12-04, commit `aadd97057`).** The int8 path here is the CPU's (weight-only: dequantized to BF16, F32 activations), so none of these rows includes CUDA's activation quantization.
+
+| What | Checkpoint | Reference | Metric | Result |
+|---|---|---|---|---|
+| Decode error per tensor class, real shapes | H3 image DiT `minimax_h3_image_pruned_bf16.safetensors` (trained H3 block linears with Duo's four block shapes; **not the Duo weights**, which are not on this PC), blocks 0, 16, 33, 49 | the BF16 weights | relative L2 of the weight, and of its product with 8 Gaussian input rows | qkv 9.40e-3 to 9.45e-3, out_proj 1.00e-2 to 1.24e-2, fc1 9.40e-3 to 9.44e-3, fc2 9.90e-3 to 1.01e-2 (products within 1% of these); bound 2e-2 set before the run |
+| Codec against the published H3 image int8 build (a characterisation; its threshold was set after the first reading) | the same file and `minimax_h3_image_pruned_int8_convrot.safetensors`, block 0 | the published int8 rows | scales; levels | scales equal to 2.1e-7 relative; levels equal for 91.8 to 94.1%, one step apart for the rest except 14 of 385M levels (two steps). The cause is traced: the published quantizer divides in BF16, its levels being `round(bf16(bf16(v) / bf16(s)))` of the rotated row `v` and the stored F32 scale `s` (on 32 rows of each block-0 linear, 3 to 4 levels in 172k to 459k differ from that formula, 8.7e-6 to 1.7e-5), and BF16's spacing of 0.5 for quotients from 64 to 127 gives the two-step cases. This codec rounds the exact F32 quotient; scales, rotation and row order are the same, so the loader reads both |
+| Decode error per tensor class | synthetic DiT, hidden 256, 4 heads of 128, ffn 512 (out_proj and fc2 rotate two groups of 256 per row), 4 blocks, one input column in 64 scaled by 8 | BF16 weights | relative L2 | 7.4e-3 to 8.0e-3 rotated; 2.0e-2 to 2.4e-2 unrotated (the full-precision storage) |
+| Per-block output error | same model, first chunk, 2 Euler steps | BF16 run, same inputs and noise | relative L2 of the clean video latent | one block int8: 2.5e-3 to 3.1e-3; all four: 5.4e-3; bound 5e-2 set before the run |
+| Rollout drift | same model, 6 chunks, history window of 2 chunks (evicting from chunk 2), replayed noise | BF16 rollout with its own history | relative L2 per chunk | 5.3e-3 to 5.9e-3, largest over first 1.08; bounds 5e-2 per chunk and growth ≤ 4, set before the run |
+| Recipe end to end | the synthetic release of the recipe tests (hidden 8, ConvRot group 4) | the BF16 merge it was made from | soundtrack max abs, frame max byte | 3.5e-6, 1 level |
+
+What the CPU rows measure: weight error alone (no activation quantization), compounding over 6 chunks of a random 4-block model at 2 steps; their bounds sit about 10 times above the measured values, so they catch a broken codec or loader, not a subtle loss. They say nothing about 50 trained blocks.
+
+**Measured on CUDA (this PC's RTX 3060, 2026-12-04, same commit, `DuoInt8GpuTests`, the synthetic DiT above).** With the rows packed, the resident int8 GEMM ran: the first chunk differs from the same int8 weights dequantized beforehand by 5.07e-3 relative L2 (a host-dequant fallback would give 0). Against the BF16 weights: packed int8 5.99e-3, dequantized int8 5.61e-3. The six-chunk rollout on CUDA, int8 against BF16: 5.97e-3 to 6.43e-3 per chunk, growth 1.07 (same bounds). These are the only measurements that include CUDA's activation quantization; 50 trained blocks need the box job.
+
+**Fit, computed, not measured.** At 320x384 the int8 DiT (about 22.6 GB of weights in memory), plus the activation reserve and 2.4 GB of history, does not fit beside the codecs on the 4090, as main places them (13.4 GB free at denoise in JOB B1d). It streams like the BF16 DiT, but each step re-uploads about 22.6 GB instead of 42.0 GB. The host page cache needs the 21.0 GB file warm instead of the 40.2 GB merge, so a 40 GiB cap leaves room for it. Whether it can stay resident when the codecs are placed only around decodes depends on the activation reserve at each size. That belongs to the memory plan of PR #1620 (not on main at this commit) and is not decided here. The GPU job measures it.
+
+**The ModelOpt FP8 release (`Duo-1.0-distill-quant` @ `3198ac8a`, 47.0 GB) has no reader.** Facts from the research pass (header of shard 1): F8_E4M3 `qkv_proj`, `out_proj`, `mlp.fc1` and `mlp.fc2` with an F32 per-output-channel `weight_scale`, dynamic per-token FP8 activations at run time, everything else BF16, including the 26 GB of block `adaln_proj`. It is the distilled LoRA merged and then quantized, and upstream's offline runtime dequantizes it to BF16. No copy is on this PC or recorded on the box, and `ApplyFp8ScaledDequant` takes a scalar `weight_scale` only. It is deferred: the int8 repack of the distilled merge covers the same need from files already on the box.
+
+**Not built:** a Q8_0 GGUF form of the DiT. **Not verified:** any of this on the Duo weights or on CUDA, speed, VRAM, host memory, pictures or quality.
+
 ## Licence
 
 All four upstream repos ship the MiniMax H3 Community License (`license_name: minimax-h3-community-license`, `LICENSE` 17,604 B, `NOTICE` 121 B). Binding points from the research pass, §II to §V and Exhibit A:
@@ -236,3 +386,4 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 - Merge-at-load at larger sizes: after PR #1620 (JOB B1e, 2026-12-04), 640x832, 640x1024 and 640x1280 complete in one block on the 4090. Still open: two blocks at those sizes, and keeping the codecs resident across the denoise when they fit with 1.5 GB to spare (each placement of the video decoder costs 30 to 34 s on that box, once per decoding call).
 - Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`); since the 640x832 fix a Duo run turns auto-promotion off for its own flow, so `vram.noAutopromote=true` is no longer needed (read from the code, not yet run on released weights).
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
+- The int8 repack ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) is checked on synthetic models (CPU, and the int8 GEMM on this PC's RTX 3060) and against trained H3 image block weights as a proxy. Its run on the Duo weights on the 4090 has not happened: speed, memory, CUDA's activation quantization and drift over 6 chunks against the BF16 merge.
