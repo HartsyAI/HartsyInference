@@ -58,7 +58,8 @@ public sealed class WhisperDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     }
 
     /// <summary>Loads <paramref name="model"/> on <paramref name="engine"/> and opens the transcriber over it; the device
-    /// slot is taken around each decode.</summary>
+    /// slot is taken around each decode, and it is not re-entrant, so a caller holding <see cref="DeviceGate"/> must release it
+    /// before <see cref="Step"/>.</summary>
     public static async Task<WhisperDuoUserSpeechTranscriber> OpenAsync(InferenceEngine engine, DuoUserSpeechOptions? options = null,
         string model = DefaultModel, CancellationToken cancel = default)
     {
@@ -349,6 +350,12 @@ public sealed class WhisperDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     {
         int from = Math.Clamp((int)(startSeconds * IDuoUserSpeechTranscriber.SampleRate), 0, audio.Length);
         int to = Math.Clamp((int)(endSeconds * IDuoUserSpeechTranscriber.SampleRate), from, audio.Length);
+        if (to - from < FrameSamples)
+        {
+            // A word timed to under a frame is still a word: judge the audio around it.
+            from = Math.Max(0, (from + to) / 2 - FrameSamples / 2);
+            to = Math.Min(audio.Length, from + FrameSamples);
+        }
         int frames = (to - from + FrameSamples - 1) / FrameSamples;
         float peak = 0f;
         for (int f = 0; f < frames; f++)

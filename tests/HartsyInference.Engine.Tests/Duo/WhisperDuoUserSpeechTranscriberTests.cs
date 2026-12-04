@@ -218,6 +218,21 @@ public sealed class WhisperDuoUserSpeechTranscriberTests
     }
 
     [Fact]
+    public void AWordTimedToNoLength_InsideSpeech_IsKept_NotTakenForSilence()
+    {
+        ReplayLease lease = new(Lead);
+        lease.Extra.Add(("um", 3.0, 3.0));
+        using WhisperDuoUserSpeechTranscriber transcriber = new(lease, "whisper:base");
+
+        List<DuoUserSpeechChunk> chunks = Feed(transcriber, lease, DuoUserSpeechFixture.Stream(Lead, 2.0));
+
+        DuoUserSpeechWord[] finals = chunks.SelectMany(chunk => chunk.NewlyFinal).ToArray();
+        DuoUserSpeechWord um = Assert.Single(finals, word => word.Text == "um");
+        Assert.InRange(um.StartSeconds, 2.9, 3.1);
+        Assert.Equal(11, finals.Length);
+    }
+
+    [Fact]
     public void AWordTimedFromTheStartOfAPause_StartsWhereItIsVoiced_SoItLandsInItsOwnChunk()
     {
         ReplayLease lease = new(Lead) { FirstWordFromContextStart = true };

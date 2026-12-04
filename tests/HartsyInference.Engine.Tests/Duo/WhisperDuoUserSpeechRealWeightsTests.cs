@@ -20,6 +20,22 @@ public sealed class WhisperBaseCachedFactAttribute : FactAttribute
     }
 }
 
+/// <summary>Skips unless whisper-base is already in the model cache and a CUDA device opens.</summary>
+public sealed class WhisperBaseOnCudaFactAttribute : FactAttribute
+{
+    public WhisperBaseOnCudaFactAttribute()
+    {
+        if (!File.Exists(WhisperDuoUserSpeechRealWeightsTests.WeightsPath))
+        {
+            Skip = "SKIPPED: whisper-base is not in the model cache; the CUDA user-speech smoke did not run.";
+        }
+        else if (GpuDevices.CudaFailure is { } failure)
+        {
+            Skip = $"SKIPPED: no usable CUDA device ({failure}); the CUDA user-speech smoke did not run.";
+        }
+    }
+}
+
 /// <summary>The Whisper stand-in on real weights and a real speech clip: the clip streams through in 0.708 s chunks and
 /// the words come out final, once each, in order, with times inside the stream. Prints the latency of every step.</summary>
 /// <remarks>Needs whisper-base already cached. The CPU fact is Integration; the CUDA fact is the GpuIntegration smoke and
@@ -41,15 +57,10 @@ public sealed class WhisperDuoUserSpeechRealWeightsTests(ITestOutputHelper outpu
         await RunClipAsync(engine);
     }
 
-    [CudaDeviceFact]
+    [WhisperBaseOnCudaFact]
     [Trait("Category", "GpuIntegration")]
     public async Task Cuda_StreamsTheClipAsFinalWordsInOrder_AndReportsPerChunkLatency()
     {
-        if (!File.Exists(WeightsPath))
-        {
-            output.WriteLine("SKIPPED: whisper-base is not in the model cache; the CUDA user-speech smoke did not run.");
-            return;
-        }
         using InferenceEngine engine = new InferenceEngine("cuda");
         await RunClipAsync(engine);
     }
