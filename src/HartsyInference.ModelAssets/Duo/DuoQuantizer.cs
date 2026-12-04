@@ -6,7 +6,7 @@ using HartsyInference.ModelAssets.SafeTensors;
 namespace HartsyInference.ModelAssets.Duo;
 
 /// <summary>Quantizes a <c>DuoRepack merge --drop-adaln</c> output (the LoRA already merged into BF16, as upstream merges it) to the engine's
-/// <c>int8_tensorwise</c> ConvRot form, the layout of the published MiniMax-H3 int8 build: each of the four linears of the 50 blocks becomes an I8
+/// <c>int8_tensorwise</c> ConvRot form, the layout of the published MiniMax-H3 image int8 build: each of the four linears of the 50 blocks becomes an I8
 /// <c>.weight</c> of ConvRot-rotated rows with a per-row F32 <c>.weight_scale</c> <c>[rows, 1]</c> and a <c>.comfy_quant</c> descriptor. Every other
 /// tensor (norms, patch projections, <c>condition_proj</c>, the time embedder, the token refiner, the final layer) is copied as stored. Shards
 /// keep their names, one tensor is held at a time, and a fresh index is written.</summary>

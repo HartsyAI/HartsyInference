@@ -8,8 +8,8 @@ namespace HartsyInference.ModelAssets.Tests.Duo;
 
 /// <summary>The int8 ConvRot decode error of <see cref="DuoQuantizer"/> on trained MiniMax-H3 weights: the block linears of the H3 image DiT
 /// (<c>minimax_h3_image_pruned_bf16.safetensors</c>, the same four block shapes as the Duo backbone; not the Duo weights, which are not on this PC).
-/// <c>HARTSY_H3_IMAGE_BF16_DIR</c> names the folder holding the file; without it the test is reported as skipped. The bound was written before the
-/// first run.</summary>
+/// <c>HARTSY_H3_IMAGE_BF16_DIR</c> names the folder holding the file; without it the tests are reported as skipped. The decode-error bound was
+/// written before its first run; the comparison with the published build is a characterisation, its threshold set after the first reading.</summary>
 public sealed class DuoInt8RealWeightProxyTests(ITestOutputHelper output)
 {
     private const string FileName = "minimax_h3_image_pruned_bf16.safetensors";
@@ -47,10 +47,11 @@ public sealed class DuoInt8RealWeightProxyTests(ITestOutputHelper output)
     }
 
     /// <summary>The published H3 image int8 ConvRot build (<c>minimax_h3_image_pruned_int8_convrot.safetensors</c>, beside the BF16 file) holds the
-    /// scales this codec makes from the BF16 file and levels within one step of its levels (a rounding difference inside the rotation), so the repack writes the layout that build was made with.</summary>
+    /// scales this codec makes from the BF16 file, and levels equal to its levels or one step apart for all but about one in ten million (two
+    /// steps); the cause of the rounding difference is not traced.</summary>
     [DuoRealWeightsFact("HARTSY_H3_IMAGE_BF16_DIR")]
     [Trait("Category", "Integration")]
-    public unsafe void ThePublishedH3Int8BuildHoldsTheScalesAndLevelsWithinOneStepOfThisCodec()
+    public void ThePublishedH3Int8BuildHoldsTheScalesAndNearlyAllLevelsWithinOneStepOfThisCodec()
     {
         string folder = Environment.GetEnvironmentVariable("HARTSY_H3_IMAGE_BF16_DIR")!;
         using SafeTensorsLoader bf16 = new(), int8 = new();

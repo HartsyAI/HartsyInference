@@ -13,19 +13,19 @@ namespace HartsyInference.Diffusion.Tests.Duo;
 /// shipped): the same BF16 weights run once as stored and once quantized by <see cref="DuoQuantizer"/>'s codec and widened on the host as the CPU
 /// recipe does (<see cref="QuantizedWeightPolicy"/>), with the same inputs and the same replayed noise. Each block linear is drawn with a few
 /// heavy input columns, the outlier pattern ConvRot exists for. On the CPU this is the weight-only error; a CUDA int8 GEMM also quantizes the
-/// activations of the layers not kept at full precision, which is not modelled here. The bounds were written before the first run.</summary>
+/// activations of the layers not kept at full precision, which <see cref="DuoInt8GpuTests"/> measures. The bounds were written before the first run.</summary>
 public sealed class DuoInt8DriftTests(ITestOutputHelper output)
 {
     private const int Hidden = 256, Heads = 2, HeadDim = 128, Inner = Heads * HeadDim, Ffn = 256, TextDim = 32, Layers = 4;
     private const int VideoIn = 96, AudioIn = 32, TimeEmbedHidden = 32, TimeEmbedDim = 16, Group = 256;
     private const int Shared = 3, BodyRows = 2, AudioSteps = 3, Height = 8, Width = 8, Steps = 2;
-    private const int RolloutBlocks = 6;
+    internal const int RolloutBlocks = 6;
 
     /// <summary>Relative L2 of one block's clean latent, int8 against BF16. Bound set before the first run.</summary>
-    private const double BlockBound = 0.05;
+    internal const double BlockBound = 0.05;
 
     /// <summary>The largest block's relative L2 over the first block's, over a six-block rollout with eviction. Bound set before the first run.</summary>
-    private const double GrowthBound = 4.0;
+    internal const double GrowthBound = 4.0;
 
     private static readonly string[] _linears = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
 
@@ -91,11 +91,12 @@ public sealed class DuoInt8DriftTests(ITestOutputHelper output)
     private const int Prefix = Shared + (Height / 2 * (Width / 2));
     private const int BlockCommitRows = (5 * (Height / 2) * (Width / 2)) + (2 * AudioSteps);
 
-    /// <summary>The clean video rows of the first block, with the block linears of the blocks <paramref name="quantized"/> picks stored int8.</summary>
-    private static float[] FirstBlock(Dictionary<string, float[]> master, Func<int, bool> quantized)
+    /// <summary>The clean video rows of the first block on <paramref name="backend"/> (the CPU by default), with the block linears of the blocks
+    /// <paramref name="quantized"/> picks stored int8 and prepared for <paramref name="holder"/> (the backend by default).</summary>
+    internal static float[] FirstBlock(Dictionary<string, float[]> master, Func<int, bool> quantized, IBackend? backend = null, IBackend? holder = null)
     {
-        using Model model = Build(master, quantized);
-        IBackend backend = TestBackends.Cpu;
+        backend ??= TestBackends.Cpu;
+        using Model model = Build(master, quantized, holder ?? backend);
         using DuoStreamCache cache = new(backend, blocks: Layers, width: Inner, capacityRows: 512);
         DuoChunkSession session = new(model.Transformer, backend, Sample(1), DuoRopePolicy.New, cache);
         session.Prefill(Values(2, Shared * TextDim, 1f), Values(30, (Height / 2 * (Width / 2)) * VideoIn, 1f));
@@ -103,10 +104,10 @@ public sealed class DuoInt8DriftTests(ITestOutputHelper output)
             Values(50, 2 * AudioSteps * AudioIn, 1f), Steps, 1.0).Video;
     }
 
-    private static (IReadOnlyList<float[]> Video, int CachedRows) Rollout(Dictionary<string, float[]> master, bool quantize)
+    internal static (IReadOnlyList<float[]> Video, int CachedRows) Rollout(Dictionary<string, float[]> master, bool quantize, IBackend? backend = null)
     {
-        using Model model = Build(master, _ => quantize);
-        IBackend backend = TestBackends.Cpu;
+        backend ??= TestBackends.Cpu;
+        using Model model = Build(master, _ => quantize, backend);
         using DuoStreamCache cache = new(backend, blocks: Layers, width: Inner, capacityRows: Prefix + (2 * BlockCommitRows));
         DuoChunkSession session = new(model.Transformer, backend, Sample(RolloutBlocks), DuoRopePolicy.New, cache);
         session.Prefill(Values(2, Shared * TextDim, 1f), Values(30, (Height / 2 * (Width / 2)) * VideoIn, 1f));
@@ -135,8 +136,9 @@ public sealed class DuoInt8DriftTests(ITestOutputHelper output)
     }
 
     /// <summary>Loads <paramref name="master"/>: block linears as BF16, or, for the blocks <paramref name="quantized"/> picks, as int8 ConvRot rows
-    /// with their scale on <see cref="Tensor.QuantInfo"/>, widened to BF16 by the quant policy as the Duo recipe does on a backend without an int8 path.</summary>
-    private static Model Build(Dictionary<string, float[]> master, Func<int, bool> quantized)
+    /// with their scale on <see cref="Tensor.QuantInfo"/>, prepared by the quant policy for <paramref name="holder"/> as the Duo recipe does: kept
+    /// packed where it has an int8 path, widened to BF16 on the host where not.</summary>
+    private static Model Build(Dictionary<string, float[]> master, Func<int, bool> quantized, IBackend holder)
     {
         List<IDisposable> owned = [];
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
@@ -155,7 +157,7 @@ public sealed class DuoInt8DriftTests(ITestOutputHelper output)
             }
             weights[key] = tensor;
         }
-        owned.Add(QuantizedWeightPolicy.PrepareForBackend(weights, TestBackends.Cpu, DType.BF16));
+        owned.Add(QuantizedWeightPolicy.PrepareForBackend(weights, holder, DType.BF16));
         MiniMaxH3Transformer transformer = new(Config());
         transformer.LoadWeights(weights);
         return new Model(transformer, owned);
@@ -188,7 +190,7 @@ public sealed class DuoInt8DriftTests(ITestOutputHelper output)
 
     /// <summary>Every weight of the model as F32 values: projections drawn with standard deviation one over the square root of their input width,
     /// one input column in 64 of every block linear scaled by 8, norms one.</summary>
-    private static Dictionary<string, float[]> MasterWeights()
+    internal static Dictionary<string, float[]> MasterWeights()
     {
         Dictionary<string, float[]> weights = new(StringComparer.Ordinal);
         int seed = 1;
@@ -292,7 +294,7 @@ public sealed class DuoInt8DriftTests(ITestOutputHelper output)
         return f32.AsSpan<float>().ToArray();
     }
 
-    private static double RelativeL2(float[] value, float[] reference)
+    internal static double RelativeL2(float[] value, float[] reference)
     {
         Assert.Equal(reference.Length, value.Length);
         double error = 0, norm = 0;
