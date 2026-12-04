@@ -520,6 +520,28 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         return true;
     }
 
+    /// <summary>The tensor keys a checkpoint needs in its shipped layout for this config: the loader's keys, the routed experts
+    /// in their fused form, and the n-gram buffers and first table shard of each PLE layer. Used to check a real index without
+    /// loading tensors. The loader also accepts per-expert experts, which this list does not name.</summary>
+    public static IEnumerable<string> RequiredTensorKeys(Qwen4Config cfg)
+    {
+        foreach (string k in RequiredKeys(cfg)) yield return k;
+        for (int i = 0; i < cfg.NumLayers; i++)
+        {
+            string p = Prefix + $"layers.{i}.";
+            yield return p + "mlp.experts.gate_up_proj";
+            yield return p + "mlp.experts.down_proj";
+        }
+        foreach (int layer in cfg.PleLayers)
+        {
+            string ek = Prefix + $"layers.{layer}.ple.ple_embedding.";
+            yield return ek + "layer_multipliers";
+            yield return ek + "ngram_heads_vocab_sizes";
+            yield return ek + "ngram_heads_offsets";
+            yield return ek + "ngram_embedding.shard_0.weight";
+        }
+    }
+
     private static IEnumerable<string> RequiredKeys(Qwen4Config cfg)
     {
         yield return Prefix + "embed_tokens.weight";
