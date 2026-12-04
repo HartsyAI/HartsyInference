@@ -206,6 +206,40 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.Equal(before, device.ResidentBytes);
     }
 
+    /// <summary>The recorder runs a scripted conversation to the end: every chunk's frames on disk (17 per block, the last block from the end call),
+    /// one table line per chunk, and the soundtrack on the video clock.</summary>
+    [Fact]
+    public void Recorder_WritesFramesTableAndSoundtrack()
+    {
+        string dir = Path.Combine(_release.Root, "conversation");
+        using Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen());
+        DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 64);
+
+        Assert.Equal(7, record.Chunks);
+        Assert.False(record.Capped);
+        Assert.Equal(7 * 17, record.Frames);
+        Assert.Equal(record.Frames, Directory.GetFiles(dir, "frame_*.png").Length);
+        string[] table = File.ReadAllLines(Path.Combine(dir, "chunks.tsv"));
+        Assert.Equal(DuoConversationRecorder.TableHeader, table[0]);
+        Assert.Equal(8, table.Length);
+        Assert.StartsWith("2\tspeak\tintent_greedy\tFalse\t", table[3], StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(dir, "audio.wav")));
+        Assert.True(record.MeanRealTimeFactor > 0);
+        output.WriteLine($"mp4: {record.Mp4Path ?? "not muxed (ffmpeg absent here)"}");
+    }
+
+    /// <summary>The chunk cap stops a conversation that would run on, and the record says so.</summary>
+    [Fact]
+    public void Recorder_StopsAtTheChunkCap()
+    {
+        using Harness h = Open(_ => DuoConversationFakes.Say("go"));
+        DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")],
+            Path.Combine(_release.Root, "capped"), maxChunks: 4);
+        Assert.True(record.Capped);
+        Assert.Equal(4, record.Chunks);
+        Assert.Equal(4 * 17, record.Frames);
+    }
+
     private static List<DuoConversationChunk> Drain(DuoConversationSession session)
     {
         List<DuoConversationChunk> chunks = [];
