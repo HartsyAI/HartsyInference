@@ -128,7 +128,16 @@ public sealed partial class Qwen4Model
         for (int e = 0; e < E; e++) { tokensOf[e] = []; weightOf[e] = []; }
         for (int t = 0; t < T; t++)
         {
-            int[] order = Enumerable.Range(0, E).OrderByDescending(e => probs[t * E + e]).Take(K).ToArray();
+            int[] order = new int[K];
+            bool[] taken = new bool[E];
+            for (int k = 0; k < K; k++)
+            {
+                int best = -1;
+                for (int e = 0; e < E; e++)
+                    if (!taken[e] && (best < 0 || probs[t * E + e] > probs[t * E + best])) best = e;
+                taken[best] = true;
+                order[k] = best;
+            }
             float topSum = 0;
             foreach (int e in order) topSum += probs[t * E + e];
             foreach (int e in order)

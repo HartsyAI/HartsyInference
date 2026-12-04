@@ -63,7 +63,7 @@ public sealed class Qwen4EngineParityTests
         Assert.True(moved > 10 * Tolerance, $"a changed prompt moved the logits only {moved}");
         float[] corrupted = (float[])want.Clone();
         corrupted[corrupted.Length / 2] += 0.05f;
-        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("corrupted", corrupted, a)));
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertClose("corrupted", corrupted, a));
     }
 
     /// <summary>Selection control: with the budget restored to dense, the engine's logits must leave the sparse fixture's tolerance.</summary>
@@ -73,7 +73,7 @@ public sealed class Qwen4EngineParityTests
         string dir = Path.Combine(Root, "tiny_sparse");
         using IBackend backend = new CpuBackend();
         using Qwen4Model dense = Qwen4Model.Load(Path.Combine(dir, "model"), backend, c => c with { IndexerBudget = 4096 });
-        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("dense attention", ReadExpected(dir, "logits"), dense.Logits(ReadIds(dir)))));
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertClose("dense attention", ReadExpected(dir, "logits"), dense.Logits(ReadIds(dir))));
     }
 
     /// <summary>Formula control: the sigmoid output gate must not be silently replaced by SiLU on the engine path.</summary>
@@ -83,7 +83,7 @@ public sealed class Qwen4EngineParityTests
         string dir = Path.Combine(Root, "tiny");
         using IBackend backend = new CpuBackend();
         using Qwen4Model flipped = Qwen4Model.Load(Path.Combine(dir, "model"), backend, c => c with { OutputGateSilu = true });
-        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("flipped gate", ReadExpected(dir, "logits"), flipped.Logits(ReadIds(dir)))));
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertClose("flipped gate", ReadExpected(dir, "logits"), flipped.Logits(ReadIds(dir))));
     }
 
     /// <summary>Formula control: removing the n-gram embedding moves the PLE fixture's logits past the tolerance.</summary>
@@ -93,7 +93,7 @@ public sealed class Qwen4EngineParityTests
         string dir = Path.Combine(Root, "tiny_ple");
         using IBackend backend = new CpuBackend();
         using Qwen4Model withoutPle = Qwen4Model.Load(Path.Combine(dir, "model"), backend, c => c with { PleLayers = [] });
-        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("without PLE", ReadExpected(dir, "logits"), withoutPle.Logits(ReadIds(dir)))));
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertClose("without PLE", ReadExpected(dir, "logits"), withoutPle.Logits(ReadIds(dir))));
     }
 
     /// <summary>Empty rows: with a budget below the compress ratio no group is selected, so a query whose own token sits in no

@@ -39,7 +39,6 @@ public sealed partial class Qwen4Model : IDisposable
         _D = _n * _d;
         _r = _cfg.HcLowRank;
         _V = _cfg.VocabSize;
-        BuildBackendParameters();
     }
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
@@ -51,13 +50,15 @@ public sealed partial class Qwen4Model : IDisposable
         if (backend is not CpuBackend)
             throw new NotSupportedException($"Qwen4Model runs on the CPU backend only; {backend.GetType().Name} has no Qwen4 path yet.");
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
+        Qwen4Model model = new(backend, loaded);
         try
         {
-            return new Qwen4Model(backend, loaded);
+            model.BuildBackendParameters();
+            return model;
         }
         catch
         {
-            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            model.Dispose();
             throw;
         }
     }
@@ -169,7 +170,7 @@ public sealed partial class Qwen4Model : IDisposable
         return x;
     }
 
-    /// <summary>The gated residual's read side for every row: the sublayer input and, when <paramref name="inject"/> is given, the write weights.</summary>
+    /// <summary>The gated residual read side for every row: the sublayer input and, with <paramref name="inject"/>, the write weights.</summary>
     private void ReadGatedResidual(float[] x, int T, string hc, float[] mixed, float[]? inject)
     {
         float[] hcNorm = _w[hc + "hc_norm.weight"], down = _w[hc + "input_mix_weight_down.weight"], up = _w[hc + "input_mix_weight_up.weight"];
