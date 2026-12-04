@@ -105,7 +105,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly MoeFeedForward?[] _moe;
     private readonly bool _isMoe;
     /// <inheritdoc/>
-    public bool GraphDecodeReady => !_isMoe && _loop is null;
+    public bool GraphDecodeReady => !_isMoe;
 
     // Gated DeltaNet per-layer recurrent state (null for regular-attention layers). Carried across calls so
     // ForwardLastLogits can be fed only the NEW tokens each call, same contract as every other ISsmModel.
@@ -899,10 +899,32 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private Tensor? _graphCos, _graphSin;
     private int _graphRopeCapacity;
 
+    private Tensor? _graphEmbedF16;
+
+    private Tensor BuildGraphEmbedF16()
+    {
+        Tensor table = W("token_embd.weight");
+        // The device gather reads F32, F16 and BF16 tables as they are (a Hugging Face load keeps its BF16 table: no copy, and no overflow from narrowing it); only a quantized table is widened.
+        if (table.DType == DType.F32 || table.DType == DType.F16 || table.DType == DType.BF16) return table;
+        Tensor f16 = table.DType.IsQuantized ? GgufDequantizer.Dequantize(table, DType.F16) : table.CastTo(DType.F16);
+        _ownedTensors.Add(f16);
+        return f16;
+    }
+
+    /// <inheritdoc/>
+    public void ReleaseGraphDecodeTables()
+    {
+        Tensor? copy = _graphEmbedF16;
+        _graphEmbedF16 = null;
+        if (copy is null || !_ownedTensors.Remove(copy)) return;
+        copy.Dispose();
+    }
+
     /// <summary>Uploads the F32 embed table and builds device rope tables for graph decode.</summary>
     public (Tensor cos, Tensor sin, Tensor embed) EnsureGraphDecodeResident(IBackend backend, int minCapacity)
     {
-        Tensor embed = W("__embed_f32");
+        // A Loop GGUF keeps its embedding quantized (no F32 copy): graph decode gathers from an F16 copy of it (2 GB for the 248 K-token vocabulary, half of the F32 table), built once.
+        Tensor embed = _w.TryGetValue("__embed_f32", out Tensor? f32Table) ? f32Table : _graphEmbedF16 ??= BuildGraphEmbedF16();
         backend.PreloadWeights([embed]);
         if (_graphCos is null || _graphRopeCapacity < minCapacity)
         {
@@ -921,8 +943,15 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         Tensor h = new(new TensorShape(1, 1, d), DType.F32);
         backend.EmbedGatherDecodeStep(h, embedTable, deviceTokenId);
 
+        Tensor? streams = null;   // the mHC residual streams of a Loop checkpoint, on the device for the whole step
         for (int i = 0; i < NumLayers; i++)
         {
+            if (_loop is { } loop && loop.IsMhcSlot(i))
+            {
+                Tensor? left = MhcBlock(backend, h, ref streams, i, 1, null, null, new GraphStepContext(cosTable, sinTable, devicePos));
+                if (left is not null) { h.Dispose(); h = left; }
+                continue;
+            }
             Tensor next = _isLinear[i] ? BlockLinearDeviceStep(backend, h, i)
                 : BlockAttnGraphStep(backend, h, i, cosTable, sinTable, devicePos);
             h.Dispose(); h = next;
@@ -940,6 +969,24 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 
     /// <summary>Attention layer for the captured step: identical to <see cref="BlockAttnDeviceStep"/> except rope/append/attention read the position from the device buffer (the decode rope kernel is head-major, so the relabel copies disappear too).</summary>
     private Tensor BlockAttnGraphStep(IBackend backend, Tensor hIn, int i, Tensor cosTable, Tensor sinTable, ulong devicePos)
+    {
+        string p = $"blk.{i}";
+        TensorShape flat = new(1, 1, DModel);
+        Tensor attnOut = AttnGraphCore(backend, hIn, i, cosTable, sinTable, devicePos);
+        Tensor afterAttn = new(flat, DType.F32);
+        Tensor preFfn = new(flat, DType.F32);
+        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
+        attnOut.Dispose();
+        Tensor ffnOut = DenseSwiGlu(backend, preFfn, p, 1);
+        preFfn.Dispose();
+        Tensor result = new(flat, DType.F32);
+        backend.Add(result, afterAttn, ffnOut);
+        afterAttn.Dispose(); ffnOut.Dispose();
+        return result;
+    }
+
+    /// <summary>The full-attention sublayer of one captured token: input norm, q/k/v, rope and the KV append at the device position, attention, gate and output projection.</summary>
+    private Tensor AttnGraphCore(IBackend backend, Tensor hIn, int i, Tensor cosTable, Tensor sinTable, ulong devicePos)
     {
         int d = DModel, hq = NumHeads, hkv = NumKvHeads, hd = AttnHeadDim;
         string p = $"blk.{i}";
@@ -991,16 +1038,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         Tensor attnOut = new(flat, DType.F32);
         backend.Linear(attnOut, gated, W($"{p}.attn_output.weight"), null);
         gated.Dispose();
-        Tensor afterAttn = new(flat, DType.F32);
-        Tensor preFfn = new(flat, DType.F32);
-        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
-        attnOut.Dispose();
-        Tensor ffnOut = DenseSwiGlu(backend, preFfn, p, 1);
-        preFfn.Dispose();
-        Tensor result = new(flat, DType.F32);
-        backend.Add(result, afterAttn, ffnOut);
-        afterAttn.Dispose(); ffnOut.Dispose();
-        return result;
+        return attnOut;
     }
 
     /// <summary>Advances the host position counter after a graph-decode session (the replay loop moved the device position; host bookkeeping must follow for any subsequent prefill).</summary>
@@ -1027,6 +1065,26 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 
     /// <summary>Device-side seq=1 decode step for a gated-DeltaNet layer — replaces the per-layer host conv/recurrence/gated-norm round-trip (a per-layer Sync + PCIe ping-pong that capped decode at ~26 tok/s). Reductions reorder float sums vs the host loops, so outputs are tolerance-equivalent (dp4a numerics class), not byte-identical.</summary>
     private Tensor BlockLinearDeviceStep(IBackend backend, Tensor hIn, int i)
+    {
+        int d = DModel;
+        string p = $"blk.{i}";
+        TensorShape flat = new(1, 1, d);
+        Tensor attnOut = LinearDeviceCore(backend, hIn, i);
+        // Fused residual add + pre-FFN norm, sidecar shared by the gate/up projections.
+        Tensor afterAttn = new(flat, DType.F32);
+        Tensor preFfn = new(flat, DType.F32);
+        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
+        attnOut.Dispose();
+        Tensor mlpOut = Ffn(backend, preFfn, p, i, 1);
+        preFfn.Dispose();
+        Tensor result = new(flat, DType.F32);
+        backend.Add(result, afterAttn, mlpOut);
+        afterAttn.Dispose(); mlpOut.Dispose();
+        return result;
+    }
+
+    /// <summary>The gated-DeltaNet sublayer of one decoded token, on the device: input norm, projections, conv, recurrence and output projection (the part of <see cref="BlockLinearDeviceStep"/> before the residual add).</summary>
+    private Tensor LinearDeviceCore(IBackend backend, Tensor hIn, int i)
     {
         int d = DModel;
         string p = $"blk.{i}";
@@ -1063,17 +1121,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         Tensor attnOut = new(flat, DType.F32);
         backend.Linear(attnOut, oT, W($"{p}.ssm_out.weight"), null);
         oT.Dispose();
-        // Fused residual add + pre-FFN norm, sidecar shared by the gate/up projections.
-        Tensor afterAttn = new(flat, DType.F32);
-        Tensor preFfn = new(flat, DType.F32);
-        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
-        attnOut.Dispose();
-        Tensor mlpOut = Ffn(backend, preFfn, p, i, 1);
-        preFfn.Dispose();
-        Tensor result = new(flat, DType.F32);
-        backend.Add(result, afterAttn, mlpOut);
-        afterAttn.Dispose(); mlpOut.Dispose();
-        return result;
+        return attnOut;
     }
 
     /// <summary>Gated DeltaNet layer over a token sequence: fused QKV projection → causal depthwise Conv1d+SiLU → per-head L2-norm on Q/K → delta-rule recurrence per token → gated RMSNorm(o, silu(z)) → output projection + residual. The conv and recurrence run as the backend's <see cref="IBackend.SsmConvSplitPrefill"/>/<see cref="IBackend.SsmDeltaPrefill"/> (device kernels on CUDA and Vulkan, the parallel host reference elsewhere) against the layer's carried state, so a prefill never leaves the device; <c>numerics.ssmDevicePrefill=0</c> forces the host reference.</summary>

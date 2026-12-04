@@ -18,7 +18,10 @@ public sealed unsafe partial class Qwen35Model
     private SenseNovaLoopConfig? _loop;
     private readonly Dictionary<int, (MhcRouterTensors Attn, MhcRouterTensors Ffn)> _mhcRouters = [];
     private readonly List<Tensor> _mhcDeviceTensors = [];
-    private Tensor? _mhcNormWeight, _mhcUnitScale;
+    private Tensor? _mhcNormWeight, _mhcUnitScale, _mhcMeanWeights;
+
+    /// <summary>What a captured decode step hands the attention sublayers: the rope tables and the device position (null for the eager path).</summary>
+    private sealed record GraphStepContext(Tensor Cos, Tensor Sin, ulong DevicePos);
 
     /// <summary>The RoPE frequency scaling the full-attention layers apply (YaRN on SenseNova-Loop; none otherwise).</summary>
     public RopeScaling RopeScaling => _ropeScaling;
@@ -49,6 +52,7 @@ public sealed unsafe partial class Qwen35Model
         int hc = loop.Streams, flat = hc * DModel, mix = (2 + hc) * hc;
         _mhcNormWeight = Constant(flat, 1f);
         _mhcUnitScale = Constant(3, 1f);
+        _mhcMeanWeights = Constant(hc, 1f / hc);   // the leave-the-range average of one token, resident so a captured step reads it without an upload
         for (int p = loop.MhcStart; p < loop.MhcEnd; p++)
         {
             MhcRouterWeights w = routers[p];
@@ -87,8 +91,8 @@ public sealed unsafe partial class Qwen35Model
         HyperConnectionConfig config = loop.HyperConnection(DModel, Eps);
         int hc = loop.Streams, flat = hc * DModel, mix = (2 + hc) * hc;
         // The flattened view hands the streams' storage over (no copy, no transfer) and gives it back below: a plain view would have to read the device copy back.
-        Tensor flatStreams = streams.IntoShape(new TensorShape(1, seq, flat));
         using Tensor normalized = new(new TensorShape(1, seq, flat), DType.F32);
+        Tensor flatStreams = streams.IntoShape(new TensorShape(1, seq, flat));
         backend.RmsNorm(normalized, flatStreams, _mhcNormWeight!, config.NormEps);
         streams = flatStreams.IntoShape(new TensorShape(seq, hc, DModel));
         using Tensor mixes = new(new TensorShape(1, seq, mix), DType.F32);
@@ -125,7 +129,7 @@ public sealed unsafe partial class Qwen35Model
     /// <param name="h">The hidden state entering the range; read only at the first layer of the range.</param>
     /// <param name="streams">The streams <c>[seq, streams, DModel]</c>, created at the first layer and carried between layers (this method replaces and disposes them).</param>
     /// <returns>At the last layer of the range the streams averaged back into a hidden state (caller owns); null elsewhere.</returns>
-    private Tensor? MhcBlock(IBackend backend, Tensor h, ref Tensor? streams, int i, int seq, Tensor? ropeCos, Tensor? ropeSin)
+    private Tensor? MhcBlock(IBackend backend, Tensor h, ref Tensor? streams, int i, int seq, Tensor? ropeCos, Tensor? ropeSin, GraphStepContext? graph = null)
     {
         SenseNovaLoopConfig loop = _loop!;
         int hc = loop.Streams, d = DModel, physical = loop.Plan[i];
@@ -134,11 +138,17 @@ public sealed unsafe partial class Qwen35Model
         {
             streams?.Dispose();
             streams = new Tensor(new TensorShape(seq, hc, d), DType.F32);
-            using Tensor copy = new(new TensorShape(seq, 1, d), DType.F32);
-            backend.CopyTo(copy, h);
+            // h is [1, seq, d]; for the one token of a decode step that is already [seq, 1, d], so no copy (a captured step cannot read a tensor back to reshape it).
+            Tensor copy = h;
+            if (seq != 1)
+            {
+                copy = new Tensor(new TensorShape(seq, 1, d), DType.F32);
+                backend.CopyTo(copy, h);
+            }
             Tensor[] copies = new Tensor[hc];
             Array.Fill(copies, copy);
             backend.Concat(streams, copies, 1);
+            if (seq != 1) copy.Dispose();
         }
         else if (streams is null)
         {
@@ -151,7 +161,9 @@ public sealed unsafe partial class Qwen35Model
         using (pre) using (post) using (comb)
         {
             using Tensor branchIn = Collapse(backend, streams, pre, seq);
-            using Tensor branch = _isLinear[i] ? LinearAttnCore(backend, branchIn, i, seq) : FullAttnCore(backend, branchIn, i, seq, ropeCos, ropeSin);
+            using Tensor branch = graph is not null
+                ? (_isLinear[i] ? LinearDeviceCore(backend, branchIn, i) : AttnGraphCore(backend, branchIn, i, graph.Cos, graph.Sin, graph.DevicePos))
+                : (_isLinear[i] ? LinearAttnCore(backend, branchIn, i, seq) : FullAttnCore(backend, branchIn, i, seq, ropeCos, ropeSin));
             Tensor expanded = Expand(backend, branch, streams, post, comb, seq);
             streams.Dispose();
             streams = expanded;
@@ -172,10 +184,17 @@ public sealed unsafe partial class Qwen35Model
 
         if (!loop.LeavesStreams(i)) return null;
         // The streams averaged back into one hidden state: the same collapse with every weight 1 / streams.
-        using Tensor mean = new(new TensorShape(seq, hc), DType.F32);
-        backend.Fill(mean, 1f / hc);
         Tensor left = new(new TensorShape(1, seq, d), DType.F32);
-        backend.HcPreMix(left, streams, mean);
+        if (seq == 1)
+        {
+            backend.HcPreMix(left, streams, _mhcMeanWeights!);
+        }
+        else
+        {
+            using Tensor mean = new(new TensorShape(seq, hc), DType.F32);
+            backend.Fill(mean, 1f / hc);
+            backend.HcPreMix(left, streams, mean);
+        }
         streams.Dispose();
         streams = null;
         return left;
