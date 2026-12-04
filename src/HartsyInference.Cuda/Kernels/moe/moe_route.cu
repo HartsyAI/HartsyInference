@@ -8,7 +8,7 @@
 //     wins an exact tie; the block argmax below reproduces that with an explicit (value, index) order
 //   - the weights are the raw scores at the picked experts, summed in pick order, divided by (sum + eps) when
 //     renormalising, then multiplied by scale
-//   - a group that loses the group-limit pass has its selection scores replaced by maskedValue (HF masked_fill(0):
+//   - a group that loses the group-limit pass has its selection scores replaced by maskedValue (HF masked_fill(-inf), DeepSeek-V3 and BailingMoeV2;
 //     a dropped expert can still be picked if kept ones score below it), it is never removed from the pool
 // Every float add and multiply on the weight path is IEEE (no contraction), and every reduction has a fixed
 // order, so a launch is deterministic. exp/log differ from the host libm by a few ulps.
