@@ -43,6 +43,7 @@ public sealed class FastFramesDecoderGpuParityTests
                 double meanAbs = device[f].Select(x => Math.Abs((double)x)).Average();
                 Assert.True(meanAbs > 1e-3, $"frame {f}: CUDA output is near zero (mean |x| {meanAbs:G3}).");
                 double rel = Relative(cpu[f], device[f]);
+                System.Console.WriteLine($"REL lane={(exactGemm ? "exact" : "default")} frame={f} rel={rel:G6} bound={tolerance:G1}");
                 Assert.True(rel <= tolerance, $"frame {f}: CUDA vs CPU relative difference {rel:G6} exceeds {tolerance:G1}.");
             }
         }
