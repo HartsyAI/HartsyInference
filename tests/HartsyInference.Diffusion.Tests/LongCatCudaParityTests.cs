@@ -102,6 +102,7 @@ public sealed class LongCatCudaParityTests
         float worst = 0;
         for (int i = 0; i < cpu.Length; i++)
             worst = MathF.Max(worst, MathF.Abs(cpu[i] - gpu[i]));
+        System.Console.WriteLine($"WORST {label} worst={worst:E3} tolerance={Tolerance:E0}");
         Assert.True(worst <= Tolerance, $"{label}: CUDA drifted from the CPU by {worst}");
     }
 
