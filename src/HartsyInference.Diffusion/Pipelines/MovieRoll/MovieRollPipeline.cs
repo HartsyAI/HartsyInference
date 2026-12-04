@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -112,7 +113,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             stream.Dispose();
             Backend.Sync();
             Backend.FreeWeights(_dit.EnumerateWeights());
-            // The RoPE tables are cached on the device between forwards; kept past the denoise they would sit beside the decode and in the next request's plan.
+            // Kept, the cached RoPE tables would sit beside the decode and in the next request's plan.
             _dit.ReleaseRopeTables(Backend);
         }
     }
@@ -276,11 +277,8 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
-    /// <summary>Frees what an earlier generation left on the device that the denoise does not use, so the plan (the KV cache type and the resident prefix) reads the
-    /// same free memory on every run of one instance: the VAE decoder's weights, which the decode places and a profile that keeps models resident
-    /// (<c>vram.keepModels</c>, the default) leaves on the card (3,324 MiB for the released decoder, F32), then the allocator pool. Measured on the 4090 through
-    /// SwarmUI: the second generation of the default clip read 3,432 MB less free memory after the shared weights than the first, chose an F16 cache instead of
-    /// F32 and produced a different clip from the same seed. The decode places the decoder again (a host-to-device copy).</summary>
+    /// <summary>Frees the VAE decoder an earlier decode left resident (<c>vram.keepModels</c> keeps it) and trims the pool, so every generation of one instance
+    /// plans its KV cache type and resident prefix on the same free memory, and so the same output for a seed. The decode places the decoder again.</summary>
     private void ReleaseBeforeDenoise()
     {
         if (_vaeResidency.IsResident)
@@ -302,13 +300,13 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         Logs.Info($"[MovieRollPipeline] Device memory {when}: {DescribeDeviceMemory(usage)}.");
     }
 
-    /// <summary>One reading as a log fragment, in MiB; a figure the backend does not report is left out.</summary>
+    /// <summary>One reading as a log fragment; a figure the backend does not report is left out.</summary>
     internal static string DescribeDeviceMemory(DeviceMemoryUsage usage)
     {
-        string text = $"free {usage.FreeBytes >> 20} MiB of {usage.TotalBytes >> 20} MiB";
-        if (usage.PoolReservedBytes >= 0) text += $", pool reserved {usage.PoolReservedBytes >> 20} MiB (used {usage.PoolUsedBytes >> 20} MiB)";
-        if (usage.WeightBytes >= 0) text += $", weights {usage.WeightBytes >> 20} MiB";
-        if (usage.ActivationBytes >= 0) text += $", activations {usage.ActivationBytes >> 20} MiB";
+        string text = $"free {ByteFormat.Mb(usage.FreeBytes)} of {ByteFormat.Mb(usage.TotalBytes)}";
+        if (usage.PoolReservedBytes >= 0) text += $", pool reserved {ByteFormat.Mb(usage.PoolReservedBytes)} (used {ByteFormat.Mb(usage.PoolUsedBytes)})";
+        if (usage.WeightBytes >= 0) text += $", weights {ByteFormat.Mb(usage.WeightBytes)}";
+        if (usage.ActivationBytes >= 0) text += $", activations {ByteFormat.Mb(usage.ActivationBytes)}";
         return text;
     }
 
@@ -332,9 +330,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             using Tensor latents = Profiled(Backend, "sampling",
                 () => SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise));
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
-            // The DiT's weights, the streamed window and the KV cache are freed by now, but on the resident-prefix path their buffers sit in the allocator pool,
-            // which counts them as used: the decode's large allocations then fail once and recover only through the allocator's out-of-memory retry. Returning
-            // them to the driver here gives the decode the memory its guard (RequireDecodeFits) assumed.
+            // The denoise's freed buffers are still reserved by the pool; the decode's guard assumes them returned.
             Backend.Sync();
             Backend.TrimMemoryPool();
             if (EngineKnobs.MovieRollDumpLatents.Value is { Length: > 0 } dumpPath) DumpLatents(dumpPath, latents);

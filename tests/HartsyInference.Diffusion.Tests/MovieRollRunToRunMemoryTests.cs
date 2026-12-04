@@ -14,10 +14,8 @@ using Xunit;
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>Two generations through one <see cref="MovieRollPipeline"/>, as a SwarmUI instance runs them, on the tiny DiT and VAE over the CPU backend wrapped in a
-/// device that counts placed weights and a pool. On the RTX 4090 the second generation of the default clip read 3,432 MB less free memory than the first (the
-/// VAE decoder that <c>vram.keepModels</c> left resident), chose another KV cache type and produced another clip from the same seed; and both decodes started
-/// with the denoise's freed buffers still in the pool. These check that every free-memory reading the second run makes equals the first run's, and that the
-/// decode starts with the pool trimmed.</summary>
+/// device that counts placed weights and a pool: the second run's free-memory readings equal the first's (a decoder left resident by <c>vram.keepModels</c> once
+/// changed the plan and so the clip), and the decode starts with the denoise's buffers returned.</summary>
 [Trait("Category", "SyntheticSmoke")]
 public sealed class MovieRollRunToRunMemoryTests
 {
