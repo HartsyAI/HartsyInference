@@ -270,4 +270,18 @@ public sealed class MingConditioningTests
         Assert.Equal(33 + 258, full.Length);
         Assert.Equal(33, MingPrompt.RealLength(full, MingTokens.Real));
     }
+
+    /// <summary>A prompt that types a query-block marker is refused by name with the real tokenizer, before any id is built (the marker would
+    /// otherwise become a special id and misplace the block).</summary>
+    [RequiresFileFact(ComfyDir, ComfyTextEncoder)]
+    public void PromptsWithQueryBlockMarkersAreRefusedByName()
+    {
+        using SafeTensorFile file = SafeTensorFile.Open(Path.Combine(ComfyDir, ComfyTextEncoder));
+        ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(new MemoryStream(file.ReadBytes("tokenizer_json")));
+        foreach (string marker in new[] { "<image>", "</image>", "<imagePatch>" })
+        {
+            NotSupportedException ex = Assert.Throws<NotSupportedException>(() => MingPrompt.Build(tokenizer, $"a cat {marker} on a mat"));
+            Assert.Contains(marker, ex.Message, StringComparison.Ordinal);
+        }
+    }
 }
