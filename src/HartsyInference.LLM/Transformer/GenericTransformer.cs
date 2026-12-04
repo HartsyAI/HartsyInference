@@ -383,9 +383,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     }
 
     /// <summary>Runs the full stack across a layer-split placement: one <see cref="ForwardEmbeds"/> call per stage on that stage's backend, final norm and cache advance only on the last, and a HOST-staged hidden handoff between stages. Not supported for Gemma-4 PLE (per-layer inputs are computed against the full stack).</summary>
-    /// <remarks>The host-staged handoff (the read fires the producing backend's lazy D2H; the next stage re-uploads — ~T×hidden F32 per boundary, 16-32 KB at decode) works on any hardware; a direct <c>CopyFromPeer</c> boundary is a measured follow-up. <paramref name="crossStates"/> (mllama gated cross-attention) is produced once by the caller — presumed resident/computed on stage 0's backend — and peer-copied fresh onto every OTHER stage that owns a cross-attention layer via <see cref="IBackend.CopyFromPeer"/> (mirrors <c>QwenImageTransformer.ForwardSharded</c>'s <c>temb</c> handoff, copied fresh from the master at each boundary since it never changes within one call). Paid on every call that reaches a cross-attention-owning stage — a persistent per-stage cache is a measured follow-up.</remarks>
+    /// <remarks>The host-staged handoff (the read fires the producing backend's lazy D2H; the next stage re-uploads — ~T×hidden F32 per boundary, 16-32 KB at decode) works on any hardware; a direct <c>CopyFromPeer</c> boundary is a measured follow-up. <paramref name="crossStates"/> (mllama gated cross-attention) is produced once by the caller — presumed resident/computed on stage 0's backend — and peer-copied fresh onto every OTHER stage that owns a cross-attention layer via <see cref="IBackend.CopyFromPeer"/> (mirrors <c>QwenImageTransformer.ForwardSharded</c>'s <c>temb</c> handoff, copied fresh from the master at each boundary since it never changes within one call). Paid on every call that reaches a cross-attention-owning stage — a persistent per-stage cache is a measured follow-up.
+    /// <para><paramref name="rope"/> and <paramref name="layerAddends"/> (Qwen3-VL's M-RoPE tables and deepstack) are host tensors each stage reads as
+    /// <see cref="ForwardEmbeds"/> does; an addend applies on the stage that runs its layer.</para></remarks>
     public Tensor ForwardEmbedsStaged(LlmPlacement placement, Tensor embeds, int t, int posStart, IKvCache cache,
-        ReadOnlySpan<int> tokenIds = default, Tensor? crossStates = null, int crossLen = 0, CancellationToken cancel = default, Action<int, Tensor>? layerTap = null)
+        ReadOnlySpan<int> tokenIds = default, Tensor? crossStates = null, int crossLen = 0, CancellationToken cancel = default, Action<int, Tensor>? layerTap = null,
+        MultimodalRope? rope = null, IReadOnlyList<Tensor?>? layerAddends = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(placement);
@@ -393,7 +396,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             throw new ArgumentException($"Placement covers {placement.LayerCount} layers; model has {_layers.Length}.");
         if (placement.IsSingle)
             return ForwardEmbeds(placement.Stages[0].Backend, embeds, t, posStart, cache,
-                crossStates: crossStates, crossLen: crossLen, tokenIds: tokenIds, cancel: cancel, layerTap: layerTap);
+                crossStates: crossStates, crossLen: crossLen, tokenIds: tokenIds, cancel: cancel, layerTap: layerTap, rope: rope,
+                layerAddends: layerAddends);
         if (_cfg.PerLayerEmbeddingDim > 0)
             throw new NotSupportedException("Layer-split placement does not support Gemma-4 per-layer embeddings yet.");
 
@@ -426,7 +430,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 next = ForwardEmbeds(stage.Backend, hidden, t, posStart, cache,
                     applyFinalNorm: last, startLayer: stage.StartLayer, endLayer: stage.EndLayer,
-                    crossStates: stageCross, crossLen: crossLen, tokenIds: tokenIds, advanceCache: last, cancel: cancel, layerTap: layerTap);
+                    crossStates: stageCross, crossLen: crossLen, tokenIds: tokenIds, advanceCache: last, cancel: cancel, layerTap: layerTap,
+                    rope: rope, layerAddends: layerAddends);
             }
             catch
             {
