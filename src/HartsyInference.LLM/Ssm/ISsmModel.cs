@@ -32,6 +32,10 @@ public interface ISsmModel : IDisposable
     /// <summary>Zeroes every layer's carried recurrent state; call before the first <see cref="ForwardLastLogits"/> of a new generation, since the model instance is reused across unrelated chat turns via the provider's device slot.</summary>
     void ResetState();
 
+    /// <summary>Makes room for a generation from a prompt of <paramref name="promptTokens"/> tokens that may go on for <paramref name="replyTokens"/> more, on <paramref name="backend"/>; call after <see cref="ResetState"/>, before the prefill.
+    /// Models whose carried state does not grow with the context (the default) ignore it.</summary>
+    void ReserveContext(int promptTokens, int replyTokens, IBackend backend) { }
+
     /// <summary>Runs the stack over <paramref name="ids"/> — the NEW tokens since the last call — advancing each layer's carried recurrent state, and returns the next-token logits (last position); true O(1)-per-decode-step since the state itself is the fixed-size summary, unlike a transformer's growing KV cache.</summary>
     float[] ForwardLastLogits(IBackend backend, IReadOnlyList<int> ids);
 }

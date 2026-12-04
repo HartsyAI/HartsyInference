@@ -176,6 +176,8 @@ def main():
     fps, audio_stride = 25, 1
     device = torch.device(args.device)
     # torch 2.6 rejects a torch.device in the memory-stat calls ('Invalid device argument'): pass the integer index.
+    # The caching allocator is created on CUDA's first use: reset_peak_memory_stats before that raises 'Invalid device argument'. Initialise CUDA first.
+    torch.cuda.init()
     device_index = device.index if device.index is not None else torch.cuda.current_device()
     if device.type != "cuda":
         parser.error("the reference's float32 regions are CUDA autocast; run it on a CUDA device")
