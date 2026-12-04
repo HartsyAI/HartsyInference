@@ -24,8 +24,8 @@ public static class VideoOutputWriter
 
     /// <summary>Completes a frame directory whose frames are already written: <c>audio.wav</c> when
     /// <paramref name="audio"/> carries a soundtrack, then <c>video.mp4</c> muxed from the frames on disk. A failed mux
-    /// still returns the directory — the frames are the durable output.</summary>
-    public static Written Finish(string dir, AudioBuffer? audio, int fps)
+    /// still returns the directory — the frames are the durable output. <paramref name="ffmpegPath"/> is the executable the mux runs.</summary>
+    public static Written Finish(string dir, AudioBuffer? audio, int fps, string ffmpegPath = "ffmpeg")
     {
         string? audioPath = null;
         if (audio is not null && !audio.IsEmpty)
@@ -34,7 +34,7 @@ public static class VideoOutputWriter
             File.WriteAllBytes(audioPath, AudioClipCodec.EncodeWav(audio));
         }
         string mp4Path = Path.Combine(dir, "video.mp4");
-        bool muxed = FfmpegMuxer.TryMux(dir, fps <= 0 ? 24 : fps, audioPath, mp4Path);
+        bool muxed = FfmpegMuxer.TryMux(dir, fps <= 0 ? 24 : fps, audioPath, mp4Path, ffmpegPath);
         return new Written(dir, muxed ? mp4Path : null, audioPath);
     }
 }

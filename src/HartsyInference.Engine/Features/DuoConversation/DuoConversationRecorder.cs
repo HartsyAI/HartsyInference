@@ -19,8 +19,9 @@ public static class DuoConversationRecorder
     /// <summary>Pushes <paramref name="turns"/>, pulls chunks until the conversation waits with nothing queued (or <paramref name="maxChunks"/> ran),
     /// ends it, and writes everything under <paramref name="directory"/> (created).</summary>
     /// <param name="onChunk">Called after each chunk is written, for progress.</param>
+    /// <param name="ffmpegPath">The executable the MP4 is muxed with.</param>
     public static DuoConversationRecord Run(DuoConversationSession session, IReadOnlyList<DuoUserTurn> turns, string directory, int maxChunks,
-        Action<DuoConversationChunk>? onChunk = null, CancellationToken cancel = default)
+        Action<DuoConversationChunk>? onChunk = null, string ffmpegPath = "ffmpeg", CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(turns);
@@ -64,7 +65,7 @@ public static class DuoConversationRecorder
         DuoStreamOutput end = session.End();
         Publish(end.Video, end.Audio);
         AudioBuffer? track = audio.Count == 0 ? null : DuoConversationSession.Soundtrack(audio);
-        VideoOutputWriter.Written written = VideoOutputWriter.Finish(directory, track, DuoCodecSpec.Fps);
+        VideoOutputWriter.Written written = VideoOutputWriter.Finish(directory, track, DuoCodecSpec.Fps, ffmpegPath);
         return new DuoConversationRecord(directory, written.Mp4Path, timings.Count, frames, width, height, capped, session.EndReason, timings);
     }
 

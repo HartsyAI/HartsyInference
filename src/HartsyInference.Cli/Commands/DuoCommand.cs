@@ -156,7 +156,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             AnsiConsole.MarkupLine(Markup.Escape(string.Create(CultureInfo.InvariantCulture,
                 $"chunk {chunk.Index}: {(chunk.Speak ? "speak" : "wait ")} {chunk.Timings.EndToEndMilliseconds,8:F0} ms ({chunk.Timings.RealTimeFactor:F1}x) "
                 + $"intent {chunk.Timings.IntentMilliseconds:F0} denoise {chunk.Timings.DenoiseMilliseconds:F0} decode {chunk.Timings.DecodeMilliseconds:F0} | {chunk.Text}")));
-        }, cancel.Token);
+        }, settings.Ffmpeg, cancel.Token);
         string summary = string.Create(CultureInfo.InvariantCulture,
             $"{record.Chunks} chunks, {record.Frames} frames {record.Width}x{record.Height}; real-time factor mean {record.MeanRealTimeFactor:F1}x, "
             + $"worst {record.WorstRealTimeFactor:F1}x; total {watch.Elapsed.TotalSeconds:F1} s");
