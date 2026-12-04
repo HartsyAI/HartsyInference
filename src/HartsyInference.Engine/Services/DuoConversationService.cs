@@ -1,0 +1,134 @@
+using System.Diagnostics;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Features.DuoConversation;
+using HartsyInference.Engine.Features.DuoIntent;
+using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
+using HartsyInference.LLM.Models.Qwen3Vl;
+
+namespace HartsyInference.Engine.Services;
+
+/// <summary>Opens Duo conversations on an engine: plans the release's Realization through the video planner and leases its pipeline, opens the Intent
+/// (quantized and split as asked) and its protocol stream, encodes the user's still clip once, opens the recogniser, checks the memory plan and
+/// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the session holds the device
+/// slots for each pull.</summary>
+public static class DuoConversationService
+{
+    /// <summary>The grey still the Intent sees when no user image is given.</summary>
+    private const int StillWidth = 96, StillHeight = 72;
+
+    /// <summary>Opens a conversation. Refusals (planning issues, a memory plan that does not fit, a missing Intent folder) throw before any block runs,
+    /// and everything opened so far is released.</summary>
+    /// <exception cref="ArgumentException">The request or its release does not fit Duo.</exception>
+    /// <exception cref="InvalidOperationException">The memory plan does not fit.</exception>
+    public static async Task<DuoConversationSession> OpenAsync(InferenceEngine engine, DuoConversationRequest request, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Description);
+        request.Options.Validate();
+        string release = request.Model.LocalPath
+            ?? throw new ArgumentException("A Duo conversation needs the release folder as the model's local path.", nameof(request));
+        string intentDir = Path.Combine(release, "intent"), adapterDir = Path.Combine(release, "intent_adapter");
+        if (!Directory.Exists(intentDir) || !Directory.Exists(adapterDir))
+            throw new ArgumentException($"'{release}' has no intent/ and intent_adapter/ folders; a conversation needs the release's Intent.", nameof(request));
+        if (request.IntentQuant is not null && string.IsNullOrWhiteSpace(request.IntentQuantCache))
+            throw new ArgumentException("A quantized Intent needs IntentQuantCache, the file its converted weights are cached in.", nameof(request));
+
+        VideoRequest video = new()
+        {
+            Prompt = "", Width = request.Width, Height = request.Height, Steps = request.Steps, Frames = 17,
+            Extra = new Dictionary<string, object> { [DuoRecipePipeline.ConversationKey] = "1" },
+        };
+        VideoPlan plan = await ((IVideoPlanningService)engine.Video).PlanAsync(request.Model, video, cancel).ConfigureAwait(false);
+        plan.ThrowIfInvalid();
+        VideoEffectiveSettings settings = plan.EffectiveSettings;
+        List<IDisposable> owned = [];
+        try
+        {
+            LeasedVideoRecipe leased = await Task.Run(() => engine.GetOrConstructVideoRecipeLeased(plan.Model,
+                settings.Apply(VideoRequestExecutionBinding.RequireUnchanged(plan, video)), plan, cancel), cancel).ConfigureAwait(false);
+            owned.Add(leased.Lease);
+            DuoRecipePipeline pipeline = leased.Pipeline as DuoRecipePipeline
+                ?? throw new ArgumentException($"'{request.Model.Requested}' is not a Duo release.", nameof(request));
+
+            IBackend primary = engine.ComputeBackend;
+            List<IBackend> extra = [];
+            foreach (string device in request.IntentExtraDevices)
+            {
+                IBackend backend = BackendFactory.Create(device);
+                extra.Add(backend);
+                owned.Add(backend);
+            }
+            Stopwatch watch = Stopwatch.StartNew();
+            DuoIntentModel intent = await Task.Run(() => DuoIntentModel.Open(intentDir, adapterDir, primary, new Qwen3VlChatModelOptions
+            {
+                ProjectionPrecision = request.IntentQuant, QuantCachePath = request.IntentQuantCache,
+                ExtraStageBackends = extra.Count > 0 ? extra : null, StageLayers = request.IntentStageLayers, PlannedTokens = request.MaxIntentTokens,
+            }), cancel).ConfigureAwait(false);
+            owned.Insert(0, intent);
+            Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
+            (DuoIntentStream stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
+                new DuoIntentStreamOptions(request.MaxNewTokens, request.MaxIntentTokens));
+            owned.Insert(0, forward);
+            (DuoIntentVisual visual, Qwen3VlEncodedVision encoded) = EncodeStill(intent, request.UserImage);
+            owned.Insert(0, encoded);
+
+            IDuoUserSpeechTranscriber? transcriber = request.SpeechModel is { } speech
+                ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
+                : null;
+            IReadOnlyList<DuoDeviceNeed> intentDevices = [.. new[] { primary }.Concat(extra).Select(b => Held(b))];
+            IDuoRealization realization = pipeline.OpenConversation(new DuoRealizationOptions
+            {
+                Width = settings.Width, Height = settings.Height, Steps = settings.Steps,
+                Shift = settings.FlowShift ?? throw new InvalidOperationException("The Duo recipe declares a flow shift."),
+                WindowFrames = request.WindowFrames, Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
+                IntentBytesHere = intentDevices[0].IntentBytes,
+            });
+            IBackend[] gated = [primary, .. extra];
+            // The session owns these from here, whether it opens or refuses.
+            List<IDisposable> handed = [.. owned];
+            owned.Clear();
+            return DuoConversationSession.Open(stream, intent.Tokens, visual, realization, transcriber, intentDevices, request.Options, handed,
+                () => DeviceGate.AcquireAll(gated));
+        }
+        catch
+        {
+            foreach (IDisposable item in owned)
+            {
+                item.Dispose();
+            }
+            throw;
+        }
+    }
+
+    /// <summary>What <paramref name="backend"/>'s device holds now, reported as the Intent's share once the Intent is loaded.</summary>
+    private static DuoDeviceNeed Held(IBackend backend)
+    {
+        DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
+        long used = memory.TotalBytes <= 0 ? 0 : memory.TotalBytes - memory.FreeBytes;
+        return new DuoDeviceNeed(backend.Capabilities.Name, memory.TotalBytes <= 0 ? -1 : memory.FreeBytes, used, 0, 0);
+    }
+
+    /// <summary>The user's still as a 17-frame Intent chunk, encoded once.</summary>
+    private static (DuoIntentVisual, Qwen3VlEncodedVision) EncodeStill(DuoIntentModel intent, ImageData? image)
+    {
+        int width = image?.Width ?? StillWidth, height = image?.Height ?? StillHeight;
+        using Tensor frame = new(new TensorShape(3, height, width), DType.F32);
+        Span<float> pixels = frame.AsSpan<float>();
+        int plane = width * height;
+        for (int i = 0; i < plane; i++)
+        {
+            for (int c = 0; c < 3; c++)
+            {
+                pixels[(c * plane) + i] = image is null ? 0.5f : image.Rgb[(i * 3) + c] / 255f;
+            }
+        }
+        return intent.EncodeChunk([.. Enumerable.Repeat(frame, DuoIntentText.FramesPerChunk)]);
+    }
+}

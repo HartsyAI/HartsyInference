@@ -1,0 +1,275 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Duo;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Engine.Features.DuoConversation;
+using HartsyInference.Engine.Features.DuoIntent;
+using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.Duo;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Engine.Tests.Duo;
+
+/// <summary>Scripted conversations end to end on the tiny synthetic release: a stand-in Intent whose decisions follow a script, the real tiny DiT
+/// with its history, fake stream decoders, and a scripted recogniser. Every Intent chunk becomes one block, and the block and the chunk always
+/// commit together.</summary>
+public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDisposable
+{
+    private const int Width = DuoReleaseFixture.TextDim;
+
+    private readonly DuoReleaseFixture _release = new();
+    private readonly CpuBackend _cpu = new();
+
+    public void Dispose()
+    {
+        _cpu.Dispose();
+        _release.Dispose();
+    }
+
+    /// <summary>A typed turn: two gated listening chunks while the user speaks, two spoken chunks, then four waits end the reply. Each chunk is one
+    /// block; video comes one block late and the end publishes the last; every chunk carries audio and its timings.</summary>
+    [Fact]
+    public void TypedTurn_DecisionsBecomeBlocksAndOutputs()
+    {
+        using Harness h = Open(chunk => chunk switch { 2 => DuoConversationFakes.Say("ok"), 3 => DuoConversationFakes.Say("go"), _ => DuoConversationFakes.Listen() });
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> chunks = Drain(h.Session);
+
+        Assert.Equal(Enumerable.Range(0, 8), chunks.Select(c => c.Index));
+        Assert.Equal([false, false, true, true, false, false, false, false], chunks.Select(c => c.Speak));
+        Assert.Equal("forced_wait_forward", chunks[0].DecisionSource);
+        Assert.Equal("<speak>ok", chunks[2].Text);
+        Assert.True(chunks[^1].ReplyComplete);
+        Assert.Empty(chunks[0].Video);
+        for (int k = 1; k < chunks.Count; k++)
+        {
+            Assert.Equal(k - 1, Assert.Single(chunks[k].Video).Block);
+        }
+        Assert.Empty(chunks[0].Audio);
+        Assert.All(chunks.Skip(1), c => Assert.NotEmpty(c.Audio));
+        Assert.All(chunks, c => Assert.True(c.Timings.DenoiseMilliseconds > 0 && c.Timings.WallMilliseconds >= c.Timings.DenoiseMilliseconds));
+        DuoStreamOutput end = h.Session.End();
+        Assert.Equal(chunks.Count - 1, Assert.Single(end.Video).Block);
+        Assert.Throws<InvalidOperationException>(() => h.Session.Next());
+        AudioBuffer track = DuoConversationSession.Soundtrack([.. chunks.Skip(1).Select(c => c.Audio), end.Audio]);
+        Assert.Equal(DuoRecipePipeline.FirstSample(chunks.Count), track.Channels[0].Length);
+    }
+
+    /// <summary>A spoken turn goes through the recogniser chunk by chunk; its words drive the gate and the user text, and each chunk reports the
+    /// recogniser's step time.</summary>
+    [Fact]
+    public void SpokenTurn_IsTranscribedPerChunk()
+    {
+        DuoScriptedTranscriber asr = new([("hello", 0.10, 0.40), ("there", 0.80, 1.10)]);
+        using Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("hi") : DuoConversationFakes.Listen(), asr);
+        h.Session.Push(DuoUserTurn.FromSpeech(0, new float[22_666]));
+        List<DuoConversationChunk> chunks = Drain(h.Session);
+
+        Assert.Equal(2, asr.Steps);
+        Assert.Equal("hello ", chunks[0].UserText);
+        Assert.Equal("there", chunks[1].UserText);
+        Assert.Equal(5, chunks[0].Timings.RecognitionMilliseconds);
+        Assert.Equal(0, chunks[2].Timings.RecognitionMilliseconds);
+        Assert.True(chunks[2].Speak);
+        Assert.Equal(7, chunks.Count);
+        h.Dispose();
+        Assert.True(asr.Disposed);
+    }
+
+    /// <summary>Cancelled mid-block (after the first denoise step of block 3), the next pull runs the same chunk's block again from the same noise,
+    /// and the conversation's outputs equal those of a run that was never cancelled.</summary>
+    [Fact]
+    public void CancelMidBlock_RunsTheSameBlockAgain()
+    {
+        static int[] Script(int chunk) => chunk is 2 or 3 ? DuoConversationFakes.Say("yes") : DuoConversationFakes.Listen();
+        List<DuoConversationChunk> reference;
+        using (Harness plain = Open(Script))
+        {
+            plain.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+            reference = Drain(plain.Session);
+        }
+
+        using Harness h = Open(Script);
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> chunks = [h.Session.Next()!, h.Session.Next()!, h.Session.Next()!];
+        using CancellationTokenSource cancel = new();
+        Assert.ThrowsAny<OperationCanceledException>(() => h.Session.Next(_ => cancel.Cancel(), cancel.Token));
+        Assert.Equal(4, h.Session.NextChunk);
+        chunks.AddRange(Drain(h.Session));
+
+        Assert.Equal(reference.Select(c => c.Index), chunks.Select(c => c.Index));
+        Assert.Equal(reference.Select(c => c.Text), chunks.Select(c => c.Text));
+        for (int k = 0; k < chunks.Count; k++)
+        {
+            Assert.Equal(reference[k].Audio, chunks[k].Audio);
+            Assert.Equal(reference[k].Video.Select(v => v.Rgb), chunks[k].Video.Select(v => v.Rgb));
+        }
+        output.WriteLine($"{chunks.Count} chunks equal to the uncancelled run after a cancel in block 3");
+    }
+
+    /// <summary>A turn pushed while the assistant is still speaking cuts the reply at the next block boundary: its first chunk is marked, carries
+    /// the new turn's words, and the clock and the history run on.</summary>
+    [Fact]
+    public void TurnDuringReply_InterruptsAtTheNextBlock()
+    {
+        using Harness h = Open(chunk => chunk < 9 ? (chunk < 2 ? DuoConversationFakes.Listen() : DuoConversationFakes.Say("and so on")) : DuoConversationFakes.Listen());
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> chunks = [];
+        for (int k = 0; k < 4; k++) chunks.Add(h.Session.Next()!);
+        Assert.True(chunks[3].Speak);
+        h.Session.Push(DuoUserTurn.FromText(2.0, "wait stop"));
+        chunks.AddRange(Drain(h.Session));
+
+        DuoConversationChunk cut = Assert.Single(chunks, c => c.Interrupted);
+        Assert.Equal(4, cut.Index);
+        Assert.Equal("wait ", cut.UserText);
+        Assert.Equal(Enumerable.Range(0, chunks.Count), chunks.Select(c => c.Index));
+        Assert.True(chunks[^1].ReplyComplete);
+        Assert.Equal(1, h.Forward.Resets);
+    }
+
+    /// <summary>Two turns in one session: the second turn starts on the clock where the first reply ended (after its leading silence), the Intent's
+    /// context is never reset, and the second turn's blocks differ from the same rows rendered without the first turn's history.</summary>
+    [Fact]
+    public void SecondTurn_ReusesTheSessionAndItsHistory()
+    {
+        static int[] Script(int chunk) => chunk is 2 or 12 ? DuoConversationFakes.Say("hey") : DuoConversationFakes.Listen();
+        using Harness h = Open(Script);
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> first = Drain(h.Session);
+        Assert.Equal(7, first.Count);
+        h.Session.Push(DuoUserTurn.FromText(7.0, "and you"));
+        List<DuoConversationChunk> second = Drain(h.Session);
+
+        // 7.0 s is chunk 9: chunks 7 and 8 are the leading silence of the second turn.
+        Assert.Equal(7, second[0].Index);
+        Assert.Equal(DuoIntentText.Blank, second[0].UserText);
+        Assert.Equal("and ", second[2].UserText);
+        Assert.True(second.Single(c => c.Index == 12).Speak);
+        Assert.Equal(1, h.Forward.Resets);
+        Assert.DoesNotContain(second, c => c.Interrupted);
+    }
+
+    /// <summary>A memory plan that does not fit is refused at open with the numbers and what to change, before the portrait is encoded or anything is
+    /// placed, and everything the session would own is disposed.</summary>
+    [Fact]
+    public void MemoryPlan_RefusesEarlyWithAClearMessage()
+    {
+        DuoTrackingDevice device = new(_cpu) { Capacity = 4L << 20 };
+        DuoScriptedTranscriber asr = new([]);
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => Open(_ => [], asr, device));
+        output.WriteLine(error.Message);
+        Assert.Contains("does not fit", error.Message, StringComparison.Ordinal);
+        Assert.Contains("history", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Intent layers on the other device", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, device.Placements);
+        Assert.True(asr.Disposed);
+    }
+
+    /// <summary>A block that fails on the device leaves no weight placed, faults the session (the Intent and the history may disagree), and disposing
+    /// leaves the device as it was. An Intent failure faults it the same way without touching the device.</summary>
+    [Fact]
+    public void FailureInAPhase_LeavesNoDeviceMemory()
+    {
+        DuoTrackingDevice device = new(_cpu);
+        DuoRecipePipeline? kept = null;
+        using (Harness h = Open(_ => DuoConversationFakes.Listen(), device: device, keep: p => kept = p))
+        {
+            h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+            Assert.NotNull(h.Session.Next());
+            // The DiT fit beside the history and the VRAM profile may keep it between blocks; that is the steady state.
+            long steady = device.ResidentBytes;
+            int placed = device.Placements;
+            h.FailDecode = true;
+            Assert.Contains("injected decode", Assert.Throws<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
+            Assert.True(device.Placements > placed);
+            Assert.Equal(steady, device.ResidentBytes);
+            Assert.Contains("failed", Assert.Throws<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
+        }
+        // The session is gone and the cached pipeline is not: nothing the conversation placed is left on the device.
+        Assert.Equal(0, device.ResidentBytes);
+        kept!.Dispose();
+
+        using Harness intent = Open(_ => DuoConversationFakes.Listen(), device: device);
+        intent.Forward.FailAtChunk = 1;
+        intent.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        Assert.NotNull(intent.Session.Next());
+        long before = device.ResidentBytes;
+        int placements = device.Placements;
+        Assert.Contains("injected Intent", Assert.Throws<InvalidOperationException>(() => intent.Session.Next()).Message, StringComparison.Ordinal);
+        Assert.Equal(placements, device.Placements);
+        Assert.Equal(before, device.ResidentBytes);
+    }
+
+    private static List<DuoConversationChunk> Drain(DuoConversationSession session)
+    {
+        List<DuoConversationChunk> chunks = [];
+        while (session.Next() is { } chunk) chunks.Add(chunk);
+        return chunks;
+    }
+
+    /// <param name="keep">Takes the pipeline instead of the session owning it, as the engine's cache keeps it past a conversation.</param>
+    private Harness Open(Func<int, int[]> script, IDuoUserSpeechTranscriber? asr = null, DuoTrackingDevice? device = null,
+        Action<DuoRecipePipeline>? keep = null)
+    {
+        IBackend backend = device?.Backend ?? _cpu;
+        Failure failure = new();
+        DuoCodecs codecs = DuoReleaseFixture.Codecs(DuoReleaseFixture.ReferenceEncoder());
+        DuoRecipePipeline pipeline = new DuoRecipe().Build(new RecipeContext { CheckpointPath = _release.Release, Backend = backend },
+            (_, _) => codecs with { Video = b => new DuoVideoStreamDecoder(b, window => failure.Fail ? throw new InvalidOperationException("injected decode failure") : Decoded(window)) });
+        try
+        {
+            DuoConversationForward forward = new(Width) { Script = script };
+            DuoIntentTokens tokens = DuoConversationFakes.Tokens();
+            DuoIntentStream stream = new(forward, tokens, "<chunk_708>", "A tiny test assistant.", new DuoIntentStreamOptions(MaxNewTokens: 16));
+            IDuoRealization realization = pipeline.OpenConversation(new DuoRealizationOptions
+            {
+                Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size, Steps = DuoReleaseFixture.Steps, Shift = 1.0, WindowFrames = 51,
+                Seed = 11, MaxBodyRows = 16,
+                Portrait = new ImageData { Rgb = DuoReleaseFixture.Portrait(48, 80, 5), Width = 48, Height = 80 },
+            });
+            DuoConversationSession session = DuoConversationSession.Open(stream, tokens, new DuoIntentVisual(9, 4, 4, 2), realization, asr,
+                owned: keep is null ? [pipeline] : []);
+            keep?.Invoke(pipeline);
+            return new Harness(session, forward, failure);
+        }
+        catch
+        {
+            pipeline.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>A fake decode at the window's frame count and size whose pixels follow the window's mean, so frames show which latents they came from.</summary>
+    private static Tensor Decoded(Tensor window)
+    {
+        int frames = DuoVideoDecodePlan.RawFramesFor((int)window.Shape[2]);
+        double sum = 0;
+        foreach (float v in window.AsSpan<float>()) sum += v;
+        float mean = (float)(sum / window.ElementCount);
+        Tensor decoded = new(new TensorShape(new long[] { 1, 3, frames, window.Shape[3] * 16, window.Shape[4] * 16 }), DType.F32);
+        Span<float> o = decoded.AsSpan<float>();
+        for (int i = 0; i < o.Length; i++) o[i] = MathF.Tanh((mean * 8f) + (i % 997 * 0.001f));
+        return decoded;
+    }
+
+    private sealed class Failure
+    {
+        public bool Fail { get; set; }
+    }
+
+    private sealed record Harness(DuoConversationSession Session, DuoConversationForward Forward, Failure Failure) : IDisposable
+    {
+        public bool FailDecode
+        {
+            set => Failure.Fail = value;
+        }
+
+        public void Dispose() => Session.Dispose();
+    }
+}

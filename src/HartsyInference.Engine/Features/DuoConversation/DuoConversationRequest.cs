@@ -1,0 +1,60 @@
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Requests;
+
+namespace HartsyInference.Engine.Features.DuoConversation;
+
+/// <summary>What a Duo conversation opens with: the release, the assistant (portrait and description), the render settings, how the Intent is
+/// stored and placed, and the user-speech recogniser. Unset render settings take the release recipe's defaults.</summary>
+public sealed record DuoConversationRequest
+{
+    /// <summary>The Duo release: a model id (<c>duo-v1-causal</c>, <c>duo-v1-2-causal</c>, <c>duo-v1-distill</c>) with the release folder as its local
+    /// path. The folder holds <c>realization/</c>, <c>codec/</c>, <c>intent/</c> and <c>intent_adapter/</c>.</summary>
+    public required ModelSpec Model { get; init; }
+
+    /// <summary>The assistant's portrait.</summary>
+    public required ImageData Portrait { get; init; }
+
+    /// <summary>The assistant's description: appearance, setting and manner, as the Intent's system prompt takes it.</summary>
+    public required string Description { get; init; }
+
+    /// <summary>Output width; null takes the recipe's (576).</summary>
+    public int? Width { get; init; }
+
+    /// <summary>Output height; null takes the recipe's (768).</summary>
+    public int? Height { get; init; }
+
+    /// <summary>Denoise steps per block; null takes the release's own count.</summary>
+    public int? Steps { get; init; }
+
+    /// <summary>History window in frames, counting the current block.</summary>
+    public int WindowFrames { get; init; } = 51;
+
+    public long Seed { get; init; }
+
+    /// <summary>Most tokens the Intent decodes per chunk (upstream 128).</summary>
+    public int MaxNewTokens { get; init; } = 128;
+
+    /// <summary>Most tokens the Intent's context holds; the conversation ends when it is full. Also the KV length a split plans for.</summary>
+    public int MaxIntentTokens { get; init; } = 8192;
+
+    /// <summary>A GGUF block type for the Intent decoder's projections (<c>Q6_K</c> on a 24 GB card with a second device); null keeps BF16.</summary>
+    public DType? IntentQuant { get; init; }
+
+    /// <summary>Where the re-quantized Intent weights are cached; required with <see cref="IntentQuant"/>.</summary>
+    public string? IntentQuantCache { get; init; }
+
+    /// <summary>Devices the Intent's layers are split over after the engine's own (<c>cuda:1</c>); empty keeps it on one device.</summary>
+    public IReadOnlyList<string> IntentExtraDevices { get; init; } = [];
+
+    /// <summary>Layers per Intent device, the engine's device first; null splits by free memory.</summary>
+    public IReadOnlyList<int>? IntentStageLayers { get; init; }
+
+    /// <summary>A still image of the user shown to the Intent as every chunk's video; null shows mid-grey. Duo was trained on the user's camera.</summary>
+    public ImageData? UserImage { get; init; }
+
+    /// <summary>The recogniser for spoken turns (a Whisper id or path, see <see cref="Services.WhisperDuoUserSpeechTranscriber"/>); null takes text turns only.</summary>
+    public string? SpeechModel { get; init; }
+
+    public DuoConversationOptions Options { get; init; } = new();
+}

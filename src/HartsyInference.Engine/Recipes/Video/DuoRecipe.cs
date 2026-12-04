@@ -204,6 +204,11 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
         VideoPlan plan = VideoRequestExecutionBinding.RequirePlannedState(context.VideoPlan);
         VideoRequest planned = plan.EffectiveSettings.Apply(plan.RequestBinding!.Request);
+        // A conversation reads no run folder; its history is checked by its own memory plan when it opens.
+        if (planned.Extra.ContainsKey(DuoRecipePipeline.ConversationKey))
+        {
+            return;
+        }
         DuoRunInput input = DuoRunInput.Read(planned, plan.EffectiveSettings, config, distilled);
         input.RequireHistoryFits(config, context.Backend.GetDeviceMemoryUsage());
     }

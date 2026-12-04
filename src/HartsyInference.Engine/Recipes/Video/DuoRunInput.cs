@@ -189,22 +189,8 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
     }
 
     /// <summary>Block <paramref name="index"/> on the 24 fps clock: each latent frame starts where the frames before it end.</summary>
-    private static DuoBlockInput Block(DuoCodecSpec codec, int index, int bodyRows, DuoGrid video)
-    {
-        int first = index * codec.Frames;
-        double[] starts = new double[codec.Latents];
-        int frame = first;
-        for (int latent = 0; latent < starts.Length; latent++)
-        {
-            starts[latent] = frame * 1000.0 / DuoCodecSpec.Fps;
-            frame += codec.FrameSpans[latent];
-        }
-        return new DuoBlockInput
-        {
-            StartMs = first * 1000.0 / DuoCodecSpec.Fps, BodyTextRows = bodyRows, Video = video, AudioSteps = codec.AudioLatents,
-            FrameStartsMs = starts,
-        };
-    }
+    private static DuoBlockInput Block(DuoCodecSpec codec, int index, int bodyRows, DuoGrid video) =>
+        DuoBlockStream.BlockInput(index, bodyRows, video with { Frames = codec.Latents });
 
     /// <summary>The reference, the shared rows and <paramref name="historyBlocks"/> clean blocks. Refuses a run whose history plus current
     /// block passes the cached forward's row limit, before any work.</summary>

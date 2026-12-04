@@ -103,17 +103,19 @@ public sealed class DuoSession
     }
 
     /// <summary>The video rows of one block as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the backend.</summary>
-    private Tensor Chunk(float[] rows, int block)
+    private Tensor Chunk(float[] rows, int block) => UnpackChunk(rows, _sample.Blocks[block].Video, _config, block);
+
+    /// <summary>A block's packed video rows as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the device.</summary>
+    internal static Tensor UnpackChunk(float[] rows, DuoGrid grid, MiniMaxH3Config config, int block)
     {
-        DuoGrid grid = _sample.Blocks[block].Video;
         if (grid.Frames != ChunkLatents)
         {
             throw new InvalidOperationException($"Block {block} has {grid.Frames} latent frames; a duo_5_17 chunk has {ChunkLatents}.");
         }
-        Tensor packed = DuoDeviceWindow.Upload(new TensorShape(grid.VideoRows, _config.VideoPatchDim), rows);
+        Tensor packed = DuoDeviceWindow.Upload(new TensorShape(grid.VideoRows, config.VideoPatchDim), rows);
         try
         {
-            return MiniMaxH3Latents.UnpackVideo(packed, grid.Frames, grid.Height, grid.Width, _config);
+            return MiniMaxH3Latents.UnpackVideo(packed, grid.Frames, grid.Height, grid.Width, config);
         }
         finally
         {
