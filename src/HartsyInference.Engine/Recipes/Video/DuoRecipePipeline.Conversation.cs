@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -54,7 +55,10 @@ public sealed partial class DuoRecipePipeline
         private DuoVideoStreamDecoder? _video;
         private DuoAudioStreamDecoder? _audio;
         private DuoBlockStream? _stream;
+        private readonly HashSet<DuoCodecKind> _unplaceable = [];
         private int _historyRows;
+        private DuoMemoryPlan? _plan;
+        private bool _placesCodecs;
         private int _disposed;
 
         public Realization(DuoRecipePipeline owner, DuoRealizationOptions options)
@@ -68,14 +72,15 @@ public sealed partial class DuoRecipePipeline
 
         public int NextBlock => _stream?.NextBlock ?? -1;
 
+        /// <remarks>The need is the run's peak from <see cref="DuoMemoryPlan"/> (the denoise, or a decode with its decoder placed when that fits with
+        /// <see cref="DuoMemoryPlan.PlacementMarginBytes"/> to spare, else with its weights uploaded per operation); the DiT's own weights stream.</remarks>
         public DuoDeviceNeed MemoryNeed(int sharedRows)
         {
-            MiniMaxH3Config config = _owner._config;
-            long history = DuoRunInput.HistoryBytes(HistoryRows(sharedRows), config);
-            long need = history + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, _owner._backend);
-            Core.Backends.DeviceMemoryUsage memory = _owner._backend.GetDeviceMemoryUsage();
-            long available = memory.TotalBytes <= 0 ? -1 : memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
-            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available, 0, need, history) { Kind = _owner._backend.Device };
+            _owner._backend.TrimMemoryPool();
+            DuoMemoryPlan plan = Plan(sharedRows);
+            long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
+            long need = plan.PeakBytes(plan.PlacesCodecs(available));
+            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, need, plan.HistoryBytes) { Kind = _owner._backend.Device };
         }
 
         public void Prefill(float[] sharedRows, int rows)
@@ -84,12 +89,18 @@ public sealed partial class DuoRecipePipeline
             if (_stream is not null)
                 throw new InvalidOperationException("The Realization is already prefilled.");
             MiniMaxH3Config config = _owner._config;
+            using IDisposable unpromoted = Unpromoted();
+            _owner._backend.TrimMemoryPool();
             _historyRows = HistoryRows(rows);
+            _plan = Plan(rows);
+            _placesCodecs = _plan.PlacesCodecs(DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage()));
+            Logs.Info($"[DuoConversation] Realization memory plan: {_plan.Describe(_placesCodecs)}.");
             float[] reference = _owner.EncodeReference(_options.Portrait, _options.Width, _options.Height, _reference.VideoRows);
             _cache = new DuoStreamCache(_owner._backend, config.NumLayers, config.NumAttentionHeads * config.AttentionHeadDim, _historyRows);
             _video = _owner._codecs.Video(_owner._backend);
             _audio = _owner._codecs.Audio(_owner._backend);
-            _stream = new DuoBlockStream(_owner._transformer, _owner._backend, config, _reference, rows, DuoRopePolicy.New, _cache, _video, _audio);
+            _stream = new DuoBlockStream(_owner._transformer, _owner._backend, config, _reference, rows, DuoRopePolicy.New, _cache, _video, _audio,
+                kind => _owner.DecodeScope(kind, _placesCodecs, _unplaceable));
             try
             {
                 _stream.Prefill(sharedRows, reference);
@@ -119,6 +130,8 @@ public sealed partial class DuoRecipePipeline
                 int draws = Math.Max(0, _options.Steps - 1);
                 renoise = new DuoRenoise(Draw(noise, checked(draws * videoValues)), Draw(noise, checked(draws * audioValues)));
             }
+            using IDisposable unpromoted = Unpromoted();
+            _owner._backend.TrimMemoryPool();
             PlacePhase();
             try
             {
@@ -134,6 +147,7 @@ public sealed partial class DuoRecipePipeline
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             DuoBlockStream stream = _stream ?? throw new InvalidOperationException("Nothing was generated.");
+            using IDisposable unpromoted = Unpromoted();
             try
             {
                 return stream.End();
@@ -176,27 +190,41 @@ public sealed partial class DuoRecipePipeline
             return DuoRunInput.HistoryRows(sample, (_options.WindowFrames / DuoCodecSpec.Get("duo_5_17").Frames) - 1);
         }
 
-        /// <summary>Places the DiT when it fits beside the history and preloads the codecs, as a run does.</summary>
+        /// <summary>The memory plan with <paramref name="sharedRows"/> shared rows: the history at its capacity, one cached forward of a block with
+        /// the most Intent rows, and the decoders.</summary>
+        private DuoMemoryPlan Plan(int sharedRows)
+        {
+            DuoCodecSpec codec = DuoCodecSpec.Get("duo_5_17");
+            return DuoMemoryPlan.For(HistoryRows(sharedRows), _options.MaxBodyRows, _reference with { Frames = codec.Latents }, codec.AudioLatents,
+                _owner._config, _owner._codecs, _options.Width, _options.Height, _owner._backend);
+        }
+
+        /// <summary>Places the DiT when it fits beside the run's peak, as a run does. The history is already allocated, so it is not counted again;
+        /// the codecs are placed only around their decodes (the decode scope).</summary>
         private void PlacePhase()
         {
-            long history = DuoRunInput.HistoryBytes(_historyRows, _owner._config);
-            if (_owner._dit.IsResident || _owner.DitFits(history))
+            DuoMemoryPlan plan = _plan ?? throw new InvalidOperationException("Prefill the Realization first.");
+            if (_owner._dit.IsResident || _owner.DitFits(plan.PeakBytes(_placesCodecs) - plan.HistoryBytes))
                 TryPreload(_owner._dit, "DiT");
-            TryPreload(_owner._codecWeights, "codec");
         }
 
         /// <summary>Ends a Realization phase: the codecs and a streamed DiT leave the device, so the Intent's next phase has the room it had. A DiT
-        /// placed because it fit beside the history stays, unless <paramref name="force"/>.</summary>
+        /// placed because it fit stays, unless <paramref name="force"/>.</summary>
         private void EndPhase(bool force = false)
         {
             if (force)
             {
                 _owner._dit.Release(force: true);
-                _owner._codecWeights.Release(force: true);
+                _owner._videoCodec.Release(force: true);
+                _owner._audioCodec.Release(force: true);
             }
-            _owner.EndRun(_owner._codecWeights, _owner._codecs.Weights);
+            _owner.EndRun(_owner._videoCodec, _owner._codecs.VideoWeights, force: true);
+            _owner.EndRun(_owner._audioCodec, _owner._codecs.AudioWeights, force: true);
             _owner.EndRun(_owner._dit, _owner._transformer.EnumerateWeights);
         }
+
+        /// <summary>A streamed DiT's weights promoted to resident copies would fill the room the plan counted for the history and the decodes.</summary>
+        private static IDisposable Unpromoted() => (KnobProfileScope.Current ?? KnobProfile.Create("duo")).With(EngineKnobs.NoAutopromote, true).Push();
 
         private static float[] Draw(TorchCompatibleNoise.Stream noise, int count)
         {

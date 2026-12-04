@@ -31,6 +31,12 @@ public sealed class DuoVideoStreamDecoder : IDisposable
     private bool _ended;
     private bool _disposed;
 
+    /// <summary>Whether the next <see cref="OnChunk"/> runs the decoder (every chunk but the first does).</summary>
+    internal bool NextChunkDecodes => DuoVideoDecodePlan.OnChunk(_received) is not null;
+
+    /// <summary>Whether <see cref="End"/> runs the decoder (it does once a chunk arrived).</summary>
+    internal bool EndDecodes => _received > 0;
+
     /// <summary>Chunks held between calls: at most two. A call briefly holds the new chunk as well, and removes it if the decode throws.</summary>
     internal int RetainedChunks => _recent.Count;
 

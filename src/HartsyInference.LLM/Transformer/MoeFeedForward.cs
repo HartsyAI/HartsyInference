@@ -33,6 +33,13 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     private Tensor? _shGateW, _shUpW, _shDownW, _shGateScoreW;       // shared expert (optional)
     private float[]? _correctionBias;                // e_score_correction_bias [E] (selection only)
     private Tensor? _correctionBiasT;                // the same bias as a tensor for the device router
+    private Tensor[]? _namedRouterW;                 // named routers' [E, hidden] matrices in MoeConfig.RouterNames order; index 0 is the gate (= _routerW)
+    private float[][]? _namedRouterBias;             // each named router's [E] selection bias; index 0 is the gate's (= _correctionBias)
+    private Tensor[]? _namedRouterBiasT;             // the same biases as tensors, for EnumerateDenseWeights
+    /// <summary>Test hook: called after each group-limited routing call with its host router logits and the chosen experts, <c>topK</c> per row in slot order.</summary>
+    internal Action<float[], int[]>? RouteTap { get; set; }
+    /// <summary>Test hook: the experts each row must take, <c>topK</c> per row in slot order, overriding the router's picks (teacher forcing). Null routes normally.</summary>
+    internal int[]? ForcedPicks { get; set; }
     private float[]? _routedScale;                   // learned per-expert routed scale [E]
     private Tensor? _routedScaleT;
     private Tensor? _latentDown, _latentNorm, _latentUp;            // latent entry/exit (optional)
@@ -193,7 +200,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         // every softmax-routed MoE lack it. Read once to a host array (it is a tiny [E] vector used per token).
         _correctionBias = null;
         _correctionBiasT = null;
-        if (w.TryGetValue($"{block}.gate.e_score_correction_bias", out Tensor? cb))
+        // With named routers the gate bias is loaded (once) by LoadNamedRouters, below.
+        if (_moe.RouterNames is null && w.TryGetValue($"{block}.gate.e_score_correction_bias", out Tensor? cb))
         {
             string key = $"{block}.gate.e_score_correction_bias";
             Tensor cbF32 = RouterF32(cb, key);
@@ -204,6 +212,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             throw new InvalidDataException("SigmoidLogitAdd routing requires an e_score_correction_bias tensor.");
         }
+        LoadNamedRouters(w, block);
         Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param") : null;
         _routedScale = routedScaleT is null ? null : HostVector(routedScaleT, _moe.NumExperts, $"{block}.gate.routed_scaling_factor_param");
         _routedScaleT = routedScaleT;
@@ -325,6 +334,71 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             throw new NotSupportedException("Split-feature routing and a learned routed scale are not supported with group-limited routing.");
         if (_moe.SplitFeatureRouting && _moe.Scoring != MoeScoring.Sigmoid)
             throw new NotSupportedException($"Split-feature routing sums sigmoid scores; {_moe.Scoring} scoring is not supported with it.");
+        if (_moe.RouterNames is not null)
+        {
+            if (_moe.RouterNames.Count < 2 || _moe.RouterNames[0] != "gate")
+                throw new NotSupportedException("Named routers are 'gate' followed by at least one more router (BailingMoeV2: gate, image_gate).");
+            if (_moe.Scoring != MoeScoring.Sigmoid || _moe.ExpertGroupCount <= 0)
+                throw new NotSupportedException("Named routers select per row with sigmoid scores under group-limited routing; other scoring and ungrouped routing are not built.");
+            if (ernieRouting || _moe.LatentSize > 0)
+                throw new NotSupportedException("Named routers do not combine with split-feature, learned-scale or latent routing.");
+        }
+    }
+
+    /// <summary>Loads each named router's matrix and selection bias (<see cref="MoeConfig.RouterNames"/>); the gate's become the single-router fields the
+    /// rest of the block reads. Null names load nothing.</summary>
+    private void LoadNamedRouters(IReadOnlyDictionary<string, Tensor> w, string block)
+    {
+        _namedRouterW = null;
+        _namedRouterBias = null;
+        _namedRouterBiasT = null;
+        if (_moe.RouterNames is not { } names) return;
+        _namedRouterW = new Tensor[names.Count];
+        _namedRouterBias = new float[names.Count][];
+        _namedRouterBiasT = new Tensor[names.Count];
+        for (int r = 0; r < names.Count; r++)
+        {
+            string wKey = $"{block}.{names[r]}.weight", bKey = $"{block}.{names[r]}.e_score_correction_bias";
+            if (!w.TryGetValue(wKey, out Tensor? rw) || !w.TryGetValue(bKey, out Tensor? rb))
+                throw new InvalidDataException($"Named router '{names[r]}' needs {wKey} and {bKey}.");
+            _namedRouterW[r] = r == 0 ? _routerW : RouterF32(rw, wKey);
+            RequireShape(_namedRouterW[r], wKey, _moe.NumExperts, _modelHidden);
+            Tensor biasT = RouterF32(rb, bKey);
+            _namedRouterBiasT[r] = biasT;
+            _namedRouterBias[r] = HostVector(biasT, _moe.NumExperts, bKey);
+        }
+        _correctionBias = _namedRouterBias[0];
+        _correctionBiasT = _namedRouterBiasT[0];
+    }
+
+    /// <summary>Fills <paramref name="logits"/> (<c>[n, E]</c>) with each row's logits from the named router its <paramref name="rowRouter"/> index
+    /// names; null sends every row to the gate. A router no row names is not projected. Each row's logits come from its own router alone.</summary>
+    private unsafe void NamedRouterLogits(IBackend backend, Tensor x, int n, int[]? rowRouter, float[] logits)
+    {
+        int e = _moe.NumExperts;
+        int routers = _namedRouterW!.Length;
+        if (rowRouter is not null)
+        {
+            if (rowRouter.Length != n) throw new ArgumentException($"rowRouter must name one router per row: {n} rows, {rowRouter.Length} indices.", nameof(rowRouter));
+            foreach (int r in rowRouter)
+                if ((uint)r >= (uint)routers) throw new ArgumentOutOfRangeException(nameof(rowRouter), r, $"A router index must lie in [0, {routers}).");
+        }
+        float[] projected = new float[(long)n * e];
+        for (int r = 0; r < routers; r++)
+        {
+            bool used = false;
+            for (int t = 0; t < n && !used; t++) used = rowRouter is null ? r == 0 : rowRouter[t] == r;
+            if (!used) continue;
+            using Tensor scores = new(new TensorShape(1, n, e), DType.F32);
+            GenericTransformer.Project(backend, scores, x, _namedRouterW[r], null, lowVram: false);
+            fixed (float* dst = projected)
+                Buffer.MemoryCopy((float*)scores.DataPointer, dst, projected.Length * 4L, projected.Length * 4L);   // D2H sync on CUDA
+            for (int t = 0; t < n; t++)
+            {
+                if ((rowRouter is null ? 0 : rowRouter[t]) != r) continue;
+                Array.Copy(projected, (long)t * e, logits, (long)t * e, e);
+            }
+        }
     }
 
     /// <summary>Loads the optional latent entry/exit projections and the per-expert output norm the config asks for.</summary>
@@ -403,6 +477,15 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_shNorm is not null) yield return _shNorm;
         if (_shGateScoreW is not null) yield return _shGateScoreW;
         if (_correctionBiasT is not null) yield return _correctionBiasT;
+        // The gate's matrix and bias are yielded above; the other named routers' pairs follow.
+        if (_namedRouterW is not null)
+        {
+            for (int r = 1; r < _namedRouterW.Length; r++)
+            {
+                yield return _namedRouterW[r];
+                yield return _namedRouterBiasT![r];
+            }
+        }
         if (_routedScaleT is not null) yield return _routedScaleT;
         if (_latentDown is not null) yield return _latentDown;
         if (_latentNorm is not null) yield return _latentNorm;
@@ -446,6 +529,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <c>sigmoid(x @ gate) + sigmoid(x @ gate_1)</c>, which is what <see cref="Forward"/> then expects.</remarks>
     public Tensor ComputeRouterLogits(IBackend backend, Tensor x, int n)
     {
+        if (_namedRouterW is not null)
+            throw new NotSupportedException("Named routers pick one router per row inside Forward; ComputeRouterLogits holds a single router's logits.");
         TensorShape shape = new(1, n, _moe.NumExperts);
         Tensor logits = new(shape, DType.F32);
         GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
@@ -478,10 +563,14 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// experts read <c>fc1(x)</c>, normalized first under <see cref="MoeLatentNorm.BeforeExperts"/> (Muse Spark); their weighted sum is
     /// normalized under <see cref="MoeLatentNorm.AfterCombine"/> (ERNIE-5.5) and leaves through <c>fc2</c>; the shared expert's output is
     /// added after <c>fc2</c>.</remarks>
-    public Tensor Forward(IBackend backend, Tensor x, int n, Tensor? routerLogits = null)
+    /// <param name="rowRouter">Named routers only (<see cref="MoeConfig.RouterNames"/>): one router index per row of <paramref name="x"/>, each row routed
+    /// by its own router's logits, bias and groups. Null sends every row to the gate. Refused when the block has no named routers.</param>
+    public Tensor Forward(IBackend backend, Tensor x, int n, Tensor? routerLogits = null, int[]? rowRouter = null)
     {
         RequireWholeBank();
-        if (_latentDown is null) return ForwardRouted(backend, x, n, routerLogits);
+        if (rowRouter is not null && _namedRouterW is null)
+            throw new ArgumentException("rowRouter needs a block with MoeConfig.RouterNames.", nameof(rowRouter));
+        if (_latentDown is null) return ForwardRouted(backend, x, n, routerLogits, rowRouter);
         Tensor? ownLogits;
         using (StageProfiler.Begin(backend, "moe", "router"))
             ownLogits = routerLogits is null ? ComputeRouterLogits(backend, x, n) : null;
@@ -496,11 +585,11 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 if (_moe.LatentNorm == MoeLatentNorm.BeforeExperts)
                 {
                     using Tensor latentNormed = LatentRmsNorm(backend, latent);
-                    expertSum = ForwardRouted(backend, latentNormed, n, routerLogits ?? ownLogits);
+                    expertSum = ForwardRouted(backend, latentNormed, n, routerLogits ?? ownLogits, null);
                 }
                 else
                 {
-                    expertSum = ForwardRouted(backend, latent, n, routerLogits ?? ownLogits);
+                    expertSum = ForwardRouted(backend, latent, n, routerLogits ?? ownLogits, null);
                 }
             }
             if (_moe.LatentNorm == MoeLatentNorm.AfterCombine)
@@ -595,31 +684,41 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     }
 
     /// <summary>The routed stage at the expert width: <paramref name="x"/> <c>[1, N, expert width]</c> in, the weighted expert sum (plus any shared expert) out.</summary>
-    private unsafe Tensor ForwardRouted(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    private unsafe Tensor ForwardRouted(IBackend backend, Tensor x, int n, Tensor? routerLogits, int[]? rowRouter)
     {
         int e = _moe.NumExperts;
         int topK = _moe.NumExpertsPerTok;
+        // Named routers route on the host (DeviceRoutedShapeOk is false for them): the device router has no per-row bias or group mask.
+        if (_namedRouterW is not null && routerLogits is not null)
+            throw new NotSupportedException("Named routers compute their own logits per row; the caller's router logits do not apply.");
 
         if (n <= IndexedMaxTokens && CanRunIndexed(backend)) return ForwardIndexed(backend, x, n, routerLogits);
         if (n > IndexedMaxTokens && CanRunGrouped(backend)) return ForwardGrouped(backend, x, n, routerLogits);
 
         // 1. Router logits, read to host for top-k selection.
-        Tensor? ownRouterLogits = routerLogits is null ? ComputeRouterLogits(backend, x, n) : null;
-        Tensor routerLogitsT = routerLogits ?? ownRouterLogits!;
         float[] logits = new float[(long)n * e];
-        fixed (float* dst = logits)
+        if (_namedRouterW is not null)
         {
-            float* src = (float*)routerLogitsT.DataPointer;   // D2H sync on CUDA
-            Buffer.MemoryCopy(src, dst, logits.Length * 4L, logits.Length * 4L);
+            NamedRouterLogits(backend, x, n, rowRouter, logits);
         }
-        ownRouterLogits?.Dispose();
+        else
+        {
+            Tensor? ownRouterLogits = routerLogits is null ? ComputeRouterLogits(backend, x, n) : null;
+            Tensor routerLogitsT = routerLogits ?? ownRouterLogits!;
+            fixed (float* dst = logits)
+            {
+                float* src = (float*)routerLogitsT.DataPointer;   // D2H sync on CUDA
+                Buffer.MemoryCopy(src, dst, logits.Length * 4L, logits.Length * 4L);
+            }
+            ownRouterLogits?.Dispose();
+        }
 
         // 2. Per-token top-k routing → per-expert token groups + weights.
         List<int>[] expertTokens = new List<int>[e];
         List<float>[] expertWeights = new List<float>[e];
         for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
         if (_moe.ExpertGroupCount > 0)
-            RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights);
+            RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
         else
             Route(logits, n, e, topK, expertTokens, expertWeights);
 
@@ -1549,26 +1648,29 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     }
 
     /// <summary>DeepSeek-V3/Kimi-K2 node-limited (group-limited) routing (HF <c>noaux_tc</c>): sigmoid scores + per-expert correction bias form the SELECTION score; experts are partitioned into groups scored by the sum of their top-2 selection scores; only the top <c>ExpertGroupUsedCount</c> groups are eligible; the per-token top-k is taken over the kept groups; the routing WEIGHT is the raw sigmoid score (no bias), optionally renormalized, then scaled by <c>RoutedScalingFactor</c>.</summary>
-    private void RouteGroupLimited(float[] logits, int n, int e, int topK, List<int>[] expertTokens, List<float>[] expertWeights)
+    /// <param name="rowRouter">Named routers: the router index of each row, whose bias selects that row's experts. Null uses the gate's bias for every row.</param>
+    private void RouteGroupLimited(float[] logits, int n, int e, int topK, List<int>[] expertTokens, List<float>[] expertWeights, int[]? rowRouter = null)
     {
         int nGroup = _moe.ExpertGroupCount;
         int topkGroup = _moe.ExpertGroupUsedCount;
         int perGroup = e / nGroup;
         float scale = _moe.RoutedScalingFactor;
         float[] sig = new float[e];        // raw sigmoid → the routing weight
-        float[] choice = new float[e];     // sigmoid + correction bias → the selection score
-        float[] tmp = new float[e];        // choice masked to 0 outside kept groups (HF masked_fill)
+        float[] choice = new float[e];     // sigmoid + this row's router's correction bias → the selection score
+        float[] tmp = new float[e];        // choice, or minus infinity outside the kept groups (HF masked_fill(-inf): modeling_deepseek_v3.py, DeepSeek-V3 inference/model.py)
         float[] groupScore = new float[nGroup];
         bool[] groupKept = new bool[nGroup];
         int[] pick = new int[topK];
+        int[]? picksAll = RouteTap is null ? null : new int[n * topK];
         for (int t = 0; t < n; t++)
         {
             long baseOff = (long)t * e;
+            float[]? bias = _namedRouterBias is null ? _correctionBias : _namedRouterBias[rowRouter is null ? 0 : rowRouter[t]];
             for (int i = 0; i < e; i++)
             {
                 float s = 1f / (1f + MathF.Exp(-logits[baseOff + i]));
                 sig[i] = s;
-                choice[i] = s + (_correctionBias is not null ? _correctionBias[i] : 0f);
+                choice[i] = s + (bias is not null ? bias[i] : 0f);
             }
             // Group score = sum of the top-2 selection scores in the group.
             for (int g = 0; g < nGroup; g++)
@@ -1595,7 +1697,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 }
                 if (bestG >= 0) groupKept[bestG] = true;
             }
-            for (int i = 0; i < e; i++) tmp[i] = groupKept[i / perGroup] ? choice[i] : 0f;
+            for (int i = 0; i < e; i++) tmp[i] = groupKept[i / perGroup] ? choice[i] : float.NegativeInfinity;
             // Per-token top-k over the masked selection scores.
             float wsum = 0f;
             for (int kk = 0; kk < topK; kk++)
@@ -1608,7 +1710,10 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     if (already) continue;
                     if (tmp[i] > bestVal) { bestVal = tmp[i]; best = i; }
                 }
+                if (ForcedPicks is not null) best = ForcedPicks[t * topK + kk];
+                if (best < 0) throw new InvalidOperationException($"Group-limited routing found fewer than {topK} eligible experts for row {t}.");
                 pick[kk] = best;
+                if (picksAll is not null) picksAll[t * topK + kk] = best;
                 wsum += sig[best];
             }
             for (int kk = 0; kk < topK; kk++)
@@ -1621,6 +1726,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 expertWeights[ex].Add(wt);
             }
         }
+        RouteTap?.Invoke(logits, picksAll!);
     }
 
     /// <summary>A per-expert F32 router vector read once to the host; refuses any other dtype or length, naming the tensor.</summary>
