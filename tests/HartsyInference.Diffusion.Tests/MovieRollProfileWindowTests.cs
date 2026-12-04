@@ -8,6 +8,7 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The per-op profile windows of a MovieRoll run: with <c>diagnostics.profile</c> on, the backend's profile is reset at the start of sampling and written at its
 /// end (<c>sampling</c>), then again around the decode (<c>decode</c>); with it off, no backend call is made.</summary>
+[Collection(MovieRollGenerateCollection.Name)]
 public sealed class MovieRollProfileWindowTests
 {
     public class Recorder : DispatchProxy

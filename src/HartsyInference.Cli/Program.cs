@@ -9,7 +9,7 @@ using Spectre.Console.Cli;
 namespace HartsyInference.Cli;
 
 /// <summary>Entry point for the unified <c>hartsy</c> CLI: registers every per-modality generate command plus the catalog/cache commands.</summary>
-/// <remarks>Launches the interactive REPL when run with no arguments.</remarks>
+/// <remarks>Launches the interactive REPL when run with no arguments other than knob flags.</remarks>
 public static class Program
 {
     /// <summary>The configured minimum log level, or Warning when unset or unparsable.</summary>
@@ -60,7 +60,7 @@ public static class Program
 
         using IDisposable? refused = ModelAcquisition.RefuseAtStart(InteractivePrompt.CanAsk);
 
-        if (args.Length == 0)
+        if (StartsRepl(args))
         {
             using ReplSession repl = new ReplSession();
             return repl.Run();
@@ -185,6 +185,10 @@ public static class Program
         // taken out of what the parser sees or every invocation that uses one dies on "Unexpected option 'set'".
         return app.Run(WithoutKnobArgs(args));
     }
+
+    /// <summary>True when <paramref name="args"/> name no command: nothing, or knob flags alone (<c>--set</c>, <c>--profile</c>, <c>--settings-file</c>), so one process can
+    /// run several generations under the same settings.</summary>
+    internal static bool StartsRepl(string[] args) => WithoutKnobArgs(args).Length == 0;
 
     /// <summary>Drops each <c>--profile</c>/<c>--set</c>/<c>--settings-file</c> flag and the value that follows it, leaving the command line the parser should see.</summary>
     /// <remarks>A trailing flag with no value is left in place on purpose: <see cref="ArgValues"/> cannot have read

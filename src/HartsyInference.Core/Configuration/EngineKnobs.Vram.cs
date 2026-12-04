@@ -174,10 +174,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> VaeFullres =
         Bool("vram.vaeFullres", true, KnobScope.Runtime, KnobDomain.Vram, "Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.");
 
-    /// <summary>Weights stay resident on the device between generations. The <c>Auto</c> tier's fallback answer.</summary>
+    /// <summary>Weights stay resident on the device between generations. The <c>Auto</c> tier's fallback answer. MovieRoll's VAE decoder is exempt.</summary>
     public static readonly Knob<bool> KeepModels =
         Bool("vram.keepModels", true, KnobScope.Runtime, KnobDomain.Vram,
-            "Weights stay resident on the device between generations.");
+            "Weights stay resident on the device between generations. MovieRoll's VAE decoder is not kept between requests: its 0.2-1 s upload is cheaper than holding 3.3 GB.");
 
     /// <summary>How a text model is placed when the request does not say: <c>auto</c> (the default: one GPU, else a layer split
     /// across GPUs, else expert offload), <c>gpu</c>, <c>split</c> or <c>offload</c>.</summary>
