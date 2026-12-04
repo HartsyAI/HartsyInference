@@ -1,36 +1,39 @@
+using static HartsyInference.LLM.Qwen4.Qwen4Host;
+
 namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>
 /// The sparse indexer of the Qwen4 reference (prefill, at transformers c7dbc44): <c>Qwen4MoeTextQSAIndexer</c> and
 /// <c>select_compression_indices</c> with <c>include_tail=True</c>. Each query keeps the top <c>indexer_budget / compress</c>
 /// complete groups of <c>compress</c> tokens (scored by the summed ReLU of its indexer heads against the group's mean key),
-/// plus the tail tokens of its own incomplete group.
+/// plus the tail tokens of its own incomplete group. Shared by the reference and the engine model.
 /// </summary>
-public sealed partial class Qwen4ReferenceModel
+internal static class Qwen4Indexer
 {
-    /// <summary>Visibility of key <c>j</c> to query <c>t</c> on a full-attention layer (<c>[T, T]</c>; only <c>j &lt;= t</c> can be set).</summary>
-    private bool[,] IndexerVisibility(float[] h, int T, int layer)
+    /// <summary>Visibility of key <c>j</c> to query <c>t</c> on a full-attention layer (<c>[T, T]</c>; only <c>j &lt;= t</c> can be set).
+    /// <paramref name="ip"/> is the layer's indexer prefix, e.g. <c>model.language_model.layers.3.self_attn.indexer.</c>.</summary>
+    internal static bool[,] Visibility(Qwen4Config cfg, IReadOnlyDictionary<string, float[]> w, float[] h, int T, string ip)
     {
-        string ip = Prefix + $"layers.{layer}.self_attn.indexer.";
-        int Hi = _cfg.IndexerHeads, Di = _cfg.IndexerHeadDim, R = _cfg.RotaryDim, G = _cfg.IndexerCompressRatio;
-        float[] qkW = _w[ip + "index_qk_proj.weight"];   // [(Hi + 1) * Di, d]: Hi query heads, then one shared key head
-        float[] qNorm = _w[ip + "q_layernorm.weight"], kNorm = _w[ip + "k_layernorm.weight"];
+        int d = cfg.HiddenSize;
+        int Hi = cfg.IndexerHeads, Di = cfg.IndexerHeadDim, R = cfg.RotaryDim, G = cfg.IndexerCompressRatio;
+        float[] qkW = w[ip + "index_qk_proj.weight"];   // [(Hi + 1) * Di, d]: Hi query heads, then one shared key head
+        float[] qNorm = w[ip + "q_layernorm.weight"], kNorm = w[ip + "k_layernorm.weight"];
         int outDim = (Hi + 1) * Di;
 
         float[] q = new float[T * Hi * Di], k = new float[T * Di];
         float[] qk = new float[outDim];
         for (int t = 0; t < T; t++)
         {
-            MatVecRows(qkW, outDim, _d, h.AsSpan(t * _d, _d), qk);
+            MatVecRows(qkW, outDim, d, h.AsSpan(t * d, d), qk);
             Array.Copy(qk, 0, q, t * Hi * Di, Hi * Di);
             Array.Copy(qk, Hi * Di, k, t * Di, Di);
         }
-        RmsNormHeads(q, T * Hi, Di, qNorm);
+        RmsNormHeads(q, T * Hi, Di, qNorm, cfg.RmsNormEps);
 
         // Partial rotary with the main model's frequencies (text positions 0..T-1), rotate-half on the first R dims.
         int half = R / 2;
         float[] invFreq = new float[half];
-        for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
+        for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(cfg.RopeTheta, 2.0 * j / R));
         for (int t = 0; t < T; t++)
             for (int j = 0; j < half; j++)
             {
@@ -49,7 +52,7 @@ public sealed partial class Qwen4ReferenceModel
                 for (int o = 0; o < G; o++) s += k[(g * G + o) * Di + c];
                 keys[g * Di + c] = s / G;
             }
-        RmsNormHeads(keys, groups, Di, kNorm);
+        RmsNormHeads(keys, groups, Di, kNorm, cfg.RmsNormEps);
         for (int g = 0; g < groups; g++)
             for (int j = 0; j < half; j++)
             {
@@ -58,7 +61,7 @@ public sealed partial class Qwen4ReferenceModel
             }
 
         // Selection per query: top budget/G complete groups by score, then the tail of the incomplete group.
-        int budgetGroups = _cfg.IndexerBudget / G;
+        int budgetGroups = cfg.IndexerBudget / G;
         float scale = 1f / MathF.Sqrt(Di);
         bool[,] visible = new bool[T, T];
         for (int t = 0; t < T; t++)

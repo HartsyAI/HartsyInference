@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.LLM.Transformer.Mhc;
+using static HartsyInference.LLM.Qwen4.Qwen4Host;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -40,6 +41,14 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
     public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
+        Qwen4Weights loaded = LoadWeights(dir, adjust);
+        return new Qwen4ReferenceModel(loaded.Config, loaded.Weights, loaded.Ple, loaded.Owned);
+    }
+
+    /// <summary>Reads a checkpoint into F32 tensors and the PLE layers, shared by the reference and the engine model. The returned
+    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller.</summary>
+    internal static Qwen4Weights LoadWeights(string dir, Func<Qwen4Config, Qwen4Config>? adjust)
+    {
         ArgumentException.ThrowIfNullOrEmpty(dir);
         Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
         if (adjust is not null) cfg = adjust(cfg);
@@ -75,7 +84,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
             {
                 ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
             }
-            return new Qwen4ReferenceModel(cfg, w, ple, owned);
+            return new Qwen4Weights(cfg, w, ple, owned);
         }
         catch
         {
@@ -288,7 +297,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     }
 
     /// <summary>Dense causal attention with the query gate and partial M-RoPE (text positions), <c>Qwen4MoeTextAttention.forward</c>.
-    /// The sparse indexer selects which keys each query sees (<see cref="IndexerVisibility"/>).</summary>
+    /// The sparse indexer selects which keys each query sees (<see cref="Qwen4Indexer.Visibility"/>).</summary>
     private float[] Attention(float[] h, int T, int layer)
     {
         string sa = Prefix + $"layers.{layer}.self_attn.";
@@ -335,7 +344,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         }
 
         // Sparse selection: a query attends only to the keys its indexer selects (plus its causal tail).
-        bool[,] visible = IndexerVisibility(h, T, layer);
+        bool[,] visible = Qwen4Indexer.Visibility(_cfg, _w, h, T, Prefix + $"layers.{layer}.self_attn.indexer.");
 
         float[] ctx = new float[T * Hq * hd];
         int group = Hq / Hkv;
@@ -431,50 +440,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
 
     // --- helpers -----------------------------------------------------------------------------------------------------
 
-    /// <summary>y = W x for W row-major <c>[rows, cols]</c>.</summary>
-    private static void MatVecRows(ReadOnlySpan<float> w, int rows, int cols, ReadOnlySpan<float> x, Span<float> y)
-    {
-        for (int r = 0; r < rows; r++) y[r] = Dot(w.Slice(r * cols, cols), x);
-    }
-
-    private static void MatVecRows(float[] w, int rows, int cols, ReadOnlySpan<float> x, Span<float> y) =>
-        MatVecRows(w.AsSpan(), rows, cols, x, y);
-
-    private static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
-    {
-        float s = 0;
-        for (int i = 0; i < a.Length; i++) s += a[i] * b[i];
-        return s;
-    }
-
-    private static void L2Normalize(ReadOnlySpan<float> x, Span<float> y, float eps)
-    {
-        float ss = 0;
-        for (int i = 0; i < x.Length; i++) ss += x[i] * x[i];
-        float inv = 1f / MathF.Sqrt(ss + eps);
-        for (int i = 0; i < x.Length; i++) y[i] = x[i] * inv;
-    }
-
-    /// <summary>Per-head RMSNorm with the (1 + w) convention, in place over <paramref name="heads"/> rows of width <paramref name="hd"/>.</summary>
-    private void RmsNormHeads(float[] x, int rows, int hd, float[] weight)
-    {
-        for (int r = 0; r < rows; r++)
-        {
-            double ss = 0;
-            for (int c = 0; c < hd; c++) ss += (double)x[r * hd + c] * x[r * hd + c];
-            float inv = (float)(1.0 / Math.Sqrt(ss / hd + _cfg.RmsNormEps));
-            for (int c = 0; c < hd; c++) x[r * hd + c] = x[r * hd + c] * inv * (1f + weight[c]);
-        }
-    }
-
-    /// <summary>Rotates the pair (<c>j</c>, <c>j + half</c>) of the first <c>2 * half</c> dims of one head, rotate-half layout.</summary>
-    private static void RotatePair(float[] x, int headOffset, int j, int half, float cs, float sn)
-    {
-        float x1 = x[headOffset + j];
-        float x2 = x[headOffset + j + half];
-        x[headOffset + j] = x1 * cs - x2 * sn;
-        x[headOffset + j + half] = x2 * cs + x1 * sn;
-    }
+    private void RmsNormHeads(float[] x, int rows, int hd, float[] weight) => Qwen4Host.RmsNormHeads(x, rows, hd, weight, _cfg.RmsNormEps);
 
     private static bool IsUsed(string key, Qwen4Config cfg)
     {

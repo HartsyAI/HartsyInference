@@ -36,6 +36,13 @@ public partial interface IBackend
         Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps) =>
         GatedDeltaNetReference.DeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps);
 
+    /// <summary>The Qwen4 delta-rule prefill: <see cref="SsmDeltaPrefill"/> with the output gate <c>rmsnorm(o)·normW·sigmoid(z)</c>.
+    /// The default refuses rather than falling back to the host: the gate is a Qwen4 kernel path, and a silent SiLU fallback would be wrong.
+    /// Kept as a separate op until the GPU phase, when it folds into <see cref="SsmDeltaPrefill"/> behind a gate argument.</summary>
+    void SsmDeltaPrefillSigmoidGate(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
+        Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps) =>
+        throw NotSupportedPrimitive(nameof(SsmDeltaPrefillSigmoidGate));
+
     /// <summary>Delta-rule prefill with a per-key-channel decay (Kimi KDA), over <c>seq</c> tokens. Per token and value head:
     /// <c>S[:, c] ·= exp(logDecay[c])</c>, <c>S += k ⊗ ((v − S·k)·sigmoid(betaRaw))</c>, <c>o = S·q</c>. The output is the raw
     /// recurrence; the caller applies the gated norm. The gate formula stays with the model, so this op serves any family that
