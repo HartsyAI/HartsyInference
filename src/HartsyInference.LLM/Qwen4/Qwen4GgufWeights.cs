@@ -17,6 +17,11 @@ internal static class Qwen4GgufWeights
         ArgumentException.ThrowIfNullOrEmpty(ggufPath);
         using GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(ggufPath);
         Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
+        // The host reference expands every tensor to F32, the n-gram table included, so a checkpoint past the host limit is refused before anything is copied.
+        long expandedBytes = t.Values.Sum(x => x.ElementCount) * sizeof(float);
+        if (expandedBytes > Qwen4TextModel.MaxHostWeightBytes)
+            throw new NotSupportedException($"'{ggufPath}' expands to {expandedBytes >> 20} MiB of F32 on the host; the Qwen4 host reference runs up to "
+                + $"{Qwen4TextModel.MaxHostWeightBytes >> 20} MiB. The released 35B-A3B GGUF needs the device path, which is not built.");
         Dictionary<string, float[]> w = new(StringComparer.Ordinal);
         List<IDisposable> owned = [];
         try

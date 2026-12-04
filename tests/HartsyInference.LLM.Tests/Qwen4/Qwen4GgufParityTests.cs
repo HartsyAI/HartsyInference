@@ -65,5 +65,11 @@ public sealed class Qwen4GgufParityTests
         Assert.Equal(hf.HeadsPerNgram, fromGguf.HeadsPerNgram);
         Assert.Equal(hf.EosTokenId, fromGguf.EosTokenId);
         Assert.False(fromGguf.OutputGateSilu);
+        Assert.Equal(hf.RopeTheta, fromGguf.RopeTheta);
+        Assert.Equal(hf.RmsNormEps, fromGguf.RmsNormEps, 9);
+        Assert.Equal(hf.LinearConvKernel, fromGguf.LinearConvKernel);
+        Assert.Equal(hf.IndexerCompressRatio, fromGguf.IndexerCompressRatio);
+        Assert.Equal(hf.IndexerKvHeads, fromGguf.IndexerKvHeads);
+
     }
 }

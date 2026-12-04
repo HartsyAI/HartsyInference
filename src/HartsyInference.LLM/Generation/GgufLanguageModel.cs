@@ -124,6 +124,8 @@ public sealed class GgufLanguageModel : IDisposable
         // after a full stop into two newline tokens (ids 198, 198) where the reference has one (271).
         "qwen2" or "kolibri1" => PreTokenizerFamily.Qwen2,
         "qwen35" => PreTokenizerFamily.Qwen35,
+        // qwen4exp GGUFs write pre = qwen4; the Qwen4 HF tokenizer splits with the Qwen3.5 pattern (Qwen4ChatEncoder.PreTokenPattern).
+        "qwen4" => PreTokenizerFamily.Qwen35,
         "tekken" or "pixtral" => PreTokenizerFamily.Tekken,
         _ => PreTokenizerFamily.Default,
     };

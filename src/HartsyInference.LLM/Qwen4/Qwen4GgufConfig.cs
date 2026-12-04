@@ -51,6 +51,7 @@ internal static class Qwen4GgufConfig
             PleConvKernel = (int)Required(m, "ple.conv_kernel"),
             NgramSize = (int)Required(m, "ple.ngram_size"),
             HeadsPerNgram = (int)Required(m, "ple.heads_per_ngram"),
+            // The trunk reads the per-head vocabulary sizes from the table metadata; the base is not used, so the GGUF carries none.
             NgramVocabSizeBase = 0,
             EosTokenId = (int)Required(m, "ple.eos_token_id"),
         };
