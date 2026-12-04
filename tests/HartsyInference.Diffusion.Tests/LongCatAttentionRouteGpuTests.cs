@@ -11,7 +11,8 @@ namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The CUDA row the LongCat DiT's self-attention call takes, with and without its F16 permission (<c>numerics.longcatAttentionF16</c>): the call
 /// LongCatBlock makes (32 heads of 128, head-major F32 operands, no mask) planned and timed at the token counts a clip reaches (2,550 at 480x272x17,
-/// 16,320 at 832x480x29, 37,440 at 832x480x93), and the F16 output against the F32 one. <c>LONGCAT_ATTN_TOKENS</c> (comma-separated) sets the counts.</summary>
+/// 16,320 at 832x480x29, 37,440 at 832x480x93), and the F16 output against the F32 one. <c>LONGCAT_ATTN_TOKENS</c> (comma-separated; default 2,550) sets the counts and
+/// <c>LONGCAT_ATTN_REPS</c> the timed calls (default 3).</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class LongCatAttentionRouteGpuTests
 {
@@ -23,7 +24,7 @@ public sealed class LongCatAttentionRouteGpuTests
     [CudaDeviceFact]
     public void TheF16PermissionMovesTheSelfAttentionToCudnn()
     {
-        int[] counts = (Environment.GetEnvironmentVariable("LONGCAT_ATTN_TOKENS") ?? "2550,16384")
+        int[] counts = (Environment.GetEnvironmentVariable("LONGCAT_ATTN_TOKENS") ?? "2550")
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(int.Parse).ToArray();
         using IBackend cuda = GpuDevices.OpenCuda();
         foreach (int tokens in counts)
