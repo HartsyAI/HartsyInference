@@ -77,6 +77,9 @@ public partial interface IBackend
         return new DeviceMemoryUsage(free, total, -1, -1, -1, -1);
     }
 
+    /// <summary>SCRATCH PROBE (not for commit): one line per activation-bound tensor, with its shape, dtype and bytes.</summary>
+    string ProbeActivationList() => string.Empty;
+
     /// <summary>Pre-uploads weights into the weight cache so ops avoid re-uploading; pair with <see cref="FreeWeights"/>.</summary>
     void PreloadWeights(IEnumerable<Tensor> weights) { }
 
