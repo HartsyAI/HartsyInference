@@ -149,11 +149,18 @@ internal sealed class DuoTrackingDevice
 
     public long FreeBytes => Capacity - ResidentBytes - PoolBytes;
 
+    /// <summary>Every weight placed at some point.</summary>
+    public HashSet<Tensor> EverPlaced { get; } = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Whether <paramref name="weight"/> is placed now.</summary>
+    public bool Holds(Tensor weight) => _placed.ContainsKey(weight);
+
     private void Place(IEnumerable<Tensor> weights)
     {
         Placements++;
         foreach (Tensor w in weights)
         {
+            EverPlaced.Add(w);
             long bytes = w.DType.ComputeByteCount(w.ElementCount);
             if (_placed.TryAdd(w, bytes)) ResidentBytes += bytes;
         }

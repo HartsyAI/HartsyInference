@@ -133,6 +133,12 @@ public sealed record MoeConfig
     /// <summary>Number of expert groups kept per token under group-limited routing (DeepSeek-V3 <c>topk_group</c>).</summary>
     public int ExpertGroupUsedCount { get; init; }
 
+    /// <summary>Named routers for per-row selection (BailingMoeV2 <c>MultiRouter</c>): router <c>n</c> reads <c>mlp.n.weight</c> and
+    /// <c>mlp.n.e_score_correction_bias</c>. The first name is <c>gate</c>. The caller passes one index into this list per row, and each row's
+    /// experts come entirely from its own router. Null (default) is the single <c>mlp.gate</c> router. Requires sigmoid scoring under
+    /// group-limited routing, and refuses split-feature, learned-scale and latent routing.</summary>
+    public IReadOnlyList<string>? RouterNames { get; init; }
+
     /// <summary>Multiplier applied to the routed-expert weights (DeepSeek-V3 <c>routed_scaling_factor</c>, default 1). Ignored under
     /// <see cref="LearnedRoutedScale"/>.</summary>
     public float RoutedScalingFactor { get; init; } = 1f;

@@ -24,13 +24,18 @@ public sealed class DuoBlockStream
     private readonly DuoGrid _video;
     private readonly DuoVideoStreamDecoder _videoDecoder;
     private readonly DuoAudioStreamDecoder _audioDecoder;
+    private readonly Func<DuoCodecKind, IDisposable>? _decodeScope;
     private bool _ended;
 
     /// <param name="reference">The portrait latent grid: one frame at the output size over 16.</param>
     /// <param name="sharedRows">Rows of the shared Intent span the prefill commits.</param>
+    /// <param name="decodeScope">Opened before a call that runs a decoder and disposed after it (see <see cref="DuoSession"/>); null runs the
+    /// decoders as they are.</param>
     public DuoBlockStream(MiniMaxH3Transformer transformer, IBackend backend, MiniMaxH3Config config, DuoGrid reference, int sharedRows,
-        DuoRopePolicy rope, DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio)
+        DuoRopePolicy rope, DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio,
+        Func<DuoCodecKind, IDisposable>? decodeScope = null)
     {
+        _decodeScope = decodeScope;
         ArgumentNullException.ThrowIfNull(transformer);
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sharedRows);
@@ -84,9 +89,9 @@ public sealed class DuoBlockStream
         IReadOnlyList<DuoDecodedBlock> video;
         using (Tensor chunk = DuoSession.UnpackChunk(rows, _video, _config, block))
         {
-            video = _videoDecoder.OnChunk(chunk);
+            video = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Video, _videoDecoder.NextChunkDecodes, () => _videoDecoder.OnChunk(chunk));
         }
-        float[] audio = _audioDecoder.OnBlock(audioRows);
+        float[] audio = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Audio, _audioDecoder.NextCallDecodes, () => _audioDecoder.OnBlock(audioRows));
         return new DuoStreamOutput(video, audio, denoise, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
     }
 
@@ -99,8 +104,8 @@ public sealed class DuoBlockStream
         }
         _ended = true;
         long start = Stopwatch.GetTimestamp();
-        IReadOnlyList<DuoDecodedBlock> video = _videoDecoder.End();
-        float[] audio = _audioDecoder.End();
+        IReadOnlyList<DuoDecodedBlock> video = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Video, _videoDecoder.EndDecodes, _videoDecoder.End);
+        float[] audio = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Audio, _audioDecoder.NextCallDecodes, _audioDecoder.End);
         return new DuoStreamOutput(video, audio, 0, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
     }
 

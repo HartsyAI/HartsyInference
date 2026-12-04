@@ -101,8 +101,10 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 }), cancel).ConfigureAwait(false);
                 owned.Insert(0, intent);
                 Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
+                // The whole context's KV is allocated now, so the Intent's measured share is its share for the conversation: a cache that grew
+                // later would double by copy beside the Realization's history.
                 (stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
-                    new DuoIntentStreamOptions(request.MaxNewTokens, request.MaxIntentTokens));
+                    new DuoIntentStreamOptions(request.MaxNewTokens, request.MaxIntentTokens), reserveContext: true);
                 owned.Insert(0, forward);
                 (visual, Qwen3VlEncodedVision encoded) = EncodeStill(intent, request.UserImage);
                 owned.Insert(0, encoded);

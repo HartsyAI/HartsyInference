@@ -84,7 +84,9 @@ public static class MoeTopologyFactory
             Scale: moe.RoutedScalingFactor,
             HasSelectionBias: hasBias,
             // Only the flat path biases the logit; the group-limited path biases the score.
-            BiasSpace: moe.Scoring == MoeScoring.SigmoidLogitAdd && !groupLimited ? SelectionBiasSpace.Logit : SelectionBiasSpace.Score).Validated();
+            BiasSpace: moe.Scoring == MoeScoring.SigmoidLogitAdd && !groupLimited ? SelectionBiasSpace.Logit : SelectionBiasSpace.Score,
+            // Named routers pick a router per row, which no backend kernel takes; the router stays on the host.
+            PerRowRouting: moe.RouterNames is not null).Validated();
 
         ExpertGroupDescriptor routed = new ExpertGroupDescriptor(moe.NumExperts, new ExpertDescriptor(config.HiddenSize,
                 moe.MoeIntermediateSize, dtype)).Validated();
