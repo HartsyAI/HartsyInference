@@ -29,6 +29,12 @@ public sealed record Qwen4Config
     public required int HcLowRank { get; init; }
     public required int IndexerBudget { get; init; }
 
+    /// <summary>Indexer query heads, key heads (must be 1), head width and the pooling group size (indexer_compress_ratio).</summary>
+    public required int IndexerHeads { get; init; }
+    public required int IndexerKvHeads { get; init; }
+    public required int IndexerHeadDim { get; init; }
+    public required int IndexerCompressRatio { get; init; }
+
     /// <summary>The Gated DeltaNet output gate: SiLU when the config names it (or leaves it to <c>hidden_act</c>, which is SiLU), sigmoid when it names sigmoid.</summary>
     public required bool OutputGateSilu { get; init; }
 
@@ -90,6 +96,13 @@ public sealed record Qwen4Config
             throw new InvalidDataException($"Unsupported output_gate_type '{gateType}' (sigmoid and silu are built).");
         if (t.TryGetProperty("attention_bias", out JsonElement ab) && ab.ValueKind == JsonValueKind.True)
             throw new InvalidDataException("attention_bias=true is not built in the reference (its q/k/v/o biases would be dropped).");
+        int indexerKvHeads = t.TryGetProperty("indexer_kv_heads", out JsonElement ikv) ? ikv.GetInt32() : 1;
+        if (indexerKvHeads != 1)
+            throw new InvalidDataException($"indexer_kv_heads {indexerKvHeads} is not built (the reference indexer has one shared key head).");
+        int compress = t.TryGetProperty("indexer_compress_ratio", out JsonElement icr) ? icr.GetInt32() : 4;
+        int budget = t.GetProperty("indexer_budget").GetInt32();
+        if (compress < 1 || budget < compress)
+            throw new InvalidDataException($"indexer_budget {budget} must hold at least one group of {compress} tokens.");
         if (t.TryGetProperty("norm_topk_prob", out JsonElement ntp) && ntp.ValueKind == JsonValueKind.False)
             throw new InvalidDataException("norm_topk_prob=false is not built in the reference.");
 
@@ -123,7 +136,11 @@ public sealed record Qwen4Config
             SharedExpertIntermediateSize = t.GetProperty("shared_expert_intermediate_size").GetInt32(),
             HcCount = t.GetProperty("hc_count").GetInt32(),
             HcLowRank = t.GetProperty("hc_lowrank").GetInt32(),
-            IndexerBudget = t.GetProperty("indexer_budget").GetInt32(),
+            IndexerBudget = budget,
+            IndexerHeads = t.TryGetProperty("indexer_n_heads", out JsonElement inh) ? inh.GetInt32() : 4,
+            IndexerKvHeads = indexerKvHeads,
+            IndexerHeadDim = t.TryGetProperty("indexer_head_dim", out JsonElement ihd) ? ihd.GetInt32() : 128,
+            IndexerCompressRatio = compress,
             OutputGateSilu = gateType == "silu",
             PleLayers = pleLayers,
             PleEmbedDim = t.TryGetProperty("ple_embed_dim", out JsonElement ped) ? ped.GetInt32() : t.GetProperty("hidden_size").GetInt32(),

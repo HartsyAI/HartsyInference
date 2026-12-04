@@ -25,7 +25,7 @@ SEED = 20260604
 SEQ = [3, 141, 255, 26, 5, 350, 89, 255, 12, 200, 44, 9]
 
 
-def tiny_config(ple=False):
+def tiny_config(ple=False, sparse=False):
     text = {
         "model_type": "qwen4_moe_text",
         "hidden_size": 64,
@@ -65,7 +65,8 @@ def tiny_config(ple=False):
         "indexer_n_heads": 4,
         "indexer_kv_heads": 1,
         "indexer_head_dim": 8,
-        "indexer_budget": 4096,
+        # 8 tokens: two complete groups of 4 plus the tail, so the selection is exercised on a 12-token prompt.
+        "indexer_budget": 8 if sparse else 4096,
         "indexer_compress_ratio": 4,
         "mtp_num_hidden_layers": 0,
         "tie_word_embeddings": False,
@@ -110,10 +111,10 @@ def randomize(model, gen):
                 p.copy_(torch.empty_like(p).normal_(0.0, 0.05, generator=gen))
 
 
-def main(out_dir, ple=False):
+def main(out_dir, ple=False, sparse=False):
     torch.manual_seed(SEED)
     gen = torch.Generator().manual_seed(SEED)
-    cfg = tiny_config(ple=ple)
+    cfg = tiny_config(ple=ple, sparse=sparse)
     model = Qwen4MoeForConditionalGeneration(cfg)
     randomize(model, gen)
     model = model.to(torch.bfloat16)
@@ -162,4 +163,5 @@ def main(out_dir, ple=False):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], ple=len(sys.argv) > 2 and sys.argv[2] == "ple")
+    mode = sys.argv[2] if len(sys.argv) > 2 else ""
+    main(sys.argv[1], ple=mode == "ple", sparse=mode == "sparse")
