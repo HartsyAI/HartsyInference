@@ -25,24 +25,11 @@ public sealed class ZImageMaskedPadTests
         return t;
     }
 
-    /// <summary>Writes finite garbage into every pad row [realLen, paddedLen) of a padded [B, paddedLen, hidden] tensor.</summary>
-    private static void Scribble(Tensor t, int realLen, int paddedLen)
-    {
-        int hidden = (int)t.Shape[2];
-        int batch = (int)t.Shape[0];
-        Span<float> s = t.AsSpan<float>();
-        Random rng = new(99);
-        for (int b = 0; b < batch; b++)
-            for (int row = realLen; row < paddedLen; row++)
-                for (int d = 0; d < hidden; d++)
-                    s[(b * paddedLen + row) * hidden + d] = ((float)rng.NextDouble() * 2f - 1f) * 1000f;
-    }
-
     /// <summary>Scribbles the pad rows of the tensors whose padded length is selected (image 32, caption 64 in this file).</summary>
     private static Action<Tensor, int, int> Garbage(bool image, bool caption) => (t, realLen, paddedLen) =>
     {
         bool selected = (paddedLen == ImagePadded && image) || (paddedLen == CaptionPadded && caption);
-        if (selected) Scribble(t, realLen, paddedLen);
+        if (selected) ZImageTinyFixture.ScribblePad(t, realLen, paddedLen);
     };
 
     private static (string Classic, string Packed) Digests(ZImageTransformer t, Tensor latent, Tensor caption, Tensor? extra = null)
@@ -130,7 +117,7 @@ public sealed class ZImageMaskedPadTests
             {
                 if (padded != 32 || real != 8) return;
                 fired++;
-                Scribble(t, real, padded);
+                ZImageTinyFixture.ScribblePad(t, real, padded);
             }),
             latent, caption, extra);
 
