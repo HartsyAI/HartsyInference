@@ -1,0 +1,90 @@
+using System.Text.Json;
+
+namespace HartsyInference.LLM.Qwen4;
+
+/// <summary>The text trunk of a Qwen4 MoE checkpoint (<c>text_config</c>), as the phase 1 reference reads it.
+/// Values the reference does not build are refused here by name, not ignored.</summary>
+public sealed record Qwen4Config
+{
+    public required int HiddenSize { get; init; }
+    public required int NumLayers { get; init; }
+    public required int VocabSize { get; init; }
+    public required int NumHeads { get; init; }
+    public required int NumKvHeads { get; init; }
+    public required int HeadDim { get; init; }
+    public required int RotaryDim { get; init; }
+    public required double RopeTheta { get; init; }
+    public required float RmsNormEps { get; init; }
+    public required bool[] LinearLayers { get; init; }
+    public required int LinearConvKernel { get; init; }
+    public required int LinearKeyHeadDim { get; init; }
+    public required int LinearValueHeadDim { get; init; }
+    public required int LinearNumKeyHeads { get; init; }
+    public required int LinearNumValueHeads { get; init; }
+    public required int NumExperts { get; init; }
+    public required int NumExpertsPerTok { get; init; }
+    public required int MoeIntermediateSize { get; init; }
+    public required int SharedExpertIntermediateSize { get; init; }
+    public required int HcCount { get; init; }
+    public required int HcLowRank { get; init; }
+    public required int IndexerBudget { get; init; }
+    public required bool TieWordEmbeddings { get; init; }
+
+    /// <summary>True for a Gated DeltaNet layer, false for full attention.</summary>
+    public bool IsLinear(int layer) => LinearLayers[layer];
+
+    /// <summary>Parses <c>config.json</c> (the conditional-generation wrapper with a nested <c>text_config</c>).</summary>
+    /// <exception cref="InvalidDataException">A feature this reference does not build is set in the config.</exception>
+    public static Qwen4Config FromJson(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
+        JsonElement t = root.TryGetProperty("text_config", out JsonElement nested) ? nested : root;
+
+        int numLayers = t.GetProperty("num_hidden_layers").GetInt32();
+        string[] layerTypes = t.GetProperty("layer_types").EnumerateArray().Select(e => e.GetString() ?? "").ToArray();
+        if (layerTypes.Length != numLayers)
+            throw new InvalidDataException($"layer_types has {layerTypes.Length} entries for {numLayers} layers.");
+
+        if (t.TryGetProperty("ple_layer_ids", out JsonElement ple) && ple.GetArrayLength() > 0)
+            throw new InvalidDataException("This Qwen4 reference does not build the per-layer n-gram embedding (ple_layer_ids is set); phase 2 adds it.");
+        if (t.TryGetProperty("output_gate_type", out JsonElement og) && og.ValueKind == JsonValueKind.String && og.GetString() != "sigmoid")
+            throw new InvalidDataException($"Unsupported output_gate_type '{og.GetString()}' (sigmoid is built).");
+        if (t.TryGetProperty("norm_topk_prob", out JsonElement ntp) && ntp.ValueKind == JsonValueKind.False)
+            throw new InvalidDataException("norm_topk_prob=false is not built in the reference.");
+
+        JsonElement rope = t.GetProperty("rope_parameters");
+        if (rope.GetProperty("rope_type").GetString() != "default")
+            throw new InvalidDataException("Only the default RoPE is built in the reference.");
+        double theta = rope.GetProperty("rope_theta").GetDouble();
+        double partial = rope.TryGetProperty("partial_rotary_factor", out JsonElement pf) ? pf.GetDouble() : 1.0;
+        int headDim = t.GetProperty("head_dim").GetInt32();
+
+        return new Qwen4Config
+        {
+            HiddenSize = t.GetProperty("hidden_size").GetInt32(),
+            NumLayers = numLayers,
+            VocabSize = t.GetProperty("vocab_size").GetInt32(),
+            NumHeads = t.GetProperty("num_attention_heads").GetInt32(),
+            NumKvHeads = t.GetProperty("num_key_value_heads").GetInt32(),
+            HeadDim = headDim,
+            RotaryDim = (int)(headDim * partial),
+            RopeTheta = theta,
+            RmsNormEps = (float)t.GetProperty("rms_norm_eps").GetDouble(),
+            LinearLayers = layerTypes.Select(s => s == "linear_attention").ToArray(),
+            LinearConvKernel = t.GetProperty("linear_conv_kernel_dim").GetInt32(),
+            LinearKeyHeadDim = t.GetProperty("linear_key_head_dim").GetInt32(),
+            LinearValueHeadDim = t.GetProperty("linear_value_head_dim").GetInt32(),
+            LinearNumKeyHeads = t.GetProperty("linear_num_key_heads").GetInt32(),
+            LinearNumValueHeads = t.GetProperty("linear_num_value_heads").GetInt32(),
+            NumExperts = t.GetProperty("num_experts").GetInt32(),
+            NumExpertsPerTok = t.GetProperty("num_experts_per_tok").GetInt32(),
+            MoeIntermediateSize = t.GetProperty("moe_intermediate_size").GetInt32(),
+            SharedExpertIntermediateSize = t.GetProperty("shared_expert_intermediate_size").GetInt32(),
+            HcCount = t.GetProperty("hc_count").GetInt32(),
+            HcLowRank = t.GetProperty("hc_lowrank").GetInt32(),
+            IndexerBudget = t.GetProperty("indexer_budget").GetInt32(),
+            TieWordEmbeddings = !t.TryGetProperty("tie_word_embeddings", out JsonElement tie) || tie.GetBoolean(),
+        };
+    }
+}
