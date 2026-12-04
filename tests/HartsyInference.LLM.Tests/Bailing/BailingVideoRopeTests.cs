@@ -106,4 +106,41 @@ public sealed class BailingVideoRopeTests
     }
 
     private static void AssertNear(double expected, float actual) => Assert.True(Math.Abs(expected - actual) <= 1e-5, $"expected {expected}, got {actual}");
+
+    [Fact]
+    public void UpstreamRotaryTablesMatchAtFullWidth()
+    {
+        // Acceptance, written before the run: the engine's cos and sin at head_dim 128, partial rotary 0.5, theta 600000 equal the upstream
+        // video_rope tables (Fixtures/Ming/rotary, upstream-executed at inclusionAI/Ming-Image 041945f5) within 2e-5 on every rotary entry, and every
+        // entry beyond the rotary width is the identity. The bound covers float32 rounding of the angles: positions reach 100 and the angle ulp there
+        // is about 8e-6, which bounds cos and sin to about 1e-5 each; 2e-5 allows both sides.
+        string dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ming", "rotary");
+        long[] positions = NpyReader.ReadInt64(Path.Combine(dir, "positions.npy")).Data;
+        float[] cos = NpyReader.ReadFloat32(Path.Combine(dir, "cos.npy")).Data;
+        float[] sin = NpyReader.ReadFloat32(Path.Combine(dir, "sin.npy")).Data;
+        const int tokens = 40, head = 128, rotary = 64;
+
+        float[] token = new float[tokens * 3];
+        for (int r = 0; r < tokens; r++)
+            for (int axis = 0; axis < 3; axis++)
+                token[r * 3 + axis] = positions[axis * tokens + r];
+        MultimodalRope rope = BailingVideoRope.Tables(token, headDim: head, rotaryDim: rotary, theta: 600_000d);
+        ReadOnlySpan<float> c = rope.TextCos.AsSpan<float>(), s = rope.TextSin.AsSpan<float>();
+
+        float worst = 0f;
+        for (int r = 0; r < tokens; r++)
+        {
+            for (int k = 0; k < rotary; k++)
+            {
+                worst = MathF.Max(worst, MathF.Abs(c[r * head + k] - cos[r * rotary + k]));
+                worst = MathF.Max(worst, MathF.Abs(s[r * head + k] - sin[r * rotary + k]));
+            }
+            for (int i = rotary; i < head; i++)
+            {
+                Assert.Equal(1f, c[r * head + i]);
+                Assert.Equal(0f, s[r * head + i]);
+            }
+        }
+        Assert.True(worst <= 2e-5f, $"upstream rotary tables differ from the engine's by {worst:E2}");
+    }
 }
