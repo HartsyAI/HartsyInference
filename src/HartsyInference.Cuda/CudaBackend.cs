@@ -67,6 +67,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     private CudnnConv? _cudnnConv;
     private bool _cudnnConvDead;   // any cuDNN conv failure → session fallback to the im2col path
+    // The F32 route's own failure state: an F32 failure must not switch off the F16/BF16 2-D route, the 3-D route or the audio routes, which share _cudnnConvDead.
+    private bool _cudnnConvF32Dead;
+    private readonly HashSet<string> _cudnnConvF32Unsupported = new();   // F32 shapes cuDNN has no plan for: they run im2col without searching again
+    /// <summary>Test hook: when it returns true the next F32 cuDNN convolution fails planning as if cuDNN had no engine for the shape.</summary>
+    internal Func<bool>? TestCudnnConvF32PlanFailure { get; set; }
+    /// <summary>Whether the F16/BF16 and shared cuDNN convolution routes are off for the session (tests).</summary>
+    internal bool CudnnConvDead => _cudnnConvDead;
+    /// <summary>Whether the F32 cuDNN convolution route is off for the session (tests).</summary>
+    internal bool CudnnConvF32Dead => _cudnnConvF32Dead;
     private static bool ConvChannelsLast => EngineKnobs.ConvChannelsLast.Value;
 
     // Input size (elements) from which a cuDNN conv runs channels-last. Measured on a 4090, BF16 3×3: 2.0-2.6× faster
@@ -1306,6 +1315,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Routes F16/BF16 NCHW convolutions through cuDNN conv-forward engines instead of the im2col→cuBLAS GEMM path.</summary>
     /// <remarks>Standard-profile default ON; numerics.convCudnn=false disables. Failures self-disable for the session and fall back to im2col.</remarks>
     private readonly bool _convCudnnRequested;
+    /// <summary>numerics.convCudnnF32: F32 convolutions with a real kernel may run through cuDNN too (plain F32, or TF32 where the GEMM would); off keeps them on im2col + GEMM.</summary>
+    private readonly bool _convCudnnF32Requested;
     /// <summary>cuDNN convolution is on: requested, and cuDNN is available. The first call resolves cuDNN, fetching it if needed.</summary>
     private bool ConvCudnnOn => _convCudnnRequested && CudnnRuntime.EnsureAvailable();
 
@@ -1434,6 +1445,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // cuDNN convolution forward: default ON — replaces im2col→GEMM for F16/BF16 NCHW convs (the SDXL
         // UNet/VAE cost). Same self-disable-on-failure contract as the fused SDPA path.
         _convCudnnRequested = EngineKnobs.ConvCudnn.Value;
+        _convCudnnF32Requested = EngineKnobs.ConvCudnnF32.Value;
         // Audio conv1d cuDNN (1D→2D, H=1, F32 output via TF32 tensor cores): default ON. The Oobleck/EnCodec
         // vocoder decoders are conv-bound — routing their forward convs through cuDNN is ~1.6-2× on ACE-Step
         // end-to-end (bigger on longer audio, where the VAE decode dominates) with corr 0.9999 vs the direct
@@ -2988,6 +3000,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             return;
         }
 
+        // F32 convolutions with a real kernel (not 1x1: that is already one GEMM) take cuDNN too, where it has a plan: no im2col matrix, and no TF32 unless the cuBLAS
+        // route would use it (the same switches as the GEMM: HighPrecisionGemm and numerics.noTf32). A shape it cannot plan, or room it cannot find for the workspace,
+        // falls through to im2col + GEMM for that call.
+        if (!_cudnnConvDead && !_cudnnConvF32Dead && _convCudnnF32Requested && input.DType == DType.F32 && weight.DType == DType.F32 && output.DType == DType.F32
+            && kH * kW > 1 && !(inH == 1 && kH == 1)
+            && input.Fp8ScaleFactor == 1.0f && weight.Fp8ScaleFactor == 1.0f
+            && ConvCudnnOn && TryCudnnConv(output, input, weight, bias, batch, inCh, inH, inW, outCh, kH, kW, outH, outW, strideH, strideW, padH, padW))
+        {
+            return;
+        }
+
         int colRows = inCh * kH * kW;
         int colCols = outH * outW;
 
@@ -3351,22 +3374,39 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         ulong pInput = 0, pWeight = 0, pBias = 0, pOutput = 0, pBiasCast = 0;
         bool cachedOutput = false;
+        bool f32Call = input.DType == DType.F32;
+        bool f32Exact = f32Call && (HighPrecisionGemm || !_allowTf32);
+        string f32Shape = f32Call ? $"{batch},{inCh},{inH},{inW},{outCh},{kH},{kW},{strideH},{strideW},{padH},{padW},{(f32Exact ? "x" : "t")}" : "";
+        if (f32Call)
+        {
+            // A shape cuDNN had no plan for runs im2col from then on. While a stream capture is open a plan is not built (building one may allocate or synchronise,
+            // which a capture forbids): a shape without a plan yet runs im2col in the captured graph, and gets its plan the next time it runs outside a capture.
+            if (_cudnnConvF32Unsupported.Contains(f32Shape)) return false;
+            if (StreamIsCapturing()
+                && (_cudnnConv is null || !_cudnnConv.HasForwardPlan(batch, inCh, inH, inW, outCh, kH, kW, strideH, strideW, padH, padW, CudnnApi.CUDNN_DATA_FLOAT, f32Exact)))
+                return false;
+        }
         try
         {
             _cudnnConv ??= new CudnnConv(_stream.Handle);
+            if (f32Call && TestCudnnConvF32PlanFailure?.Invoke() == true)
+                throw new InvalidOperationException("cuDNN conv: no engine config produced a valid execution plan (test hook)");
 
             pInput = GpuTransferHelper.CopyToDevice(input);
             pWeight = GpuTransferHelper.CopyToDevice(weight);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOutput = GpuTransferHelper.AllocateDevice(outBytes);
 
-            int dataType = input.DType == DType.F16 ? CudnnApi.CUDNN_DATA_HALF : CudnnApi.CUDNN_DATA_BFLOAT16;
-            if (!TryConvChannelsLast(pInput, pWeight, pOutput, batch, inCh, (long)inH * inW, outCh, kH * kW, batch,
+            bool f32 = input.DType == DType.F32;
+            int dataType = f32 ? CudnnApi.CUDNN_DATA_FLOAT : input.DType == DType.F16 ? CudnnApi.CUDNN_DATA_HALF : CudnnApi.CUDNN_DATA_BFLOAT16;
+            // The layout copies of the channels-last route are for the 16-bit tensor-core engines; F32 runs NCHW. Plain F32 unless the cuBLAS route would use TF32.
+            if (f32 || !TryConvChannelsLast(pInput, pWeight, pOutput, batch, inCh, (long)inH * inW, outCh, kH * kW, batch,
                     (long)outH * outW, [batch, inCh, inH, inW], [outCh, inCh, kH, kW], [batch, outCh, outH, outW],
                     [strideH, strideW], [padH, padW], dataType, sizeof(ushort)))
             {
                 _cudnnConv.Execute(pInput, pWeight, pOutput,
-                    batch, inCh, inH, inW, outCh, kH, kW, outH, outW, strideH, strideW, padH, padW, padW, dataType);
+                    batch, inCh, inH, inW, outCh, kH, kW, outH, outW, strideH, strideW, padH, padW, padW, dataType,
+                    exactFloat: f32Exact);
             }
 
             if (bias is not null)
@@ -3380,7 +3420,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     biasPtr = pBiasCast;
                 }
                 int totalElements = batch * outCh * outH * outW;
-                if (output.DType == DType.F16)
+                if (output.DType == DType.F32)
+                    _kernels!.LaunchBiasAdd(pOutput, biasPtr, outCh, outH * outW, totalElements, _stream.Handle);
+                else if (output.DType == DType.F16)
                     _kernels!.LaunchBiasAddF16(pOutput, biasPtr, outCh, outH * outW, totalElements, _stream.Handle);
                 else
                     _kernels!.LaunchBiasAddBf16(pOutput, biasPtr, outCh, outH * outW, totalElements, _stream.Handle);
@@ -3394,6 +3436,24 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 HartsyInference.Core.Logging.Logs.Info($"[cuDNN conv] convolution-forward engine engaged (cuDNN {CudnnApi.cudnnGetVersion()})");
             }
             return true;
+        }
+        catch (Exception ex) when (f32Call && (ex is InvalidOperationException || ex is CudnnStatusException { IsPermanent: true }))
+        {
+            // cuDNN has no plan for this F32 shape: it runs im2col, now and on every later call, and no other route is affected.
+            _cudnnConvF32Unsupported.Add(f32Shape);
+            HartsyInference.Core.Logging.Logs.Info($"[cuDNN conv] no F32 plan for [{f32Shape}] ({ex.Message}); this shape runs im2col.");
+            return false;
+        }
+        catch (Exception ex) when (f32Call && (ex is OutOfVramException || ex is CudaException || ex is CudnnStatusException))
+        {
+            // No room for the workspace or output right now, an asynchronous pool failure, or a transient cuDNN status: this call runs im2col, and the route stays on.
+            return false;
+        }
+        catch (Exception ex) when (f32Call)
+        {
+            _cudnnConvF32Dead = true;
+            HartsyInference.Core.Logging.Logs.Warning($"[cuDNN conv] F32 route disabled for the session (the other cuDNN routes stay on; falling back to im2col): {ex.Message}");
+            return false;
         }
         catch (Exception ex)
         {
