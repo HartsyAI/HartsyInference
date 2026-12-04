@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
@@ -16,6 +17,10 @@ namespace HartsyInference.LLM.Tests.Bailing;
 public sealed class BailingMoeV2TinyParityTests
 {
     private const float HiddenBound = 1e-3f, LogitBound = 1e-3f;
+    /// <summary>A swap counts as a near tie when the two experts' upstream selection scores lie within this of each other. Each score carries at most
+    /// <see cref="LogitBound"/> times the sigmoid slope bound 0.25 of logit error, so 0.25 × 1e-3 = 2.5e-4 per score; the swapped pair is held to that
+    /// same width. (A pair of scores each off by 2.5e-4 could differ by up to 5e-4; the stated rule is the 2.5e-4 width.)</summary>
+    private const float TieBound = 0.25f * LogitBound;
     private const int ImagePatchToken = 100;      // meta.json image_patch_token: these rows route through image_gate
     private const int Layers = 20, Hidden = 64, HeadDim = 16, KvHeads = 2;
     private const int FullRows = 270, ShortRows = 265;   // batch row 0: 12 real + 258 block; row 1: 7 real + 258 block (rest is padding)
@@ -205,8 +210,110 @@ public sealed class BailingMoeV2TinyParityTests
                 float worst = MaxDifference(HiddenRows(k, b, rows), run.Taps[k - 1]);
                 Assert.True(worst <= HiddenBound, $"row {b}: hidden state {k} differs from upstream by {worst:E3}");
             }
-            float final = MaxDifference(HiddenRows(Layers, b, rows), run.Final);
-            Assert.True(final <= HiddenBound, $"row {b}: the final normed state differs by {final:E3}");
+            float[] wantFinal = HiddenRows(Layers, b, rows);
+            List<(int Token, float Diff)> over = Enumerable.Range(0, rows)
+                .Select(t => (Token: t, Diff: MaxDifference(wantFinal.AsSpan(t * Hidden, Hidden), run.Final.AsSpan(t * Hidden, Hidden))))
+                .Where(x => x.Diff > HiddenBound).ToList();
+            float final = MaxDifference(wantFinal, run.Final);
+            string tokens = string.Join(", ", over.Take(8).Select(x => $"token {x.Token} {x.Diff:E2}"));
+            Assert.True(over.Count == 0, $"row {b}: the final normed state differs by {final:E3} at {over.Count} token(s): {tokens}");
+        }
+    }
+
+    /// <summary>Double-precision router logits of one token at one layer, from the upstream input hidden_i of every row token (attention and post-attention
+    /// norm recomputed exactly). Compares with the fixture's router logits to tell engine error from upstream numerics.</summary>
+    private static double[] ExactRouterLogits(SafeTensorFile file, int layer, int b, int rows, long[] ids, long[] positions, int tok, float[]? xOverride = null)
+    {
+        float[] x = xOverride ?? HiddenRows(layer, b, rows);
+        string p = $"model.layers.{layer}.";
+        double[] Mat(string key, out int r, out int c) { float[] d = file.ReadF32(key, out int[] s); r = s[0]; c = s[1]; return d.Select(v => (double)v).ToArray(); }
+        double[] Vec(string key) => file.ReadF32(key, out _).Select(v => (double)v).ToArray();
+        double[] inNorm = Vec(p + "input_layernorm.weight"), postNorm = Vec(p + "post_attention_layernorm.weight");
+        double[] qkv = Mat(p + "attention.query_key_value.weight", out int qkvRows, out int H), dense = Mat(p + "attention.dense.weight", out _, out _);
+        double[] qn = Vec(p + "attention.q_norm.weight"), kn = Vec(p + "attention.k_norm.weight");
+        double[] gateW = Mat(p + "mlp.gate.weight", out _, out _), gateB = Vec(p + "mlp.gate.expert_bias");
+        double[] imgW = Mat(p + "mlp.image_gate.weight", out _, out _), imgB = Vec(p + "mlp.image_gate.expert_bias");
+        const int heads = 4, kvHeads = 2, hd = 16, rot = 8;
+
+        double[] Rms(ReadOnlySpan<double> v, double[] w)
+        {
+            double ms = 0; foreach (double a in v) ms += a * a;
+            double inv = 1 / Math.Sqrt(ms / v.Length + 1e-6);
+            return v.ToArray().Select((a, i) => a * inv * w[i]).ToArray();
+        }
+        // Per token: normed input, then q/k/v with per-head norms and rope (positions as the fixture gives them).
+        double[] Rope(double[] head, int t, bool isK)
+        {
+            double[] outv = (double[])head.Clone();
+            for (int k = 0; k < rot / 2; k++)
+            {
+                int axis = BailingVideoRope.PairAxis(k);
+                double pos = positions[(axis * 2 + b) * FullRowsConst + t];
+                double ang = pos * Math.Pow(600000, -(2.0 * k) / rot);
+                double c = Math.Cos(ang), s = Math.Sin(ang);
+                double a = head[k], bb = head[k + rot / 2];
+                outv[k] = a * c - bb * s;
+                outv[k + rot / 2] = bb * c + a * s;
+            }
+            return outv;
+        }
+        double[][] Qs = new double[rows][], Ks = new double[rows][], Vs = new double[rows][];
+        for (int t = 0; t < rows; t++)
+        {
+            double[] xn = Rms(x.AsSpan(t * Hidden, Hidden).ToArray().Select(v => (double)v).ToArray(), inNorm);
+            double[] proj = new double[qkvRows];
+            for (int r = 0; r < qkvRows; r++) { double acc = 0; for (int c = 0; c < H; c++) acc += qkv[r * H + c] * xn[c]; proj[r] = acc; }
+            Qs[t] = new double[heads * hd]; Ks[t] = new double[kvHeads * hd]; Vs[t] = proj[((heads + kvHeads) * hd)..];
+            for (int h = 0; h < heads; h++)
+            {
+                double[] head = Rms(proj[(h * hd)..((h + 1) * hd)], qn);
+                Array.Copy(Rope(head, t, false), 0, Qs[t], h * hd, hd);
+            }
+            for (int h = 0; h < kvHeads; h++)
+            {
+                double[] head = Rms(proj[((heads + h) * hd)..((heads + h + 1) * hd)], kn);
+                Array.Copy(Rope(head, t, true), 0, Ks[t], h * hd, hd);
+            }
+        }
+        // Causal attention of token tok, then o_proj, residual, post-attention norm.
+        double[] attn = new double[heads * hd];
+        for (int h = 0; h < heads; h++)
+        {
+            int kvh = h / (heads / kvHeads);
+            double[] sc = new double[tok + 1];
+            for (int j = 0; j <= tok; j++) { double dot = 0; for (int d = 0; d < hd; d++) dot += Qs[tok][h * hd + d] * Ks[j][kvh * hd + d]; sc[j] = dot / Math.Sqrt(hd); }
+            double mx = sc.Max(); double den = 0; for (int j = 0; j <= tok; j++) { sc[j] = Math.Exp(sc[j] - mx); den += sc[j]; }
+            for (int d = 0; d < hd; d++) { double acc = 0; for (int j = 0; j <= tok; j++) acc += sc[j] / den * Vs[j][kvh * hd + d]; attn[h * hd + d] = acc; }
+        }
+        double[] o = new double[H];
+        for (int r = 0; r < H; r++) { double acc = 0; for (int c = 0; c < H; c++) acc += dense[r * H + c] * attn[c]; o[r] = acc; }
+        double[] hmid = new double[H];
+        for (int c = 0; c < H; c++) hmid[c] = x[tok * Hidden + c] + o[c];
+        double[] m = Rms(hmid, postNorm);
+        bool image = ids[b * FullRowsConst + tok] == ImagePatchToken;
+        double[] W = image ? imgW : gateW;
+        return Enumerable.Range(0, 8).Select(e => { double acc = 0; for (int c = 0; c < H; c++) acc += W[e * H + c] * m[c]; return acc; }).ToArray();
+    }
+
+    private const int FullRowsConst = 270;
+
+    [Fact]
+    public void EngineRouterLogitsMatchExactArithmeticOnItsOwnInputs()
+    {
+        // Acceptance, written before the run: exact double-precision arithmetic (attention, post-attention norm, router) on the engine's own layer-19
+        // input reproduces the engine's router logits within 1e-6 (float32 round-off). This isolates the engine's arithmetic from input error: an input
+        // difference alone can move the end-marker logits by 5e-4, since those rows are ill-conditioned.
+        long[] ids = I64("input_ids"), positions = I64("positions");
+        using Model m = new();
+        using SafeTensorFile file = SafeTensorFile.Open(Dir("model.safetensors"));
+        foreach ((int b, int tok) in new[] { (0, 269), (0, 134), (1, 264), (1, 134) })
+        {
+            int rows = b == 0 ? FullRows : ShortRows;
+            Run run = Forward(m, Tokens(ids, b, rows), FixturePositions(positions, b, rows));
+            double[] exact = ExactRouterLogits(file, 19, b, rows, ids, positions, tok, run.Taps[18]);
+            for (int e = 0; e < m.Config.Moe!.NumExperts; e++)
+                Assert.True(Math.Abs(exact[e] - run.Logits[19][tok * m.Config.Moe.NumExperts + e]) <= 1e-6,
+                    $"row {b}, token {tok}, expert {e}: engine logit differs from exact arithmetic on its own input");
         }
     }
 
@@ -264,7 +371,7 @@ public sealed class BailingMoeV2TinyParityTests
                     for (int k = 0; k < onlyUpstream.Length; k++)
                     {
                         float gap = MathF.Abs(Choice(onlyUpstream[k]) - Choice(onlyEngine[k]));
-                        Assert.True(gap <= 2 * LogitBound,
+                        Assert.True(gap <= TieBound,
                             $"row {b}, token {r}, layer {i}: experts {string.Join(',', got)} vs upstream {string.Join(',', want)}, and the swapped pair is {gap:E3} apart (not a tie)");
                     }
                 }
