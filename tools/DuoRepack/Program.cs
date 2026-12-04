@@ -64,7 +64,11 @@ Dictionary<string, string> notes = new()
 try
 {
     string outDir = Path.GetFullPath(Require("--out"));
-    Directory.CreateDirectory(outDir);
+    // quantize creates its output only after every check has passed.
+    if (args[0] != "quantize")
+    {
+        Directory.CreateDirectory(outDir);
+    }
     switch (args[0])
     {
         case "lora":
@@ -103,12 +107,7 @@ try
         case "quantize":
         {
             string merged = Path.GetFullPath(Require("--merged"));
-            string fullPrecision = options.GetValueOrDefault("--full-precision", "none");
-            DuoQuantizeOptions quantize = new()
-            {
-                GroupSize = int.Parse(options.GetValueOrDefault("--group", "256"), CultureInfo.InvariantCulture),
-                FullPrecision = fullPrecision == "none" ? [] : fullPrecision.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-            };
+            DuoQuantizeOptions quantize = DuoQuantizeOptions.FromArguments(options.GetValueOrDefault("--group"), options.GetValueOrDefault("--full-precision"));
             IReadOnlyList<string> written = DuoQuantizer.QuantizeMerged(merged, outDir, quantize, Console.WriteLine);
             DuoRepackManifest.WriteQuantized(outDir, written, merged, quantize, notes);
             break;

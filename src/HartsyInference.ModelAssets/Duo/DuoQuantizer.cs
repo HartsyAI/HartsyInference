@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -64,13 +65,17 @@ public static class DuoQuantizer
         {
             throw new ArgumentException($"'{unknown}' is not a block linear; name any of {string.Join(", ", BlockLinears)}.", nameof(options));
         }
-        if (string.Equals(Path.GetFullPath(mergedDir).TrimEnd('\\', '/'), Path.GetFullPath(outputDir).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+        string mergedFull = Path.GetFullPath(mergedDir).TrimEnd('\\', '/'), outputFull = Path.GetFullPath(outputDir).TrimEnd('\\', '/');
+        if (string.Equals(mergedFull, outputFull, StringComparison.OrdinalIgnoreCase)
+            || outputFull.StartsWith(mergedFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            || outputFull.StartsWith(mergedFull + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException("The output folder must differ from the merge folder; sources are never overwritten.", nameof(outputDir));
+            throw new ArgumentException("The output folder must be outside the merge folder; sources are never overwritten.", nameof(outputDir));
         }
         if (Directory.Exists(outputDir) && Directory.EnumerateFileSystemEntries(outputDir).Any())
         {
-            throw new ArgumentException($"'{outputDir}' is not empty; write the quantized repack to a new folder.", nameof(outputDir));
+            throw new ArgumentException(
+                $"'{outputDir}' is not empty; write the quantized repack to a new folder (after a crash, delete the partial output first).", nameof(outputDir));
         }
 
         string[] shards = MergeShards(mergedDir);
@@ -97,6 +102,7 @@ public static class DuoQuantizer
             using SafeTensorsLoader loader = new();
             loader.Load(shard);
             List<SafeTensorsStreamWriter.Entry> entries = [];
+            List<StrongBox<Tensor?>> pending = [];
             foreach ((string name, SafeTensorDescriptor descriptor) in loader.Descriptors)
             {
                 string file = Path.GetFileName(shard);
@@ -115,17 +121,18 @@ public static class DuoQuantizer
                     Format = QuantFormat, ConvRotGroupSize = group, FullPrecisionMatMul = group == 0,
                 }.Serialize();
                 // The weight's factory makes the scale too; the writer materializes entries in order, so the scale entry right after hands it on.
-                Tensor? pendingScale = null;
+                StrongBox<Tensor?> pendingScale = new();
+                pending.Add(pendingScale);
                 entries.Add(new SafeTensorsStreamWriter.Entry(name, DType.I8, descriptor.Shape, () =>
                 {
                     (Tensor weight, Tensor scale) = Quantize(loader.GetTensor(name), group);
-                    pendingScale = scale;
+                    pendingScale.Value = scale;
                     return (weight, true);
                 }));
                 entries.Add(new SafeTensorsStreamWriter.Entry(baseKey + ScaleSuffix, DType.F32, new TensorShape(rows, 1), () =>
                 {
-                    Tensor scale = pendingScale ?? throw new InvalidOperationException($"The scale of '{name}' was asked for before its weight.");
-                    pendingScale = null;
+                    Tensor scale = pendingScale.Value ?? throw new InvalidOperationException($"The scale of '{name}' was asked for before its weight.");
+                    pendingScale.Value = null;
                     return (scale, true);
                 }));
                 entries.Add(new SafeTensorsStreamWriter.Entry(baseKey + ComfyQuantDescriptor.Suffix, DType.U8, new TensorShape(blob.Length), () =>
@@ -142,8 +149,20 @@ public static class DuoQuantizer
                 quantized++;
             }
             log?.Invoke($"quantizing {Path.GetFileName(shard)} ({entries.Count} tensors)");
-            SafeTensorsStreamWriter.Write(Path.Combine(outputDir, Path.GetFileName(shard)), entries,
-                new Dictionary<string, string> { ["format"] = "pt" });
+            try
+            {
+                SafeTensorsStreamWriter.Write(Path.Combine(outputDir, Path.GetFileName(shard)), entries,
+                    new Dictionary<string, string> { ["format"] = "pt" });
+            }
+            finally
+            {
+                // A write that failed between a weight and its scale leaves that scale with no owner.
+                foreach (StrongBox<Tensor?> box in pending)
+                {
+                    box.Value?.Dispose();
+                    box.Value = null;
+                }
+            }
             written.Add(Path.GetFileName(shard));
         }
         DuoRepacker.WriteIndex(Path.Combine(outputDir, DuoRepacker.IndexFileName), weightMap, totalBytes);

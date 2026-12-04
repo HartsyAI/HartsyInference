@@ -164,7 +164,12 @@ public sealed class DuoQuantizerTests : IDisposable
         string busy = Path.Combine(_root, "busy");
         Directory.CreateDirectory(busy);
         File.WriteAllText(Path.Combine(busy, "keep.txt"), "x");
-        Assert.Throws<ArgumentException>(() => DuoQuantizer.QuantizeMerged(merged, busy, Options()));
+        Assert.Contains("delete the partial output", Assert.Throws<ArgumentException>(() => DuoQuantizer.QuantizeMerged(merged, busy, Options())).Message,
+            StringComparison.Ordinal);
+        string inside = Path.Combine(merged, "int8");
+        Assert.Throws<ArgumentException>(() => DuoQuantizer.QuantizeMerged(merged, inside, Options()));
+        Assert.Throws<ArgumentException>(() => DuoQuantizer.QuantizeMerged(merged + Path.DirectorySeparatorChar, merged, Options()));
+        Assert.False(Directory.Exists(inside));
         Assert.Equal(before, Directory.GetFiles(merged).Select(f => $"{f}={new FileInfo(f).Length}").ToArray());
     }
 
@@ -177,6 +182,19 @@ public sealed class DuoQuantizerTests : IDisposable
         Assert.False(Directory.Exists(output));
         Assert.Throws<ArgumentException>(() => DuoQuantizer.QuantizeMerged(merged, output, Options() with { GroupSize = 8 }));
         Assert.Throws<ArgumentException>(() => DuoQuantizer.QuantizeMerged(merged, output, Options() with { FullPrecision = ["mlp.fc3"] }));
+    }
+
+    [Fact]
+    public void TheCommandLineOptionsDefaultToGroup256AndNoFullPrecisionLayer()
+    {
+        DuoQuantizeOptions defaults = DuoQuantizeOptions.FromArguments(null, null);
+        Assert.Equal(256, defaults.GroupSize);
+        Assert.Empty(defaults.FullPrecision);
+        Assert.Empty(DuoQuantizeOptions.FromArguments("256", "none").FullPrecision);
+        DuoQuantizeOptions named = DuoQuantizeOptions.FromArguments("64", "mlp.fc2, attn.out_proj");
+        Assert.Equal(64, named.GroupSize);
+        Assert.Equal(["mlp.fc2", "attn.out_proj"], named.FullPrecision);
+        Assert.Throws<ArgumentException>(() => DuoQuantizeOptions.FromArguments("two", null));
     }
 
     [Theory]

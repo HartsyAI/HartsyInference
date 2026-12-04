@@ -9,14 +9,14 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests.Duo;
 
-/// <summary>What the int8 ConvRot repack costs on a small synthetic Duo DiT (hidden 256, 2 heads of 128, ffn 256, 4 blocks, ConvRot group 256 as
-/// shipped): the same BF16 weights run once as stored and once quantized by <see cref="DuoQuantizer"/>'s codec and widened on the host as the CPU
+/// <summary>What the int8 ConvRot repack costs on a small synthetic Duo DiT (hidden 256, 4 heads of 128, ffn 512, 4 blocks, ConvRot group 256 as
+/// shipped, so out_proj and fc2 rotate two groups per row): the same BF16 weights run once as stored and once quantized by <see cref="DuoQuantizer"/>'s codec and widened on the host as the CPU
 /// recipe does (<see cref="QuantizedWeightPolicy"/>), with the same inputs and the same replayed noise. Each block linear is drawn with a few
 /// heavy input columns, the outlier pattern ConvRot exists for. On the CPU this is the weight-only error; a CUDA int8 GEMM also quantizes the
 /// activations of the layers not kept at full precision, which <see cref="DuoInt8GpuTests"/> measures. The bounds were written before the first run.</summary>
 public sealed class DuoInt8DriftTests(ITestOutputHelper output)
 {
-    private const int Hidden = 256, Heads = 2, HeadDim = 128, Inner = Heads * HeadDim, Ffn = 256, TextDim = 32, Layers = 4;
+    private const int Hidden = 256, Heads = 4, HeadDim = 128, Inner = Heads * HeadDim, Ffn = 512, TextDim = 32, Layers = 4;
     private const int VideoIn = 96, AudioIn = 32, TimeEmbedHidden = 32, TimeEmbedDim = 16, Group = 256;
     private const int Shared = 3, BodyRows = 2, AudioSteps = 3, Height = 8, Width = 8, Steps = 2;
     internal const int RolloutBlocks = 6;

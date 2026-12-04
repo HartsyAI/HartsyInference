@@ -1,3 +1,4 @@
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Duo;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -48,7 +49,7 @@ public sealed class DuoInt8RealWeightProxyTests(ITestOutputHelper output)
 
     /// <summary>The published H3 image int8 ConvRot build (<c>minimax_h3_image_pruned_int8_convrot.safetensors</c>, beside the BF16 file) holds the
     /// scales this codec makes from the BF16 file, and levels equal to its levels or one step apart for all but about one in ten million (two
-    /// steps); the cause of the rounding difference is not traced.</summary>
+    /// steps). The difference is the published quantizer dividing in BF16 (see the next test); this codec rounds the exact F32 quotient.</summary>
     [DuoRealWeightsFact("HARTSY_H3_IMAGE_BF16_DIR")]
     [Trait("Category", "Integration")]
     public void ThePublishedH3Int8BuildHoldsTheScalesAndNearlyAllLevelsWithinOneStepOfThisCodec()
@@ -86,6 +87,50 @@ public sealed class DuoInt8RealWeightProxyTests(ITestOutputHelper output)
                 Assert.True(equal + offByOne >= 0.9999 * ours.Length, $"{key}: {ours.Length - equal - offByOne} levels are more than one step apart.");
                 Assert.True(scaleDiff < 1e-5, $"{key}: the scales differ by {scaleDiff:E2}.");
             }
+        }
+    }
+
+    /// <summary>The published levels are <c>round(bf16(bf16(v) / bf16(s)))</c> of the rotated row <c>v</c> and the stored F32 scale <c>s</c>,
+    /// rounding half to even: the published quantizer divides in BF16, where this codec rounds the exact F32 quotient (BF16's spacing is 0.5 for
+    /// quotients from 64 to 127, which gives the two-step cases). Checked on 32 rows of each block-0 linear; the bound of one in ten thousand was
+    /// set after a first reading of 4e-6 to 3.5e-5.</summary>
+    [DuoRealWeightsFact("HARTSY_H3_IMAGE_BF16_DIR")]
+    [Trait("Category", "Integration")]
+    public void ThePublishedLevelsAreTheBf16QuotientOfTheRotatedRowsAndTheirScale()
+    {
+        string folder = Environment.GetEnvironmentVariable("HARTSY_H3_IMAGE_BF16_DIR")!;
+        using SafeTensorsLoader bf16 = new(), int8 = new();
+        bf16.Load(Path.Combine(folder, FileName));
+        int8.Load(Path.Combine(folder, "minimax_h3_image_pruned_int8_convrot.safetensors"));
+        static float Bf16(float value) => BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(value));
+        foreach (string layer in DuoQuantizer.BlockLinears)
+        {
+            string key = $"blocks.0.{layer}";
+            Tensor source = bf16.GetTensor(key + ".weight"), published = int8.GetTensor(key + ".weight");
+            ReadOnlySpan<float> scales = int8.GetTensor(key + ".weight_scale").AsReadOnlySpan<float>();
+            int columns = (int)source.Shape[1];
+            long mismatched = 0, compared = 0;
+            for (int row = 0; row < 32; row++)
+            {
+                int r = row * ((int)source.Shape[0] / 32);
+                float[] values = new float[columns];
+                ReadOnlySpan<ushort> stored = source.AsReadOnlySpan<ushort>().Slice(r * columns, columns);
+                for (int c = 0; c < columns; c++)
+                {
+                    values[c] = BFloat16Bits.ToFloat(stored[c]);
+                }
+                Int8ConvRotCodec.ApplyRotationInPlace(values, 256);
+                float scale = Bf16(scales[r]);
+                ReadOnlySpan<sbyte> levels = published.AsReadOnlySpan<sbyte>().Slice(r * columns, columns);
+                for (int c = 0; c < columns; c++)
+                {
+                    int level = (int)Math.Clamp(MathF.Round(Bf16(Bf16(values[c]) / scale), MidpointRounding.ToEven), -127, 127);
+                    mismatched += level == levels[c] ? 0 : 1;
+                    compared++;
+                }
+            }
+            output.WriteLine($"{key}: {mismatched} of {compared} levels differ from round(bf16(bf16(v) / bf16(s)))");
+            Assert.True(mismatched <= compared / 10_000, $"{key}: {mismatched} of {compared} levels differ.");
         }
     }
 

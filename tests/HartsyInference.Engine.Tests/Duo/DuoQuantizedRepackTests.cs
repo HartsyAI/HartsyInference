@@ -93,7 +93,22 @@ public sealed class DuoQuantizedRepackTests(ITestOutputHelper output) : IDisposa
             "\"quant\": \"int8_tensorwise\", \"tool\": \"DuoRepack quantize\"", StringComparison.Ordinal));
 
         InvalidDataException error = Assert.Throws<InvalidDataException>(() => Build());
-        Assert.Contains("without an int8 row scale", error.Message, StringComparison.Ordinal);
+        Assert.Contains("int8_tensorwise row scale", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>An int8 repack whose manifest is edited to claim a BF16 merge passes the folder checks and is refused when its int8 weights load.</summary>
+    [Fact]
+    public void AManifestThatClaimsABf16MergeOverInt8ShardsIsRefusedAtLoad()
+    {
+        _release.WriteMerged(dropAdaln: true);
+        _release.WriteTables(new DuoRecipe().StageTimes);
+        Quantize();
+        string manifestPath = Path.Combine(_release.Merged, DuoRepackManifest.FileName);
+        File.WriteAllText(manifestPath, File.ReadAllText(manifestPath).Replace("DuoRepack quantize", "DuoRepack merge", StringComparison.Ordinal));
+        Assert.False(DuoAssets.Resolve(_release.Release, null).Quantized);
+
+        InvalidDataException error = Assert.Throws<InvalidDataException>(() => Build());
+        Assert.Contains("does not name 'DuoRepack quantize'", error.Message, StringComparison.Ordinal);
     }
 
     /// <summary>Moves the BF16 merge out of the release and writes its int8 repack to <c>realization/merged</c>, as <c>DuoRepack quantize</c> does.</summary>

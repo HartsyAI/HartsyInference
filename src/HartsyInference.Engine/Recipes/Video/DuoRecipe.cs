@@ -173,7 +173,12 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             }
             if (assets.Quantized)
             {
-                PrepareQuantized(context, weights, loaders);
+                PrepareQuantized(context, weights, config.NumLayers, loaders);
+            }
+            else if (weights.FirstOrDefault(w => w.Value.DType == DType.I8).Key is { } packed)
+            {
+                throw new InvalidDataException(
+                    $"'{packed}' is int8, but the folder's manifest does not name 'DuoRepack quantize'; it was changed after the repack.");
             }
             transformer.LoadWeights(weights);
 
@@ -268,8 +273,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
     /// <summary>Checks that every block linear of a quantized repack loaded as int8 with its scale folded on, then widens on the host what the
     /// backend cannot hold packed (CUDA keeps the int8 rows; a backend without an int8 path gets BF16). The widened copies join
     /// <paramref name="loaders"/>.</summary>
-    /// <exception cref="InvalidDataException">A block linear is not an int8 weight with a row scale.</exception>
-    private static void PrepareQuantized(RecipeContext context, Dictionary<string, Tensor> weights, List<IDisposable> loaders)
+    /// <exception cref="InvalidDataException">A block linear is not an <c>int8_tensorwise</c> weight with a row scale, or the repack does not hold
+    /// the four linears of every block.</exception>
+    private static void PrepareQuantized(RecipeContext context, Dictionary<string, Tensor> weights, int layers, List<IDisposable> loaders)
     {
         int int8 = 0;
         foreach ((string key, Tensor weight) in weights)
@@ -278,12 +284,18 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             {
                 continue;
             }
-            if (weight.DType != DType.I8 || weight.QuantInfo?.RowScale is null)
+            if (weight.DType != DType.I8 || weight.QuantInfo is not { Format: DuoQuantizer.QuantFormat, RowScale: not null })
             {
                 throw new InvalidDataException(
-                    $"'{key}' of the quantized repack loaded as {weight.DType} without an int8 row scale; the folder is not a DuoRepack quantize output.");
+                    $"'{key}' of the quantized repack loaded as {weight.DType} without an {DuoQuantizer.QuantFormat} row scale; the folder is not a "
+                    + "DuoRepack quantize output.");
             }
             int8++;
+        }
+        int expected = DuoQuantizer.BlockLinears.Count * layers;
+        if (int8 != expected)
+        {
+            throw new InvalidDataException($"The quantized repack holds {int8} int8 block linears; {layers} blocks need {expected}.");
         }
         // BF16, the backbone's own dtype, rather than the policy's F16 default, so a widened weight adds no rounding beyond the int8 step.
         QuantizedWeightPolicy.PreparedWeights prepared = QuantizedWeightPolicy.PrepareForBackend(weights, context.Backend, DType.BF16);
