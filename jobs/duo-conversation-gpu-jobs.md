@@ -5,8 +5,8 @@ downloads, no installs, no Python. Everything is written under `/mnt/model-stora
 a worktree inside the box's existing checkout (`$REPO`), as the earlier Duo jobs did. Nothing goes on `/` outside that worktree, and nothing is
 deleted.
 
-**Code.** Build the CLI PR (#1628, branch `feat/duo-conversation-cli`, stacked on #1625) at head
-`01524d541b96dc387d2b5fd0b82d9e36d79b765d`, or at a later head only if the manager names one. Record `git rev-parse HEAD` in every report.
+**Code.** Build the API PR (branch `feat/duo-conversation-api`, stacked on #1628 and #1625, so it holds the CLI too) at head
+`27f0cb0e8c2d129ac2d438eeae346addb21aa6c0`, or at a later head only if the manager names one. Record `git rev-parse HEAD` in every report.
 
 **What it measures.** The jobs run a scripted conversation through `hartsy duo`:
 
@@ -21,7 +21,10 @@ These are the numbers that answer "how far from real time".
 **This is not parity.** Upstream's Intent sees the user's camera; here it sees a grey still. The recognizer is Whisper, not Qwen3-ASR. The Intent
 is Q6_K. Report every number as a measurement of this setup only.
 
-**Steps.** The jobs run **2 steps** per block; the release default is 50. The causal grid at shift 1 takes 1, 2, 5, 25 or 50. Two steps keeps the
+**Variants.** J1 to J3 are the causal 1.2 release with the Intent at Q6_K. J4 is the distilled release (`duo-v1-distill`, its own 4 steps at
+shift 5). J5 is the causal release with the Intent at Q4_K, which leaves the 4090 more room. Both variants run the J2 script at 320x384.
+
+**Steps.** The causal jobs run **2 steps** per block; the release default is 50. The causal grid at shift 1 takes 1, 2, 5, 25 or 50. Two steps keeps the
 time bounded on a host that cannot keep the merged DiT in its page cache (next paragraph). Say "2-step output" in the report.
 
 **Host memory is the bottleneck on this box (computed, not measured).** The Intent at Q6_K holds about 20 GiB of host anonymous memory
@@ -86,7 +89,7 @@ The conversation reads one folder that holds `realization/`, `codec/`, `intent/`
 `realization/` is a real directory whose entries link to the 1.2 folder. That way the merged repack and the AdaLN tables can sit in it.
 
 ```
-cd $REPO && git fetch origin feat/duo-conversation-cli && git worktree add $WT 01524d541b96dc387d2b5fd0b82d9e36d79b765d && cd $WT && git rev-parse HEAD | tee $W/logs/j0-sha.log
+cd $REPO && git fetch origin feat/duo-conversation-api && git worktree add $WT 27f0cb0e8c2d129ac2d438eeae346addb21aa6c0 && cd $WT && git rev-parse HEAD | tee $W/logs/j0-sha.log
 timeout 1500 dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -c Release -f net10.0 > $W/logs/j0-build.log 2>&1; echo "cli exit $?" >> $W/logs/j0-build.log
 timeout 600 dotnet build tools/DuoRepack/DuoRepack.csproj -c Release -f net10.0 >> $W/logs/j0-build.log 2>&1; echo "repack exit $?" >> $W/logs/j0-build.log; tail -4 $W/logs/j0-build.log
 ls -la $R12 $R12/realization $B/intent $B/intent_adapter $B/codec > $W/logs/j0-ls.log 2>&1; cat $W/logs/j0-ls.log
@@ -95,6 +98,7 @@ for t in "-d $R12/realization/backbone" "-d $R12/realization/dcp" "-d $B/codec/v
   test $t && echo "ok $t" || echo "MISSING $t"; done; ls $B/intent/model-000*-of-00014.safetensors | wc -l
 which ffmpeg && ffmpeg -version | head -1
 find /mnt/model-storage/scratch -maxdepth 4 -type d \( -name 'merged*' -o -name 'adaln_tables*' \) 2>/dev/null
+find /mnt/model-storage -maxdepth 5 -path '*realization/complete.json' 2>/dev/null | while read f; do echo "$f: $(head -c 200 $f | tr -d '\n')"; done
 ```
 
 Stop and report if any line says `MISSING`, if the shard count is not 14, or if `which ffmpeg` prints nothing. Download and install nothing.
@@ -131,7 +135,11 @@ The script's turns line up on the 0.708 s chunk clock as follows:
 - The second turn starts at 9 s (chunk 12). It has 9 words at 0.4 s each, so it covers chunks 12 to 17, and the reply starts at chunk 18.
 - The third turn starts at 15 s (chunk 21). It interrupts that reply if the assistant is still speaking at chunk 21.
 
-Report: the SHA, the build tails, `j0-ls.log`, the `ok`/`MISSING` lines, the shard count, the ffmpeg version and the `find` output.
+The second `find` lists every release folder with its `complete.json`; the distilled one says `"stage": "dmd"`. Set
+`RD=<that release folder>` (the folder holding `realization/`) for J0c and J4.
+
+Report: the SHA, the build tails, `j0-ls.log`, the `ok`/`MISSING` lines, the shard count, the ffmpeg version, both `find` outputs and the `RD` you
+chose.
 
 ## J0b Merged repack and AdaLN tables of the 1.2 release (CPU; budget 90 min; about 41 GB of disk)
 
@@ -221,7 +229,51 @@ Run the J1 smoke command with these changes:
 Run the J2 command with `--width 448 --height 640`, `-o $W/out/j3-448x640`, logs named `j3*`, and `timeout 9900`. A memory-plan refusal here is
 also a result: report it, then rerun once with `--window-frames 34`.
 
-## Report (each of J1 to J3)
+## J0c Release folder of the distilled release (no GPU; budget 40 min; about 41 GB of disk unless JOB B1b's merge is found)
+
+The same layout as `$W/rel`, with the distilled release's realization. Its LoRA keys are `models.generator.`; the recipe takes them as the
+distilled family.
+
+```
+mkdir -p $W/rel-distill/realization && ln -sfn $B/intent $W/rel-distill/intent && ln -sfn $B/intent_adapter $W/rel-distill/intent_adapter \
+ && ln -sfn $B/codec $W/rel-distill/codec \
+ && for f in $RD/realization/*; do case "$(basename $f)" in merged|adaln_tables) ;; *) ln -sfn $f $W/rel-distill/realization/$(basename $f);; esac; done \
+ && ls -la $W/rel-distill $W/rel-distill/realization
+```
+
+**If J0's `find` showed the distilled merged repack and its distill tables from JOB B1b** (merged manifest `lora_sha256` starting `27b0188a`; tables
+from `--stage distill`), link them into `$W/rel-distill/realization` as in J0b and write nothing. **Otherwise** run J0b's two commands with
+`$RD/realization/backbone`, `$RD/realization/dcp`, `--out $W/rel-distill/realization/merged` and `--out $W/rel-distill/realization/adaln_tables`,
+and `--stage distill` for the tables. JOB B1b measured 394.2 s and 3.72 GiB for the distilled merge, and JOB B1 12.9 s and 24.4 GiB for its tables.
+
+## J4 Distilled release, the 3-turn conversation at 320x384 (budget 1 h 30 min)
+
+Run the J2 command with these changes:
+
+- `-m duo-v1-distill --model-path $W/rel-distill`;
+- `--steps 4` (the release's own; shift 5 comes from the release);
+- `-o $W/out/j4-distill-320x384`, logs named `j4*`, and `timeout 5400`.
+
+JOB B1c measured a distilled denoise step at about 11 s with the shards cached. The causal and distilled merged shards together exceed the host
+cache, so this job starts cold after J2 or J3.
+
+## J5 Intent at Q4_K, causal, the 3-turn conversation at 320x384 (budget 2 h 15 min)
+
+Run the J2 command with these changes:
+
+- `--intent-quant q4_k --intent-quant-cache $W/cache/intent-q4_k.gguf`, or the B8 jobs' `/mnt/model-storage/scratch/duo-intent/cache/intent-q4_k.gguf`
+  if it exists. The first run writes 16.3 GiB.
+- `--intent-split 36,28`. That puts 28 layers (about 7.3 GiB), the BF16 head (1.45 GiB) and their KV share (about 0.45 GiB) on the 3060, about
+  9.2 GiB against about 9.5 GiB of room. That is computed from `DUO_V1_WEIGHTS.md` (Intent fit), not measured. It leaves the 4090 about 9 GiB of
+  Intent instead of about 19.
+- `-o $W/out/j5-q4k-320x384`, logs named `j5*`, and `timeout 8100`.
+
+If the 3060 stage logs `uploaded per use`, rerun once with `--intent-split 38,26`.
+
+Q4_K can flip close `<speak>`/`<wait>` calls (the Haru lesson in the plan). Report its decisions beside J2's chunk by chunk, but do not treat a
+difference as a verdict.
+
+## Report (each of J1 to J5)
 
 - **Run:** the head SHA, the exact command line, the exit code, and the wall time and max RSS from `time -v`.
 - **Opening and placement:**
