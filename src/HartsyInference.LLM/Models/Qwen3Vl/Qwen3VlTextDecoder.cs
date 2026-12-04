@@ -207,7 +207,8 @@ public sealed class Qwen3VlTextDecoder : IDisposable
             }
 
             bool device = stages.Count > 0 && stages[0] is not CpuBackend;
-            IBackend? storeBackend = stages.Count > 0 ? stages[0] : null;
+            // A 16-bit weight must suit every stage: one stage without BF16 makes the 16-bit weights F16 for all.
+            IBackend? storeBackend = stages.FirstOrDefault(b => !b.Capabilities.SupportsBF16) ?? (stages.Count > 0 ? stages[0] : null);
             string embedKey = $"{prefix}.embed_tokens.weight";
             Dictionary<string, Tensor> w = new(StringComparer.Ordinal);
             foreach (KeyValuePair<string, Tensor> kv in weights)

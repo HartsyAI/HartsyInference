@@ -19,7 +19,8 @@ namespace HartsyInference.Engine.Tests.Duo;
 /// (decoder projections: <c>q8_0</c>, <c>q6_k</c>, <c>q5_k</c>, <c>q4_k</c>, <c>native</c>), <c>DUO_INTENT_HEAD</c> (<c>native</c> or a block type),
 /// <c>DUO_INTENT_CACHE</c> (the converted-weight cache file; required with a block type), <c>DUO_INTENT_SPLIT</c> (layers per device, e.g.
 /// <c>44,20</c>; default by free memory), <c>DUO_INTENT_CHUNKS</c> (default 10), <c>DUO_INTENT_MAX_TOKENS</c> (the session's KV limit, default 8192),
-/// <c>DUO_INTENT_OUT</c> (a folder for the decisions TSV).</summary>
+/// <c>DUO_INTENT_OUT</c> (a folder for the decisions TSV), <c>DUO_INTENT_CACHE_CASTS</c> (<c>1</c> keeps cached 16-bit casts of packed weights;
+/// default off).</summary>
 /// <remarks>The chat is synthetic (a fixed description, an aligned English utterance over the first chunks, frames of a moving square), so the
 /// decisions show the model runs and how a quant moves them; they are not parity with upstream, and BF16 cannot run on this hardware to compare.</remarks>
 [Trait("Category", "GpuIntegration")]
@@ -172,7 +173,8 @@ public sealed class DuoIntentFitRealWeightsTests(ITestOutputHelper output)
             {
                 IBackend backend = BackendFactory.Create(device.Trim());
                 // Every weight is preloaded where it fits; a cached 16-bit copy of a packed weight would spend the headroom the KV cache needs.
-                if (quant is not null && backend is not CpuBackend) backend.CacheWeightCasts = false;
+                // DUO_INTENT_CACHE_CASTS=1 keeps the casts (faster prefill while VRAM is spare), for an A/B without a new build.
+                if (quant is not null && backend is not CpuBackend) backend.CacheWeightCasts = Environment.GetEnvironmentVariable("DUO_INTENT_CACHE_CASTS") == "1";
                 backends.Add(backend);
             }
             string label = $"{(quant?.Name ?? "native").ToLowerInvariant()}-head-{(head?.Name ?? "native").ToLowerInvariant()}-{string.Join('+', devices)}"

@@ -216,7 +216,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Assert.True(owned - fused < 64 * 1024, "more than the norms is held as F32");
     }
 
-    /// <summary>The packed route on CUDA: the wide model at Q8_0 and Q4_K (projections and head packed on the device, the rank-3 LoRA on q, k, v, o and
+    /// <summary>The packed route on CUDA, with weight casts cached and not (the released-weight jobs turn them off): the wide model at Q8_0 and Q4_K (projections and head packed on the device, the rank-3 LoRA on q, k, v, o and
     /// the head carried as adjuncts, vocabulary cut and replaced rows) against the CPU load of the same cache (widened to F32), then the same load
     /// split over two backends on device 0 against one. Prefill logits, captured rows and a decode step (the fused quantized head GEMV) are reported;
     /// the 1e-2 bound is a sanity bound for F16 dequant plus TF32 on a random tiny model, set before any GPU run (the run records the figures).</summary>
@@ -226,13 +226,15 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     {
         (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 37);
         int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
-        foreach (DType type in new[] { DType.Q8_0, DType.Q4_K })
+        foreach ((DType type, bool cacheCasts) in new[] { (DType.Q8_0, true), (DType.Q8_0, false), (DType.Q4_K, true), (DType.Q4_K, false) })
         {
             Qwen3VlTextLoadOptions load = new() { ProjectionPrecision = type, HeadPrecision = type, QuantCachePath = Path.Combine(_root, $"cuda-{type.Name}.gguf") };
             using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.Open(dir, config, _backend, RandomAdapter(config, 41), load);
             (float[] wantLogits, float[] wantRows, float[] wantDecode) = Run(cpu, prompt, []);
 
+            // Casts off is what the released-weight jobs run: every prefill GEMM dequantizes the packed weight transiently.
             using IBackend cuda = GpuDevices.OpenCuda();
+            cuda.CacheWeightCasts = cacheCasts;
             (float[] Logits, float[] Rows, float[] Decode) single;
             using (Qwen3VlTextDecoder device = Qwen3VlTextDecoder.Open(dir, config, cuda, RandomAdapter(config, 41), load))
             {
@@ -240,18 +242,19 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
                 device.PreloadWeights(cuda);
                 single = Run(device, prompt, [], cuda);
             }
-            Measure($"CUDA {type.Name}+adapter prefill logits vs CPU", wantLogits, single.Logits, 1e-2, requireDifference: false);
-            Measure($"CUDA {type.Name}+adapter layer-2 rows vs CPU", wantRows, single.Rows, 1e-2, requireDifference: false);
-            Measure($"CUDA {type.Name}+adapter decode logits vs CPU", wantDecode, single.Decode, 1e-2, requireDifference: false);
+            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter prefill logits vs CPU", wantLogits, single.Logits, 1e-2, requireDifference: false);
+            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter layer-2 rows vs CPU", wantRows, single.Rows, 1e-2, requireDifference: false);
+            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter decode logits vs CPU", wantDecode, single.Decode, 1e-2, requireDifference: false);
 
             using IBackend cuda2 = GpuDevices.OpenCuda();
+            cuda2.CacheWeightCasts = cacheCasts;
             Qwen3VlTextLoadOptions split = load with { Placement = new LlmPlacement([new LlmStage(cuda, 0, 2), new LlmStage(cuda2, 2, config.Text.NumLayers)]) };
             using Qwen3VlTextDecoder staged = Qwen3VlTextDecoder.Open(dir, config, cuda, RandomAdapter(config, 41), split);
             staged.PreloadWeights(cuda);
             (float[] logits, float[] rows, float[] decode) = Run(staged, prompt, [], cuda);
-            Measure($"CUDA {type.Name}+adapter two stages vs one, prefill logits", single.Logits, logits, 1e-5, requireDifference: false);
-            Measure($"CUDA {type.Name}+adapter two stages vs one, rows", single.Rows, rows, 1e-5, requireDifference: false);
-            Measure($"CUDA {type.Name}+adapter two stages vs one, decode logits", single.Decode, decode, 1e-5, requireDifference: false);
+            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, prefill logits", single.Logits, logits, 1e-5, requireDifference: false);
+            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, rows", single.Rows, rows, 1e-5, requireDifference: false);
+            Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, decode logits", single.Decode, decode, 1e-5, requireDifference: false);
         }
     }
 
