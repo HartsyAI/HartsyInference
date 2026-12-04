@@ -52,7 +52,15 @@ public sealed partial class Qwen4Model : IDisposable
         ArgumentNullException.ThrowIfNull(backend);
         if (backend is not CpuBackend)
             throw new NotSupportedException($"Qwen4Model runs on the CPU backend only; {backend.GetType().Name} has no Qwen4 path yet.");
-        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
+        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust));
+    }
+
+    /// <summary>Builds the trunk from already-read weights (the safetensors reader or <see cref="Qwen4GgufWeights"/>), taking ownership of them.</summary>
+    internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        if (backend is not CpuBackend)
+            throw new NotSupportedException($"Qwen4Model runs on the CPU backend only; {backend.GetType().Name} has no Qwen4 path yet.");
         Qwen4Model model = new(backend, loaded);
         try
         {

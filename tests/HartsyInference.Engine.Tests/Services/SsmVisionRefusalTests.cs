@@ -67,6 +67,27 @@ public sealed class SsmVisionRefusalTests : IDisposable
         Assert.Contains(_warnings, w => w.Contains("is not a Qwen3-VL projector") && w.Contains("stays text-only"));
     }
 
+    /// <summary>A qwen4exp GGUF pairs with its Qwen3-VL merger mmproj: the sidecar is found and its projector is not refused. Its tower is not
+    /// loaded here (the fixture has no weights), so a bad tower may still degrade to text-only with its own warning.</summary>
+    [Fact]
+    public void Qwen4ExpWithQwen3VlMergerProjector_IsNotRefusedAsAProjector()
+    {
+        string text = Path.Combine(_root, "qwen4-35b-a3b-q4_k_m.gguf");
+        string mmproj = Path.Combine(_root, "mmproj-qwen4-35b-a3b-q8_0.gguf");
+        WriteGguf(text, w => w.SetMetadata("general.architecture", "qwen4exp"));
+        WriteGguf(mmproj, w =>
+        {
+            w.SetMetadata("general.architecture", "clip");
+            w.SetMetadata("clip.projector_type", "qwen3vl_merger");
+        });
+        Assert.Equal(mmproj, TextService.FindMmproj(text));
+
+        TextDeviceSlot slot = new();
+        TextService.LoadVisionInto(slot, text, ssmBackbone: true);
+
+        Assert.DoesNotContain(_warnings, w => w.Contains("is not a Qwen3-VL projector"));
+    }
+
     [Fact]
     public void NonSsmBackboneWithTheSameProjector_IsNotRefusedAsAQwen3VlMismatch()
     {
