@@ -69,39 +69,16 @@ public sealed class MingImagePipeline
         return _vae.DecodeWithinBudget(_backend, finalLatent);
     }
 
-    /// <summary>Encodes one prompt through <paramref name="encoder"/> (PR 2's <see cref="INamedConditioningEncoder"/>), then
-    /// generates. The directvlm stream is cut to the prompt's own length <c>L</c> (its <c>Lengths</c> entry), so the DiT's caption
-    /// padding sees <c>256 + L</c> rows and pads and masks the rest. Batching is not supported yet: one prompt per call.</summary>
-    /// <returns>The decoded image <c>[1, 4, H, W]</c>. The caller disposes it. The encoder's tensors are not disposed here.</returns>
-    public Tensor GenerateFromPrompt(INamedConditioningEncoder encoder, string prompt, int width, int height, int steps,
-        float cfgScale, int seed)
-    {
-        using Tensor finalLatent = DenoisePrompt(encoder, prompt, width, height, steps, cfgScale, seed);
-        return _vae.DecodeWithinBudget(_backend, finalLatent);
-    }
-
-    /// <summary>Pixel bytes of a decoded Ming-Image tensor <c>[1, 4, H, W]</c>: RGB from channels 0–2 and alpha from channel 3,
-    /// both through the shared <see cref="ImagePostProcessor"/> mapping (<c>(x + 1) / 2</c> clamped to [0, 1], rounded to 8 bits). The
-    /// same mapping diffusers' <c>VaeImageProcessor.denormalize</c> applies (see <see cref="MingImageVaeOutput"/>). Alpha is returned
-    /// even when opaque; the recipe decides whether an opaque alpha becomes <c>ImageResult.Alpha = null</c>.</summary>
-    public static (byte[] Rgb, byte[] Alpha) ToPixelBytes(Tensor decoded)
-    {
-        ArgumentNullException.ThrowIfNull(decoded);
-        if (decoded.Shape.Rank != 4 || decoded.Shape[0] != 1 || decoded.Shape[1] != MingImageVaeOutput.Channels)
-            throw new ArgumentException($"Expected a decoded Ming-Image tensor [1, {MingImageVaeOutput.Channels}, H, W]; got {decoded.Shape}.", nameof(decoded));
-        byte[] rgb = ImagePostProcessor.TensorToRgbBytes(decoded);
-        byte[] alpha = ImagePostProcessor.TensorToChannelBytes(decoded, MingImageVaeOutput.AlphaChannel)
-            ?? throw new InvalidOperationException("The decoded tensor has no alpha channel.");
-        return (rgb, alpha);
-    }
-
-    /// <summary>The encode-and-denoise half of <see cref="GenerateFromPrompt"/>: the final latent. The caller disposes it.</summary>
-    internal Tensor DenoisePrompt(INamedConditioningEncoder encoder, string prompt, int width, int height, int steps,
-        float cfgScale, int seed)
+    /// <summary>Encodes one prompt through <paramref name="encoder"/> (PR 2's <see cref="INamedConditioningEncoder"/>) and
+    /// returns owned copies of its two streams: the connector <c>[1, 256, 2560]</c> and the directvlm cut to the prompt's own
+    /// length <c>L</c> (its <c>Lengths</c> entry), so the DiT's caption padding sees <c>256 + L</c> rows. The encoder's own tensors
+    /// are not disposed. Batches are not supported yet: one prompt per call.</summary>
+    public static (Tensor Connector, Tensor Directvlm) EncodePrompt(INamedConditioningEncoder encoder, IBackend backend, string prompt)
     {
         ArgumentNullException.ThrowIfNull(encoder);
+        ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(prompt);
-        NamedConditioning encoded = encoder.Encode(_backend, [prompt]);
+        NamedConditioning encoded = encoder.Encode(backend, [prompt]);
         if (!encoded.Streams.TryGetValue(ConnectorStream, out Tensor? connector)
             || !encoded.Streams.TryGetValue(DirectvlmStream, out Tensor? directvlm))
         {
@@ -125,22 +102,62 @@ public sealed class MingImagePipeline
         {
             throw new InvalidOperationException($"The {DirectvlmStream} length {promptRows} is outside the stream's {directvlm.Shape[1]} rows.");
         }
+        return (CopyRows(connector, (int)connector.Shape[1]), CopyRows(directvlm, promptRows));
+    }
 
-        using Tensor ownPrompt = PrefixRows(directvlm, promptRows);
-        return DenoiseEmbeddings(connector, ownPrompt, width, height, steps, cfgScale, seed);
+    /// <summary>Encodes one prompt, then generates. See <see cref="EncodePrompt"/>. Returns the decoded image; the caller disposes it.</summary>
+    public Tensor GenerateFromPrompt(INamedConditioningEncoder encoder, string prompt, int width, int height, int steps,
+        float cfgScale, int seed)
+    {
+        using Tensor finalLatent = DenoisePrompt(encoder, prompt, width, height, steps, cfgScale, seed);
+        return _vae.DecodeWithinBudget(_backend, finalLatent);
+    }
+
+    /// <summary>The encode-and-denoise half of <see cref="GenerateFromPrompt"/>: the final latent. The caller disposes it.</summary>
+    internal Tensor DenoisePrompt(INamedConditioningEncoder encoder, string prompt, int width, int height, int steps,
+        float cfgScale, int seed)
+    {
+        (Tensor connector, Tensor directvlm) = EncodePrompt(encoder, _backend, prompt);
+        try
+        {
+            return DenoiseEmbeddings(connector, directvlm, width, height, steps, cfgScale, seed);
+        }
+        finally
+        {
+            connector.Dispose();
+            directvlm.Dispose();
+        }
     }
 
     private const string ConnectorStream = "connector";
     private const string DirectvlmStream = "directvlm";
 
 
-    /// <summary>A copy of the first <paramref name="rows"/> rows of a batch-one F32 stream <c>[1, rows, width]</c>.</summary>
-    private static Tensor PrefixRows(Tensor stream, int rows)
+    /// <summary>An owned copy of the first <paramref name="rows"/> rows of a batch-one F32 stream <c>[1, rows, width]</c>.</summary>
+    private static Tensor CopyRows(Tensor stream, int rows)
     {
         int width = (int)stream.Shape[2];
         Tensor copy = new(new TensorShape(1, rows, width), DType.F32);
         stream.AsSpan<float>()[..(rows * width)].CopyTo(copy.AsSpan<float>());
         return copy;
+    }
+
+    /// <summary>Decodes a final latent to the RGBA tensor <c>[1, 4, H, W]</c> through the 4-channel VAE. The caller disposes it.</summary>
+    public Tensor DecodeLatent(Tensor latent) => _vae.DecodeWithinBudget(_backend, latent);
+
+    /// <summary>Pixel bytes of a decoded Ming-Image tensor <c>[1, 4, H, W]</c>: RGB from channels 0–2 and alpha from channel 3,
+    /// both through the shared <see cref="ImagePostProcessor"/> mapping (<c>(x + 1) / 2</c> clamped to [0, 1], rounded to 8 bits). The
+    /// same mapping diffusers' <c>VaeImageProcessor.denormalize</c> applies (see <see cref="MingImageVaeOutput"/>). Alpha is returned
+    /// even when opaque; the recipe decides whether an opaque alpha becomes <c>ImageResult.Alpha = null</c>.</summary>
+    public static (byte[] Rgb, byte[] Alpha) ToPixelBytes(Tensor decoded)
+    {
+        ArgumentNullException.ThrowIfNull(decoded);
+        if (decoded.Shape.Rank != 4 || decoded.Shape[0] != 1 || decoded.Shape[1] != MingImageVaeOutput.Channels)
+            throw new ArgumentException($"Expected a decoded Ming-Image tensor [1, {MingImageVaeOutput.Channels}, H, W]; got {decoded.Shape}.", nameof(decoded));
+        byte[] rgb = ImagePostProcessor.TensorToRgbBytes(decoded);
+        byte[] alpha = ImagePostProcessor.TensorToChannelBytes(decoded, MingImageVaeOutput.AlphaChannel)
+            ?? throw new InvalidOperationException("The decoded tensor has no alpha channel.");
+        return (rgb, alpha);
     }
 
     /// <summary>The denoise half of <see cref="GenerateFromEmbeddings"/>: the final latent <c>[1, C, H/8, W/8]</c>. The caller
