@@ -7,7 +7,7 @@ namespace HartsyInference.LLM.Tests.Bailing;
 /// <summary>The BailingMoeV2 mapper's expert stacks: each stacked <c>gate_up_proj</c> and <c>down_proj</c> split into its experts, and each split view
 /// carrying its own rows of the stack's int8 tensorwise scale. Checked against the stack's values read directly, not through the split.</summary>
 [Trait("Category", "Quant")]
-public sealed class BailingMoeV2ExpertTests
+public sealed class BailingMoeV2ExpertTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private const int Experts = 3, Inter = 4, Hidden = 8, Layers = 1;
 
@@ -211,5 +211,20 @@ public sealed class BailingMoeV2ExpertTests
         float[] imageBias = mapped["model.layers.0.mlp.image_gate.e_score_correction_bias"].AsReadOnlySpan<float>().ToArray();
         Assert.True(gate.Zip(image).Any(p => p.First != p.Second), "the image router's matrix equals the gate's");
         Assert.True(gateBias.Zip(imageBias).Any(p => p.First != p.Second), "the image router's bias equals the gate's");
+    }
+
+    [Theory]
+    [InlineData("thinker.layers.0.mlp.gate_proj.weight_scale", "fp8 weight scale")]
+    [InlineData("thinker.layers.0.mlp.gate_proj.input_scale", "input scale")]
+    [InlineData("thinker.layers.0.mlp.gate_proj.weight_correction", "weight correction without a W4A8 layer")]
+    public void UnconsumedQuantCompanionsAreRefusedByName(string companion, string why)
+    {
+        // Each companion here sits on a plain F32 layer, so nothing folds it (DequantW4A8 needs a W4A8 descriptor; the int8 pass needs an I8 weight).
+        Dictionary<string, Tensor> source = Checkpoint();
+        source[companion] = F32([1], _ => 1f);
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => MapCheckpoint(source, []));
+        string engineName = "model." + companion["thinker.".Length..];   // the name the mapper reports it under
+        Assert.Contains(engineName, ex.Message);
+        output.WriteLine($"refused {why}: {companion}");
     }
 }
