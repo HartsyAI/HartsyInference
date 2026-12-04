@@ -316,6 +316,25 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.Equal(before, device.ResidentBytes);
     }
 
+    /// <summary>The decoders' weights are on the device only while they decode (#1620's placement through the conversation's decode scope): block 0's
+    /// round decodes nothing and places nothing, block 1's places each decoder for its call, and neither is held after the pull.</summary>
+    [Fact]
+    public void CodecWeights_ArePlacedOnlyAroundDecodes()
+    {
+        DuoTrackingDevice device = new(_cpu);
+        using Tensor videoWeight = new(new TensorShape(1024L), DType.F32);
+        using Tensor audioWeight = new(new TensorShape(256L), DType.F32);
+        using Harness h = Open(_ => DuoConversationFakes.Listen(), device: device, codecWeights: (videoWeight, audioWeight));
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        Assert.NotNull(h.Session.Next());
+        Assert.DoesNotContain(videoWeight, device.EverPlaced);
+        Assert.DoesNotContain(audioWeight, device.EverPlaced);
+        Assert.NotNull(h.Session.Next());
+        Assert.Contains(videoWeight, device.EverPlaced);
+        Assert.Contains(audioWeight, device.EverPlaced);
+        Assert.False(device.Holds(videoWeight) || device.Holds(audioWeight));
+    }
+
     private static List<DuoConversationChunk> Drain(DuoConversationSession session)
     {
         List<DuoConversationChunk> chunks = [];
@@ -325,11 +344,15 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
 
     /// <param name="keep">Takes the pipeline instead of the session owning it, as the engine's cache keeps it past a conversation.</param>
     private Harness Open(Func<int, int[]> script, IDuoUserSpeechTranscriber? asr = null, DuoTrackingDevice? device = null,
-        Action<DuoRecipePipeline>? keep = null, bool distilled = false, int windowFrames = 51)
+        Action<DuoRecipePipeline>? keep = null, bool distilled = false, int windowFrames = 51, (Tensor Video, Tensor Audio)? codecWeights = null)
     {
         IBackend backend = device?.Backend ?? _cpu;
         Failure failure = new();
         DuoCodecs codecs = DuoReleaseFixture.Codecs(DuoReleaseFixture.ReferenceEncoder());
+        if (codecWeights is { } weights)
+        {
+            codecs = codecs with { VideoWeights = () => [weights.Video], AudioWeights = () => [weights.Audio] };
+        }
         DuoRecipePipeline pipeline = new DuoRecipe(distilled).Build(
             new RecipeContext { CheckpointPath = (distilled ? _distilled : _release).Release, Backend = backend },
             (_, _) => codecs with { Video = b => new DuoVideoStreamDecoder(b, window => failure.Fail ? throw new InvalidOperationException("injected decode failure") : Decoded(window)) });
