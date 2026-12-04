@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.463
+
+- RMBG 3.0 background removal draws its matte noise the way torch does on your card (`hartsy vision --seed N`), and on identical noise it agrees with the diffusers reference (Pearson 0.998).
+
 ## alpha.462
 
 - Depth Pro 2 metric depth: F16 fused attention and an exact-F32 cuDNN convolution route make a warm S or B image about as fast as the official Python on a 12 GB RTX 3060 (S 103 ms, B 202 ms); SwarmUI gets a one-image depth route.
