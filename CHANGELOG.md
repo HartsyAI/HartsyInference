@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.464
 
-- LongCat-Video-Avatar 1.6 is about 4 times faster at 832x480 (F16 attention by default on CUDA, host copies of streamed blocks) and makes 133- and 241-frame talking clips in a chain on a 24 GB card; SwarmUI gets clip-length and vocal-separation options.
+- LongCat-Video-Avatar 1.6 is up to 4 times faster at 832x480 (F16 attention by default on CUDA, host copies of streamed blocks) and makes 133- and 241-frame talking clips in a chain on a 24 GB card; SwarmUI gets clip-length and vocal-separation options.
 
 ## alpha.463
 
