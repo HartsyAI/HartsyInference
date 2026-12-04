@@ -74,8 +74,9 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
         return tensors;
     }
 
-    /// <summary>Stores one weight. Int8 quantises each row of its last dimension: <c>q = round(w / s)</c> with <c>s = max|w_row| / 127</c>, and adds the
-    /// row scales (<c>.weight_scale</c>, F32, one per row) and the descriptor <c>.comfy_quant</c> that marks the format.</summary>
+    /// <summary>Stores one weight. Int8 quantises it through <see cref="Int8ConvRotCodec.QuantizeFromF32"/> (unrotated, per-row scales): the stored weight
+    /// is the I8 grid with its row scales, and the descriptor <c>.comfy_quant</c> marks the format. <see cref="Storage.Dequantised"/> stores the exact
+    /// float32 product of the same grid and scales (<see cref="Int8ConvRotCodec.DequantToF32Exact"/>), the reference for the int8 forward.</summary>
     private static void AddWeight(Dictionary<string, Tensor> tensors, string name, float[] data, int[] shape, Storage storage)
     {
         if (storage == Storage.F32)
@@ -84,32 +85,27 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
             return;
         }
         int cols = shape[^1], rows = data.Length / cols;
-        float[] scale = new float[rows];
-        sbyte[] q = new sbyte[data.Length];
-        for (int r = 0; r < rows; r++)
+        using Tensor values = F32(data, [rows, cols]);
+        (Tensor weight, Tensor rowScale) = Int8ConvRotCodec.QuantizeFromF32(values, 0);
+        using (weight)
+        using (rowScale)
         {
-            float max = 0f;
-            for (int c = 0; c < cols; c++) max = MathF.Max(max, MathF.Abs(data[r * cols + c]));
-            scale[r] = max == 0f ? 1f : max / 127f;
-            for (int c = 0; c < cols; c++) q[r * cols + c] = (sbyte)MathF.Round(Math.Clamp(data[r * cols + c] / scale[r], -127f, 127f));
+            if (storage == Storage.Dequantised)
+            {
+                using Tensor grid = Int8ConvRotCodec.DequantToF32Exact(weight, rowScale);
+                tensors.Add(name, F32(grid.AsReadOnlySpan<float>().ToArray(), shape));
+                return;
+            }
+            Tensor stored = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.I8);
+            weight.AsReadOnlySpan<sbyte>().CopyTo(stored.AsSpan<sbyte>());
+            tensors.Add(name, stored);
+            string stem = name[..^".weight".Length];
+            tensors.Add(stem + ".weight_scale", F32(rowScale.AsReadOnlySpan<float>().ToArray(), [rows, 1]));
+            byte[] descriptor = System.Text.Encoding.UTF8.GetBytes("{\"format\":\"int8_tensorwise\"}");
+            Tensor d = new(new TensorShape(descriptor.Length), DType.U8);
+            descriptor.CopyTo(d.AsSpan<byte>());
+            tensors.Add(stem + ".comfy_quant", d);
         }
-        if (storage == Storage.Dequantised)
-        {
-            float[] grid = new float[data.Length];
-            for (int i = 0; i < grid.Length; i++) grid[i] = q[i] * scale[i / cols];
-            tensors.Add(name, F32(grid, shape));
-            return;
-        }
-        Tensor w = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.I8);
-        q.CopyTo(w.AsSpan<sbyte>());
-        tensors.Add(name, w);
-        string stemName = name[..^".weight".Length];
-        int[] scaleShape = [.. shape[..^1], 1];
-        tensors.Add(stemName + ".weight_scale", F32(scale, scaleShape));
-        byte[] descriptor = System.Text.Encoding.UTF8.GetBytes("{\"format\":\"int8_tensorwise\"}");
-        Tensor d = new(new TensorShape(descriptor.Length), DType.U8);
-        descriptor.CopyTo(d.AsSpan<byte>());
-        tensors.Add(stemName + ".comfy_quant", d);
     }
 
     private static Tensor F32(float[] data, int[] shape)
@@ -277,12 +273,11 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Int8ExpertsAndFusedQkvForwardMatchesTheDequantisedForward()
+    public void Int8ExpertsAndFusedQkvForwardMatchesTheDequantisedForwardExactly()
     {
-        // Acceptance, written before the run. The int8 model and the dequantised model hold the same grid values q·s, so the only difference is float32
-        // accumulation order in the GEMMs. Across 20 layers at width 64, on final states of magnitude about 2.5, that difference is well below 1e-4.
-        // Bound: every element of the final normed state within 1e-4 of the dequantised forward.
-        const float bound = 1e-4f;
+        // Acceptance, written before the run: the int8 model and the dequantised model hold the same float32 values (level·scale, from the same codec
+        // output), and both run the same float32 GEMM. The bound is therefore exact equality of every element of the final state. The int8 model's
+        // stacks and fused QKV must stay I8 with QuantInfo, so a silent dequantise at load would not pass this test.
         long[] ids = I64("input_ids"), positions = I64("positions");
         using SafeTensorFile file = SafeTensorFile.Open(Dir("model.safetensors"));
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Dir("config.json")));
@@ -291,17 +286,32 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
         int[] tokens = Tokens(ids, 0, 40);
         float[] pos = FixturePositions(positions, 0, 40);
 
-        List<Tensor> allocInt8 = [], allocDeq = [];
         Dictionary<string, Tensor> int8Source = ComfyTensors(file, Storage.Int8), deqSource = ComfyTensors(file, Storage.Dequantised);
-        GenericTransformer int8 = new(cfg), deq = new(cfg);
-        int8.LoadWeightsNoLmHead(BailingMoeV2CheckpointMapper.Map(int8Source, cfg, allocInt8), "model");
-        deq.LoadWeightsNoLmHead(BailingMoeV2CheckpointMapper.Map(deqSource, cfg, allocDeq), "model");
-        float[] a = FinalState(int8, cfg, queryTokens, tokens, pos);
-        float[] b = FinalState(deq, cfg, queryTokens, tokens, pos);
-        float worst = MaxDifference(b, a);
-        output.WriteLine($"int8 vs dequantised forward: largest element difference {worst:E2} (bound {bound:E0})");
-        Assert.True(worst <= bound, $"int8 forward differs from the dequantised forward by {worst:E3}");
-        foreach (Tensor t in allocInt8.Concat(allocDeq).Concat(int8Source.Values).Concat(deqSource.Values)) t.Dispose();
+        List<Tensor> allocInt8 = [], allocDeq = [];
+        try
+        {
+            Dictionary<string, Tensor> int8Weights = BailingMoeV2CheckpointMapper.Map(int8Source, cfg, allocInt8);
+            Dictionary<string, Tensor> deqWeights = BailingMoeV2CheckpointMapper.Map(deqSource, cfg, allocDeq);
+            foreach (string key in int8Weights.Keys.Where(static k => k.Contains(".mlp.experts.", StringComparison.Ordinal) || k.EndsWith("qkv_proj.weight", StringComparison.Ordinal)))
+            {
+                Assert.Equal(DType.I8, int8Weights[key].DType);
+                Assert.NotNull(int8Weights[key].QuantInfo);
+            }
+            Assert.Equal(Layers, int8Weights.Keys.Count(static k => k.EndsWith("qkv_proj.weight", StringComparison.Ordinal)));   // one fused QKV per layer
+            Assert.Equal(Layers - 1, int8Weights.Keys.Count(static k => k.EndsWith(".mlp.experts.0.gate_proj.weight", StringComparison.Ordinal)));   // one routed bank per MoE layer (layer 0 is dense)
+
+            GenericTransformer int8 = new(cfg), deq = new(cfg);
+            int8.LoadWeightsNoLmHead(int8Weights, "model");
+            deq.LoadWeightsNoLmHead(deqWeights, "model");
+            float[] a = FinalState(int8, cfg, queryTokens, tokens, pos);
+            float[] b = FinalState(deq, cfg, queryTokens, tokens, pos);
+            output.WriteLine($"int8 vs dequantised forward: largest element difference {MaxDifference(b, a):E2}");
+            Assert.True(a.AsSpan().SequenceEqual(b), $"int8 forward differs from the dequantised forward by {MaxDifference(b, a):E3}");
+        }
+        finally
+        {
+            foreach (Tensor t in allocInt8.Concat(allocDeq).Concat(int8Source.Values).Concat(deqSource.Values)) t.Dispose();
+        }
     }
 
     [Fact]

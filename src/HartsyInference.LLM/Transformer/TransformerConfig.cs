@@ -297,7 +297,7 @@ public sealed record TransformerConfig
     public bool GatedFfn { get; init; } = true;
 
     /// <summary>Bidirectional self-attention: every query row sees every key of the prefill, with no causal mask (<c>false</c>, causal, by default).
-    /// Only a single prefill from an empty cache at position 0 is defined; graph decode and batched decode refuse it, and <see cref="ForwardEmbeds"/> refuses a
+    /// Only a single prefill from an empty cache at position 0 is defined; graph decode and batched decode refuse it, and <see cref="GenericTransformer.ForwardEmbeds"/> refuses a
     /// chunked or continued call by name.</summary>
     public bool Bidirectional { get; init; }
 

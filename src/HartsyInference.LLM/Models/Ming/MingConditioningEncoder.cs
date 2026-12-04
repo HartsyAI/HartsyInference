@@ -4,38 +4,37 @@ using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.LLM.Models.Ming;
 
-/// <summary>The loaded parts of the Ming-Image text conditioning: the BailingMoeV2 text decoder with its query tokens, the bidirectional
-/// connector, the connector's <c>proj_in</c> and <c>proj_out</c>, and the directvlm projection (<c>proj_directvlm</c>: RMSNorm 6144, then Linear
-/// 6144 to 3840 with bias). The encoder owns every member and disposes them.</summary>
-/// <param name="QueryTokens">The learned query tokens, <c>[256, 2048]</c> F32 on the host.</param>
+/// <summary>The loaded parts of the Ming-Image text conditioning: the BailingMoeV2 text decoder, the bidirectional connector, the connector's
+/// <c>proj_in</c> and <c>proj_out</c>, and the directvlm projection (<c>proj_directvlm</c>: RMSNorm over 3 taps, then Linear with bias).
+/// The encoder owns <see cref="Text"/> and <see cref="Connector"/> and disposes them. The projection tensors and the query tokens are borrowed:
+/// the caller owns and disposes them.</summary>
+/// <param name="QueryTokens">The learned query tokens, <c>[QueryRows, Hidden]</c> F32 on the host.</param>
+/// <param name="Tokens">The query-block token ids (Ming-Image's values, or a fixture's).</param>
 public sealed record MingConditioningWeights(
     GenericTransformer Text, TransformerConfig TextConfig,
     GenericTransformer Connector, TransformerConfig ConnectorConfig,
-    float[] QueryTokens,
+    float[] QueryTokens, MingTokens Tokens,
     Tensor ProjIn, Tensor ProjInBias, Tensor ProjOut, Tensor ProjOutBias,
     Tensor DirectNorm, Tensor DirectWeight, Tensor DirectBias);
 
-/// <summary>The two conditioning streams of a batch: the connector stream <c>[B, 256, 2560]</c>, and the directvlm stream <c>[B, L, 3840]</c>, where
-/// <c>L</c> is the longest prompt's cut length and shorter prompts are padded with zero-input rows (their projected value is the bias).
-/// <see cref="DirectVlmLengths"/> is each prompt's own cut length (its last kept row plus one); the rows past it are batch padding. The caller owns both tensors.</summary>
+/// <summary>The two conditioning streams of a batch: the connector stream <c>[B, 256, ConditioningWidth]</c>, and the directvlm stream
+/// <c>[B, L, DirectVlmWidth]</c>, where <c>L</c> is the longest prompt's own length and shorter prompts are padded with zero-input rows (their
+/// projected value is the bias). <see cref="DirectVlmLengths"/> is each prompt's own length; the rows past it are batch padding and must be
+/// masked. The caller owns both tensors.</summary>
 public sealed record MingConditioningStreams(Tensor Connector, Tensor DirectVlm, int[] DirectVlmLengths);
 
 /// <summary>Encodes Ming-Image prompts into their two conditioning streams (upstream <c>modeling_bailingmm2.py:661-740</c>, commit
 /// <c>041945f5c36d20cbf0fc6debc0a810a747e19644</c>). Each prompt runs alone through the causal text decoder, so no padding reaches the
-/// decoder and the streams do not depend on the batch. Ids come from <see cref="MingPrompt.Build"/>.</summary>
+/// decoder and the streams do not depend on the batch. Ids come from <see cref="MingPrompt.Build"/>, or from a caller that has its own
+/// query-block ids (the tiny fixtures).</summary>
 public sealed class MingConditioningEncoder : IDisposable
 {
-    /// <summary>Text decoder width: the query tokens, the taps and the connector's input.</summary>
-    public const int Hidden = 2048;
+    /// <summary>The RMSNorm epsilon of <c>proj_directvlm.0</c> (upstream <c>modeling_bailingmm2.py:416</c>). It is not the text decoder's
+    /// <c>rms_norm_eps</c> (1e-6).</summary>
+    public const float DirectVlmRmsEps = 1e-5f;
 
-    /// <summary>Connector width (Qwen2.5-1.5B): <c>proj_in</c> maps <see cref="Hidden"/> to this.</summary>
-    public const int ConnectorWidth = 1536;
-
-    /// <summary>Connector stream width: <c>proj_out</c> maps the connector to this, the DiT's caption width.</summary>
-    public const int ConditioningWidth = 2560;
-
-    /// <summary>Directvlm stream width.</summary>
-    public const int DirectVlmWidth = 3840;
+    /// <summary>The text decoder's layer count the conditioning needs: the last tap is HF <c>hidden_states[20]</c>, the final state.</summary>
+    public const int RequiredLayers = 20;
 
     /// <summary>The tapped layers (0-based, the raw output of the layer): tap <c>i</c> is HF <c>hidden_states[i + 1]</c>, so taps 4 and 11 are
     /// HF's <c>hidden_states[5]</c> and <c>[12]</c>. HF's <c>hidden_states[20]</c>, the third directvlm tap, is the final normed state.</summary>
@@ -44,7 +43,7 @@ public sealed class MingConditioningEncoder : IDisposable
     private readonly MingConditioningWeights _w;
     private int _disposed;
 
-    /// <summary>Checks the shapes of <paramref name="weights"/> against the Ming-Image text encoder and takes ownership of them.</summary>
+    /// <summary>Checks the shapes of <paramref name="weights"/> against the Ming-Image text encoder and takes ownership of the two decoders.</summary>
     /// <exception cref="ArgumentException">A config or tensor shape does not match the Ming-Image text encoder.</exception>
     public MingConditioningEncoder(MingConditioningWeights weights)
     {
@@ -52,20 +51,32 @@ public sealed class MingConditioningEncoder : IDisposable
         _w = weights;
         if (weights.TextConfig.Bidirectional) throw new ArgumentException("The text decoder is causal; Bidirectional belongs to the connector.", nameof(weights));
         if (!weights.ConnectorConfig.Bidirectional) throw new ArgumentException("The connector must be bidirectional.", nameof(weights));
-        if (weights.TextConfig.HiddenSize != Hidden || weights.TextConfig.NumLayers <= TapLayers[^1] || weights.TextConfig.Moe is null)
-            throw new ArgumentException($"The text decoder must be a {Hidden}-wide BailingMoeV2 with at least {TapLayers[^1] + 1} layers.", nameof(weights));
-        if (weights.ConnectorConfig.HiddenSize != ConnectorWidth)
-            throw new ArgumentException($"The connector must be {ConnectorWidth} wide.", nameof(weights));
-        if (weights.QueryTokens.Length != MingPrompt.QueryRows * Hidden)
-            throw new ArgumentException($"The query tokens must hold {MingPrompt.QueryRows} rows of {Hidden}.", nameof(weights));
-        Check(weights.ProjIn, nameof(weights.ProjIn), ConnectorWidth, Hidden);
-        Check(weights.ProjInBias, nameof(weights.ProjInBias), ConnectorWidth);
-        Check(weights.ProjOut, nameof(weights.ProjOut), ConditioningWidth, ConnectorWidth);
-        Check(weights.ProjOutBias, nameof(weights.ProjOutBias), ConditioningWidth);
-        Check(weights.DirectNorm, nameof(weights.DirectNorm), 3 * Hidden);
-        Check(weights.DirectWeight, nameof(weights.DirectWeight), DirectVlmWidth, 3 * Hidden);
-        Check(weights.DirectBias, nameof(weights.DirectBias), DirectVlmWidth);
+        if (weights.TextConfig.NumLayers != RequiredLayers)
+            throw new ArgumentException($"The text decoder must have {RequiredLayers} layers (the last tap is the final state); it has {weights.TextConfig.NumLayers}.", nameof(weights));
+        if (weights.TextConfig.Moe is null) throw new ArgumentException("The text decoder must be a BailingMoeV2 MoE decoder.", nameof(weights));
+        int hidden = weights.TextConfig.HiddenSize;
+        int connector = weights.ConnectorConfig.HiddenSize;
+        int conditioning = (int)weights.ProjOut.Shape[0];
+        int direct = (int)weights.DirectWeight.Shape[0];
+        if (weights.QueryTokens.Length != MingPrompt.QueryRows * hidden)
+            throw new ArgumentException($"The query tokens must hold {MingPrompt.QueryRows} rows of {hidden}.", nameof(weights));
+        Check(weights.ProjIn, nameof(weights.ProjIn), connector, hidden);
+        Check(weights.ProjInBias, nameof(weights.ProjInBias), connector);
+        Check(weights.ProjOut, nameof(weights.ProjOut), conditioning, connector);
+        Check(weights.ProjOutBias, nameof(weights.ProjOutBias), conditioning);
+        Check(weights.DirectNorm, nameof(weights.DirectNorm), 3 * hidden);
+        Check(weights.DirectWeight, nameof(weights.DirectWeight), direct, 3 * hidden);
+        Check(weights.DirectBias, nameof(weights.DirectBias), direct);
     }
+
+    /// <summary>The text decoder's width: the query tokens and the taps.</summary>
+    public int Hidden => _w.TextConfig.HiddenSize;
+
+    /// <summary>The connector stream width (<c>proj_out</c>'s output): the DiT's caption width.</summary>
+    public int ConditioningWidth => (int)_w.ProjOut.Shape[0];
+
+    /// <summary>The directvlm stream width (<c>proj_directvlm.1</c>'s output).</summary>
+    public int DirectVlmWidth => (int)_w.DirectWeight.Shape[0];
 
     /// <summary>Encodes each prompt's full id sequence (from <see cref="MingPrompt.Build"/>) and returns both streams.</summary>
     /// <exception cref="ObjectDisposedException">The encoder was disposed.</exception>
@@ -87,7 +98,7 @@ public sealed class MingConditioningEncoder : IDisposable
             (connector[b], final[b], tap4[b], tap11[b], real[b]) = RunPrompt(backend, prompts[b]);
         }
 
-        // Connector stream: [B, 256, 2560].
+        // Connector stream: [B, 256, ConditioningWidth].
         Tensor connectorStream = FromHost(Concat(connector), batch, MingPrompt.QueryRows, ConditioningWidth);
 
         // Directvlm stream: kept rows are the real prompt rows (labels < 0 and attended). Rows of a shorter prompt inside L are zeroed.
@@ -100,12 +111,12 @@ public sealed class MingConditioningEncoder : IDisposable
             Array.Fill(attention, 1);
             kept[b] = MingDirectVlm.KeptRows(labels, attention);
         }
-        Tensor directvlm = MingDirectVlm.Stream(backend, final, tap4, tap11, kept, _w.DirectNorm, _w.TextConfig.RmsNormEps, _w.DirectWeight, _w.DirectBias);
+        Tensor directvlm = MingDirectVlm.Stream(backend, final, tap4, tap11, kept, _w.DirectNorm, DirectVlmRmsEps, _w.DirectWeight, _w.DirectBias);
         int[] lengths = kept.Select(static k => MingDirectVlm.CutLength([k])).ToArray();
         return new MingConditioningStreams(connectorStream, directvlm, lengths);
     }
 
-    /// <summary>Every tensor the encoder holds: the text decoder's and the connector's weights and the projections, for the pipeline to free.</summary>
+    /// <summary>Every tensor the encoder places on a backend: the text decoder's and the connector's weights, and the projections it borrows.</summary>
     public IEnumerable<Tensor> EnumerateWeights()
     {
         foreach (Tensor t in _w.Text.EnumerateWeights()) yield return t;
@@ -125,30 +136,30 @@ public sealed class MingConditioningEncoder : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _w.Text.Dispose();
         _w.Connector.Dispose();
-        foreach (Tensor t in new[] { _w.ProjIn, _w.ProjInBias, _w.ProjOut, _w.ProjOutBias, _w.DirectNorm, _w.DirectWeight, _w.DirectBias })
-            t.Dispose();
     }
 
     /// <summary>One prompt: the text decoder run with the query block, then the connector over the 256 query rows. Returns the connector output
-    /// <c>[256 · 2560]</c>, the final normed state and the two tapped states (<c>[rows · 2048]</c> each), and the real length.</summary>
+    /// <c>[256 · ConditioningWidth]</c>, the final normed state and the two tapped states (<c>[rows · Hidden]</c> each), and the real length.</summary>
     private (float[] Connector, float[] Final, float[] Tap4, float[] Tap11, int Real) RunPrompt(IBackend backend, int[] ids)
     {
-        int real = MingPrompt.RealLength(ids);
+        MingTokens tokens = _w.Tokens;
+        int hidden = Hidden;
+        int real = MingPrompt.RealLength(ids, tokens);
         int rows = ids.Length;
         float[] positions = BailingVideoRope.Positions(real, rows);
         int[] routers = new int[rows];
-        for (int r = 0; r < rows; r++) routers[r] = ids[r] == MingPrompt.ImagePatchToken ? 1 : 0;
+        for (int r = 0; r < rows; r++) routers[r] = ids[r] == tokens.ImagePatch ? 1 : 0;
 
         float[] tap4 = [], tap11 = [], final;
-        using (Tensor embeds = new(new TensorShape(1, rows, Hidden), DType.F32))
+        using (Tensor embeds = new(new TensorShape(1, rows, hidden), DType.F32))
         {
             _w.Text.EmbedLookup(embeds, ids);
             Span<float> rowsSpan = embeds.AsSpan<float>();
             int query = 0;
             for (int r = 0; r < rows; r++)
             {
-                if (ids[r] != MingPrompt.ImagePatchToken) continue;
-                _w.QueryTokens.AsSpan(query * Hidden, Hidden).CopyTo(rowsSpan.Slice(r * Hidden, Hidden));
+                if (ids[r] != tokens.ImagePatch) continue;
+                _w.QueryTokens.AsSpan(query * hidden, hidden).CopyTo(rowsSpan.Slice(r * hidden, hidden));
                 query++;
             }
             MultimodalRope rope = BailingVideoRope.Tables(positions, _w.TextConfig.HeadDim, _w.TextConfig.RotaryDim, _w.TextConfig.RopeTheta);
@@ -158,13 +169,13 @@ public sealed class MingConditioningEncoder : IDisposable
             _w.Text.MoeRowRouters = routers;
             try
             {
-                using Tensor hidden = _w.Text.ForwardEmbeds(backend, embeds, rows, 0, cache, applyFinalNorm: true,
+                using Tensor hidden0 = _w.Text.ForwardEmbeds(backend, embeds, rows, 0, cache, applyFinalNorm: true,
                     layerTap: (i, h) =>
                     {
                         if (i == TapLayers[0]) tap4 = h.AsReadOnlySpan<float>().ToArray();
                         else if (i == TapLayers[1]) tap11 = h.AsReadOnlySpan<float>().ToArray();
                     }, rope: rope);
-                final = hidden.AsReadOnlySpan<float>().ToArray();
+                final = hidden0.AsReadOnlySpan<float>().ToArray();
             }
             finally
             {
@@ -173,10 +184,10 @@ public sealed class MingConditioningEncoder : IDisposable
         }
 
         // Connector: the 256 query rows only, bidirectional over positions 0..255, then proj_out. No L2 normalisation.
-        float[] query256 = new float[MingPrompt.QueryRows * Hidden];
-        final.AsSpan((real + 1) * Hidden, MingPrompt.QueryRows * Hidden).CopyTo(query256);
-        using Tensor queryIn = FromHost(query256, 1, MingPrompt.QueryRows, Hidden);
-        using Tensor projected = new(new TensorShape(1, MingPrompt.QueryRows, ConnectorWidth), DType.F32);
+        float[] query256 = new float[MingPrompt.QueryRows * hidden];
+        final.AsSpan((real + 1) * hidden, MingPrompt.QueryRows * hidden).CopyTo(query256);
+        using Tensor queryIn = FromHost(query256, 1, MingPrompt.QueryRows, hidden);
+        using Tensor projected = new(new TensorShape(1, MingPrompt.QueryRows, _w.ConnectorConfig.HiddenSize), DType.F32);
         ProjectionOps.Project(backend, projected, queryIn, _w.ProjIn, _w.ProjInBias, lowVram: false);
         using KvCache connectorCache = new(_w.ConnectorConfig.NumLayers, 1, _w.ConnectorConfig.NumKvHeads, _w.ConnectorConfig.HeadDim);
         using Tensor connected = _w.Connector.ForwardEmbeds(backend, projected, MingPrompt.QueryRows, 0, connectorCache, applyFinalNorm: true);
@@ -241,13 +252,17 @@ public static class MingDirectVlm
         return kept;
     }
 
-    /// <summary>The directvlm stream <c>[B, L, 3840]</c>: per prompt, hidden states 5, 12 and 20 (taps 4 and 11, and the final normed state) are
-    /// concatenated to 6144 wide, and rows that are not kept are zero. RMSNorm, then the projection, run over all <c>L</c> rows, so a zeroed row
+    /// <summary>The directvlm stream <c>[B, L, width]</c>: per prompt, hidden states 5, 12 and 20 (taps 4 and 11, and the final normed state) are
+    /// concatenated to 3 × hidden wide, and rows that are not kept are zero. RMSNorm, then the projection, run over all <c>L</c> rows, so a zeroed row
     /// projects to the bias.</summary>
-    /// <param name="final">Final normed states per prompt, <c>[rows · 2048]</c> F32 on the host.</param>
-    /// <param name="tap4">Raw output of layer 4 (HF <c>hidden_states[5]</c>) per prompt, <c>[rows · 2048]</c>.</param>
-    /// <param name="tap11">Raw output of layer 11 (HF <c>hidden_states[12]</c>) per prompt, <c>[rows · 2048]</c>.</param>
+    /// <param name="final">Final normed states per prompt, <c>[rows · hidden]</c> F32 on the host.</param>
+    /// <param name="tap4">Raw output of layer 4 (HF <c>hidden_states[5]</c>) per prompt, <c>[rows · hidden]</c>.</param>
+    /// <param name="tap11">Raw output of layer 11 (HF <c>hidden_states[12]</c>) per prompt, <c>[rows · hidden]</c>.</param>
     /// <param name="kept">The kept-row mask per prompt from <see cref="KeptRows"/>.</param>
+    /// <param name="norm">The RMSNorm weight over the 3 × hidden concatenation.</param>
+    /// <param name="eps">The RMSNorm epsilon (<see cref="MingConditioningEncoder.DirectVlmRmsEps"/> for Ming-Image).</param>
+    /// <param name="weight">The projection weight <c>[width, 3 × hidden]</c>.</param>
+    /// <param name="bias">The projection bias <c>[width]</c>.</param>
     public static Tensor Stream(IBackend backend, IReadOnlyList<float[]> final, IReadOnlyList<float[]> tap4, IReadOnlyList<float[]> tap11,
         IReadOnlyList<bool[]> kept, Tensor norm, float eps, Tensor weight, Tensor bias)
     {
