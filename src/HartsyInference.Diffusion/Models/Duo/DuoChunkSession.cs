@@ -15,7 +15,7 @@ internal sealed class DuoChunkSession
 {
     private readonly MiniMaxH3Transformer _transformer;
     private readonly IBackend _backend;
-    private readonly DuoSampleInput _sample;
+    private DuoSampleInput _sample;
     private readonly DuoRopePolicy _rope;
     private readonly DuoStreamCache _cache;
     private int _nextBlock = -1;
@@ -34,6 +34,20 @@ internal sealed class DuoChunkSession
 
     /// <summary>The next block to generate, or -1 before <see cref="Prefill"/>.</summary>
     public int NextBlock => _nextBlock;
+
+    /// <summary>Sets the input of the next block for an open-ended conversation, whose body row count is known only once its Intent chunk is
+    /// decided: block <see cref="NextBlock"/> is replaced, or appended when the sample does not hold it yet. Earlier blocks stay as committed.</summary>
+    /// <exception cref="InvalidOperationException">The session is not prefilled, or <paramref name="block"/> is not the next block.</exception>
+    public void PlaceBlock(int block, DuoBlockInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        if (_nextBlock < 0 || block != _nextBlock)
+        {
+            throw new InvalidOperationException($"Only the next block ({_nextBlock}) can be placed; got {block}.");
+        }
+        List<DuoBlockInput> blocks = [.. _sample.Blocks.Take(block), input];
+        _sample = _sample with { Blocks = blocks };
+    }
 
     /// <summary>Commits the reference and the shared Intent rows. <paramref name="sharedText"/> holds the shared rows (description then cue,
     /// one row of the text width each); <paramref name="referenceVideo"/> holds the reference latent rows. Runs once.</summary>

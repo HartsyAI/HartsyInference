@@ -20,7 +20,7 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// encodes a portrait with the video VAE's encoder, runs a fresh <see cref="DuoSession"/> with a sliding clean-block history,
 /// and returns the 24 fps frames with their 32 kHz stereo audio. The prompt and the seed are not used: the folder holds the condition and
 /// the noise. Takes ownership of the transformer and every disposable it is given.</summary>
-public sealed class DuoRecipePipeline : IVideoRecipePipeline
+public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
 {
     /// <summary><see cref="VideoRequest.Extra"/> key for the run folder (see <see cref="DuoRunFiles"/>). Required.</summary>
     public const string RunFolderKey = "DuoRunFolder";
@@ -125,7 +125,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
 
     /// <summary>The reference rows of <paramref name="portrait"/>: fitted to the output size and encoded as upstream does (see
     /// <see cref="DuoReferenceImage"/>). The encoder's device copies are freed afterwards, since it runs once per generation.</summary>
-    private float[] EncodeReference(ImageData portrait, VideoEffectiveSettings settings, int rows)
+    private float[] EncodeReference(ImageData portrait, VideoEffectiveSettings settings, int rows) =>
+        EncodeReference(portrait, settings.Width, settings.Height, rows);
+
+    private float[] EncodeReference(ImageData portrait, int width, int height, int rows)
     {
         MiniMaxH3VideoVaeEncoder encoder = _codecs.ReferenceEncoder
             ?? throw new NotSupportedException("This release's video VAE file carries no encoder, so a portrait cannot be encoded; give the run "
@@ -133,13 +136,13 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         Stopwatch watch = Stopwatch.StartNew();
         try
         {
-            byte[] fitted = DuoReferenceImage.Fit(portrait.Rgb, portrait.Width, portrait.Height, settings.Width, settings.Height);
-            float[] encoded = DuoReferenceImage.EncodeRows(_backend, encoder, fitted, settings.Width, settings.Height, _config);
+            byte[] fitted = DuoReferenceImage.Fit(portrait.Rgb, portrait.Width, portrait.Height, width, height);
+            float[] encoded = DuoReferenceImage.EncodeRows(_backend, encoder, fitted, width, height, _config);
             if (encoded.Length != rows * _config.VideoPatchDim)
             {
                 throw new InvalidOperationException($"The reference encoded to {encoded.Length / _config.VideoPatchDim} rows; the layout has {rows}.");
             }
-            Logs.Info($"[Duo] Reference: {portrait.Width}x{portrait.Height} portrait fitted to {settings.Width}x{settings.Height} and encoded "
+            Logs.Info($"[Duo] Reference: {portrait.Width}x{portrait.Height} portrait fitted to {width}x{height} and encoded "
                 + $"to {rows} rows in {watch.ElapsedMilliseconds} ms.");
             return encoded;
         }

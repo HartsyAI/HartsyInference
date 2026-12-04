@@ -97,7 +97,7 @@ Files of `inclusionAI/Duo-1.0-causal-base` @ `345945e9` (LFS sha256 checked agai
 | Q5_K | 19.98 GiB | 0.31 GiB | 1.45 / 0.77 GiB | 4090 + 3060 with room (not the 4090 alone: about 24.4 GiB with a Q8_0 head, vision and KV) | about 18 GiB | 20.0 GiB |
 | Q4_K | 16.35 GiB | 0.26 GiB | 1.45 / 0.77 GiB | the 4090 alone at the edge (about 21 to 22 GiB with a Q8_0 head, vision, a 4,096-token KV and the CUDA context), or 4090 + 3060 | about 15 GiB | 16.3 GiB |
 
-Host column: the fused gate/up copies `GenericTransformer` makes at the packed size (12.8 GiB at Q6_K, 16.6 at Q8_0, 8.8 at Q4_K; q, k and v are not fused because they carry adjuncts), the F32 embedding (2.9 GiB), its BF16 cut copy (1.45 GiB) and the vision tower (about 1.2 GB of BF16 on disk, derived from the shard total). The first load also holds up to `GgufQuantCache.ParallelProduceAhead` (at most 4) tensors in F32 while it writes the cache (read from `GgufWriter`, which produces that many at a time and disposes each once written; not measured) (0.49 GiB per MLP projection, 2.9 GiB for the head when it converts). Mapped shard and cache pages count in RSS as file pages and are reclaimable. KV: F32, 32 MiB per layer at 4,096 tokens (2 GiB in all, over the stages in proportion to their layers). A session that outgrows its cache doubles it by copy, and the old and new caches coexist during the copy: 4,096 to 8,192 tokens peaks at 2 + 4 = 6 GiB across the stages. The jobs plan and cap the session at 4,096 tokens, so it never doubles. **The 3060 stage at Q6_K 45 + 19 is tight:** 19 layers (7.08 GiB) + the BF16 head (1.45 GiB) + its KV share (0.59 GiB) is about 9.1 GiB, against about 9.5 GiB left on a 12 GiB card after the CUDA context and the 2 GiB reserve. The fallback is 46 + 18 (8.7 GiB on the 3060; the 4090 then holds 46 layers, 18.6 GiB with KV, plus the vision tower), not 44 + 20, which would load the 3060 further. A layer the preload cannot fit is uploaded per use rather than failing. Quantize time on this PC (i7-9700K, 8 threads, one 25,600 × 5,120 tensor, 2026-12-04): Q8_0 0.78 s, Q6_K 2.69 s, Q5_K 2.25 s, Q4_K 1.36 s, so the 238 projection-sized tensors of the decoder take about 3 to 11 minutes of CPU before disk time.
+Host column: the fused gate/up copies `GenericTransformer` makes at the packed size (12.8 GiB at Q6_K, 16.6 at Q8_0, 8.8 at Q4_K; q, k and v are not fused because they carry adjuncts), the F32 embedding (2.9 GiB), its BF16 cut copy (1.45 GiB) and the vision tower (about 1.2 GB of BF16 on disk, derived from the shard total). The first load also holds up to `GgufQuantCache.ParallelProduceAhead` (at most 4) tensors in F32 while it writes the cache (read from `GgufWriter`, which produces that many at a time and disposes each once written; not measured) (0.49 GiB per MLP projection, 2.9 GiB for the head when it converts). Mapped shard and cache pages count in RSS as file pages and are reclaimable. KV: F32, 32 MiB per layer at 4,096 tokens (2 GiB in all, over the stages in proportion to their layers). A session that outgrows its cache doubles it by copy, and the old and new caches coexist during the copy: 4,096 to 8,192 tokens peaks at 2 + 4 = 6 GiB across the stages. The jobs plan and cap the session at 4,096 tokens, so it never doubles. The conversation service (B7) allocates the whole context's KV when it opens (`MaxIntentTokens`, default 4,096, at most 32,768), so its cache never grows. At Q6_K 45 + 19 that is about 1.4 GiB on the 4090 and 0.6 GiB on the 3060 (computed, not measured). The service refuses at open any Intent device left with under 1 GiB for one chunk's forward. **The 3060 stage at Q6_K 45 + 19 is tight:** 19 layers (7.08 GiB) + the BF16 head (1.45 GiB) + its KV share (0.59 GiB) is about 9.1 GiB, against about 9.5 GiB left on a 12 GiB card after the CUDA context and the 2 GiB reserve. The fallback is 46 + 18 (8.7 GiB on the 3060; the 4090 then holds 46 layers, 18.6 GiB with KV, plus the vision tower), not 44 + 20, which would load the 3060 further. A layer the preload cannot fit is uploaded per use rather than failing. Quantize time on this PC (i7-9700K, 8 threads, one 25,600 × 5,120 tensor, 2026-12-04): Q8_0 0.78 s, Q6_K 2.69 s, Q5_K 2.25 s, Q4_K 1.36 s, so the 238 projection-sized tensors of the decoder take about 3 to 11 minutes of CPU before disk time.
 
 **Rejected.** (1) BF16 streamed from the host: 62.4 GB of BF16 layers do not fit the box's host RAM either, so every token would read them from disk. (2) An offline conversion tool beside `DuoRepack`: the load-time cache already is a one-time conversion to a file of the caller's choosing. (3) Merging the LoRA into the base and quantizing the sum: upstream never merges, and the delta would be rounded. (4) The engine's int8 ConvRot H3 text-encoder file: it stops at layer 49 and has no final norm or head. (5) Q8_0 fully resident: about 31 GiB of layers plus the head, vision tower, KV and two 2 GiB reserves exceed the two cards; it can run partly uploaded per use (optional job), and Q6_K is the largest type that fits resident. (6) A CPU stage for the layers that do not fit: the CPU has no packed GEMM, so those layers would widen to F32 (about 2 GiB per layer); a split that mixes CPU and device stages is refused.
 
@@ -198,6 +198,86 @@ runs upstream's modeling file with only its transformers imports replaced by shi
 
 **Not verified.** Anything on the released weights: text, word times, speed and memory. Upstream on the released weights was not run either.
 The job texts are with the manager.
+
+## Conversation service (B7, built 2026-12-04; CPU tiny models only)
+
+The conversation loop replaces the run folder with live inputs. `DuoConversationSession` (`Engine/Features/DuoConversation`) takes pushed user
+turns and produces chunks:
+
+- **Turns.** A turn is typed text, or 16 kHz speech that `IDuoUserSpeechTranscriber` transcribes chunk by chunk as it is pushed. The Whisper
+  stand-in is the shipped transcriber.
+- **Per pull.** Each pull runs one 0.708 s chunk: the Intent's `<speak>`/`<wait>` decision and its rows, that chunk's Realization block against
+  the sliding history, and what the stream decoders publish. Both decoders run one block late, so a pull returns the previous block.
+- **Intent and block together.** Chunk k's Intent decision and block k commit together. A cancelled pull keeps the decision and runs the block
+  again from the same noise, which is seeded per block.
+- **Turn timing.** A turn pushed while the reply runs interrupts it at the next block. A turn with no usable word is skipped.
+
+The Intent works a turn at a time, as upstream's offline reference does. The user's camera is not an input: every chunk shows one still. These
+two choices mean the decisions are not parity with upstream.
+
+- **Engine.** `IInferenceEngine.DuoConversations.OpenAsync(DuoConversationRequest)`, in this order:
+  1. Plans the release through the video planner and leases its Duo pipeline.
+  2. Opens the Realization (`DuoRecipePipeline.OpenConversation`) and refuses an off-grid step count or window before anything loads.
+  3. Opens the recogniser.
+  4. Opens the Intent on backends of its own, quantized and split as asked, with its whole KV context allocated.
+  5. Encodes the user still.
+  6. Checks the memory plan.
+
+  Device work runs inside the engine's device slots. One call runs at a time.
+- **Memory plan.**
+  - The Realization device must hold `DuoMemoryPlan`'s peak for the conversation (the history at its capacity and one cached forward, or a
+    decode with its decoder placed when that fits with the 1.5 GiB placement margin). It must also hold the history beside one Intent forward.
+  - Every other Intent device must keep 1 GiB past the Intent's weights and KV. This figure is estimated.
+  - A plan that does not fit is refused at open with its figures (`DuoMemoryPlanException`).
+- **Defaults and limits.**
+
+  | Setting | Default | Limit |
+  |---|---|---|
+  | `MaxIntentTokens` (KV allocated whole) | 4,096 (2 GiB of F32 KV for the 32B Intent) | 32,768 |
+  | `MaxNewTokens` per chunk | 128 | 1,024 |
+  | History window | 51 frames | at least 34 |
+  | A turn | | 600 s |
+  | A typed turn | | 4,000 characters |
+
+  Duo v1 has no voice input, so a voice clip is refused.
+- **CLI.** `hartsy duo <folder>` runs a scripted conversation offline.
+  - `script.json` names the description, the portrait, an optional user still, and timestamped `text` or `wav` turns.
+  - It writes `frame_NNNN.png`, `chunks.tsv` (per chunk: decision, texts, recognition, Intent, denoise, decode, wall and end-to-end times, and
+    the real-time factor), `audio.wav` and `video.mp4`.
+  - Nothing is downloaded: `--model-path` and a local `--speech-model` are required.
+  - Exit codes: 0 written; 1 refused or failed, including when only the mux failed; 130 cancelled, with the chunks before it written.
+- **HTTP.** All routes are under `/v1/native/duo/sessions`.
+  - `POST` opens a session through the long-running queue.
+  - `POST {id}/turns` pushes a turn: text, or a WAV of at most 128 MiB.
+  - `POST {id}/next` pulls one chunk: the previous block's frames as PNG and its audio as WAV, plus the timings. It answers 204 while the
+    conversation waits.
+  - `POST {id}/end` publishes the last block and closes the session.
+  - `DELETE {id}` closes the session. It waits for a call in flight and is idempotent.
+  - Every client path (release folder, Intent quant cache, recogniser) must lie under the models root. The quant cache defaults to
+    `_cache/duo-intent` there.
+  - One conversation is open at a time by default (`MaxDuoSessions`). A second gets a 429.
+  - Status codes:
+
+    | Status | Meaning |
+    |---|---|
+    | 409 | A busy or ended session |
+    | 422 | A memory-plan refusal; the message starts with `duo.memory.does_not_fit` and gives the figures |
+    | 499 | A pull whose client disconnected |
+
+  - The video routes refuse the conversation marker (`Extra["DuoConversation"]`).
+- **Verified (CPU, Windows PC, tiny synthetic release with a tiny random Qwen3-VL Intent and fake decoders, not parity):**
+  - Session, engine service and HTTP routes end to end.
+  - Cancel and rerun equal to an uncancelled run.
+  - Interruption, and history carry (a shorter window changes the later blocks).
+  - Skipped silent and unalignable turns.
+  - The distilled re-noise path.
+  - Early refusals.
+  - No weight left placed after a failure.
+  - Decoder weights placed only around their decodes.
+  - Refusals of concurrent and re-entrant calls.
+  - Every HTTP refusal and race listed above, except a client disconnect mid-pull, which is not tested.
+- **Not run:** any released-weight conversation, CUDA or the 4090 + 3060 split (the box jobs are written), the spoken path with a real
+  recogniser over HTTP, and Qwen3-ASR in the loop.
 
 ## First run on released weights (2026-11-27)
 

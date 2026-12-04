@@ -107,44 +107,22 @@ public sealed class DuoSession
         return new DuoOutput(video, audio);
     }
 
-    /// <summary>Runs <paramref name="call"/> inside the scope of <paramref name="kind"/> when it <paramref name="decodes"/>. A scope that fails to
-    /// close after a call that threw is logged, so the call's exception is the one the caller sees.</summary>
-    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call)
-    {
-        IDisposable? scope = decodes ? _decodeScope?.Invoke(kind) : null;
-        T result;
-        try
-        {
-            result = call();
-        }
-        catch (Exception error)
-        {
-            try
-            {
-                scope?.Dispose();
-            }
-            catch (Exception closing)
-            {
-                Logs.Warning($"[Duo] Closing the {kind} decode scope failed after the decode failed ({error.Message}): {closing.Message}");
-            }
-            throw;
-        }
-        scope?.Dispose();
-        return result;
-    }
+    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call) => DuoDecodeScope.Run(_decodeScope, kind, decodes, call);
 
     /// <summary>The video rows of one block as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the backend.</summary>
-    private Tensor Chunk(float[] rows, int block)
+    private Tensor Chunk(float[] rows, int block) => UnpackChunk(rows, _sample.Blocks[block].Video, _config, block);
+
+    /// <summary>A block's packed video rows as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the device.</summary>
+    internal static Tensor UnpackChunk(float[] rows, DuoGrid grid, MiniMaxH3Config config, int block)
     {
-        DuoGrid grid = _sample.Blocks[block].Video;
         if (grid.Frames != ChunkLatents)
         {
             throw new InvalidOperationException($"Block {block} has {grid.Frames} latent frames; a duo_5_17 chunk has {ChunkLatents}.");
         }
-        Tensor packed = DuoDeviceWindow.Upload(new TensorShape(grid.VideoRows, _config.VideoPatchDim), rows);
+        Tensor packed = DuoDeviceWindow.Upload(new TensorShape(grid.VideoRows, config.VideoPatchDim), rows);
         try
         {
-            return MiniMaxH3Latents.UnpackVideo(packed, grid.Frames, grid.Height, grid.Width, _config);
+            return MiniMaxH3Latents.UnpackVideo(packed, grid.Frames, grid.Height, grid.Width, config);
         }
         finally
         {
