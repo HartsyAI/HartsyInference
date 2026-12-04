@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.465
+
+- SenseNova-Loop-9B (Q4_K_M) tokenizes like the Hugging Face reference, no longer makes a 4 GB F32 copy of its embedding table, runs its hyper-connections and graph decode on the device (about 18.5 to 24.4 tok/s on a 12 GB RTX 3060) and sizes its KV cache to the request; Qwen3.5-family GGUFs no longer fall to 1.3 tok/s when the embedding table is not resident (Qwen3.5-9B Q4_K_M: 47.2 tok/s).
+
 ## alpha.464
 
 - LongCat-Video-Avatar 1.6 is up to 4 times faster at 832x480 (F16 attention by default on CUDA, host copies of streamed blocks) and makes 133- and 241-frame talking clips in a chain on a 24 GB card; SwarmUI gets clip-length and vocal-separation options.
