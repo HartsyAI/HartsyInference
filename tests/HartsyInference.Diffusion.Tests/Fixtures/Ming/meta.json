@@ -1,0 +1,267 @@
+{
+  "fixture_set": "diffusion side: DiT, schedule, VAE decode",
+  "upstream": {
+    "repo": "inclusionAI/Ming-Image",
+    "sha": "041945f5c36d20cbf0fc6debc0a810a747e19644",
+    "checked_against_git": true
+  },
+  "shims": [
+    {
+      "module": "transformers.modeling_rope_utils",
+      "kind": "module-file",
+      "repo": "huggingface/transformers",
+      "tag": "v4.57.1",
+      "path": "src/transformers/modeling_rope_utils.py",
+      "why": "upstream modeling_bailing_moe_v2.py imports ROPE_INIT_FUNCTIONS and dynamic_rope_update from it; installed transformers 4.41.0 lacks the module. RoPE init only.",
+      "applied": true,
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.57.1/src/transformers/modeling_rope_utils.py",
+      "sha256": "55cc0c8cb76f592ab178b4662adcbdf4ad5012bb0b4249c0a96603141f18e9ac"
+    },
+    {
+      "module": "diffusers.models.autoencoders.vae:AutoencoderMixin",
+      "kind": "class-from-file",
+      "repo": "huggingface/diffusers",
+      "tag": "v0.36.0",
+      "path": "src/diffusers/models/autoencoders/vae.py",
+      "why": "upstream diffusion/autoencoder_kl_qwenimage.py imports AutoencoderMixin; installed diffusers 0.35.1 lacks it. The class is verbatim; it only sets use_tiling/use_slicing flags.",
+      "applied": true,
+      "url": "https://raw.githubusercontent.com/huggingface/diffusers/v0.36.0/src/diffusers/models/autoencoders/vae.py",
+      "sha256": "8a009d14dae8b0bd8228a4521da83d1caf606981ea136c61dc7f609c84f109ad"
+    }
+  ],
+  "versions": {
+    "python": "3.12.10",
+    "torch": "2.6.0+cu124",
+    "transformers_installed": "4.41.0",
+    "diffusers_installed": "0.35.1",
+    "numpy": "2.5.4"
+  },
+  "reference_status": {
+    "dit_* (outputs)": "re-implemented, not upstream-executed: tools/ming-reference/dit_reference.py follows diffusion/transformer.py line by line (cited in that file); upstream attention cannot run on installed diffusers 0.35.1 (dispatch_attention_fn signature). Weights are the upstream DiffusionTransformer state dict, bf16-rounded.",
+    "sigmas_*, timesteps_*, model_time_*": "calculate_shift extracted verbatim from diffusion/pipeline.py:73-83; mu branch per pipeline.py:524-538; FlowMatchEulerDiscreteScheduler from installed diffusers 0.35.1 (pinned 0.36.0 not installed); set_timesteps(12, mu=...) is the num_inference_steps path",
+    "vae_*": "upstream-executed: diffusion/autoencoder_kl_qwenimage.py decode, unmodified; latent scaling by scaling_factor is NOT applied in the fixture"
+  },
+  "dit_config": {
+    "all_patch_size": [
+      2
+    ],
+    "all_f_patch_size": [
+      1
+    ],
+    "in_channels": 16,
+    "dim": 64,
+    "n_layers": 2,
+    "n_refiner_layers": 1,
+    "n_heads": 4,
+    "n_kv_heads": 4,
+    "norm_eps": 1e-05,
+    "qk_norm": true,
+    "cap_feat_dim": 48,
+    "rope_theta": 256.0,
+    "t_scale": 1000.0,
+    "axes_dims": [
+      4,
+      6,
+      6
+    ],
+    "axes_lens": [
+      512,
+      64,
+      64
+    ],
+    "alignment_padding_mode": "zero_masked",
+    "multi_frame_output": false
+  },
+  "vae_config": {
+    "base_dim": 8,
+    "z_dim": 16,
+    "dim_mult": [
+      1,
+      2,
+      4,
+      4
+    ],
+    "num_res_blocks": 1,
+    "attn_scales": [],
+    "temperal_downsample": [
+      false,
+      true,
+      true
+    ],
+    "dropout": 0.0,
+    "input_channels": 4,
+    "latents_mean": null,
+    "latents_std": null,
+    "scaling_factor": 8.0064,
+    "shift_factor": 0.0
+  },
+  "schedule_mu": {
+    "1024": {
+      "image_seq_len": 4096,
+      "mu": 1.35,
+      "max_shift": 1.35,
+      "max_image_seq_len": 4096
+    },
+    "2048": {
+      "image_seq_len": 16384,
+      "mu": 1.35,
+      "max_shift": 1.35,
+      "max_image_seq_len": 16384
+    }
+  },
+  "entries": {
+    "dit_t": {
+      "file": "dit_t.npy",
+      "shape": [
+        1
+      ],
+      "dtype": "float32"
+    },
+    "dit_L32_x": {
+      "file": "dit_L32_x.npy",
+      "shape": [
+        16,
+        1,
+        8,
+        12
+      ],
+      "dtype": "float32"
+    },
+    "dit_L32_cap_feats": {
+      "file": "dit_L32_cap_feats.npy",
+      "shape": [
+        256,
+        48
+      ],
+      "dtype": "float32"
+    },
+    "dit_L32_cap_feats_2": {
+      "file": "dit_L32_cap_feats_2.npy",
+      "shape": [
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "dit_L32_out": {
+      "file": "dit_L32_out.npy",
+      "shape": [
+        16,
+        1,
+        8,
+        12
+      ],
+      "dtype": "float32"
+    },
+    "dit_L20_x": {
+      "file": "dit_L20_x.npy",
+      "shape": [
+        16,
+        1,
+        8,
+        12
+      ],
+      "dtype": "float32"
+    },
+    "dit_L20_cap_feats": {
+      "file": "dit_L20_cap_feats.npy",
+      "shape": [
+        256,
+        48
+      ],
+      "dtype": "float32"
+    },
+    "dit_L20_cap_feats_2": {
+      "file": "dit_L20_cap_feats_2.npy",
+      "shape": [
+        20,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "dit_L20_out": {
+      "file": "dit_L20_out.npy",
+      "shape": [
+        16,
+        1,
+        8,
+        12
+      ],
+      "dtype": "float32"
+    },
+    "dit.safetensors": {
+      "file": "dit.safetensors",
+      "tensors": 71,
+      "dtype": "bfloat16"
+    },
+    "sigmas_1024": {
+      "file": "sigmas_1024.npy",
+      "shape": [
+        13
+      ],
+      "dtype": "float32"
+    },
+    "timesteps_1024": {
+      "file": "timesteps_1024.npy",
+      "shape": [
+        12
+      ],
+      "dtype": "float32"
+    },
+    "model_time_1024": {
+      "file": "model_time_1024.npy",
+      "shape": [
+        12
+      ],
+      "dtype": "float32"
+    },
+    "sigmas_2048": {
+      "file": "sigmas_2048.npy",
+      "shape": [
+        13
+      ],
+      "dtype": "float32"
+    },
+    "timesteps_2048": {
+      "file": "timesteps_2048.npy",
+      "shape": [
+        12
+      ],
+      "dtype": "float32"
+    },
+    "model_time_2048": {
+      "file": "model_time_2048.npy",
+      "shape": [
+        12
+      ],
+      "dtype": "float32"
+    },
+    "vae_latents": {
+      "file": "vae_latents.npy",
+      "shape": [
+        1,
+        16,
+        1,
+        2,
+        3
+      ],
+      "dtype": "float32"
+    },
+    "vae_decoded": {
+      "file": "vae_decoded.npy",
+      "shape": [
+        1,
+        4,
+        1,
+        16,
+        24
+      ],
+      "dtype": "float32"
+    },
+    "vae.safetensors": {
+      "file": "vae.safetensors",
+      "tensors": 146,
+      "dtype": "bfloat16"
+    }
+  }
+}

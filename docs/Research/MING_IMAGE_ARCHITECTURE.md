@@ -114,8 +114,10 @@ position is `max(t of last block) + 1 = L+2` (`:410, 436`).
   `comfy_quant`.
 - Text-encoder top-level keys: `thinker.*`, `connector.*` (729 tensors), `vision.*` (390), `linear_proj.*`,
   `proj_directvlm.*`, `proj_in.*`, `proj_out.*`, `query_tokens` (`[256, 2048]` BF16), `tokenizer_json`.
-- Routers: the text encoder has `image_gate` for 38 tensors (19 MoE layers × weight and `expert_bias`) and **no
-  `audio_gate`** keys. The inclusionAI `mllm` index does have `audio_gate` keys.
+- Router layouts, both verified:
+  - Comfy-Org text encoders (header): `image_gate` 38 tensors (19 MoE layers × `weight` and `expert_bias`), **no `audio_gate`**.
+  - inclusionAI `mllm/model.safetensors.index.json` (15,283 keys): `gate`, `image_gate` and `audio_gate`. `audio_gate` has 38 keys (19 layers, layers 1–19, × `weight` and `expert_bias`), and `image_gate` has 38 keys.
+  - So the Comfy-Org repack drops `audio_gate`; the upstream checkpoint keeps it. Upstream computes `audio_gate` and uses it only when audio rows are present (`modeling_bailing_moe_v2.py:801-815`).
 - Shapes: `proj_in` `[1536, 2048]`, `proj_out` `[2560, 1536]`, `proj_directvlm.1` `[3840, 6144]`.
 - VAE: `vae/ming_image_vae_bf16.safetensors` 194 tensors, all BF16. Decoder head bias shape `[4]` (4 output channels).
 
@@ -272,15 +274,31 @@ from the plan; **Refused** = named `NotSupportedException` with no implementatio
 | Audio input | Refused | Upstream refuses it |
 | Non-default `image_gen_image_cfg`, `cfg_normalization`, `cfg_truncation` | Refused in M1 | Named refusal unless implemented |
 
-## Fixtures (status)
+## Fixtures
 
-`tools/ming-reference/make_tiny.py` is **not written yet**. Generating the tiny fixtures needs the pinned upstream
-versions (transformers 4.57.1, diffusers 0.36.0). The host has transformers 4.41.0, diffusers 0.35.1 and
-tokenizers 0.19.1, and `hartsy-ref:cpu` has transformers 5.25.1 and no diffusers. Upstream imports fail on host:
-`modeling_bailing_moe_v2` with `No module named 'transformers.modeling_rope_utils'`, and `autoencoder_kl_qwenimage`
-with `cannot import name 'AutoencoderMixin' from 'diffusers.models.autoencoders.vae'`. Waiting on the coordinator.
+`tools/ming-reference/make_tiny.py` runs on host Python 3.12 (`python -I`, no installs) and writes both fixture sets.
+Generated, rerun checked: the second run reproduced all 99 fixture files byte for byte.
 
-Planned layout (for PR 1 and PR 3a, unchanged by the blocker):
+Library shims (only where the installed library lacks the pinned module; each recorded in `meta.json`):
+- `transformers.modeling_rope_utils`, verbatim from transformers `v4.57.1` (RoPE init only).
+- `AutoencoderMixin`, verbatim from diffusers `v0.36.0` `vae.py` (enable/disable flag setters, no math).
+
+Not shimmed: upstream `diffusion/transformer.py` attention calls `dispatch_attention_fn(..., backend=, parallel_config=)`,
+a diffusers 0.36 signature. Shimming it would replace attention math, so the DiT forward is a re-implementation
+(`tools/ming-reference/dit_reference.py`, cited line by line). Its weights are the upstream `DiffusionTransformer`
+state dict. Its outputs are labelled "re-implemented, not upstream-executed".
+
+Reference status per fixture (also in each `meta.json`):
+- BailingMoeV2 (hidden states, positions, router picks, labels, gen mask): upstream-executed.
+- Connector: wiring from `modeling_bailingmm2.py:751-760`, run on a Qwen2 from the installed transformers 4.41.0. The 4D mask is zeros (inverted form), equivalent to upstream's ones. A check shows the connector is bidirectional.
+- Directvlm: re-implemented from `modeling_bailingmm2.py:716-734`. Labels come from upstream `append_input_ids_with_multiscale_learnable_tokens`. RMSNorm is the installed diffusers 0.35.1 class.
+- DiT: re-implemented (above). Two cases: caption 256+32=288 (on a multiple of 32) and 256+20=276 (pads to 288).
+- Schedule (sigmas, timesteps, model time): `calculate_shift` verbatim from `pipeline.py:73-83`; installed diffusers 0.35.1 FlowMatch with `set_timesteps(12, mu=...)` (pinned 0.36.0 not installed).
+- VAE decode: upstream-executed with the shim; the latent scaling is not applied in the fixture.
+
+Sizes: LLM set 6.6 MB (hidden states for all 21 taps 2.9 MB, weights 2.8 MB), diffusion set 2.7 MB. Total 9.3 MB, above the "few MB" target. Halving the hidden-state files to float16 would save about 1.5 MB.
+
+Layout (for PR 1 and PR 3a):
 - `tests/HartsyInference.LLM.Tests/Fixtures/Ming/`: BailingMoeV2 tiny config, per-layer hidden states, MultiRouter with
   `gate` and `image_gate`, mixed text and image rows, partial rotary, Q/K norm, connector bidirectional run, directvlm
   stream with masked rows, `meta.json` (shapes, dtypes, upstream SHA `041945f5c36d20cbf0fc6debc0a810a747e19644`).
