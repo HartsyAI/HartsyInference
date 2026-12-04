@@ -42,14 +42,26 @@ public static class CommandRunner
             if (!quiet && showResponseRule)
                 AnsiConsole.Write(new Rule($"[{CliTheme.Accent}]response[/]").LeftJustified().RuleStyle("grey"));
 
-            GeneratedArtifact artifact = GenerationDispatch
-                .RunAsync(engine, spec, prompt, parameters, outputDir, quiet, cts.Token)
-                .GetAwaiter().GetResult();
-            ResultPresenter.Present(artifact, quiet);
+            // SCRATCH HARNESS (not for commit): HARTSY_REPEAT=N runs N generations in this process, on the same engine.
+            int repeats = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_REPEAT"), out int parsedRepeats) && parsedRepeats > 1 ? parsedRepeats : 1;
+            for (int gen = 1; gen <= repeats; gen++)
+            {
+                string? genDir = repeats > 1 && outputDir is not null ? Path.Combine(outputDir, "gen" + gen) : outputDir;
+                if (repeats > 1 && genDir is not null)
+                    Directory.CreateDirectory(genDir);
+                if (repeats > 1)
+                    Console.WriteLine($"[HARNESS] generation {gen} start unix_ms={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+                GeneratedArtifact artifact = GenerationDispatch
+                    .RunAsync(engine, spec, prompt, parameters, genDir, quiet, cts.Token)
+                    .GetAwaiter().GetResult();
+                ResultPresenter.Present(artifact, quiet);
 
-            string? saved = ArtifactWriter.Write(artifact, outputDir, prompt, force: outputDir is not null);
-            if (saved is not null)
-                AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape(saved)}[/]");
+                string? saved = ArtifactWriter.Write(artifact, genDir, prompt, force: genDir is not null);
+                if (saved is not null)
+                    AnsiConsole.MarkupLine($"[#9aa4af]saved[/] [{CliTheme.Accent}]{Markup.Escape(saved)}[/]");
+                if (repeats > 1)
+                    Console.WriteLine($"[HARNESS] generation {gen} end unix_ms={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+            }
 
             return 0;
         }
