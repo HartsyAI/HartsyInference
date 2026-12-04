@@ -24,7 +24,7 @@ SEED = 20260604
 SEQ = [3, 141, 59, 26, 5, 350, 89, 7, 12, 200, 44, 9]
 
 
-def tiny_config():
+def tiny_config(ple=False):
     text = {
         "model_type": "qwen4_moe_text",
         "hidden_size": 64,
@@ -57,7 +57,8 @@ def tiny_config():
         "heads_per_ngram": 8,
         "ngram_vocab_size_base": 1000,
         "make_ngram_vocab_size_divisible_by": 64,
-        "ple_layer_ids": [],
+        # [2] puts the n-gram embedding on layer 1 (the config's ids are layer index + 1), as in the real checkpoint.
+        "ple_layer_ids": [2] if ple else [],
         "ple_embed_dim": 32,
         "ple_conv_kernel_size": 4,
         "indexer_n_heads": 4,
@@ -108,10 +109,10 @@ def randomize(model, gen):
                 p.copy_(torch.empty_like(p).normal_(0.0, 0.05, generator=gen))
 
 
-def main(out_dir):
+def main(out_dir, ple=False):
     torch.manual_seed(SEED)
     gen = torch.Generator().manual_seed(SEED)
-    cfg = tiny_config()
+    cfg = tiny_config(ple=ple)
     model = Qwen4MoeForConditionalGeneration(cfg)
     randomize(model, gen)
     model = model.to(torch.bfloat16)
@@ -160,4 +161,4 @@ def main(out_dir):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], ple=len(sys.argv) > 2 and sys.argv[2] == "ple")

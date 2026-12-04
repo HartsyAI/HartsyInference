@@ -9,7 +9,7 @@ namespace HartsyInference.LLM.Qwen4;
 /// with its shared expert, and the final mixer. Not in scope here (refused or skipped by name at load): the PLE n-gram
 /// embedding, the sparse attention indexer (its budget must cover the sequence), and the MTP layer.
 /// </summary>
-public sealed class Qwen4ReferenceModel
+public sealed partial class Qwen4ReferenceModel : IDisposable
 {
     private const string Prefix = "model.language_model.";
 
@@ -17,10 +17,15 @@ public sealed class Qwen4ReferenceModel
     private readonly Dictionary<string, float[]> _w;
     private readonly int _d, _n, _D, _r, _V;
 
-    private Qwen4ReferenceModel(Qwen4Config cfg, Dictionary<string, float[]> w)
+    private readonly Dictionary<int, Qwen4PleLayer> _ple;
+    private readonly List<IDisposable> _owned;
+
+    private Qwen4ReferenceModel(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<int, Qwen4PleLayer> ple, List<IDisposable> owned)
     {
         _cfg = cfg;
         _w = w;
+        _ple = ple;
+        _owned = owned;
         _d = cfg.HiddenSize;
         _n = cfg.HcCount;
         _D = _n * _d;
@@ -37,26 +42,55 @@ public sealed class Qwen4ReferenceModel
         Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
         if (adjust is not null) cfg = adjust(cfg);
         Dictionary<string, string> weightMap = ReadWeightMap(dir);
-        Dictionary<string, float[]> w = new(StringComparer.Ordinal);
-        foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
+        List<IDisposable> owned = [];
+        try
         {
-            using SafeTensorFile file = SafeTensorFile.Open(Path.Combine(dir, byFile.Key));
-            foreach (KeyValuePair<string, string> kv in byFile)
+            // Files stay open: the n-gram table is read by row on demand, so its shards must outlive Load.
+            Dictionary<string, SafeTensorFile> fileOf = new(StringComparer.Ordinal);
+            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
             {
-                if (!IsUsed(kv.Key, cfg)) continue;
-                w[kv.Key] = file.ReadF32(kv.Key, out _);
+                SafeTensorFile file = SafeTensorFile.Open(Path.Combine(dir, byFile.Key));
+                owned.Add(file);
+                foreach (KeyValuePair<string, string> kv in byFile)
+                {
+                    if (!IsUsed(kv.Key, cfg)) continue;
+                    fileOf[kv.Key] = file;
+                    if (IsLazy(kv.Key)) continue;
+                    w[kv.Key] = file.ReadF32(kv.Key, out _);
+                }
             }
+            foreach (string key in RequiredKeys(cfg))
+            {
+                if (!w.ContainsKey(key)) throw new InvalidDataException($"The Qwen4 checkpoint has no tensor '{key}'.");
+            }
+            for (int i = 0; i < cfg.NumLayers; i++)
+            {
+                FuseExperts(w, cfg, i);
+            }
+            Dictionary<int, Qwen4PleLayer> ple = [];
+            foreach (int layer in cfg.PleLayers)
+            {
+                ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
+            }
+            return new Qwen4ReferenceModel(cfg, w, ple, owned);
         }
-        foreach (string key in RequiredKeys(cfg))
+        catch
         {
-            if (!w.ContainsKey(key)) throw new InvalidDataException($"The Qwen4 checkpoint has no tensor '{key}'.");
+            foreach (IDisposable d in owned) d.Dispose();
+            throw;
         }
-        for (int i = 0; i < cfg.NumLayers; i++)
-        {
-            FuseExperts(w, cfg, i);
-        }
-        return new Qwen4ReferenceModel(cfg, w);
     }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        foreach (IDisposable d in _owned) d.Dispose();
+        _owned.Clear();
+    }
+
+    /// <summary>The n-gram table shards and the I64 hash buffers: read by <see cref="Qwen4PleLayer"/> on demand, never eagerly as F32.</summary>
+    private static bool IsLazy(string key) => key.Contains(".ple.ple_embedding.", StringComparison.Ordinal);
 
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>
     public float[] Logits(int[] ids) => Run(ids, null);
@@ -87,6 +121,12 @@ public sealed class Qwen4ReferenceModel
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             string p = Prefix + $"layers.{i}.";
+            if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
+            {
+                // The n-gram embedding is added to the stream before the attention sublayer (decoder layer forward).
+                float[] delta = ple.Forward(x, ids);
+                for (int e = 0; e < x.Length; e++) x[e] += delta[e];
+            }
             string hcA = p + "attn_hyper_connection.", hcM = p + "mlp_hyper_connection.";
 
             // Attention (or Gated DeltaNet) sublayer behind the attention gated residual.
@@ -475,7 +515,6 @@ public sealed class Qwen4ReferenceModel
     {
         if (!key.StartsWith(Prefix, StringComparison.Ordinal) && !key.StartsWith("lm_head", StringComparison.Ordinal)) return false;
         if (key.Contains(".indexer.", StringComparison.Ordinal)) return false;
-        if (key.Contains(".ple.", StringComparison.Ordinal)) return false;
         if (key.Contains(".self_attn.indexer.", StringComparison.Ordinal)) return false;
         return true;
     }
@@ -506,6 +545,11 @@ public sealed class Qwen4ReferenceModel
             {
                 foreach (string k in new[] { "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight" })
                     yield return p + "self_attn." + k;
+            }
+            if (Array.IndexOf(cfg.PleLayers, i) >= 0)
+            {
+                foreach (string k in new[] { "key_proj.weight", "value_proj.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight", "conv1d.weight" })
+                    yield return p + "ple." + k;
             }
             yield return p + "mlp.gate.weight";
             yield return p + "mlp.shared_expert.gate_proj.weight";
