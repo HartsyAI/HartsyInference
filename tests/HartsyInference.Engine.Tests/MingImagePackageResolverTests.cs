@@ -2,14 +2,17 @@ using System.Text;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests;
 
-/// <summary>Every row of the Ming-Image package table, each contradiction, the refusals, and the upstream config rules, on
-/// synthetic facts (CPU lane: no weight file is read or hashed).</summary>
+/// <summary>Every row of the Ming-Image package table, each contradiction, the refusals, and the upstream config rules. Most tests
+/// use synthetic facts (CPU lane: no weight is read or hashed); the real-file checks are gated and tagged Integration.</summary>
 public sealed class MingImagePackageResolverTests
 {
+    private const string LocalDesign02Int8 = @"E:\Models\Ming-Image\diffusion_models\ming_image_0.2_design_int8_convrot.safetensors";
+
     private static MingImageFact Dit(MingImageFile file, bool pads) =>
         new(@"C:\models\" + file.FileName, file.Bytes, file.Sha256, CapPad: pads, XPad: pads);
 
@@ -87,7 +90,7 @@ public sealed class MingImagePackageResolverTests
     public void DirectoryWithConfigsIsUnidentifiedButCapabilityComesFromTheConfigs()
     {
         MingImageEvidence evidence = new(@"C:\models\pkg", IsDirectory: true,
-            Configs: new MingImageConfigProfile(MingImageCapability.Design, "transformer/config.json and vae/config.json"),
+            Configs: new MingImageConfigProfile(MingImageCapability.Design, "transformer/config.json and vae/config.json", VaeValidated: true),
             Transformer: new MingImageFact(@"C:\models\pkg\transformer", Bytes: -1), Variant: null, TextEncoder: null, Vae: null);
 
         MingImagePackage package = MingImagePackageResolver.Decide(evidence);
@@ -224,7 +227,7 @@ public sealed class MingImagePackageResolverTests
     {
         MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImagePackageResolver.Decide(Single(
             Dit(MingImageManifest.Dit01DesignInt8ConvRot, pads: false), MingImageVariants.Design02)));
-        Assert.Contains("the manifest says V0_1", error.Message);
+        Assert.Contains("the manifest says 0.1", error.Message);
     }
 
     [Fact]
@@ -232,7 +235,7 @@ public sealed class MingImagePackageResolverTests
     {
         MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImagePackageResolver.Decide(Single(
             Dit(MingImageManifest.Dit02DesignInt8ConvRot, pads: false), MingImageVariants.DesignLayer02)));
-        Assert.Contains("is DesignLayer", error.Message);
+        Assert.Contains("is Design-Layer", error.Message);
     }
 
     [Fact]
@@ -240,7 +243,7 @@ public sealed class MingImagePackageResolverTests
     {
         MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImagePackageResolver.Decide(Single(
             Plain(MingImageManifest.Vae))));
-        Assert.Contains("is a Vae, not a transformer", error.Message);
+        Assert.Contains("is a VAE, not a transformer", error.Message);
     }
 
     [Theory]
@@ -291,7 +294,7 @@ public sealed class MingImagePackageResolverTests
     {
         MingImagePackage package = MingImagePackageResolver.Decide(Single(Dit(MingImageManifest.Dit02DesignInt8ConvRot, false)));
 
-        MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage);
+        Assert.Null(Record.Exception(() => MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage)));
     }
 
     [Fact]
@@ -331,27 +334,35 @@ public sealed class MingImagePackageResolverTests
             new MingImageRequest(Path.Combine(Path.GetTempPath(), "no-such-ming-" + Guid.NewGuid().ToString("N")))));
     }
 
-    [Fact]
-    public void LocalDesign02HeaderResolvesFromItsHeaderAloneWithoutHashingTheWeights()
+    [PresentFileFact(LocalDesign02Int8)]
+    [Trait("Category", "Integration")]
+    public async Task LocalDesign02Int8IsIdentifiedByHashingTheRealFile()
     {
-        const string path = @"E:\Models\Ming-Image\diffusion_models\ming_image_0.2_design_int8_convrot.safetensors";
-        if (!File.Exists(path))
-        {
-            return; // Resource gate: the file lives on this PC only. Absence is not evidence.
-        }
-
-        // The header is read; the 6 GB body is not. The known hash stands in for the one a full read would produce.
-        CheckpointProbe header = CheckpointProbe.Read(path);
-        MingImageFile file = MingImageManifest.Dit02DesignInt8ConvRot;
-        MingImageFact transformer = new(path, new FileInfo(path).Length, file.Sha256,
-            CapPad: header.Keys.Any(key => key.EndsWith("cap_pad_token", StringComparison.Ordinal)),
-            XPad: header.Keys.Any(key => key.EndsWith("x_pad_token", StringComparison.Ordinal)));
-
-        MingImagePackage package = MingImagePackageResolver.Decide(Single(transformer));
+        // The real file is hashed (once; the hash is cached on disk), so the manifest match is the one a user would get.
+        MingImagePackage package = await MingImagePackageResolver.ResolveAsync(new MingImageRequest(LocalDesign02Int8));
 
         Assert.Equal(MingImageCapability.Design, package.Capability);
         Assert.Equal(MingImageRelease.V0_2, package.Release);
         Assert.True(package.Transformer.Identified);
+        Assert.Equal(MingImageManifest.Dit02DesignInt8ConvRot.Sha256, package.Transformer.Sha256);
+    }
+
+    [PresentFileFact(LocalDesign02Int8)]
+    [Trait("Category", "Integration")]
+    public void LocalDesign02Int8HeaderHasNoPadTokens()
+    {
+        CheckpointProbe header = CheckpointProbe.Read(LocalDesign02Int8);
+
+        Assert.DoesNotContain(header.Keys, key => key.EndsWith("pad_token", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ResolveAsyncRefusesAFileWhoseHeaderCannotBeRead()
+    {
+        using TempDirectory temp = new();
+        string file = temp.Write("broken.safetensors", "not a safetensors header");
+
+        await Assert.ThrowsAsync<MingImagePackageException>(() => MingImagePackageResolver.ResolveAsync(new MingImageRequest(file, Variant: "0.2-design")));
     }
 
     [Fact]
@@ -510,6 +521,184 @@ public sealed class MingImagePackageResolverTests
         Assert.Throws<MingImagePackageException>(() => MingImageConfigs.ReadDirectory(package.Path));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void SinglePadTokenInADesignPackageIsRefused(bool capPad, bool xPad)
+    {
+        MingImageFact fact = new(@"C:\models\unknown.safetensors", 123, null, CapPad: capPad, XPad: xPad);
+
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() =>
+            MingImagePackageResolver.Decide(Single(fact, MingImageVariants.Design02)));
+        Assert.Contains("cap_pad_token or x_pad_token", error.Message);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void SinglePadTokenInADesignLayerPackageIsRefused(bool capPad, bool xPad)
+    {
+        MingImageFact fact = new(@"C:\models\unknown.safetensors", 123, null, CapPad: capPad, XPad: xPad);
+
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() =>
+            MingImagePackageResolver.Decide(Single(fact, MingImageVariants.DesignLayer02)));
+        Assert.Contains("as a pair", error.Message);
+    }
+
+    [Fact]
+    public void TextEncoderSlotHoldingAVaeIsRefused()
+    {
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImagePackageResolver.Decide(Single(
+            Dit(MingImageManifest.Dit02DesignInt8ConvRot, pads: false), te: Plain(MingImageManifest.Vae))));
+        Assert.Contains("is a VAE, not a text encoder", error.Message);
+    }
+
+    [Fact]
+    public void VaeSlotHoldingATextEncoderIsRefused()
+    {
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImagePackageResolver.Decide(Single(
+            Dit(MingImageManifest.Dit02DesignInt8ConvRot, pads: false), vae: Plain(MingImageManifest.TextEncoder02W4A8))));
+        Assert.Contains("is a text encoder, not a VAE", error.Message);
+    }
+
+    [Fact]
+    public void KnownEncoderWithAnUnidentifiedReleaseWarnsThatPairingIsNotVerified()
+    {
+        MingImagePackage package = MingImagePackageResolver.Decide(new MingImageEvidence(@"C:\models\pkg", true,
+            new MingImageConfigProfile(MingImageCapability.Design, "transformer/config.json", VaeValidated: true),
+            new MingImageFact(@"C:\models\pkg\transformer", -1), null, Plain(MingImageManifest.TextEncoder02W4A8), null));
+
+        Assert.Equal(MingImageRelease.Unidentified, package.Release);
+        Assert.Contains(package.Warnings, warning => warning.Contains("pairing not verified", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DirectoryVariantDeclaresTheReleaseWithoutIdentifyingIt()
+    {
+        MingImagePackage package = MingImagePackageResolver.Decide(new MingImageEvidence(@"C:\models\pkg", true,
+            new MingImageConfigProfile(MingImageCapability.Design, "transformer/config.json", VaeValidated: true),
+            new MingImageFact(@"C:\models\pkg\transformer", -1), MingImageVariants.Design01, null, null));
+
+        Assert.Equal(MingImageRelease.V0_1, package.Release);
+        Assert.False(package.Transformer.Identified);
+        Assert.Contains("not hashed", package.Evidence, StringComparison.Ordinal);
+        Assert.Throws<NotSupportedException>(() => MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage));
+    }
+
+    [Fact]
+    public void DirectoryVariantOfTheOtherCapabilityIsRefused()
+    {
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImagePackageResolver.Decide(new MingImageEvidence(
+            @"C:\models\pkg", true, new MingImageConfigProfile(MingImageCapability.Design, "transformer/config.json", VaeValidated: true),
+            new MingImageFact(@"C:\models\pkg\transformer", -1), MingImageVariants.DesignLayer02, null, null)));
+        Assert.Contains("is Design-Layer", error.Message);
+    }
+
+    [Fact]
+    public void LegacyDirectoryVaeIsNotReportedAsValidated()
+    {
+        MingImagePackage package = MingImagePackageResolver.Decide(new MingImageEvidence(@"C:\models\pkg", true,
+            new MingImageConfigProfile(MingImageCapability.Design, "inference_profile.json"),
+            new MingImageFact(@"C:\models\pkg\transformer", -1), null, null, null));
+
+        Assert.False(package.Vae!.Identified);
+        Assert.Contains("not read", package.Vae.Evidence, StringComparison.Ordinal);
+        Assert.Contains(package.Warnings, warning => warning.Contains("was not validated", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task DirectoryOnDiskResolvesItsConfigsAndPadTokensWithoutHashing()
+    {
+        using TempDirectory package = new();
+        package.Write("transformer/config.json", Json(("alignment_padding_mode", "\"learned\""), ("multi_frame_output", "true")));
+        package.Write("vae/config.json", Json(("_class_name", "\"AutoencoderKLQwenImage\""), ("input_channels", "4")));
+        package.WriteHeader("transformer/model.safetensors", ["noise_refiner.0.x", "cap_pad_token", "x_pad_token"], null);
+
+        MingImagePackage resolved = await MingImagePackageResolver.ResolveAsync(new MingImageRequest(package.Path));
+
+        Assert.Equal(MingImageCapability.DesignLayer, resolved.Capability);
+        Assert.Equal(MingImageRelease.Unidentified, resolved.Release);
+        Assert.False(resolved.Transformer.Identified);
+        Assert.True(resolved.Vae!.Identified);
+    }
+
+    [Fact]
+    public async Task DirectoryOnDiskWithPadTokensButDesignConfigsIsRefused()
+    {
+        using TempDirectory package = new();
+        package.Write("transformer/config.json", Json(("alignment_padding_mode", "\"zero_masked\""), ("multi_frame_output", "false")));
+        package.Write("vae/config.json", Json(("_class_name", "\"AutoencoderKLQwenImage\""), ("input_channels", "4")));
+        package.WriteHeader("transformer/model.safetensors", ["noise_refiner.0.x", "cap_pad_token", "x_pad_token"], null);
+
+        MingImagePackageException error = await Assert.ThrowsAsync<MingImagePackageException>(() =>
+            MingImagePackageResolver.ResolveAsync(new MingImageRequest(package.Path)));
+        Assert.Contains("cap_pad_token", error.Message);
+    }
+
+    [Fact]
+    public async Task ShardedTransformerIsUnidentifiedAndNeverHashed()
+    {
+        using TempDirectory package = new();
+        package.Write("transformer/config.json", Json(("alignment_padding_mode", "\"zero_masked\""), ("multi_frame_output", "false")));
+        package.Write("vae/config.json", Json(("_class_name", "\"AutoencoderKLQwenImage\""), ("input_channels", "4")));
+        package.WriteSafetensors("transformer/shard-1.safetensors", "noise_refiner.0.x");
+        package.WriteSafetensors("transformer/shard-2.safetensors", "context_refiner.0.x");
+
+        MingImagePackage resolved = await MingImagePackageResolver.ResolveAsync(new MingImageRequest(package.Path));
+
+        Assert.Equal(MingImageRelease.Unidentified, resolved.Release);
+        Assert.False(resolved.Transformer.Identified);
+        Assert.Null(resolved.Transformer.Sha256);
+    }
+
+    [Fact]
+    public void IsMingImagePathReadsTheMingMetadataAndRejectsZImage()
+    {
+        using TempDirectory temp = new();
+        string[] layout = ["noise_refiner.0.attention.qkv.weight", "context_refiner.0.attention.qkv.weight", "t_embedder.mlp.0.weight"];
+        string ming = temp.WriteHeader("ming.safetensors", layout.Append("layers.0.attention.comfy_attention.config"),
+            "{\"transformer\": {\"image_model\": \"ming_image\"}}");
+        string zImage = temp.WriteHeader("zimage.safetensors", layout.Append("cap_pad_token"), null);
+
+        Assert.True(MingImagePackageResolver.IsMingImagePath(ming));
+        Assert.False(MingImagePackageResolver.IsMingImagePath(zImage));
+    }
+
+    [Theory]
+    [InlineData("\"schema_version\":true")]
+    [InlineData("\"schema_version\":\"1\"")]
+    public void LegacySchemaVersionOfTheWrongKindIsRefusedByName(string field)
+    {
+        string legacy = LegacyProfile("generation_edit", "\"zero_masked\"", "false").Replace("\"schema_version\":1", field);
+        using TempDirectory package = Package(null, legacy);
+
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImageConfigs.ReadDirectory(package.Path));
+        Assert.Contains("schema_version must be an integer", error.Message);
+    }
+
+    [Fact]
+    public void LegacyVaeChannelOfTheWrongKindIsRefusedByName()
+    {
+        string legacy = LegacyProfile("generation_edit", "\"zero_masked\"", "false").Replace("\"vae_input_channels\":4", "\"vae_input_channels\":\"4\"");
+        using TempDirectory package = Package(null, legacy);
+
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImageConfigs.ReadDirectory(package.Path));
+        Assert.Contains("vae_input_channels must be an integer", error.Message);
+    }
+
+    [Theory]
+    [InlineData("{\"_class_name\":\"AutoencoderKLQwenImage\",\"in_channels\":\"4\"}", "in_channels")]
+    [InlineData("{\"_class_name\":\"AutoencoderKLQwenImage\",\"input_channels\":true}", "input_channels")]
+    public void VaeChannelOfTheWrongKindIsRefusedByName(string vae, string field)
+    {
+        using TempDirectory package = new();
+        package.Write("transformer/config.json", Json(("alignment_padding_mode", "\"zero_masked\""), ("multi_frame_output", "false")));
+        package.Write("vae/config.json", vae);
+
+        MingImagePackageException error = Assert.Throws<MingImagePackageException>(() => MingImageConfigs.ReadDirectory(package.Path));
+        Assert.Contains($"{field} must be an integer", error.Message);
+    }
+
     private static string Json(params (string Key, string Value)[] fields) =>
         "{" + string.Join(",", fields.Select(field => $"\"{field.Key}\":{field.Value}")) + "}";
 
@@ -543,29 +732,39 @@ public sealed class MingImagePackageResolverTests
 
         public string Path { get; }
 
-        public void Write(string relative, string contents)
+        /// <summary>Writes a text file and returns its full path.</summary>
+        public string Write(string relative, string contents)
         {
             string full = System.IO.Path.Combine(Path, relative);
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(full)!);
             File.WriteAllText(full, contents);
+            return full;
         }
 
         /// <summary>A header-only safetensors file with the named tensors (no data), so the probe reads real names.</summary>
-        public string WriteSafetensors(string name, params string[] tensors)
+        public string WriteSafetensors(string name, params string[] tensors) => WriteHeader(name, tensors, null);
+
+        /// <summary>A header-only safetensors file with optional <c>config</c> metadata. Each tensor gets its own 4-byte slot, since the
+        /// strict reader rejects overlapping offsets.</summary>
+        public string WriteHeader(string relative, IEnumerable<string> tensors, string? configMetadata)
         {
             StringBuilder header = new("{");
+            int count = 0;
             foreach (string tensor in tensors)
             {
-                header.Append($"\"{tensor}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}},");
+                header.Append($"\"{tensor}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[{count * 4},{count * 4 + 4}]}},");
+                count++;
             }
-            header.Append("\"__metadata__\":{\"config\":\"{}\"}}");
+            string metadata = configMetadata is null ? "{}" : "{\"config\":" + System.Text.Json.JsonSerializer.Serialize(configMetadata) + "}";
+            header.Append("\"__metadata__\":" + metadata + "}");
             byte[] json = Encoding.UTF8.GetBytes(header.ToString());
-            string file = System.IO.Path.Combine(Path, name);
+            string file = System.IO.Path.Combine(Path, relative);
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file)!);
             using FileStream stream = File.Create(file);
             using BinaryWriter writer = new(stream);
             writer.Write((long)json.Length);
             writer.Write(json);
-            writer.Write(new byte[4]);
+            writer.Write(new byte[count * 4]);
             return file;
         }
 

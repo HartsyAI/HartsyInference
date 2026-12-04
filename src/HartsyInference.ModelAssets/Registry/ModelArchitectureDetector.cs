@@ -1,3 +1,5 @@
+using System.Text.Json;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -91,14 +93,6 @@ public static class ModelArchitectureDetector
         // The refiner stacks alone are shared with Lumina-Image-2.0 (NextDiT) and Zeta-Chroma (which adds a dec_net
         // head). Z-Image's own markers are its learned padding tokens and its t_embedder MLP, which Lumina replaces
         // with time_caption_embed.*.
-        // ── Ming-Image (before Z-Image: it has Z-Image's layout and, in int8 builds, the Z-Image-less comfy_attention.config
-        // tensors; a Design-Layer file also carries the learned pad tokens, so the pads alone would send it to Z-Image) ──
-        (ModelArchitecture.MingImage, k =>
-            k.HasPrefixAfterOptional("model.diffusion_model.", "noise_refiner.") &&
-            k.HasPrefixAfterOptional("model.diffusion_model.", "context_refiner.") &&
-            k.HasPrefixAfterOptional("model.diffusion_model.", "t_embedder.mlp.0.weight") &&
-            k.Keys.Any(key => key.EndsWith("attention.comfy_attention.config", StringComparison.Ordinal))),
-
         (ModelArchitecture.ZImage, k =>
             k.HasPrefixAfterOptional("model.diffusion_model.", "noise_refiner.") &&
             k.HasPrefixAfterOptional("model.diffusion_model.", "context_refiner.") &&
@@ -108,9 +102,10 @@ public static class ModelArchitectureDetector
     ];
 
     /// <summary>Detects the architecture from a set of tensor keys.</summary>
-    public static ModelArchitecture Detect(IEnumerable<string> tensorKeys)
+    public static ModelArchitecture Detect(IEnumerable<string> tensorKeys) => DetectRules(new KeySet(tensorKeys));
+
+    private static ModelArchitecture DetectRules(KeySet keys)
     {
-        KeySet keys = new KeySet(tensorKeys);
         foreach ((ModelArchitecture arch, Signature match) in Rules)
         {
             if (match(keys))
@@ -135,8 +130,96 @@ public static class ModelArchitectureDetector
     /// <para>A shard its folder's index names is judged by the index's whole key set rather than its own header: one
     /// shard holds whatever the exporter happened to put in it, and a signature whose tensors straddle shards (MOSS-Image's
     /// block modulation and output head) would otherwise depend on which shard was picked.</para></remarks>
-    public static ModelArchitecture DetectFromFile(string checkpointPath) =>
-        Detect(HfCheckpointDirectory.IndexedTensorNames(checkpointPath) ?? CheckpointHeader.Read(checkpointPath).Descriptors.Keys);
+    public static ModelArchitecture DetectFromFile(string checkpointPath)
+    {
+        KeySet keys = new KeySet(HfCheckpointDirectory.IndexedTensorNames(checkpointPath) ?? CheckpointHeader.Read(checkpointPath).Descriptors.Keys);
+        if (IsMingImage(keys, checkpointPath))
+        {
+            Logs.Debug("ModelArchitectureDetector: matched MingImage by identity and layout.");
+            return ModelArchitecture.MingImage;
+        }
+        return DetectRules(keys);
+    }
+
+    /// <summary>Ming-Image identity is positive and metadata-based, never a tensor-name guess: the single file's safetensors
+    /// <c>config</c> metadata names <c>transformer.image_model = ming_image</c> (every Comfy-Org Ming DiT carries it, bf16 and int8,
+    /// Design and Design-Layer; no Z-Image, Turbo, Lumina-2, NewBie or Zeta-Chroma file does), or the transformer folder's
+    /// <c>config.json</c> declares the capability fields (the inclusionAI diffusers layout). Both must sit on the Z-Image DiT layout,
+    /// without a <c>dec_net</c> head. The <c>comfy_attention</c> tensors are a quantiser artifact and play no part.</summary>
+    private static bool IsMingImage(KeySet keys, string checkpointPath)
+    {
+        bool layout = keys.HasPrefixAfterOptional("model.diffusion_model.", "noise_refiner.")
+            && keys.HasPrefixAfterOptional("model.diffusion_model.", "context_refiner.")
+            && keys.HasPrefixAfterOptional("model.diffusion_model.", "t_embedder.mlp.0.weight")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "dec_net.");
+        if (!layout)
+        {
+            return false;
+        }
+        return IsMingImageConfigMetadata(ReadMetadataOrEmpty(checkpointPath)) || IsMingImageTransformerFolder(checkpointPath);
+    }
+
+    /// <summary>The safetensors <c>config</c> metadata names the Ming-Image transformer.</summary>
+    internal static bool IsMingImageConfigMetadata(IReadOnlyDictionary<string, string> metadata)
+    {
+        if (!metadata.TryGetValue("config", out string? json) || string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(json);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("transformer", out JsonElement transformer)
+                && transformer.ValueKind == JsonValueKind.Object
+                && transformer.TryGetProperty("image_model", out JsonElement model)
+                && model.ValueKind == JsonValueKind.String
+                && model.GetString() == "ming_image";
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The file sits in a <c>transformer/</c> folder whose <c>config.json</c> declares both capability fields.</summary>
+    private static bool IsMingImageTransformerFolder(string checkpointPath)
+    {
+        string? folder = Path.GetDirectoryName(Path.GetFullPath(checkpointPath));
+        if (folder is null || !string.Equals(Path.GetFileName(folder), "transformer", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        string config = Path.Combine(folder, "config.json");
+        if (!File.Exists(config))
+        {
+            return false;
+        }
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(File.ReadAllBytes(config));
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("alignment_padding_mode", out _)
+                && document.RootElement.TryGetProperty("multi_frame_output", out _);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static IReadOnlyDictionary<string, string> ReadMetadataOrEmpty(string checkpointPath)
+    {
+        try
+        {
+            return CheckpointHeader.Read(checkpointPath).Metadata;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException
+            or ArgumentException or InvalidOperationException or HartsyInferenceException)
+        {
+            return new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+    }
 
     /// <summary>H3 image signature: video and condition projections present, audio projection absent.</summary>
     private static bool IsMiniMaxH3Image(KeySet k, string wrap) =>
