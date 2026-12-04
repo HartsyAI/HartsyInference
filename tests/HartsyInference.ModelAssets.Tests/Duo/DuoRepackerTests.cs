@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Duo;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -445,5 +446,60 @@ public sealed class DuoRepackerTests : IDisposable
         Assert.Equal(2, json.RootElement.GetProperty("files").GetArrayLength());
         Assert.Equal("see LICENSE", json.RootElement.GetProperty("notes").GetProperty("licence").GetString());
         Assert.Equal("abc", json.RootElement.GetProperty("sources").GetProperty("lora").GetString());
+
+        DuoRepackManifest.Contents read = DuoRepackManifest.Read(_root);
+        Assert.Equal(files, read.Files);
+        Assert.Equal("abc", read.Sources["lora"]);
+        Assert.Equal("see LICENSE", read.Notes["licence"]);
+        File.WriteAllText(Path.Combine(_root, DuoRepackManifest.FileName), "{ \"files\": [ { \"path\": \"a.bin\" } ] }");
+        Assert.Throws<InvalidDataException>(() => DuoRepackManifest.Read(_root));
+    }
+
+    /// <summary>The LoRA identity is the data file's own sha256 (the released folder holds one <c>.distcp</c>, so this is its LFS hash), not the
+    /// <c>.metadata</c>, which the 1.0 and 1.2 causal releases share.</summary>
+    [Fact]
+    public void LoraDataSha256_IsTheHashOfTheDataFilesAndNotTheMetadata()
+    {
+        Fixture fx = Build();
+        string data = Directory.GetFiles(fx.Dcp, "*.distcp").Single();
+        string expected = DuoRepackManifest.HashFile(data);
+
+        Assert.Equal(expected, DuoRepackManifest.LoraDataSha256(fx.Dcp));
+        Assert.Equal(expected, DuoRepackManifest.LoraDataSha256(data));
+        File.AppendAllText(Path.Combine(fx.Dcp, ".metadata"), " ");
+        Assert.Equal(expected, DuoRepackManifest.LoraDataSha256(fx.Dcp));
+        Assert.Throws<FileNotFoundException>(() => DuoRepackManifest.LoraDataSha256(Path.Combine(_root, "none")));
+    }
+
+    /// <summary>The in-memory tables equal the written file bit for bit, at both precisions.</summary>
+    [Theory]
+    [InlineData(DuoAdalnPrecision.F32)]
+    [InlineData(DuoAdalnPrecision.Bf16Reference)]
+    public void AdalnTablesBuild_EqualsTheWrittenFile(DuoAdalnPrecision precision)
+    {
+        Fixture fx = Build();
+        float[] times = DuoSchedule.Grid(DuoSchedule.DistillSteps, DuoSchedule.DistillShift);
+        string path = Path.Combine(_root, "tables.safetensors");
+        DuoRepacker.WriteAdalnTables(fx.Backbone, times, path, precision);
+        using CheckpointSource backbone = CheckpointSource.OpenShards(HfCheckpointDirectory.WeightFiles(fx.Backbone));
+
+        Dictionary<string, Tensor> built = DuoAdalnTables.Build(backbone.Weights, times, precision);
+        try
+        {
+            using SafeTensorsLoader file = new();
+            file.Load(path);
+            Assert.Equal(file.Descriptors.Keys.Order(StringComparer.Ordinal), built.Keys.Order(StringComparer.Ordinal));
+            foreach ((string key, Tensor tensor) in built)
+            {
+                Assert.Equal(ReadAsF32(file, key), tensor.AsReadOnlySpan<float>().ToArray());
+            }
+        }
+        finally
+        {
+            foreach (Tensor tensor in built.Values) tensor.Dispose();
+        }
+        Dictionary<string, Tensor> noBlocks = backbone.Weights.Where(w => !w.Key.Contains(".adaln_proj.", StringComparison.Ordinal))
+            .ToDictionary(w => w.Key, w => w.Value);
+        Assert.Throws<InvalidDataException>(() => DuoAdalnTables.Build(noBlocks, times, precision));
     }
 }

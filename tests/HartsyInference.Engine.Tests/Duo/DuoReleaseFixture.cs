@@ -43,6 +43,29 @@ internal sealed class DuoReleaseFixture : IDisposable
 
     public string Dcp => Path.Combine(Release, "realization", "dcp");
 
+    public string Merged => Path.Combine(Release, "realization", DuoAssets.MergedFolderName);
+
+    public string Tables => Path.Combine(Release, "realization", DuoAssets.AdalnTablesRelativePath);
+
+    /// <summary>Writes <c>realization/merged</c> as <c>DuoRepack merge</c> does: the release's LoRA merged into its backbone, with the manifest
+    /// naming the tool and the LoRA's data hash.</summary>
+    public void WriteMerged(bool dropAdaln)
+    {
+        IReadOnlyList<string> written;
+        using (DuoLoraSource lora = DuoLoraSource.FromDcp(Dcp))
+        {
+            written = DuoRepacker.MergeBackbone(Backbone, lora, Merged,
+                new DuoMergeOptions { Heads = Heads, HeadDim = HeadDim, DropBlockAdalnProj = dropAdaln });
+        }
+        DuoRepackManifest.Write(Merged, written,
+            new Dictionary<string, string> { ["backbone"] = Backbone, ["lora"] = Dcp, [DuoRepackManifest.LoraSha256Source] = DuoRepackManifest.LoraDataSha256(Dcp) },
+            new Dictionary<string, string> { [DuoRepackManifest.ToolNote] = "DuoRepack merge", ["drop_adaln"] = dropAdaln ? "true" : "false" });
+    }
+
+    /// <summary>Writes <c>realization/adaln_tables</c> as <c>DuoRepack tables</c> does, for <paramref name="times"/>.</summary>
+    public void WriteTables(float[] times, DuoAdalnPrecision precision = DuoAdalnPrecision.Bf16Reference) =>
+        DuoRepacker.WriteAdalnTables(Backbone, times, Tables, precision);
+
     /// <summary>Fake codecs: video pixels follow the window's mean, and audio sample <c>s</c> of channel <c>c</c> of a window is
     /// <c>mean + s·1e-6 + c·0.25</c>, so a soundtrack shows which samples of which block it kept.</summary>
     public static DuoCodecs Codecs() => new(

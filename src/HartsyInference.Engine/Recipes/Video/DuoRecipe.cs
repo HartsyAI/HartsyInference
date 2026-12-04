@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
@@ -31,7 +33,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 
     private const string FamilyId = "duo-v1";
     private const string DistilledId = "duo-v1-distill";
-    private const long HugeDitBytes = 40L << 30;
+    private const long HugeDitBytes = 30L << 30;
 
     private static readonly string[] _causalIds = [FamilyId, "duo-v1-causal", "duo-v1-2-causal"];
     private static readonly string[] _distilledIds = [DistilledId];
@@ -96,7 +98,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             return null;
         }
         string backbone = DuoAssets.BackboneFolder(path);
-        return Directory.Exists(backbone)
+        string merged = Path.Combine(Path.GetDirectoryName(backbone)!, DuoAssets.MergedFolderName);
+        return Directory.Exists(backbone) || Directory.Exists(merged)
             ? null
             : $"{entry.Id} reads the MiniMax-H3 Ref2VA backbone (about 66 GB) from '{backbone}', which is not there and no download "
                 + "provides it. Put the release's shards there, or name a release folder that holds them with --model-path.";
@@ -131,8 +134,31 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                     "Duo needs the full MiniMax-H3 Ref2VA backbone with audio and unpruned adaLN; this checkpoint is a different build.");
             }
             CheckPlannedRequest(context, config);
-            using (DuoLoraSource lora = OpenLora(assets.LoraDirectory))
+            // The tables replace every block adaln_proj (13.0B parameters), so those weights leave the dictionary and are never read again.
+            Dictionary<string, Tensor> tables = LoadAdalnTables(assets, weights, loaders);
+            try
             {
+                transformer.UseDuoAdalnTables(tables);
+            }
+            catch
+            {
+                foreach (Tensor table in tables.Values)
+                {
+                    table.Dispose();
+                }
+                throw;
+            }
+            foreach (string key in weights.Keys.Where(IsBlockAdalnProj).ToList())
+            {
+                weights.Remove(key);
+            }
+            if (assets.Merged)
+            {
+                Logs.Info($"[DuoRecipe] Reading the merged repack in '{Path.GetDirectoryName(assets.BackboneShards[0])}'; no load-time merge.");
+            }
+            else
+            {
+                using DuoLoraSource lora = OpenLora(assets.LoraDirectory);
                 // Merged before LoadWeights, since device caches are keyed on the tensor a layer captured.
                 DuoMergeOptions options = new() { Heads = config.NumAttentionHeads, HeadDim = config.AttentionHeadDim };
                 loaders.AddRange(DuoRepacker.MergeInto(weights, lora, options, line => Logs.Info($"[DuoRecipe] {line}")));
@@ -146,7 +172,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             }
             if (weightBytes >= HugeDitBytes)
             {
-                // Cached casts of a build this size grow without bound.
+                // Cached casts of a build this size grow without bound. The released DiT without its block adaln_proj is about 40 GB.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe");
             }
             DuoCodecs codecs = loadCodecs(assets, loaders);
@@ -174,6 +200,65 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         DuoRunInput input = DuoRunInput.Read(planned, plan.EffectiveSettings, config, distilled);
         input.RequireHistoryFits(config, context.Backend.GetDeviceMemoryUsage());
     }
+
+    /// <summary>The flow times of this release's sampler: <c>grid(51, shift 1)</c> for the causal releases, <c>grid(5, shift 5)</c> for the distilled one.
+    /// The AdaLN tables hold these, and a run whose own grid leaves them is refused.</summary>
+    internal float[] StageTimes => distilled
+        ? DuoSchedule.Grid(DuoSchedule.DistillSteps, DuoSchedule.DistillShift)
+        : DuoSchedule.Grid(DuoSchedule.CausalSteps, DuoSchedule.CausalShift);
+
+    /// <summary>The AdaLN tables for <see cref="StageTimes"/>: the release's <c>DuoRepack tables</c> file when it has one (borrowed from its mapping,
+    /// which joins <paramref name="loaders"/>), else computed here from the block <c>adaln_proj</c> weights with upstream's BF16 rounding. Computing reads
+    /// each block weight once (26 GB from the mapped shards) and holds only the tables (about 1 GB for 51 times, 0.1 GB for 5).</summary>
+    /// <exception cref="NotSupportedException">The weights hold no block adaln_proj (a <c>--drop-adaln</c> merge) and there is no table file, or the file
+    /// lacks a time of the stage.</exception>
+    private Dictionary<string, Tensor> LoadAdalnTables(DuoAssets assets, Dictionary<string, Tensor> weights, List<IDisposable> loaders)
+    {
+        float[] stage = StageTimes;
+        if (assets.AdalnTables is { } file)
+        {
+            CheckpointSource source = CheckpointSource.Open(file);
+            loaders.Add(source);
+            Dictionary<string, Tensor> read = new(source.Weights, StringComparer.Ordinal);
+            float[] held = read.TryGetValue(DuoRepacker.AdalnTimesKey, out Tensor? times) && times.DType == DType.F32
+                ? times.AsReadOnlySpan<float>().ToArray()
+                : throw new InvalidDataException($"'{file}' has no F32 '{DuoRepacker.AdalnTimesKey}'; it is not a DuoRepack tables file.");
+            if (MissingTime(stage, held) is float missing)
+            {
+                throw new NotSupportedException(string.Create(CultureInfo.InvariantCulture,
+                    $"'{file}' holds no table for time {missing:R} of this release's {stage.Length - 1}-step grid; write it with DuoRepack tables --stage {(distilled ? "distill" : "causal")}."));
+            }
+            Logs.Info($"[DuoRecipe] AdaLN tables: {held.Length} times from '{file}'.");
+            return read;
+        }
+        if (!weights.ContainsKey("blocks.0.adaln_proj.linear.weight"))
+        {
+            throw new NotSupportedException(
+                $"The weights hold no block adaln_proj (a --drop-adaln merge) and the release has no realization/{DuoAssets.AdalnTablesRelativePath.Replace('\\', '/')}; "
+                + $"write it with DuoRepack tables --stage {(distilled ? "distill" : "causal")}.");
+        }
+        Stopwatch watch = Stopwatch.StartNew();
+        Dictionary<string, Tensor> built = DuoAdalnTables.Build(weights, stage, DuoAdalnPrecision.Bf16Reference);
+        Logs.Info($"[DuoRecipe] AdaLN tables: {stage.Length} times computed at load in {watch.ElapsedMilliseconds} ms (bf16 reference rounding).");
+        return built;
+    }
+
+    /// <summary>The first of <paramref name="needed"/> that <paramref name="held"/> lacks, compared by bits, or null.</summary>
+    internal static float? MissingTime(IEnumerable<float> needed, IEnumerable<float> held)
+    {
+        HashSet<int> bits = [.. held.Select(BitConverter.SingleToInt32Bits)];
+        foreach (float time in needed)
+        {
+            if (!bits.Contains(BitConverter.SingleToInt32Bits(time)))
+            {
+                return time;
+            }
+        }
+        return null;
+    }
+
+    private static bool IsBlockAdalnProj(string key) =>
+        key.StartsWith("blocks.", StringComparison.Ordinal) && key.Contains(".adaln_proj.", StringComparison.Ordinal);
 
     private DuoLoraSource OpenLora(string directory)
     {

@@ -13,14 +13,16 @@ using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Duo;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Engine.Tests.Duo;
 
 /// <summary>The Duo recipe on the CPU with a synthetic release: construction from the release folder, the output mapping, and the refusals.
 /// The codecs are fakes and nothing here uses released weights.</summary>
-public sealed class DuoRecipeTests : IDisposable
+public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
 {
     private readonly DuoReleaseFixture _release = new();
+    private readonly ITestOutputHelper _output = output;
     private readonly CpuBackend _backend = new();
 
     public void Dispose()
@@ -211,38 +213,143 @@ public sealed class DuoRecipeTests : IDisposable
         Assert.Equal(first.Audio!.Channels[0], second.Audio!.Channels[0]);
     }
 
-    /// <summary>The recipe merges the LoRA at load. A transformer built from the offline repack of the same release, driven by the same
-    /// session, must give the same frames and audio.</summary>
+    /// <summary>The recipe merges the LoRA at load and computes the AdaLN tables from the backbone. A <c>DuoRepack merge --drop-adaln</c> of the
+    /// same release in <c>realization/merged</c> with a <c>DuoRepack tables</c> file must give the same frames and audio, bit for bit, while the
+    /// host owns none of the merged weights. The weight-byte split is printed as the tiny-config memory measurement.</summary>
     [Fact]
-    public async Task TheLoadTimeMergeMatchesTheOfflineRepack()
+    public async Task AMergedRepackWithTablesGivesTheClipOfTheLoadTimeMerge()
     {
-        using DuoRecipePipeline pipeline = Build();
         VideoRequest request = Request();
         VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
-        VideoGenerationResult result = pipeline.Generate(request, settings, null, default);
-
-        string repacked = Path.Combine(_release.Root, "repacked");
-        using (DuoLoraSource lora = DuoLoraSource.FromDcp(_release.Dcp))
+        VideoGenerationResult expected;
+        (long Owned, long Mapped) loadTime;
+        using (DuoRecipePipeline pipeline = Build())
         {
-            DuoRepacker.MergeBackbone(_release.Backbone, lora, repacked,
-                new DuoMergeOptions { Heads = DuoReleaseFixture.Heads, HeadDim = DuoReleaseFixture.HeadDim });
+            expected = pipeline.Generate(request, settings, null, default);
+            loadTime = WeightBytes(pipeline);
         }
-        using CheckpointSource source = CheckpointSource.OpenShards(HfCheckpointDirectory.WeightFiles(repacked));
-        using MiniMaxH3Transformer transformer = MiniMaxH3Components.BuildTransformer(source, DType.F32,
-            out MiniMaxH3Config config, out Dictionary<string, Tensor> weights);
-        transformer.LoadWeights(weights);
-        DuoRunInput input = DuoRunInput.Read(request, settings, config);
-        DuoCodecs codecs = DuoReleaseFixture.Codecs();
-        using DuoStreamCache cache = new(_backend, config.NumLayers, DuoReleaseFixture.Inner, input.CacheRows);
-        using Diffusion.Models.Vae.DuoVideoStreamDecoder video = codecs.Video(_backend);
-        using DuoAudioStreamDecoder audio = codecs.Audio(_backend);
-        DuoOutput expected = new DuoSession(transformer, _backend, config, input.Sample, DuoRopePolicy.New, cache, video, audio)
-            .Run(input.Run);
 
-        byte[] expectedRgb = expected.Video.SelectMany(b => b.Rgb).ToArray();
-        Assert.Equal(expectedRgb, result.Frames.SelectMany(f => f.Rgb).ToArray());
-        Assert.Equal(DuoRecipePipeline.Soundtrack(expected.Audio).Channels[0], result.Audio!.Channels[0]);
+        _release.WriteMerged(dropAdaln: true);
+        _release.WriteTables(new DuoRecipe().StageTimes);
+        Directory.Delete(_release.Backbone, recursive: true);
+        Assert.True(DuoAssets.Resolve(_release.Release, null).Merged);
+        using DuoRecipePipeline merged = Build();
+        VideoGenerationResult result = merged.Generate(request, settings, null, default);
+        (long Owned, long Mapped) onDisk = WeightBytes(merged);
+
+        Assert.Equal(expected.Frames.SelectMany(f => f.Rgb).ToArray(), result.Frames.SelectMany(f => f.Rgb).ToArray());
+        Assert.Equal(expected.Audio!.Channels[0], result.Audio!.Channels[0]);
+        Assert.Equal(expected.Audio.Channels[1], result.Audio.Channels[1]);
+        // Both routes hold the same weight set, without any block adaln_proj; the merged route maps the rewritten weights instead of owning them.
+        Assert.Equal(loadTime.Owned + loadTime.Mapped, onDisk.Owned + onDisk.Mapped);
+        Assert.True(onDisk.Owned < loadTime.Owned, $"merged route owns {onDisk.Owned} bytes, load-time merge {loadTime.Owned}");
+        _output.WriteLine($"tiny config, DiT weight bytes: load-time merge owned {loadTime.Owned} + mapped {loadTime.Mapped}; "
+            + $"merged on disk owned {onDisk.Owned} + mapped {onDisk.Mapped}. Block adaln_proj in the backbone: {BlockAdalnBytes()} bytes, held by neither.");
     }
+
+    /// <summary>A merge that kept its block <c>adaln_proj</c> and no table file: the tables are computed at load from the merged shards, and the
+    /// clip is again that of the load-time merge.</summary>
+    [Fact]
+    public async Task AMergedRepackThatKeptItsAdalnComputesTheTablesAtLoad()
+    {
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        VideoGenerationResult expected;
+        using (DuoRecipePipeline pipeline = Build())
+        {
+            expected = pipeline.Generate(request, settings, null, default);
+        }
+
+        _release.WriteMerged(dropAdaln: false);
+        using DuoRecipePipeline merged = Build();
+
+        Assert.Equal(expected.Frames.SelectMany(f => f.Rgb).ToArray(),
+            merged.Generate(request, settings, null, default).Frames.SelectMany(f => f.Rgb).ToArray());
+    }
+
+    /// <summary>The merged-on-disk loader reads only the manifest, the shard sizes and the LoRA's hash: it accepts a merge of this release's own
+    /// LoRA and refuses anything else before a weight is opened.</summary>
+    [Fact]
+    public void AMergedFolderIsReadOnlyAsAMergeOfThisReleasesOwnLora()
+    {
+        _release.WriteMerged(dropAdaln: true);
+        string manifestPath = Path.Combine(_release.Merged, DuoRepackManifest.FileName);
+        string manifest = File.ReadAllText(manifestPath);
+        DuoAssets assets = DuoAssets.Resolve(_release.Release, null);
+        Assert.True(assets.Merged);
+        Assert.All(assets.BackboneShards, s => Assert.Equal(_release.Merged, Path.GetDirectoryName(s)));
+        Assert.Null(assets.AdalnTables);
+        // The catalog check accepts a release that holds only the merge.
+        Directory.Delete(_release.Backbone, recursive: true);
+        CatalogEntry entry = ModelCatalog.All.Single(e => e.Id == "duo-v1-causal");
+        Assert.Null(DuoRecipe.BackboneRefusal(new ModelSpec { Requested = entry.Id, Modality = Modality.Video, Catalog = entry, LocalPath = _release.Release }));
+
+        string Refusal() => Assert.Throws<NotSupportedException>(() => DuoAssets.Resolve(_release.Release, null)).Message;
+        string sha = DuoRepackManifest.LoraDataSha256(_release.Dcp);
+        File.WriteAllText(manifestPath, manifest.Replace(sha, new string('0', 64), StringComparison.Ordinal));
+        Assert.Contains("Merge this release's own LoRA", Refusal(), StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, manifest.Replace(DuoRepackManifest.LoraSha256Source, "other", StringComparison.Ordinal));
+        Assert.Contains("does not record which LoRA", Refusal(), StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, manifest.Replace("DuoRepack merge", "DuoRepack tables", StringComparison.Ordinal));
+        Assert.Contains("not 'DuoRepack merge'", Refusal(), StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, manifest);
+        File.AppendAllText(Path.Combine(_release.Merged, "model-00002-of-00002.safetensors"), " ");
+        Assert.Contains("changed after the merge", Refusal(), StringComparison.Ordinal);
+        File.Delete(manifestPath);
+        Assert.Contains("DuoRepack merge", Refusal(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ADropAdalnMergeNeedsATableFileThatHoldsTheStage()
+    {
+        _release.WriteMerged(dropAdaln: true);
+        Assert.Contains("DuoRepack tables --stage causal", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+
+        // A table file of the distilled grid lacks most causal times.
+        _release.WriteTables(new DuoRecipe(distilled: true).StageTimes);
+        Assert.Contains("--stage causal", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The tables hold the release's own grid. Two steps at shift 1 fall on the 50-step grid (the fixture runs them); three do not and
+    /// are refused before any work.</summary>
+    [Fact]
+    public async Task ARunWhoseGridTheTablesDoNotHoldIsRefused()
+    {
+        float[] causal = new DuoRecipe().StageTimes, distilled = new DuoRecipe(distilled: true).StageTimes;
+        Assert.Equal((51, 5), (causal.Length, distilled.Length));
+        Assert.Null(DuoRecipe.MissingTime(DuoSchedule.Grid(2, DuoSchedule.CausalShift), causal));
+        Assert.Null(DuoRecipe.MissingTime(DuoSchedule.Grid(DuoSchedule.DistillSteps, DuoSchedule.DistillShift), distilled));
+        Assert.NotNull(DuoRecipe.MissingTime(DuoSchedule.Grid(3, DuoSchedule.CausalShift), causal));
+
+        using DuoRecipePipeline pipeline = Build();
+        string manifest = Path.Combine(_release.RunFolder, "manifest.json");
+        File.WriteAllText(manifest, File.ReadAllText(manifest).Replace("\"steps\": 2", "\"steps\": 3", StringComparison.Ordinal));
+        VideoRequest request = Request() with { Steps = 3 };
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+
+        ArgumentException error = Assert.Throws<ArgumentException>(() => pipeline.Generate(request, settings, null, default));
+        Assert.Contains("AdaLN tables", error.Message, StringComparison.Ordinal);
+    }
+
+    private static (long Owned, long Mapped) WeightBytes(DuoRecipePipeline pipeline)
+    {
+        long owned = 0, mapped = 0;
+        foreach (Tensor tensor in pipeline.Transformer.EnumerateWeights())
+        {
+            long bytes = tensor.DType.ComputeByteCount(tensor.ElementCount);
+            if (tensor.OwnsMemory)
+            {
+                owned += bytes;
+            }
+            else
+            {
+                mapped += bytes;
+            }
+        }
+        return (owned, mapped);
+    }
+
+    private static long BlockAdalnBytes() => DuoReleaseFixture.Layers * 18L * DuoReleaseFixture.Hidden * 6 * sizeof(ushort);
 
     [Fact]
     public async Task AShortWindowEvictsHistoryAndStillPublishesEveryBlock()
