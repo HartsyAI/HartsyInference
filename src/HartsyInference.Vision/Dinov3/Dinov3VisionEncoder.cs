@@ -317,7 +317,7 @@ public sealed class Dinov3VisionEncoder : IDisposable
             throw;
         }
 
-        AttentionLayer attention = layer.Attention;
+        AttentionLayer attention = layer.AttentionFor(backend);
         Tensor attended = attention.AttendHeadMajorOperands(backend, qMh, keys, values, default);
         Tensor flat = attention.MergeHeads(backend, attended, new TensorShape(1, patches, hidden));
         using Tensor patchOut = layer.FinishAttention(backend, patchRows, flat);

@@ -27,6 +27,9 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
     private const string ReferenceVariable = "HARTSY_DEPTHPRO2_REF";
     private const double Tolerance = 1e-4;
 
+    // The default CUDA lane (F16 fused attention) against the CPU F32 lane; the measured F16 error on real photographs is a median of 0.04% and a p95 of 0.24%.
+    private const double FastTolerance = 1e-2;
+
     private static readonly Lazy<string?> CudaFailure = new(() => Probe(Gpu.Cuda));
     private static readonly Lazy<string?> VulkanFailure = new(() => Probe(Gpu.Vulkan));
 
@@ -62,6 +65,20 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
     [DepthPro2GpuFact(Gpu.Cuda)]
     public void CudaDefault_UnbufferedVideo_MatchesCpu() => Video(Gpu.Cuda, DepthPro2VideoMode.Unbuffered);
 
+    // The default CUDA lane: F16 fused attention, plain F32 GEMMs.
+    [DepthPro2GpuFact(Gpu.Cuda)]
+    public void CudaFast_Image_NearCpu_256x384() => Image(Gpu.CudaFast, "a");
+
+    [DepthPro2GpuFact(Gpu.Cuda)]
+    public void CudaFast_ThreeViews_NearCpu() => Views(Gpu.CudaFast);
+
+    [DepthPro2GpuFact(Gpu.Cuda)]
+    public void CudaFast_UnbufferedVideo_NearCpu() => Video(Gpu.CudaFast, DepthPro2VideoMode.Unbuffered);
+
+    // Vulkan has no fused 16-bit attention row: the default attention setting (F16) must leave it at the F32 bound.
+    [DepthPro2GpuFact(Gpu.VulkanFast)]
+    public void VulkanDefaultAttention_Image_MatchesCpu_256x384() => Image(Gpu.VulkanFast, "a");
+
     [DepthPro2GpuFact(Gpu.Vulkan)]
     public void Vulkan_Image_MatchesCpu_256x384() => Image(Gpu.Vulkan, "a");
 
@@ -83,8 +100,8 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         (byte[] rgb, int height, int width) = ReferenceRgb(name);
         using SafeTensorsLoader depthLoader = Load(WeightsVariable);
         using SafeTensorsLoader focalLoader = Load(FocalVariable);
-        DepthPro2Model model = new(new DepthPro2Network(DepthPro2Preset.Small, depthLoader.GetAllTensors()));
-        DepthPro2FocalEstimator estimator = new(focalLoader.GetAllTensors());
+        DepthPro2Model model = Model(gpu, depthLoader);
+        DepthPro2FocalEstimator estimator = Focal(gpu, focalLoader);
         using CpuBackend cpu = new();
         using IBackend device = Open(gpu);
 
@@ -94,7 +111,7 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         {
             double stageError = RelRms(actual[stage], values);
             output.WriteLine($"{gpu} {name} {stage} relRMS {stageError:E2}");
-            Assert.True(stageError <= Tolerance, $"{stage} relRMS {stageError:E2}");
+            Assert.True(stageError <= ToleranceOf(gpu), $"{stage} relRMS {stageError:E2}");
         }
 
         DepthPro2Prediction cpuResult = model.Predict(cpu, [rgb], width, height, focalLengthPx: null, estimator);
@@ -102,8 +119,8 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         Timed(device, model.Network, estimator, rgb, width, height, $"{gpu} {name}");
         double focalError = Math.Abs(gpuResult.FocalLengthPx - cpuResult.FocalLengthPx) / cpuResult.FocalLengthPx;
         output.WriteLine($"{gpu} {name} f_px {gpuResult.FocalLengthPx:F4} vs CPU {cpuResult.FocalLengthPx:F4} (rel {focalError:E2})");
-        Assert.True(focalError <= Tolerance, $"f_px rel {focalError:E2}");
-        CompareMaps($"{gpu} {name}", gpuResult.Maps, cpuResult.Maps, Tolerance);
+        Assert.True(focalError <= ToleranceOf(gpu), $"f_px rel {focalError:E2}");
+        CompareMaps($"{gpu} {name}", gpuResult.Maps, cpuResult.Maps, ToleranceOf(gpu));
     }
 
     // Three overlapping crops of the 256x384 input attend to each other as one set.
@@ -114,8 +131,8 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         byte[][] views = [Crop(rgb, width, 0, 0, viewW, viewH), Crop(rgb, width, 16, 16, viewW, viewH), Crop(rgb, width, 32, 32, viewW, viewH)];
         using SafeTensorsLoader depthLoader = Load(WeightsVariable);
         using SafeTensorsLoader focalLoader = Load(FocalVariable);
-        DepthPro2Model model = new(new DepthPro2Network(DepthPro2Preset.Small, depthLoader.GetAllTensors()));
-        DepthPro2FocalEstimator estimator = new(focalLoader.GetAllTensors());
+        DepthPro2Model model = Model(gpu, depthLoader);
+        DepthPro2FocalEstimator estimator = Focal(gpu, focalLoader);
         using CpuBackend cpu = new();
         using IBackend device = Open(gpu);
 
@@ -123,8 +140,8 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         DepthPro2Prediction gpuResult = model.Predict(device, views, viewW, viewH, focalLengthPx: null, estimator);
         double focalError = Math.Abs(gpuResult.FocalLengthPx - cpuResult.FocalLengthPx) / cpuResult.FocalLengthPx;
         output.WriteLine($"{gpu} views f_px {gpuResult.FocalLengthPx:F4} vs CPU {cpuResult.FocalLengthPx:F4} (rel {focalError:E2})");
-        Assert.True(focalError <= Tolerance, $"f_px rel {focalError:E2}");
-        CompareMaps($"{gpu} views", gpuResult.Maps, cpuResult.Maps, Tolerance);
+        Assert.True(focalError <= ToleranceOf(gpu), $"f_px rel {focalError:E2}");
+        CompareMaps($"{gpu} views", gpuResult.Maps, cpuResult.Maps, ToleranceOf(gpu));
     }
 
     // Eight sliding 128x160 crops: buffered clips of 4 overlapping by 2 (the last clip pulled back), or a 3-frame ring that wraps.
@@ -135,7 +152,7 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         byte[][] frames = new byte[count][];
         for (int i = 0; i < count; i++) frames[i] = Crop(rgb, width, 24 * i, 8 * i, frameW, frameH);
         using SafeTensorsLoader depthLoader = Load(WeightsVariable);
-        DepthPro2Network network = new(DepthPro2Preset.Small, depthLoader.GetAllTensors());
+        DepthPro2Network network = Model(gpu, depthLoader).Network;
         using CpuBackend cpu = new();
         using IBackend device = Open(gpu);
         (int window, int overlap) = mode == DepthPro2VideoMode.Buffered ? (4, 2) : (3, 0);
@@ -143,7 +160,7 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         List<DepthPro2Map> expected = RunVideo(network, cpu, frames, frameW, frameH, window, overlap, mode);
         List<DepthPro2Map> actual = RunVideo(network, device, frames, frameW, frameH, window, overlap, mode);
         Assert.Equal(count, actual.Count);
-        CompareMaps($"{gpu} {mode.ToString().ToLowerInvariant()} video", actual, expected, Tolerance);
+        CompareMaps($"{gpu} {mode.ToString().ToLowerInvariant()} video", actual, expected, ToleranceOf(gpu));
     }
 
     private static List<DepthPro2Map> RunVideo(DepthPro2Network network, IBackend backend, byte[][] frames, int width, int height, int window,
@@ -274,6 +291,40 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
         return (File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(meta)!, $"{name}_rgb_u8.bin")), shape[0], shape[1]);
     }
 
+    // The exact lanes pin numerics.depthPro2Attention=f32 while the model is built (it is read there), so they stay held to the F32 bound whatever the default is;
+    // the fast lane takes the default (F16 fused attention) and is held to FastTolerance.
+    private static DepthPro2Model Model(Gpu gpu, SafeTensorsLoader loader)
+    {
+        string? previous = KnobStore.HasOverride(EngineKnobs.DepthPro2Attention) ? EngineKnobs.DepthPro2Attention.Value : null;
+        if (gpu is not (Gpu.CudaFast or Gpu.VulkanFast)) KnobStore.Set(EngineKnobs.DepthPro2Attention, "f32");
+        try
+        {
+            return new DepthPro2Model(new DepthPro2Network(DepthPro2Preset.Small, loader.GetAllTensors()));
+        }
+        finally
+        {
+            if (previous is not null) KnobStore.Set(EngineKnobs.DepthPro2Attention, previous);
+            else KnobStore.Clear(EngineKnobs.DepthPro2Attention);
+        }
+    }
+
+    private static DepthPro2FocalEstimator Focal(Gpu gpu, SafeTensorsLoader loader)
+    {
+        string? previous = KnobStore.HasOverride(EngineKnobs.DepthPro2Attention) ? EngineKnobs.DepthPro2Attention.Value : null;
+        if (gpu is not (Gpu.CudaFast or Gpu.VulkanFast)) KnobStore.Set(EngineKnobs.DepthPro2Attention, "f32");
+        try
+        {
+            return new DepthPro2FocalEstimator(loader.GetAllTensors());
+        }
+        finally
+        {
+            if (previous is not null) KnobStore.Set(EngineKnobs.DepthPro2Attention, previous);
+            else KnobStore.Clear(EngineKnobs.DepthPro2Attention);
+        }
+    }
+
+    private static double ToleranceOf(Gpu gpu) => gpu == Gpu.CudaFast ? FastTolerance : Tolerance;
+
     private static SafeTensorsLoader Load(string variable)
     {
         SafeTensorsLoader loader = new();
@@ -285,7 +336,7 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
     // whatever override was there before.
     private static IBackend Open(Gpu gpu)
     {
-        if (gpu == Gpu.Vulkan) return new VulkanBackend();
+        if (gpu is Gpu.Vulkan or Gpu.VulkanFast) return new VulkanBackend();
         bool fp32 = gpu == Gpu.CudaFp32;
         bool? noTf32 = KnobStore.HasOverride(EngineKnobs.NoTf32) ? EngineKnobs.NoTf32.Value : null;
         bool? sdpaNoTf32 = KnobStore.HasOverride(EngineKnobs.SdpaNoTf32) ? EngineKnobs.SdpaNoTf32.Value : null;
@@ -336,7 +387,7 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
                 }
             }
 
-            string? failure = (gpu == Gpu.Vulkan ? VulkanFailure : CudaFailure).Value;
+            string? failure = (gpu is Gpu.Vulkan or Gpu.VulkanFast ? VulkanFailure : CudaFailure).Value;
             if (failure is not null) Skip = $"SKIPPED: no usable {gpu} device ({failure}); the GPU comparison did not run.";
         }
     }
@@ -346,7 +397,9 @@ public sealed class DepthPro2GpuParityTests(ITestOutputHelper output)
     {
         Cuda,
         CudaFp32,
+        CudaFast,
         Vulkan,
+        VulkanFast,
     }
 }
 
