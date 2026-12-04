@@ -97,6 +97,20 @@ internal static class ZImageTinyFixture
         return t;
     }
 
+    /// <summary>Writes finite garbage into every pad row [realLen, paddedLen) of a padded [B, paddedLen, hidden] tensor; the body of a
+    /// <c>PadFillHook</c> that must not change any valid token.</summary>
+    internal static void ScribblePad(Tensor t, int realLen, int paddedLen)
+    {
+        int hidden = (int)t.Shape[2];
+        int batch = (int)t.Shape[0];
+        Span<float> s = t.AsSpan<float>();
+        Random rng = new(99);
+        for (int b = 0; b < batch; b++)
+            for (int row = realLen; row < paddedLen; row++)
+                for (int d = 0; d < hidden; d++)
+                    s[(b * paddedLen + row) * hidden + d] = ((float)rng.NextDouble() * 2f - 1f) * 1000f;
+    }
+
     /// <summary>SHA-256 over the raw F32 bytes of a tensor, for bit-exact golden comparisons.</summary>
     internal static string Digest(Tensor t)
     {

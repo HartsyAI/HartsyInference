@@ -1,109 +1,22 @@
-using System.Text.RegularExpressions;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
-using HartsyInference.ModelAssets.CheckpointConverters;
-using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
+using static HartsyInference.Diffusion.Tests.MingImageFixture;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>Tiny Ming-Image DiT parity against the fixture reference (<c>Fixtures/Ming</c>, from <c>tools/ming-reference/dit_reference.py</c>).
-/// The reference is a re-implementation, not upstream-executed (see <c>meta.json</c>), so these tests hold the engine to the
-/// reference's own outputs, not to upstream.
+/// <summary>Tiny Ming-Image DiT parity against the fixture reference (<c>Fixtures/Ming</c>).
 /// <para>Acceptance, written before the first run: relative L2 ≤ 1e-3 and max absolute error ≤ 5e-3 on the 1×16×8×12 output.
 /// The weights are the fixture's BF16 tensors, read as the engine reads them, so no F32 re-rounding is involved.</para>
 /// <para>Geometry: 4×6 packed image tokens (24, padded to 32) and a 256-row caption stream plus a directvlm stream of L rows.
 /// L=20 gives 276 caption rows (padded to 288); L=32 gives 288 (no caption pad). Both run the ZeroMasked route.</para></summary>
-public sealed unsafe class MingImageDitParityTests
+public sealed class MingImageDitParityTests
 {
     private const double RelL2Tolerance = 1e-3;
     private const float MaxAbsTolerance = 5e-3f;
-
-    private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ming", name);
-
-    /// <summary>The fixture's dit_config.json, expressed as an engine config. The timestep MLP is 256 → 1024 → 64, so the AdaLN width is 64.</summary>
-    private static ZImageConfig Config() => new()
-    {
-        IsBase = true,
-        PadStrategy = ZImagePadStrategy.ZeroMasked,
-        HiddenSize = 64,
-        NumHeads = 4,
-        HeadDim = 16,
-        NumLayers = 2,
-        NumRefinerLayers = 1,
-        FfnDim = 170,
-        CapFeatDim = 48,
-        AxesDims = [4, 6, 6],
-        RopeTheta = 256f,
-        TimestepScale = 1000f,
-        NormEps = 1e-5f,
-        InChannels = 16,
-        PatchSize = 2,
-        FramePatchSize = 1,
-        SeqMultiOf = 32,
-    };
-
-    /// <summary>Converter-named weights (the embedder aliases are renamed by the converter), with the split diffusers attention
-    /// fused by the shared <see cref="CheckpointConvertUtils.FuseSplitAttention"/>. Production loading of the bf16 split-QKV
-    /// Ming DiT is not wired in this PR (the Quants milestone); the fixture reaches the engine only through this test.</summary>
-    private static Dictionary<string, Tensor> EngineWeights(SafeTensorsLoader loader)
-    {
-        Dictionary<string, Tensor> raw = new();
-        foreach (string key in loader.Descriptors.Keys)
-            raw[key] = loader.GetTensor(key);
-
-        Dictionary<string, Tensor> weights = ZImageCheckpointConverter.Convert(raw).Transformer;
-        CheckpointConvertUtils.FuseSplitAttention(weights);
-        return weights;
-    }
-
-    /// <summary>Reads a little-endian float32 <c>.npy</c> (v1 or v2 header) into an F32 tensor of the header's shape.</summary>
-    private static Tensor Npy(string name, out int[] shape)
-    {
-        byte[] file = File.ReadAllBytes(Fixture(name));
-        int headerLen = file[6] == 1 ? BitConverter.ToUInt16(file, 8) : (int)BitConverter.ToUInt32(file, 8);
-        int dataStart = (file[6] == 1 ? 10 : 12) + headerLen;
-        string header = System.Text.Encoding.ASCII.GetString(file, file[6] == 1 ? 10 : 12, headerLen);
-        Assert.Contains("'<f4'", header);
-        Assert.Contains("'fortran_order': False", header);
-        shape = Regex.Matches(Regex.Match(header, @"'shape': \(([^)]*)\)").Groups[1].Value, @"\d+")
-            .Select(m => int.Parse(m.Value)).ToArray();
-
-        long count = 1;
-        foreach (int d in shape) count *= d;
-        Assert.Equal(count * 4, file.Length - dataStart);
-
-        Tensor t = new(new TensorShape(shape.Select(d => (long)d).ToArray()), DType.F32);
-        Span<float> dst = t.AsSpan<float>();
-        for (long i = 0; i < count; i++)
-            dst[(int)i] = BitConverter.ToSingle(file, dataStart + (int)i * 4);
-        return t;
-    }
-
-    private static Tensor Npy(string name)
-    {
-        Tensor t = Npy(name, out _);
-        return t;
-    }
-
-    private static (float MaxAbs, double RelL2) Compare(Tensor actual, Tensor expected)
-    {
-        ReadOnlySpan<float> a = actual.AsSpan<float>(), e = expected.AsSpan<float>();
-        Assert.Equal(e.Length, a.Length);
-        float maxAbs = 0;
-        double num = 0, den = 0;
-        for (int i = 0; i < e.Length; i++)
-        {
-            float d = a[i] - e[i];
-            maxAbs = Math.Max(maxAbs, MathF.Abs(d));
-            num += (double)d * d;
-            den += (double)e[i] * e[i];
-        }
-        return (maxAbs, Math.Sqrt(num / den));
-    }
 
     [Theory]
     [InlineData(20)]
@@ -112,7 +25,7 @@ public sealed unsafe class MingImageDitParityTests
     {
         using IBackend cpu = new CpuBackend();
         using SafeTensorsLoader loader = new();
-        loader.Load(Fixture("dit.safetensors"));
+        loader.Load(Path("dit.safetensors"));
         using ZImageTransformer transformer = new(Config());
         transformer.LoadWeights(EngineWeights(loader));
 
