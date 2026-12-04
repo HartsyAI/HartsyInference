@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
@@ -77,6 +78,21 @@ public sealed class MingImagePipeline
     {
         using Tensor finalLatent = DenoisePrompt(encoder, prompt, width, height, steps, cfgScale, seed);
         return _vae.DecodeWithinBudget(_backend, finalLatent);
+    }
+
+    /// <summary>Pixel bytes of a decoded Ming-Image tensor <c>[1, 4, H, W]</c>: RGB from channels 0–2 and alpha from channel 3,
+    /// both through the shared <see cref="ImagePostProcessor"/> mapping (<c>(x + 1) / 2</c> clamped to [0, 1], rounded to 8 bits). The
+    /// same mapping diffusers' <c>VaeImageProcessor.denormalize</c> applies (see <see cref="MingImageVaeOutput"/>). Alpha is returned
+    /// even when opaque; the recipe decides whether an opaque alpha becomes <c>ImageResult.Alpha = null</c>.</summary>
+    public static (byte[] Rgb, byte[] Alpha) ToPixelBytes(Tensor decoded)
+    {
+        ArgumentNullException.ThrowIfNull(decoded);
+        if (decoded.Shape.Rank != 4 || decoded.Shape[0] != 1 || decoded.Shape[1] != MingImageVaeOutput.Channels)
+            throw new ArgumentException($"Expected a decoded Ming-Image tensor [1, {MingImageVaeOutput.Channels}, H, W]; got {decoded.Shape}.", nameof(decoded));
+        byte[] rgb = ImagePostProcessor.TensorToRgbBytes(decoded);
+        byte[] alpha = ImagePostProcessor.TensorToChannelBytes(decoded, MingImageVaeOutput.AlphaChannel)
+            ?? throw new InvalidOperationException("The decoded tensor has no alpha channel.");
+        return (rgb, alpha);
     }
 
     /// <summary>The encode-and-denoise half of <see cref="GenerateFromPrompt"/>: the final latent. The caller disposes it.</summary>

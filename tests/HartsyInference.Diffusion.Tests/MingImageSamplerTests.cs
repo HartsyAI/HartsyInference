@@ -183,6 +183,21 @@ public sealed class MingImageSamplerTests
         Assert.All(latent.AsSpan<float>().ToArray(), v => Assert.True(float.IsFinite(v)));
     }
 
+    [Fact]
+    public void ToPixelBytes_MapsRgbAndAlphaFromTheirChannels_ThroughTheSharedUnitMapping()
+    {
+        // NCHW, two pixels. Each channel's values go through (x + 1) / 2 clamped to [0, 1], rounded to 8 bits.
+        // Pixel 0: R -1 -> 0, G 0 -> 128, B -3 -> 0, A 2 -> 255. Pixel 1: R 1 -> 255, G 3 -> 255, B 0.5 -> 191, A -1 -> 0.
+        using Tensor decoded = new(new TensorShape(1, 4, 1, 2), DType.F32);
+        float[] values = [-1f, 1f, 0f, 3f, -3f, 0.5f, 2f, -1f];
+        values.CopyTo(decoded.AsSpan<float>());
+
+        (byte[] rgb, byte[] alpha) = MingImagePipeline.ToPixelBytes(decoded);
+
+        Assert.Equal(new byte[] { 0, 128, 0, 255, 255, 191 }, rgb);
+        Assert.Equal(new byte[] { 255, 0 }, alpha);
+    }
+
     /// <summary>Float32 parity at one ulp. The fixture's arrays come from torch's float32 path; the engine computes the same
     /// shift in float64 and rounds once. The two agree on every element but one: the last nonzero sigma, 1 ulp apart
     /// (<c>0.0038464348763</c> against <c>0.0038464346435</c>), which carries into its timestep and model time.</summary>
