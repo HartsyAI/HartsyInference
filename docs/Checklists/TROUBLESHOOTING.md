@@ -1492,6 +1492,11 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   the pipeline decode ran 55 s instead of 16 s (chunks of one); past 2^31 elements it refused the clip. Decode in latent-frame chunks (`HunyuanVideo15Vae.Decode(backend, latent,
   chunkFrames)`, the reference's T-cache scheme: causal-conv tails, attention history, first-frame upsample flag) and size the chunk from an activation budget
   (256 MiB for MovieRoll). Measured on the 3060: whole 42.5 s at 7,990 MiB, chunks of two 16.6 s at 8,929 MiB, chunks of one 13.9 s at 7,123 MiB.
+- **An out-of-memory error right after a denoise step is not always the decode.** Match the refused size against the run's tensors first. Duo's 1.2 causal
+  release at 640x832 (one block, RTX 4090, `cd1651d31`) asked for 71.1 MiB after its second step: one 2600-row key slice of 56 heads by 128, so the history
+  commit, not the VAE decode. That commit held every transformer block's full keys and values and then sliced them all, beside about 10 GB of codec weights
+  placed before the denoise (derived from the code and the log; after the fix 640x832, 640x1024 and 640x1280 completed on the 4090, JOB B1e). Slice each block as it finishes, place codecs only around their decodes, and plan
+  both peaks before the load (`DuoMemoryPlan`).
 - **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
   noise from one `torch.Generator`; seeding each draw with `seed + i` reproduces only the first. Keep the stream (`TorchCompatibleNoise.Stream`) and replay the
   reference's draws in call order when comparing.

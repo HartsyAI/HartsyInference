@@ -67,7 +67,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         backend => new DuoVideoStreamDecoder(backend, Video),
         backend => new DuoAudioStreamDecoder(backend, Audio, AudioIn, DuoCodecSpec.AudioHop, DuoCodecSpec.Get("duo_5_17").AudioLatents,
             lookaheadSteps: 0, contextSteps: 0),
-        static () => []);
+        static () => [], static () => []);
 
     /// <summary><see cref="Codecs()"/> with a video VAE encoder for portraits.</summary>
     public static DuoCodecs Codecs(MiniMaxH3VideoVaeEncoder encoder) => Codecs() with { ReferenceEncoder = encoder };
@@ -171,7 +171,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         }
     }
 
-    private static Tensor Video(Tensor window)
+    internal static Tensor Video(Tensor window)
     {
         int frames = DuoVideoDecodePlan.RawFramesFor((int)window.Shape[2]);
         int height = (int)window.Shape[3] * 16, width = (int)window.Shape[4] * 16;
@@ -185,7 +185,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         return output;
     }
 
-    private static Tensor Audio(Tensor window)
+    internal static Tensor Audio(Tensor window)
     {
         int samples = (int)window.Shape[3] * DuoCodecSpec.AudioHop;
         float mean = Mean(window);
