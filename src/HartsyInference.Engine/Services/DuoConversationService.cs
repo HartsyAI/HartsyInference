@@ -45,10 +45,13 @@ public static class DuoConversationService
             Prompt = "", Width = request.Width, Height = request.Height, Steps = request.Steps, Frames = 17,
             Extra = new Dictionary<string, object> { [DuoRecipePipeline.ConversationKey] = "1" },
         };
-        VideoPlan plan = await ((IVideoPlanningService)engine.Video).PlanAsync(request.Model, video, cancel).ConfigureAwait(false);
+        VideoPlan plan = VideoRequestExecutionBinding.RequirePlannedState(
+            await engine.VideoPlanning.PlanAsync(request.Model, video, cancel).ConfigureAwait(false));
         plan.ThrowIfInvalid();
         VideoEffectiveSettings settings = plan.EffectiveSettings;
         List<IDisposable> owned = [];
+        IDuoRealization? realization = null;
+        IDuoUserSpeechTranscriber? transcriber = null;
         try
         {
             LeasedVideoRecipe leased = await Task.Run(() => engine.GetOrConstructVideoRecipeLeased(plan.Model,
@@ -56,6 +59,15 @@ public static class DuoConversationService
             owned.Add(leased.Lease);
             DuoRecipePipeline pipeline = leased.Pipeline as DuoRecipePipeline
                 ?? throw new ArgumentException($"'{request.Model.Requested}' is not a Duo release.", nameof(request));
+            // Opened before the Intent and the recogniser load: it places nothing, and an off-grid step count or a bad window is refused here.
+            realization = pipeline.OpenConversation(new DuoRealizationOptions
+            {
+                Width = settings.Width, Height = settings.Height, Steps = settings.Steps, Shift = settings.FlowShift, WindowFrames = request.WindowFrames,
+                Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
+            });
+            transcriber = request.SpeechModel is { } speech
+                ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
+                : null;
 
             IBackend primary = engine.ComputeBackend;
             List<IBackend> extra = [];
@@ -79,26 +91,20 @@ public static class DuoConversationService
             (DuoIntentVisual visual, Qwen3VlEncodedVision encoded) = EncodeStill(intent, request.UserImage);
             owned.Insert(0, encoded);
 
-            IDuoUserSpeechTranscriber? transcriber = request.SpeechModel is { } speech
-                ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
-                : null;
             IReadOnlyList<DuoDeviceNeed> intentDevices = [.. new[] { primary }.Concat(extra).Select(b => Held(b))];
-            IDuoRealization realization = pipeline.OpenConversation(new DuoRealizationOptions
-            {
-                Width = settings.Width, Height = settings.Height, Steps = settings.Steps,
-                Shift = settings.FlowShift ?? throw new InvalidOperationException("The Duo recipe declares a flow shift."),
-                WindowFrames = request.WindowFrames, Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
-                IntentBytesHere = intentDevices[0].IntentBytes,
-            });
             IBackend[] gated = [primary, .. extra];
             // The session owns these from here, whether it opens or refuses.
             List<IDisposable> handed = [.. owned];
+            (IDuoRealization opened, IDuoUserSpeechTranscriber? hearing) = (realization, transcriber);
             owned.Clear();
-            return DuoConversationSession.Open(stream, intent.Tokens, visual, realization, transcriber, intentDevices, request.Options, handed,
+            (realization, transcriber) = (null, null);
+            return DuoConversationSession.Open(stream, intent.Tokens, visual, opened, hearing, intentDevices, request.Options, handed,
                 () => DeviceGate.AcquireAll(gated));
         }
         catch
         {
+            realization?.Dispose();
+            transcriber?.Dispose();
             foreach (IDisposable item in owned)
             {
                 item.Dispose();

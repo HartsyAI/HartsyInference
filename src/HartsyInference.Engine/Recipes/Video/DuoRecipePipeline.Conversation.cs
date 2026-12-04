@@ -29,10 +29,16 @@ public sealed partial class DuoRecipePipeline
         if (options.WindowFrames < smallest)
             throw new ArgumentException($"A conversation keeps a window of at least {smallest} frames; got {options.WindowFrames}.", nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxBodyRows);
-        if (DuoRunInput.MissingTime(DuoSchedule.Grid(options.Steps, options.Shift), DuoRunInput.StageTimes(_distilled)) is float missing)
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Steps);
+        double shift = options.Shift ?? (_distilled ? DuoSchedule.DistillShift : DuoSchedule.CausalShift);
+        if (DuoRunInput.MissingTime(DuoSchedule.Grid(options.Steps, shift), DuoRunInput.StageTimes(_distilled)) is float missing)
+        {
+            IReadOnlyList<int> fitting = DuoRunInput.StepsOnStageGrid(shift, _distilled);
             throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
-                $"{options.Steps} steps at shift {options.Shift} reach time {missing:R}, which is not on this release's step grid."), nameof(options));
-        return new Realization(this, options);
+                $"{options.Steps} steps at shift {shift} reach time {missing:R}, which is not on this release's step grid; the steps that fit are: "
+                + $"{string.Join(", ", fitting)}."), nameof(options));
+        }
+        return new Realization(this, options with { Shift = shift });
     }
 
     /// <summary>The Realization of one conversation over this pipeline's DiT and codecs.</summary>
@@ -67,7 +73,7 @@ public sealed partial class DuoRecipePipeline
             long need = history + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, _owner._backend);
             Core.Backends.DeviceMemoryUsage memory = _owner._backend.GetDeviceMemoryUsage();
             long available = memory.TotalBytes <= 0 ? -1 : memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
-            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available, _options.IntentBytesHere, need, history);
+            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available, 0, need, history);
         }
 
         public void Prefill(float[] sharedRows, int rows)
@@ -114,7 +120,7 @@ public sealed partial class DuoRecipePipeline
             PlacePhase();
             try
             {
-                return stream.Generate(bodyRows, rows, video, audio, _options.Steps, _options.Shift, renoise, onStep, cancel);
+                return stream.Generate(bodyRows, rows, video, audio, _options.Steps, _options.Shift!.Value, renoise, onStep, cancel);
             }
             finally
             {
