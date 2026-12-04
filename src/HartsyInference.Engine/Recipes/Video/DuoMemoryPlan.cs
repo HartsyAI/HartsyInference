@@ -16,9 +16,12 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// <param name="DecodeBytes">The largest decode's scratch beside its weights.</param>
 internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long CodecBytes, long LargestCodecWeightBytes, long DecodeBytes)
 {
-    /// <summary>Room a decode keeps beyond its estimate, for library workspaces the estimate does not count. Provisional: to be set from the smallest
-    /// free reading at a decode on the RTX 4090.</summary>
+    /// <summary>Room a decode keeps beyond its estimate, for library workspaces the estimate does not count.</summary>
     public const long DecodeHeadroomBytes = 256L << 20;
+
+    /// <summary>Spare memory a placed decode must leave, or the decoders upload their weights per operation instead: the estimate under-counts a
+    /// placed decode, and a placement that fails costs a full read of the weights first (RTX 4090 runs in PR #1620).</summary>
+    public const long PlacementMarginBytes = 1536L << 20;
 
     /// <summary>The history and a cached forward.</summary>
     public long DenoisePeakBytes => HistoryBytes + ForwardBytes;
@@ -58,8 +61,9 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     public static long? Available(DeviceMemoryUsage memory) =>
         memory.TotalBytes <= 0 ? null : memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
 
-    /// <summary>Whether the decoders' weights are placed for their calls: when the placed decode fits <paramref name="available"/> (null fits).</summary>
-    public bool PlacesCodecs(long? available) => available is not long free || PlacedDecodePeakBytes <= free;
+    /// <summary>Whether the decoders' weights are placed for their calls: when the placed decode fits <paramref name="available"/> with
+    /// <see cref="PlacementMarginBytes"/> to spare (null fits).</summary>
+    public bool PlacesCodecs(long? available) => available is not long free || PlacedDecodePeakBytes + PlacementMarginBytes <= free;
 
     /// <summary>The run's peak with the decode as <see cref="PlacesCodecs"/> chooses it.</summary>
     public long PeakBytes(bool placesCodecs) => Math.Max(DenoisePeakBytes, placesCodecs ? PlacedDecodePeakBytes : StreamedDecodePeakBytes);

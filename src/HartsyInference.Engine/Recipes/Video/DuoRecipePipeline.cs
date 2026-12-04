@@ -99,8 +99,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
                 _config.NumAttentionHeads * _config.AttentionHeadDim, input.CacheRows);
             using DuoVideoStreamDecoder video = _codecs.Video(_backend);
             using DuoAudioStreamDecoder audio = _codecs.Audio(_backend);
+            // A decoder whose placement ran out of memory is not placed again in this run: the next attempt fails the same way, after another full read.
+            HashSet<DuoCodecKind> unplaceable = [];
             DuoSession session = new(_transformer, _backend, _config, input.Sample, DuoRopePolicy.New, cache, video, audio,
-                kind => DecodeScope(kind, placeCodecs));
+                kind => DecodeScope(kind, placeCodecs, unplaceable));
             Action<int>? onStep = progress is null
                 ? null
                 : done => progress.Report(new StepPreview { Step = done, TotalSteps = totalSteps });
@@ -149,8 +151,9 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>Opens one decoder call: a streamed DiT's weights and the pool are cleared, then that decoder's weights are placed when the plan says
-    /// they fit (<paramref name="place"/>), whatever the VRAM profile says, so neither the denoise nor the other decoder holds them.</summary>
-    private IDisposable DecodeScope(DuoCodecKind kind, bool place)
+    /// they fit (<paramref name="place"/>) and no placement of it failed earlier in the run (<paramref name="unplaceable"/>), whatever the VRAM
+    /// profile says, so neither the denoise nor the other decoder holds them.</summary>
+    private IDisposable DecodeScope(DuoCodecKind kind, bool place, HashSet<DuoCodecKind> unplaceable)
     {
         _backend.Sync();
         if (!_dit.IsResident)
@@ -161,9 +164,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         try
         {
             long start = Stopwatch.GetTimestamp();
-            if (place)
+            if (place && !unplaceable.Contains(kind) && !TryPreload(Codec(kind), $"{kind} codec"))
             {
-                TryPreload(Codec(kind), $"{kind} codec");
+                unplaceable.Add(kind);
+                Logs.Warning($"[Duo] The {kind} decoder is not placed again in this run; its later calls upload their weights per operation.");
             }
             Logs.Info($"[Duo] Device memory at a {kind} decode (weights " + (Codec(kind).IsResident
                 ? $"placed in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms" : "uploaded per operation")
@@ -271,16 +275,19 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         return fits;
     }
 
-    private static void TryPreload(ResidentWeights weights, string label)
+    /// <summary>Preloads <paramref name="weights"/>; false when they did not fit.</summary>
+    private static bool TryPreload(ResidentWeights weights, string label)
     {
         try
         {
             weights.Preload();
+            return true;
         }
         catch (OutOfVramException ex)
         {
             // Residency is an optimization: without it each operation uploads its own weights.
             Logs.Warning($"[Duo] {label} preload did not fit ({ex.Message}); streaming per call.");
+            return false;
         }
     }
 

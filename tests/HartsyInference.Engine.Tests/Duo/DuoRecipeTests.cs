@@ -687,8 +687,8 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
         ArgumentException error = Assert.Throws<ArgumentException>(
             () => plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, -1, -1, -1, -1), 64, 64));
         Assert.Contains(DuoRecipePipeline.WindowFramesKey, error.Message, StringComparison.Ordinal);
-        Assert.Equal(needed >= plan.PlacedDecodePeakBytes, plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, 10, 9, 0, 0), 64, 64));
-        long placed = Math.Max(needed, plan.PlacedDecodePeakBytes);
+        Assert.Equal(needed >= plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes, plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, 10, 9, 0, 0), 64, 64));
+        long placed = Math.Max(needed, plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes);
         Assert.True(plan.RequireFits(new DeviceMemoryUsage(placed, 2 * placed, -1, -1, -1, -1), 64, 64));
         Assert.True(plan.RequireFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), 64, 64));
     }

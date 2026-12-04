@@ -111,7 +111,8 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         Assert.DoesNotContain(device.Events, e => e.Kind.StartsWith("step", StringComparison.Ordinal) || e.Kind.StartsWith("place", StringComparison.Ordinal));
     }
 
-    /// <summary>Codecs whose placement runs out of memory decode with their weights uploaded per call, and still leave the device afterwards.</summary>
+    /// <summary>Codecs whose placement runs out of memory decode with their weights uploaded per call, are not placed again in the run (the retry
+    /// would fail the same way after another full read), and still leave the device afterwards.</summary>
     [Fact]
     public async Task CodecsThatDoNotFitDecodeUnplacedAndAreFreedAfterEachCall()
     {
@@ -124,8 +125,10 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
 
         Assert.Equal(DuoReleaseFixture.Frames, result.Frames.Count);
         Assert.All(device.Events.Where(e => e.Kind.StartsWith("decode", StringComparison.Ordinal)), e => Assert.False(e.VideoPlaced || e.AudioPlaced));
+        Assert.Equal(1, device.Events.Count(e => e.Kind == "place video"));
+        Assert.Equal(1, device.Events.Count(e => e.Kind == "place audio"));
         // The refused placement frees what it uploaded, and each call's end frees the weights by name.
-        Assert.True(device.Events.Count(e => e.Kind == "free video") >= 2 * DuoReleaseFixture.Blocks);
+        Assert.True(device.Events.Count(e => e.Kind == "free video") >= DuoReleaseFixture.Blocks + 1);
         Assert.Equal(0, device.ResidentBytes);
     }
 
@@ -183,14 +186,15 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>The released model (50 blocks of 56 heads of 128, F32 history), one 17-frame block with a 34-frame window, on the 4090 reading, which
-    /// had 13.45 GB free beside both codecs. A decode places its decoder's weights when history, weights, scratch and headroom fit; otherwise it
-    /// uploads them per operation, and only a run that does not fit that way either is refused. The history rows are <c>reference + 64 shared + one
+    /// had 13.45 GB free beside both codecs. A decode places its decoder's weights when history, weights, scratch and headroom fit with the placement
+    /// margin to spare (640x832 ran placed on the 4090; 640x1024's placement failed there); otherwise it uploads them per operation, and only a run
+    /// that does not fit that way either is refused. The history rows are <c>reference + 64 shared + one
     /// block</c>, as a run folder made by <c>make_duo_run.py</c> gives them. Derived from the code and one reading, not measured.</summary>
     [Theory]
     [InlineData(320, 384, 842, "placed")]
     [InlineData(448, 640, 1802, "placed")]
     [InlineData(640, 832, 3242, "placed")]
-    [InlineData(640, 1024, 3962, "placed")]
+    [InlineData(640, 1024, 3962, "streamed")]
     [InlineData(640, 1280, 4922, "streamed")]
     [InlineData(1024, 1280, 7802, "refused")]
     public async Task TheReleasedModelPlansOnThe4090Reading(int width, int height, int rows, string decode)
@@ -214,8 +218,8 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         DeviceMemoryUsage reading = new(FreeWithCodecs + VideoDecoderBytes, 25_252_000_000L, -1, -1, -1, -1);
         _output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"{width}x{height}: rows {input.CacheRows}; {plan.Describe(plan.PlacesCodecs(reading.FreeBytes))}; available {reading.FreeBytes / 1e9:F2} GB, "
-            + $"placed decode margin {(reading.FreeBytes - plan.PlacedDecodePeakBytes) / 1e9:F2} GB, streamed decode margin "
-            + $"{(reading.FreeBytes - plan.StreamedDecodePeakBytes) / 1e9:F2} GB, denoise margin {(reading.FreeBytes - plan.DenoisePeakBytes) / 1e9:F2} GB"));
+            + $"placed decode margin {(reading.FreeBytes - plan.PlacedDecodePeakBytes - DuoMemoryPlan.PlacementMarginBytes) / 1e9:F2} GB after the "
+            + $"placement margin, streamed decode margin {(reading.FreeBytes - plan.StreamedDecodePeakBytes) / 1e9:F2} GB, denoise margin {(reading.FreeBytes - plan.DenoisePeakBytes) / 1e9:F2} GB"));
 
         Assert.Equal(rows, input.CacheRows);
         Assert.Equal(rows * 50L * 2 * 56 * 128 * sizeof(float), plan.HistoryBytes);
