@@ -139,11 +139,13 @@ public sealed class Dinov3VisionEncoder : IDisposable
 
     /// <summary><see cref="EncodeIntermediates(IBackend, Tensor, ReadOnlySpan{int})"/>, where the blocks in <paramref name="prefixResetBlocks"/> keep the CLS
     /// and storage tokens they were given, so only the patch tokens move on: a lone frame through Depth Pro 2's cross-frame blocks.</summary>
-    public Tensor[] EncodeIntermediates(IBackend backend, Tensor pixelValues, ReadOnlySpan<int> blockIndices, ReadOnlySpan<int> prefixResetBlocks)
+    /// <remarks>A <paramref name="rope"/> cache keeps the RoPE tables on the device for the next call of the same shape; without one they are built and uploaded for this call.</remarks>
+    public Tensor[] EncodeIntermediates(IBackend backend, Tensor pixelValues, ReadOnlySpan<int> blockIndices, ReadOnlySpan<int> prefixResetBlocks,
+        Dinov3RopeCache? rope = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         int last = CheckTaps(blockIndices, prefixResetBlocks, nameof(prefixResetBlocks));
-        return CollectTaps(backend, pixelValues, last, blockIndices, prefixResetBlocks, crossFrameBlocks: default, ring: null);
+        return CollectTaps(backend, pixelValues, last, blockIndices, prefixResetBlocks, crossFrameBlocks: default, ring: null, rope);
     }
 
     /// <summary>
