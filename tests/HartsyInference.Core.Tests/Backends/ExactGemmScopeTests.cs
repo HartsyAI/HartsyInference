@@ -68,8 +68,7 @@ public sealed class ExactGemmScopeTests
         Assert.False(backend.HighPrecisionGemm);
     }
 
-    /// <summary>Two scopes that overlap without nesting. With the old save-and-restore, closing the first-opened scope first turned exact GEMMs off
-    /// while the second was still open, and closing the second then wrote back its saved value (true) and left them on.</summary>
+    /// <summary>Two scopes that overlap without nesting: exact GEMMs stay on until the last one closes, which restores the original.</summary>
     [Theory]
     [InlineData(false, true)]
     [InlineData(false, false)]
@@ -167,7 +166,7 @@ public sealed class ExactGemmScopeTests
     }
 
     /// <summary>Many threads open and close overlapping scopes on one backend, some nested, some throwing. Every scope must see exact GEMMs while it is
-    /// open, and the backend must end with its original setting. The old save-and-restore failed this with the setting off at the start.</summary>
+    /// open, and the backend must end with its original setting.</summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
