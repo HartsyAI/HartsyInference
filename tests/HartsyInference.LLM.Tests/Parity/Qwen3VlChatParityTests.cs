@@ -111,6 +111,18 @@ public sealed unsafe class Qwen3VlChatParityTests : IDisposable
         AssertClose("segmented hidden_states", Floats($"hidden_{Capture}"), session.CapturedHiddenStates(0, ids.Length), Bound);
     }
 
+    [Fact]
+    public void DecodedPlaceholderToken_TakesATextPosition()
+    {
+        // A sampled <|image_pad|> in a decode step has no vision block: it is a text token at the next position.
+        using Qwen3VlDecodeSession session = new(_decoder, _backend);
+        session.ForwardLogits(Ints("input_ids"), Visuals());
+        int next = session.Position;
+        float[] logits = session.ForwardLogits([_config.ImageTokenId], []);
+        Assert.Equal(next + 1, session.Position);
+        Assert.All(logits, v => Assert.True(float.IsFinite(v)));
+    }
+
     [Theory]
     [InlineData(null, 8, 8, true)]
     [InlineData(278, 8, 2, false)]
