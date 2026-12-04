@@ -154,6 +154,7 @@ public sealed record T5TextEncoderConfig
         NumLayers = 12,
         VocabSize = 256384,
         UsePerLayerPositionBias = true,
+        AttentionScale = 1.0f,
     };
 
     /// <summary>umT5-XXL encoder preset (`google/umt5-xxl`) used by Wan-Video text conditioning. Same dims as T5-XXL
