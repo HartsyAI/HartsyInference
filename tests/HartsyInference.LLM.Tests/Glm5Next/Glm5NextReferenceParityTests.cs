@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Glm5Next;
+using HartsyInference.LLM.Ernie5;
 using Xunit;
 using Xunit.Abstractions;
 
