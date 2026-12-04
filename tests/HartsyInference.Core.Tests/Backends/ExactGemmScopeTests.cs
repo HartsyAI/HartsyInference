@@ -25,14 +25,32 @@ public sealed class ExactGemmScopeTests
     }
 
     [Fact]
-    public void NoScope_LeavesTheSettingUntouched()
+    public void NestedScope_ReassertsExact_WhenADirectWriterTurnedItOff()
     {
-        IBackend off = Fake(false);
-        IBackend on = Fake(true);
-        Assert.False(off.HighPrecisionGemm);
-        Assert.True(on.HighPrecisionGemm);
-        Assert.Equal(0, Writes(off));
-        Assert.Equal(0, Writes(on));
+        IBackend backend = Fake(false);
+        using (new ExactGemmScope(backend))
+        {
+            backend.HighPrecisionGemm = false;
+            using (new ExactGemmScope(backend))
+                Assert.True(backend.HighPrecisionGemm);
+        }
+        Assert.False(backend.HighPrecisionGemm);
+    }
+
+    /// <summary>A restoring setter that throws still closes the scope: the next scope saves the setting current when it opens.</summary>
+    [Fact]
+    public void ThrowingRestore_LeavesNoScopeOpen()
+    {
+        IBackend backend = Fake(false);
+        ExactGemmScope scope = new(backend);
+        ((SettingsProxy)(object)backend).ThrowOnWrite = true;
+        Assert.Throws<InvalidOperationException>(scope.Dispose);
+        ((SettingsProxy)(object)backend).ThrowOnWrite = false;
+
+        backend.HighPrecisionGemm = false;
+        using (new ExactGemmScope(backend))
+            Assert.True(backend.HighPrecisionGemm);
+        Assert.False(backend.HighPrecisionGemm);
     }
 
     [Theory]
@@ -238,6 +256,8 @@ public sealed class ExactGemmScopeTests
 
         public int Writes => Volatile.Read(ref _writes);
 
+        public bool ThrowOnWrite { get; set; }
+
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
             switch (targetMethod?.Name)
@@ -245,6 +265,7 @@ public sealed class ExactGemmScopeTests
                 case "get_HighPrecisionGemm":
                     return _highPrecision;
                 case "set_HighPrecisionGemm":
+                    if (ThrowOnWrite) throw new InvalidOperationException("setter failed");
                     Interlocked.Increment(ref _writes);
                     _highPrecision = (bool)args![0]!;
                     return null;

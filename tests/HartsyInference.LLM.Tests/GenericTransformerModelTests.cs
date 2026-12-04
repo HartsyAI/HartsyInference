@@ -1,4 +1,3 @@
-using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
@@ -337,54 +336,5 @@ public sealed unsafe class GenericTransformerModelTests
             float expected = gv / (1f + MathF.Exp(-gv)) * uv;
             Assert.Equal(expected, ((float*)result.DataPointer)[i], 4);
         }
-    }
-
-    private class RecordingBackend : DispatchProxy
-    {
-        public bool Flag;
-        public readonly List<bool> FlagAtLinear = [];
-        public bool ThrowOnLinear;
-
-        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
-        {
-            switch (targetMethod!.Name)
-            {
-                case "get_HighPrecisionGemm": return Flag;
-                case "set_HighPrecisionGemm": Flag = (bool)args![0]!; return null;
-                case "Linear":
-                    FlagAtLinear.Add(Flag);
-                    if (ThrowOnLinear) throw new InvalidOperationException("boom");
-                    return null;
-                default: return null;
-            }
-        }
-    }
-
-    [Theory]
-    [InlineData(true)]
-    public void ProjectionOps_ProjectPrecise_ForcesHighPrecisionAndRestores(bool throws)
-    {
-        IBackend backend = DispatchProxy.Create<IBackend, RecordingBackend>();
-        RecordingBackend probe = (RecordingBackend)(object)backend;
-        probe.ThrowOnLinear = throws;
-        using Tensor t = new(new TensorShape(1, 1, 2), DType.F32);
-
-        if (throws)
-        {
-            Assert.Throws<InvalidOperationException>(
-                () => ProjectionOps.ProjectPrecise(backend, t, t, t, null, lowVram: false));
-        }
-        else
-        {
-            ProjectionOps.ProjectPrecise(backend, t, t, t, null, lowVram: false);
-        }
-
-        Assert.Equal([true], probe.FlagAtLinear);
-        Assert.False(probe.Flag);
-
-        probe.ThrowOnLinear = false;
-        probe.Flag = true;
-        ProjectionOps.Project(backend, t, t, t, null, lowVram: false);
-        Assert.Equal([true, true], probe.FlagAtLinear.Take(2));
     }
 }

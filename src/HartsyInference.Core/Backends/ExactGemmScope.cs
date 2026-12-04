@@ -31,17 +31,17 @@ public readonly struct ExactGemmScope : IDisposable
         ArgumentNullException.ThrowIfNull(backend);
         if (!exact) return;
         BackendState state = States.GetValue(backend, static _ => new BackendState());
+        // Allocated before counting, so nothing between the count and the assignment can fail and leak an open scope.
+        Lease lease = new(backend, state);
         lock (state)
         {
-            if (state.Open == 0)
-            {
-                state.Original = backend.HighPrecisionGemm;
-                backend.HighPrecisionGemm = true;
-            }
+            if (state.Open == 0) state.Original = backend.HighPrecisionGemm;
+            // Re-asserted under an open scope too, in case a direct writer turned it off meanwhile.
+            if (!backend.HighPrecisionGemm) backend.HighPrecisionGemm = true;
             // Counted only after the setter returned, so a setter that throws leaves no open scope behind.
             state.Open++;
         }
-        _lease = new Lease(backend, state);
+        _lease = lease;
     }
 
     /// <summary>Closes the scope. The last open scope on the backend restores the setting the backend had when the first one opened.</summary>
