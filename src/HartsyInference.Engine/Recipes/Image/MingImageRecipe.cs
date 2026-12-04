@@ -13,14 +13,11 @@ namespace HartsyInference.Engine.Recipes.Image;
 /// Qwen-Image VAE. Packages resolve through <see cref="MingImagePackageResolver"/>, never the detector alone (bf16 builds are
 /// not detected by keys). Text-to-image only: every other task and every upstream parameter the engine does not implement is
 /// refused by name, see <see cref="RefuseUnsupported"/>.
-/// <para>Defaults are upstream's <c>infer.py</c> text-to-image settings: 12 steps, CFG 1.0 (guidance off), 2048 px. The square
-/// 1024 and 2048 sizes are the only ones accepted: upstream generates at one of those buckets and resizes the result, and the
-/// resize and aspect path is not implemented here.</para></summary>
+/// <para>Defaults are upstream's <c>infer.py</c> text-to-image settings: 12 steps, CFG 1.0 (guidance off), 2048 px. Any width and
+/// height with a ratio from 1:4 to 4:1 are accepted: the model generates at the table size of the nearest 1024 or 2048 bucket, and the
+/// output is LANCZOS-resized to the requested size (<see cref="MingImageSizing"/>).</para></summary>
 public sealed class MingImageRecipe : IArchitectureRecipe
 {
-    /// <summary>The square sizes upstream's text-to-image buckets allow.</summary>
-    internal static readonly int[] AllowedSizes = [1024, 2048];
-
     /// <inheritdoc/>
     public string Name => "ming-image";
 
@@ -79,7 +76,7 @@ public sealed class MingImageRecipe : IArchitectureRecipe
     };
 
     /// <summary>Refuses, by name, every request field, component and upstream parameter the Ming-Image pipeline does not apply, and
-    /// every size outside upstream's square 1024 and 2048 buckets. Accepts the defaults in the forms a caller can send them: a
+    /// every size whose ratio is outside 1:4 to 4:1. Accepts the defaults in the forms a caller can send them: a
     /// number, a boolean, a string, or a <see cref="JsonElement"/>. Throws <see cref="NotSupportedException"/> for the first one set.</summary>
     internal static void RefuseUnsupported(ImageRequest request, int width, int height)
     {
@@ -88,8 +85,7 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         // Text and sizes.
         if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
             throw Refuse("NegativePrompt", "a negative prompt: the negative conditioning is zeros in this milestone, and a prompt is not encoded for it");
-        if (width != height || Array.IndexOf(AllowedSizes, width) < 0)
-            throw Refuse("Width/Height", $"a {width}x{height} size: upstream text-to-image buckets are the square 1024 and 2048 only");
+        MingImageSizing.PlanFor(width, height);   // refuses a ratio outside 1:4 to 4:1 by name
         if (request.Batch != 1) throw Refuse("Batch", $"batch {request.Batch}: one image per request");
 
         // Sampling. The solver is euler over the shift rule; an explicit euler is accepted as that solver.

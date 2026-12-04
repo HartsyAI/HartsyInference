@@ -47,6 +47,16 @@ public sealed class MingImageSamplerTests
         }
     }
 
+    [Fact]
+    public void SchedulerMu_IsComputedFromTheGenerationSize_NotTheRequestedOne()
+    {
+        // 1536x1024 is generated at 1248x832 (upstream's aspect table): 52 x 78 = 4056 tokens, below the boundary.
+        int tokens = MingImagePipeline.ImageTokens(1248, 832);
+        Assert.Equal(4056, tokens);
+        Assert.Equal(FlowMatchEulerDiscreteScheduler.DynamicShiftMu(4056, maxShift: 1.15), MingImagePipeline.SchedulerMu(tokens), precision: 12);
+        Assert.True(MingImagePipeline.SchedulerMu(tokens) < 1.35);
+    }
+
     [Theory]
     [InlineData(1024, 1024, 4096)]
     [InlineData(2048, 2048, 16384)]
@@ -76,7 +86,7 @@ public sealed class MingImageSamplerTests
         float[] expectedModelTime = ReadNpy(modelTimeName + ".npy");
 
         FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(
-            MingImagePipeline.SchedulerMu(MingImagePipeline.ImageTokens(size, size)));
+            MingImagePipeline.SchedulerMu(MingImagePipeline.ImageTokens(size, size)), sigmaMin: 0.0);
         scheduler.SetTimesteps(12);
 
         // Exact: the fixtures are on the same grid, sigma_min = 0, and the engine's float64 path rounds to the same float32.
@@ -98,20 +108,20 @@ public sealed class MingImageSamplerTests
     [InlineData(double.NaN)]
     public void FromMuTrainingGrid_RejectsSigmaMinOutsideZeroToOne(double sigmaMin)
     {
-        Assert.Throws<ArgumentOutOfRangeException>(() => FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(1.35, sigmaMin: sigmaMin));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(1.35, sigmaMin, numTrainTimesteps: 1000));
     }
 
     [Fact]
     public void FromMuTrainingGrid_RejectsGridsWithFewerThanTwoTrainingSteps()
     {
-        Assert.Throws<ArgumentOutOfRangeException>(() => FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(1.35, numTrainTimesteps: 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(1.35, 0.0, numTrainTimesteps: 1));
     }
 
     [Fact]
     public void DenoiseLatent_WithGuidanceOff_CallsTheModelOncePerStep_AndOnlyConditionally()
     {
         const int steps = 12;
-        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096));
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096), sigmaMin: 0.0);
         scheduler.SetTimesteps(steps);
         List<(int Step, bool Conditional)> calls = [];
 
@@ -132,7 +142,7 @@ public sealed class MingImageSamplerTests
     {
         // Two steps: sigmas are 1, s1, 0. The velocity is cond + 3·(cond − uncond) = 2 + 3·(2 − 1) = 5, and the Euler step
         // negates it. So x_final = x0 − 5·(0 − 1) = x0 + 5, whatever s1 is.
-        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096));
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096), sigmaMin: 0.0);
         scheduler.SetTimesteps(2);
         int calls = 0;
 
@@ -151,7 +161,7 @@ public sealed class MingImageSamplerTests
     [Fact]
     public void DenoiseLatent_GuidanceAtExactlyOne_IsGuidanceFree()
     {
-        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096));
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096), sigmaMin: 0.0);
         scheduler.SetTimesteps(3);
         int calls = 0;
 

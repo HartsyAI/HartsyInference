@@ -216,7 +216,7 @@ public sealed class MingImagePipeline
         int latentH = height / 8, latentW = width / 8;
         TensorShape latentShape = new(1, _config.InChannels, latentH, latentW);
 
-        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(SchedulerMu(tokens));
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(SchedulerMu(tokens), sigmaMin: 0.0);
         scheduler.SetTimesteps(steps);
 
         // Zeros are the negative for both streams, with the positive's shapes.

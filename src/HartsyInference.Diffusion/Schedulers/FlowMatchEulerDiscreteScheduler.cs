@@ -71,7 +71,7 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
     /// <param name="sigmaMin">diffusers' <c>sigma_min</c>, in sigma units. 0 is Ming-Image's value.</param>
     /// <exception cref="ArgumentOutOfRangeException"><c>exp(mu)</c> is not a positive finite number, <paramref name="numTrainTimesteps"/>
     /// is below 2, or <paramref name="sigmaMin"/> is outside [0, 1).</exception>
-    public static FlowMatchEulerDiscreteScheduler FromMuTrainingGrid(double mu, int numTrainTimesteps = 1000, double sigmaMin = 0.0)
+    public static FlowMatchEulerDiscreteScheduler FromMuTrainingGrid(double mu, double sigmaMin, int numTrainTimesteps = 1000)
     {
         if (!(sigmaMin >= 0.0 && sigmaMin < 1.0))
             throw new ArgumentOutOfRangeException(nameof(sigmaMin), sigmaMin, "sigma_min must be in [0, 1).");

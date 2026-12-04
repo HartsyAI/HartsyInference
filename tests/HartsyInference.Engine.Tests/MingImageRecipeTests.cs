@@ -31,7 +31,8 @@ public sealed class MingImageRecipeTests
     [Theory]
     [InlineData(1024)]
     [InlineData(2048)]
-    public void PlainTextToImage_AtAnUpstreamBucket_IsAccepted(int size)
+    [InlineData(1536)]
+    public void PlainTextToImage_AtAnyAcceptedSize_IsAccepted(int size)
     {
         MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "a red apple on a white table" }, size, size);
         MingImageRecipe.RefuseUnsupported(new ImageRequest
@@ -48,10 +49,9 @@ public sealed class MingImageRecipeTests
     }
 
     [Theory]
-    [InlineData(1024, 768)]
-    [InlineData(1536, 1536)]
-    [InlineData(4096, 4096)]
-    public void SizesOutsideTheSquareBuckets_AreRefusedByName(int width, int height)
+    [InlineData(4200, 1000)]
+    [InlineData(1000, 4200)]
+    public void SizesOutsideTheOneToFourRatio_AreRefusedByName(int width, int height)
     {
         NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
             MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "p" }, width, height));

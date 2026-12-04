@@ -55,6 +55,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         ArgumentNullException.ThrowIfNull(settings);
         cancel.ThrowIfCancellationRequested();
         MingImageRecipe.RefuseUnsupported(request, settings.Width, settings.Height);
+        MingImageSizing.Plan plan = MingImageSizing.PlanFor(settings.Width, settings.Height);
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
         (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt);
@@ -68,7 +69,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
             }
             cancel.ThrowIfCancellationRequested();
             int steps = settings.Steps;
-            using Tensor latent = _pipeline!.DenoiseEmbeddings(connector, directvlm, settings.Width, settings.Height, steps,
+            using Tensor latent = _pipeline!.DenoiseEmbeddings(connector, directvlm, plan.GenerationWidth, plan.GenerationHeight, steps,
                 settings.CfgScale, seed, onStep: (step, total) =>
                 {
                     progress?.Report(new StepPreview { Step = step, TotalSteps = total });
@@ -77,8 +78,18 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
 
             using Tensor decoded = _pipeline!.DecodeLatent(latent);
             (byte[] rgb, byte[] alpha) = MingImagePipeline.ToPixelBytes(decoded);
-            int width = (int)decoded.Shape[3];
-            int height = (int)decoded.Shape[2];
+            int generatedWidth = (int)decoded.Shape[3];
+            int generatedHeight = (int)decoded.Shape[2];
+
+            // Upstream LANCZOS-resizes the generated image to the requested size. The RGB and the alpha planes are resized
+            // separately: Pillow's RGBA resize premultiplies first, so the two differ only at the edges of transparent areas.
+            if (plan.NeedsResize)
+            {
+                rgb = MingImageSizing.ResizeLanczos(rgb, generatedWidth, generatedHeight, 3, plan.Width, plan.Height);
+                alpha = MingImageSizing.ResizeLanczos(alpha, generatedWidth, generatedHeight, 1, plan.Width, plan.Height);
+            }
+            int width = plan.Width;
+            int height = plan.Height;
 
             // Upstream returns the model's own alpha; an all-opaque alpha is the same as no alpha.
             bool opaque = Array.TrueForAll(alpha, a => a == 255);
@@ -93,6 +104,8 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
                 {
                     ["arch"] = "ming-image",
                     ["size"] = $"{width}x{height}",
+                    ["generation"] = $"{generatedWidth}x{generatedHeight}",
+                    ["bucket"] = plan.Bucket.ToString(CultureInfo.InvariantCulture),
                     ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
                     ["steps"] = steps.ToString(CultureInfo.InvariantCulture),
                     ["cfg"] = settings.CfgScale.ToString(CultureInfo.InvariantCulture),
