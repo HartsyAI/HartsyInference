@@ -38,7 +38,8 @@ public sealed class DuoConversationPlanTests : IDisposable
         VideoPlan plan = await engine.VideoPlanning.PlanAsync(spec, marked);
         plan.ThrowIfInvalid();
         Assert.NotNull(plan.RequestBinding);
-        using DuoRecipePipeline pipeline = new DuoRecipe().Build(new RecipeContext { CheckpointPath = _release.Release, Backend = _cpu, VideoPlan = plan },
+        using DuoRecipePipeline pipeline = new DuoRecipe().Build(
+            new RecipeContext { CheckpointPath = _release.Release, Backend = _cpu, VideoPlan = plan },
             (_, _) => DuoReleaseFixture.Codecs(DuoReleaseFixture.ReferenceEncoder()));
         DuoRealizationOptions options = new()
         {
@@ -54,7 +55,8 @@ public sealed class DuoConversationPlanTests : IDisposable
 
         VideoPlan unmarked = await engine.VideoPlanning.PlanAsync(spec, marked with { Extra = new Dictionary<string, object>() });
         Assert.Contains("run folder", Assert.Throws<ArgumentException>(() => new DuoRecipe().Build(
-            new RecipeContext { CheckpointPath = _release.Release, Backend = _cpu, VideoPlan = unmarked }, (_, _) => DuoReleaseFixture.Codecs())).Message,
+            new RecipeContext { CheckpointPath = _release.Release, Backend = _cpu, VideoPlan = unmarked },
+            (_, _) => DuoReleaseFixture.Codecs())).Message,
             StringComparison.Ordinal);
     }
 }

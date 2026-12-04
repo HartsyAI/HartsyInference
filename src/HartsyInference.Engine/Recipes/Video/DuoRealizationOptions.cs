@@ -22,7 +22,8 @@ public sealed record DuoRealizationOptions
     /// keep-all setting.</summary>
     public int WindowFrames { get; init; } = DuoRecipePipeline.DefaultWindowFrames;
 
-    /// <summary>The noise of block <c>k</c> is drawn from a stream seeded by this and <c>k</c>, so a block that runs again draws the same noise.</summary>
+    /// <summary>The noise of block <c>k</c> is drawn from a stream seeded by this and <c>k</c>, so a block that runs again draws the same
+    /// noise.</summary>
     public required long Seed { get; init; }
 
     /// <summary>The assistant's portrait, decoded upright.</summary>

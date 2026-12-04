@@ -31,7 +31,8 @@ public sealed record DuoConversationChunk
     /// <summary>The video blocks the decoder published after this chunk, RGB8.</summary>
     public required IReadOnlyList<DuoDecodedBlock> Video { get; init; }
 
-    /// <summary>The previous block's audio, <c>[channel][sample]</c> 32 kHz stereo as decoded (see <see cref="DuoConversationSession.Soundtrack"/>), or
+    /// <summary>The previous block's audio, <c>[channel][sample]</c> 32 kHz stereo as decoded (see <see
+    /// cref="DuoConversationSession.Soundtrack"/>), or
     /// empty when the decoder published none.</summary>
     public required float[] Audio { get; init; }
 

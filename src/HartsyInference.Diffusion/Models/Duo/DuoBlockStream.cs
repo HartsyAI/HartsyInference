@@ -8,7 +8,8 @@ using HartsyInference.ModelAssets.Duo;
 namespace HartsyInference.Diffusion.Models.Duo;
 
 /// <summary>What the decoders published after one block of a <see cref="DuoBlockStream"/>: video blocks (the decoder runs one block late, so the
-/// first call publishes none), the audio as <c>[channel][sample]</c> float PCM (empty when nothing was published), and the time each phase took.</summary>
+/// first call publishes none), the audio as <c>[channel][sample]</c> float PCM (empty when nothing was published), and the time each phase
+/// took.</summary>
 public sealed record DuoStreamOutput(IReadOnlyList<DuoDecodedBlock> Video, float[] Audio, double DenoiseMilliseconds, double DecodeMilliseconds);
 
 /// <summary>An open-ended Duo generation: the reference and the shared Intent rows are committed once, then each call denoises the next block from
