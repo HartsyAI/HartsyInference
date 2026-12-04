@@ -65,6 +65,7 @@ public sealed class MovieRollSamplerRealWeightsTests(ITestOutputHelper output)
     [CudaRealWeightsFact("MOVIEROLL_DIT_PATH", "MOVIEROLL_ROLLOUT_REF")]
     public void CudaMultiChunkReplayMatchesUpstream()
     {
+        if (Environment.GetEnvironmentVariable("MOVIEROLL_ATTENTION_F16") == "1") KnobStore.Set(EngineKnobs.MovieRollAttentionF16, true);
         using Run run = new(output);
         try
         {
