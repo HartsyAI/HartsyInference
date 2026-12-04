@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
@@ -65,6 +66,65 @@ public sealed class MingImagePipeline
     {
         using Tensor finalLatent = DenoiseEmbeddings(connector, directvlm, width, height, steps, cfgScale, seed);
         return _vae.DecodeWithinBudget(_backend, finalLatent);
+    }
+
+    /// <summary>Encodes one prompt through <paramref name="encoder"/> (PR 2's <see cref="INamedConditioningEncoder"/>), then
+    /// generates. The directvlm stream is cut to the prompt's own length <c>L</c> (its <c>Lengths</c> entry), so the DiT's caption
+    /// padding sees <c>256 + L</c> rows and pads and masks the rest. Batching is not supported yet: one prompt per call.</summary>
+    /// <returns>The decoded image <c>[1, 4, H, W]</c>. The caller disposes it. The encoder's tensors are not disposed here.</returns>
+    public Tensor GenerateFromPrompt(INamedConditioningEncoder encoder, string prompt, int width, int height, int steps,
+        float cfgScale, int seed)
+    {
+        using Tensor finalLatent = DenoisePrompt(encoder, prompt, width, height, steps, cfgScale, seed);
+        return _vae.DecodeWithinBudget(_backend, finalLatent);
+    }
+
+    /// <summary>The encode-and-denoise half of <see cref="GenerateFromPrompt"/>: the final latent. The caller disposes it.</summary>
+    internal Tensor DenoisePrompt(INamedConditioningEncoder encoder, string prompt, int width, int height, int steps,
+        float cfgScale, int seed)
+    {
+        ArgumentNullException.ThrowIfNull(encoder);
+        ArgumentNullException.ThrowIfNull(prompt);
+        NamedConditioning encoded = encoder.Encode(_backend, [prompt]);
+        if (!encoded.Streams.TryGetValue(ConnectorStream, out Tensor? connector)
+            || !encoded.Streams.TryGetValue(DirectvlmStream, out Tensor? directvlm))
+        {
+            throw new InvalidOperationException($"The conditioning encoder must return the '{ConnectorStream}' and '{DirectvlmStream}' streams.");
+        }
+        if (!encoded.Lengths.TryGetValue(ConnectorStream, out IReadOnlyList<int>? connectorLengths)
+            || !encoded.Lengths.TryGetValue(DirectvlmStream, out IReadOnlyList<int>? directvlmLengths))
+        {
+            throw new InvalidOperationException("The conditioning encoder must report per-prompt lengths for both streams.");
+        }
+        if (connector.Shape.Rank != 3 || connector.Shape[0] != 1 || connectorLengths.Count != 1 || connectorLengths[0] != connector.Shape[1])
+        {
+            throw new NotSupportedException($"Ming-Image expects a single prompt with a full {ConnectorStream} stream; got shape {connector.Shape}.");
+        }
+        if (directvlm.Shape.Rank != 3 || directvlm.Shape[0] != 1 || directvlmLengths.Count != 1)
+        {
+            throw new NotSupportedException($"Ming-Image expects a single prompt for the {DirectvlmStream} stream; got shape {directvlm.Shape}.");
+        }
+        int promptRows = directvlmLengths[0];
+        if (promptRows < 1 || promptRows > directvlm.Shape[1])
+        {
+            throw new InvalidOperationException($"The {DirectvlmStream} length {promptRows} is outside the stream's {directvlm.Shape[1]} rows.");
+        }
+
+        using Tensor ownPrompt = PrefixRows(directvlm, promptRows);
+        return DenoiseEmbeddings(connector, ownPrompt, width, height, steps, cfgScale, seed);
+    }
+
+    private const string ConnectorStream = "connector";
+    private const string DirectvlmStream = "directvlm";
+
+
+    /// <summary>A copy of the first <paramref name="rows"/> rows of a batch-one F32 stream <c>[1, rows, width]</c>.</summary>
+    private static Tensor PrefixRows(Tensor stream, int rows)
+    {
+        int width = (int)stream.Shape[2];
+        Tensor copy = new(new TensorShape(1, rows, width), DType.F32);
+        stream.AsSpan<float>()[..(rows * width)].CopyTo(copy.AsSpan<float>());
+        return copy;
     }
 
     /// <summary>The denoise half of <see cref="GenerateFromEmbeddings"/>: the final latent <c>[1, C, H/8, W/8]</c>. The caller

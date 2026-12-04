@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 using HartsyInference.Diffusion.Pipelines;
@@ -194,6 +195,65 @@ public sealed class MingImageSamplerTests
             Assert.True(MathF.Abs(expected[i] - actual[i]) <= tol,
                 $"index {i}: expected {expected[i]:G9}, actual {actual[i]:G9}");
         }
+    }
+
+    [Fact]
+    public void DenoisePrompt_CutsDirectvlmToThePromptsOwnLength_AndRunsTheDit()
+    {
+        using IBackend cpu = new CpuBackend();
+        using SafeTensorsLoader ditFile = new();
+        ditFile.Load(Fixture("dit.safetensors"));
+        using ZImageTransformer transformer = new(MingImageDitParityTests.Config());
+        transformer.LoadWeights(MingImageDitParityTests.EngineWeights(ditFile));
+        using QwenImageVaeDecoder unloadedVae = new(VaeConfig.MingImage);
+        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageDitParityTests.Config());
+
+        // The directvlm stream is padded to 20 rows; the prompt owns 12. The cut must leave the DiT 12 rows.
+        using Tensor connector = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
+        using Tensor directvlm = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
+        FakeEncoder encoder = new(connector, directvlm, directvlmLength: 12);
+
+        using Tensor latent = pipeline.DenoisePrompt(encoder, "a prompt", width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
+        AssertLatent(latent);
+        Assert.Equal(1, encoder.Calls);
+    }
+
+    [Fact]
+    public void DenoisePrompt_RefusesBatchesAndMismatchedLengths()
+    {
+        using IBackend cpu = new CpuBackend();
+        using ZImageTransformer transformer = new(MingImageDitParityTests.Config());
+        using QwenImageVaeDecoder unloadedVae = new(VaeConfig.MingImage);
+        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageDitParityTests.Config());
+        using Tensor connector = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
+        using Tensor directvlm = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
+
+        Assert.Throws<InvalidOperationException>(() => pipeline.DenoisePrompt(
+            new FakeEncoder(connector, directvlm, directvlmLength: 21), "p", 96, 64, 2, 1.0f, 7));
+        Assert.Throws<NotSupportedException>(() => pipeline.DenoisePrompt(
+            new FakeEncoder(connector, directvlm, directvlmLength: 12, batch: 2), "p", 96, 64, 2, 1.0f, 7));
+    }
+
+    /// <summary>A conditioning encoder that returns fixed streams, to exercise the prompt path without the text encoder.</summary>
+    private sealed class FakeEncoder(Tensor connector, Tensor directvlm, int directvlmLength, int batch = 1) : INamedConditioningEncoder
+    {
+        public int Calls { get; private set; }
+
+        public IReadOnlyList<string> StreamNames { get; } = ["connector", "directvlm"];
+
+        public NamedConditioning Encode(IBackend backend, IReadOnlyList<string> prompts)
+        {
+            Calls++;
+            Dictionary<string, Tensor> streams = new() { ["connector"] = connector, ["directvlm"] = directvlm };
+            Dictionary<string, IReadOnlyList<int>> lengths = new()
+            {
+                ["connector"] = Enumerable.Repeat(256, batch).ToArray(),
+                ["directvlm"] = Enumerable.Repeat(directvlmLength, batch).ToArray(),
+            };
+            return new NamedConditioning(streams, lengths);
+        }
+
+        public IEnumerable<Tensor> EnumerateWeights() => [];
     }
 
     private static Tensor Filled(int count, float value)
