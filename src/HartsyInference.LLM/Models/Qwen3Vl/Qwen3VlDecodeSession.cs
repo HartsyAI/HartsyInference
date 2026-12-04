@@ -30,6 +30,7 @@ public sealed class Qwen3VlDecodeSession : IDisposable
     private Tensor? _captured;
     private int _length;
     private int _nextPosition;
+    private long _epoch;
     private bool _faulted;
     private int _disposed;
 
@@ -64,24 +65,29 @@ public sealed class Qwen3VlDecodeSession : IDisposable
     public Qwen3VlSessionMark Mark()
     {
         ThrowIfUnusable();
-        return new Qwen3VlSessionMark(_length, _nextPosition);
+        return new Qwen3VlSessionMark(_length, _nextPosition, _epoch);
     }
 
     /// <summary>Drops every token after <paramref name="mark"/>: the KV cache, the token count, the next rotary position and the captured rows
-    /// return to where they stood. Rows past it are overwritten by the next forward.</summary>
-    /// <exception cref="ArgumentOutOfRangeException">The mark lies past the stream's current length.</exception>
+    /// return to where they stood. Rows past it are overwritten by the next forward. The rewind starts a new epoch, so marks taken before it
+    /// (which may name tokens that are gone or replaced) are refused afterwards.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The mark lies past the stream's current length, or comes from before the last rewind or
+    /// reset.</exception>
     public void Rewind(Qwen3VlSessionMark mark)
     {
         ThrowIfUnusable();
+        if (mark.Epoch != _epoch)
+            throw new ArgumentOutOfRangeException(nameof(mark), $"The mark is from epoch {mark.Epoch}; the session has been rewound or reset since (epoch {_epoch}).");
         if (mark.Length < 0 || mark.Length > _length || mark.Position < 0)
             throw new ArgumentOutOfRangeException(nameof(mark), $"Mark at {mark.Length} tokens; the session holds {_length}.");
         _cache.Truncate(mark.Length);
         _length = mark.Length;
         _nextPosition = mark.Position;
+        _epoch++;
     }
 
-    /// <summary>Empties the stream: no tokens, position 0. The cache keeps its capacity.</summary>
-    public void Reset() => Rewind(new Qwen3VlSessionMark(0, 0));
+    /// <summary>Empties the stream: no tokens, position 0, a new epoch. The cache keeps its capacity.</summary>
+    public void Reset() => Rewind(new Qwen3VlSessionMark(0, 0, _epoch));
 
     /// <summary>Appends one segment, <paramref name="ids"/> with the vision blocks <paramref name="visuals"/> its placeholder runs hold (in
     /// order), and runs <paramref name="read"/> over the final-normed hidden state <c>[1, ids.Length, hidden]</c> of its rows.</summary>

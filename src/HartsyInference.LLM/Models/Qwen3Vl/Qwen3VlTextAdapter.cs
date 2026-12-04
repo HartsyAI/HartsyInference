@@ -17,6 +17,9 @@ public sealed class Qwen3VlTextAdapter : IDisposable
     /// <summary>The name a delta on the output head is keyed by.</summary>
     public const string LmHeadKey = "lm_head.weight";
 
+    private static readonly System.Text.RegularExpressions.Regex ProjectionKey =
+        new(@"^layers\.\d+\.(self_attn|mlp)\.[a-z_]+_proj\.weight$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     private int _disposed;
 
     /// <summary>When set, the embedding and the head keep only their first rows: the model's vocabulary becomes this size.</summary>
@@ -56,6 +59,11 @@ public sealed class Qwen3VlTextAdapter : IDisposable
                 $"{ReplacedTokenIds.Count} replaced tokens need as many rows of {config.Text.HiddenSize}; got {ReplacedTokenRows.Length} values.");
         if (ReplacedTokenIds.Distinct().Count() != ReplacedTokenIds.Count || ReplacedTokenIds.Any(id => id < 0 || id >= vocab))
             throw new InvalidDataException($"The replaced token ids must be distinct and below the vocabulary of {vocab}.");
+        // Only weights a projection GEMM reads can carry an adjunct; on the embedding or a norm it would be dropped without a word.
+        string[] unused = [.. Deltas.Keys.Where(k => k != LmHeadKey && !ProjectionKey.IsMatch(k))];
+        if (unused.Length > 0)
+            throw new InvalidDataException(
+                $"The adapter has deltas on weights no projection multiplies by (only decoder-layer projections and the head take one): {string.Join(", ", unused.Take(5))}.");
         if (config.Text.TieWordEmbeddings && Deltas.ContainsKey(LmHeadKey))
             throw new InvalidDataException("The head is tied to the embedding; a delta on it would also change the embedding.");
         return VocabSize is int n ? config with { Text = config.Text with { VocabSize = n } } : config;

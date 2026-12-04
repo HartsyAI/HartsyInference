@@ -39,7 +39,7 @@ public sealed class DuoIntentTokens
     /// through that is not implemented.</exception>
     public (int[] Ids, (int Start, int End)[] Offsets) EncodeWithOffsets(string text)
     {
-        if (!text.IsNormalized(NormalizationForm.FormC))
+        if (!NfcText.IsComposed(text))
             throw new NotSupportedException("Intent text with decomposed characters (not Unicode NFC) has no token offsets here; compose it first.");
         int[] ids = Encode(text);
         byte[] utf8 = Encoding.UTF8.GetBytes(text);

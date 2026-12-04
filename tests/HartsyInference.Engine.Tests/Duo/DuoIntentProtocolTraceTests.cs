@@ -39,7 +39,7 @@ public sealed class DuoIntentProtocolTraceTests
     {
         JsonElement scenario = Trace.GetProperty("scenarios").EnumerateArray().Single(s => s.GetProperty("name").GetString() == name);
         DuoIntentTokens tokens = new(new DuoIntentTestTokenizer(Map(Trace.GetProperty("specials")), Map(Trace.GetProperty("words"))));
-        ScriptedForward model = new();
+        DuoScriptedForward model = new();
         DuoIntentStream stream = new(model, tokens, "<chunk_708>", scenario.GetProperty("description").GetString()!,
             new DuoIntentStreamOptions(MaxNewTokens: scenario.GetProperty("max_new_tokens").GetInt32()));
 
@@ -165,37 +165,5 @@ public sealed class DuoIntentProtocolTraceTests
     {
         using FileStream stream = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Duo", file));
         return JsonDocument.Parse(stream).RootElement.Clone();
-    }
-
-    /// <summary>The oracle's stand-in model: a row is (token id, cache position); the next token is <c>Script[min(Step, end)]</c>, one step per
-    /// forward.</summary>
-    private sealed class ScriptedForward : IDuoIntentForward
-    {
-        private int _length;
-
-        public int[] Script { get; set; } = [0];
-
-        public int Step { get; set; }
-
-        public List<(int[] Ids, int Start, int Visuals)> Calls { get; } = [];
-
-        public int HiddenSize => 2;
-
-        public DuoIntentForwardResult Forward(int[] ids, IReadOnlyList<DuoIntentVisual> visuals, IReadOnlyList<int> selected)
-        {
-            int start = _length;
-            float[] rows = [.. selected.SelectMany(s => new[] { (float)ids[s], start + s })];
-            _length += ids.Length;
-            int token = Script[Math.Min(Step, Script.Length - 1)];
-            Step++;
-            Calls.Add((ids, start, visuals.Count));
-            return new DuoIntentForwardResult(rows, token);
-        }
-
-        public Qwen3VlSessionMark Mark() => new(_length, _length);
-
-        public void Rewind(Qwen3VlSessionMark mark) => _length = mark.Length;
-
-        public void Reset() => _length = 0;
     }
 }

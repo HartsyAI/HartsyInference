@@ -203,6 +203,7 @@ public sealed class DuoIntentStream
             InputRows = [.. Enumerable.Range(checkpoint.Tokens, committed.Length)],
             IntentStateRows = (SharedRowCount, SharedRowCount + committed.Length),
             Ended = ended,
+            // Upstream's rule: a stop at the context's room (fewer than MaxNewTokens) is neither ended nor truncated.
             Truncated = !ended && !gated && raw.Count == _options.MaxNewTokens,
             ReplyComplete = replyComplete,
             ReplyWaitChunks = _reply.Waiting,

@@ -109,7 +109,7 @@ public sealed class GgufTokenizer : ILlmTokenizer
     public int[] EncodeOrdinary(string text)
     {
         if (text.Length == 0) return [];
-        if (_normalizeNfc) text = text.Normalize(System.Text.NormalizationForm.FormC);
+        if (_normalizeNfc) text = NfcText.Compose(text);
         List<int> ids = [];
         if (_pipeline is not null)
         {

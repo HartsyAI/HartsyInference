@@ -160,18 +160,43 @@ public sealed unsafe class Qwen3VlTextAdapterTests : IDisposable
         }
     }
 
-    [Fact]
-    public void UnknownDeltaKey_IsRefused()
+    [Theory]
+    [InlineData("layers.9.self_attn.q_proj.weight")]      // a projection the checkpoint lacks
+    [InlineData("embed_tokens.weight")]                    // a weight no projection multiplies by
+    [InlineData("layers.0.input_layernorm.weight")]
+    [InlineData("layers.0.self_attn.qkv.weight")]
+    public void DeltaOnAWeightItCannotReach_IsRefused(string key)
     {
         Qwen3VlTextAdapter adapter = new()
         {
             Deltas = new Dictionary<string, LowRankAdjunctTerm>
             {
-                ["layers.0.self_attn.qkv.weight"] = new() { Down = new Tensor(new TensorShape(1, 64), DType.F32), Up = new Tensor(new TensorShape(64, 1), DType.F32), Scale = 1 },
+                [key] = new() { Down = new Tensor(new TensorShape(1, 64), DType.F32), Up = new Tensor(new TensorShape(64, 1), DType.F32), Scale = 1 },
             },
         };
-        InvalidDataException error = Assert.Throws<InvalidDataException>(() => Qwen3VlTextDecoder.FromWeights(Weights(), _config, _backend, adapter: adapter));
-        Assert.Contains("layers.0.self_attn.qkv.weight", error.Message);
+        InvalidDataException error = Assert.Throws<InvalidDataException>(
+            () => Qwen3VlTextDecoder.FromWeights(Weights(), _config, _backend, adapter: adapter));
+        Assert.Contains(key, error.Message);
+    }
+
+    [Fact]
+    public void StaleMark_IsRefused()
+    {
+        using Qwen3VlTextDecoder decoder = Qwen3VlTextDecoder.FromWeights(Weights(), _config, _backend);
+        using Qwen3VlDecodeSession session = new(decoder, _backend);
+        session.ForwardLogits([11, 12], []);
+        Qwen3VlSessionMark early = session.Mark();
+        session.ForwardLogits([13, 14, 15], []);
+        Qwen3VlSessionMark late = session.Mark();
+        session.Rewind(early);
+        session.ForwardLogits([16, 17, 18, 19], []);
+        // The late mark named tokens 13-15, which a rewind replaced; its length still fits, so only the epoch tells.
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Rewind(late));
+        Qwen3VlSessionMark current = session.Mark();
+        session.Reset();
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Rewind(current));
+        Assert.Throws<ArgumentOutOfRangeException>(() => session.Rewind(early));
+        Assert.Equal(0, session.Length);
     }
 
     [Fact]
