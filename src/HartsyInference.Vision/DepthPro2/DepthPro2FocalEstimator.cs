@@ -173,20 +173,22 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         }
     }
 
-    // F.interpolate(bilinear, antialias=True) per channel to the full target, then the centre crop.
+    // F.interpolate(bilinear, antialias=True) per channel to the full target, then the centre crop. The three planes are independent, so they resize in parallel.
     private static Tensor ResizeAndCrop(Tensor pixels, int fullH, int fullW, int cropH, int cropW, int offH, int offW)
     {
         int height = (int)pixels.Shape[2], width = (int)pixels.Shape[3];
-        float[] resized = new float[fullH * fullW];
         Tensor output = new(new TensorShape(1, 3, cropH, cropW), DType.F32);
-        ReadOnlySpan<float> src = pixels.AsReadOnlySpan<float>();
-        Span<float> dst = output.AsSpan<float>();
-        for (int c = 0; c < 3; c++)
+        _ = pixels.AsReadOnlySpan<float>();   // materialise both host buffers on this thread before the planes fan out
+        _ = output.AsSpan<float>();
+        Parallel.For(0, 3, c =>
         {
+            ReadOnlySpan<float> src = pixels.AsReadOnlySpan<float>();
+            Span<float> dst = output.AsSpan<float>();
+            float[] resized = new float[fullH * fullW];
             Resample.BilinearPlaneAntialias(src.Slice(c * height * width, height * width), width, height, resized, fullW, fullH);
             for (int y = 0; y < cropH; y++)
                 resized.AsSpan((offH + y) * fullW + offW, cropW).CopyTo(dst.Slice((c * cropH + y) * cropW, cropW));
-        }
+        });
 
         return output;
     }
