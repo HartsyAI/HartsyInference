@@ -39,6 +39,8 @@ Modulation depends on the scalar time and the row's modality only (`index = time
 
 The Duo forwards read these tables in place of the block `adaln_proj` (`MiniMaxH3Transformer.UseDuoAdalnTables`); the final layer's `adaln_proj` (58 MB) still runs as a linear. The recipe takes `realization/adaln_tables/duo_adaln_tables.safetensors` (a `DuoRepack tables` output) when the release has it, else computes the stage's grid at load from the block `adaln_proj` with `Bf16Reference` rounding, then drops those weights. A table file must record `Bf16Reference` precision and the identity of the backbone the weights come from (`backbone_identity`: the sha256 of its `model.safetensors.index.json`, else its shard names and sizes). The tables hold the release's grid (51 causal times, 5 distilled). Only step counts whose F32 grid lies on that grid bit for bit can run, and F32 rounding, not divisibility, decides which: at shift 1 the causal releases take 1, 2, 5, 25 and 50 steps (10 is refused); the distilled release at shift 5 takes 1, 2 and 4. The run check refuses any other count and names the ones that fit; a service-bound plan runs it before the weights load.
 
+**A tables file built before `backbone_identity` existed must be rebuilt.** The engine refuses a file that lacks the key, with `'<file>' holds Bf16Reference tables of backbone unrecorded; this release needs Bf16Reference tables of <identity>, as the load-time route computes them. Write it with DuoRepack tables --precision bf16 from this release's backbone.` Run the current `DuoRepack tables` on the release's backbone to write the file again. The rebuild changes only that metadata key: as reported on 2026-12-04, all 51 tensors of the rebuilt file are byte-identical to the file made before the key existed.
+
 ## Engine recipe
 
 `DuoRecipe` reads a release folder in the upstream bundle layout: `realization/dcp` (catalogued), `realization/backbone` (the 13 Ref2VA shards), `codec/video_vae/model.safetensors` and `codec/audio_vae/diffusion_pytorch_model.safetensors`. Only the LoRA is a catalog asset, so the other files are placed by hand, and the command line refuses a run whose release folder has no `realization/backbone` before offering any download; the distilled release ships its LoRA alone and takes the causal release's backbone and codec. A `realization/complete.json` naming the other stage (`causal` or `dmd`), a LoRA without that stage's keys (`models.student.` or `models.generator.`), a single-file backbone and a `DuoRepack merge` output in `realization/backbone` are refused.
@@ -53,7 +55,7 @@ Over HTTP (`/v1/native/video/plan` and `/stream`) the run folder must exist unde
 
 `Extra["DuoWindowFrames"]` sets the history window (default 144, the default of upstream's `--sliding-window-size` option, `data/inference_options.py`: seven clean blocks behind the current one; upstream's demo runtime passes 238, thirteen; -1 keeps all). Upstream facts the recipe follows (@068e357): the demo runtime sets the `new` RoPE policy (`inference_runtime/engine.py`, which also sets an `adaln_timestep` flag that no Python file there reads); each audio block is decoded alone and cut to `ceil(stop * 32000 / 24) - ceil(start * 32000 / 24)` samples (`serving/common.py::clock_block`). The latent mean and std of `video_vae.yaml` and `audio_vae.yaml` equal the engine's H3 defaults to F32 precision (compared 2026-11-26).
 
-Memory: the load-time merge makes about 40 GB of host copies beside the mapped BF16 backbone (computed; the measured figure is below). With the tables the 26 GB of block `adaln_proj` is read once at load and never again, and the tables add 1.0 GB (causal) or 0.1 GB (distilled) of heap. The merged route owns none of the weights: the host heap is the tables, and the about 40 GB of merged shards (with `--drop-adaln`) are mapped, reclaimable page cache. Computed, not measured on released weights. The history is held in F32, about 2.9 MB per row, so the default window at 576x768 (about 16,000 rows) needs about 46 GB on the backend (computed, not measured).
+Memory: the load-time merge makes about 40 GB of host copies beside the mapped BF16 backbone (computed; the measured figure is below). With the tables the 26 GB of block `adaln_proj` is read once at load and never again, and the tables add 1.0 GB (causal) or 0.1 GB (distilled) of heap. The merged route owns none of the weights: the host heap is the tables, and the about 40 GB of merged shards (with `--drop-adaln`) are mapped, reclaimable page cache. Computed, not measured on released weights. The history is held in F32, about 2.9 MB per row, so the default window at 576x768 (about 16,000 rows) needs about 46 GB on the backend (computed, not measured). The merge-at-load route with the tables read from file has run on released weights since 2026-12-04 (the first measured host figures are in the [rerun below](#rerun-with-the-adaln-tables-distilled-and-12-releases-2026-12-04)); the merged-on-disk route has not.
 
 ## First run on released weights (2026-11-27)
 
@@ -72,6 +74,22 @@ Both merged 317 LoRA modules into 213 weights, loaded 560 video VAE and 1087 aud
 
 Host memory, sampled every 3 s from start to exit of B: `RssAnon` peaked at 40,394,248 kB (38.5 GiB) and `RssFile` at 27,962,684 kB (26.7 GiB), not at the same moment; the cgroup peaked at its cap while page cache was reclaimed. A sample over only the last 61 s of the killed attempt read `RssAnon` 38.2 GiB, `RssFile` 9.0 GiB, cgroup anonymous 38.2 GiB and cgroup file 15.6 GiB. The anonymous peak (41.4 GB) agrees with the computed 40 GB of merge copies. Peak RSS is higher than that because it also counts the mapped checkpoint pages resident at the time, which the kernel can drop. B's peak reads 0.1 GiB over the cap; mapped pages that another cgroup had cached would count in RSS and not against the cap (a possible cause, not checked).
 
+## Rerun with the AdaLN tables: distilled and 1.2 releases (2026-12-04)
+
+`duo-v1-distill` and `duo-v1-2-causal` on released weights, RTX 4090 (24 GB), Linux box, engine main `cd1651d31`, LoRA merged at load, AdaLN tables read from file, 320x384, shared 64 plus body 16 text rows, run-folder inputs random draws. **The pictures are not quality evidence; this is not parity.** Both LoRA releases ran: `Duo-1.0-distill` @ `2ac57adb` (`__0_0.distcp` sha256 `27b0188a15d7d52872db0005022c9737c3b128fdde9df360237aa0798a165bd4`) and `Duo-1.2-causal-base` @ `d65767bc` (`05332963e83056c3b3352329fdd55e84fb46881170f7889ddebf7ce7eede88a7`), both as pinned in the table at the top.
+
+| | distill, 4 steps, 17 frames | distill, 4 steps, 34 frames (2 blocks) | 1.2 causal, 2 steps, 17 frames | 1.2 causal, 2 steps, 34 frames |
+|---|---|---|---|---|
+| Exit | 0 | 0 | 0 | 0 |
+| Wall | 314.6 s | 339.9 s | 305.5 s | 322.1 s |
+| GPU memory peak | 15,777 MiB | 15,893 MiB | 14,945 MiB | 15,973 MiB |
+| Denoise call | about 4.5 s | block 2's first call 9.0 s, the others 4.5 s | 5.2 s | not recorded |
+| Max RSS | 54.20 GiB (`RssFile` 26.5, `RssAnon` 38.9 GiB) | not recorded | not recorded | not recorded |
+
+Every run logged `merged 317 LoRA modules into 213 weights` and `AdaLN tables: 5 times` (distill) or `51 times` (causal), loaded the Video VAE (560 tensors) and the Audio VAE (1087 tensors, 32000 Hz), held 842 history rows and produced 17 frames and 22,667 samples per channel (34 frames and 45,334 for two blocks). From load to the first denoise took about 4 min 49 s (an upper bound: the log is buffered). The DiT (42.04 GB) streamed against 13.4 GB free.
+
+**Not verified:** pictures or quality, parity with upstream, a conditioned generation (the Intent rows are random), the merged-on-disk route, and the host cap of these runs (not recorded). Max RSS and its split were recorded for the first column only. No speed or memory comparison with JOB BL is made.
+
 ## Licence
 
 All four upstream repos ship the MiniMax H3 Community License (`license_name: minimax-h3-community-license`, `LICENSE` 17,604 B, `NOTICE` 121 B). Binding points from the research pass, §II to §V and Exhibit A:
@@ -87,6 +105,6 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 
 - The qkv order of the Comfy-Org H3 builds the engine runs (the `minimax-h3` catalog entry) is inferred from those runs working, not read from a file.
 - A real-weight LoRA merge against upstream's merged tensors (plan level L2) needs the 2.78 GB LoRA and backbone shards; not run.
-- Host memory: the AdaLN tables and the merged-on-disk route are built (2026-12-04) and checked only on the tiny CPU model. Not run on released weights; the 4090 rerun of JOB BL with both routes is pending. A merged route reads the 40 GB of merged shards from disk every forward unless that much RAM is free for the page cache.
+- Host memory: the AdaLN tables and the merged-on-disk route are built (2026-12-04) and checked on the tiny CPU model. On released weights only the merge-at-load route with tables from file has run (the 2026-12-04 rerun above); the merged-on-disk route has not. A merged route reads the 40 GB of merged shards from disk every forward unless that much RAM is free for the page cache.
 - Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`), but a streamed run still promotes them while it runs, until about 1.5 GB of device memory is free (read from the code, not run). Real-weight runs pass `vram.noAutopromote=true`.
-- The distilled and 1.2 releases have not run on released weights.
+- The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
