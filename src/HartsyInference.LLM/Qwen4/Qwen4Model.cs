@@ -20,6 +20,9 @@ public sealed partial class Qwen4Model : IDisposable
 
     private readonly IBackend _backend;
     private readonly Qwen4Config _cfg;
+
+    /// <summary>The parsed checkpoint config.</summary>
+    public Qwen4Config Config => _cfg;
     private readonly Dictionary<string, float[]> _w;
     private readonly Dictionary<int, Qwen4PleLayer> _ple;
     private readonly List<IDisposable> _owned;
@@ -121,7 +124,19 @@ public sealed partial class Qwen4Model : IDisposable
         return HostMath.Tensor(one, dim);
     }
 
-    private float[] Run(int[] ids, List<float[]>? streams)
+    private float[] Run(int[] ids, List<float[]>? streams) => Project(Hidden(ids, streams), ids.Length);
+
+    /// <summary>The final hidden rows after the output mixer, <c>[seq, hidden]</c> row-major, before <c>lm_head</c>. Full recompute over <paramref name="ids"/>.</summary>
+    public float[] Hidden(int[] ids) => Hidden(ids, null);
+
+    /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
+    public float[] Project(float[] hidden, int rows)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return HostMath.Linear(hidden, _w["lm_head.weight"], rows, _d, _V);
+    }
+
+    private float[] Hidden(int[] ids, List<float[]>? streams)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
@@ -154,7 +169,7 @@ public sealed partial class Qwen4Model : IDisposable
 
         float[] final = new float[T * _d];
         ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
-        return HostMath.Linear(final, _w["lm_head.weight"], T, _d, _V);
+        return final;
     }
 
     private float[] Embed(int[] ids, int T)

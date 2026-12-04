@@ -7,6 +7,7 @@ using HartsyInference.LLM.Ernie5;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Hy4Flash;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Glm5Next;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Models.Ergo;
@@ -68,6 +69,9 @@ internal static class HfTextDirectoryLoader
         new(Hy4FlashConfig.ModelType, info => Hy4FlashTextModel.RequireLoadable(info.Root),
             (info, backend) => Hy4FlashTextModel.Load(backend, info.Root, MaxSequenceTokens)),
         new(Glm5NextTextModel.ModelType, RequireGlm5NextRunnable, (info, backend) => Glm5NextTextModel.Load(backend, info.Root, MaxSequenceTokens)),
+        // The size and tiktoken checks live in RequireLoadable; the chat template is built in.
+        new(Qwen4TextModel.ModelType, info => Qwen4TextModel.RequireLoadable(info.Root),
+            (info, backend) => Qwen4TextModel.Load(backend, info.Root, MaxSequenceTokens)),
         DeepSeekV41Family,
     ];
 
@@ -88,6 +92,9 @@ internal static class HfTextDirectoryLoader
 
     /// <summary>Whether <paramref name="info"/> is a Hy4 Flash checkpoint (<c>hy_v4_flash</c>, the base and instruct builds alike).</summary>
     internal static bool IsHy4Flash(HfCheckpointInfo info) => string.Equals(info.ModelType, Hy4FlashConfig.ModelType, StringComparison.Ordinal);
+
+    /// <summary>Whether <paramref name="info"/> is a Qwen4 checkpoint (<c>qwen4_moe</c>). It runs on the host reference on the CPU.</summary>
+    internal static bool IsQwen4(HfCheckpointInfo info) => string.Equals(info.ModelType, Qwen4TextModel.ModelType, StringComparison.Ordinal);
 
     /// <summary>Whether <paramref name="info"/> is an Ergo checkpoint (Amazon's native layout, MXFP4 or BF16).</summary>
     internal static bool IsErgo(HfCheckpointInfo info) => string.Equals(info.ModelType, ErgoModelType, StringComparison.Ordinal);
@@ -200,7 +207,8 @@ internal static class HfTextDirectoryLoader
                 throw new HartsyInferenceException($"'{info.Root}' has no chat_template.jinja, which the {info.ModelType} Text path needs.");
         }
         // A Kimi K3.1 directory may carry tiktoken.model instead; RequireKimiK31Runnable has already checked for one of the two.
-        if (!IsKimiK31(info) && !File.Exists(Path.Combine(info.Root, "tokenizer.json")))
+        // Kimi K3.1 and Qwen4 may carry tiktoken.model instead; their RequireRunnable checks have already looked for their tokenizer.
+        if (!IsKimiK31(info) && !IsQwen4(info) && !File.Exists(Path.Combine(info.Root, "tokenizer.json")))
             throw new HartsyInferenceException($"'{info.Root}' has no tokenizer.json, which the Text path needs to build its prompt.");
     }
 

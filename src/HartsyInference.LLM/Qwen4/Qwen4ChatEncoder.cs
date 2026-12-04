@@ -88,7 +88,7 @@ public static class Qwen4ChatEncoder
     public static string RenderText(IReadOnlyList<Segment> segments) => string.Concat(segments.Select(s => s.Text));
 
     /// <summary>Token ids of a conversation: each segment is tokenized on its own, as the reference does.</summary>
-    public static int[] Tokenize(IReadOnlyList<Segment> segments, GgufTokenizer tokenizer)
+    public static int[] Tokenize(IReadOnlyList<Segment> segments, ILlmTokenizer tokenizer)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         List<int> ids = [];
@@ -129,7 +129,7 @@ public static class Qwen4ChatEncoder
         if (text.Length > 0) segs.Add(new Segment(text, AllowSpecial: false));
     }
 
-    private static int[] TokenizeSegment(Segment s, GgufTokenizer tokenizer)
+    private static int[] TokenizeSegment(Segment s, ILlmTokenizer tokenizer)
     {
         if (!s.AllowSpecial) return tokenizer.EncodeOrdinary(s.Text);
         // Scaffolding: a control token is its id; the text between control tokens is ordinary.

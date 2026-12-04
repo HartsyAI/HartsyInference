@@ -1037,6 +1037,13 @@ public sealed partial class TextService : ITextService, IDisposable
             Logs.Info($"[TextService] Loaded Hy4 Flash '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU host reference.");
             return;
         }
+        if (HfTextDirectoryLoader.IsQwen4(checkpoint))
+        {
+            // A host reference on the CPU, as Hy4 Flash runs. An oversize or tiktoken-less checkpoint is refused before the unload (RequireSupported).
+            LoadHostReferenceInto(slot, checkpoint, path, ReplaceWithHostBackend(slot, deviceKey, "Qwen4"), gateOrdinals: [], plan: null);
+            Logs.Info($"[TextService] Loaded Qwen4 '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU host reference.");
+            return;
+        }
         if (maxwell)
         {
             LoadMaxwellDirectory(slot, deviceKey, checkpoint, path);

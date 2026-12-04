@@ -55,7 +55,7 @@ Over HTTP (`/v1/native/video/plan` and `/stream`) the run folder must exist unde
 
 `Extra["DuoWindowFrames"]` sets the history window (default 144, the default of upstream's `--sliding-window-size` option, `data/inference_options.py`: seven clean blocks behind the current one; upstream's demo runtime passes 238, thirteen; -1 keeps all). Upstream facts the recipe follows (@068e357): the demo runtime sets the `new` RoPE policy (`inference_runtime/engine.py`, which also sets an `adaln_timestep` flag that no Python file there reads); each audio block is decoded alone and cut to `ceil(stop * 32000 / 24) - ceil(start * 32000 / 24)` samples (`serving/common.py::clock_block`). The latent mean and std of `video_vae.yaml` and `audio_vae.yaml` equal the engine's H3 defaults to F32 precision (compared 2026-11-26).
 
-Memory: the load-time merge makes about 40 GB of host copies beside the mapped BF16 backbone (computed; the measured figure is below). With the tables the 26 GB of block `adaln_proj` is read once at load and never again, and the tables add 1.0 GB (causal) or 0.1 GB (distilled) of heap. The merged route owns none of the weights: the host heap is the tables, and the about 40 GB of merged shards (with `--drop-adaln`) are mapped, reclaimable page cache. Measured on released weights for the 1.0 causal release on 2026-12-04 ([JOB B1](#job-b1-the-10-causal-release-both-host-memory-routes-2026-12-04)): the merge-at-load route peaked at 53.85 and 54.11 GiB of RSS, and the merged route read from disk at 2.93 GiB (about 54 GiB down to 2.9 GiB) with slower denoise calls. The distilled and 1.2 releases have a merge-at-load measurement ([rerun below](#rerun-with-the-adaln-tables-distilled-and-12-releases-2026-12-04), RSS for one run) and a merged-route measurement ([JOB B1b](#job-b1b-the-12-causal-and-distilled-releases-on-the-merged-route-2026-12-04): 2.98 to 3.37 GiB of RSS, a load to first denoise of 45 to 51 s, denoise calls of about 11 s for the distilled and about 106 s for the 1.2 release, cause not isolated). The history is held in F32, about 2.9 MB per row, so the default window at 576x768 (about 16,000 rows) needs about 46 GB on the backend (computed, not measured).
+Memory: the load-time merge makes about 40 GB of host copies beside the mapped BF16 backbone (computed; the measured figure is below). With the tables the 26 GB of block `adaln_proj` is read once at load and never again, and the tables add 1.0 GB (causal) or 0.1 GB (distilled) of heap. The merged route owns none of the weights: the host heap is the tables, and the about 40 GB of merged shards (with `--drop-adaln`) are mapped, reclaimable page cache. Measured on released weights for the 1.0 causal release on 2026-12-04 ([JOB B1](#job-b1-the-10-causal-release-both-host-memory-routes-2026-12-04)): the merge-at-load route peaked at 53.85 and 54.11 GiB of RSS, and the merged route read from disk at 2.93 GiB (about 54 GiB down to 2.9 GiB) with slower denoise calls. The distilled and 1.2 releases have a merge-at-load measurement ([rerun below](#rerun-with-the-adaln-tables-distilled-and-12-releases-2026-12-04), RSS for one run) and a merged-route measurement ([JOB B1b](#job-b1b-the-12-causal-and-distilled-releases-on-the-merged-route-2026-12-04): 2.98 to 3.37 GiB of RSS, a load to first denoise of 45 to 51 s, denoise calls of about 11 s for the distilled and about 106 s for the 1.2 release; [JOB B1c](#job-b1c-the-merged-route-repeated-with-host-disk-reads-sampled-2026-12-04) ties the spread to host page-cache residency of the merged shards). The history is held in F32, about 2.9 MB per row, so the default window at 576x768 (about 16,000 rows) needs about 46 GB on the backend (computed, not measured).
 
 ## Intent (B5, read 2026-12-04)
 
@@ -136,7 +136,7 @@ Host memory, sampled every 3 s from start to exit of B: `RssAnon` peaked at 40,3
 | Load to first denoise | at most 421 s (log-flush bound) | at most 433 s | at most 267 s | at most 219 s |
 | Denoise calls | 4,597 ms | 4,598, 9,297 and 4,654 ms | 16,082 ms | 27,433, 23,215 and 11,557 ms |
 
-**The tradeoff.** The merged route takes the host memory from about 54 GiB to 2.9 GiB and shortens the wall time, but each denoise call is slower (4.6 s against 11 to 27 s). The expected cause is that the 38 GB of merged shards are read from disk again during the run under the 40 GB cap; that was not isolated, and JOB B1b below measured calls from about 11 s to about 106 s on the same route. **Byte comparison, same inputs:** 4A against 2A, 17 of 17 PNGs and `audio.wav` identical; 4B against 2B, 34 of 34 PNGs and the audio identical. The merged route reproduces the load-time merge's result exactly on these two runs. 2A and 2B were not compared with JOB BL's frames (no JOB BL reference frames exist on the box), so nothing is said about whether they differ.
+**The tradeoff.** The merged route takes the host memory from about 54 GiB to 2.9 GiB and shortens the wall time, but each denoise call is slower (4.6 s against 11 to 27 s). The expected cause is that the 38 GB of merged shards are read from disk again during the run under the 40 GB cap; JOB B1b below measured calls from about 11 s to about 106 s on the same route, and [JOB B1c](#job-b1c-the-merged-route-repeated-with-host-disk-reads-sampled-2026-12-04) shows that the time follows whether the merged shards are resident in the host page cache (warm 11 to 15 s per step, cold about 140 s). **Byte comparison, same inputs:** 4A against 2A, 17 of 17 PNGs and `audio.wav` identical; 4B against 2B, 34 of 34 PNGs and the audio identical. The merged route reproduces the load-time merge's result exactly on these two runs. 2A and 2B were not compared with JOB BL's frames (no JOB BL reference frames exist on the box), so nothing is said about whether they differ.
 
 Repack that made the merged route's inputs (`DuoRepack` from PR #1606 head, CPU): `tables --stage causal` 125.0 s, peak RSS 24.38 GiB, 942 MB output; `tables --stage distill` 12.9 s, peak RSS 24.36 GiB, 93 MB; `merge --drop-adaln` of the 1.0 causal LoRA 521.8 s, peak RSS 3.73 GiB, 38 GB output, manifest `sources.lora_sha256` `36a14c91142a15321d0d1e40257afb8ab4ddf1c5eddbb8723eca18d83d0620e1` (the 1.0 causal `__0_0.distcp` of the pins table).
 
@@ -175,9 +175,50 @@ Merges (CPU): 1.2 causal 542.5 s wall, peak RSS 3.73 GiB, 38 GB output, manifest
 
 Every log read `Reading the merged repack` and none read `merged 317 LoRA modules`. The frames and `audio.wav` are byte-identical to the merge-at-load runs of the rerun above (7A to the 1.2 17-frame run, 7B to the 1.2 34-frame run, 8A and 8B to the distilled 17- and 34-frame runs). Load to first denoise was 45 to 51 s on the merged route against about 4 min 49 s for merge-at-load (the rerun's figure; both are upper bounds, the log is buffered). Host RSS stays near 3 GiB, as for the 1.0 causal release in JOB B1. The wall time is lower than merge-at-load for the distilled (262.9 s against 314.6 s at 17 frames, 293.9 s against 339.9 s at 34) and higher for 1.2 (480.5 s against 305.5 s, 790.6 s against 322.1 s).
 
-**Unexplained:** the denoise calls vary widely: about 106 s per call for 1.2, about 11 s for the distilled, and 16 s earlier for the 1.0 causal release (JOB B1; 11 to 27 s there). The cause is not isolated. A guess is page cache under the 40 GiB cap or just-written repack data; a diagnostic rerun is queued. The merged route's speed per step is therefore not a settled property, and no cause is claimed here.
+The denoise calls varied widely: about 106 s per call for 1.2, about 11 s for the distilled, and 11 to 27 s earlier for the 1.0 causal release (JOB B1). JOB B1c below repeated the route and explains the spread: the time depends on whether the merged shards are resident in the host page cache. The dirty and writeback state of the page cache during these runs was not recorded.
 
-**Not verified:** pictures or quality, parity with upstream, a conditioned generation, and why the denoise calls differ between releases.
+**Not verified:** pictures or quality, parity with upstream, a conditioned generation.
+
+## JOB B1c: the merged route, repeated, with host disk reads sampled (2026-12-04)
+
+`duo-v1-2-causal` and `duo-v1-distill` on the merged route (`DuoRepack merge --drop-adaln` outputs of JOB B1b), RTX 4090 (24 GB), Linux box, engine main `cd1651d31`, 320x384, 17 frames (one block), run-folder inputs random draws, tables file v2. **The pictures are not quality evidence; this is not parity.** The merged shards are read from `md0`, a RAID0 of two disks (`sda` and `sdb`) whose reads cap at about 300 MB/s. Each run sampled `md0` read bytes and the run's cgroup memory counters, with `MemoryMax` as listed.
+
+| | 9A1: 1.2, 40G, first run after the repack | 9A2: 1.2, 40G, repeat | 9A3: 1.2, 40G, repeat | 9B: 1.2, 54G, warm | 9C: distill, 4 steps, 40G, cold after the 1.2 runs |
+|---|---|---|---|---|---|
+| Wall | 288.8 s | 144.9 s | 79.6 s | 66.6 s | 881.5 s |
+| Denoise | one step, 14,595 ms | 13,385 ms | 11,184 ms | 11,647 ms | 142,649, 142,043 and 142,019 ms per step |
+| `md0` reads, whole run | 69.8 GB | 19.1 GB | 7.3 GB | 1.7 GB | 239.4 GB |
+| `md0` reads during denoise | 59.4 GB (mean 242 MB/s) | 7.1 GB | 0 | 0 | 235.1 GB (mean 275 MB/s) |
+| cgroup file-cache peak | 38.1 GiB | not recorded | 6.2 GiB | not recorded | 20.5 GiB (current 21.9) |
+| GPU memory peak | 16,551 MiB | not recorded | not recorded | not recorded | not recorded |
+
+Dirty never exceeded 1 MB and Writeback never exceeded 0.3 MB in any B1c sample, so pending writes did not hold up the reads in these runs. (The dirty state during JOB B1b's runs was not recorded.)
+
+**What decides the denoise time on the merged route: whether the 38 GB of merged shards are resident in the host page cache.** Warm, a step takes 11 to 15 s (9A1 to 9B). Cold, a step takes about 140 s (9C): about 42 GB re-read per step at about 290 MB/s, the speed the disks give. Over three repeats of the 1.2 release, the reads during denoise fell from 59.4 GB (9A1) to 7.1 GB (9A2) to none (9A3), and the step time fell with them. The host cache holds one release's weights at a time: 9C, run after the 1.2 runs, found the distilled shards cold and read 235.1 GB during its denoise. This replaces the earlier "unexplained" wording for B1b's 106 s and 11 s calls; B1b did not sample disk reads or the cache, so which state each of its runs started in is not recorded.
+
+**Not isolated: the memory cap.** The 40 GiB cap is not shown to be the cause. 9C re-read its shards on every step under 40G while its cgroup held only 21.9 GiB. 9B ran warm under 54G, so it cannot tell a cap effect from a cache effect. A clean test needs the same cold state under 40G and under 54G; it was not run.
+
+**Consequence.** The merged route is best when the host can keep the merged shards cached. Where it cannot, the merge-at-load route (JOB B1 and B1d: 4.6 to 5.5 s per step, 54 GiB RSS) is faster per step but loads for about 4 min 40 s cold.
+
+## JOB B1d: the merge-at-load route at three sizes (2026-12-04)
+
+`duo-v1-2-causal` (release 1.2 causal), merge-at-load route, RTX 4090 (24 GB), Linux box, engine main `cd1651d31`, `MemoryMax 54G`, one block (17 frames), `--steps 2`, seed 1, `--duo-window-frames 34`, run-folder inputs random draws. **The pictures are not quality evidence; this is not parity.**
+
+| | 320x384 | 448x640 | 640x832 |
+|---|---|---|---|
+| Result | completed | completed | **failed during the decode** |
+| Wall | 308.8 s | 311.8 s | not recorded |
+| Load to first denoise | at most 281 s | at most 283 s | not recorded |
+| Denoise step | 5,210 ms | 5,507 ms (+6%) | 5,784 ms (step 2; +11%) |
+| GPU memory peak | 15,812 MiB | 20,510 MiB | sampler peak 21,408 MiB, below the true peak |
+| Max RSS | 54.43 GiB | 54.81 GiB | not recorded |
+| History | 2.41 GB against 13.44 GB free (streaming) | 5.17 GB against 13.44 GB free | 9.30 GB against 13.45 GB free, at denoise start |
+
+The 640x832 run failed after its second denoise step with `OutOfVramException`: the driver refused a 71 MB allocation, with 50 MB of 24,082 MB free. 640x1024 was not run. Load to first denoise is about 4 min 40 s at every size (the log is buffered, so each figure is an upper bound); the backbone read of about 53 GB from a cold cache dominates it. The per-step time grew 6% and 11% over the 320x384 reference.
+
+**Sizes above 448x640 do not yet fit on the 4090 because of this decode failure.** A fix is in progress; nothing here claims one.
+
+**Not verified:** pictures or quality, parity with upstream, a conditioned generation, 640x1024, and any size above 448x640 on the 4090.
 
 ## Licence
 
@@ -194,6 +235,7 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 
 - The qkv order of the Comfy-Org H3 builds the engine runs (the `minimax-h3` catalog entry) is inferred from those runs working, not read from a file.
 - A real-weight LoRA merge against upstream's merged tensors (plan level L2) needs the 2.78 GB LoRA and backbone shards; not run.
-- Host memory: the AdaLN tables and the merged-on-disk route are built (2026-12-04) and checked on the tiny CPU model. On released weights both routes ran for the 1.0 causal release (JOB B1, 2026-12-04: about 54 GiB of host RSS against 2.93 GiB, merged output byte-identical to the load-time merge's, denoise 4.6 s against 11 to 27 s per call); for the distilled and 1.2 releases both routes ran as well (rerun above and JOB B1b below it). A merged route can read the 40 GB of merged shards from disk on every forward unless that much RAM is free for the page cache; whether that explains the slow denoise calls under a 40 GB cap is not established (JOB B1b: about 11 s per call for the distilled, about 106 s for 1.2, 16 s earlier for 1.0 causal, unexplained, so the route's speed per step is not a settled property).
+- Host memory: the AdaLN tables and the merged-on-disk route are built (2026-12-04) and checked on the tiny CPU model. On released weights both routes ran for the 1.0 causal release (JOB B1, 2026-12-04: about 54 GiB of host RSS against 2.93 GiB, merged output byte-identical to the load-time merge's, denoise 4.6 s against 11 to 27 s per call); for the distilled and 1.2 releases both routes ran as well (rerun above and JOB B1b below it). The merged route's denoise time depends on whether the 38 GB of merged shards are resident in the host page cache (JOB B1c, 2026-12-04: warm 11 to 15 s per step, cold about 140 s, about 42 GB re-read per step at about 290 MB/s; the host cache holds one release's weights at a time). Not isolated: whether the 40 GiB cap itself contributes. 9C, cold under 40G, re-read every step with the cgroup at 21.9 GiB, and the warm 54G run cannot separate cap from cache; a clean test needs the same cold state under 40G and 54G, not run.
+- Merge-at-load at larger sizes (JOB B1d, 2026-12-04): 320x384 and 448x640 completed on the 4090; 640x832 failed during the decode with `OutOfVramException` (a 71 MB allocation refused with 50 MB free), so sizes above 448x640 do not yet fit on the 4090. A fix is in progress; 640x1024 was not run.
 - Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`), but a streamed run still promotes them while it runs, until about 1.5 GB of device memory is free (read from the code, not run). Real-weight runs pass `vram.noAutopromote=true`.
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
