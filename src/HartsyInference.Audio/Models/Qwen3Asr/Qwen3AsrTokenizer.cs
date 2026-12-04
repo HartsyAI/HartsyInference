@@ -53,7 +53,8 @@ public sealed class Qwen3AsrTokenizer : IDisposable
         foreach (string directory in directories)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(directory);
-            foreach ((int id, (string Content, bool Special) token) in ReadAddedTokens(File.ReadAllText(Path.Combine(directory, "tokenizer_config.json"))))
+            string json = File.ReadAllText(Path.Combine(directory, "tokenizer_config.json"));
+            foreach ((int id, (string Content, bool Special) token) in ReadAddedTokens(json))
             {
                 if (added.TryGetValue(id, out (string Content, bool Special) seen) && seen != token)
                     throw new InvalidDataException($"Added token {id} is '{seen.Content}' in one tokenizer and '{token.Content}' in another.");
@@ -81,7 +82,8 @@ public sealed class Qwen3AsrTokenizer : IDisposable
         Dictionary<int, (string, bool)> added = [];
         foreach (JsonProperty entry in table.EnumerateObject())
         {
-            string content = entry.Value.GetProperty("content").GetString() ?? throw new InvalidDataException($"Added token {entry.Name} has no content.");
+            string content = entry.Value.GetProperty("content").GetString()
+                ?? throw new InvalidDataException($"Added token {entry.Name} has no content.");
             bool special = entry.Value.TryGetProperty("special", out JsonElement s) && s.ValueKind == JsonValueKind.True;
             added[int.Parse(entry.Name, System.Globalization.CultureInfo.InvariantCulture)] = (content, special);
         }

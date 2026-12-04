@@ -110,6 +110,21 @@ public sealed class Qwen3AsrTextTests
         Assert.Equal(151_704, forced[^1]);
     }
 
+    /// <summary>The tokenizer as the recogniser opens it, from checkpoint folders on disk. Skips unless
+    /// <c>HARTSY_QWEN3_ASR_TOKENIZER_DIR</c> names a folder with the released <c>vocab.json</c>, <c>merges.txt</c> and the
+    /// aligner's <c>tokenizer_config.json</c> (a recogniser or aligner folder).</summary>
+    [SkippableTokenizerFolderFact]
+    [Trait("Category", "Integration")]
+    public void Tokenizer_FromCheckpointFiles_MatchesTheReleasedTokenizer()
+    {
+        JsonElement tok = Case("tokenizer");
+        string folder = Environment.GetEnvironmentVariable(SkippableTokenizerFolderFactAttribute.Variable)!;
+        using Qwen3AsrTokenizer tokenizer = Qwen3AsrTokenizer.FromDirectories(folder);
+        Assert.Equal(Ints(tok.GetProperty("asr_prompt_ids")), tokenizer.RecognizerPrompt(5));
+        Assert.Equal(Ints(tok.GetProperty("aligner_ids")), tokenizer.AlignerPrompt(2, ["Hello", "there", "Please", "naïve", "isn't", "你", "好"]));
+        Assert.Equal(tok.GetProperty("answer_decoded").GetString(), tokenizer.Decode(Ints(tok.GetProperty("answer_ids"))));
+    }
+
     [Fact]
     public void Tokenizer_OfTheRecognizerAlone_RefusesTheAlignerPrompt()
     {

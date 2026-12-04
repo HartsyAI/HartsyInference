@@ -90,11 +90,16 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         _window.Reset();
     }
 
-    /// <summary>Releases the recogniser.</summary>
+    /// <summary>Frees the recogniser's device copies on the backend, then releases it.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            // The backend's device cache is not tied to the host tensors' lifetime.
+            using (_acquireDevice?.Invoke())
+            {
+                _backend.FreeWeights(_recognizer.EnumerateWeights());
+            }
             _recognizer.Dispose();
         }
     }

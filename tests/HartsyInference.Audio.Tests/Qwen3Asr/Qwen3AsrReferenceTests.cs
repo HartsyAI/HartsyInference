@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Models.Qwen3Asr;
+using HartsyInference.Audio.Preprocessing;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -27,7 +28,8 @@ public sealed unsafe class Qwen3AsrReferenceTests(ITestOutputHelper output)
         using CpuBackend backend = new();
         Tensor mel = asr.Expected[$"mel_{frames}"];
         Assert.Equal(asr.Thinker.Config.Audio.AudioTokens(frames), (int)asr.Expected[$"enc_full_{frames}"].Shape[0]);
-        foreach ((Qwen3AsrAttentionSpan span, string key) in new[] { (Qwen3AsrAttentionSpan.Full, "full"), (Qwen3AsrAttentionSpan.Windowed, "windowed") })
+        (Qwen3AsrAttentionSpan, string)[] spans = [(Qwen3AsrAttentionSpan.Full, "full"), (Qwen3AsrAttentionSpan.Windowed, "windowed")];
+        foreach ((Qwen3AsrAttentionSpan span, string key) in spans)
         {
             using Tensor rows = asr.Thinker.EncodeAudio(backend, mel, frames, span);
             float error = RelativeError(Read(rows), Read(asr.Expected[$"enc_{key}_{frames}"]));
@@ -89,6 +91,25 @@ public sealed unsafe class Qwen3AsrReferenceTests(ITestOutputHelper output)
         }
         Assert.Equal(Ints(aligner.Expected["aligner_classes"]), picked);
         Assert.Throws<InvalidOperationException>(() => aligner.Thinker.Greedy(backend, ids, rows, [], 1, out _));
+    }
+
+    [Fact]
+    public void LogMel_AtTheClipsOwnLength_MatchesTheWhisperFeatureExtractor()
+    {
+        using SafeTensorsLoader loader = new();
+        loader.Load(Path.Combine(Dir, "tiny_expected.safetensors"));
+        Dictionary<string, Tensor> expected = loader.GetAllTensors();
+        float[] audio = Read(expected["mel_audio"]);
+        MelSpectrogramExtractor extractor = new(MelSpectrogramExtractor.WhisperConfig(128));
+        using Tensor mel = Qwen3AsrRecognizer.LogMel(extractor, 128, audio, out int frames);
+        Assert.Equal(audio.Length / 160, frames);
+        float[] reference = Read(expected["mel_expected"]);
+        double maxDiff = 0d;
+        float[] actual = Read(mel);
+        for (int i = 0; i < reference.Length; i++) maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - reference[i]));
+        output.WriteLine($"log-mel [128, {frames}] max abs difference {maxDiff:E3}");
+        // Measured 7.3e-5 on log-mel values of order 1 (FFT and log rounding against numpy).
+        Assert.True(maxDiff < 2e-4,$"log-mel max abs difference {maxDiff:E3}");
     }
 
     [Fact]

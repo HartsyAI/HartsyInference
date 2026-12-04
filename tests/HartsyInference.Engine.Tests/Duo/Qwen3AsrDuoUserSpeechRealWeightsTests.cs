@@ -84,7 +84,9 @@ public sealed class Qwen3AsrDuoUserSpeechRealWeightsTests(ITestOutputHelper outp
         output.WriteLine("word            qwen3 start-end      whisper-base start-end   d_start   d_end");
         for (int i = 0; i < Math.Max(heard.Words.Count, reference.Length); i++)
         {
-            string ours = i < heard.Words.Count ? $"{heard.Words[i].Text,-14} {heard.Words[i].StartSeconds,6:0.000}-{heard.Words[i].EndSeconds,6:0.000}" : new string(' ', 28);
+            string ours = i < heard.Words.Count
+                ? $"{heard.Words[i].Text,-14} {heard.Words[i].StartSeconds,6:0.000}-{heard.Words[i].EndSeconds,6:0.000}"
+                : new string(' ', 28);
             string theirs = i < reference.Length ? $"{reference[i].Word,-10} {reference[i].Start,5:0.00}-{reference[i].End,5:0.00}" : string.Empty;
             string delta = i < heard.Words.Count && i < reference.Length
                 ? $"{heard.Words[i].StartSeconds - reference[i].Start,8:+0.000;-0.000} {heard.Words[i].EndSeconds - reference[i].End,8:+0.000;-0.000}"
@@ -98,6 +100,8 @@ public sealed class Qwen3AsrDuoUserSpeechRealWeightsTests(ITestOutputHelper outp
         }
         Assert.All(heard.Words, w => Assert.InRange(w.EndSeconds, w.StartSeconds, clip.Length / 16_000d + 0.08));
     }
+
+    private static string Describe(DuoUserSpeechWord word) => $"{word.Text}@{word.StartSeconds:0.00}c{word.ChunkIndex}";
 
     private void Stream(Qwen3AsrDuoUserSpeechTranscriber transcriber)
     {
@@ -113,7 +117,7 @@ public sealed class Qwen3AsrDuoUserSpeechRealWeightsTests(ITestOutputHelper outp
             latencies.Add(chunk.ElapsedMilliseconds);
             finals.AddRange(chunk.NewlyFinal);
             output.WriteLine($"chunk {chunk.ChunkIndex,2} [{chunk.StartSeconds:0.000}-{chunk.EndSeconds:0.000}] {chunk.ElapsedMilliseconds,7:0.0} ms "
-                + $"skipped={chunk.DecodeSkipped} final=[{string.Join(' ', chunk.NewlyFinal.Select(w => $"{w.Text}@{w.StartSeconds:0.00}c{w.ChunkIndex}"))}]");
+                + $"skipped={chunk.DecodeSkipped} final=[{string.Join(' ', chunk.NewlyFinal.Select(Describe))}]");
             Assert.False(chunk.IsStandIn);
             Assert.Equal("qwen3-asr", chunk.Source);
         }

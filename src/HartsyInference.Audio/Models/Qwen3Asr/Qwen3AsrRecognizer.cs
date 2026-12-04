@@ -42,7 +42,8 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         ArgumentNullException.ThrowIfNull(recognizer);
         ArgumentNullException.ThrowIfNull(tokenizer);
         if (recognizer.Config.IsForcedAligner) throw new ArgumentException("The recogniser checkpoint is a forced aligner.", nameof(recognizer));
-        if (aligner is { Config.IsForcedAligner: false }) throw new ArgumentException("The aligner checkpoint is not a forced aligner.", nameof(aligner));
+        if (aligner is { Config.IsForcedAligner: false })
+            throw new ArgumentException("The aligner checkpoint is not a forced aligner.", nameof(aligner));
         if (aligner is not null && aligner.Config.Audio.NumMelBins != recognizer.Config.Audio.NumMelBins)
             throw new ArgumentException("The recogniser and the aligner take different mel bins.", nameof(aligner));
         _recognizer = recognizer;
@@ -150,15 +151,17 @@ public sealed class Qwen3AsrRecognizer : IDisposable
     }
 
     /// <summary>The log-mel of <paramref name="samples"/> at its own length, as the processor's <c>padding=True</c> gives one clip.</summary>
-    private unsafe Tensor Mel(float[] samples, out int frames)
+    private Tensor Mel(float[] samples, out int frames) => LogMel(_mel, _recognizer.Config.Audio.NumMelBins, samples, out frames);
+
+    /// <summary>The Whisper log-mel <c>[bins, floor(samples / hop)]</c> of <paramref name="samples"/> at its own length.</summary>
+    internal static unsafe Tensor LogMel(MelSpectrogramExtractor extractor, int bins, ReadOnlySpan<float> samples, out int frames)
     {
-        frames = _mel.OutputFrames(samples.Length);
+        frames = extractor.OutputFrames(samples.Length);
         if (frames < 1) throw new ArgumentException($"{samples.Length} samples are too short for one mel frame.");
-        int bins = _recognizer.Config.Audio.NumMelBins;
         Tensor mel = new(new TensorShape(bins, frames), DType.F32);
         try
         {
-            _mel.ComputeZeroPadded(samples, samples.Length, new Span<float>(mel.DataPointer, bins * frames));
+            extractor.ComputeZeroPadded(samples, samples.Length, new Span<float>(mel.DataPointer, bins * frames));
             return mel;
         }
         catch

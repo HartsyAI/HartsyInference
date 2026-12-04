@@ -371,6 +371,20 @@ def tokenizer_cases(tokenizer_dir):
     }
 
 
+def mel_cases():
+    """Hugging Face `WhisperFeatureExtractor(feature_size=128)` as the processor calls it (`padding=True`, no truncation):
+    the log-mel of one chunk-length clip (11,333 samples, not a multiple of the hop) at its own length."""
+    from transformers import WhisperFeatureExtractor
+    fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+    t = np.arange(11333, dtype=np.float64) / 16000
+    audio = (0.3 * np.sin(2 * np.pi * 220 * t) + 0.1 * np.sin(2 * np.pi * 1234.5 * t) * np.exp(-3 * t)).astype(np.float32)
+    audio[9000:] *= 0.01
+    features = fe(audio, sampling_rate=16000, padding=True, truncation=False, return_tensors="np")["input_features"][0]
+    if features.shape != (128, 11333 // 160):
+        raise RuntimeError(f"unexpected mel shape {features.shape}")
+    return {"mel_audio": torch.from_numpy(audio), "mel_expected": torch.from_numpy(np.ascontiguousarray(features, dtype=np.float32))}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True)
@@ -386,7 +400,7 @@ def main():
     aligner_weights, aligner_out = aligner_cases(modeling, ALIGNER_CONFIG, g)
     save_file(asr_weights, os.path.join(args.out, "asr_tiny.safetensors"))
     save_file(aligner_weights, os.path.join(args.out, "aligner_tiny.safetensors"))
-    expected = {k: v.contiguous() for k, v in {**asr_out, **aligner_out}.items()}
+    expected = {k: v.contiguous() for k, v in {**asr_out, **aligner_out, **mel_cases()}.items()}
     save_file(expected, os.path.join(args.out, "tiny_expected.safetensors"))
     for name, cfg in (("asr_config.json", ASR_CONFIG), ("aligner_config.json", ALIGNER_CONFIG)):
         with open(os.path.join(args.out, name), "w", encoding="utf-8") as f:
