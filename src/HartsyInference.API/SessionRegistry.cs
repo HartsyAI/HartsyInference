@@ -81,10 +81,13 @@ public class SessionRegistry<TSession> : IDisposable
         DateTime cutoff = (now ?? DateTime.UtcNow) - _idleTimeout;
         foreach ((string id, Entry entry) in _sessions)
         {
-            if (entry.LastActivity < cutoff && _sessions.TryRemove(id, out Entry? removed))
+            if (entry.LastActivity < cutoff && !IsBusy(entry.Session) && _sessions.TryRemove(id, out Entry? removed))
                 ReleaseQuietly(removed.Session);
         }
     }
+
+    /// <summary>True when <paramref name="session"/> has a call in flight, which the idle sweep must not close under it. None by default.</summary>
+    protected virtual bool IsBusy(TSession session) => false;
 
     /// <summary>Stops the sweep timer and releases every session still open, at host shutdown (the registry is a singleton).</summary>
     public void Dispose()

@@ -192,6 +192,9 @@ public sealed class InferenceEngine : IInferenceEngine
     public IVideoPlanningService VideoPlanning => _video.Value;
 
     /// <inheritdoc/>
+    public IDuoConversationService DuoConversations => new DuoConversationService(this);
+
+    /// <inheritdoc/>
     public IMemoryEstimationService MemoryEstimation => _memoryEstimation.Value;
 
     /// <inheritdoc/>

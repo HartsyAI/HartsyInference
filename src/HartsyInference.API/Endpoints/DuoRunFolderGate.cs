@@ -15,6 +15,13 @@ internal static class DuoRunFolderGate
     /// repeats the value as given, never the resolved server path.</summary>
     public static IResult? Confine(NativeVideoRequest request)
     {
+        // The conversation marker skips the recipe's run-folder checks before the weights load; only the conversation route may set it.
+        if (request.Request?.Extra is { } keys && keys.ContainsKey(DuoRecipePipeline.ConversationKey))
+        {
+            return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest,
+                $"Extra[\"{DuoRecipePipeline.ConversationKey}\"] belongs to the Duo conversation routes (/v1/native/duo/sessions); a video request "
+                + "cannot set it.", "invalid_request_error");
+        }
         if (request.Request?.Extra is null || !request.Request.Extra.TryGetValue(DuoRecipePipeline.RunFolderKey, out object? value))
         {
             return null;
