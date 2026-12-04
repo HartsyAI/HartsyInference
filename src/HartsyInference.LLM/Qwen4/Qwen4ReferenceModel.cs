@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.LLM.Transformer.Mhc;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -158,48 +159,13 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         float[] hcNorm = _w[hc + "hc_norm.weight"];
         float[] down = _w[hc + "input_mix_weight_down.weight"];   // [r, D]
         float[] up = _w[hc + "input_mix_weight_up.weight"];       // [D, r]
+        float[] injW = withInject ? _w[hc + "block_inject_weight.weight"] : [];  // [n, D]
         float[] mixed = new float[T * _d];
         float[]? inject = withInject ? new float[T * _n] : null;
-        float[] xn = new float[_D], lowRank = new float[_r], gate = new float[_D];
-        float[] injW = withInject ? _w[hc + "block_inject_weight.weight"] : [];  // [n, D]
         for (int t = 0; t < T; t++)
         {
-            ReadOnlySpan<float> row = x.AsSpan(t * _D, _D);
-            // hc_norm: RMSNorm over each d-group, then (1 + w) over the full D vector.
-            for (int g = 0; g < _n; g++)
-            {
-                double ss = 0;
-                for (int c = 0; c < _d; c++) ss += (double)row[g * _d + c] * row[g * _d + c];
-                float inv = (float)(1.0 / Math.Sqrt(ss / _d + _cfg.RmsNormEps));
-                for (int c = 0; c < _d; c++)
-                    xn[g * _d + c] = row[g * _d + c] * inv * (1f + hcNorm[g * _d + c]);
-            }
-            // gate = sigmoid(up(silu(down(xn) / n)))
-            MatVecRows(down, _r, _D, xn, lowRank);
-            for (int j = 0; j < _r; j++)
-            {
-                float z = lowRank[j] / _n;
-                lowRank[j] = z / (1f + MathF.Exp(-z));   // silu
-            }
-            MatVecRows(up, _D, _r, lowRank, gate);
-            for (int j = 0; j < _D; j++) gate[j] = 1f / (1f + MathF.Exp(-gate[j]));
-
-            // mixed[c] = mean over streams of gate * xn
-            for (int c = 0; c < _d; c++)
-            {
-                float s = 0;
-                for (int g = 0; g < _n; g++) s += gate[g * _d + c] * xn[g * _d + c];
-                mixed[t * _d + c] = s / _n;
-            }
-            if (inject is not null)
-            {
-                // inject[g] = 2 * sigmoid(block_inject(xn) / n)
-                for (int g = 0; g < _n; g++)
-                {
-                    float z = Dot(injW.AsSpan(g * _D, _D), xn) / _n;
-                    inject[t * _n + g] = 2f / (1f + MathF.Exp(-z));
-                }
-            }
+            GatedResidualHost.Read(x.AsSpan(t * _D, _D), _n, _d, _r, _cfg.RmsNormEps, hcNorm, down, up, injW,
+                mixed.AsSpan(t * _d, _d), inject is null ? [] : inject.AsSpan(t * _n, _n));
         }
         return new GatedOut(mixed, inject);
     }
@@ -209,12 +175,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     {
         float[] y = new float[T * _D];
         for (int t = 0; t < T; t++)
-            for (int g = 0; g < _n; g++)
-            {
-                float w = inject[t * _n + g];
-                for (int c = 0; c < _d; c++)
-                    y[t * _D + g * _d + c] = x[t * _D + g * _d + c] + w * sub[t * _d + c];
-            }
+            GatedResidualHost.Write(x.AsSpan(t * _D, _D), inject.AsSpan(t * _n, _n), sub.AsSpan(t * _d, _d), _n, _d, y.AsSpan(t * _D, _D));
         return y;
     }
 
