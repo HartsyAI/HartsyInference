@@ -90,7 +90,8 @@ public static partial class EngineKnobs
 
     /// <summary>Lets the LongCat DiT's block self-attention narrow to F16 on load (CUDA's fused cuDNN SDPA row, <c>cudnn.f32.sat</c>, instead of the F32 tiled or
     /// materialized rows). On by default on CUDA; CPU and Vulkan are not changed, and the text and audio cross-attention stay F32. <c>false</c> keeps the exact F32
-    /// self-attention (a strict parity run sets it). The reference runs this attention in BF16 (flash attention).</summary>
+    /// self-attention (a strict parity run sets it). The reference runs this attention in BF16 (flash attention). Measured on an RTX 3060 (1.6 INT8, 480x272x17, 8 steps):
+    /// final latent 7.5e-4 relative RMS from the F32 arm, frames 63 dB PSNR; the call alone is 3x faster at 2,550 tokens and 4.6x to 5.8x at 16,384 to 37,440.</summary>
     public static readonly Knob<bool> LongcatAttentionF16 =
         Bool("numerics.longcatAttentionF16", true, KnobScope.Construction, KnobDomain.Numerics,
             "Narrows the LongCat DiT block self-attention to F16 on CUDA (fused cuDNN SDPA, much faster at long clips); false keeps the exact F32 self-attention.");
