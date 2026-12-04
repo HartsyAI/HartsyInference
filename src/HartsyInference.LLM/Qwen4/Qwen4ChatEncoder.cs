@@ -56,11 +56,12 @@ public static class Qwen4ChatEncoder
         Message[] all = [new Message("system", $"Reasoning effort is set to {reasoningEffort}."), .. messages];
         foreach (Message m in all)
         {
-            switch (m.Role)
+            string role = m.Role == "developer" ? "system" : m.Role;   // the reference maps developer to system first
+            switch (role)
             {
                 case "system":
                 case "user":
-                    Sp(segs, $"{ImStart}{m.Role}\n");
+                    Sp(segs, $"{ImStart}{role}\n");
                     Dt(segs, m.Content ?? "");
                     Sp(segs, $"{ImEnd}\n");
                     break;
@@ -70,7 +71,7 @@ public static class Qwen4ChatEncoder
                 case "tool":
                     throw new NotSupportedException("Tool results are not built in the phase 4 chat encoder.");
                 default:
-                    throw new ArgumentException($"Unsupported message role '{m.Role}'.", nameof(messages));
+                    throw new ArgumentException($"Unsupported message role '{role}'.", nameof(messages));
             }
         }
 
@@ -98,14 +99,24 @@ public static class Qwen4ChatEncoder
     private static void RenderAssistant(List<Segment> segs, Message m)
     {
         Sp(segs, $"{ImStart}assistant\n");
-        string content = (m.Content ?? "").Trim();
-        string reasoning = (m.Reasoning ?? "").Trim();
+        string content = PyStrip(m.Content ?? "");
+        string reasoning = PyStrip(m.Reasoning ?? "");
         Sp(segs, ThinkOpen);
         Dt(segs, reasoning);
         Sp(segs, ThinkClose);
         Dt(segs, content);
         Sp(segs, ImEnd);
         Sp(segs, "\n");
+    }
+
+    /// <summary>Python's <c>str.strip()</c>: whitespace per <c>str.isspace</c>, which includes U+001C to U+001F (.NET does not).</summary>
+    private static string PyStrip(string text)
+    {
+        static bool IsSpace(char c) => char.IsWhiteSpace(c) || (c >= '' && c <= '');
+        int start = 0, end = text.Length;
+        while (start < end && IsSpace(text[start])) start++;
+        while (end > start && IsSpace(text[end - 1])) end--;
+        return text[start..end];
     }
 
     private static void Sp(List<Segment> segs, string text)

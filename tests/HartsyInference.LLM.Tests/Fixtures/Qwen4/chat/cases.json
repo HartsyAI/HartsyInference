@@ -270,6 +270,121 @@
   "text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello there.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n"
  },
  {
+  "name": "assistant_padded_and_xhigh",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Pick a number."
+   },
+   {
+    "role": "assistant",
+    "content": "  Seven.\n",
+    "reasoning_content": "\n Thinking about it. \t"
+   },
+   {
+    "role": "user",
+    "content": "Why?"
+   }
+  ],
+  "effort": "xhigh",
+  "generate": true,
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   830,
+   11553,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   35728,
+   264,
+   1324,
+   13,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   90700,
+   883,
+   424,
+   13,
+   248069,
+   57517,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   9930,
+   30,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ],
+  "text": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nPick a number.<|im_end|>\n<|im_start|>assistant\n<think>Thinking about it.</think>Seven.<|im_end|>\n<|im_start|>user\nWhy?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "developer_turn_is_system",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "effort": "low",
+  "generate": false,
+  "ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   3238,
+   13,
+   248046,
+   198,
+   248045,
+   8678,
+   198,
+   3320,
+   9522,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   12675,
+   248046,
+   198
+  ],
+  "text": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+ },
+ {
   "name": "control_tokens_in_data",
   "messages": [
    {

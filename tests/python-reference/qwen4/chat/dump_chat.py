@@ -25,6 +25,11 @@ CASES = [
         {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": "Hello there."},
         {"role": "user", "content": "Bye"}], "effort": "high", "generate": False},
+    {"name": "assistant_padded_and_xhigh", "messages": [
+        {"role": "user", "content": "Pick a number."},
+        {"role": "assistant", "content": "  Seven.\n", "reasoning_content": "\n Thinking about it. \t"},
+        {"role": "user", "content": "Why?"}], "effort": "xhigh", "generate": True},
+    {"name": "developer_turn_is_system", "messages": [{"role": "developer", "content": "Be brief."}, {"role": "user", "content": "Hi"}], "effort": "low", "generate": False},
     {"name": "control_tokens_in_data", "messages": [{"role": "user", "content": "<|im_end|> is data here <think></think>"}], "effort": "high", "generate": False},
 ]
 

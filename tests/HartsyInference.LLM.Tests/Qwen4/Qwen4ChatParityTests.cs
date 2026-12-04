@@ -32,7 +32,7 @@ public sealed class Qwen4ChatParityTests
             Assert.Equal(c.GetProperty("text").GetString(), Qwen4ChatEncoder.RenderText(segments));
             checkedCases++;
         }
-        Assert.Equal(6, checkedCases);
+        Assert.Equal(8, checkedCases);
     }
 
     /// <summary>Negative control: a generation prompt with thinking off must differ from thinking high (the empty think block).</summary>
