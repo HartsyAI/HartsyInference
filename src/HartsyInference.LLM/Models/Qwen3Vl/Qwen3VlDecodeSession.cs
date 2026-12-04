@@ -17,11 +17,14 @@ namespace HartsyInference.LLM.Models.Qwen3Vl;
 /// (<c>cache_position + rope_deltas</c>) gives for text and what a single forward over the whole stream gives for vision.</para>
 /// <para>A forward cancelled through its token commits nothing and the session stays usable. A forward that throws anything else
 /// faults the session, which then refuses further calls, because its cache may no longer match the tokens.</para>
+/// <para>A decoder loaded with a layer split (<see cref="Qwen3VlTextDecoder.Placement"/>) runs each stage on its backend, the hidden state handed
+/// over through the host, and the head on the last stage; the backend given here then only names where vision rows come from.</para>
 /// </remarks>
 public sealed class Qwen3VlDecodeSession : IDisposable
 {
     private readonly Qwen3VlTextDecoder _decoder;
     private readonly IBackend _backend;
+    private readonly LlmPlacement? _placement;
     private readonly Qwen3VlSessionOptions _options;
     private readonly double[] _invFreq;
     private readonly byte[] _pairAxes;
@@ -42,6 +45,7 @@ public sealed class Qwen3VlDecodeSession : IDisposable
         ArgumentNullException.ThrowIfNull(backend);
         _decoder = decoder;
         _backend = backend;
+        _placement = decoder.Placement;
         _options = options ?? new Qwen3VlSessionOptions();
         TransformerConfig text = decoder.Config.Text;
         if (_options.MaxTokens < 1) throw new ArgumentOutOfRangeException(nameof(options), "MaxTokens must be at least 1.");
@@ -135,8 +139,11 @@ public sealed class Qwen3VlDecodeSession : IDisposable
                     unsafe { Buffer.MemoryCopy((void*)hidden.DataPointer, (void*)target.DataPointer, bytes, bytes); }
                 };
             }
-            using Tensor output = model.ForwardEmbeds(_backend, embeds, t, _length, _cache, applyFinalNorm: true, cancel: cancel,
-                layerTap: tap, rope: new MultimodalRope(cos, sin, null, null, null), layerAddends: addends);
+            MultimodalRope rope = new(cos, sin, null, null, null);
+            using Tensor output = _placement is null
+                ? model.ForwardEmbeds(_backend, embeds, t, _length, _cache, applyFinalNorm: true, cancel: cancel, layerTap: tap, rope: rope,
+                    layerAddends: addends)
+                : model.ForwardEmbedsStaged(_placement, embeds, t, _length, _cache, cancel: cancel, layerTap: tap, rope: rope, layerAddends: addends);
             if (pendingCapture is not null) AppendCapture(pendingCapture, t);
             _length += t;
             _nextPosition = nextPosition;
@@ -161,12 +168,15 @@ public sealed class Qwen3VlDecodeSession : IDisposable
 
     /// <summary>Appends a segment and returns the logits after its last token.</summary>
     public float[] ForwardLogits(ReadOnlySpan<int> ids, IReadOnlyList<Qwen3VlVisualFeatures> visuals, CancellationToken cancel = default) =>
-        Forward(ids, visuals, (hidden, t) => VlmDecodeOps.LastLogits(_backend, _decoder.Model, hidden, t), cancel);
+        Forward(ids, visuals, (hidden, t) => VlmDecodeOps.LastLogits(HeadBackend, _decoder.Model, hidden, t), cancel);
 
     /// <summary>Appends a segment and selects the token after it with <paramref name="sampler"/>.</summary>
     public int ForwardSample(ReadOnlySpan<int> ids, IReadOnlyList<Qwen3VlVisualFeatures> visuals, SamplerChain sampler, List<int> history,
         CancellationToken cancel = default) =>
-        Forward(ids, visuals, (hidden, t) => VlmDecodeOps.SampleLast(_backend, _decoder.Model, hidden, t, sampler, history), cancel);
+        Forward(ids, visuals, (hidden, t) => VlmDecodeOps.SampleLast(HeadBackend, _decoder.Model, hidden, t, sampler, history), cancel);
+
+    /// <summary>The backend that holds the final norm and head: the last stage's under a split.</summary>
+    private IBackend HeadBackend => _placement?.LastBackend ?? _backend;
 
     /// <summary>The captured hidden states of tokens <c>[start, start + count)</c> of the stream, row-major <c>[count, hidden]</c>.</summary>
     /// <exception cref="InvalidOperationException">The session was created without <see cref="Qwen3VlSessionOptions.CaptureHiddenState"/>.</exception>
@@ -295,7 +305,9 @@ public sealed class Qwen3VlDecodeSession : IDisposable
         if (needed <= _cache.Capacity) return;
         int capacity = Math.Min(_options.MaxTokens, Math.Max(needed, _cache.Capacity * 2));
         FixedKvCache grown = _cache.CopyWithCapacity(capacity);
-        _backend.Sync();   // the copy is queued on the device; the old buffers must outlive it
+        // The copy is queued on each layer's device; the old buffers must outlive it.
+        if (_placement is null) _backend.Sync();
+        else foreach (IBackend stage in _placement.Stages.Select(s => s.Backend).Distinct()) stage.Sync();
         _cache.Dispose();
         _cache = grown;
     }

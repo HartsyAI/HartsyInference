@@ -1,10 +1,13 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Engine.Placement;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.LLM.Sampling;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -109,8 +112,15 @@ public sealed class Qwen3VlChatModel : IDisposable
         Qwen3VlVisionEncoder? vision = null;
         try
         {
-            // The decoder owns the adapter from here on, also when it fails to build.
-            decoder = Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend, adapter: Interlocked.Exchange(ref adapter, null));
+            Qwen3VlTextLoadOptions textLoad = new()
+            {
+                ProjectionPrecision = options.ProjectionPrecision, HeadPrecision = options.HeadPrecision, QuantCachePath = options.QuantCachePath,
+                Placement = Split(config, backend, options, weights.Weights, adapter?.VocabSize),
+            };
+            // The decoder owns the adapter from here on, also when it fails to build. A conversion reads the shards through its own cache.
+            decoder = textLoad.Converts
+                ? Qwen3VlTextDecoder.Open(source, config, backend, Interlocked.Exchange(ref adapter, null), textLoad)
+                : Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend, adapter: Interlocked.Exchange(ref adapter, null), options: textLoad);
             vision = new Qwen3VlVisionEncoder(visionConfig);
             vision.LoadWeights(VisionWeights(weights.Weights, source));
             (long imageMin, long imageMax, float[] mean, float[] std) = ReadProcessor(Path.Combine(directory, "preprocessor_config.json"), 65_536, 16_777_216);
@@ -125,12 +135,10 @@ public sealed class Qwen3VlChatModel : IDisposable
                 using FileStream stream = File.OpenRead(tokenizerPath);
                 tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
             }
-            if (backend is not CpuBackend)
-            {
-                // Resident up front: without it a device backend uploads each weight on the op that first reads it.
-                backend.PreloadWeightGroups(decoder.Model.EnumerateWeightGroups(includeRedundantSplits: false));
-                backend.PreloadWeights(vision.EnumerateWeights());
-            }
+            // Resident up front: without it a device backend uploads each weight on the op that first reads it. Under a split each stage
+            // keeps what fits its device; the rest is uploaded when read.
+            if (backend is not CpuBackend) backend.PreloadWeights(vision.EnumerateWeights());
+            decoder.PreloadWeights(backend);
             return new Qwen3VlChatModel(decoder, vision, visionConfig, processor, (videoMin, videoMax), tokenizer, weights, backend);
         }
         catch
@@ -261,6 +269,59 @@ public sealed class Qwen3VlChatModel : IDisposable
         int merge = VisionConfig.SpatialMergeSize;
         return new Qwen3VlVisualFeatures(output.MergedTokens, output.DeepstackFeatures, gridH / merge, gridW / merge);
     }
+
+    /// <summary>The layer split <paramref name="options"/> asks for, or null for one backend: explicit layer counts, or layers in proportion to
+    /// each stage's free device memory less <see cref="PlacementPlanner.PerDeviceReserveBytes"/>, the vision tower charged to the first stage and the
+    /// head to the last. Layer and head sizes are computed from the config at the requested block types (stored 16-bit otherwise).</summary>
+    private static LlmPlacement? Split(Qwen3VlConfig config, IBackend backend, Qwen3VlChatModelOptions options,
+        IReadOnlyDictionary<string, Tensor> weights, int? vocab)
+    {
+        if (options.ExtraStageBackends is not { Count: > 0 } extra)
+        {
+            return options.StageLayers is null ? null
+                : throw new ArgumentException("StageLayers splits the layers over ExtraStageBackends; none were given.", nameof(options));
+        }
+        IBackend[] backends = [backend, .. extra];
+        int layers = config.Text.NumLayers;
+        TransformerConfig text = config.Text;
+        long perLayer = BlockBytes(options.ProjectionPrecision, (long)text.HiddenSize * text.HeadDim * (2L * text.NumHeads + 2L * text.NumKvHeads)
+            + 3L * text.HiddenSize * text.IntermediateSize);
+        IReadOnlyList<int> counts;
+        if (options.StageLayers is { } explicitCounts)
+        {
+            if (explicitCounts.Count != backends.Length || explicitCounts.Any(c => c < 1) || explicitCounts.Sum() != layers)
+                throw new ArgumentException($"StageLayers must give {backends.Length} positive counts summing to {layers}.", nameof(options));
+            counts = explicitCounts;
+        }
+        else
+        {
+            long head = BlockBytes(options.HeadPrecision, (long)(vocab ?? text.VocabSize) * text.HiddenSize);
+            long vision = weights.Where(kv => VisionPrefixes.Any(p => kv.Key.StartsWith(p, StringComparison.Ordinal)))
+                .Sum(kv => Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType));
+            float[] room = new float[backends.Length];
+            for (int i = 0; i < backends.Length; i++)
+            {
+                long free = backends[i].FreeMemoryBytes() - PlacementPlanner.PerDeviceReserveBytes
+                    - (i == 0 ? vision : 0) - (i == backends.Length - 1 ? head : 0);
+                room[i] = Math.Max(0, free);
+            }
+            IReadOnlyList<LlmStagePlan> plan = PlacementPlanner.LlmSplitPlan([.. backends.Select((_, i) => $"stage{i}")], room, layers, perLayer);
+            counts = [.. plan.Select(p => p.EndLayer - p.StartLayer)];
+        }
+        List<LlmStage> stages = [];
+        int start = 0;
+        for (int i = 0; i < backends.Length; i++)
+        {
+            stages.Add(new LlmStage(backends[i], start, start + counts[i]));
+            start += counts[i];
+        }
+        Logs.Info($"[Qwen3-VL] Layer split: {string.Join(" + ", stages.Select(s => $"{s.Backend.Capabilities.Name}[{s.StartLayer},{s.EndLayer})"))}, "
+            + $"about {perLayer >> 20} MB per layer.");
+        return new LlmPlacement(stages);
+    }
+
+    /// <summary>Device bytes of <paramref name="elements"/> weights at <paramref name="precision"/>, or 16-bit when none is requested.</summary>
+    private static long BlockBytes(DType? precision, long elements) => precision is { } p ? p.ComputeByteCount(elements) : elements * 2;
 
     /// <summary>The <c>visual.*</c> subtree re-rooted to the tower's bare keys.</summary>
     private static Dictionary<string, Tensor> VisionWeights(IReadOnlyDictionary<string, Tensor> weights, string origin)
