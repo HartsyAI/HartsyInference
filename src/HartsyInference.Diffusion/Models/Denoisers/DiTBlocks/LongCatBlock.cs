@@ -174,6 +174,7 @@ public sealed partial class LongCatBlock : IStreamingBlock
         using Tensor attn = past is { } cached
             ? CachedSelfAttention(backend, normed1, inputs.Cos, inputs.Sin, in cached)
             : SelfAttention(backend, normed1, in inputs, probe, stage);
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.Sample(backend); // SCRATCH PROBE (not for commit): after this block's attention
         probe?.Invoke($"{stage}.self_attn", attn);
         using Tensor afterSelf = LongCatOps.GatedResidual(backend, hidden, attn, modulation, 2 * dim, dim, inputs.FrameRowIndex);
         probe?.Invoke($"{stage}.after_self", afterSelf);
