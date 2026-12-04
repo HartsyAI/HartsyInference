@@ -18,7 +18,7 @@ namespace HartsyInference.Diffusion.Tests.Duo;
 /// real</c> wrote from upstream's own code on the same file and image. <c>DUO_L3_VAE</c> is a safetensors file holding the H3 video VAE encoder
 /// (<c>encoder.*</c>, <c>quant_conv.*</c>; F16 is widened to F32, as the oracle does), <c>DUO_L3_IMAGE</c> the portrait and <c>DUO_L3_REFERENCE</c>
 /// the oracle's output, whose metadata gives the size. The fitted pixels must be equal; the latent is held to relRMS 1e-5 in F32.</summary>
-public sealed class DuoReferenceEncodeRealWeightTests(ITestOutputHelper output)
+public sealed class DuoReferenceEncodeRealWeightParityTests(ITestOutputHelper output)
 {
     private static readonly string[] Variables = ["DUO_L3_VAE", "DUO_L3_IMAGE", "DUO_L3_REFERENCE"];
 

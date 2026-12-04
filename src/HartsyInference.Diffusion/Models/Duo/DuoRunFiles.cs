@@ -14,10 +14,15 @@ public static class DuoRunFiles
     private static readonly JsonSerializerOptions _manifestJson = new() { PropertyNameCaseInsensitive = true };
 
     /// <summary>Reads the run in <paramref name="directory"/> for <paramref name="sample"/>. The widths are the row widths of the text, the video and
-    /// the audio rows. With <paramref name="encodedReference"/> false the reference rows are not read and <see cref="DuoRun.ReferenceVideo"/> is
-    /// empty: the caller encodes the reference from a portrait and puts its rows there.</summary>
+    /// the audio rows.</summary>
     /// <exception cref="InvalidDataException">The manifest is missing, malformed, or names a file of the wrong length or with a block count that differs from the sample.</exception>
-    public static DuoRun Read(string directory, DuoSampleInput sample, int textWidth, int videoWidth, int audioWidth, bool encodedReference = true)
+    public static DuoRun Read(string directory, DuoSampleInput sample, int textWidth, int videoWidth, int audioWidth) =>
+        Read(directory, sample, textWidth, videoWidth, audioWidth, encodedReference: true);
+
+    /// <summary><see cref="Read(string, DuoSampleInput, int, int, int)"/>; with <paramref name="encodedReference"/> false the reference rows are not read
+    /// and <see cref="DuoRun.ReferenceVideo"/> is empty: the caller encodes the reference from a portrait and puts its rows there.</summary>
+    /// <exception cref="InvalidDataException">As the other overload.</exception>
+    public static DuoRun Read(string directory, DuoSampleInput sample, int textWidth, int videoWidth, int audioWidth, bool encodedReference)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ArgumentNullException.ThrowIfNull(sample);
