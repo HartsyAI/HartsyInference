@@ -6,19 +6,9 @@ using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>Unit tests for <see cref="SpeechService.ResolveVariant"/> -- the fix for an unparameterized Piper
-/// request 404ing on <c>rhasspy/piper-voices/piper.onnx</c>.
-///
-/// <para>Root cause: <see cref="AudioModelSelector.Parse"/> falls back to the bare catalog token (e.g.
-/// <c>"piper"</c>) for <see cref="AudioModelSelector.Variant"/> whenever the request token has no <c>':'</c> --
-/// intentional for a descriptor that treats a bare id as its own repo/model identifier. <see cref="SpeechService.ResolveTarget"/>
-/// used to pass that bare-token <c>Variant</c> straight through as the load variant for ANY descriptor,
-/// including a <see cref="TtsModelDescriptor.VoiceSelectsWeights"/> one (Piper ships one <c>.onnx</c> per
-/// voice), which then had no way to tell "the catalog id leaked through as a voice" from "the caller really
-/// asked for a voice named 'piper'". <see cref="SpeechService.ResolveVariant"/> is the single place that now
-/// makes that distinction, by comparing <see cref="AudioModelSelector.Variant"/> against
-/// <see cref="AudioModelSelector.Id"/> rather than hardcoding Piper's name -- so the fix covers any other
-/// <c>VoiceSelectsWeights</c> model with the same shape, not just Piper.</para></summary>
+/// <summary>Unit tests for <see cref="SpeechService.ResolveVariant"/>: the bare catalog token
+/// <see cref="AudioModelSelector.Parse"/> falls back to for <c>Variant</c> must not be mistaken for a real
+/// voice by a <see cref="TtsModelDescriptor.VoiceSelectsWeights"/> descriptor such as Piper's.</summary>
 public sealed class SpeechServiceResolveVariantTests
 {
     private const string PiperId = "piper";
