@@ -1,0 +1,760 @@
+{
+  "fixture_set": "LLM side: BailingMoeV2, connector, directvlm",
+  "upstream": {
+    "repo": "inclusionAI/Ming-Image",
+    "sha": "041945f5c36d20cbf0fc6debc0a810a747e19644",
+    "checked_against_git": true
+  },
+  "shims": [
+    {
+      "module": "transformers.modeling_rope_utils",
+      "kind": "module-file",
+      "repo": "huggingface/transformers",
+      "tag": "v4.57.1",
+      "path": "src/transformers/modeling_rope_utils.py",
+      "why": "upstream modeling_bailing_moe_v2.py imports ROPE_INIT_FUNCTIONS and dynamic_rope_update from it; installed transformers 4.41.0 lacks the module. RoPE init only.",
+      "applied": true,
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.57.1/src/transformers/modeling_rope_utils.py",
+      "sha256": "55cc0c8cb76f592ab178b4662adcbdf4ad5012bb0b4249c0a96603141f18e9ac"
+    },
+    {
+      "module": "diffusers.models.autoencoders.vae:AutoencoderMixin",
+      "kind": "class-from-file",
+      "repo": "huggingface/diffusers",
+      "tag": "v0.36.0",
+      "path": "src/diffusers/models/autoencoders/vae.py",
+      "why": "upstream diffusion/autoencoder_kl_qwenimage.py imports AutoencoderMixin; installed diffusers 0.35.1 lacks it. The class is verbatim; it only sets use_tiling/use_slicing flags.",
+      "applied": true,
+      "url": "https://raw.githubusercontent.com/huggingface/diffusers/v0.36.0/src/diffusers/models/autoencoders/vae.py",
+      "sha256": "8a009d14dae8b0bd8228a4521da83d1caf606981ea136c61dc7f609c84f109ad"
+    }
+  ],
+  "versions": {
+    "python": "3.12.10",
+    "torch": "2.6.0+cu124",
+    "transformers_installed": "4.41.0",
+    "diffusers_installed": "0.35.1",
+    "numpy": "2.5.4"
+  },
+  "reference_status": {
+    "bailing_tiny (hidden_NN, positions, router_*, labels, gen_mask)": "upstream-executed: BailingMoeV2Model.prompt_wrap_navit and forward, get_t_scale_rope_index and MoE block unmodified",
+    "connector": "re-implemented wiring from modeling_bailingmm2.py:751-760 around a Qwen2ForCausalLM from installed transformers 4.41.0 (upstream loads the connector config with AutoModelForCausalLM; pinned transformers is 4.57.1). hidden_states[-1] from this Qwen2 is post-final-norm (RMSNorm applied), as upstream's use of hidden_states[-1] assumes.",
+    "directvlm": "re-implemented from modeling_bailingmm2.py:716-734 (inline in get_condition_embeds_for_image_gen); labels from upstream append_input_ids_with_multiscale_learnable_tokens (:512-570); RMSNorm from installed diffusers 0.35.1"
+  },
+  "tiny_config": {
+    "vocab_size": 160,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 20,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "max_position_embeddings": 512,
+    "hidden_act": "silu",
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 600000.0,
+    "partial_rotary_factor": 0.5,
+    "rope_scaling": {
+      "type": "video_rope",
+      "factor": null
+    },
+    "use_qkv_bias": false,
+    "use_bias": false,
+    "tie_word_embeddings": false,
+    "use_sliding_window": false,
+    "sliding_window": 64,
+    "attention_dropout": 0.0,
+    "output_dropout": 0.0,
+    "embedding_dropout": 0.0,
+    "first_k_dense_replace": 1,
+    "num_experts": 8,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 32,
+    "num_shared_experts": 1,
+    "n_group": 4,
+    "topk_group": 2,
+    "routed_scaling_factor": 2.5,
+    "moe_router_topk_scaling_factor": 2.5,
+    "norm_topk_prob": true,
+    "use_expert_bias": true,
+    "router_type": "MultiRouter",
+    "norm_head": false,
+    "norm_softmax": false,
+    "pad_token_id": 98,
+    "eos_token_id": 99,
+    "image_patch_token": 100,
+    "image_start_token": 101,
+    "image_end_token": 102,
+    "video_patch_token": 103,
+    "video_start_token": 104,
+    "video_end_token": 105,
+    "spatial_merge_size": 2,
+    "initializer_range": 0.02,
+    "_attn_implementation": "eager"
+  },
+  "bailing_inputs": "prompts 12 and 7 real tokens; upstream append inserts [101] + [100]*256 + [102] after the real tokens; grid [1,2,512] per sample",
+  "directvlm_cut_len": 12,
+  "notes": [
+    "Weights are bf16-rounded before the reference run, so fixture weights and outputs agree exactly."
+  ],
+  "entries": {
+    "input_ids": {
+      "file": "input_ids.npy",
+      "shape": [
+        2,
+        270
+      ],
+      "dtype": "int64"
+    },
+    "attention_mask": {
+      "file": "attention_mask.npy",
+      "shape": [
+        2,
+        270
+      ],
+      "dtype": "int64"
+    },
+    "labels": {
+      "file": "labels.npy",
+      "shape": [
+        2,
+        270
+      ],
+      "dtype": "int64"
+    },
+    "gen_mask": {
+      "file": "gen_mask.npy",
+      "shape": [
+        2,
+        270
+      ],
+      "dtype": "int64"
+    },
+    "image_mask": {
+      "file": "image_mask.npy",
+      "shape": [
+        2,
+        270
+      ],
+      "dtype": "bool"
+    },
+    "image_grid_thw": {
+      "file": "image_grid_thw.npy",
+      "shape": [
+        2,
+        3
+      ],
+      "dtype": "int64"
+    },
+    "positions": {
+      "file": "positions.npy",
+      "shape": [
+        3,
+        2,
+        270
+      ],
+      "dtype": "int64"
+    },
+    "hidden_00": {
+      "file": "hidden_00.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_01": {
+      "file": "hidden_01.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_02": {
+      "file": "hidden_02.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_03": {
+      "file": "hidden_03.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_04": {
+      "file": "hidden_04.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_05": {
+      "file": "hidden_05.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_06": {
+      "file": "hidden_06.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_07": {
+      "file": "hidden_07.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_08": {
+      "file": "hidden_08.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_09": {
+      "file": "hidden_09.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_10": {
+      "file": "hidden_10.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_11": {
+      "file": "hidden_11.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_12": {
+      "file": "hidden_12.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_13": {
+      "file": "hidden_13.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_14": {
+      "file": "hidden_14.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_15": {
+      "file": "hidden_15.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_16": {
+      "file": "hidden_16.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_17": {
+      "file": "hidden_17.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_18": {
+      "file": "hidden_18.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_19": {
+      "file": "hidden_19.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "hidden_20": {
+      "file": "hidden_20.npy",
+      "shape": [
+        2,
+        270,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_01": {
+      "file": "router_topk_01.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_01": {
+      "file": "router_logits_01.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_02": {
+      "file": "router_topk_02.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_02": {
+      "file": "router_logits_02.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_03": {
+      "file": "router_topk_03.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_03": {
+      "file": "router_logits_03.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_04": {
+      "file": "router_topk_04.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_04": {
+      "file": "router_logits_04.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_05": {
+      "file": "router_topk_05.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_05": {
+      "file": "router_logits_05.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_06": {
+      "file": "router_topk_06.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_06": {
+      "file": "router_logits_06.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_07": {
+      "file": "router_topk_07.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_07": {
+      "file": "router_logits_07.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_08": {
+      "file": "router_topk_08.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_08": {
+      "file": "router_logits_08.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_09": {
+      "file": "router_topk_09.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_09": {
+      "file": "router_logits_09.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_10": {
+      "file": "router_topk_10.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_10": {
+      "file": "router_logits_10.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_11": {
+      "file": "router_topk_11.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_11": {
+      "file": "router_logits_11.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_12": {
+      "file": "router_topk_12.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_12": {
+      "file": "router_logits_12.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_13": {
+      "file": "router_topk_13.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_13": {
+      "file": "router_logits_13.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_14": {
+      "file": "router_topk_14.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_14": {
+      "file": "router_logits_14.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_15": {
+      "file": "router_topk_15.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_15": {
+      "file": "router_logits_15.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_16": {
+      "file": "router_topk_16.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_16": {
+      "file": "router_logits_16.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_17": {
+      "file": "router_topk_17.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_17": {
+      "file": "router_logits_17.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_18": {
+      "file": "router_topk_18.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_18": {
+      "file": "router_logits_18.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "router_topk_19": {
+      "file": "router_topk_19.npy",
+      "shape": [
+        2,
+        270,
+        2
+      ],
+      "dtype": "int64"
+    },
+    "router_logits_19": {
+      "file": "router_logits_19.npy",
+      "shape": [
+        2,
+        270,
+        8
+      ],
+      "dtype": "float32"
+    },
+    "model.safetensors": {
+      "file": "model.safetensors",
+      "tensors": 753,
+      "dtype": "bfloat16"
+    },
+    "connector_query_hidden": {
+      "file": "connector_query_hidden.npy",
+      "shape": [
+        2,
+        256,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "connector_out": {
+      "file": "connector_out.npy",
+      "shape": [
+        2,
+        256,
+        48
+      ],
+      "dtype": "float32"
+    },
+    "connector_proj.safetensors": {
+      "file": "connector_proj.safetensors",
+      "tensors": 4,
+      "dtype": "bfloat16"
+    },
+    "connector.safetensors": {
+      "file": "connector.safetensors",
+      "tensors": 27,
+      "dtype": "bfloat16"
+    },
+    "directvlm_labels": {
+      "file": "directvlm_labels.npy",
+      "shape": [
+        2,
+        270
+      ],
+      "dtype": "int64"
+    },
+    "directvlm_mask": {
+      "file": "directvlm_mask.npy",
+      "shape": [
+        2,
+        12
+      ],
+      "dtype": "int64"
+    },
+    "directvlm_out": {
+      "file": "directvlm_out.npy",
+      "shape": [
+        2,
+        12,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "directvlm_cut_len": {
+      "file": "directvlm_cut_len.npy",
+      "shape": [
+        1
+      ],
+      "dtype": "int64"
+    },
+    "directvlm.safetensors": {
+      "file": "directvlm.safetensors",
+      "tensors": 3,
+      "dtype": "bfloat16"
+    }
+  }
+}
