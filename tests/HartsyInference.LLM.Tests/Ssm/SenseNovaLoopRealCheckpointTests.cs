@@ -160,6 +160,82 @@ public sealed unsafe class SenseNovaLoopRealCheckpointTests(ITestOutputHelper ou
     /// <see cref="Qwen35Model.FromHuggingFace"/> on the CUDA backend: the HF route on the real checkpoint, which no tiny file can stand for. The BF16 weights stay
     /// BF16 (19.3 GB), so this needs a 24 GB card. The bound is provisional: the reference's own BF16 rounding measured KL 6.0e-4 from F32, and the device's TF32
     /// GEMMs add to it.</summary>
+    /// <summary>Graph decode of the real GGUF against its own eager decode, teacher-forced: both prefill the first part of the reference prompt, then take the reference tokens one at a time, and the
+    /// greedy token each step predicts is compared (the graph step returns an argmax, so tokens are what can be compared). Also compared with the F32 reference's argmax at those positions.
+    /// The bound is provisional (the graph step reads an F16 copy of the embedding table and runs its own kernels): measured on 2026-12-03, see the PR.</summary>
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Category", "Integration")]
+    [RealWeightsCudaFact(GgufVariable, ReferenceVariable)]
+    public void Gguf_OnCuda_GraphDecodeAgreesWithEagerDecode()
+    {
+        (Reference bf16, Reference? f32) = ReadReferences();
+        int[] ids = bf16.Ids;
+        int seq = ids.Length, vocab = bf16.Vocab, split = seq - 24, steps = seq - split;
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        using Qwen35Model model = Qwen35Model.Load(Environment.GetEnvironmentVariable(GgufVariable)!, maxSequenceLength: seq + 64);
+        cuda.PreloadWeights(model.EnumerateWeights());
+
+        void Prefill()
+        {
+            model.ResetState();
+            model.ReserveContext(split, 0, cuda);
+            using Tensor head = new(new TensorShape(1, split, model.DModel), DType.F32);
+            model.EmbedLookup(head, ids[..split]);
+            using Tensor discarded = model.ForwardEmbedsHidden(cuda, head, split);
+        }
+
+        // The tables go up before any prefill, as the pipeline does: after it the pool has grown and the engine's preload guard leaves the table on the host.
+        ISsmGraphDecodable g = model;
+        (Tensor cos, Tensor sin, Tensor embed) = g.EnsureGraphDecodeResident(cuda, seq + 16);
+        Assert.True(cuda.IsWeightResident(embed), "the graph-decode embedding table is not resident on this card");
+
+        int[] eager = new int[steps];
+        Prefill();
+        for (int i = 0; i < steps; i++) eager[i] = Argmax(model.ForwardLastLogits(cuda, [ids[split + i]]));
+
+        Prefill();
+        ulong devicePos = cuda.AllocDevicePos(), token = cuda.AllocDeviceTokenId();
+        int[] graphTokens = new int[steps];
+        object? graph = null;
+        try
+        {
+            int pos = g.CurrentPosition;
+            cuda.WriteDeviceTokenId(token, ids[split]);
+            cuda.WriteDevicePos(devicePos, pos + 1, pos);
+            g.ForwardGraphDecodeStep(cuda, embed, cos, sin, devicePos, token);   // the eager warm-up step, as the pipeline does
+            graphTokens[0] = cuda.ReadDeviceTokenId(token);
+            pos++;
+            cuda.WriteDevicePos(devicePos, pos + 1, pos);
+            graph = cuda.CaptureGraph(() => g.ForwardGraphDecodeStep(cuda, embed, cos, sin, devicePos, token));
+            for (int i = 1; i < steps; i++)
+            {
+                cuda.WriteDeviceTokenId(token, ids[split + i]);
+                cuda.LaunchGraph(graph!);
+                graphTokens[i] = cuda.ReadDeviceTokenId(token);
+                pos++;
+                cuda.WriteDevicePos(devicePos, pos + 1, pos);
+            }
+            g.AdvancePosition(steps);
+        }
+        finally
+        {
+            if (graph is not null) cuda.DisposeGraph(graph);
+            cuda.FreeDevicePos(devicePos);
+            cuda.FreeDeviceTokenId(token);
+        }
+        int agreeEager = 0, agreeRef = 0, eagerRef = 0;
+        Reference reference = f32 ?? bf16;
+        for (int i = 0; i < steps; i++)
+        {
+            int want = Argmax(reference.Logits.AsSpan((split + i) * vocab, vocab));
+            if (graphTokens[i] == eager[i]) agreeEager++;
+            if (graphTokens[i] == want) agreeRef++;
+            if (eager[i] == want) eagerRef++;
+        }
+        output.WriteLine($"graph decode vs eager decode: {agreeEager}/{steps} tokens equal; graph vs the {(f32 is null ? "bf16" : "f32")} reference {agreeRef}/{steps}; eager vs the reference {eagerRef}/{steps}");
+        Assert.True(agreeEager >= steps - 3, $"graph decode agrees with eager decode on {agreeEager} of {steps} steps");
+    }
+
     [Trait("Category", "GpuIntegration")]
     [Trait("Category", "Integration")]
     [RealWeightsCudaFact("SENSENOVA_LOOP_HF_DIR", ReferenceVariable)]
