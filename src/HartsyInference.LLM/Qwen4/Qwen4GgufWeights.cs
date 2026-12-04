@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Gguf.Codecs;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -130,13 +131,28 @@ internal static class Qwen4GgufWeights
         };
         if (!t.TryGetValue("per_layer_token_embd.weight", out Tensor? table))
             throw new InvalidDataException("The qwen4exp GGUF has no per_layer_token_embd.weight.");
-        if (table.DType != DType.F32)
-            throw new NotSupportedException($"The n-gram table is {table.DType}; the GGUF reader takes F32 for now (IQ4_NL rows need the codec).");
-        // The table is copied out now: its tensor views the mapped file, which the caller releases when Load returns.
-        GgufRowTable source = new(table.AsReadOnlySpan<float>().ToArray(), (int)table.Shape[0], (int)table.Shape[1], i64);
+        // The table is copied out now (decoded to F32 if the file quantizes it): its tensor views the mapped file, which the caller releases when Load returns.
+        float[] data = DecodeTable(table);
+        GgufRowTable source = new(data, (int)table.Shape[0], (int)table.Shape[1], i64);
         foreach (string key in i64.Keys) rows[key] = source;
         rows[ek + "ngram_embedding.shard_0.weight"] = source;
         return rows;
+    }
+
+    /// <summary>The table as F32, row-major. F32 is copied; a quantized table is decoded by its GGUF codec (the same codec the SSM embedding gather uses).
+    /// Rows must be whole codec blocks, since the decode runs over the flat element stream.</summary>
+    internal static unsafe float[] DecodeTable(Tensor table)
+    {
+        if (table.DType == DType.F32) return table.AsReadOnlySpan<float>().ToArray();
+        if (!table.DType.IsQuantized || !GgufCodecRegistry.Supports(table.DType))
+            throw new NotSupportedException($"The qwen4exp n-gram table is {table.DType}; the GGUF reader has no codec for it.");
+        int width = (int)table.Shape[1];
+        if (width % table.DType.BlockElementCount != 0)
+            throw new NotSupportedException($"The {table.DType} n-gram table has rows of {width} values, which are not whole {table.DType.BlockElementCount}-value blocks.");
+        long count = table.ElementCount;
+        float[] data = new float[count];
+        fixed (float* dst = data) GgufCodecRegistry.Get(table.DType).DequantizeToF32((byte*)table.DataPointer, dst, count);
+        return data;
     }
 
     private static long[] I64(GgufMetadata m, string key)
