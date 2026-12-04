@@ -64,14 +64,18 @@ public sealed class DepthPro2Model : IDisposable
         // Stage scopes (diagnostics.stageProfile) read the device time of each stage; with the knob off they do nothing.
         Tensor frames;
         using (StageProfiler.Begin(backend, StagePrefix, "normalize")) frames = DepthPro2Preprocessor.NormalizeFrames(images, width, height);
-        using (frames)
-        using (Tensor maps = _network.PredictInverseDepthFrames(backend, frames))
-        using (StageProfiler.Begin(backend, StagePrefix, "readback"))
-            inverse = SplitFrames(maps, images.Count);
-
         double focal;
-        using (StageProfiler.Begin(backend, StagePrefix, "focal"))
-            focal = focalLengthPx ?? EstimateFocal(backend, images, images.Count, width, height, focalEstimator!, cancel);
+        using (frames)
+        {
+            using (Tensor maps = _network.PredictInverseDepthFrames(backend, frames))
+            using (StageProfiler.Begin(backend, StagePrefix, "readback"))
+                inverse = SplitFrames(maps, images.Count);
+
+            // The estimator reads the frames already normalised for the network; normalising them again from the bytes gave the same values.
+            using (StageProfiler.Begin(backend, StagePrefix, "focal"))
+                focal = focalLengthPx ?? EstimateFocal(backend, frames, images.Count, focalEstimator!, cancel);
+        }
+
         DepthPro2Map[] result = new DepthPro2Map[images.Count];
         using (StageProfiler.Begin(backend, StagePrefix, "metres"))
             for (int i = 0; i < images.Count; i++) result[i] = ToMap(inverse[i], width, focal, keepInverseDepth);
@@ -114,6 +118,29 @@ public sealed class DepthPro2Model : IDisposable
         {
             cancel.ThrowIfCancellationRequested();
             using Tensor pixels = DepthPro2Preprocessor.Normalize(frames[i], width, height);
+            angles[i] = focalEstimator.Estimate(backend, pixels);
+        }
+
+        return DepthPro2FocalEstimator.FocalLengthPx(angles, height, width);
+    }
+
+    /// <summary><see cref="EstimateFocal(IBackend, IReadOnlyList{byte[]}, int, int, int, DepthPro2FocalEstimator, CancellationToken)"/> over frames already normalised into
+    /// <paramref name="frames"/> <c>[T, 3, H, W]</c> (<see cref="DepthPro2Preprocessor.NormalizeFrames"/>), so the pixels are not normalised twice.</summary>
+    public static double EstimateFocal(IBackend backend, Tensor frames, int window, DepthPro2FocalEstimator focalEstimator, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(frames);
+        ArgumentNullException.ThrowIfNull(focalEstimator);
+        if (frames.DType != DType.F32 || frames.Shape.Rank != 4 || frames.Shape[1] != 3)
+            throw new ArgumentException($"frames must be F32 [T, 3, H, W]; got {frames.DType} {frames.Shape}.", nameof(frames));
+        int count = (int)Math.Min(window, frames.Shape[0]);
+        if (count < 1) throw new ArgumentException("Name at least one frame.", nameof(frames));
+        int height = (int)frames.Shape[2], width = (int)frames.Shape[3], size = 3 * height * width;
+        DepthPro2FieldOfView[] angles = new DepthPro2FieldOfView[count];
+        for (int i = 0; i < count; i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            using Tensor pixels = new(new TensorShape(1, 3, height, width), DType.F32);
+            frames.AsReadOnlySpan<float>().Slice(i * size, size).CopyTo(pixels.AsSpan<float>());
             angles[i] = focalEstimator.Estimate(backend, pixels);
         }
 
