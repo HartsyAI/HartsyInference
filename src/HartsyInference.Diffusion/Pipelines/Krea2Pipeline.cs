@@ -145,6 +145,7 @@ public sealed class Krea2Pipeline : DiffusionPipelineBase
         if (condHit && uncondHit)
         {
             condHidden = _cachedCond!;
+        DiagTensorTap.Write("enc.cond", condHidden);
             uncondHidden = useCfg ? _cachedUncond : null;
             phT1 = phT2 = sw.ElapsedMilliseconds;
         }
@@ -153,6 +154,7 @@ public sealed class Krea2Pipeline : DiffusionPipelineBase
             Backend.PreloadWeights(_textEncoder.EnumerateWeights());
             phT1 = sw.ElapsedMilliseconds;
             condHidden = condHit ? _cachedCond! : EncodeTapped(promptTokenIds, promptDropIndex);
+            DiagTensorTap.Write("enc.cond", condHidden);
             uncondHidden = useCfg ? (uncondHit ? _cachedUncond : EncodeTapped(negativeTokenIds!, negativeDropIndex)) : null;
             phT2 = sw.ElapsedMilliseconds;
             if (!condHit)
@@ -269,6 +271,7 @@ public sealed class Krea2Pipeline : DiffusionPipelineBase
         TensorShape latentShape = new(1, _config.VaeChannels, latentH, latentW);
         (Tensor latent, Tensor? sourceLatent) =
             BuildInitialLatent(request, scheduler, latentShape, seed, startStep, keepSourceLatent: isMaskedInpaint);
+        DiagTensorTap.Write("init.latent", latent);
         Tensor? latentMask = null;
         if (isMaskedInpaint)
         {
@@ -694,6 +697,7 @@ public sealed class Krea2Pipeline : DiffusionPipelineBase
         long phT7 = sw.ElapsedMilliseconds;
         Backend.PreloadWeights(_vaeDecoder.EnumerateWeights());
         long phT8 = sw.ElapsedMilliseconds;
+        DiagTensorTap.Write("final.latent", latent);
         Tensor image = _vaeDecoder.DecodeWithinBudget(Backend, latent);
         long phT9 = sw.ElapsedMilliseconds;
         Logs.Verbose($"[krea2-phase] post-loop sync={phT6 - phT5}ms DiT-free={phT7 - phT6}ms VAE preload={phT8 - phT7}ms decode={phT9 - phT8}ms");
@@ -733,6 +737,15 @@ public sealed class Krea2Pipeline : DiffusionPipelineBase
     /// <summary>Routes one patchified-space denoise step through <see cref="DitShardBackend"/>'s block-range split when configured, else the normal single-backend path. Sharding excludes step-cache (see <see cref="Krea2Transformer.ForwardPatchedSharded"/>) — <paramref name="stepCache"/> is only honored on the unsharded path; callers still pass it unconditionally, matching the existing call sites. <paramref name="attnBias"/> (regional prompting, Tier 3.7) is excluded from sharding the same way — <see cref="Krea2Transformer.ForwardPatchedSharded"/> has no bias parameter at all — so a non-null bias forces the unsharded path regardless of <see cref="DitShardBackend"/>; callers must log this once per generation (see <c>GenerateFromTokens</c>), not silently drop the conditioning.</summary>
     private Tensor RunForwardPatched(Tensor patchLatent, float t, Tensor encoderHidden, int hPacked, int wPacked,
         DeviceFeatureCache? stepCache, Tensor? attnBias = null, ReadOnlyMemory<float> vRowScale = default)
+    {
+        DiagTensorTap.Write("dit.fwd.in", patchLatent);
+        Tensor diagResult = RunForwardPatchedCore(patchLatent, t, encoderHidden, hPacked, wPacked, stepCache, attnBias, vRowScale);
+        DiagTensorTap.Write("dit.fwd.out", diagResult);
+        return diagResult;
+    }
+
+    private Tensor RunForwardPatchedCore(Tensor patchLatent, float t, Tensor encoderHidden, int hPacked, int wPacked,
+        DeviceFeatureCache? stepCache, Tensor? attnBias, ReadOnlyMemory<float> vRowScale)
     {
         if (DitShardBackend is not null && attnBias is null && vRowScale.IsEmpty)
         {
