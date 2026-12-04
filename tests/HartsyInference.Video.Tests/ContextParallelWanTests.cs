@@ -27,7 +27,7 @@ public unsafe class ContextParallelWanTests
 
     private static WanVideoConfig TinyConfig => new()
     {
-        NumHeads = 2, HeadDim = 12, InChannels = 48, OutChannels = 48,
+        NumHeads = 2, HeadDim = 64, InChannels = 48, OutChannels = 48,
         TextDim = 16, FreqDim = 16, FfnDim = 32, NumLayers = 2, PatchSize = (1, 2, 2),
         VaeSpatialCompression = 16, VaeTemporalCompression = 4,
         NumInferenceSteps = 3, GuidanceScale = 5, FlowShift = 5,
@@ -59,6 +59,7 @@ public unsafe class ContextParallelWanTests
 
     private void RunTransformerParity(bool perFrameTimesteps)
     {
+        HartsyInference.Core.Logging.Logs.MinLevel = HartsyInference.Core.Logging.LogLevel.Debug;
         WanVideoConfig cfg = TinyConfig;
         WanVideoTransformer transformer = new(cfg);
         transformer.LoadWeights(WanSyntheticWeights.BuildTransformer(cfg));
