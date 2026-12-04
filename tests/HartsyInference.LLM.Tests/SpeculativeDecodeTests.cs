@@ -15,6 +15,7 @@ namespace HartsyInference.LLM.Tests;
 /// repetition penalty), which is exactly the workload that exercises the draft-accept path — so these tests
 /// aren't just checking the near-certain "no draft found" fallback, they exercise real multi-token accepts,
 /// partial-accept rollback (draft mismatches partway through), and the free bonus-token path.</summary>
+[Collection("SpeculativeSharedRng")]
 public sealed class SpeculativeDecodeTests
 {
     private static uint _rng = 0x51ED270Bu;
@@ -55,7 +56,7 @@ public sealed class SpeculativeDecodeTests
 
     /// <summary>Minimal tokenizer stub: tests drive prompts via <see cref="GenerationRequest.RawTokenIds"/>
     /// (bypassing Encode/chat-template entirely), so only Decode/StopIds need real behavior.</summary>
-    private sealed class StubTokenizer : ILlmTokenizer
+    internal sealed class StubTokenizer : ILlmTokenizer
     {
         public int[] Encode(string text, bool addSpecial) => throw new NotSupportedException();
         public int[] EncodeOrdinary(string text) => throw new NotSupportedException();
@@ -68,7 +69,7 @@ public sealed class SpeculativeDecodeTests
         public string? EosToken => null;
     }
 
-    private static GenerationRequest Req(int[] promptIds, int maxTokens, SamplingOptions sampling, bool? specDecode) => new()
+    internal static GenerationRequest Req(int[] promptIds, int maxTokens, SamplingOptions sampling, bool? specDecode) => new()
     {
         RawTokenIds = promptIds,
         MaxTokens = maxTokens,
@@ -76,7 +77,7 @@ public sealed class SpeculativeDecodeTests
         SpeculativeDecode = specDecode,
     };
 
-    private static (int[] promptIds, TransformerConfig cfg, Dictionary<string, Tensor> weights) Setup(int promptLen, uint seed)
+    internal static (int[] promptIds, TransformerConfig cfg, Dictionary<string, Tensor> weights) Setup(int promptLen, uint seed)
     {
         _rng = seed;
         TransformerConfig cfg = Cfg();
