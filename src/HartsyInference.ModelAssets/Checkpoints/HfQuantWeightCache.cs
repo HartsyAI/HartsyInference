@@ -34,10 +34,19 @@ public static class HfQuantWeightCache
         if (converted.Count == 0) return (weights, checkpoint);
 
         GgufQuantError error = new();
+        // Converted weights are written in the order their bytes sit in the shards, so the writer's one reader reads each shard front to
+        // back in large reads into an owned copy, and the cache is written front to back. A spinning disk then streams instead of serving
+        // the mapping's page faults. A cache from before, laid out by name, still matches: the check compares names, dtypes and sizes.
+        converted = [.. converted.OrderBy(w => checkpoint.SourcePosition(w.Name))];
         IEnumerable<GgufCacheEntry> Entries() => converted.Select(w =>
         {
             DType dtype = target(w);
-            return new GgufCacheEntry(w.Name, w.Shape, dtype, () => checkpoint.Produce(w.Name, dtype, error));
+            HfQuantCheckpoint.StagedWeight? staged = null;
+            return new GgufCacheEntry(w.Name, w.Shape, dtype,
+                () => staged is null ? checkpoint.Produce(w.Name, dtype, error) : checkpoint.Produce(staged, dtype, error))
+            {
+                ReadSource = () => staged = checkpoint.ReadSource(w.Name),
+            };
         });
         Dictionary<string, object> metadata = new(StringComparer.Ordinal) { ["hartsy.cache.source"] = checkpoint.SourceIdentity };
         if (identity is not null)
