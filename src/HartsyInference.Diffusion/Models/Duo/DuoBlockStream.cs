@@ -14,8 +14,9 @@ public sealed record DuoStreamOutput(IReadOnlyList<DuoDecodedBlock> Video, float
 /// <summary>An open-ended Duo generation: the reference and the shared Intent rows are committed once, then each call denoises the next block from
 /// its own body Intent rows and noise, commits it to the sliding history and streams it through the decoders. Unlike <see cref="DuoSession"/>, the
 /// block count and each block's body row count are not known up front, which is what a conversation needs. The caller owns the transformer, the
-/// cache and the decoders. A cancelled or failed block leaves the history and <see cref="NextBlock"/> as they were, so the same block can run
-/// again.</summary>
+/// cache and the decoders. A block cancelled or failed during its denoise steps leaves the history and <see cref="NextBlock"/> as they were, so the
+/// same block can run again. A failure after that (in the eviction and commit, or in a decode after the commit) can leave the history changed or the
+/// block committed without its output, so the caller must stop the stream.</summary>
 public sealed class DuoBlockStream
 {
     private readonly DuoChunkSession _chunks;

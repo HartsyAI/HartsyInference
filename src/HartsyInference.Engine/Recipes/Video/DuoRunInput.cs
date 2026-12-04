@@ -54,7 +54,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         DuoBlockInput[] inputs = new DuoBlockInput[blocks];
         for (int block = 0; block < blocks; block++)
         {
-            inputs[block] = Block(codec, block, shape.BodyRows[block], reference with { Frames = codec.Latents });
+            inputs[block] = DuoBlockStream.BlockInput(block, shape.BodyRows[block], reference with { Frames = codec.Latents });
         }
         // The two shared spans take the same positions and see the same rows as one, so the whole span is passed as the description.
         DuoSampleInput sample = new()
@@ -153,7 +153,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
 
     /// <summary>Refuses a run whose flow times the AdaLN tables cannot hold. The service checks a planned request before the weights load.</summary>
     /// <exception cref="ArgumentException">A time of the run's grid is not on the stage grid.</exception>
-    private static void RequireStageGrid(int steps, double shift, bool distilled)
+    internal static void RequireStageGrid(int steps, double shift, bool distilled)
     {
         if (MissingTime(DuoSchedule.Grid(steps, shift), StageTimes(distilled)) is not float missing)
         {
@@ -166,8 +166,11 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
     }
 
     /// <summary>Bytes of the history this run keeps on the backend: F32 keys and values for every row of every block.</summary>
-    public long HistoryBytes(MiniMaxH3Config config) =>
-        (long)CacheRows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
+    public long HistoryBytes(MiniMaxH3Config config) => HistoryBytes(CacheRows, config);
+
+    /// <summary>Bytes of <paramref name="rows"/> history rows on the backend: F32 keys and values in every block.</summary>
+    public static long HistoryBytes(int rows, MiniMaxH3Config config) =>
+        (long)rows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
 
     /// <summary>Refuses a history that cannot fit the memory the backend can still hand out (free plus its pool's unused reserve). A
     /// backend that reports no memory figure is not checked.</summary>
@@ -188,13 +191,10 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         }
     }
 
-    /// <summary>Block <paramref name="index"/> on the 24 fps clock: each latent frame starts where the frames before it end.</summary>
-    private static DuoBlockInput Block(DuoCodecSpec codec, int index, int bodyRows, DuoGrid video) =>
-        DuoBlockStream.BlockInput(index, bodyRows, video with { Frames = codec.Latents });
 
     /// <summary>The reference, the shared rows and <paramref name="historyBlocks"/> clean blocks. Refuses a run whose history plus current
     /// block passes the cached forward's row limit, before any work.</summary>
-    private static int HistoryRows(DuoSampleInput sample, int historyBlocks)
+    internal static int HistoryRows(DuoSampleInput sample, int historyBlocks)
     {
         DuoBlockInput first = sample.Blocks[0];
         int blockRows = first.Video.VideoRows + (2 * first.AudioSteps);

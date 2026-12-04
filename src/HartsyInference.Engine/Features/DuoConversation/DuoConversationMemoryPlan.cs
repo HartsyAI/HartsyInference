@@ -19,11 +19,11 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     }
 
     /// <summary>Refuses a conversation that does not fit, before the portrait is encoded or any block runs.</summary>
-    /// <exception cref="InvalidOperationException">It does not fit.</exception>
+    /// <exception cref="DuoMemoryPlanException">It does not fit.</exception>
     public void RequireFits()
     {
         if (Refusal() is { } why)
-            throw new InvalidOperationException(why);
+            throw new DuoMemoryPlanException(why) { Plan = this };
     }
 
     /// <summary>One line for the log.</summary>
