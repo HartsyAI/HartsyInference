@@ -277,12 +277,16 @@ public sealed class MiniMaxH3DuoForwardTests
         Assert.Throws<ArgumentOutOfRangeException>(() => Run(transformer, backend, layout, DuoAttentionMode.Causal, Values(1, VideoRowCount * VideoIn), chunkRows: 0));
     }
 
-    [Fact]
-    public void CachedCurrentRowsMatchTheFullForwardOverTheSameHistory()
+    /// <summary>Two layers commit their two groups block by block (each block's rows are sliced as it finishes), so the second layer's history
+    /// must be its own, not the first's.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void CachedCurrentRowsMatchTheFullForwardOverTheSameHistory(int layers)
     {
         // The full layout is shared text, reference video, then noisy video. The cached run commits the first two groups, then
         // denoises the noisy rows against that history. Causal masks make the noisy rows the same in both, so they must agree.
-        using MiniMaxH3Transformer transformer = Transformer();
+        using MiniMaxH3Transformer transformer = Transformer(layers);
         IBackend backend = TestBackends.Cpu;
         float[] times = Times();
         IReadOnlyList<DuoGroup> refiner = [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, 2)];
@@ -302,12 +306,13 @@ public sealed class MiniMaxH3DuoForwardTests
         DuoLayout prefix = CachedLayout(
             [new DuoGroup(0, 0, DuoGroupKind.Shared, DuoModality.None, 0, 2), new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 2, 4)],
             [1, 1, 0, 0], [0, 0, 0, 0], [2, 3], [0, 1], [0, 1], [], 0);
-        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: 1, width: Inner, capacityRows: 8);
+        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: layers, width: Inner, capacityRows: 8);
         using Tensor prefixVideo = MakeTensor(new TensorShape(2, VideoIn), videoAll[..(2 * VideoIn)]);
         (Tensor prefixOut, _) = transformer.ForwardDuoCached(backend, prefix, DuoAttentionMode.Causal, refiner, text, prefixVideo, null, times, cache, commit: true);
         prefixOut.Dispose();
         Assert.Equal(4, cache.Length);
         Assert.Equal(2, cache.Groups.Count);
+        Assert.All(Enumerable.Range(0, layers), layer => Assert.Equal(2, cache.Store.Count(layer)));
 
         DuoLayout current = CachedLayout(
             [new DuoGroup(0, 0, DuoGroupKind.Noisy, DuoModality.Video, 0, 4)],

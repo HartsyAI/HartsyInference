@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
@@ -20,8 +21,8 @@ public sealed record DuoOutput(IReadOnlyList<DuoDecodedBlock> Video, IReadOnlyLi
 
 /// <summary>Runs one Duo conversation end to end: the chunk session denoises each block in order, and the clean latents stream through the video
 /// and audio decoders. The video rows of a block are unpacked into the decoder's <c>[1, 24, 5, H, W]</c> chunk with the H3 video layout. The
-/// decoders publish one block late, so the run ends with their End calls. The caller owns the decoders and the cache. Each decode runs inside
-/// the caller's decode scope, if it gives one, so the codec weights need be on the device only while they decode.</summary>
+/// decoders publish one block late, so the run ends with their End calls. The caller owns the decoders and the cache. Each call that runs a
+/// decoder runs inside the caller's scope for that decoder, if it gives one, so a decoder's weights need be on the device only while it decodes.</summary>
 public sealed class DuoSession
 {
     private const int ChunkLatents = 5;
@@ -31,12 +32,12 @@ public sealed class DuoSession
     private readonly DuoAudioStreamDecoder _audio;
     private readonly MiniMaxH3Config _config;
     private readonly DuoSampleInput _sample;
-    private readonly Func<IDisposable>? _decodeScope;
+    private readonly Func<DuoCodecKind, IDisposable>? _decodeScope;
     private bool _ran;
 
-    /// <param name="decodeScope">Opened before the decoders run after each block and at the end, and disposed after them; null runs them as they are.</param>
+    /// <param name="decodeScope">Opened before a call that runs a decoder and disposed after it; null runs the decoders as they are.</param>
     public DuoSession(MiniMaxH3Transformer transformer, IBackend backend, MiniMaxH3Config config, DuoSampleInput sample, DuoRopePolicy rope,
-        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio, Func<IDisposable>? decodeScope = null)
+        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio, Func<DuoCodecKind, IDisposable>? decodeScope = null)
     {
         _decodeScope = decodeScope;
         _config = config ?? throw new ArgumentNullException(nameof(config));
@@ -96,18 +97,40 @@ public sealed class DuoSession
             (float[] rows, float[] audioRows) = _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block],
                 run.Steps, run.Shift, onStep is null ? null : step => onStep(done + step), cancel, run.Renoise?[block]);
             using (Tensor chunk = Chunk(rows, block))
-            using (_decodeScope?.Invoke())
             {
-                video.AddRange(_video.OnChunk(chunk));
-                Publish(audio, _audio.OnBlock(audioRows));
+                video.AddRange(Decode(DuoCodecKind.Video, _video.NextChunkDecodes, () => _video.OnChunk(chunk)));
             }
+            Publish(audio, Decode(DuoCodecKind.Audio, _audio.NextCallDecodes, () => _audio.OnBlock(audioRows)));
         }
-        using (_decodeScope?.Invoke())
-        {
-            video.AddRange(_video.End());
-            Publish(audio, _audio.End());
-        }
+        video.AddRange(Decode(DuoCodecKind.Video, _video.EndDecodes, _video.End));
+        Publish(audio, Decode(DuoCodecKind.Audio, _audio.NextCallDecodes, _audio.End));
         return new DuoOutput(video, audio);
+    }
+
+    /// <summary>Runs <paramref name="call"/> inside the scope of <paramref name="kind"/> when it <paramref name="decodes"/>. A scope that fails to
+    /// close after a call that threw is logged, so the call's exception is the one the caller sees.</summary>
+    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call)
+    {
+        IDisposable? scope = decodes ? _decodeScope?.Invoke(kind) : null;
+        T result;
+        try
+        {
+            result = call();
+        }
+        catch (Exception error)
+        {
+            try
+            {
+                scope?.Dispose();
+            }
+            catch (Exception closing)
+            {
+                Logs.Warning($"[Duo] Closing the {kind} decode scope failed after the decode failed ({error.Message}): {closing.Message}");
+            }
+            throw;
+        }
+        scope?.Dispose();
+        return result;
     }
 
     /// <summary>The video rows of one block as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the backend.</summary>

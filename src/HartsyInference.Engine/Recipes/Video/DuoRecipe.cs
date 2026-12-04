@@ -288,7 +288,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         // Upstream decodes each audio block on its own, so the stream takes no context and no lookahead.
         return new DuoCodecs(backend => DuoVideoStreamDecoder.ForH3(video, backend),
             backend => DuoAudioStreamDecoder.ForH3(audio, backend, spec, lookaheadSteps: 0, contextSteps: 0),
-            () => video.EnumerateWeights().Concat(audio.EnumerateWeights()))
+            video.EnumerateWeights, audio.EnumerateWeights)
         {
             ReferenceEncoder = encoder,
             DecodeBytes = (width, height) => DecodeBytes(video, width, height),

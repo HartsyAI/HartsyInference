@@ -169,15 +169,15 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
     public long HistoryBytes(MiniMaxH3Config config) =>
         (long)CacheRows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
 
-    /// <summary>Refuses a run whose memory plan (<see cref="DuoMemoryPlan"/>) cannot fit what the backend can still hand out, and returns the plan.</summary>
-    /// <exception cref="ArgumentException">The plan's peak is larger than that.</exception>
-    public DuoMemoryPlan RequireMemory(MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend backend)
+    /// <summary>Refuses a run whose memory plan (<see cref="DuoMemoryPlan"/>) cannot fit what the backend can still hand out, and returns the plan
+    /// with whether the decoders' weights are placed for their calls.</summary>
+    /// <exception cref="ArgumentException">The run does not fit.</exception>
+    public (DuoMemoryPlan Plan, bool PlacesCodecs) RequireMemory(MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(codecs);
         ArgumentNullException.ThrowIfNull(backend);
-        DuoMemoryPlan plan = DuoMemoryPlan.For(this, config, codecs.WeightBytes(), codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend);
-        plan.RequireFits(backend.GetDeviceMemoryUsage(), width, height);
-        return plan;
+        DuoMemoryPlan plan = DuoMemoryPlan.For(this, config, codecs, width, height, backend);
+        return (plan, plan.RequireFits(backend.GetDeviceMemoryUsage(), width, height));
     }
 
     /// <summary>Block <paramref name="index"/> on the 24 fps clock: each latent frame starts where the frames before it end.</summary>

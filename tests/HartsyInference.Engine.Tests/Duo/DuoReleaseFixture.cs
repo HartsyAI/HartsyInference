@@ -67,7 +67,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         backend => new DuoVideoStreamDecoder(backend, Video),
         backend => new DuoAudioStreamDecoder(backend, Audio, AudioIn, DuoCodecSpec.AudioHop, DuoCodecSpec.Get("duo_5_17").AudioLatents,
             lookaheadSteps: 0, contextSteps: 0),
-        static () => []);
+        static () => [], static () => []);
 
     /// <summary><see cref="Codecs()"/> with a video VAE encoder for portraits.</summary>
     public static DuoCodecs Codecs(MiniMaxH3VideoVaeEncoder encoder) => Codecs() with { ReferenceEncoder = encoder };

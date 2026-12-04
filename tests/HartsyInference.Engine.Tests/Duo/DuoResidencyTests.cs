@@ -186,7 +186,7 @@ public sealed class DuoResidencyTests : IDisposable
                     _device.Calls.Add((Stopped, []));
                     throw _stop();
                 },
-                Weights = () => [_codecWeight],
+                VideoWeights = () => [_codecWeight],
             };
         });
 

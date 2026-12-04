@@ -1,34 +1,44 @@
+using System.Globalization;
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
 
 namespace HartsyInference.Engine.Recipes.Video;
 
-/// <summary>The device memory one Duo run needs beside a streamed DiT at its two peaks, worked out from the code path, not measured. The denoise
-/// holds the F32 history at its capacity and one cached forward's scratch. Each decode holds the history, the codec weights (placed for the decode
-/// only, see <see cref="DuoRecipePipeline"/>) and the decode's own scratch. A commit slices each block's rows as the block finishes, so it holds no
-/// more history than the capacity.</summary>
+/// <summary>The device memory one Duo run needs beside a streamed DiT at its peaks, worked out from the code path, not measured. The denoise holds
+/// the F32 history at its capacity and one cached forward's scratch. A decode holds the history, its scratch and either the decoder's weights
+/// (placed for the call, see <see cref="DuoRecipePipeline"/>) or, when those do not fit, only the weight each operation uploads. A commit slices
+/// each block's rows as the block finishes, so it holds no more history than the capacity.</summary>
 /// <param name="HistoryBytes">The history at its capacity (<see cref="DuoRunInput.HistoryBytes"/>).</param>
 /// <param name="ForwardBytes">One cached forward's scratch beside the history, with the DiT's activation reserve.</param>
-/// <param name="CodecBytes">The video and audio decoders' weights.</param>
+/// <param name="CodecBytes">The larger decoder's weights, which one placement holds.</param>
+/// <param name="LargestCodecWeightBytes">The largest single codec weight, which a decode with unplaced weights uploads at once.</param>
 /// <param name="DecodeBytes">The largest decode's scratch beside its weights.</param>
-internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long CodecBytes, long DecodeBytes)
+internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long CodecBytes, long LargestCodecWeightBytes, long DecodeBytes)
 {
+    /// <summary>Room a decode keeps beyond its estimate, for library workspaces the estimate does not count. Provisional: to be set from the smallest
+    /// free reading at a decode on the RTX 4090.</summary>
+    public const long DecodeHeadroomBytes = 256L << 20;
+
     /// <summary>The history and a cached forward.</summary>
     public long DenoisePeakBytes => HistoryBytes + ForwardBytes;
 
-    /// <summary>The history, the codec weights and a decode.</summary>
-    public long DecodePeakBytes => HistoryBytes + CodecBytes + DecodeBytes;
+    /// <summary>A decode with its decoder's weights placed.</summary>
+    public long PlacedDecodePeakBytes => HistoryBytes + CodecBytes + DecodeBytes + DecodeHeadroomBytes;
 
-    /// <summary>The larger of the two peaks.</summary>
-    public long PeakBytes => Math.Max(DenoisePeakBytes, DecodePeakBytes);
+    /// <summary>A decode whose weights are uploaded per operation.</summary>
+    public long StreamedDecodePeakBytes => HistoryBytes + LargestCodecWeightBytes + DecodeBytes + DecodeHeadroomBytes;
 
     /// <summary>The plan of <paramref name="input"/>. A cached forward over <c>past</c> history rows and <c>seq</c> current rows holds, in one block's
     /// attention, the joined history (2 · past rows of the attention width), history and current rows joined again (2 · (past + seq)), and q, k, v,
     /// the fused qkv, the attention output and its merge (8 · seq); its feed-forward holds three rows of the FFN width per row. Three hidden-width
     /// copies of the stream and <see cref="MiniMaxH3Recipe.MinimumActivationReserveBytes"/> (one chunk's scratch and the workspace tail) come on top.</summary>
-    public static DuoMemoryPlan For(DuoRunInput input, MiniMaxH3Config config, long codecBytes, long decodeBytes, IBackend? backend)
+    public static DuoMemoryPlan For(DuoRunInput input, MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend? backend) =>
+        For(input, config, codecs.PlacedBytes(), codecs.LargestWeightBytes(), codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend);
+
+    /// <summary><see cref="For(DuoRunInput, MiniMaxH3Config, DuoCodecs, int, int, IBackend?)"/> with the codec figures given.</summary>
+    public static DuoMemoryPlan For(DuoRunInput input, MiniMaxH3Config config, long codecBytes, long largestCodecWeightBytes, long decodeBytes,
+        IBackend? backend)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(config);
@@ -41,31 +51,42 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
         long feedForward = 3L * seq * config.FfnHiddenSize * sizeof(float);
         long stream = 3L * seq * config.HiddenSize * sizeof(float);
         long forward = Math.Max(attention, feedForward) + stream + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, backend);
-        return new DuoMemoryPlan(input.HistoryBytes(config), forward, codecBytes, decodeBytes);
+        return new DuoMemoryPlan(input.HistoryBytes(config), forward, codecBytes, largestCodecWeightBytes, decodeBytes);
     }
 
-    /// <summary>Refuses a run whose peak passes the memory the backend can still hand out (free plus its pool's unused reserve), before any work.
-    /// A backend that reports no memory figure is not checked.</summary>
-    /// <exception cref="ArgumentException">The peak is larger than that.</exception>
-    public void RequireFits(DeviceMemoryUsage memory, int width, int height)
+    /// <summary>The memory the backend can still hand out (free plus its pool's unused reserve), or null when it reports none.</summary>
+    public static long? Available(DeviceMemoryUsage memory) =>
+        memory.TotalBytes <= 0 ? null : memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
+
+    /// <summary>Whether the decoders' weights are placed for their calls: when the placed decode fits <paramref name="available"/> (null fits).</summary>
+    public bool PlacesCodecs(long? available) => available is not long free || PlacedDecodePeakBytes <= free;
+
+    /// <summary>The run's peak with the decode as <see cref="PlacesCodecs"/> chooses it.</summary>
+    public long PeakBytes(bool placesCodecs) => Math.Max(DenoisePeakBytes, placesCodecs ? PlacedDecodePeakBytes : StreamedDecodePeakBytes);
+
+    /// <summary>Refuses a run whose denoise, or whose decode even with its weights unplaced, passes the memory the backend can still hand out, before
+    /// any work. Returns whether the decoders' weights are placed. A backend that reports no memory figure is not checked.</summary>
+    /// <exception cref="ArgumentException">The run does not fit.</exception>
+    public bool RequireFits(DeviceMemoryUsage memory, int width, int height)
     {
-        if (memory.TotalBytes <= 0)
+        long? available = Available(memory);
+        if (available is not long free || (DenoisePeakBytes <= free && StreamedDecodePeakBytes <= free))
         {
-            return;
+            return PlacesCodecs(available);
         }
-        long available = memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
-        if (PeakBytes <= available)
-        {
-            return;
-        }
-        throw new ArgumentException($"Duo at {width}x{height} needs about {ByteFormat.GbF1(PeakBytes)} on the device at its "
-            + (DecodePeakBytes >= DenoisePeakBytes ? "decode" : "denoise") + $" peak and {ByteFormat.GbF1(available)} is available: the history takes "
-            + $"{ByteFormat.GbF1(HistoryBytes)}, a decode {ByteFormat.GbF1(CodecBytes)} of codec weights and {ByteFormat.GbF1(DecodeBytes)} of scratch beside "
-            + $"it, a denoise step {ByteFormat.GbF1(ForwardBytes)} beside it. Lower Extra[\"{DuoRecipePipeline.WindowFramesKey}\"] or the resolution.");
+        bool decode = StreamedDecodePeakBytes - free >= DenoisePeakBytes - free;
+        throw new ArgumentException(
+            $"Duo at {width}x{height} needs about {Gb(decode ? StreamedDecodePeakBytes : DenoisePeakBytes)} on the device at its "
+            + (decode ? "decode" : "denoise") + $" peak and {Gb(free)} is available: the history takes {Gb(HistoryBytes)}, a denoise step "
+            + $"{Gb(ForwardBytes)} beside it, a decode {Gb(DecodeBytes + DecodeHeadroomBytes)} beside it with its weights unplaced "
+            + $"({Gb(CodecBytes)} more with them placed). Lower Extra[\"{DuoRecipePipeline.WindowFramesKey}\"] or the resolution.");
     }
 
-    /// <summary>A one-line summary for the log.</summary>
-    public string Describe() =>
-        $"history {ByteFormat.GbF1(HistoryBytes)}, denoise peak {ByteFormat.GbF1(DenoisePeakBytes)}, decode peak {ByteFormat.GbF1(DecodePeakBytes)} "
-        + $"(codec weights {ByteFormat.GbF1(CodecBytes)}, decode scratch {ByteFormat.GbF1(DecodeBytes)})";
+    /// <summary>A one-line summary for the log, in decimal GB like the rest of Duo's memory lines.</summary>
+    public string Describe(bool placesCodecs) =>
+        $"history {Gb(HistoryBytes)}, denoise peak {Gb(DenoisePeakBytes)}, decode peak {Gb(PlacedDecodePeakBytes)} with the decoder weights placed "
+        + $"({Gb(CodecBytes)}) or {Gb(StreamedDecodePeakBytes)} uploading them per operation (decode scratch {Gb(DecodeBytes)}, headroom "
+        + $"{Gb(DecodeHeadroomBytes)}); decoding with the weights " + (placesCodecs ? "placed" : "uploaded per operation (slower)");
+
+    private static string Gb(long bytes) => string.Create(CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 }
