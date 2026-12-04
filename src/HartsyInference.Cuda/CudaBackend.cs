@@ -5561,6 +5561,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
 
+            DiagTapInputs(query, key, value, mask, scale, pQ, pK, pV, pMask, scoresBuf, totalHeads, sq, skv, d, isF16);
             if (mask is not null)
             {
                 long maskHeadStride = sq * skv;
@@ -5578,16 +5579,19 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     };
                     ulong scorePointer = scoresBuf + (ulong)(bh * strideScores * elemSize);
                     ulong maskPointer = opMask + (ulong)(maskBlock * maskHeadStride * sizeof(float));
-                    // Fuse F32 bias addition into softmax: -infinity remains exclusion and finite bias
-                    // keeps its public precision even when the score/probability storage is F16.
-                    _kernels!.LaunchAttentionSoftmax(
-                        scorePointer, maskPointer, (int)skv, (int)sq, isF16, _stream.Handle);
+                    if (isF16)
+                        _kernels!.LaunchAddF16(scorePointer, scorePointer, maskPointer, (int)maskHeadStride, _stream.Handle);
+                    else
+                        _kernels!.LaunchAdd(scorePointer, scorePointer, maskPointer, (int)maskHeadStride, _stream.Handle);
                 }
             }
-            else
-                _kernels!.LaunchAttentionSoftmax(
-                    scoresBuf, 0, (int)skv, (int)(totalHeads * sq), isF16, _stream.Handle);
 
+            if (isF16)
+                _kernels!.LaunchSoftmaxF16(scoresBuf, (int)skv, (int)(totalHeads * sq), _stream.Handle);
+            else
+                _kernels!.LaunchSoftmax(scoresBuf, (int)skv, (int)(totalHeads * sq), _stream.Handle);
+
+            DiagTapProbs(scoresBuf, totalHeads, sq, skv);
             // attn_weights @ V, all heads in one strided-batched launch (see the QK^T comment above — same
             // per-call-launch-overhead problem, same fix).
             long strideV = skv * d;
@@ -5624,6 +5628,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
 
+            DiagTapOutput(opOut, totalHeads, sq, d);
             // If we did the BF16 internal-cast detour, the output is F32 in pOutCast — cast
             // it back to BF16 in pOut before caching.
             if (output.DType == DType.BF16 && pOutCast != 0)
