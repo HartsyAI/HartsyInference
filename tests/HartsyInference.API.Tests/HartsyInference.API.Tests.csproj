@@ -29,6 +29,10 @@
     <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
     <!-- The synthetic Duo release the engine tests build, with the checkpoint writers it uses. -->
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoReleaseFixture.cs" Link="Shared\DuoReleaseFixture.cs" />
+    <!-- The tiny Duo conversation release (synthetic DiT, tiny Intent and adapter, a recipe with fake decoders) and the Qwen3-VL fixture it reads. -->
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoConversationRelease.cs" Link="Shared\DuoConversationRelease.cs" />
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoIntentReleaseFixture.cs" Link="Shared\DuoIntentReleaseFixture.cs" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Qwen3Vl\*" Link="Fixtures\Qwen3Vl\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\DcpFixture.cs" Link="Shared\DcpFixture.cs" />
     <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\PickleBuilder.cs" Link="Shared\PickleBuilder.cs" />
     <!-- The tiny LongCat avatar release and side-model stand-ins the recipe tests use. -->

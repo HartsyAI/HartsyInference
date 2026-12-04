@@ -139,7 +139,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         using InferenceEngine engine = new(settings.Backend);
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Video);
         Stopwatch watch = Stopwatch.StartNew();
-        using DuoConversationSession session = DuoConversationService.OpenAsync(engine, new DuoConversationRequest
+        using DuoConversationSession session = engine.DuoConversations.OpenAsync(new DuoConversationRequest
         {
             Model = spec, Portrait = portrait, Description = description, Width = settings.Width, Height = settings.Height, Steps = settings.Steps,
             WindowFrames = settings.WindowFrames, Seed = settings.Seed, MaxNewTokens = settings.MaxNewTokens, MaxIntentTokens = settings.MaxIntentTokens,

@@ -16,8 +16,9 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Opens Duo conversations on an engine: plans the release's Realization through the video planner and leases its pipeline, opens the Intent
 /// (quantized and split as asked) and its protocol stream, encodes the user's still clip once, opens the recogniser, checks the memory plan and
 /// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the session holds the device
-/// slots for each pull.</summary>
-public static class DuoConversationService
+/// slots for each pull. The Intent runs on backends of its own on the same devices, since its packed route changes settings on the backends it is
+/// given (<see cref="Qwen3VlChatModelOptions.KeepPackedWeightCasts"/>).</summary>
+public sealed class DuoConversationService(InferenceEngine engine) : IDuoConversationService
 {
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
     private const int StillWidth = 96, StillHeight = 72;
@@ -25,11 +26,13 @@ public static class DuoConversationService
     /// <summary>Opens a conversation. Refusals (planning issues, a memory plan that does not fit, a missing Intent folder) throw before any block runs,
     /// and everything opened so far is released.</summary>
     /// <exception cref="ArgumentException">The request or its release does not fit Duo.</exception>
-    /// <exception cref="InvalidOperationException">The memory plan does not fit.</exception>
-    public static async Task<DuoConversationSession> OpenAsync(InferenceEngine engine, DuoConversationRequest request, CancellationToken cancel = default)
+    /// <exception cref="DuoMemoryPlanException">The memory plan does not fit.</exception>
+    public async Task<DuoConversationSession> OpenAsync(DuoConversationRequest request, CancellationToken cancel = default)
     {
-        ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(request);
+        if (request.Voice is not null)
+            throw new ArgumentException("Duo v1 has no voice input: the assistant's voice comes from the release's audio model and the portrait, not "
+                + "from a reference clip. Leave the voice out.", nameof(request));
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Description);
         request.Options.Validate();
         string release = request.Model.LocalPath
@@ -69,7 +72,8 @@ public static class DuoConversationService
                 ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
                 : null;
 
-            IBackend primary = engine.ComputeBackend;
+            IBackend primary = OwnBackend(engine.ComputeBackend.Device);
+            owned.Add(primary);
             List<IBackend> extra = [];
             foreach (string device in request.IntentExtraDevices)
             {
@@ -112,6 +116,15 @@ public static class DuoConversationService
             throw;
         }
     }
+
+    /// <summary>A backend of the Intent's own on <paramref name="device"/>, the engine's device.</summary>
+    private static IBackend OwnBackend(DeviceKind device) => device.Type switch
+    {
+        DeviceType.Cpu => new Core.Backends.Cpu.CpuBackend(),
+        DeviceType.Cuda => BackendFactory.Create($"cuda:{device.Ordinal}"),
+        DeviceType.Vulkan => BackendFactory.Create($"vulkan:{device.Ordinal}"),
+        _ => throw new NotSupportedException($"The Duo Intent cannot open a backend of its own on {device}."),
+    };
 
     /// <summary>What <paramref name="backend"/>'s device holds now, reported as the Intent's share once the Intent is loaded.</summary>
     private static DuoDeviceNeed Held(IBackend backend)

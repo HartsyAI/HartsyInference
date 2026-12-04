@@ -75,7 +75,7 @@ public sealed class DuoConversationSession : IDisposable
     /// <param name="intentDevices">What the Intent holds on each device, for the plan's report; the available figures already exclude it.</param>
     /// <param name="acquireDevices">Takes the devices for one pull (the engine's device slots); not held while a turn is transcribed, since the
     /// recogniser takes its own.</param>
-    /// <exception cref="InvalidOperationException">The memory plan does not fit.</exception>
+    /// <exception cref="DuoMemoryPlanException">The memory plan does not fit.</exception>
     /// <exception cref="ArgumentException">The Intent's rows are not the width the DiT reads.</exception>
     public static DuoConversationSession Open(DuoIntentStream intent, DuoIntentTokens tokens, DuoIntentVisual userVisual, IDuoRealization realization,
         IDuoUserSpeechTranscriber? transcriber, IReadOnlyList<DuoDeviceNeed>? intentDevices = null, DuoConversationOptions? options = null,
@@ -187,6 +187,18 @@ public sealed class DuoConversationSession : IDisposable
             throw new InvalidOperationException("The conversation failed; nothing more is published.");
         _closed = true;
         return _realization.End();
+    }
+
+    /// <summary>Block <paramref name="block"/>'s decoded audio (<c>[channel][sample]</c>) cut to its own span of the 24 fps clock, as
+    /// <see cref="Soundtrack"/> keeps it.</summary>
+    public static AudioBuffer BlockAudio(int block, float[] decoded)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(block);
+        ArgumentNullException.ThrowIfNull(decoded);
+        int keep = (int)(DuoRecipePipeline.FirstSample(block + 1) - DuoRecipePipeline.FirstSample(block)), half = decoded.Length / 2;
+        if (half < keep)
+            throw new ArgumentException($"Block {block} decoded {half} samples per channel; its span needs {keep}.", nameof(decoded));
+        return new AudioBuffer { Channels = [decoded[..keep], decoded[half..(half + keep)]], SampleRate = ModelAssets.Duo.DuoCodecSpec.SampleRate };
     }
 
     /// <summary>Joins the decoded audio blocks of chunks 0, 1, ... into one 32 kHz stereo track on the video clock.</summary>

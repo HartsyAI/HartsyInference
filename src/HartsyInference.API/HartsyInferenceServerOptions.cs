@@ -39,6 +39,9 @@ public sealed class HartsyInferenceServerOptions
     /// <summary>How long an interactive world session may sit with no action/stream activity before the server evicts it and releases its backend resources.</summary>
     public int WorldSessionIdleTimeoutMinutes { get; set; } = 10;
 
+    /// <summary>How long a Duo conversation may sit with no call before the server closes it and frees what it holds on the devices.</summary>
+    public int DuoSessionIdleTimeoutMinutes { get; set; } = 10;
+
     /// <summary>How long a live vision session may go with no frame, prompt or connected stream before the server closes it and frees its
     /// device slot.</summary>
     public int RealtimeSessionIdleTimeoutMinutes { get; set; } = 10;

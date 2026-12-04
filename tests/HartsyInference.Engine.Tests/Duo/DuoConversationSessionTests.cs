@@ -162,7 +162,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     {
         DuoTrackingDevice device = new(_cpu) { Capacity = 4L << 20 };
         DuoScriptedTranscriber asr = new([]);
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => Open(_ => [], asr, device));
+        DuoMemoryPlanException error = Assert.Throws<DuoMemoryPlanException>(() => Open(_ => [], asr, device));
         output.WriteLine(error.Message);
         Assert.Contains("does not fit", error.Message, StringComparison.Ordinal);
         Assert.Contains("history", error.Message, StringComparison.Ordinal);

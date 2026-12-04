@@ -56,5 +56,8 @@ public sealed record DuoConversationRequest
     /// <summary>The recogniser for spoken turns (a Whisper id or path, see <see cref="Services.WhisperDuoUserSpeechTranscriber"/>); null takes text turns only.</summary>
     public string? SpeechModel { get; init; }
 
+    /// <summary>A voice clip for the assistant. Duo v1 has no voice input, so a request that sets it is refused.</summary>
+    public AudioClip? Voice { get; init; }
+
     public DuoConversationOptions Options { get; init; } = new();
 }
