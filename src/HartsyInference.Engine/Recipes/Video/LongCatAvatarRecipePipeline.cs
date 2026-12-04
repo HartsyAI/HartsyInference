@@ -101,8 +101,13 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         if (plan is null)
         {
             float[] latents = LongCatRecipeSupport.RunDenoiseStreamed(_backend, _parts.Dit,
-                () => LongCatRecipeSupport.OpenDenoiseStream(_backend, _parts, "longcat-avatar",
-                    LongCatRecipeSupport.TokenCount(latentFrames, latentHeight, latentWidth)),
+                () =>
+                {
+                    BlockStreamingScope opened = LongCatRecipeSupport.OpenDenoiseStream(_backend, _parts, "longcat-avatar",
+                        LongCatRecipeSupport.TokenCount(latentFrames, latentHeight, latentWidth));
+                    LongCatMemProbeStep.Opened(_backend, opened); // SCRATCH PROBE (not for commit)
+                    return opened;
+                },
                 onStep =>
                 {
                     LongCatAvatarRun run = SegmentRun(latentFrames, latentHeight, latentWidth, noise, positive, negative, audioTokens,

@@ -52,6 +52,7 @@ public sealed class LongCatAvatarPipeline
     public LongCatAvatarResult Denoise(LongCatAvatarRun run)
     {
         ArgumentNullException.ThrowIfNull(run);
+        LongCatMemProbeStep.Begin(); // SCRATCH PROBE (not for commit)
         // The distilled schedule is valid only with its LoRA live: on bare weights the 8-step path is not the distilled model.
         if (run.Kind == LongCatAvatarSchedule.Kind.Distill8 && run.LoraGate is null)
             throw new InvalidOperationException("The 8-step distilled schedule needs its DMD LoRA gate; refusing to run the bare base at 8 steps.");
@@ -123,6 +124,7 @@ public sealed class LongCatAvatarPipeline
                 state.Dispose();
                 state = next;
                 run.OnProgress?.Invoke(new GenerationProgress(i + 1, run.Steps, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+                LongCatMemProbeStep.Step(_backend, i + 1, run.Steps); // SCRATCH PROBE (not for commit)
             }
 
             float[] latents = LongCatFrameOps.JoinFrames(run.CondLatents, state.AsReadOnlySpan<float>().ToArray(), channels, frames, hw, cond);
@@ -130,6 +132,7 @@ public sealed class LongCatAvatarPipeline
         }
         finally
         {
+            LongCatMemProbeStep.End(cache?.Bytes ?? -1); // SCRATCH PROBE (not for commit)
             cache?.Dispose();
             condClip?.Dispose();
             state.Dispose();

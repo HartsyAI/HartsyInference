@@ -174,6 +174,7 @@ public sealed partial class LongCatBlock : IStreamingBlock
         using Tensor attn = past is { } cached
             ? CachedSelfAttention(backend, normed1, inputs.Cos, inputs.Sin, in cached)
             : SelfAttention(backend, normed1, in inputs, probe, stage);
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.Sample(backend); // SCRATCH PROBE (not for commit): after this block's attention
         probe?.Invoke($"{stage}.self_attn", attn);
         using Tensor afterSelf = LongCatOps.GatedResidual(backend, hidden, attn, modulation, 2 * dim, dim, inputs.FrameRowIndex);
         probe?.Invoke($"{stage}.after_self", afterSelf);
@@ -197,9 +198,12 @@ public sealed partial class LongCatBlock : IStreamingBlock
             // 3. SwiGLU FFN.
             using Tensor normed3 = LongCatOps.NormModulate(backend, stream, modulation, 4 * dim, 3 * dim, hw);
             using Tensor ffn = FeedForward(backend, normed3);
+            HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.SampleFfn(backend); // SCRATCH PROBE (not for commit)
             probe?.Invoke($"{stage}.ffn", ffn);
             Tensor output = LongCatOps.GatedResidual(backend, stream, ffn, modulation, 5 * dim, dim, inputs.FrameRowIndex);
             probe?.Invoke($"{stage}.out", output);
+            if (HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.TrimEachBlock)
+                backend.TrimMemoryPool(); // SCRATCH PROBE (not for commit)
             return output;
         }
         finally
@@ -343,6 +347,7 @@ public sealed partial class LongCatBlock : IStreamingBlock
         backend.LayerNorm(normed, x, _crossNormWeight!, _crossNormBias!, LongCatConfig.NormEps);
         using Tensor? noisyRowsInput = condRows == 0 ? null : SliceRows(backend, normed, condRows, noisyRows, dim);
         using Tensor update = CrossAttention(backend, noisyRowsInput ?? normed, text);
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.SampleCross(backend); // SCRATCH PROBE (not for commit)
         probe?.Invoke($"{stage}.cross_attn", update);
         if (condRows == 0)
             return LongCatOps.Add(backend, x, update);

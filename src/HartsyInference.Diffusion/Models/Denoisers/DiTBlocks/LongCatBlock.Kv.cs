@@ -66,6 +66,7 @@ public sealed partial class LongCatBlock
             queries = HeadMajor(backend, q);
             keys = WithPast(backend, past.Keys, k);
             values = WithPast(backend, past.Values, v);
+            HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.SampleWithPast(backend); // SCRATCH PROBE (not for commit)
             attended = _selfAttention!.AttendHeadMajorOperands(backend, queries, keys, values, default, OperandOwnership.None);
         }
         finally

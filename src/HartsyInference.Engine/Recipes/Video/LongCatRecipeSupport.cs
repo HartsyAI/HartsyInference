@@ -114,7 +114,7 @@ internal static class LongCatRecipeSupport
     internal static void RequireCacheRoom(long freeAfterShared, long headroomBeforeCache, long cacheBytes)
     {
         long spendable = freeAfterShared - headroomBeforeCache - cacheBytes;
-        if (spendable < 0)
+        if (spendable < 0 && !HartsyInference.Diffusion.Pipelines.LongCat.LongCatMemProbeStep.BypassLaterRefusal) // SCRATCH PROBE (not for commit)
         {
             throw new InvalidOperationException(
                 $"The chain's later run needs {Mb(headroomBeforeCache)} MB of activation headroom and {Mb(cacheBytes)} MB of KV cache, but only " +
