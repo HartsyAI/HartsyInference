@@ -296,6 +296,11 @@ public sealed record TransformerConfig
     /// <summary>Whether the FFN is gated (SwiGLU/GeGLU: <c>down(act(gate(x)) · up(x))</c>, the Llama/Qwen/Gemma default) or a plain non-gated MLP (<c>down(act(up(x)))</c>, no <c>gate_proj</c>) for GPT-2/Falcon/BLOOM/MPT/Nemotron/StarCoder.</summary>
     public bool GatedFfn { get; init; } = true;
 
+    /// <summary>Bidirectional self-attention: every query row sees every key of the prefill, with no causal mask (<c>false</c>, causal, by default).
+    /// Only a single prefill from an empty cache at position 0 is defined; graph decode and batched decode refuse it, and <see cref="ForwardEmbeds"/> refuses a
+    /// chunked or continued call by name.</summary>
+    public bool Bidirectional { get; init; }
+
     /// <summary>Whether the output (o_proj) and FFN (up/down/gate) projections carry a bias; <c>true</c> for the GPT-2/Falcon/BLOOM/MPT/StarCoder lineage, <c>false</c> for Llama/Qwen/Gemma. Loaded only when the bias tensors are present, so a stray <c>true</c> on a biasless model is harmless.</summary>
     public bool FfnBias { get; init; }
 
