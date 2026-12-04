@@ -53,9 +53,6 @@ public sealed record ZImageConfig
     /// <summary>Caption feature dim into the transformer (2560, matches Qwen3-4B hidden_size). cap_embedder projects this to HiddenSize.</summary>
     public int CapFeatDim { get; init; } = 2560;
 
-    /// <summary>AdaLN embedding dim (256). Linear projects min(HiddenSize, 256) → 4*HiddenSize per modulation site.</summary>
-    public int AdaLNEmbedDim { get; init; } = 256;
-
     /// <summary>RMSNorm epsilon throughout.</summary>
     public float NormEps { get; init; } = 1e-5f;
 

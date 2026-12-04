@@ -23,10 +23,6 @@ public sealed class ZImageCheckpointConverter
 
     }
 
-    /// <summary>Partitions a flat dict of Z-Image safetensors keys.</summary>
-    /// <remarks>Quantization companions are expected to be folded already — <see cref="Checkpoints.CheckpointSource"/>
-    /// does it before any converter runs, because a converter strips key prefixes that its <c>.weight_scale</c>
-    /// companion does not share, and folding after that pairs nothing and drops the scale silently.</remarks>
     /// <summary>Embedder names the bf16 Ming-Image DiT ships with (<c>all_x_embedder.2-1.*</c>, <c>all_final_layer.2-1.*</c>)
     /// and the canonical Z-Image names they map to. The int8 file uses the canonical names.</summary>
     private static readonly (string Alias, string Canonical)[] EmbedderAliases =
@@ -35,6 +31,10 @@ public sealed class ZImageCheckpointConverter
         ("all_final_layer.2-1.", "final_layer."),
     ];
 
+    /// <summary>Partitions a flat dict of Z-Image safetensors keys.</summary>
+    /// <remarks>Quantization companions are expected to be folded already — <see cref="Checkpoints.CheckpointSource"/>
+    /// does it before any converter runs, because a converter strips key prefixes that its <c>.weight_scale</c>
+    /// companion does not share, and folding after that pairs nothing and drops the scale silently.</remarks>
     public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights)
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(ZImageCheckpointConverter));
@@ -72,7 +72,10 @@ public sealed class ZImageCheckpointConverter
             }
         }
 
-        ValidateEmbedderShapes(transformer);
+        // Zeta-Chroma shares this partitioner but has its own embedder width and a dec_net head in place of final_layer,
+        // so its layout is checked by its own converter, not against the Z-Image shapes below.
+        if (!ZetaChromaCheckpointConverter.IsZetaChroma(transformer))
+            ValidateEmbedderShapes(transformer);
         bool isFp8Mix = DetectFp8Mix(transformer);
 
         return new ConvertedWeights

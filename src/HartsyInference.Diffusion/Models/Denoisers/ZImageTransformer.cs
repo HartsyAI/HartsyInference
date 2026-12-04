@@ -711,7 +711,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         }
         else
         {
-            concat = Lumina2Transformer.ConcatAlongSeqDim(refinedImage, refinedCaption, batch, imgPaddedLen, capPaddedLen, hidden);
+            concat = DiTUtils.ConcatAlongSeqDim(refinedImage, refinedCaption);
         }
         if (ownsRefinedCaption)
             refinedCaption.Dispose();
@@ -773,12 +773,12 @@ public sealed unsafe class ZImageTransformer : IDisposable
         return (realImage, tEmb, hPacked, wPacked);
     }
 
-    /// <summary>Computes the timestep embedding [B, adaLNEmbedDim] via sinusoidal × 1000 → Linear → SiLU → Linear.</summary>
+    /// <summary>Computes the timestep embedding [B, adaLNDim] via sinusoidal × 1000 → Linear → SiLU → Linear; both widths come from the weights.</summary>
     private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, int batch)
     {
         // The sinusoid width is mlp.0's input (256 for Z-Image; the frequency embedding), and the output width is mlp.2's
         // output, which is min(hidden, 256) — the AdaLN input width. The two differ for narrow DiTs (the Ming fixture is 256 → 64),
-        // so both come from the weights rather than from AdaLNEmbedDim. For Z-Image-Turbo/Base both are 256.
+        // so both come from the weights; ZImageConfig carries no AdaLN width. For Z-Image-Turbo/Base both are 256.
         int sinDim = (int)_tEmbLinear1Weight!.Shape[1];
         int adaLNDim = (int)_tEmbLinear2Weight!.Shape[0];
         float scaled = sigma * _config.TimestepScale;
@@ -918,7 +918,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
             // The second stream is already at the DiT width: cast it to the projected dtype and append it on the caption
             // axis, so the caption positions and the context refiners see one continuous sequence.
             Tensor extra = captionExtra.DType == capProjected.DType ? captionExtra : captionExtra.CastTo(capProjected.DType);
-            Tensor joined = Lumina2Transformer.ConcatAlongSeqDim(capProjected, extra, batch, primaryLen, (int)captionExtra.Shape[1], hidden);
+            Tensor joined = DiTUtils.ConcatAlongSeqDim(capProjected, extra);
             capProjected.Dispose();
             if (!ReferenceEquals(extra, captionExtra)) extra.Dispose();
             capProjected = joined;
@@ -1076,8 +1076,9 @@ public sealed unsafe class ZImageTransformer : IDisposable
         return output;
     }
 
-    /// <summary>ZeroMasked key bias: an additive <c>[batch, 1, 1, seqLen]</c> F32 tensor that is 0 on the valid key slots
-    /// (the union of <paramref name="valid"/> ranges) and −10000 on every pad slot, so a pad key draws no probability.
+    /// <summary>ZeroMasked key padding mask: an additive <c>[batch, 1, 1, seqLen]</c> F32 bias that is 0 on the valid key slots
+    /// (the union of <paramref name="valid"/> ranges) and −∞ on every pad slot. A pad key is excluded outright
+    /// (docs/ATTENTION_CONTRACT.md §4), so no pad content can reach a valid query; the value never reaches a finite softmax.
     /// Returns null on the Learned route, and when every slot is valid (nothing to mask). The tensor joins
     /// <paramref name="scratch"/> and is released by the caller once the attention calls that read it have run.</summary>
     private Tensor? KeyBias(IBackend backend, int batch, int seqLen, (int Start, int End)[] valid, List<Tensor> scratch)
@@ -1098,7 +1099,7 @@ public sealed unsafe class ZImageTransformer : IDisposable
         float[] flat = new float[batch * seqLen];
         for (int b = 0; b < batch; b++)
             Array.Copy(row, 0, flat, b * seqLen, seqLen);
-        return SanaWmConditioning.MaskBias(backend, flat.AsSpan(), batch, seqLen, scratch);
+        return DiTUtils.KeyPaddingBias(backend, flat.AsSpan(), batch, seqLen, float.NegativeInfinity, scratch);
     }
 
     /// <summary>Caption length the transformer sees: the primary encoder output plus the optional second stream.</summary>

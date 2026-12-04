@@ -76,16 +76,8 @@ internal static class SanaWmConditioning
         MaskBias(backend, mask.AsReadOnlySpan<float>(), batch, textTokens, scratch);
 
     /// <summary>The bias of <see cref="MaskBias(IBackend, Tensor, long, long, List{Tensor})"/> from <c>B·L</c> host mask values.</summary>
-    internal static Tensor MaskBias(IBackend backend, ReadOnlySpan<float> mask, long batch, long textTokens, List<Tensor> scratch)
-    {
-        if (mask.Length != batch * textTokens)
-            throw new ArgumentException($"The mask must hold {batch * textTokens} values; got {mask.Length}.", nameof(mask));
-        Tensor biasHost = new(new TensorShape([batch, 1, 1, textTokens]), DType.F32);
-        Span<float> destination = biasHost.AsSpan<float>();
-        for (int i = 0; i < destination.Length; i++)
-            destination[i] = (1f - mask[i]) * -10000f;
-        return Track(scratch, SanaWmTensors.Stage(backend, biasHost));
-    }
+    internal static Tensor MaskBias(IBackend backend, ReadOnlySpan<float> mask, long batch, long textTokens, List<Tensor> scratch) =>
+        DiTUtils.KeyPaddingBias(backend, mask, batch, textTokens, -10000f, scratch);
 
     /// <summary>Plucker embedding of <c>[B, P, T, H, W]</c> features as per-token rows <c>[B, N, C]</c>; <paramref name="weight"/>
     /// is the 1×1×1 kernel <c>[C, P]</c>.</summary>

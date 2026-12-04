@@ -25,11 +25,9 @@ public sealed class ZImageMaskedPadTests
         return t;
     }
 
-    /// <summary>Writes finite garbage into the pad rows [realLen, paddedLen) of the tensors whose pad length is selected.</summary>
-    private static Action<Tensor, int, int> Garbage(bool image, bool caption) => (t, realLen, paddedLen) =>
+    /// <summary>Writes finite garbage into every pad row [realLen, paddedLen) of a padded [B, paddedLen, hidden] tensor.</summary>
+    private static void Scribble(Tensor t, int realLen, int paddedLen)
     {
-        bool selected = (paddedLen == ImagePadded && image) || (paddedLen == CaptionPadded && caption);
-        if (!selected) return;
         int hidden = (int)t.Shape[2];
         int batch = (int)t.Shape[0];
         Span<float> s = t.AsSpan<float>();
@@ -38,6 +36,13 @@ public sealed class ZImageMaskedPadTests
             for (int row = realLen; row < paddedLen; row++)
                 for (int d = 0; d < hidden; d++)
                     s[(b * paddedLen + row) * hidden + d] = ((float)rng.NextDouble() * 2f - 1f) * 1000f;
+    }
+
+    /// <summary>Scribbles the pad rows of the tensors whose padded length is selected (image 32, caption 64 in this file).</summary>
+    private static Action<Tensor, int, int> Garbage(bool image, bool caption) => (t, realLen, paddedLen) =>
+    {
+        bool selected = (paddedLen == ImagePadded && image) || (paddedLen == CaptionPadded && caption);
+        if (selected) Scribble(t, realLen, paddedLen);
     };
 
     private static (string Classic, string Packed) Digests(ZImageTransformer t, Tensor latent, Tensor caption, Tensor? extra = null)
@@ -111,19 +116,25 @@ public sealed class ZImageMaskedPadTests
     [Fact]
     public void CaptionExtra_PadSlots_AreMasked()
     {
-        // 16×16 latent: 64 image tokens, no image pad. Caption 5 + extra 3 = 8 combined, padded to 32.
+        // 16×16 latent: 64 image tokens, no image pad. Caption 5 + extra 3 = 8 combined rows, padded to 32, so the pad hook
+        // fires on the combined caption tensor with realLen 8 and paddedLen 32: rows 8..31 are the second-stream pad slots.
         Tensor latent = ZImageTinyFixture.Fill(new TensorShape(1, 16, 16, 16), seed: 41);
         Tensor caption = ZImageTinyFixture.Fill(new TensorShape(1, 5, ZImageTinyFixture.CapFeat), seed: 43);
         Tensor extra = ZImageTinyFixture.Fill(new TensorShape(1, 3, ZImageTinyFixture.Hidden), seed: 47);
 
         (string Classic, string Packed) clean = Digests(Make(ZImagePadStrategy.ZeroMasked), latent, caption, extra);
+
+        int fired = 0;
         (string Classic, string Packed) garbage = Digests(
             Make(ZImagePadStrategy.ZeroMasked, hook: (t, real, padded) =>
             {
-                if (padded == 32) Garbage(image: false, caption: true)(t, real, padded);
+                if (padded != 32 || real != 8) return;
+                fired++;
+                Scribble(t, real, padded);
             }),
             latent, caption, extra);
 
+        Assert.True(fired > 0, "The pad hook never saw the combined caption pad; the test would pass vacuously.");
         Assert.Equal(clean, garbage);
     }
 
