@@ -32,55 +32,120 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
 
     private static long[] I64(string name) => NpyReader.ReadInt64(Dir(name + ".npy")).Data;
 
-    /// <summary>The fixture's checkpoint names mapped to the engine's: the tiny checkpoint uses the inclusionAI layout (<c>model.word_embeddings</c>,
-    /// <c>attention.query_key_value</c>, <c>mlp.shared_experts</c>), and the audio router and query tokens belong to other paths.</summary>
-    private static string? EngineName(string name)
+    /// <summary>How a weight of the fixture's checkpoint is stored in the Comfy-layout dictionary.</summary>
+    public enum Storage { F32, Int8, Dequantised }
+
+    /// <summary>The fixture's tiny checkpoint in the Comfy-Org text-encoder layout the production mapper reads: <c>thinker.</c> keys,
+    /// <c>mlp.gate.proj.weight</c>, and the fused expert stacks <c>gate_up_proj</c> (each expert's gate rows, then its up rows) and <c>down_proj</c>.
+    /// <see cref="Storage.Int8"/> quantises the stacks and the fused QKV per row (int8 tensorwise: the int8 values, a per-row F32 scale, a descriptor).
+    /// <see cref="Storage.Dequantised"/> gives the same quantised values as F32: the reference for the int8 forward.</summary>
+    public static Dictionary<string, Tensor> ComfyTensors(SafeTensorFile file, Storage storage)
     {
-        if (name is "model.word_embeddings.weight") return "model.embed_tokens.weight";
-        if (name is "model.norm.weight") return name;
-        if (name == "query_tokens" || name.Contains(".mlp.audio_gate.", StringComparison.Ordinal)) return null;
-        if (!name.StartsWith("model.layers.", StringComparison.Ordinal)) return null;
-        return name
-            .Replace(".attention.query_key_value.", ".self_attn.qkv_proj.", StringComparison.Ordinal)
-            .Replace(".attention.dense.", ".self_attn.o_proj.", StringComparison.Ordinal)
-            .Replace(".attention.q_norm.", ".self_attn.q_norm.", StringComparison.Ordinal)
-            .Replace(".attention.k_norm.", ".self_attn.k_norm.", StringComparison.Ordinal)
-            .Replace(".mlp.gate.expert_bias", ".mlp.gate.e_score_correction_bias", StringComparison.Ordinal)
-            .Replace(".mlp.image_gate.expert_bias", ".mlp.image_gate.e_score_correction_bias", StringComparison.Ordinal)
-            .Replace(".mlp.shared_experts.", ".mlp.shared_expert.", StringComparison.Ordinal);
+        Dictionary<string, Tensor> tensors = new(StringComparer.Ordinal);
+        const int experts = 8, inter = 32, hidden = 64;
+        foreach (string key in file.Keys)
+        {
+            if (key == "query_tokens" || key.Contains(".mlp.audio_gate.", StringComparison.Ordinal) || key.Contains(".mlp.experts.", StringComparison.Ordinal)) continue;
+            string name = key switch
+            {
+                "model.word_embeddings.weight" => "thinker.embed_tokens.weight",
+                "model.norm.weight" => "thinker.norm.weight",
+                _ => "thinker." + key["model.".Length..].Replace(".mlp.gate.weight", ".mlp.gate.proj.weight", StringComparison.Ordinal)
+                    .Replace(".mlp.image_gate.weight", ".mlp.image_gate.proj.weight", StringComparison.Ordinal),
+            };
+            float[] data = file.ReadF32(key, out int[] shape);
+            AddWeight(tensors, name, data, shape, name.EndsWith(".attention.query_key_value.weight", StringComparison.Ordinal) ? storage : Storage.F32);
+        }
+        for (int layer = 0; layer < Layers; layer++)
+        {
+            string p = $"model.layers.{layer}.mlp.experts.";
+            if (!file.Keys.Contains($"{p}0.gate_proj.weight")) continue;
+            float[] gateUp = new float[experts * 2 * inter * hidden], down = new float[experts * hidden * inter];
+            for (int e = 0; e < experts; e++)
+            {
+                file.ReadF32($"{p}{e}.gate_proj.weight", out _).CopyTo(gateUp, e * 2 * inter * hidden);
+                file.ReadF32($"{p}{e}.up_proj.weight", out _).CopyTo(gateUp, (e * 2 + 1) * inter * hidden);
+                file.ReadF32($"{p}{e}.down_proj.weight", out _).CopyTo(down, e * hidden * inter);
+            }
+            string stem = $"thinker.layers.{layer}.mlp.experts.";
+            AddWeight(tensors, stem + "gate_up_proj.weight", gateUp, [experts, 2 * inter, hidden], storage);
+            AddWeight(tensors, stem + "down_proj.weight", down, [experts, hidden, inter], storage);
+        }
+        return tensors;
     }
 
-    /// <summary>The decoder built from the fixture checkpoint and config, with every expert and router in F32 (the fixture's bf16 values widen exactly).</summary>
+    /// <summary>Stores one weight. Int8 quantises each row of its last dimension: <c>q = round(w / s)</c> with <c>s = max|w_row| / 127</c>, and adds the
+    /// row scales (<c>.weight_scale</c>, F32, one per row) and the descriptor <c>.comfy_quant</c> that marks the format.</summary>
+    private static void AddWeight(Dictionary<string, Tensor> tensors, string name, float[] data, int[] shape, Storage storage)
+    {
+        if (storage == Storage.F32)
+        {
+            tensors.Add(name, F32(data, shape));
+            return;
+        }
+        int cols = shape[^1], rows = data.Length / cols;
+        float[] scale = new float[rows];
+        sbyte[] q = new sbyte[data.Length];
+        for (int r = 0; r < rows; r++)
+        {
+            float max = 0f;
+            for (int c = 0; c < cols; c++) max = MathF.Max(max, MathF.Abs(data[r * cols + c]));
+            scale[r] = max == 0f ? 1f : max / 127f;
+            for (int c = 0; c < cols; c++) q[r * cols + c] = (sbyte)MathF.Round(Math.Clamp(data[r * cols + c] / scale[r], -127f, 127f));
+        }
+        if (storage == Storage.Dequantised)
+        {
+            float[] grid = new float[data.Length];
+            for (int i = 0; i < grid.Length; i++) grid[i] = q[i] * scale[i / cols];
+            tensors.Add(name, F32(grid, shape));
+            return;
+        }
+        Tensor w = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.I8);
+        q.CopyTo(w.AsSpan<sbyte>());
+        tensors.Add(name, w);
+        string stemName = name[..^".weight".Length];
+        int[] scaleShape = [.. shape[..^1], 1];
+        tensors.Add(stemName + ".weight_scale", F32(scale, scaleShape));
+        byte[] descriptor = System.Text.Encoding.UTF8.GetBytes("{\"format\":\"int8_tensorwise\"}");
+        Tensor d = new(new TensorShape(descriptor.Length), DType.U8);
+        descriptor.CopyTo(d.AsSpan<byte>());
+        tensors.Add(stemName + ".comfy_quant", d);
+    }
+
+    private static Tensor F32(float[] data, int[] shape)
+    {
+        Tensor t = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.F32);
+        data.CopyTo(t.AsSpan<float>());
+        return t;
+    }
+
     private sealed class Model : IDisposable
     {
         public readonly TransformerConfig Config;
         public readonly GenericTransformer Transformer;
         public readonly float[] QueryTokens;   // [256, Hidden]: the learned rows that stand in for the image block's patch tokens
-        public readonly Dictionary<string, float[]> Biases = new(StringComparer.Ordinal);   // every expert_bias, the selection bias of each router
+        public readonly Dictionary<string, float[]> Biases = new(StringComparer.Ordinal);   // each router's selection bias, by its engine name
+        private readonly List<Tensor> _allocated = [];
 
         public Model()
         {
             using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Dir("config.json")));
             Config = BailingMoeV2ConfigFactory.FromHuggingFace(doc.RootElement);
             Transformer = new GenericTransformer(Config);
-            Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
             using SafeTensorFile file = SafeTensorFile.Open(Dir("model.safetensors"));
-            foreach (string key in file.Keys)
-            {
-                string? name = EngineName(key);
-                if (name is null) continue;
-                float[] data = file.ReadF32(key, out int[] shape);
-                Tensor t = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.F32);
-                data.CopyTo(t.AsSpan<float>());
-                if (name.EndsWith(".expert_bias", StringComparison.Ordinal) || name.EndsWith(".e_score_correction_bias", StringComparison.Ordinal)) Biases[name] = data;
-                weights[name] = t;
-            }
-            using (SafeTensorFile query = SafeTensorFile.Open(Dir("model.safetensors")))
-                QueryTokens = query.ReadF32("query_tokens", out _);
+            QueryTokens = file.ReadF32("query_tokens", out _);
+            foreach (string key in file.Keys.Where(static k => k.EndsWith(".expert_bias", StringComparison.Ordinal)))
+                Biases[key.Replace(".expert_bias", ".e_score_correction_bias", StringComparison.Ordinal)] = file.ReadF32(key, out _);
+            Dictionary<string, Tensor> source = ComfyTensors(file, Storage.F32);
+            Dictionary<string, Tensor> weights = BailingMoeV2CheckpointMapper.Map(source, Config, _allocated);
             Transformer.LoadWeightsNoLmHead(weights, "model");
+            foreach (Tensor t in source.Values) _allocated.Add(t);
         }
 
-        public void Dispose() { }
+        public void Dispose()
+        {
+            foreach (Tensor t in _allocated) t.Dispose();
+        }
     }
 
     /// <summary>One batch row's forward: the embeddings, each layer's raw output (the input of the next), the final normed state, and each MoE layer's
@@ -177,6 +242,66 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
     {
         float[] full = F32($"hidden_{k:D2}");
         return full.AsSpan(b * FullRows * Hidden, rows * Hidden).ToArray();
+    }
+
+    /// <summary>The final normed state of <paramref name="tokens"/> through <paramref name="t"/>: embeddings with the image rows' query tokens, the image rows'
+    /// router, the video_rope tables from <paramref name="positions"/>, every layer and the final norm.</summary>
+    private static float[] FinalState(GenericTransformer t, TransformerConfig cfg, float[] queryTokens, int[] tokens, float[] positions)
+    {
+        int n = tokens.Length;
+        t.MoeRowRouters = tokens.Select(static id => id == ImagePatchToken ? 1 : 0).ToArray();
+        try
+        {
+            using CpuBackend backend = new();
+            using Tensor embeds = new(new TensorShape(1, n, Hidden), DType.F32);
+            t.EmbedLookup(embeds, tokens);
+            Span<float> rows = embeds.AsSpan<float>();
+            int query = 0;
+            for (int r = 0; r < n; r++)
+            {
+                if (tokens[r] != ImagePatchToken) continue;
+                queryTokens.AsSpan(query * Hidden, Hidden).CopyTo(rows[(r * Hidden)..((r + 1) * Hidden)]);
+                query++;
+            }
+            MultimodalRope rope = BailingVideoRope.Tables(positions, HeadDim, cfg.RotaryDim, cfg.RopeTheta);
+            using Tensor cos = rope.TextCos;
+            using Tensor sin = rope.TextSin;
+            using KvCache cache = new(Layers, 1, KvHeads, HeadDim);
+            using Tensor output = t.ForwardEmbeds(backend, embeds, n, 0, cache, rope: rope);
+            return output.AsReadOnlySpan<float>().ToArray();
+        }
+        finally
+        {
+            t.MoeRowRouters = null;
+        }
+    }
+
+    [Fact]
+    public void Int8ExpertsAndFusedQkvForwardMatchesTheDequantisedForward()
+    {
+        // Acceptance, written before the run. The int8 model and the dequantised model hold the same grid values q·s, so the only difference is float32
+        // accumulation order in the GEMMs. Across 20 layers at width 64, on final states of magnitude about 2.5, that difference is well below 1e-4.
+        // Bound: every element of the final normed state within 1e-4 of the dequantised forward.
+        const float bound = 1e-4f;
+        long[] ids = I64("input_ids"), positions = I64("positions");
+        using SafeTensorFile file = SafeTensorFile.Open(Dir("model.safetensors"));
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Dir("config.json")));
+        TransformerConfig cfg = BailingMoeV2ConfigFactory.FromHuggingFace(doc.RootElement);
+        float[] queryTokens = file.ReadF32("query_tokens", out _);
+        int[] tokens = Tokens(ids, 0, 40);
+        float[] pos = FixturePositions(positions, 0, 40);
+
+        List<Tensor> allocInt8 = [], allocDeq = [];
+        Dictionary<string, Tensor> int8Source = ComfyTensors(file, Storage.Int8), deqSource = ComfyTensors(file, Storage.Dequantised);
+        GenericTransformer int8 = new(cfg), deq = new(cfg);
+        int8.LoadWeightsNoLmHead(BailingMoeV2CheckpointMapper.Map(int8Source, cfg, allocInt8), "model");
+        deq.LoadWeightsNoLmHead(BailingMoeV2CheckpointMapper.Map(deqSource, cfg, allocDeq), "model");
+        float[] a = FinalState(int8, cfg, queryTokens, tokens, pos);
+        float[] b = FinalState(deq, cfg, queryTokens, tokens, pos);
+        float worst = MaxDifference(b, a);
+        output.WriteLine($"int8 vs dequantised forward: largest element difference {worst:E2} (bound {bound:E0})");
+        Assert.True(worst <= bound, $"int8 forward differs from the dequantised forward by {worst:E3}");
+        foreach (Tensor t in allocInt8.Concat(allocDeq).Concat(int8Source.Values).Concat(deqSource.Values)) t.Dispose();
     }
 
     [Fact]
@@ -428,7 +553,7 @@ public sealed class BailingMoeV2TinyParityTests(ITestOutputHelper output)
                     Array.Sort(got);
                     if (want.SequenceEqual(got)) continue;
 
-                    // A disagreement is accepted only as a near tie: each expert the engine picked instead must score within 2·LogitBound of the
+                    // A disagreement is accepted only as a near tie: each expert the engine picked instead must score within TieBound of the
                     // upstream expert it replaces, on the upstream selection score (sigmoid of the upstream logit plus the router's bias).
                     bool image = (ids[b * FullRows + r] == ImagePatchToken);
                     float[] bias = m.Biases[$"model.layers.{i}.mlp.{(image ? "image_gate" : "gate")}.e_score_correction_bias"];

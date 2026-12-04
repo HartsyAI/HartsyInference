@@ -200,7 +200,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         // every softmax-routed MoE lack it. Read once to a host array (it is a tiny [E] vector used per token).
         _correctionBias = null;
         _correctionBiasT = null;
-        if (w.TryGetValue($"{block}.gate.e_score_correction_bias", out Tensor? cb))
+        // With named routers the gate bias is loaded (once) by LoadNamedRouters, below.
+        if (_moe.RouterNames is null && w.TryGetValue($"{block}.gate.e_score_correction_bias", out Tensor? cb))
         {
             string key = $"{block}.gate.e_score_correction_bias";
             Tensor cbF32 = RouterF32(cb, key);

@@ -20,11 +20,12 @@ namespace HartsyInference.Core.Moe;
 /// <param name="HasSelectionBias">A learned per-expert bias affects selection only, not the weights.</param>
 /// <param name="HasTokenKindBias">A second bias is selected per token kind (V4.1 image-span tokens).</param>
 /// <param name="BiasSpace">Where the selection bias is added. <see cref="SelectionBiasSpace.Logit"/> needs a flat router with a bias.</param>
+/// <param name="PerRowRouting">Several routers, each row choosing one by its input (BailingMoeV2 gate and image_gate). No backend kernel takes that, so the router stays on the host.</param>
 public sealed record RouterDescriptor(
     int NumExperts, int TopKDecode, int TopKPrefill, MoeRouteScoring Scoring,
     int GroupCount = 0, int GroupsKept = 0, bool Renormalize = false, float RenormEpsilon = 0f,
     float Scale = 1f, float LogitDivisor = 1f, bool HasSelectionBias = false, bool HasTokenKindBias = false,
-    SelectionBiasSpace BiasSpace = SelectionBiasSpace.Score)
+    SelectionBiasSpace BiasSpace = SelectionBiasSpace.Score, bool PerRowRouting = false)
 {
     /// <summary>Validates the router and returns it.</summary>
     /// <exception cref="ArgumentException">The router is internally inconsistent.</exception>
@@ -63,6 +64,6 @@ public sealed record RouterDescriptor(
     /// True when the backend routing kernel can run this router: its width fits the fused kernel and selection happens on
     /// the score. Logit-space selection has no backend form yet, so such a router stays on the host.
     /// </summary>
-    public bool CanLowerToBackend => NumExperts <= MoeRouteArgs.MaxExperts && BiasSpace == SelectionBiasSpace.Score;
+    public bool CanLowerToBackend => NumExperts <= MoeRouteArgs.MaxExperts && BiasSpace == SelectionBiasSpace.Score && !PerRowRouting;
 
 }

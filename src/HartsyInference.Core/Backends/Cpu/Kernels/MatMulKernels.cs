@@ -110,6 +110,17 @@ public static class MatMulKernels
         });
     }
 
+    /// <summary>The float32 weight of an int8 tensorwise layer. ConvRot-rotated layers are refused: the rotation is not undone here.</summary>
+    private static Tensor DequantInt8Weight(Tensor weight)
+    {
+        if (weight.QuantInfo is not { Format: "int8_tensorwise" } info || info.RowScale is null)
+            throw new HartsyInference.Core.Exceptions.HartsyInferenceException(
+                $"The CPU linear kernel takes int8 weights only as int8_tensorwise with per-row scales; this weight {weight.Shape} has none.");
+        if (info.ConvRotGroupSize != 0)
+            throw new NotSupportedException($"The CPU linear kernel does not undo the ConvRot rotation (group {info.ConvRotGroupSize}); dequantise the weight first.");
+        return HartsyInference.Core.Tensors.Int8ConvRotCodec.DequantToF32Exact(weight, info.RowScale);
+    }
+
     /// <summary>Linear layer: output[M,N] = input[M,K] × weight^T[K,N] + bias[N]. Weight is [N, K] row-major (PyTorch convention). Uses tiled GEMM with AVX2 for the matmul, then adds bias.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void LinearTransB(Tensor output, Tensor input, Tensor weight, Tensor? bias)
@@ -120,7 +131,8 @@ public static class MatMulKernels
         // bias must already be F32.
         // The bias is widened the same way: a checkpoint's BF16 or F16 bias (the Qwen3-VL vision tower and the Fibo 2.0
         // denoiser carry them) is a few hundred to a few thousand values, so the copy costs nothing next to the GEMM.
-        Tensor? weightF32 = weight.DType != DType.F32 ? weight.CastTo(DType.F32) : null;
+        // An int8_tensorwise weight (ComfyUI, unrotated) is its exact float32 grid level·row-scale, the same values the reference multiplies out.
+        Tensor? weightF32 = weight.DType == DType.I8 ? DequantInt8Weight(weight) : weight.DType != DType.F32 ? weight.CastTo(DType.F32) : null;
         Tensor? biasF32 = bias is not null && bias.DType != DType.F32 ? bias.CastTo(DType.F32) : null;
         Tensor w = weightF32 ?? weight;
         Tensor? b = biasF32 ?? bias;

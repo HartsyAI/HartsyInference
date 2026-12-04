@@ -200,15 +200,16 @@ public sealed class BailingMoeV2ExpertTests
         source["thinker.layers.0.mystery.weight"] = F32([1], _ => 0f);
         Assert.Throws<InvalidDataException>(() => MapCheckpoint(source, []));
     }
-
     [Fact]
-    public void TheQueryRowsRouteThroughImageGateAndTheRestThroughGate()
+    public void GateAndImageGateKeepDistinctRoutersSoRowsCanRouteDifferently()
     {
-        // The mapper names the image router's tensors where the engine reads them; which rows use it is the caller's choice (PR 2).
+        // The mapper keeps each router's own matrix and bias; the per-row choice (PR 2 passes it) only matters if they differ.
         Dictionary<string, Tensor> mapped = MapCheckpoint(Checkpoint(), []);
-        Assert.True(mapped.ContainsKey("model.layers.0.mlp.gate.weight"));
-        Assert.True(mapped.ContainsKey("model.layers.0.mlp.gate.e_score_correction_bias"));
-        Assert.True(mapped.ContainsKey("model.layers.0.mlp.image_gate.weight"));
-        Assert.True(mapped.ContainsKey("model.layers.0.mlp.image_gate.e_score_correction_bias"));
+        float[] gate = mapped["model.layers.0.mlp.gate.weight"].AsReadOnlySpan<float>().ToArray();
+        float[] image = mapped["model.layers.0.mlp.image_gate.weight"].AsReadOnlySpan<float>().ToArray();
+        float[] gateBias = mapped["model.layers.0.mlp.gate.e_score_correction_bias"].AsReadOnlySpan<float>().ToArray();
+        float[] imageBias = mapped["model.layers.0.mlp.image_gate.e_score_correction_bias"].AsReadOnlySpan<float>().ToArray();
+        Assert.True(gate.Zip(image).Any(p => p.First != p.Second), "the image router's matrix equals the gate's");
+        Assert.True(gateBias.Zip(imageBias).Any(p => p.First != p.Second), "the image router's bias equals the gate's");
     }
 }

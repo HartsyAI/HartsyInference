@@ -86,8 +86,6 @@ public static class BailingMoeV2CheckpointMapper
                     int inter = moe.MoeIntermediateSize, inDim = config.HiddenSize;
                     string gate = $"{layer}.mlp.experts.{{0}}.gate_proj.weight", up = $"{layer}.mlp.experts.{{0}}.up_proj.weight";
                     StackedExperts.SplitGateUp(weights, tensor, gate, up, experts, inter, inDim);
-                    AttachExpertScales(weights, tensor, gate, experts, 2 * inter, inter, 0);
-                    AttachExpertScales(weights, tensor, up, experts, 2 * inter, inter, inter);
                     continue;
                 }
                 if (name.EndsWith(".mlp.experts.down_proj.weight", StringComparison.Ordinal))
@@ -95,7 +93,6 @@ public static class BailingMoeV2CheckpointMapper
                     string layer = MapLayer(name[..^".mlp.experts.down_proj.weight".Length]);
                     string down = $"{layer}.mlp.experts.{{0}}.down_proj.weight";
                     StackedExperts.Split(weights, tensor, down, experts, config.HiddenSize, moe.MoeIntermediateSize);
-                    AttachExpertScales(weights, tensor, down, experts, config.HiddenSize, config.HiddenSize, 0);
                     continue;
                 }
                 throw new InvalidDataException($"BailingMoeV2 checkpoint: unknown expert tensor '{key}'.");
@@ -104,6 +101,14 @@ public static class BailingMoeV2CheckpointMapper
         }
 
         RequireNormsAndRouters(weights, config);
+        // Companions the mapper does not consume must not reach the model: the folded-companion check, and the w4a8 and input-scale suffixes it does not list.
+        CheckpointConvertUtils.RequireFoldedCompanions(weights, "BailingMoeV2");
+        foreach (string key in weights.Keys)
+        {
+            if (key.EndsWith(".input_scale", StringComparison.Ordinal) || key.EndsWith(".weight_s_rel", StringComparison.Ordinal)
+                || key.EndsWith(".weight_s_channel", StringComparison.Ordinal) || key.EndsWith(".weight_codebook", StringComparison.Ordinal))
+                throw new NotSupportedException($"BailingMoeV2 checkpoint: '{key}' is a quantisation companion the mapper does not fold; refusing it.");
+        }
         return weights;
     }
 
@@ -140,7 +145,7 @@ public static class BailingMoeV2CheckpointMapper
     private static string MapLayer(string checkpointLayer) => "model." + checkpointLayer;
 
     private static bool IsExpertStack(string key) =>
-        key.Contains(".mlp.experts.gate_up_proj.weight", StringComparison.Ordinal) || key.Contains(".mlp.experts.down_proj.weight", StringComparison.Ordinal);
+        key.EndsWith(".mlp.experts.gate_up_proj.weight", StringComparison.Ordinal) || key.EndsWith(".mlp.experts.down_proj.weight", StringComparison.Ordinal);
 
     /// <summary>Replaces the 3-D tensor at <paramref name="key"/> with its 2-D row view (<c>[E·rows, …]</c>), and the same for its 1-D or 2-D companion.</summary>
     private static void FlattenRows(Dictionary<string, Tensor> work, string key, Tensor tensor)
@@ -150,18 +155,6 @@ public static class BailingMoeV2CheckpointMapper
         work[key] = tensor.Reshape(new TensorShape(rows, cols));
     }
 
-    /// <summary>Gives each split view the row slice of its stack's int8 tensorwise scale: the view covers rows <paramref name="firstRow"/>..+<paramref name="rows"/>
-    /// of the stack's <paramref name="stackRows"/>-row flat tensor.</summary>
-    private static void AttachExpertScales(Dictionary<string, Tensor> weights, Tensor flat, string template, int experts, long stackRowsPerExpert,
-        long rows, long firstRow)
-    {
-        if (flat.QuantInfo is not { } info) return;
-        for (int x = 0; x < experts; x++)
-        {
-            string name = template.Replace("{0}", x.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal);
-            weights[name].QuantInfo = info.SliceRows((long)x * stackRowsPerExpert + firstRow, rows, name);
-        }
-    }
 
     private static void RequireNormsAndRouters(Dictionary<string, Tensor> weights, TransformerConfig config)
     {
