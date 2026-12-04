@@ -191,9 +191,31 @@ Dirty never exceeded 1 MB and Writeback never exceeded 0.3 MB in any B1c sample,
 
 The 640x832 run failed after its second denoise step with `OutOfVramException`: the driver refused a 71 MB allocation, with 50 MB of 24,082 MB free. 640x1024 was not run. Load to first denoise is about 4 min 40 s at every size (the log is buffered, so each figure is an upper bound); the backbone read of about 53 GB from a cold cache dominates it. The per-step time grew 6% and 11% over the 320x384 reference.
 
-**Sizes above 448x640 do not yet fit on the 4090 because of this decode failure.** A fix is in progress; nothing here claims one.
+The failure was in block 0's history commit, not the decode (see [troubleshooting](../Checklists/TROUBLESHOOTING.md#video-specific-bugs)); PR #1620 fixed it, measured in [JOB B1e](#job-b1e-the-decode-fit-fix-at-five-sizes-2026-12-04).
 
-**Not verified:** pictures or quality, parity with upstream, a conditioned generation, 640x1024, and any size above 448x640 on the 4090.
+**Not verified:** pictures or quality, parity with upstream, a conditioned generation.
+
+## JOB B1e: the decode-fit fix at five sizes (2026-12-04)
+
+`duo-v1-2-causal` (release 1.2 causal), merge-at-load route, RTX 4090 (24 GB), Linux box, `MemoryMax 54G`, one block (17 frames) unless noted, `--steps 2`, seed 1, `--duo-window-frames 34`, run-folder inputs random draws, PR #1620. Reference: the pre-fix JOB B1d runs above (engine `cd1651d31`). Metrics: exit, decode mode from the plan line, denoise step, GPU memory peak, smallest free memory at a decode. **The pictures are not quality evidence; this is not parity.**
+
+| Head | Size | Result | Decode | Denoise step | GPU peak | Before the fix (B1d) |
+|---|---|---|---|---|---|---|
+| `e9cf48ce6` | 320x384 | completed | placed | 5,242 ms | 14,764 MiB | 5,210 ms, 15,812 MiB |
+| `e9cf48ce6` | 448x640 | completed | placed | 5,653 ms | 18,513 MiB | 5,507 ms, 20,510 MiB |
+| `e9cf48ce6` | 320x384, 34 frames | completed | placed | 4,694 / 9,233 / 4,618 ms | 14,737 MiB | |
+| `e9cf48ce6` | 640x832 | completed | placed | 6,239 ms | 22,834 MiB | failed with `OutOfVramException` |
+| `e9cf48ce6` | 640x1024 | exit 0 | the video decoder's placement ran out of memory (a 128 MB request, 65 MB free); fell back to uploading per call | | | not run |
+| `e9cf48ce6` | 1024x1280 | refused early: exit 1 after 9 s, `needs about 27.34 GB` | | | | not run |
+| `46304cd5e` | 640x832 | completed | placed; smallest free at a decode 1,577 MB | 6,216 ms | 22,953 MiB | failed |
+| `46304cd5e` | 640x1024 | completed | uploaded per operation, as planned; no placement warning, no out-of-memory | 6,863 ms | 18,620 MiB | not run |
+| `46304cd5e` | 640x1280 | completed | uploaded per operation, as planned | 7,413 ms | 20,537 MiB | not run |
+
+An earlier head of the same PR (`777cac217`, before the 1.5 GiB placement margin) placed 640x832 with 1,400 MB smallest free (GPU peak 23,105 MiB, placement 34,363 ms). At 640x1024 the placement ran out of memory twice (30.3 to 30.5 s per attempt), after which the run fell back and finished in 852 s wall. Those two runs set the margin.
+
+**What this shows:** on the 4090, 640x832, 640x1024 and 640x1280 now complete in one block, where 640x832 failed before. The smaller sizes peak 1.0 to 2.0 GiB lower at about the same step time. An oversize request is refused in seconds, before the load.
+
+**Not verified:** two blocks at 640x832 or 640x1024 (JOB J6 did not run), a conditioned generation, picture or audio quality, parity with upstream, and the default with auto-promotion on. The recipe turns auto-promotion off for its own run; the logs quoted here do not show the knob, so that is not shown on the GPU.
 
 ## Licence
 
@@ -211,6 +233,6 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 - The qkv order of the Comfy-Org H3 builds the engine runs (the `minimax-h3` catalog entry) is inferred from those runs working, not read from a file.
 - A real-weight LoRA merge against upstream's merged tensors (plan level L2) needs the 2.78 GB LoRA and backbone shards; not run.
 - Host memory: the AdaLN tables and the merged-on-disk route are built (2026-12-04) and checked on the tiny CPU model. On released weights both routes ran for the 1.0 causal release (JOB B1, 2026-12-04: about 54 GiB of host RSS against 2.93 GiB, merged output byte-identical to the load-time merge's, denoise 4.6 s against 11 to 27 s per call); for the distilled and 1.2 releases both routes ran as well (rerun above and JOB B1b below it). The merged route's denoise time depends on whether the 38 GB of merged shards are resident in the host page cache (JOB B1c, 2026-12-04: warm 11 to 15 s per step, cold about 140 s, about 42 GB re-read per step at about 290 MB/s; the host cache holds one release's weights at a time). Not isolated: whether the 40 GiB cap itself contributes. 9C, cold under 40G, re-read every step with the cgroup at 21.9 GiB, and the warm 54G run cannot separate cap from cache; a clean test needs the same cold state under 40G and 54G, not run.
-- Merge-at-load at larger sizes (JOB B1d, 2026-12-04): 320x384 and 448x640 completed on the 4090; 640x832 failed during the decode with `OutOfVramException` (a 71 MB allocation refused with 50 MB free), so sizes above 448x640 do not yet fit on the 4090. A fix is in progress; 640x1024 was not run.
+- Merge-at-load at larger sizes: after PR #1620 (JOB B1e, 2026-12-04), 640x832, 640x1024 and 640x1280 complete in one block on the 4090. Still open: two blocks at those sizes, and keeping the codecs resident across the denoise when they fit with 1.5 GB to spare (each placement of the video decoder costs 30 to 34 s on that box, once per decoding call).
 - Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`); since the 640x832 fix a Duo run turns auto-promotion off for its own flow, so `vram.noAutopromote=true` is no longer needed (read from the code, not yet run on released weights).
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
