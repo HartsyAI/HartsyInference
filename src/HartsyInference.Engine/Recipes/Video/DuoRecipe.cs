@@ -135,7 +135,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 throw new NotSupportedException(
                     "Duo needs the full MiniMax-H3 Ref2VA backbone with audio and unpruned adaLN; this checkpoint is a different build.");
             }
-            CheckPlannedRequest(context, config);
+            // The codecs are mapped, not uploaded, so they cost nothing here; the plan check below needs their size.
+            DuoCodecs codecs = loadCodecs(assets, loaders);
+            CheckPlannedRequest(context, config, codecs);
             if (assets.MergedGeometry is { } geometry && geometry != (config.NumAttentionHeads, config.AttentionHeadDim))
             {
                 throw new NotSupportedException(
@@ -192,7 +194,6 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 // Cached casts of a build this size grow without bound. The released DiT without its block adaln_proj is about 40 GB.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe");
             }
-            DuoCodecs codecs = loadCodecs(assets, loaders);
             long residentBytes = weightBytes + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, context.Backend);
             return new DuoRecipePipeline(context.Backend, transformer, config, codecs, residentBytes, loaders, distilled);
         }
@@ -204,9 +205,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
     }
 
-    /// <summary>Runs the request and history checks of a service-bound plan before the merge, so a request that cannot run does not cost
+    /// <summary>Runs the request and memory checks of a service-bound plan before the merge, so a request that cannot run does not cost
     /// one. <see cref="DuoRecipePipeline.Generate"/> repeats them, since the pipeline is cached.</summary>
-    private void CheckPlannedRequest(RecipeContext context, MiniMaxH3Config config)
+    private void CheckPlannedRequest(RecipeContext context, MiniMaxH3Config config, DuoCodecs codecs)
     {
         if (context.VideoPlan?.RequestBinding is null)
         {
@@ -215,7 +216,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         VideoPlan plan = VideoRequestExecutionBinding.RequirePlannedState(context.VideoPlan);
         VideoRequest planned = plan.EffectiveSettings.Apply(plan.RequestBinding!.Request);
         DuoRunInput input = DuoRunInput.Read(planned, plan.EffectiveSettings, config, distilled);
-        input.RequireHistoryFits(config, context.Backend.GetDeviceMemoryUsage());
+        input.RequireMemory(config, codecs, plan.EffectiveSettings.Width, plan.EffectiveSettings.Height, context.Backend);
     }
 
     /// <summary>The flow times of this release's sampler (<see cref="DuoRunInput.StageTimes"/>), which the AdaLN tables hold.</summary>
@@ -332,9 +333,19 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         // Upstream decodes each audio block on its own, so the stream takes no context and no lookahead.
         return new DuoCodecs(backend => DuoVideoStreamDecoder.ForH3(video, backend),
             backend => DuoAudioStreamDecoder.ForH3(audio, backend, spec, lookaheadSteps: 0, contextSteps: 0),
-            () => video.EnumerateWeights().Concat(audio.EnumerateWeights()))
+            video.EnumerateWeights, audio.EnumerateWeights)
         {
             ReferenceEncoder = encoder,
+            DecodeBytes = (width, height) => DecodeBytes(video, width, height),
         };
+    }
+
+    /// <summary>Device bytes the largest Duo decode of a <paramref name="width"/> x <paramref name="height"/> run holds beside the codec weights:
+    /// the video decoder's longest window and the published block's RGB crop. The audio decode runs on its own and is far smaller.</summary>
+    internal static long DecodeBytes(MiniMaxH3VideoVaeDecoder video, int width, int height)
+    {
+        int ratio = video.Config.VaeRatio;
+        return video.EstimateDecodeBytes(DuoVideoDecodePlan.MaxWindowLatents, height / ratio, width / ratio)
+            + ((long)video.Config.OutChannels * DuoCodecSpec.Get("duo_5_17").Frames * width * height * sizeof(float));
     }
 }

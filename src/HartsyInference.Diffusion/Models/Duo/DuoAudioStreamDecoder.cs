@@ -88,6 +88,9 @@ public sealed class DuoAudioStreamDecoder : IDisposable
             decoder.SamplesPerLatentFrame, spec.AudioLatents, lookaheadSteps, contextSteps);
     }
 
+    /// <summary>Whether the next <see cref="OnBlock"/> or <see cref="End"/> runs the decoder: only once a block is pending.</summary>
+    internal bool NextCallDecodes => _pending is not null;
+
     /// <summary>Latent steps per channel in one block; every block the stream receives has this many.</summary>
     public int BlockSteps => _blockSteps;
 
