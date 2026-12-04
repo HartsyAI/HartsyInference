@@ -39,6 +39,7 @@ public static class RefinerStage
             {
                 ModelArchitecture.Sdxl => "sdxl",
                 ModelArchitecture.SdxlRefiner => "sdxl-refiner",
+                ModelArchitecture.MingImage => "ming-image",
                 ModelArchitecture.StableDiffusion15 => "sd15",
                 ModelArchitecture.StableDiffusion3 => "sd3",
                 ModelArchitecture.Flux1 => "flux1",
