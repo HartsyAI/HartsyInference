@@ -1,0 +1,93 @@
+namespace HartsyInference.LLM.Transformer.Mhc;
+
+/// <summary>
+/// The Qwen4 gated residual on host F32 (<c>Qwen4MoeTextGatedResidual</c>, transformers c7dbc44). A residual stream of
+/// <c>n</c> groups of <c>d</c> values is read by one sublayer: the stream is group-normalized with <c>(1 + w)</c>, a low-rank
+/// per-element gate is formed, and the sublayer sees the mean over groups of gate times the normalized stream. Writing back
+/// adds the sublayer output to every group with a per-group weight <c>2 * sigmoid(inject(xn) / n)</c>.
+/// The shared op for every Qwen4 sublayer and the final mixer; a device port replaces the host loops, not the formulas.
+/// </summary>
+public static class GatedResidualHost
+{
+    /// <summary>Reads one stream row: returns the sublayer input <c>mixed [d]</c>, and, when <paramref name="inject"/> is given,
+    /// the write weights <c>[n]</c>.</summary>
+    /// <param name="x">The stream row, <c>n * d</c> values.</param>
+    /// <param name="hcNorm">RMSNorm weight, <c>n * d</c> values (applied as <c>1 + w</c>).</param>
+    /// <param name="down">Low-rank down projection, <c>[r, n * d]</c>.</param>
+    /// <param name="up">Low-rank up projection, <c>[n * d, r]</c>.</param>
+    /// <param name="injectWeight">Block-inject projection, <c>[n, n * d]</c>; empty for the final mixer (then pass an empty <paramref name="inject"/> too).</param>
+    /// <param name="scratch">Caller-owned scratch of <c>2 * n * d + r</c> values, so a per-token call allocates nothing.</param>
+    public static void Read(ReadOnlySpan<float> x, int n, int d, int r, float eps, ReadOnlySpan<float> hcNorm,
+        ReadOnlySpan<float> down, ReadOnlySpan<float> up, ReadOnlySpan<float> injectWeight, Span<float> mixed, Span<float> inject,
+        Span<float> scratch)
+    {
+        int D = n * d;
+        Check(x.Length == D, nameof(x), D);
+        Check(hcNorm.Length == D, nameof(hcNorm), D);
+        Check(down.Length == r * D, nameof(down), r * D);
+        Check(up.Length == D * r, nameof(up), D * r);
+        Check(mixed.Length == d, nameof(mixed), d);
+        if (!inject.IsEmpty)
+        {
+            Check(inject.Length == n, nameof(inject), n);
+            Check(injectWeight.Length == n * D, nameof(injectWeight), n * D);
+        }
+        Check(scratch.Length == 2 * D + r, nameof(scratch), 2 * D + r);
+        Span<float> xn = scratch.Slice(0, D), gate = scratch.Slice(D, D), lowRank = scratch.Slice(2 * D, r);
+        for (int g = 0; g < n; g++)
+        {
+            double ss = 0;
+            for (int c = 0; c < d; c++) ss += (double)x[g * d + c] * x[g * d + c];
+            float inv = (float)(1.0 / Math.Sqrt(ss / d + eps));
+            for (int c = 0; c < d; c++) xn[g * d + c] = x[g * d + c] * inv * (1f + hcNorm[g * d + c]);
+        }
+        for (int j = 0; j < r; j++)
+        {
+            float s = 0;
+            for (int k = 0; k < D; k++) s += down[j * D + k] * xn[k];
+            float z = s / n;
+            lowRank[j] = z / (1f + MathF.Exp(-z));
+        }
+        for (int j = 0; j < D; j++)
+        {
+            float s = 0;
+            for (int k = 0; k < r; k++) s += up[j * r + k] * lowRank[k];
+            gate[j] = 1f / (1f + MathF.Exp(-s));
+        }
+        for (int c = 0; c < d; c++)
+        {
+            float s = 0;
+            for (int g = 0; g < n; g++) s += gate[g * d + c] * xn[g * d + c];
+            mixed[c] = s / n;
+        }
+        if (inject.Length > 0)
+        {
+            for (int g = 0; g < n; g++)
+            {
+                float s = 0;
+                for (int k = 0; k < D; k++) s += injectWeight[g * D + k] * xn[k];
+                inject[g] = 2f / (1f + MathF.Exp(-(s / n)));
+            }
+        }
+    }
+
+    /// <summary>Scratch length <see cref="Read"/> needs for a stream of <paramref name="n"/> groups of <paramref name="d"/> values.</summary>
+    public static int ScratchLength(int n, int d, int r) => 2 * n * d + r;
+
+    /// <summary>The write side: <c>y[g, c] = x[g, c] + inject[g] * sub[c]</c> for every group g.</summary>
+    public static void Write(ReadOnlySpan<float> x, ReadOnlySpan<float> inject, ReadOnlySpan<float> sub, int n, int d, Span<float> y)
+    {
+        Check(x.Length == n * d, nameof(x), n * d);
+        Check(inject.Length == n, nameof(inject), n);
+        Check(sub.Length == d, nameof(sub), d);
+        Check(y.Length == n * d, nameof(y), n * d);
+        for (int g = 0; g < n; g++)
+            for (int c = 0; c < d; c++)
+                y[g * d + c] = x[g * d + c] + inject[g] * sub[c];
+    }
+
+    private static void Check(bool ok, string name, int expected)
+    {
+        if (!ok) throw new ArgumentException($"{name} must have {expected} values.", name);
+    }
+}
