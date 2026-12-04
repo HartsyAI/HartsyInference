@@ -66,6 +66,7 @@ public sealed class SenseNovaLoopGpuTests
             using Qwen35Model model = Qwen35Model.Load(path);
             cuda.PreloadWeights(model.EnumerateWeights());
             double rel = RelRms(want, model.ForwardHiddenStates(cuda, Ids));
+            System.Console.WriteLine($"RELRMS lane={(exactGemm ? "exact" : "default")} relRMS={rel:R} bound={tolerance:G1}");
             Assert.True(rel < tolerance, $"F32 GGUF on CUDA ({(exactGemm ? "exact" : "default")} GEMMs) vs CPU HF route: relRMS {rel}, bound {tolerance:G1}");
         }
         finally
@@ -98,6 +99,7 @@ public sealed class SenseNovaLoopGpuTests
             using Qwen35Model fromGguf = Qwen35Model.Load(path);
             cuda.PreloadWeights(fromGguf.EnumerateWeights());
             double rel = RelRms(want, fromGguf.ForwardHiddenStates(cuda, Ids));
+            System.Console.WriteLine($"RELRMS lane=q8-same-rows relRMS={rel:R} bound=1e-6");
             Assert.True(rel < 1e-6, $"Q8_0 GGUF vs HF route with the same rows, both on CUDA: relRMS {rel}");
         }
         finally
@@ -124,6 +126,7 @@ public sealed class SenseNovaLoopGpuTests
             float[] got = model.ForwardHiddenStates(cuda, Ids);
             Assert.All(got, v => Assert.True(float.IsFinite(v)));
             // Not a tight gate: Q8_0 rounding on the device is amplified by this tiny random model (0.08 to 0.17 measured against F32 with qkv alone).
+            System.Console.WriteLine($"RELRMS lane=q8-ssm-out relRMS={RelRms(want, got):R} bound=0.5");
             Assert.True(RelRms(want, got) < 0.5);
         }
         finally
