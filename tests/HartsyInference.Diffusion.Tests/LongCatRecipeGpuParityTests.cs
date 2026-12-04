@@ -158,8 +158,14 @@ public sealed class LongCatRecipeGpuParityTests
     [VulkanDeviceFact]
     public void Vulkan_AvatarChain16_MatchesCpu() => AvatarParity(() => GpuDevices.OpenVulkan(), onePointSix: true);
 
+    /// <summary>These lanes hold the device to the CPU's F32 arithmetic, so the device side keeps the exact F32 self-attention
+    /// (<c>numerics.longcatAttentionF16</c> is on by default on CUDA and would narrow it).</summary>
+    private static IDisposable ExactAttention() =>
+        KnobProfile.Create("longcat-exact-attention").With(EngineKnobs.LongcatAttentionF16, false).Push();
+
     private static void BaseParity(Func<IBackend> device, bool int8)
     {
+        using IDisposable exact = ExactAttention();
         VideoGenerationResult cpu = LongCatRecipeEndToEndTests.RunBaseClip(int8, () => new CpuBackend());
         VideoGenerationResult gpu = LongCatRecipeEndToEndTests.RunBaseClip(int8, device);
 
@@ -179,6 +185,7 @@ public sealed class LongCatRecipeGpuParityTests
     {
         // The lane is set by the device side: INT8 weights on the device are the INT8 lane (smoke bound), dense weights the dense lane (parity bound).
         double tolerance = bound ?? ((int8 ?? onePointSix) ? Int8SmokeTolerance : RelativeTolerance);
+        using IDisposable exact = ExactAttention();
         List<string> failures = [];
         List<(int Frames, float[] Values)> cpu = LongCatAvatarRecipeEndToEndTests.Run(onePointSix, audioSeed: 1, int8: int8, dense: cpuDense).Vae.Decoded;
         List<(int Frames, float[] Values)> gpu = LongCatAvatarRecipeEndToEndTests.Run(onePointSix, audioSeed: 1, device, int8).Vae.Decoded;
