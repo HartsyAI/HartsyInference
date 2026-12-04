@@ -5,7 +5,7 @@ namespace HartsyInference.LLM.Qwen4;
 /// <summary>
 /// Qwen4-35B-A3B text trunk, CPU reference (phase 1). Float arrays, F32 arithmetic, no backend: it follows
 /// <c>modeling_qwen4_moe.py</c> at transformers c7dbc44 line by line so that the engine's Qwen4 path has a fixed
-/// target to match. Scope: the 4-stream gated residual, Gated DeltaNet and dense causal attention layers, the MoE
+/// target to match. Scope: the 4-stream gated residual, Gated DeltaNet and causal attention layers with the sparse indexer, the MoE
 /// with its shared expert, and the final mixer. The per-layer n-gram embedding (PLE) is built
 /// (<see cref="Qwen4PleLayer"/>). Not in scope here (refused or skipped by name): the sparse attention indexer (its budget must cover the
 /// sequence) and the MTP layer (skipped).
@@ -107,8 +107,6 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     private float[] Run(int[] ids, List<float[]>? streams)
     {
         int T = ids.Length;
-        if (T > _cfg.IndexerBudget)
-            throw new NotSupportedException($"The sparse indexer is not built: {T} tokens exceed indexer_budget {_cfg.IndexerBudget}.");
         float[] x = new float[T * _D];
         float[] embed = _w[Prefix + "embed_tokens.weight"];
         for (int t = 0; t < T; t++)
@@ -328,7 +326,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     }
 
     /// <summary>Dense causal attention with the query gate and partial M-RoPE (text positions), <c>Qwen4MoeTextAttention.forward</c>.
-    /// The sparse indexer is not run: with <c>indexer_budget</c> at least the sequence length every causal token is selected.</summary>
+    /// The sparse indexer selects which keys each query sees (<see cref="IndexerVisibility"/>).</summary>
     private float[] Attention(float[] h, int T, int layer)
     {
         string sa = Prefix + $"layers.{layer}.self_attn.";
@@ -374,6 +372,9 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
             }
         }
 
+        // Sparse selection: a query attends only to the keys its indexer selects (plus its causal tail).
+        bool[,] visible = IndexerVisibility(h, T, layer);
+
         float[] ctx = new float[T * Hq * hd];
         int group = Hq / Hkv;
         float scale = 1f / MathF.Sqrt(hd);
@@ -385,6 +386,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
                 float max = float.NegativeInfinity;
                 for (int j = 0; j <= t; j++)
                 {
+                    if (!visible[t, j]) { scores[j] = float.NegativeInfinity; continue; }
                     float s = 0;
                     for (int c = 0; c < hd; c++) s += q[(t * Hq + hh) * hd + c] * k[(j * Hkv + kvh) * hd + c];
                     scores[j] = s * scale;
@@ -395,7 +397,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
                 for (int c = 0; c < hd; c++)
                 {
                     float acc = 0;
-                    for (int j = 0; j <= t; j++) acc += scores[j] / sum * v[(j * Hkv + kvh) * hd + c];
+                    for (int j = 0; j <= t; j++) if (visible[t, j]) acc += scores[j] / sum * v[(j * Hkv + kvh) * hd + c];
                     // Output gate: attn * sigmoid(gate).
                     float gv = gate[(t * Hq + hh) * hd + c];
                     ctx[(t * Hq + hh) * hd + c] = acc / (1f + MathF.Exp(-gv));
@@ -515,8 +517,6 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     private static bool IsUsed(string key, Qwen4Config cfg)
     {
         if (!key.StartsWith(Prefix, StringComparison.Ordinal) && !key.StartsWith("lm_head", StringComparison.Ordinal)) return false;
-        if (key.Contains(".indexer.", StringComparison.Ordinal)) return false;
-        if (key.Contains(".self_attn.indexer.", StringComparison.Ordinal)) return false;
         return true;
     }
 
@@ -546,6 +546,8 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
             {
                 foreach (string k in new[] { "q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight" })
                     yield return p + "self_attn." + k;
+                foreach (string k in new[] { "index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight" })
+                    yield return p + "self_attn.indexer." + k;
             }
             if (Array.IndexOf(cfg.PleLayers, i) >= 0)
             {

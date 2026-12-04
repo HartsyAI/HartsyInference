@@ -17,6 +17,7 @@ public sealed class Qwen4ReferenceParityTests
     [Theory]
     [InlineData("tiny")]
     [InlineData("tiny_ple")]
+    [InlineData("tiny_sparse")]
     public void Logits_MatchTransformers(string fixture)
     {
         string dir = Path.Combine(Root, fixture);
@@ -29,6 +30,7 @@ public sealed class Qwen4ReferenceParityTests
     [Theory]
     [InlineData("tiny")]
     [InlineData("tiny_ple")]
+    [InlineData("tiny_sparse")]
     public void ResidualStreams_MatchTransformers_EveryLayer(string fixture)
     {
         string dir = Path.Combine(Root, fixture);
@@ -101,6 +103,16 @@ public sealed class Qwen4ReferenceParityTests
         float[] corrupted = (float[])want.Clone();
         corrupted[corrupted.Length / 2] += 0.05f;
         Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("corrupted", corrupted, a)));
+    }
+
+    /// <summary>Selection control: with the budget restored to dense (every key), the logits must leave the sparse reference's
+    /// tolerance. A parity check that ignored the indexer would pass on the dense fixture and fail here.</summary>
+    [Fact]
+    public void NegativeControl_IndexerSelectionIsExercised()
+    {
+        string dir = Path.Combine(Root, "tiny_sparse");
+        using Qwen4ReferenceModel dense = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"), c => c with { IndexerBudget = 4096 });
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("dense attention", ReadExpected(dir, "logits"), dense.Logits(ReadIds(dir)))));
     }
 
     /// <summary>Formula control: flipping the Gated DeltaNet output gate from sigmoid to SiLU must move the logits past the tolerance.</summary>
