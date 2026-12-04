@@ -12,13 +12,13 @@ internal sealed class Qwen4PleLayer
     private readonly float _eps;
     private readonly long[] _mult, _headSize, _headOffset;
     private readonly float[] _keyProj, _valueProj, _normKey, _normQuery, _normConv, _conv;
-    private readonly SafeTensorFile[] _shardFile;
+    private readonly IRowTable[] _shardFile;
     private readonly string[] _shardKey;
     private readonly long[] _shardStart;
     private readonly int[] _shardRows;
 
     private Qwen4PleLayer(Qwen4Config cfg, Dictionary<string, float[]> w, long[] mult, long[] headSize, long[] headOffset,
-        SafeTensorFile[] shardFile, string[] shardKey, long[] shardStart, int[] shardRows, int width, string prefix)
+        IRowTable[] shardFile, string[] shardKey, long[] shardStart, int[] shardRows, int width, string prefix)
     {
         _d = cfg.HiddenSize;
         _n = cfg.HcCount;
@@ -49,7 +49,7 @@ internal sealed class Qwen4PleLayer
 
     /// <summary>Reads one PLE block's buffers, norms, projections and table layout. The table rows stay in their shard files.</summary>
     /// <param name="fileOf">The open file that holds each tensor key.</param>
-    public static Qwen4PleLayer Create(Qwen4Config cfg, int layer, Dictionary<string, float[]> w, Dictionary<string, SafeTensorFile> fileOf)
+    public static Qwen4PleLayer Create(Qwen4Config cfg, int layer, Dictionary<string, float[]> w, Dictionary<string, IRowTable> fileOf)
     {
         string prefix = $"model.language_model.layers.{layer}.ple.";
         string ek = prefix + "ple_embedding.";
@@ -73,7 +73,7 @@ internal sealed class Qwen4PleLayer
             if (!fileOf.ContainsKey(whole)) throw new InvalidDataException($"Layer {layer} has no n-gram embedding table.");
             keys.Add(whole);
         }
-        SafeTensorFile[] files = new SafeTensorFile[keys.Count];
+        IRowTable[] files = new IRowTable[keys.Count];
         long[] starts = new long[keys.Count];
         int[] rows = new int[keys.Count];
         int width = -1;

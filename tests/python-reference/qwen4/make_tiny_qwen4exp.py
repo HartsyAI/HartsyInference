@@ -28,8 +28,12 @@ def load_hf():
                     continue
                 s, e = meta["data_offsets"]
                 fh.seek(base + s)
-                raw = np.frombuffer(fh.read(e - s), dtype=np.uint16).astype(np.uint32) << 16
-                tensors[name] = raw.view(np.float32).reshape(meta["shape"]).copy()
+                blob = fh.read(e - s)
+                if meta["dtype"] == "I64":
+                    tensors[name] = np.frombuffer(blob, dtype=np.int64).reshape(meta["shape"]).copy()
+                else:
+                    raw = np.frombuffer(blob, dtype=np.uint16).astype(np.uint32) << 16
+                    tensors[name] = raw.view(np.float32).reshape(meta["shape"]).copy()
     return tensors
 
 
@@ -109,6 +113,31 @@ for i in range(L):
         w[b + "indexer.q_norm.weight"] = hf[sa + "indexer.q_layernorm.weight"] + 1
         w[b + "indexer.k_norm.weight"] = hf[sa + "indexer.k_layernorm.weight"] + 1
 
+ple_meta = {}
+ple_layer_ids = t.get("ple_layer_ids") or []
+if ple_layer_ids:
+    # The converter concatenates the PLE shards into one per_layer_token_embd tensor and writes the buffers as metadata.
+    L = ple_layer_ids[0] - 1
+    p = f"{P}layers.{L}.ple."
+    ek = p + "ple_embedding."
+    shards, k = [], 0
+    while f"{ek}ngram_embedding.shard_{k}.weight" in hf:
+        shards.append(hf[f"{ek}ngram_embedding.shard_{k}.weight"])
+        k += 1
+    w["per_layer_token_embd.weight"] = np.concatenate(shards, axis=0).astype(np.float32)
+    b = f"blk.{L}."
+    w[b + "ple_key.weight"] = hf[p + "key_proj.weight"]
+    w[b + "ple_value.weight"] = hf[p + "value_proj.weight"]
+    w[b + "ple_conv1d.weight"] = hf[p + "conv1d.weight"].reshape(hf[p + "conv1d.weight"].shape[0], -1)
+    for n in ("norm_key", "norm_query", "norm_conv"):
+        w[b + "ple_" + n + ".weight"] = hf[p + n + ".weight"] + 1
+    ple_meta = {
+        "qwen4exp.ple.layers": [L],
+        "qwen4exp.ple.layer_multipliers": [int(x) for x in hf[ek + "layer_multipliers"]],
+        "qwen4exp.ple.head_offsets": [int(x) for x in hf[ek + "ngram_heads_offsets"]],
+        "qwen4exp.ple.head_vocab_sizes": [int(x) for x in hf[ek + "ngram_heads_vocab_sizes"]],
+    }
+
 meta = gguf.GGUFWriter(out, "qwen4exp")
 meta.add_block_count(L)
 meta.add_context_length(t["max_position_embeddings"])
@@ -137,6 +166,9 @@ meta.add_indexer_head_count(t["indexer_n_heads"])
 meta.add_indexer_key_length(t["indexer_head_dim"])
 meta.add_indexer_top_k(t["indexer_budget"])
 meta.add_ple_eos_token_id(t["eos_token_id"])
+for key, value in ple_meta.items():
+    # Typed as INT64 explicitly: the multipliers exceed the int32 range that add_array infers.
+    meta.add_key_value(key, value, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT64)
 for name, arr in w.items():
     meta.add_tensor(name, np.ascontiguousarray(arr.astype(np.float32)))
 meta.write_header_to_file()

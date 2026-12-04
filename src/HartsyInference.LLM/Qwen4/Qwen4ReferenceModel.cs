@@ -57,7 +57,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         try
         {
             // Files stay open: the n-gram table is read by row on demand, so its shards must outlive Load.
-            Dictionary<string, SafeTensorFile> fileOf = new(StringComparer.Ordinal);
+            Dictionary<string, IRowTable> fileOf = new(StringComparer.Ordinal);
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
             {
@@ -82,7 +82,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
 
     /// <summary>Checks the HF-named F32 tensors a Qwen4 trunk reads, fuses the experts and builds the PLE layers. Shared by the safetensors
     /// reader and the GGUF reader (<see cref="Qwen4GgufWeights"/>), so both feed the trunk through one path.</summary>
-    internal static Qwen4Weights Finish(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, SafeTensorFile> fileOf, List<IDisposable> owned)
+    internal static Qwen4Weights Finish(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, IRowTable> fileOf, List<IDisposable> owned)
     {
         foreach (string key in RequiredKeys(cfg))
         {

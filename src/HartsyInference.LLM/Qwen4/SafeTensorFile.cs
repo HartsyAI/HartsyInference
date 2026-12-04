@@ -5,7 +5,7 @@ namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>Reads tensors out of one safetensors file by positional reads (no whole-file load, no mapping), converting
 /// BF16 and F32 to F32. Used by the phase 1 reference; the engine's loaders stay the production route.</summary>
-public sealed class SafeTensorFile : IDisposable
+public sealed class SafeTensorFile : IDisposable, IRowTable
 {
     private readonly FileStream _stream;
     private readonly long _dataStart;

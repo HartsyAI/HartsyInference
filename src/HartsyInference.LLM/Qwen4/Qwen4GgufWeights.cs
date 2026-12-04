@@ -21,7 +21,8 @@ internal static class Qwen4GgufWeights
         try
         {
             Convert(t, cfg, w);
-            return Qwen4ReferenceModel.Finish(cfg, w, new Dictionary<string, SafeTensorFile>(StringComparer.Ordinal), owned);
+            Ple(t, cfg, w);
+            return Qwen4ReferenceModel.Finish(cfg, w, PleRows(handle.Metadata, t, cfg), owned);
         }
         catch
         {
@@ -95,6 +96,68 @@ internal static class Qwen4GgufWeights
                 w[sa + "indexer.q_layernorm.weight"] = MinusOne(F(t, b + "indexer.q_norm.weight"));
                 w[sa + "indexer.k_layernorm.weight"] = MinusOne(F(t, b + "indexer.k_norm.weight"));
             }
+        }
+    }
+
+    /// <summary>The PLE layer's projections and convolution, and its <c>1+w</c> norms back to <c>w</c>. The converter writes the layer's tensors as
+    /// <c>ple_*</c> on its block.</summary>
+    private static void Ple(Dictionary<string, Tensor> t, Qwen4Config cfg, Dictionary<string, float[]> w)
+    {
+        foreach (int layer in cfg.PleLayers)
+        {
+            string p = Prefix + $"layers.{layer}.ple.", b = $"blk.{layer}.";
+            w[p + "key_proj.weight"] = F(t, b + "ple_key.weight");
+            w[p + "value_proj.weight"] = F(t, b + "ple_value.weight");
+            w[p + "conv1d.weight"] = F(t, b + "ple_conv1d.weight");
+            w[p + "norm_key.weight"] = MinusOne(F(t, b + "ple_norm_key.weight"));
+            w[p + "norm_query.weight"] = MinusOne(F(t, b + "ple_norm_query.weight"));
+            w[p + "norm_conv.weight"] = MinusOne(F(t, b + "ple_norm_conv.weight"));
+        }
+    }
+
+    /// <summary>The n-gram table and its integer buffers, keyed as the PLE layer reads them. The GGUF stores one table, so one PLE layer is read.</summary>
+    private static Dictionary<string, IRowTable> PleRows(GgufMetadata m, Dictionary<string, Tensor> t, Qwen4Config cfg)
+    {
+        Dictionary<string, IRowTable> rows = new(StringComparer.Ordinal);
+        if (cfg.PleLayers.Count() == 0) return rows;
+        if (cfg.PleLayers.Count() != 1) throw new NotSupportedException("The qwen4exp GGUF stores one n-gram table; several PLE layers are not read yet.");
+        string ek = Prefix + $"layers.{cfg.PleLayers.First()}.ple.ple_embedding.";
+        Dictionary<string, long[]> i64 = new(StringComparer.Ordinal)
+        {
+            [ek + "layer_multipliers"] = I64(m, "qwen4exp.ple.layer_multipliers"),
+            [ek + "ngram_heads_offsets"] = I64(m, "qwen4exp.ple.head_offsets"),
+            [ek + "ngram_heads_vocab_sizes"] = I64(m, "qwen4exp.ple.head_vocab_sizes"),
+        };
+        if (!t.TryGetValue("per_layer_token_embd.weight", out Tensor? table))
+            throw new InvalidDataException("The qwen4exp GGUF has no per_layer_token_embd.weight.");
+        if (table.DType != DType.F32)
+            throw new NotSupportedException($"The n-gram table is {table.DType}; the GGUF reader takes F32 for now (IQ4_NL rows need the codec).");
+        // The table is copied out now: its tensor views the mapped file, which the caller releases when Load returns.
+        GgufRowTable source = new(table.AsReadOnlySpan<float>().ToArray(), (int)table.Shape[0], (int)table.Shape[1], i64);
+        foreach (string key in i64.Keys) rows[key] = source;
+        rows[ek + "ngram_embedding.shard_0.weight"] = source;
+        return rows;
+    }
+
+    private static long[] I64(GgufMetadata m, string key)
+    {
+        if (!m.TryGetValue(key, out object? value) || value is null) throw new InvalidDataException($"The qwen4exp GGUF has no '{key}'.");
+        if (value is System.Collections.IEnumerable items and not string)
+            return items.Cast<object>().Select(System.Convert.ToInt64).ToArray();
+        throw new InvalidDataException($"'{key}' is not an integer array.");
+    }
+
+    /// <summary>One GGUF table seen through the PLE layer's reads: its F32 rows, and the integer buffers from the metadata.</summary>
+    private sealed class GgufRowTable(float[] data, int rowCount, int rowWidth, Dictionary<string, long[]> i64) : IRowTable
+    {
+        public int[] ShapeOf(string key) => [rowCount, rowWidth];
+
+        public long[] ReadI64(string key) => i64[key];
+
+        public float[] ReadRowsF32(string key, long firstRow, int count, out int width)
+        {
+            width = rowWidth;
+            return data.AsSpan((int)(firstRow * rowWidth), count * rowWidth).ToArray();
         }
     }
 

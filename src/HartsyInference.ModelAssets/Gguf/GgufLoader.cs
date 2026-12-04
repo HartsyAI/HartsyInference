@@ -250,6 +250,28 @@ public sealed class GgufLoader : IDisposable
                     return (ints, offset);
                 }
 
+                // 64-bit integer arrays (qwen4exp's PLE hash multipliers and offsets exceed int32). Collect as long[] / ulong[].
+                if (elemType == 10)
+                {
+                    ulong[] ulongs = new ulong[count];
+                    for (ulong i = 0; i < count; i++)
+                    {
+                        ulongs[i] = *(ulong*)(ptr + offset);
+                        offset += 8;
+                    }
+                    return (ulongs, offset);
+                }
+                if (elemType == 11)
+                {
+                    long[] longs = new long[count];
+                    for (ulong i = 0; i < count; i++)
+                    {
+                        longs[i] = *(long*)(ptr + offset);
+                        offset += 8;
+                    }
+                    return (longs, offset);
+                }
+
                 // Float32 arrays — needed for SentencePiece tokenizer.ggml.scores. Collect as float[].
                 if (elemType == 6)
                 {
