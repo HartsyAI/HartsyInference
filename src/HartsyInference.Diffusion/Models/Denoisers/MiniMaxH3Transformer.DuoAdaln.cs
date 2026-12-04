@@ -85,7 +85,14 @@ public sealed unsafe partial class MiniMaxH3Transformer
         for (int i = 0; i < times.Length; i++)
         {
             int bits = BitConverter.SingleToInt32Bits(times[i]);
-            rows[i] = Array.FindIndex(_duoAdalnTimes, t => BitConverter.SingleToInt32Bits(t) == bits);
+            rows[i] = -1;
+            for (int j = 0; j < _duoAdalnTimes.Length && rows[i] < 0; j++)
+            {
+                if (BitConverter.SingleToInt32Bits(_duoAdalnTimes[j]) == bits)
+                {
+                    rows[i] = j;
+                }
+            }
             if (rows[i] < 0)
             {
                 throw new NotSupportedException(string.Create(CultureInfo.InvariantCulture,
