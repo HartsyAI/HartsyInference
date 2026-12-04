@@ -4,57 +4,93 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
 
-/// <summary>The phase 1 Qwen4 CPU reference must match transformers (c7dbc44, F32) on a tiny randomized checkpoint: every
-/// residual stream and the logits. Fixture: <c>tests/python-reference/qwen4/dump_tiny.py</c>, run in the Docker reference image.</summary>
+/// <summary>The Qwen4 CPU reference must match transformers (c7dbc44, F32) on tiny randomized checkpoints: every residual
+/// stream and the logits, with and without the per-layer n-gram embedding. Fixtures come from
+/// <c>tests/python-reference/qwen4/dump_tiny.py</c>, run in the Docker reference image.</summary>
 public sealed class Qwen4ReferenceParityTests
 {
-    private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny");
+    private static readonly string Root = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4");
 
     // Stated before the run: F32 on both sides; a full-model tolerance of 1e-3 absolute on logits and streams.
     private const float Tolerance = 1e-3f;
 
-    [Fact]
-    public void Logits_MatchTransformers()
+    [Theory]
+    [InlineData("tiny")]
+    [InlineData("tiny_ple")]
+    public void Logits_MatchTransformers(string fixture)
     {
-        (int[] ids, Qwen4ReferenceModel model, float[] wantLogits, int vocab) = Load();
-        float[] got = model.Logits(ids);
-        Assert.Equal(ids.Length * vocab, got.Length);
-        AssertClose("logits", wantLogits, got);
+        string dir = Path.Combine(Root, fixture);
+        int[] ids = ReadIds(dir);
+        using Qwen4ReferenceModel model = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"));
+        float[] want = ReadExpected(dir, "logits");
+        AssertClose("logits", want, model.Logits(ids));
     }
 
-    [Fact]
-    public void ResidualStreams_MatchTransformers_EveryLayer()
+    [Theory]
+    [InlineData("tiny")]
+    [InlineData("tiny_ple")]
+    public void ResidualStreams_MatchTransformers_EveryLayer(string fixture)
     {
-        (int[] ids, Qwen4ReferenceModel model, _, _) = Load();
-        int layers = ReadMeta().GetProperty("num_layers").GetInt32();
+        string dir = Path.Combine(Root, fixture);
+        int[] ids = ReadIds(dir);
+        int layers = ReadMeta(dir).GetProperty("num_layers").GetInt32();
+        using Qwen4ReferenceModel model = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"));
         float[][] streams = model.Streams(ids);
         Assert.Equal(layers, streams.Length);
-        using SafeTensorFile expected = SafeTensorFile.Open(Path.Combine(Dir, "expected.safetensors"));
         for (int i = 0; i < layers; i++)
         {
-            float[] want = expected.ReadF32($"layer_{i}", out _);
-            AssertClose($"layer_{i}", want, streams[i]);
+            AssertClose($"layer_{i}", ReadExpected(dir, $"layer_{i}"), streams[i]);
         }
     }
 
-    /// <summary>Formula control: flipping the Gated DeltaNet output gate from sigmoid to SiLU must move the logits past the
-    /// tolerance. A parity check that does not see this formula would pass here, so this shows the gate is exercised.</summary>
+    /// <summary>The stored hash buffers equal the reference's own formula (splitmix64 multipliers and the prime head sizes),
+    /// so the table the model reads is the one the checkpoint was built with.</summary>
     [Fact]
-    public void NegativeControl_OutputGateFormulaIsExercised()
+    public void NgramBuffers_MatchReferenceFormula()
     {
-        (int[] ids, _, float[] wantLogits, _) = Load();
-        Qwen4ReferenceModel flipped = Qwen4ReferenceModel.Load(Path.Combine(Dir, "model"), c => c with { OutputGateSilu = true });
-        float[] got = flipped.Logits(ids);
-        Exception? failure = Record.Exception(() => AssertClose("flipped gate", wantLogits, got));
-        Assert.NotNull(failure);
+        string dir = Path.Combine(Root, "tiny_ple");
+        string modelDir = Path.Combine(dir, "model");
+        using Qwen4ReferenceModel model = Qwen4ReferenceModel.Load(modelDir);
+        using SafeTensorFile shard = FindPleShard(modelDir);
+        string ek = "model.language_model.layers.1.ple.ple_embedding.";
+        long[] mult = shard.ReadI64(ek + "layer_multipliers");
+        long[] sizes = shard.ReadI64(ek + "ngram_heads_vocab_sizes");
+        long[] offsets = shard.ReadI64(ek + "ngram_heads_offsets");
+        JsonElement cfg = ReadConfigText(modelDir);
+
+        ulong unigram = (ulong)cfg.GetProperty("vocab_size").GetInt64();
+        int ngram = cfg.GetProperty("ngram_size").GetInt32();
+        int perNgram = cfg.GetProperty("heads_per_ngram").GetInt32();
+        long baseVocab = cfg.GetProperty("ngram_vocab_size_base").GetInt64();
+        long seed = 1234;
+
+        long[] wantMult = ReferenceMultipliers(unigram, ngram, ple: 0, seed);
+        Assert.Equal(wantMult, mult);
+
+        int heads = (ngram - 1) * perNgram;
+        long[] wantSizes = new long[heads];
+        long[] wantOffsets = new long[heads];
+        long running = 0;
+        for (int h = 0; h < heads; h++)
+        {
+            wantSizes[h] = NthPrimeAfter(baseVocab - 1, 0 * heads + h + 1);
+            wantOffsets[h] = running;
+            running += wantSizes[h];
+        }
+        Assert.Equal(wantSizes, sizes);
+        Assert.Equal(wantOffsets, offsets);
     }
 
-    /// <summary>Negative control: the comparison must have power. A different prompt must move the logits far more than the
-    /// tolerance, and the metric must flag a corrupted reference.</summary>
+    /// <summary>Negative control: a different prompt must move the logits far beyond the tolerance, and a corrupted reference
+    /// must be flagged by the comparison.</summary>
     [Fact]
-    public void NegativeControl_ComparisonDetectsDifferentInput()
+    public void NegativeControl_ComparisonHasPower()
     {
-        (int[] ids, Qwen4ReferenceModel model, float[] wantLogits, _) = Load();
+        string dir = Path.Combine(Root, "tiny");
+        int[] ids = ReadIds(dir);
+        using Qwen4ReferenceModel model = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"));
+        float[] want = ReadExpected(dir, "logits");
+
         int[] other = (int[])ids.Clone();
         other[^1] = (other[^1] + 17) % 250;
         float[] a = model.Logits(ids), b = model.Logits(other);
@@ -62,28 +98,108 @@ public sealed class Qwen4ReferenceParityTests
         for (int i = 0; i < a.Length; i++) moved = MathF.Max(moved, MathF.Abs(a[i] - b[i]));
         Assert.True(moved > 10 * Tolerance, $"a changed prompt moved the logits only {moved}; the tolerance cannot detect real differences");
 
-        float[] corrupted = (float[])wantLogits.Clone();
+        float[] corrupted = (float[])want.Clone();
         corrupted[corrupted.Length / 2] += 0.05f;
-        float[] got = model.Logits(ids);
-        Exception? failure = Record.Exception(() => AssertClose("corrupted", corrupted, got));
-        Assert.IsType<Xunit.Sdk.TrueException>(failure);
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("corrupted", corrupted, a)));
     }
 
-    private static JsonElement ReadMeta()
+    /// <summary>Formula control: flipping the Gated DeltaNet output gate from sigmoid to SiLU must move the logits past the tolerance.</summary>
+    [Fact]
+    public void NegativeControl_OutputGateFormulaIsExercised()
     {
-        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(Dir, "meta.json")));
+        string dir = Path.Combine(Root, "tiny");
+        using Qwen4ReferenceModel flipped = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"), c => c with { OutputGateSilu = true });
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("flipped gate", ReadExpected(dir, "logits"), flipped.Logits(ReadIds(dir)))));
+    }
+
+    /// <summary>Formula control: removing the n-gram embedding from the reference must move the logits past the tolerance, so the
+    /// PLE block is exercised by the PLE fixture.</summary>
+    [Fact]
+    public void NegativeControl_PleBlockIsExercised()
+    {
+        string dir = Path.Combine(Root, "tiny_ple");
+        using Qwen4ReferenceModel withoutPle = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"), c => c with { PleLayers = [] });
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("without PLE", ReadExpected(dir, "logits"), withoutPle.Logits(ReadIds(dir)))));
+    }
+
+    // --- helpers -----------------------------------------------------------------------------------------------------
+
+    private static int[] ReadIds(string dir) =>
+        ReadMeta(dir).GetProperty("input_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+
+    private static JsonElement ReadMeta(string dir)
+    {
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "meta.json")));
         return doc.RootElement.Clone();
     }
 
-    private static (int[] ids, Qwen4ReferenceModel model, float[] logits, int vocab) Load()
+    private static JsonElement ReadConfigText(string modelDir)
     {
-        using JsonDocument meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(Dir, "meta.json")));
-        int[] ids = meta.RootElement.GetProperty("input_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
-        int vocab = meta.RootElement.GetProperty("vocab_size").GetInt32();
-        Qwen4ReferenceModel model = Qwen4ReferenceModel.Load(Path.Combine(Dir, "model"));
-        using SafeTensorFile expected = SafeTensorFile.Open(Path.Combine(Dir, "expected.safetensors"));
-        float[] logits = expected.ReadF32("logits", out _);
-        return (ids, model, logits, vocab);
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(modelDir, "config.json")));
+        return doc.RootElement.GetProperty("text_config").Clone();
+    }
+
+    private static float[] ReadExpected(string dir, string name)
+    {
+        using SafeTensorFile expected = SafeTensorFile.Open(Path.Combine(dir, "expected.safetensors"));
+        return expected.ReadF32(name, out _);
+    }
+
+    private static SafeTensorFile FindPleShard(string modelDir)
+    {
+        string index = File.ReadAllText(Path.Combine(modelDir, "model.safetensors.index.json"));
+        using JsonDocument doc = JsonDocument.Parse(index);
+        string key = "model.language_model.layers.1.ple.ple_embedding.layer_multipliers";
+        string file = doc.RootElement.GetProperty("weight_map").GetProperty(key).GetString()!;
+        return SafeTensorFile.Open(Path.Combine(modelDir, file));
+    }
+
+    private const ulong Gamma = 0x9E3779B97F4A7C15UL, M1 = 0xBF58476D1CE4E5B9UL, M2 = 0x94D049BB133111EBUL;
+
+    private static ulong Splitmix64(ulong value)
+    {
+        unchecked
+        {
+            value += Gamma;
+            value = (value ^ (value >> 30)) * M1;
+            value = (value ^ (value >> 27)) * M2;
+            return value ^ (value >> 31);
+        }
+    }
+
+    /// <summary>Multipliers as <c>_build_layer_multipliers</c> computes them (PRIME_1 = 10007).</summary>
+    private static long[] ReferenceMultipliers(ulong unigramVocab, int ngramSize, int ple, long seed)
+    {
+        ulong maxLong = (ulong)long.MaxValue / unigramVocab;
+        ulong halfBound = Math.Max(1UL, maxLong / 2);
+        ulong baseSeed = unchecked((ulong)seed + 10007UL * (ulong)ple);
+        long[] result = new long[ngramSize];
+        for (int i = 0; i < ngramSize; i++)
+        {
+            ulong value = unchecked(baseSeed + Gamma * (ulong)(i + 1));
+            result[i] = (long)(2 * (Splitmix64(value) % halfBound) + 1);
+        }
+        return result;
+    }
+
+    private static long NthPrimeAfter(long start, int count)
+    {
+        long p = start;
+        for (int i = 0; i < count; i++)
+        {
+            p++;
+            while (!IsPrime(p)) p++;
+        }
+        return p;
+    }
+
+    private static bool IsPrime(long v)
+    {
+        if (v < 2) return false;
+        if (v % 2 == 0) return v == 2;
+        for (long d = 3; d * d <= v; d += 2)
+            if (v % d == 0) return false;
+        return true;
     }
 
     private static void AssertClose(string what, float[] want, float[] got)

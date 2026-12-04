@@ -84,5 +84,52 @@ public sealed class SafeTensorFile : IDisposable
         }
     }
 
+    /// <summary>Reads <paramref name="rowCount"/> rows of a 2-D F32 or BF16 tensor starting at <paramref name="firstRow"/>, as F32 with
+    /// the row width of the tensor. Positional reads only, so a table far larger than RAM can be gathered row by row.</summary>
+    public float[] ReadRowsF32(string key, long firstRow, int rowCount, out int width)
+    {
+        if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+        if (e.Shape.Length != 2) throw new InvalidDataException($"Tensor '{key}' is not 2-D.");
+        width = e.Shape[1];
+        int elem = e.Dtype switch { "F32" => 4, "BF16" => 2, _ => throw new InvalidDataException($"Tensor '{key}' has dtype {e.Dtype}; rows are read as F32 or BF16.") };
+        long rowBytes = (long)width * elem;
+        if (firstRow < 0 || firstRow + rowCount > e.Shape[0]) throw new ArgumentOutOfRangeException(nameof(firstRow), $"Rows {firstRow}+{rowCount} are outside '{key}' ({e.Shape[0]} rows).");
+        byte[] raw = new byte[rowBytes * rowCount];
+        _stream.Seek(_dataStart + e.Begin + firstRow * rowBytes, SeekOrigin.Begin);
+        _stream.ReadExactly(raw);
+        float[] f = new float[(long)width * rowCount];
+        if (e.Dtype == "F32")
+        {
+            Buffer.BlockCopy(raw, 0, f, 0, raw.Length);
+        }
+        else
+        {
+            for (int i = 0; i < f.Length; i++)
+            {
+                uint bits = (uint)BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(i * 2, 2)) << 16;
+                f[i] = BitConverter.Int32BitsToSingle((int)bits);
+            }
+        }
+        return f;
+    }
+
+    /// <summary>Reads an I64 tensor (the n-gram hash buffers are stored this way).</summary>
+    public long[] ReadI64(string key)
+    {
+        if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+        if (e.Dtype != "I64") throw new InvalidDataException($"Tensor '{key}' has dtype {e.Dtype}; expected I64.");
+        long bytes = e.End - e.Begin;
+        byte[] raw = new byte[bytes];
+        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
+        _stream.ReadExactly(raw);
+        long[] v = new long[bytes / 8];
+        for (int i = 0; i < v.Length; i++) v[i] = BinaryPrimitives.ReadInt64LittleEndian(raw.AsSpan(i * 8, 8));
+        return v;
+    }
+
+    /// <summary>Shape of a tensor in this file.</summary>
+    public int[] ShapeOf(string key) =>
+        _entries.TryGetValue(key, out Entry e) ? e.Shape : throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+
     public void Dispose() => _stream.Dispose();
 }

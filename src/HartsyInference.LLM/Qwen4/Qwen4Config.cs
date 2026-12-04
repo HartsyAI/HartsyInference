@@ -32,6 +32,33 @@ public sealed record Qwen4Config
     /// <summary>The Gated DeltaNet output gate: SiLU when the config names it (or leaves it to <c>hidden_act</c>, which is SiLU), sigmoid when it names sigmoid.</summary>
     public required bool OutputGateSilu { get; init; }
 
+    /// <summary>Layers that carry the per-layer n-gram embedding, as layer indices (the config's <c>ple_layer_ids</c> are index + 1).</summary>
+    public required int[] PleLayers { get; init; }
+
+    /// <summary>Width of the n-gram embedding that feeds each PLE layer (<c>ple_embed_dim</c>).</summary>
+    public required int PleEmbedDim { get; init; }
+
+    /// <summary>Depthwise conv kernel of the PLE block (<c>ple_conv_kernel_size</c>).</summary>
+    public required int PleConvKernel { get; init; }
+
+    public required int NgramSize { get; init; }
+    public required int HeadsPerNgram { get; init; }
+    public required int NgramVocabSizeBase { get; init; }
+    public required int EosTokenId { get; init; }
+
+    /// <summary>The EOS id the n-gram hashing uses: the first entry when the config gives a list. Without PLE it is not read, so a
+    /// missing value only matters when a PLE layer is present (then it is required).</summary>
+    private static int ReadEos(JsonElement t, bool hasPle)
+    {
+        if (t.TryGetProperty("eos_token_id", out JsonElement eos))
+        {
+            if (eos.ValueKind == JsonValueKind.Number) return eos.GetInt32();
+            if (eos.ValueKind == JsonValueKind.Array && eos.GetArrayLength() > 0) return eos[0].GetInt32();
+        }
+        if (hasPle) throw new InvalidDataException("The n-gram hashing needs eos_token_id, and the config does not give one.");
+        return -1;
+    }
+
     /// <summary>True for a Gated DeltaNet layer, false for full attention.</summary>
     public bool IsLinear(int layer) => LinearLayers[layer];
 
@@ -48,8 +75,11 @@ public sealed record Qwen4Config
         if (layerTypes.Length != numLayers)
             throw new InvalidDataException($"layer_types has {layerTypes.Length} entries for {numLayers} layers.");
 
-        if (t.TryGetProperty("ple_layer_ids", out JsonElement ple) && ple.GetArrayLength() > 0)
-            throw new InvalidDataException("This Qwen4 reference does not build the per-layer n-gram embedding (ple_layer_ids is set); phase 2 adds it.");
+        int[] pleLayers = t.TryGetProperty("ple_layer_ids", out JsonElement ple)
+            ? ple.EnumerateArray().Select(e => e.GetInt32() - 1).ToArray()
+            : [];
+        foreach (int pl in pleLayers)
+            if (pl < 0 || pl >= numLayers) throw new InvalidDataException($"ple_layer_ids names layer {pl + 1}, outside the model.");
         string hiddenAct = t.TryGetProperty("hidden_act", out JsonElement ha) ? ha.GetString() ?? "silu" : "silu";
         if (hiddenAct != "silu")
             throw new InvalidDataException($"hidden_act '{hiddenAct}' is not built in the reference (silu is).");
@@ -95,6 +125,13 @@ public sealed record Qwen4Config
             HcLowRank = t.GetProperty("hc_lowrank").GetInt32(),
             IndexerBudget = t.GetProperty("indexer_budget").GetInt32(),
             OutputGateSilu = gateType == "silu",
+            PleLayers = pleLayers,
+            PleEmbedDim = t.TryGetProperty("ple_embed_dim", out JsonElement ped) ? ped.GetInt32() : t.GetProperty("hidden_size").GetInt32(),
+            PleConvKernel = t.TryGetProperty("ple_conv_kernel_size", out JsonElement pck) ? pck.GetInt32() : 4,
+            NgramSize = t.TryGetProperty("ngram_size", out JsonElement ng) ? ng.GetInt32() : 3,
+            HeadsPerNgram = t.TryGetProperty("heads_per_ngram", out JsonElement hpn) ? hpn.GetInt32() : 8,
+            NgramVocabSizeBase = t.TryGetProperty("ngram_vocab_size_base", out JsonElement nvb) ? nvb.GetInt32() : 10_000_000,
+            EosTokenId = ReadEos(t, pleLayers.Length > 0),
         };
     }
 }
