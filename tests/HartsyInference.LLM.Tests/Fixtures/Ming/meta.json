@@ -38,7 +38,7 @@
   },
   "reference_status": {
     "bailing_tiny (hidden_NN, positions, router_*, labels, gen_mask)": "upstream-executed: BailingMoeV2Model.prompt_wrap_navit and forward, get_t_scale_rope_index and MoE block unmodified",
-    "connector": "re-implemented wiring from modeling_bailingmm2.py:751-760 around a Qwen2ForCausalLM from installed transformers 4.41.0 (upstream loads the connector config with AutoModelForCausalLM; pinned transformers is 4.57.1)",
+    "connector": "re-implemented wiring from modeling_bailingmm2.py:751-760 around a Qwen2ForCausalLM from installed transformers 4.41.0 (upstream loads the connector config with AutoModelForCausalLM; pinned transformers is 4.57.1). hidden_states[-1] from this Qwen2 is post-final-norm (RMSNorm applied), as upstream's use of hidden_states[-1] assumes.",
     "directvlm": "re-implemented from modeling_bailingmm2.py:716-734 (inline in get_condition_embeds_for_image_gen); labels from upstream append_input_ids_with_multiscale_learnable_tokens (:512-570); RMSNorm from installed diffusers 0.35.1"
   },
   "tiny_config": {
