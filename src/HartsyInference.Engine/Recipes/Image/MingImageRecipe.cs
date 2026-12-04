@@ -1,7 +1,7 @@
-using HartsyInference.Core.Backends;
+using System.Globalization;
+using System.Text.Json;
 using HartsyInference.Core.Logging;
-using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Metadata;
@@ -13,9 +13,14 @@ namespace HartsyInference.Engine.Recipes.Image;
 /// Qwen-Image VAE. Packages resolve through <see cref="MingImagePackageResolver"/>, never the detector alone (bf16 builds are
 /// not detected by keys). Text-to-image only: every other task and every upstream parameter the engine does not implement is
 /// refused by name, see <see cref="RefuseUnsupported"/>.
-/// <para>Defaults are upstream's <c>infer.py</c> text-to-image settings: 12 steps, CFG 1.0 (guidance off), 2048 px (1024 allowed).</para></summary>
+/// <para>Defaults are upstream's <c>infer.py</c> text-to-image settings: 12 steps, CFG 1.0 (guidance off), 2048 px. The square
+/// 1024 and 2048 sizes are the only ones accepted: upstream generates at one of those buckets and resizes the result, and the
+/// resize and aspect path is not implemented here.</para></summary>
 public sealed class MingImageRecipe : IArchitectureRecipe
 {
+    /// <summary>The square sizes upstream's text-to-image buckets allow.</summary>
+    internal static readonly int[] AllowedSizes = [1024, 2048];
+
     /// <inheritdoc/>
     public string Name => "ming-image";
 
@@ -42,7 +47,14 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         ResolvedModelVariant variant = context.ResolveVariant(MingImageVariants.Catalog);
         string? variantName = variant.Source == ModelVariantSource.Default ? null : variant.Variant.Id;
 
-        // Side models resolve here (Construct is a sync seam). The text encoder honours the caller's Ling override.
+        // Resolve and refuse before anything is downloaded: the DiT alone first, then the placements and the task.
+        MingImagePackageResolver.RequireSupported(
+            MingImagePackageResolver.ResolveAsync(new MingImageRequest(context.CheckpointPath, variantName), context.Cancel)
+                .GetAwaiter().GetResult(),
+            MingImageTask.TextToImage);
+        UnhonouredBackends.Refuse(context with { TextEncoderBackend = null }, "Ming-Image");
+
+        // Side models resolve only after those refusals. The text encoder honours the caller's Ling override.
         string textEncoderPath = context.Components?.Ling
             ?? ModelDownloader.EnsureSideModelAsync(SideModels.MingImageTextEncoder02Int8ConvRot, onProgress: null, context.Cancel)
                 .GetAwaiter().GetResult();
@@ -59,49 +71,117 @@ public sealed class MingImageRecipe : IArchitectureRecipe
             context.TransformerBackends.ToArray());
     }
 
-    /// <summary>Refuses, by name, every request field and upstream parameter the Ming-Image pipeline does not apply. Throws
-    /// <see cref="NotSupportedException"/> for the first one set; returns when the request is text-to-image as implemented.</summary>
-    internal static void RefuseUnsupported(ImageRequest request)
+    /// <summary>The upstream parameters the engine implements at their default values, by the key a caller sends in
+    /// <see cref="ImageRequest.Extra"/>.</summary>
+    private static readonly HashSet<string> KnownExtraKeys = new(StringComparer.Ordinal)
+    {
+        "image_gen_image_cfg", "cfg_normalization", "cfg_truncation",
+    };
+
+    /// <summary>Refuses, by name, every request field, component and upstream parameter the Ming-Image pipeline does not apply, and
+    /// every size outside upstream's square 1024 and 2048 buckets. Accepts the defaults in the forms a caller can send them: a
+    /// number, a boolean, a string, or a <see cref="JsonElement"/>. Throws <see cref="NotSupportedException"/> for the first one set.</summary>
+    internal static void RefuseUnsupported(ImageRequest request, int width, int height)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
-            throw Refuse("a negative prompt: the negative conditioning is zeros in this milestone, and a prompt is not encoded for it");
-        if (request.Sampler is not null) throw Refuse($"sampler '{request.Sampler}': Ming-Image runs the shared flow-match Euler schedule only");
-        if (request.Scheduler is not null) throw Refuse($"scheduler '{request.Scheduler}': Ming-Image runs its dynamic-shift schedule only");
-        if (request.SigmaShift is not null) throw Refuse("a sigma shift override: the shift comes from the token-count rule");
-        if (request.SeamlessTiling is not null) throw Refuse("seamless tiling");
-        if (request.VariationSeed is not null) throw Refuse("a variation seed");
-        if (request.Loras is not null) throw Refuse("LoRA");
-        if (request.ControlNets is { Count: > 0 }) throw Refuse("ControlNet");
-        if (request.IpAdapter is not null) throw Refuse("IP-Adapter");
-        if (request.Refiner is not null) throw Refuse("a refiner");
-        if (request.Img2Img is not null) throw Refuse("img2img (image edit is a later milestone)");
-        if (request.Inpaint is not null) throw Refuse("inpainting");
-        if (request.Regional is not null) throw Refuse("regional prompting");
-        if (request.ReferenceImages is { Count: > 0 }) throw Refuse("reference images (image edit is a later milestone)");
-        if (request.Batch != 1) throw Refuse($"batch {request.Batch}: one image per request");
-        if (request.RemoveBackground == true) throw Refuse("background removal (the RGBA output is the model's own alpha)");
 
+        // Text and sizes.
+        if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
+            throw Refuse("NegativePrompt", "a negative prompt: the negative conditioning is zeros in this milestone, and a prompt is not encoded for it");
+        if (width != height || Array.IndexOf(AllowedSizes, width) < 0)
+            throw Refuse("Width/Height", $"a {width}x{height} size: upstream text-to-image buckets are the square 1024 and 2048 only");
+        if (request.Batch != 1) throw Refuse("Batch", $"batch {request.Batch}: one image per request");
+
+        // Sampling. The solver is euler over the shift rule; an explicit euler is accepted as that solver.
+        string? selection;
+        try
+        {
+            selection = SamplingParamResolver.ResolveSchedulerName(request);
+        }
+        catch (NotSupportedException error)
+        {
+            throw Refuse("Sampler/Scheduler", $"sampler '{request.Sampler}' or schedule '{request.Scheduler}' ({error.Message})");
+        }
+        if (selection is not null && !string.Equals(selection.Trim(), "euler", StringComparison.OrdinalIgnoreCase))
+            throw Refuse("Sampler/Scheduler", $"sampler or schedule '{selection}': Ming-Image runs euler over its shift rule only");
+        if (request.SigmaShift is not null) throw Refuse("SigmaShift", "a sigma shift override: the shift comes from the token-count rule");
+        if (request.Tcfg is not null) throw Refuse("Tcfg", "true CFG (Tcfg)");
+        if (request.TrueCfgScale is not null) throw Refuse("TrueCfgScale", "a true CFG scale");
+        if (request.CfgRescale is not null) throw Refuse("CfgRescale", "CFG rescale");
+        if (request.FluxGuidance is not null) throw Refuse("FluxGuidance", "a Flux guidance value");
+        if (request.EndStepsEarly is not null) throw Refuse("EndStepsEarly", "an early step end");
+        if (request.ClipSkip is not null) throw Refuse("ClipSkip", "clip skip");
+        if (request.InstructPix2PixCfg is not null) throw Refuse("InstructPix2PixCfg", "an instruct-pix2pix guidance value");
+        if (request.SeamlessTiling is not null) throw Refuse("SeamlessTiling", "seamless tiling");
+        if (request.VariationSeed is not null) throw Refuse("VariationSeed", "a variation seed");
+        if (request.RemoveBackground == true) throw Refuse("RemoveBackground", "background removal (the RGBA output is the model's own alpha)");
+
+        // Composition.
+        if (request.Loras is not null) throw Refuse("Loras", "LoRA");
+        if (request.ControlNets is { Count: > 0 }) throw Refuse("ControlNets", "ControlNet");
+        if (request.IpAdapter is not null) throw Refuse("IpAdapter", "IP-Adapter");
+        if (request.Refiner is not null) throw Refuse("Refiner", "a refiner");
+        if (request.Img2Img is not null) throw Refuse("Img2Img", "img2img (image edit is a later milestone)");
+        if (request.Inpaint is not null) throw Refuse("Inpaint", "inpainting");
+        if (request.Regional is not null) throw Refuse("Regional", "regional prompting");
+        if (request.ReferenceImages is { Count: > 0 }) throw Refuse("ReferenceImages", "reference images (image edit is a later milestone)");
+
+        // Components: only the Ling text encoder is a placement this recipe reads.
+        ComponentOverrides? components = request.Components;
+        if (components is not null)
+        {
+            if (components.Vae is not null) throw Refuse("Components.Vae", "a VAE override (the package's own VAE is used)");
+            if (components.Qwen is not null) throw Refuse("Components.Qwen", "a Qwen text encoder (Ming-Image uses Ling)");
+            if (components.Llama is not null) throw Refuse("Components.Llama", "a Llama text encoder (Ming-Image uses Ling)");
+            if (components.Gemma is not null) throw Refuse("Components.Gemma", "a Gemma text encoder (Ming-Image uses Ling)");
+            if (components.TextEncoderVision is not null) throw Refuse("Components.TextEncoderVision", "a vision tower (image input is a later milestone)");
+            if (components.T5Xxl is not null || components.ClipL is not null || components.ClipG is not null || components.ClipVision is not null
+                || components.VideoVae is not null || components.AudioVae is not null)
+                throw Refuse("Components", "a component override this recipe does not use");
+        }
+
+        // Upstream parameters carried in Extra. Known keys must hold their defaults; anything else is refused by its key.
         foreach (KeyValuePair<string, object> extra in request.Extra)
         {
-            string key = extra.Key.ToLowerInvariant();
-            if (key.Contains("audio", StringComparison.Ordinal)) throw Refuse($"audio input ('{extra.Key}')");
-            if (key.Contains("edit", StringComparison.Ordinal)) throw Refuse($"image edit ('{extra.Key}')");
-            if (key.Contains("layer", StringComparison.Ordinal)) throw Refuse($"Design-Layer decomposition ('{extra.Key}')");
-            if (key == "image_gen_image_cfg" && !IsNumber(extra.Value, 1.0))
-                throw Refuse("a non-default image_gen_image_cfg (only the text-to-image default of 1.0 is implemented)");
-            if (key == "cfg_normalization" && !IsBool(extra.Value, false))
-                throw Refuse("cfg_normalization (upstream default off; not implemented)");
-            if (key == "cfg_truncation" && !IsNumber(extra.Value, 1.0))
-                throw Refuse("a cfg_truncation other than 1.0 (not implemented)");
+            if (!KnownExtraKeys.Contains(extra.Key))
+                throw Refuse($"Extra['{extra.Key}']", $"the upstream parameter '{extra.Key}', which this recipe does not implement");
+            switch (extra.Key)
+            {
+                case "image_gen_image_cfg":
+                    if (!IsNumber(extra.Value, 1.0)) throw Refuse("Extra['image_gen_image_cfg']", "a non-default image_gen_image_cfg (only 1.0 is implemented)");
+                    break;
+                case "cfg_normalization":
+                    if (!IsBool(extra.Value, false)) throw Refuse("Extra['cfg_normalization']", "cfg_normalization (upstream default off; not implemented)");
+                    break;
+                case "cfg_truncation":
+                    if (!IsNumber(extra.Value, 1.0)) throw Refuse("Extra['cfg_truncation']", "a cfg_truncation other than 1.0 (not implemented)");
+                    break;
+            }
         }
     }
 
-    private static NotSupportedException Refuse(string what) =>
-        new($"Ming-Image does not support {what}. Remove it, or use a build and feature that implements it.");
+    private static NotSupportedException Refuse(string field, string what) =>
+        new($"Ming-Image does not support {what} ({field}). Remove it, or use a build and feature that implements it.");
 
-    private static bool IsNumber(object value, double expected) =>
-        value is IConvertible and not string && Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture) == expected;
+    /// <summary>True when <paramref name="value"/> is a number equal to <paramref name="expected"/>, in any form a caller sends:
+    /// a boxed number, a string, or a <see cref="JsonElement"/>.</summary>
+    internal static bool IsNumber(object? value, double expected) => value switch
+    {
+        JsonElement { ValueKind: JsonValueKind.Number } element => element.TryGetDouble(out double d) && d == expected,
+        JsonElement { ValueKind: JsonValueKind.String } element => double.TryParse(element.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double s) && s == expected,
+        string text => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double s) && s == expected,
+        IConvertible and not string and not bool => Convert.ToDouble(value, CultureInfo.InvariantCulture) == expected,
+        _ => false,
+    };
 
-    private static bool IsBool(object value, bool expected) => value is bool b && b == expected;
+    /// <summary>True when <paramref name="value"/> is the boolean <paramref name="expected"/>, in any form a caller sends.</summary>
+    internal static bool IsBool(object? value, bool expected) => value switch
+    {
+        bool b => b == expected,
+        JsonElement { ValueKind: JsonValueKind.True } => expected,
+        JsonElement { ValueKind: JsonValueKind.False } => !expected,
+        string text => bool.TryParse(text, out bool parsed) && parsed == expected,
+        JsonElement { ValueKind: JsonValueKind.String } element => bool.TryParse(element.GetString(), out bool p) && p == expected,
+        _ => false,
+    };
 }

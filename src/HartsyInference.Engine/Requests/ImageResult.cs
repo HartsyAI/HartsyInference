@@ -14,9 +14,10 @@ public sealed record ImageResult
     /// <summary>Pixel height.</summary>
     public required int Height { get; init; }
 
-    /// <summary>Optional straight (non-premultiplied) 8-bit coverage plane, row-major like <see cref="Rgb"/>, length
-    /// <see cref="Width"/> * <see cref="Height"/>; 255 is fully opaque. Null means the image is opaque. Produced by
-    /// <see cref="ImageRequest.RemoveBackground"/>; ignored by every consumer that only reads <see cref="Rgb"/>.</summary>
+    /// <summary>Optional straight (non-premultiplied) 8-bit alpha plane, row-major like <see cref="Rgb"/>, length
+    /// <see cref="Width"/> * <see cref="Height"/>; 255 is fully opaque. Null means the image is opaque. Set in two ways: by a
+    /// background-removal request (<see cref="ImageRequest.RemoveBackground"/>), and by a family whose decoder emits RGBA as its own
+    /// output (Qwen-Image 2.1 and Ming-Image: channel 3 of the decoded image). Consumers that only read <see cref="Rgb"/> ignore it.</summary>
     public byte[]? Alpha { get; init; }
 
     /// <summary>True when an alpha plane is present and sized for this image.</summary>

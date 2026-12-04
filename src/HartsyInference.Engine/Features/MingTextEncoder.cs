@@ -103,6 +103,29 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         }
     }
 
+    /// <summary>True when <paramref name="prompt"/> is the last prompt encoded here, so <see cref="Encode"/> returns its cached
+    /// streams without running the encoder. A caller can skip staging the encoder's device weights when this is true.</summary>
+    public bool IsCached(string prompt)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int[] ids = MingPrompt.Build(_tokenizer, prompt);
+        int[] keyIds = KeyOf([ids]);
+        return _cache.TryGet(0, keyIds, 1, out _) && _cache.TryGet(1, keyIds, 1, out _);
+    }
+
+    /// <summary>The cache key of a batch: the ids of every prompt, each followed by a separator.</summary>
+    private static int[] KeyOf(int[][] ids)
+    {
+        List<int> key = [];
+        foreach (int[] prompt in ids)
+        {
+            key.AddRange(prompt);
+            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
+        }
+        return [.. key];
+    }
+
     /// <inheritdoc/>
     public NamedConditioning Encode(IBackend backend, IReadOnlyList<string> prompts)
     {
@@ -112,15 +135,12 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         if (prompts.Count == 0) throw new ArgumentException("Encode needs at least one prompt.", nameof(prompts));
 
         int[][] ids = new int[prompts.Count][];
-        List<int> key = [];
         for (int i = 0; i < prompts.Count; i++)
         {
             ids[i] = MingPrompt.Build(_tokenizer, prompts[i] ?? throw new ArgumentException("A prompt is null.", nameof(prompts)));
-            key.AddRange(ids[i]);
-            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
         }
         int discriminator = prompts.Count;
-        int[] keyIds = [.. key];
+        int[] keyIds = KeyOf(ids);
         // The lengths are a function of the ids, so they are computed once here for cached and fresh results alike: the connector's is the
         // query rows, the directvlm's is each prompt's real length (the rows the kept-row rule keeps).
         IReadOnlyList<int> directvlmLengths = ids.Select(i => MingPrompt.RealLength(i, MingTokens.Real)).ToArray();

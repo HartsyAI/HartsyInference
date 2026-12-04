@@ -4,10 +4,10 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 using HartsyInference.Diffusion.Pipelines;
-using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -18,11 +18,11 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>A Ming-Image pipeline built from a resolved package. The text encoder is loaded once and kept, so its host mappings
-/// are read once. Device residency is moved, never re-read: before the encoder runs, the DiT's device weights are freed when they
-/// are resident; after encoding, the encoder's device weights are freed before the DiT is staged again. The last encoded prompt is
-/// kept, so a repeated prompt skips the encoder entirely.</summary>
-public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
+/// <summary>A Ming-Image pipeline built from a resolved package. The text encoder is loaded once and kept, so its files are read
+/// once. Device residency moves instead of being re-read: before the encoder stages, the DiT's and the VAE's device state is freed
+/// when the encoder shares their backend; the encoder's device weights are freed after encoding; the DiT is staged again before it
+/// denoises. A prompt the encoder already holds (<see cref="MingTextEncoder.IsCached"/>) skips all of that.</summary>
+public sealed class MingImageRecipePipeline : IRecipePipeline
 {
     private readonly MingImagePackage _package;
     private readonly IBackend _backend;
@@ -36,7 +36,6 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
     private SafeTensorsLoader? _vaeLoader;
     private IDisposable? _ditResources;
     private bool _denoiserResident;
-    private LastPrompt? _lastPrompt;
     private int _disposed;
 
     /// <summary>Holds the resolved package and the backends. Nothing heavy loads until the first <see cref="Generate"/>.</summary>
@@ -55,87 +54,138 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(settings);
         cancel.ThrowIfCancellationRequested();
-        MingImageRecipe.RefuseUnsupported(request);
+        MingImageRecipe.RefuseUnsupported(request, settings.Width, settings.Height);
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
-
-        // 1. Conditioning. A repeated prompt reuses the stored streams; otherwise the DiT's device weights make room first,
-        //    the encoder's weights are staged, the prompt is encoded, and the encoder's device weights are freed again.
-        LastPrompt conditioning = ConditioningFor(request.Prompt);
-
-        // 2. Stage the DiT (loaded once; re-staged after an eviction) and denoise.
-        EnsureDenoiserLoaded();
-        if (!_denoiserResident)
+        (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt);
+        try
         {
-            _pipeline!.PreloadResidentWeights();
-            _denoiserResident = true;
-        }
-        cancel.ThrowIfCancellationRequested();
-        int steps = settings.Steps;
-        Tensor latent = _pipeline!.DenoiseEmbeddings(conditioning.Connector, conditioning.Directvlm, settings.Width, settings.Height,
-            steps, settings.CfgScale, seed, onStep: (step, total) =>
+            EnsureDenoiserLoaded();
+            if (!_denoiserResident)
             {
-                progress?.Report(new StepPreview { Step = step, TotalSteps = total });
-                cancel.ThrowIfCancellationRequested();
-            });
-
-        // 3. Decode through the 4-channel VAE and map to RGB and alpha.
-        using Tensor finalLatent = latent;
-        using Tensor decoded = _pipeline!.DecodeLatent(finalLatent);
-        (byte[] rgb, byte[] alpha) = MingImagePipeline.ToPixelBytes(decoded);
-        int width = (int)decoded.Shape[3];
-        int height = (int)decoded.Shape[2];
-
-        // Upstream returns the model's own alpha; an all-opaque alpha is the same as no alpha.
-        bool opaque = true;
-        foreach (byte a in alpha)
-        {
-            if (a != 255)
-            {
-                opaque = false;
-                break;
+                _pipeline!.PreloadResidentWeights();
+                _denoiserResident = true;
             }
-        }
+            cancel.ThrowIfCancellationRequested();
+            int steps = settings.Steps;
+            using Tensor latent = _pipeline!.DenoiseEmbeddings(connector, directvlm, settings.Width, settings.Height, steps,
+                settings.CfgScale, seed, onStep: (step, total) =>
+                {
+                    progress?.Report(new StepPreview { Step = step, TotalSteps = total });
+                    cancel.ThrowIfCancellationRequested();
+                });
 
-        return new ImageResult
-        {
-            Rgb = rgb,
-            Alpha = opaque ? null : alpha,
-            Width = width,
-            Height = height,
-            Seed = seed,
-            Meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            using Tensor decoded = _pipeline!.DecodeLatent(latent);
+            (byte[] rgb, byte[] alpha) = MingImagePipeline.ToPixelBytes(decoded);
+            int width = (int)decoded.Shape[3];
+            int height = (int)decoded.Shape[2];
+
+            // Upstream returns the model's own alpha; an all-opaque alpha is the same as no alpha.
+            bool opaque = Array.TrueForAll(alpha, a => a == 255);
+            return new ImageResult
             {
-                ["arch"] = "ming-image",
-                ["size"] = $"{width}x{height}",
-                ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
-                ["steps"] = steps.ToString(CultureInfo.InvariantCulture),
-                ["cfg"] = settings.CfgScale.ToString(CultureInfo.InvariantCulture),
-                ["alpha"] = opaque ? "opaque" : "rgba",
-            },
-        };
+                Rgb = rgb,
+                Alpha = opaque ? null : alpha,
+                Width = width,
+                Height = height,
+                Seed = seed,
+                Meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["arch"] = "ming-image",
+                    ["size"] = $"{width}x{height}",
+                    ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
+                    ["steps"] = steps.ToString(CultureInfo.InvariantCulture),
+                    ["cfg"] = settings.CfgScale.ToString(CultureInfo.InvariantCulture),
+                    ["alpha"] = opaque ? "opaque" : "rgba",
+                },
+            };
+        }
+        finally
+        {
+            connector.Dispose();
+            directvlm.Dispose();
+        }
     }
 
-    private LastPrompt ConditioningFor(string prompt)
+    /// <summary>The two conditioning streams of <paramref name="prompt"/>, owned by the caller. A cached prompt skips the encoder and
+    /// the device hand-off; a new one stages the encoder, encodes, and frees its device weights again, whatever happens in between.</summary>
+    private (Tensor Connector, Tensor Directvlm) ConditioningFor(string prompt)
     {
-        if (_lastPrompt is { } cached && string.Equals(cached.Prompt, prompt, StringComparison.Ordinal))
-            return cached;
-
         EnsureEncoderLoaded();
+        MingTextEncoder encoder = _encoder!;
+        if (encoder.IsCached(prompt))
+            return MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
+
+        Exception? failure = null;
+        try
+        {
+            StageEncoder();
+            _textBackend.PreloadWeights(encoder.EnumerateWeights());
+            return MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
+        }
+        catch (Exception error)
+        {
+            failure = error;
+            throw;
+        }
+        finally
+        {
+            ReleaseEncoder(failure);
+        }
+    }
+
+    /// <summary>Makes room for the encoder on its device. Only when the encoder shares the DiT's backend does the DiT give up its device
+    /// weights, and the VAE its device state, as Z-Image's phase boundary does. A separate encoder device leaves the DiT where it is.</summary>
+    private void StageEncoder()
+    {
+        if (!ReferenceEquals(_textBackend, _backend)) return;
+        if (_pipeline is null) return;
+
         if (_denoiserResident)
         {
-            // The encoder needs the room the DiT occupies on the device.
-            _pipeline?.EvictResidentWeights();
+            try
+            {
+                _pipeline.EvictResidentWeights();
+            }
+            catch
+            {
+                // A failed eviction leaves the device state unknown: the next staging re-preloads, and the encoder is not staged.
+                _denoiserResident = false;
+                throw;
+            }
             _denoiserResident = false;
         }
+        _pipeline.EvictVaeDeviceState();
+    }
 
-        _textBackend.PreloadWeights(_encoder!.EnumerateWeights());
-        (Tensor connector, Tensor directvlm) = MingImagePipeline.EncodePrompt(_encoder!, _textBackend, prompt);
-        _textBackend.FreeWeights(_encoder!.EnumerateWeights());
-
-        _lastPrompt?.Dispose();
-        _lastPrompt = new LastPrompt(prompt, connector, directvlm);
-        return _lastPrompt;
+    /// <summary>Frees the encoder's device weights and trims the activation pool. When a failure is already in flight, a cleanup
+    /// error is logged rather than replacing that failure; otherwise it is thrown.</summary>
+    private void ReleaseEncoder(Exception? inFlight)
+    {
+        Exception? cleanupError = null;
+        try
+        {
+            _textBackend.FreeWeights(_encoder!.EnumerateWeights());
+        }
+        catch (Exception error)
+        {
+            cleanupError ??= error;
+        }
+        try
+        {
+            _textBackend.FreeActivations(trimPool: true);
+        }
+        catch (Exception error)
+        {
+            cleanupError ??= error;
+        }
+        if (cleanupError is null) return;
+        if (inFlight is not null)
+        {
+            Logs.Warning($"[MingImageRecipe] Could not free the text encoder's device weights after a failure: {cleanupError.Message}");
+            return;
+        }
+        throw new InvalidOperationException("Ming-Image could not free its text encoder's device weights.", cleanupError);
     }
 
     private void EnsureEncoderLoaded()
@@ -203,8 +253,6 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _lastPrompt?.Dispose();
-        _lastPrompt = null;
         _encoder?.Dispose();
         _encoder = null;
         _vae?.Dispose();
@@ -212,19 +260,5 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
         _transformer?.Dispose();
         _ditResources?.Dispose();
         _pipeline = null;
-    }
-
-    /// <summary>The conditioning of the last prompt. Owns its two streams.</summary>
-    private sealed class LastPrompt(string prompt, Tensor connector, Tensor directvlm) : IDisposable
-    {
-        public string Prompt { get; } = prompt;
-        public Tensor Connector { get; } = connector;
-        public Tensor Directvlm { get; } = directvlm;
-
-        public void Dispose()
-        {
-            Connector.Dispose();
-            Directvlm.Dispose();
-        }
     }
 }

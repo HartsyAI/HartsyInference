@@ -25,6 +25,22 @@ public sealed class MingImageVaeOutputTests
     }
 
     [Fact]
+    public void ToUnit_MatchesTheImagePostProcessorMapping_ForEveryChannelValue()
+    {
+        // The production path (ImagePostProcessor, RGB and alpha bytes) and ToUnit must agree, value for value.
+        using HartsyInference.Core.Tensors.Tensor image = new(new HartsyInference.Core.Tensors.TensorShape(1, 4, 1, 1), HartsyInference.Core.Tensors.DType.F32);
+        float[] samples = [-3f, -1f, -0.25f, 0f, 0.001f, 0.5f, 1f, 3f];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            image.AsSpan<float>().Clear();
+            image.AsSpan<float>()[3] = samples[i];
+            byte[]? alpha = HartsyInference.Diffusion.Utilities.ImagePostProcessor.TensorToChannelBytes(image, MingImageVaeOutput.AlphaChannel);
+            Assert.NotNull(alpha);
+            Assert.Equal((byte)(MingImageVaeOutput.ToUnit(samples[i]) * 255f + 0.5f), alpha![0]);
+        }
+    }
+
+    [Fact]
     public void VaeConfig_MingImage_DividesByTheScalarScale()
     {
         Assert.Equal(8.0064f, VaeConfig.MingImage.ScalingFactor);

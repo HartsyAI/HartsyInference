@@ -142,15 +142,46 @@ public sealed class MingImagePipeline
         return copy;
     }
 
-    /// <summary>Frees this pipeline's device residency for the DiT (weights, step graph, caches) so another model can be staged on the
-    /// same device. The host-side mappings stay, so <see cref="PreloadResidentWeights"/> re-uploads without re-reading the file.</summary>
+    /// <summary>Frees this pipeline's device residency for the DiT (weights, step graph, caches), so another model can be staged on
+    /// the same device. Every owner is attempted, and the first failure is rethrown after them. The host-side mappings stay, so
+    /// <see cref="PreloadResidentWeights"/> re-uploads without re-reading the file.</summary>
     public void EvictResidentWeights()
     {
-        _backend.Sync();
-        _transformer.InvalidateStepGraph(_backend);
-        _transformer.ReleaseDeviceCache(_backend);
-        _backend.FreeWeights(_transformer.EnumerateWeights());
-        _backend.ReleaseAttentionExecutionCache();
+        Exception? firstError = null;
+        Try(_backend.Sync);
+        Try(() => _transformer.InvalidateStepGraph(_backend));
+        Try(() => _transformer.ReleaseDeviceCache(_backend));
+        Try(() => _backend.FreeWeights(_transformer.EnumerateWeights()));
+        Try(_backend.ReleaseAttentionExecutionCache);
+        if (firstError is not null)
+            throw new InvalidOperationException("Ming-Image could not fully reclaim its denoiser device state.", firstError);
+
+        void Try(Action cleanup)
+        {
+            try
+            { cleanup(); }
+            catch (Exception error) { firstError ??= error; }
+        }
+    }
+
+    /// <summary>Reclaims the VAE's device state before a text encoder is staged on the same backend: its weights, its attention
+    /// cache, and the activation pool. Every owner is attempted, and the first failure is rethrown after them.</summary>
+    public void EvictVaeDeviceState()
+    {
+        Exception? firstError = null;
+        Try(_backend.Sync);
+        Try(() => _backend.FreeWeights(_vae.EnumerateWeights()));
+        Try(_backend.ReleaseAttentionExecutionCache);
+        Try(() => _backend.FreeActivations(trimPool: true));
+        if (firstError is not null)
+            throw new InvalidOperationException("Ming-Image could not fully reclaim its VAE device state.", firstError);
+
+        void Try(Action cleanup)
+        {
+            try
+            { cleanup(); }
+            catch (Exception error) { firstError ??= error; }
+        }
     }
 
     /// <summary>Stages the DiT's weights on the device ahead of denoising.</summary>
@@ -221,27 +252,44 @@ public sealed class MingImagePipeline
         Func<Tensor, int, bool, Tensor> predict, Action<int, int>? onStep = null)
     {
         bool guided = cfgScale > 1.0f;
-        for (int i = 0; i < scheduler.NumInferenceSteps; i++)
+        // Every tensor this loop holds is released if a step throws (a cancellation from onStep, or a model error); the caller
+        // gets nothing back in that case, so nothing may stay allocated.
+        Tensor? cond = null, uncond = null, velocity = null;
+        try
         {
-            Tensor cond = predict(latent, i, true);
-            Tensor velocity = cond;
-            if (guided)
+            for (int i = 0; i < scheduler.NumInferenceSteps; i++)
             {
-                Tensor uncond = predict(latent, i, false);
-                velocity = Guide(cond, uncond, cfgScale);
-                cond.Dispose();
-                uncond.Dispose();
-            }
-            Negate(velocity);
+                cond = predict(latent, i, true);
+                velocity = cond;
+                if (guided)
+                {
+                    uncond = predict(latent, i, false);
+                    velocity = Guide(cond, uncond, cfgScale);
+                    cond.Dispose();
+                    uncond.Dispose();
+                    cond = null;
+                    uncond = null;
+                }
+                Negate(velocity);
 
-            Tensor next = new(latent.Shape, DType.F32);
-            scheduler.Step(next, velocity, latent, i);
-            velocity.Dispose();
-            latent.Dispose();
-            latent = next;
-            onStep?.Invoke(i + 1, scheduler.NumInferenceSteps);
+                Tensor next = new(latent.Shape, DType.F32);
+                scheduler.Step(next, velocity, latent, i);
+                velocity.Dispose();
+                velocity = null;
+                latent.Dispose();
+                latent = next;
+                onStep?.Invoke(i + 1, scheduler.NumInferenceSteps);
+            }
+            return latent;
         }
-        return latent;
+        catch
+        {
+            cond?.Dispose();
+            uncond?.Dispose();
+            velocity?.Dispose();
+            latent.Dispose();
+            throw;
+        }
     }
 
     /// <summary><c>pos + s·(pos − neg)</c> on F32 host tensors. The Z-Image convention, which Ming uses unchanged.</summary>

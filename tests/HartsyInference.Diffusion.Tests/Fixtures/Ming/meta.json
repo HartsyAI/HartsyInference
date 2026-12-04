@@ -38,7 +38,7 @@
   },
   "reference_status": {
     "dit_* (outputs)": "re-implemented, not upstream-executed: tools/ming-reference/dit_reference.py follows diffusion/transformer.py line by line (cited in that file); upstream attention cannot run on installed diffusers 0.35.1 (dispatch_attention_fn signature). Weights are the upstream DiffusionTransformer state dict, bf16-rounded.",
-    "sigmas_*, timesteps_*, model_time_*": "calculate_shift extracted verbatim from diffusion/pipeline.py:73-83; mu branch per pipeline.py:524-538; FlowMatchEulerDiscreteScheduler from installed diffusers 0.35.1 (pinned 0.36.0 not installed); set_timesteps(12, mu=...) is the num_inference_steps path",
+    "sigmas_*, timesteps_*, model_time_*": "calculate_shift extracted verbatim from diffusion/pipeline.py:73-83; mu branch per pipeline.py:524-538; sigma_min = 0.0 per pipeline.py:538; FlowMatchEulerDiscreteScheduler from installed diffusers 0.35.1 (pinned 0.36.0 not installed); set_timesteps(12, mu=...) is the num_inference_steps path",
     "vae_*": "upstream-executed: diffusion/autoencoder_kl_qwenimage.py decode, unmodified; latent scaling by scaling_factor is NOT applied in the fixture"
   },
   "dit_config": {

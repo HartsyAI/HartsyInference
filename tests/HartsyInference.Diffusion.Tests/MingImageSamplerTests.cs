@@ -22,7 +22,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// reference image.</para></summary>
 public sealed class MingImageSamplerTests
 {
-    private static string Fixture(string name) => MingImageDitParityTests.Fixture(name);
+    private static string Fixture(string name) => MingImageFixture.Path(name);
 
     [Theory]
     [InlineData(256, 0.5)]
@@ -79,10 +79,26 @@ public sealed class MingImageSamplerTests
             MingImagePipeline.SchedulerMu(MingImagePipeline.ImageTokens(size, size)));
         scheduler.SetTimesteps(12);
 
-        AssertWithinOneUlp(expectedSigmas, scheduler.Sigmas());
-        AssertWithinOneUlp(expectedTimesteps, scheduler.Timesteps.ToArray());
+        // Exact: the fixtures are on the same grid, sigma_min = 0, and the engine's float64 path rounds to the same float32.
+        Assert.Equal(expectedSigmas, scheduler.Sigmas());
+        Assert.Equal(expectedTimesteps, scheduler.Timesteps.ToArray());
         float[] modelTime = scheduler.Timesteps.ToArray().Select(t => (1000f - t) / 1000f).ToArray();
-        AssertWithinOneUlp(expectedModelTime, modelTime);
+        Assert.Equal(expectedModelTime, modelTime);
+
+        // sigma_min = 0 (upstream pipeline.py:538): the last denoise sigma is exactly 0, and the terminal entry is 0.
+        float[] sigmas = scheduler.Sigmas();
+        Assert.Equal(0f, sigmas[11]);
+        Assert.Equal(0f, sigmas[12]);
+        Assert.Equal(0f, scheduler.Timesteps[11]);
+    }
+
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(1.0)]
+    [InlineData(double.NaN)]
+    public void FromMuTrainingGrid_RejectsSigmaMinOutsideZeroToOne(double sigmaMin)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(1.35, sigmaMin: sigmaMin));
     }
 
     [Fact]
@@ -155,15 +171,15 @@ public sealed class MingImageSamplerTests
         using IBackend cpu = new CpuBackend();
         using SafeTensorsLoader ditFile = new();
         ditFile.Load(Fixture("dit.safetensors"));
-        using ZImageTransformer transformer = new(MingImageDitParityTests.Config());
-        transformer.LoadWeights(MingImageDitParityTests.EngineWeights(ditFile));
+        using ZImageTransformer transformer = new(MingImageFixture.Config());
+        transformer.LoadWeights(MingImageFixture.EngineWeights(ditFile));
 
         // The VAE is not used here: the fixture VAE is named in diffusers keys, which the engine decoder does not load.
         // Decode is covered by MingImageVaeDecodeTests on the real file, and by the 4090 run.
         using QwenImageVaeDecoder unloadedVae = new(VaeConfig.MingImage);
-        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageDitParityTests.Config());
-        using Tensor connector = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
-        using Tensor directvlm = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
+        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageFixture.Config());
+        using Tensor connector = Reshape(MingImageFixture.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
+        using Tensor directvlm = Reshape(MingImageFixture.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
 
         // 96x64 px is an 8x12 latent, the DiT's tiny geometry: 24 image tokens, below the 4096 boundary.
         using Tensor plain = pipeline.DenoiseEmbeddings(connector, directvlm, width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
@@ -198,38 +214,31 @@ public sealed class MingImageSamplerTests
         Assert.Equal(new byte[] { 255, 0 }, alpha);
     }
 
-    /// <summary>Float32 parity at one ulp. The fixture's arrays come from torch's float32 path; the engine computes the same
-    /// shift in float64 and rounds once. The two agree on every element but one: the last nonzero sigma, 1 ulp apart
-    /// (<c>0.0038464348763</c> against <c>0.0038464346435</c>), which carries into its timestep and model time.</summary>
-    private static void AssertWithinOneUlp(float[] expected, float[] actual)
-    {
-        Assert.Equal(expected.Length, actual.Length);
-        for (int i = 0; i < expected.Length; i++)
-        {
-            float tol = MathF.Abs(expected[i]) * 1.1920929e-7f + 1e-12f;
-            Assert.True(MathF.Abs(expected[i] - actual[i]) <= tol,
-                $"index {i}: expected {expected[i]:G9}, actual {actual[i]:G9}");
-        }
-    }
-
     [Fact]
-    public void DenoisePrompt_CutsDirectvlmToThePromptsOwnLength_AndRunsTheDit()
+    public void DenoisePrompt_CutsTheDirectvlmStreamToThePromptsOwnRows_AsTheTwelveRowStreamWouldBe()
     {
         using IBackend cpu = new CpuBackend();
         using SafeTensorsLoader ditFile = new();
         ditFile.Load(Fixture("dit.safetensors"));
-        using ZImageTransformer transformer = new(MingImageDitParityTests.Config());
-        transformer.LoadWeights(MingImageDitParityTests.EngineWeights(ditFile));
+        using ZImageTransformer transformer = new(MingImageFixture.Config());
+        transformer.LoadWeights(MingImageFixture.EngineWeights(ditFile));
         using QwenImageVaeDecoder unloadedVae = new(VaeConfig.MingImage);
-        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageDitParityTests.Config());
+        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageFixture.Config());
 
-        // The directvlm stream is padded to 20 rows; the prompt owns 12. The cut must leave the DiT 12 rows.
-        using Tensor connector = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
-        using Tensor directvlm = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
-        FakeEncoder encoder = new(connector, directvlm, directvlmLength: 12);
+        // The directvlm stream is padded to 20 rows; the prompt owns 12. The cut must reach the DiT as exactly those 12 rows.
+        using Tensor connector = Reshape(MingImageFixture.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
+        using Tensor padded = Reshape(MingImageFixture.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
+        using Tensor twelveRows = new(new TensorShape(1, 12, 64), DType.F32);
+        padded.AsSpan<float>()[..(12 * 64)].CopyTo(twelveRows.AsSpan<float>());
 
-        using Tensor latent = pipeline.DenoisePrompt(encoder, "a prompt", width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
-        AssertLatent(latent);
+        FakeEncoder encoder = new(connector, padded, directvlmLength: 12);
+        using Tensor viaPrompt = pipeline.DenoisePrompt(encoder, "a prompt", width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
+        using Tensor cut = pipeline.DenoiseEmbeddings(connector, twelveRows, width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
+        using Tensor allRows = pipeline.DenoiseEmbeddings(connector, padded, width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
+
+        AssertLatent(viaPrompt);
+        Assert.True(viaPrompt.AsSpan<float>().SequenceEqual(cut.AsSpan<float>()), "The cut stream must match the 12-row stream exactly.");
+        Assert.False(allRows.AsSpan<float>().SequenceEqual(cut.AsSpan<float>()), "The 20-row stream must differ: the padding rows are real keys.");
         Assert.Equal(1, encoder.Calls);
     }
 
@@ -237,11 +246,11 @@ public sealed class MingImageSamplerTests
     public void DenoisePrompt_RefusesBatchesAndMismatchedLengths()
     {
         using IBackend cpu = new CpuBackend();
-        using ZImageTransformer transformer = new(MingImageDitParityTests.Config());
+        using ZImageTransformer transformer = new(MingImageFixture.Config());
         using QwenImageVaeDecoder unloadedVae = new(VaeConfig.MingImage);
-        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageDitParityTests.Config());
-        using Tensor connector = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
-        using Tensor directvlm = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
+        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageFixture.Config());
+        using Tensor connector = Reshape(MingImageFixture.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
+        using Tensor directvlm = Reshape(MingImageFixture.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
 
         Assert.Throws<InvalidOperationException>(() => pipeline.DenoisePrompt(
             new FakeEncoder(connector, directvlm, directvlmLength: 21), "p", 96, 64, 2, 1.0f, 7));
@@ -288,7 +297,7 @@ public sealed class MingImageSamplerTests
     /// <summary>Reads a little-endian float32 <c>.npy</c> (v1 or v2 header) as a flat array.</summary>
     private static float[] ReadNpy(string name)
     {
-        using Tensor t = MingImageDitParityTests.Npy(name);
+        using Tensor t = MingImageFixture.Npy(name);
         return t.AsSpan<float>().ToArray();
     }
 }
