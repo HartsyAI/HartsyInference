@@ -68,7 +68,8 @@ public sealed class HfQuantWeightCacheReadOrderTests : IDisposable
     {
         using Tensor f32 = new(shape, DType.F32);
         Span<float> span = f32.AsSpan<float>();
-        for (int i = 0; i < span.Length; i++) span[i] = MathF.Sin(i * 0.013f + seed) * (1 + (i % 7));
+        // Integer arithmetic only, so the values (and the recorded cache hash) are the same on every platform's libm.
+        for (int i = 0; i < span.Length; i++) span[i] = (int)((uint)(i * 2654435761u + (uint)seed * 40503u) % 2001u - 1000) / 256f;
         return f32.CastTo(DType.BF16);
     }
 
@@ -99,7 +100,7 @@ public sealed class HfQuantWeightCacheReadOrderTests : IDisposable
     }
 
     /// <summary>SHA-256 of the cache the converter wrote at 72e843b89, when it produced and read weights in ordinal name order.</summary>
-    private const string ExpectedCacheSha256 = "07EFCD3BB0FEB89131D6A034170215974CBECCA55D30140DC176EE07E710D0CA";
+    private const string ExpectedCacheSha256 = "C6F92B5A1B11CBBCDA442C3848C628DA4647B65B3590CD8ACC115528BDDCEFC0";
 
     /// <summary>Every read the converter issues goes through <see cref="ShardedSafeTensorSet.ReadAhead"/>: per shard the offsets only
     /// ascend, a shard is finished before the next is started, and every read but a tensor's last is a full
