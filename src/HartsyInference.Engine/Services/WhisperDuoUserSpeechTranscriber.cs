@@ -21,6 +21,10 @@ public sealed class WhisperDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     // A later decode times the same word a little differently; the same text starting within this is the same word.
     private const double SameWordToleranceSeconds = 0.5;
 
+    private const int FrameSamples = IDuoUserSpeechTranscriber.SampleRate / 50;
+
+    private const float RelativeVoicedLevel = 0.1f;
+
     private sealed record ContextChunk(int Index, long StartSample, float[] Samples, float Rms);
 
     private readonly ITranscriberLease _lease;
@@ -234,14 +238,14 @@ public sealed class WhisperDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         foreach (WordSegment segment in timed)
         {
             string text = segment.Word.Trim();
-            // A span past the audio is text Whisper invented for its zero padding.
-            if (text.Length == 0 || segment.Start >= length || SpanRms(audio, segment.Start, segment.End) < _options.SilenceRms)
+            double start = segment.Start;
+            double end = Math.Min(segment.End, length);
+            // A span past the audio is text Whisper invented for its zero padding; one over silence is invented too.
+            if (text.Length == 0 || start >= length || !TrimSilence(audio, ref start, ref end))
             {
                 continue;
             }
-            double start = origin + segment.Start;
-            double end = origin + Math.Min(segment.End, length);
-            words.Add(new DuoUserSpeechWord(text, start, Math.Max(start, end), ChunkOf(start), IsFinal: false));
+            words.Add(new DuoUserSpeechWord(text, origin + start, origin + end, ChunkOf(origin + start), IsFinal: false));
         }
         return words;
     }
@@ -337,10 +341,43 @@ public sealed class WhisperDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         return samples.IsEmpty ? 0f : (float)Math.Sqrt(sum / samples.Length);
     }
 
-    private static float SpanRms(float[] audio, double startSeconds, double endSeconds)
+    /// <summary>Trims the silent edges off the span <paramref name="startSeconds"/> to <paramref name="endSeconds"/> of
+    /// <paramref name="audio"/>: Whisper's alignment starts the first word after a pause at the pause's own start, which would
+    /// put it in an earlier chunk. A frame is silent when it is below the silence level or a tenth of the span's loudest
+    /// frame. Returns false when the whole span is silent.</summary>
+    private bool TrimSilence(float[] audio, ref double startSeconds, ref double endSeconds)
     {
         int from = Math.Clamp((int)(startSeconds * IDuoUserSpeechTranscriber.SampleRate), 0, audio.Length);
         int to = Math.Clamp((int)(endSeconds * IDuoUserSpeechTranscriber.SampleRate), from, audio.Length);
-        return Rms(audio.AsSpan(from, to - from));
+        int frames = (to - from + FrameSamples - 1) / FrameSamples;
+        float peak = 0f;
+        for (int f = 0; f < frames; f++)
+        {
+            peak = Math.Max(peak, FrameRms(audio, from, to, f));
+        }
+        if (frames == 0 || peak < _options.SilenceRms)
+        {
+            return false;
+        }
+        float level = Math.Max(_options.SilenceRms, peak * RelativeVoicedLevel);
+        int first = 0;
+        while (FrameRms(audio, from, to, first) < level)
+        {
+            first++;
+        }
+        int last = frames - 1;
+        while (FrameRms(audio, from, to, last) < level)
+        {
+            last--;
+        }
+        startSeconds = (from + first * FrameSamples) / (double)IDuoUserSpeechTranscriber.SampleRate;
+        endSeconds = (from + Math.Min((last + 1) * FrameSamples, to - from)) / (double)IDuoUserSpeechTranscriber.SampleRate;
+        return true;
+    }
+
+    private static float FrameRms(float[] audio, int from, int to, int frame)
+    {
+        int start = from + frame * FrameSamples;
+        return Rms(audio.AsSpan(start, Math.Min(FrameSamples, to - start)));
     }
 }

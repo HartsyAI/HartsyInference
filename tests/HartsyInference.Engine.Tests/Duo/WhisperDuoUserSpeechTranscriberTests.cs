@@ -30,6 +30,9 @@ public sealed class WhisperDuoUserSpeechTranscriberTests
         /// <summary>Seconds every other call shifts every word by, as a re-decode times the same word differently.</summary>
         public double Jitter { get; set; }
 
+        /// <summary>Starts the first word at the start of the context, as Whisper's alignment does for a word after a pause.</summary>
+        public bool FirstWordFromContextStart { get; set; }
+
         public bool Revoked { get; set; }
 
         public bool Disposed { get; private set; }
@@ -56,7 +59,8 @@ public sealed class WhisperDuoUserSpeechTranscriberTests
                     continue;
                 }
                 string heard = stop <= end ? word : word[..Math.Max(1, word.Length / 3)];
-                words.Add(new WordSegment { Word = " " + heard, Start = start - origin, End = Math.Min(stop, end) - origin });
+                double reported = FirstWordFromContextStart && words.Count == 0 ? origin : start;
+                words.Add(new WordSegment { Word = " " + heard, Start = reported - origin, End = Math.Min(stop, end) - origin });
             }
             return words;
         }
@@ -125,8 +129,9 @@ public sealed class WhisperDuoUserSpeechTranscriberTests
         for (int i = 0; i < truth.Length; i++)
         {
             Assert.True(finals[i].IsFinal);
-            Assert.Equal(Lead + truth[i].Start, finals[i].StartSeconds, 3);
-            Assert.Equal(Lead + truth[i].End, finals[i].EndSeconds, 3);
+            // The silent edges of a span are trimmed, so a word sits inside its saved span.
+            Assert.InRange(finals[i].StartSeconds, Lead + truth[i].Start - 1e-3, Lead + truth[i].End);
+            Assert.InRange(finals[i].EndSeconds, finals[i].StartSeconds, Lead + truth[i].End + 1e-3);
             Assert.Equal(ChunkContaining(finals[i].StartSeconds), finals[i].ChunkIndex);
         }
         Assert.Empty(transcriber.Flush());
@@ -210,6 +215,20 @@ public sealed class WhisperDuoUserSpeechTranscriberTests
 
         Assert.DoesNotContain(chunks.SelectMany(chunk => chunk.NewlyFinal.Concat(chunk.Words)), word => word.Text == "Thank you.");
         Assert.Equal(10, chunks.SelectMany(chunk => chunk.NewlyFinal).Count());
+    }
+
+    [Fact]
+    public void AWordTimedFromTheStartOfAPause_StartsWhereItIsVoiced_SoItLandsInItsOwnChunk()
+    {
+        ReplayLease lease = new(Lead) { FirstWordFromContextStart = true };
+        using WhisperDuoUserSpeechTranscriber transcriber = new(lease, "whisper:base");
+
+        List<DuoUserSpeechChunk> chunks = Feed(transcriber, lease, DuoUserSpeechFixture.Stream(Lead, 2.0));
+
+        DuoUserSpeechWord first = chunks.SelectMany(chunk => chunk.NewlyFinal).First();
+        Assert.Equal("Hello", first.Text);
+        Assert.InRange(first.StartSeconds, Lead, Lead + 0.4);
+        Assert.Equal(1, first.ChunkIndex);
     }
 
     [Fact]
