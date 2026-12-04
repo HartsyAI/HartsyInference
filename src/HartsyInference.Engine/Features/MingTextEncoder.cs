@@ -1,0 +1,184 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Utilities;
+using HartsyInference.LLM.Models.Ming;
+using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
+using HartsyInference.ModelAssets.Tokenizers;
+
+namespace HartsyInference.Engine.Features;
+
+/// <summary>The Ming-Image-0.2 text encoder as a diffusion conditioning source: the Ling-mini-2.0 text decoder (with the query tokens and
+/// <c>MultiRouter</c>), the bidirectional Qwen2.5-1.5B connector, and the directvlm projection, loaded from the Comfy-Org text-encoder file
+/// (<c>thinker.*</c>, <c>connector.*</c>, <c>proj_in</c>, <c>proj_out</c>, <c>proj_directvlm</c>, <c>query_tokens</c>, and the embedded
+/// <c>tokenizer_json</c>). Audio is not an input: the encoder takes prompts only, and the upstream audio router is dropped by name in the mapper. The
+/// <c>vision.*</c> and <c>linear_proj.*</c> tensors are not loaded: text-to-image does not use them (the reference-image edit milestone does).</summary>
+/// <remarks>Streams: <see cref="ConnectorStream"/> <c>[B, 256, 2560]</c> and <see cref="DirectVlmStream"/> <c>[B, L, 3840]</c>. Results are cached per
+/// prompt batch in an <see cref="EncodedPromptCache"/> with two slots, one per stream.</remarks>
+public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
+{
+    /// <summary>The connector stream name.</summary>
+    public const string ConnectorStream = "connector";
+
+    /// <summary>The directvlm stream name.</summary>
+    public const string DirectVlmStream = "directvlm";
+
+    private static readonly string[] Streams = [ConnectorStream, DirectVlmStream];
+    private readonly MingConditioningEncoder _encoder;
+    private readonly ILlmTokenizer _tokenizer;
+    private readonly CheckpointSource _source;
+    private readonly List<Tensor> _owned;
+    private readonly EncodedPromptCache _cache = new(Streams.Length);
+    private int _disposed;
+
+    private MingTextEncoder(MingConditioningEncoder encoder, ILlmTokenizer tokenizer, CheckpointSource source, List<Tensor> owned)
+    {
+        _encoder = encoder;
+        _tokenizer = tokenizer;
+        _source = source;
+        _owned = owned;
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<string> StreamNames => Streams;
+
+    /// <summary>Opens the Ming-Image text encoder file at <paramref name="path"/> (a Comfy-Org <c>text_encoders/ming_image_0.2_ling_mini_2.0_*.safetensors</c>).</summary>
+    /// <exception cref="FileNotFoundException">The file is missing.</exception>
+    /// <exception cref="InvalidDataException">A required tensor is missing.</exception>
+    public static MingTextEncoder Load(string path)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        if (!File.Exists(path)) throw new FileNotFoundException("The Ming-Image text encoder file is missing.", path);
+        CheckpointSource source = CheckpointSource.Open(path);
+        List<Tensor> owned = [];
+        GenericTransformer? textModel = null, connector = null;
+        try
+        {
+            IReadOnlyDictionary<string, Tensor> w = source.Weights;
+            foreach (string key in new[] { "query_tokens", "tokenizer_json", "proj_in.weight", "proj_in.bias", "proj_out.weight", "proj_out.bias",
+                         "proj_directvlm.0.weight", "proj_directvlm.1.weight", "proj_directvlm.1.bias" })
+            {
+                if (!w.ContainsKey(key)) throw new InvalidDataException($"Ming-Image text encoder '{Path.GetFileName(path)}' has no '{key}'.");
+            }
+
+            // The text decoder: thinker.* mapped to the engine names (W4A8 decoded to int8, expert stacks split), then the headless load.
+            TransformerConfig textCfg = BailingMoeV2ConfigFactory.MingImageTextEncoder;
+            Dictionary<string, Tensor> text = BailingMoeV2CheckpointMapper.Map(w, textCfg, owned);
+            textModel = new GenericTransformer(textCfg);
+            textModel.LoadWeightsNoLmHead(text, "model");
+
+            // The connector: Qwen2.5-1.5B, int8 ConvRot per layer, loaded headless under connector.* with the int8 companions attached.
+            TransformerConfig connectorCfg = TransformerConfig.Qwen2_5_1_5B with { Bidirectional = true };
+            Dictionary<string, Tensor> connectorSource = new(StringComparer.Ordinal);
+            foreach ((string key, Tensor tensor) in w)
+            {
+                if (key.StartsWith("connector.", StringComparison.Ordinal)) connectorSource[key] = tensor;
+            }
+            Dictionary<string, Tensor> connectorWeights = CheckpointConvertUtils.AttachInt8QuantInfo(connectorSource);
+            connector = new GenericTransformer(connectorCfg);
+            connector.LoadWeightsHeadless(connectorWeights, "connector");
+
+            MingConditioningEncoder encoder = new(new MingConditioningWeights(
+                textModel, textCfg, connector, connectorCfg,
+                HostF32(w, "query_tokens", owned), MingTokens.Real,
+                F32(w, "proj_in.weight", owned), F32(w, "proj_in.bias", owned),
+                F32(w, "proj_out.weight", owned), F32(w, "proj_out.bias", owned),
+                F32(w, "proj_directvlm.0.weight", owned), F32(w, "proj_directvlm.1.weight", owned), F32(w, "proj_directvlm.1.bias", owned)));
+
+            ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(new MemoryStream(w["tokenizer_json"].AsReadOnlySpan<byte>().ToArray()));
+            Logs.Info($"[Ming-Image] text encoder {Path.GetFileName(path)}: BailingMoeV2 {textCfg.NumLayers} layers, connector Qwen2.5-1.5B (bidirectional).");
+            return new MingTextEncoder(encoder, tokenizer, source, owned);
+        }
+        catch
+        {
+            // The transformers are disposed here only when they were not handed to an encoder; an encoder owns them once built.
+            textModel?.Dispose();
+            connector?.Dispose();
+            foreach (Tensor t in owned) t.Dispose();
+            source.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>True when <paramref name="prompt"/> is the last prompt encoded here, so <see cref="Encode"/> returns its cached
+    /// streams without running the encoder. A caller can skip staging the encoder's device weights when this is true.</summary>
+    public bool IsCached(string prompt)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int[] ids = MingPrompt.Build(_tokenizer, prompt);
+        int[] keyIds = KeyOf([ids]);
+        return _cache.TryGet(0, keyIds, 1, out _) && _cache.TryGet(1, keyIds, 1, out _);
+    }
+
+    /// <summary>The cache key of a batch: the ids of every prompt, each followed by a separator.</summary>
+    private static int[] KeyOf(int[][] ids)
+    {
+        List<int> key = [];
+        foreach (int[] prompt in ids)
+        {
+            key.AddRange(prompt);
+            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
+        }
+        return [.. key];
+    }
+
+    /// <inheritdoc/>
+    public NamedConditioning Encode(IBackend backend, IReadOnlyList<string> prompts)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(prompts);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (prompts.Count == 0) throw new ArgumentException("Encode needs at least one prompt.", nameof(prompts));
+
+        int[][] ids = new int[prompts.Count][];
+        for (int i = 0; i < prompts.Count; i++)
+        {
+            ids[i] = MingPrompt.Build(_tokenizer, prompts[i] ?? throw new ArgumentException("A prompt is null.", nameof(prompts)));
+        }
+        int discriminator = prompts.Count;
+        int[] keyIds = KeyOf(ids);
+        // The lengths are a function of the ids, so they are computed once here for cached and fresh results alike: the connector's is the
+        // query rows, the directvlm's is each prompt's real length (the rows the kept-row rule keeps).
+        IReadOnlyList<int> directvlmLengths = ids.Select(i => MingPrompt.RealLength(i, MingTokens.Real)).ToArray();
+        IReadOnlyList<int> connectorLengths = Enumerable.Repeat(MingPrompt.QueryRows, prompts.Count).ToArray();
+        if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm))
+            return Result(connector!, directvlm!, connectorLengths, directvlmLengths);
+
+        MingConditioningStreams streams = _encoder.Encode(backend, ids);
+        _cache.Store(0, keyIds, discriminator, streams.Connector);
+        _cache.Store(1, keyIds, discriminator, streams.DirectVlm);
+        return Result(streams.Connector, streams.DirectVlm, connectorLengths, directvlmLengths);
+    }
+
+    private static NamedConditioning Result(Tensor connector, Tensor directvlm, IReadOnlyList<int> connectorLengths, IReadOnlyList<int> directvlmLengths) =>
+        new(new Dictionary<string, Tensor>(StringComparer.Ordinal) { [ConnectorStream] = connector, [DirectVlmStream] = directvlm },
+            new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal) { [ConnectorStream] = connectorLengths, [DirectVlmStream] = directvlmLengths });
+
+    /// <inheritdoc/>
+    public IEnumerable<Tensor> EnumerateWeights() => _encoder.EnumerateWeights();
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _cache.Dispose();
+        _encoder.Dispose();
+        foreach (Tensor t in _owned) t.Dispose();
+        _source.Dispose();
+    }
+
+    private static Tensor F32(IReadOnlyDictionary<string, Tensor> w, string key, List<Tensor> owned)
+    {
+        Tensor source = w[key];
+        Tensor f32 = TensorCasts.EnsureF32(source);
+        if (!ReferenceEquals(f32, source)) owned.Add(f32);
+        return f32;
+    }
+
+    private static float[] HostF32(IReadOnlyDictionary<string, Tensor> w, string key, List<Tensor> owned) =>
+        F32(w, key, owned).AsReadOnlySpan<float>().ToArray();
+}

@@ -169,23 +169,15 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
     public long HistoryBytes(MiniMaxH3Config config) =>
         (long)CacheRows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
 
-    /// <summary>Refuses a history that cannot fit the memory the backend can still hand out (free plus its pool's unused reserve). A
-    /// backend that reports no memory figure is not checked.</summary>
-    /// <exception cref="ArgumentException">The history is larger than that.</exception>
-    public void RequireHistoryFits(MiniMaxH3Config config, DeviceMemoryUsage memory)
+    /// <summary>Refuses a run whose memory plan (<see cref="DuoMemoryPlan"/>) cannot fit what the backend can still hand out, and returns the plan
+    /// with whether the decoders' weights are placed for their calls.</summary>
+    /// <exception cref="ArgumentException">The run does not fit.</exception>
+    public (DuoMemoryPlan Plan, bool PlacesCodecs) RequireMemory(MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend backend)
     {
-        if (memory.TotalBytes <= 0)
-        {
-            return;
-        }
-        long available = memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
-        long history = HistoryBytes(config);
-        if (history > available)
-        {
-            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
-                $"The Duo history needs {history / 1e9:F1} GB on the device and {available / 1e9:F1} GB is available. Lower "
-                + $"Extra[\"{DuoRecipePipeline.WindowFramesKey}\"] or the resolution."));
-        }
+        ArgumentNullException.ThrowIfNull(codecs);
+        ArgumentNullException.ThrowIfNull(backend);
+        DuoMemoryPlan plan = DuoMemoryPlan.For(this, config, codecs, width, height, backend);
+        return (plan, plan.RequireFits(backend.GetDeviceMemoryUsage(), width, height));
     }
 
     /// <summary>Block <paramref name="index"/> on the 24 fps clock: each latent frame starts where the frames before it end.</summary>

@@ -133,6 +133,12 @@ public sealed record MoeConfig
     /// <summary>Number of expert groups kept per token under group-limited routing (DeepSeek-V3 <c>topk_group</c>).</summary>
     public int ExpertGroupUsedCount { get; init; }
 
+    /// <summary>Named routers for per-row selection (BailingMoeV2 <c>MultiRouter</c>): router <c>n</c> reads <c>mlp.n.weight</c> and
+    /// <c>mlp.n.e_score_correction_bias</c>. The first name is <c>gate</c>. The caller passes one index into this list per row, and each row's
+    /// experts come entirely from its own router. Null (default) is the single <c>mlp.gate</c> router. Requires sigmoid scoring under
+    /// group-limited routing, and refuses split-feature, learned-scale and latent routing.</summary>
+    public IReadOnlyList<string>? RouterNames { get; init; }
+
     /// <summary>Multiplier applied to the routed-expert weights (DeepSeek-V3 <c>routed_scaling_factor</c>, default 1). Ignored under
     /// <see cref="LearnedRoutedScale"/>.</summary>
     public float RoutedScalingFactor { get; init; } = 1f;
@@ -289,6 +295,11 @@ public sealed record TransformerConfig
 
     /// <summary>Whether the FFN is gated (SwiGLU/GeGLU: <c>down(act(gate(x)) · up(x))</c>, the Llama/Qwen/Gemma default) or a plain non-gated MLP (<c>down(act(up(x)))</c>, no <c>gate_proj</c>) for GPT-2/Falcon/BLOOM/MPT/Nemotron/StarCoder.</summary>
     public bool GatedFfn { get; init; } = true;
+
+    /// <summary>Bidirectional self-attention: every query row sees every key of the prefill, with no causal mask (<c>false</c>, causal, by default).
+    /// Only a single prefill from an empty cache at position 0 is defined; graph decode and batched decode refuse it, and <see cref="GenericTransformer.ForwardEmbeds"/> refuses a
+    /// chunked or continued call by name.</summary>
+    public bool Bidirectional { get; init; }
 
     /// <summary>Whether the output (o_proj) and FFN (up/down/gate) projections carry a bias; <c>true</c> for the GPT-2/Falcon/BLOOM/MPT/StarCoder lineage, <c>false</c> for Llama/Qwen/Gemma. Loaded only when the bias tensors are present, so a stray <c>true</c> on a biasless model is harmless.</summary>
     public bool FfnBias { get; init; }

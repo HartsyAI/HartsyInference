@@ -33,6 +33,10 @@ public sealed class Qwen3VlDuoIntentForward : IDuoIntentForward, IDisposable
     /// <inheritdoc/>
     public int HiddenSize { get; }
 
+    /// <summary>When set, sees the logits after each forward's last token (over the model's vocabulary) before the greedy pick: a diagnostic
+    /// hook for reading how close a decision was (the <c>&lt;speak&gt;</c> against the <c>&lt;wait&gt;</c> logit). The array is borrowed.</summary>
+    public Action<float[]>? LogitsObserver { get; set; }
+
     /// <inheritdoc/>
     public DuoIntentForwardResult Forward(int[] ids, IReadOnlyList<DuoIntentVisual> visuals, IReadOnlyList<int> selected)
     {
@@ -48,6 +52,7 @@ public sealed class Qwen3VlDuoIntentForward : IDuoIntentForward, IDisposable
         }
         int start = _session.Length;
         float[] logits = _session.ForwardLogits(ids, blocks);
+        LogitsObserver?.Invoke(logits);
         float[] rows = new float[selected.Count * HiddenSize];
         for (int i = 0; i < selected.Count; i++)
         {

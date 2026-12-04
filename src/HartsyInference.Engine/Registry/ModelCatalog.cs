@@ -1867,6 +1867,19 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Licence: MIT (model card and repository LICENSE), ungated. Structural: the resolver, the catalog and the
+                // CLI mapping exist; the recipe, pipeline and sampler are the next PR, so it is not CLI-drivable yet.
+                Id = "ming-image", Modality = img, DisplayName = "Ming-Image 0.2 Design", Architecture = "Z-Image S3-DiT (Ling-mini-2.0 text encoder)",
+                Status = ModelStatus.Structural, CliDrivable = false, HuggingFaceRepo = "inclusionAI/Ming-Image-0.2-Design",
+                Assets = new ModelAsset[]
+                {
+                    SideModels.MingImageDit02DesignInt8,
+                    SideModels.MingImageTextEncoder02Int8ConvRot,
+                    SideModels.MingImageVae,
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "zimage", Modality = img, DisplayName = "Z-Image Turbo", Architecture = "NextDiT (Qwen3-4B)", Status = ok,
                 CliDrivable = true, // `hartsy image -m zimage` verified end-to-end 2026-07-21
                 Assets = new ModelAsset[]

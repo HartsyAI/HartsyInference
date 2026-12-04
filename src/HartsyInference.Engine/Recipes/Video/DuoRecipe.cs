@@ -135,7 +135,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 throw new NotSupportedException(
                     "Duo needs the full MiniMax-H3 Ref2VA backbone with audio and unpruned adaLN; this checkpoint is a different build.");
             }
-            CheckPlannedRequest(context, config);
+            // The codecs are mapped, not uploaded, so they cost nothing here; the plan check below needs their size.
+            DuoCodecs codecs = loadCodecs(assets, loaders);
+            CheckPlannedRequest(context, config, codecs);
             if (assets.MergedGeometry is { } geometry && geometry != (config.NumAttentionHeads, config.AttentionHeadDim))
             {
                 throw new NotSupportedException(
@@ -161,7 +163,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             }
             if (assets.Merged)
             {
-                Logs.Info($"[DuoRecipe] Reading the merged repack in '{Path.GetDirectoryName(assets.BackboneShards[0])}'; no load-time merge.");
+                Logs.Info($"[DuoRecipe] Reading the {(assets.Quantized ? "int8 quantized" : "merged")} repack in "
+                    + $"'{Path.GetDirectoryName(assets.BackboneShards[0])}'; no load-time merge.");
             }
             else
             {
@@ -169,6 +172,15 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 // Merged before LoadWeights, since device caches are keyed on the tensor a layer captured.
                 DuoMergeOptions options = new() { Heads = config.NumAttentionHeads, HeadDim = config.AttentionHeadDim };
                 loaders.AddRange(DuoRepacker.MergeInto(weights, lora, options, line => Logs.Info($"[DuoRecipe] {line}")));
+            }
+            if (assets.Quantized)
+            {
+                PrepareQuantized(context, weights, config.NumLayers, loaders);
+            }
+            else if (weights.FirstOrDefault(w => w.Value.DType == DType.I8).Key is { } packed)
+            {
+                throw new InvalidDataException(
+                    $"'{packed}' is int8, but the folder's manifest does not name 'DuoRepack quantize'; it was changed after the repack.");
             }
             transformer.LoadWeights(weights);
 
@@ -182,7 +194,6 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 // Cached casts of a build this size grow without bound. The released DiT without its block adaln_proj is about 40 GB.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe");
             }
-            DuoCodecs codecs = loadCodecs(assets, loaders);
             long residentBytes = weightBytes + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, context.Backend);
             return new DuoRecipePipeline(context.Backend, transformer, config, codecs, residentBytes, loaders, distilled);
         }
@@ -194,9 +205,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
     }
 
-    /// <summary>Runs the request and history checks of a service-bound plan before the merge, so a request that cannot run does not cost
+    /// <summary>Runs the request and memory checks of a service-bound plan before the merge, so a request that cannot run does not cost
     /// one. <see cref="DuoRecipePipeline.Generate"/> repeats them, since the pipeline is cached.</summary>
-    private void CheckPlannedRequest(RecipeContext context, MiniMaxH3Config config)
+    private void CheckPlannedRequest(RecipeContext context, MiniMaxH3Config config, DuoCodecs codecs)
     {
         if (context.VideoPlan?.RequestBinding is null)
         {
@@ -205,7 +216,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         VideoPlan plan = VideoRequestExecutionBinding.RequirePlannedState(context.VideoPlan);
         VideoRequest planned = plan.EffectiveSettings.Apply(plan.RequestBinding!.Request);
         DuoRunInput input = DuoRunInput.Read(planned, plan.EffectiveSettings, config, distilled);
-        input.RequireHistoryFits(config, context.Backend.GetDeviceMemoryUsage());
+        input.RequireMemory(config, codecs, plan.EffectiveSettings.Width, plan.EffectiveSettings.Height, context.Backend);
     }
 
     /// <summary>The flow times of this release's sampler (<see cref="DuoRunInput.StageTimes"/>), which the AdaLN tables hold.</summary>
@@ -260,6 +271,41 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
     private static bool IsBlockAdalnProj(string key) =>
         key.StartsWith("blocks.", StringComparison.Ordinal) && key.Contains(".adaln_proj.", StringComparison.Ordinal);
 
+    /// <summary>Checks that every block linear of a quantized repack loaded as int8 with its scale folded on, then widens on the host what the
+    /// backend cannot hold packed (CUDA keeps the int8 rows; a backend without an int8 path gets BF16). The widened copies join
+    /// <paramref name="loaders"/>.</summary>
+    /// <exception cref="InvalidDataException">A block linear is not an <c>int8_tensorwise</c> weight with a row scale, or the repack does not hold
+    /// the four linears of every block.</exception>
+    private static void PrepareQuantized(RecipeContext context, Dictionary<string, Tensor> weights, int layers, List<IDisposable> loaders)
+    {
+        int int8 = 0;
+        foreach ((string key, Tensor weight) in weights)
+        {
+            if (!DuoQuantizer.IsQuantizedLinear(key, out _))
+            {
+                continue;
+            }
+            if (weight.DType != DType.I8 || weight.QuantInfo is not { Format: DuoQuantizer.QuantFormat, RowScale: not null })
+            {
+                throw new InvalidDataException(
+                    $"'{key}' of the quantized repack loaded as {weight.DType} without an {DuoQuantizer.QuantFormat} row scale; the folder is not a "
+                    + "DuoRepack quantize output.");
+            }
+            int8++;
+        }
+        int expected = DuoQuantizer.BlockLinears.Count * layers;
+        if (int8 != expected)
+        {
+            throw new InvalidDataException($"The quantized repack holds {int8} int8 block linears; {layers} blocks need {expected}.");
+        }
+        // BF16, the backbone's own dtype, rather than the policy's F16 default, so a widened weight adds no rounding beyond the int8 step.
+        QuantizedWeightPolicy.PreparedWeights prepared = QuantizedWeightPolicy.PrepareForBackend(weights, context.Backend, DType.BF16);
+        loaders.Add(prepared);
+        RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe", onlyWithoutNativeFp8Gemm: true);
+        Logs.Info($"[DuoRecipe] Quantized repack: {int8} int8 block linears, {prepared.WidenedCount} widened to BF16 on the host for "
+            + $"{context.Backend.Capabilities.Name}.");
+    }
+
     private DuoLoraSource OpenLora(string directory)
     {
         string prefix = distilled ? DistilledFamilyPrefix : CausalFamilyPrefix;
@@ -287,9 +333,19 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         // Upstream decodes each audio block on its own, so the stream takes no context and no lookahead.
         return new DuoCodecs(backend => DuoVideoStreamDecoder.ForH3(video, backend),
             backend => DuoAudioStreamDecoder.ForH3(audio, backend, spec, lookaheadSteps: 0, contextSteps: 0),
-            () => video.EnumerateWeights().Concat(audio.EnumerateWeights()))
+            video.EnumerateWeights, audio.EnumerateWeights)
         {
             ReferenceEncoder = encoder,
+            DecodeBytes = (width, height) => DecodeBytes(video, width, height),
         };
+    }
+
+    /// <summary>Device bytes the largest Duo decode of a <paramref name="width"/> x <paramref name="height"/> run holds beside the codec weights:
+    /// the video decoder's longest window and the published block's RGB crop. The audio decode runs on its own and is far smaller.</summary>
+    internal static long DecodeBytes(MiniMaxH3VideoVaeDecoder video, int width, int height)
+    {
+        int ratio = video.Config.VaeRatio;
+        return video.EstimateDecodeBytes(DuoVideoDecodePlan.MaxWindowLatents, height / ratio, width / ratio)
+            + ((long)video.Config.OutChannels * DuoCodecSpec.Get("duo_5_17").Frames * width * height * sizeof(float));
     }
 }

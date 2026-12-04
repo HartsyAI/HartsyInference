@@ -1,4 +1,5 @@
 using HartsyInference.Core.Configuration;
+using HartsyInference.Engine.Recipes.Image;
 
 namespace HartsyInference.Engine;
 
@@ -833,6 +834,52 @@ public static class SideModels
         TargetName = "Taesd/flux_decoder.safetensors",
         Role = "vae",
         Sha256 = null
+    };
+
+    // ── Ming-Image 0.2 Design (Comfy-Org/Ming-Image, MIT, ungated). Each hash is the manifest's; the resolver identifies a file by it. ──
+
+    /// <summary>Ming-Image 0.2 Design transformer, int8 ConvRot: the build SwarmUI pairs with the int8 text encoder.</summary>
+    public static readonly ModelAsset MingImageDit02DesignInt8 = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "diffusion_models/" + MingImageManifest.Dit02DesignInt8ConvRot.FileName,
+        TargetSubdir = "Stable-Diffusion/Ming-Image",
+        TargetName = MingImageManifest.Dit02DesignInt8ConvRot.FileName,
+        Role = "transformer",
+        Sha256 = MingImageManifest.Dit02DesignInt8ConvRot.Sha256,
+    };
+
+    /// <summary>Ming-Image 0.2 Ling-mini-2.0 text encoder (with connector, projectors and embedded tokenizer), int8 ConvRot.</summary>
+    public static readonly ModelAsset MingImageTextEncoder02Int8ConvRot = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "text_encoders/" + MingImageManifest.TextEncoder02Int8ConvRot.FileName,
+        TargetSubdir = "text_encoders",
+        TargetName = "Ming-Image/" + MingImageManifest.TextEncoder02Int8ConvRot.FileName,
+        Role = "text encoder",
+        Sha256 = MingImageManifest.TextEncoder02Int8ConvRot.Sha256,
+    };
+
+    /// <summary>Ming-Image 0.2 Ling-mini-2.0 text encoder, w4a8.</summary>
+    public static readonly ModelAsset MingImageTextEncoder02W4A8 = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "text_encoders/" + MingImageManifest.TextEncoder02W4A8.FileName,
+        TargetSubdir = "text_encoders",
+        TargetName = "Ming-Image/" + MingImageManifest.TextEncoder02W4A8.FileName,
+        Role = "text encoder",
+        Sha256 = MingImageManifest.TextEncoder02W4A8.Sha256,
+    };
+
+    /// <summary>Ming-Image VAE: the Qwen-Image VAE with a 4-channel decoder head, shared by both releases.</summary>
+    public static readonly ModelAsset MingImageVae = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "vae/" + MingImageManifest.Vae.FileName,
+        TargetSubdir = "VAE",
+        TargetName = "Ming-Image/" + MingImageManifest.Vae.FileName,
+        Role = "vae",
+        Sha256 = MingImageManifest.Vae.Sha256,
     };
 
     // ── CLIP-Vision (folder = "ClipVision") ──

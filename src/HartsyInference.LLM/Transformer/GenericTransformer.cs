@@ -301,6 +301,17 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <inheritdoc/>
     public int ExpertHiddenSize => _cfg.HiddenSize;
 
+    /// <summary>Per-row router indices (BailingMoeV2 named routers: 0 gate, 1 image_gate) for the next forward, one entry per row of its token batch;
+    /// null (default) sends every row to the first router. Set by the caller before the forward. The MoE blocks refuse a length that does not match the rows.</summary>
+    public int[]? MoeRowRouters
+    {
+        get => _layers.Length > 0 ? _layers[0].MoeRowRouters : null;
+        set { foreach (Layer layer in _layers) layer.MoeRowRouters = value; }
+    }
+
+    /// <summary>The MoE block of a layer (test access to its routing), or null for a dense layer.</summary>
+    internal MoeFeedForward? MoeBlockOf(int layer) => _layers[layer].MoeBlock;
+
     /// <inheritdoc/>
     public int ExpertIntermediateSize => _cfg.Moe?.MoeIntermediateSize ?? 0;
 
@@ -372,9 +383,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     }
 
     /// <summary>Runs the full stack across a layer-split placement: one <see cref="ForwardEmbeds"/> call per stage on that stage's backend, final norm and cache advance only on the last, and a HOST-staged hidden handoff between stages. Not supported for Gemma-4 PLE (per-layer inputs are computed against the full stack).</summary>
-    /// <remarks>The host-staged handoff (the read fires the producing backend's lazy D2H; the next stage re-uploads — ~T×hidden F32 per boundary, 16-32 KB at decode) works on any hardware; a direct <c>CopyFromPeer</c> boundary is a measured follow-up. <paramref name="crossStates"/> (mllama gated cross-attention) is produced once by the caller — presumed resident/computed on stage 0's backend — and peer-copied fresh onto every OTHER stage that owns a cross-attention layer via <see cref="IBackend.CopyFromPeer"/> (mirrors <c>QwenImageTransformer.ForwardSharded</c>'s <c>temb</c> handoff, copied fresh from the master at each boundary since it never changes within one call). Paid on every call that reaches a cross-attention-owning stage — a persistent per-stage cache is a measured follow-up.</remarks>
+    /// <remarks>The host-staged handoff (the read fires the producing backend's lazy D2H; the next stage re-uploads — ~T×hidden F32 per boundary, 16-32 KB at decode) works on any hardware; a direct <c>CopyFromPeer</c> boundary is a measured follow-up. <paramref name="crossStates"/> (mllama gated cross-attention) is produced once by the caller — presumed resident/computed on stage 0's backend — and peer-copied fresh onto every OTHER stage that owns a cross-attention layer via <see cref="IBackend.CopyFromPeer"/> (mirrors <c>QwenImageTransformer.ForwardSharded</c>'s <c>temb</c> handoff, copied fresh from the master at each boundary since it never changes within one call). Paid on every call that reaches a cross-attention-owning stage — a persistent per-stage cache is a measured follow-up.
+    /// <para><paramref name="rope"/> and <paramref name="layerAddends"/> (Qwen3-VL's M-RoPE tables and deepstack) are host tensors each stage reads as
+    /// <see cref="ForwardEmbeds"/> does; an addend applies on the stage that runs its layer.</para></remarks>
     public Tensor ForwardEmbedsStaged(LlmPlacement placement, Tensor embeds, int t, int posStart, IKvCache cache,
-        ReadOnlySpan<int> tokenIds = default, Tensor? crossStates = null, int crossLen = 0, CancellationToken cancel = default, Action<int, Tensor>? layerTap = null)
+        ReadOnlySpan<int> tokenIds = default, Tensor? crossStates = null, int crossLen = 0, CancellationToken cancel = default, Action<int, Tensor>? layerTap = null,
+        MultimodalRope? rope = null, IReadOnlyList<Tensor?>? layerAddends = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(placement);
@@ -382,7 +396,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             throw new ArgumentException($"Placement covers {placement.LayerCount} layers; model has {_layers.Length}.");
         if (placement.IsSingle)
             return ForwardEmbeds(placement.Stages[0].Backend, embeds, t, posStart, cache,
-                crossStates: crossStates, crossLen: crossLen, tokenIds: tokenIds, cancel: cancel, layerTap: layerTap);
+                crossStates: crossStates, crossLen: crossLen, tokenIds: tokenIds, cancel: cancel, layerTap: layerTap, rope: rope,
+                layerAddends: layerAddends);
         if (_cfg.PerLayerEmbeddingDim > 0)
             throw new NotSupportedException("Layer-split placement does not support Gemma-4 per-layer embeddings yet.");
 
@@ -415,7 +430,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 next = ForwardEmbeds(stage.Backend, hidden, t, posStart, cache,
                     applyFinalNorm: last, startLayer: stage.StartLayer, endLayer: stage.EndLayer,
-                    crossStates: stageCross, crossLen: crossLen, tokenIds: tokenIds, advanceCache: last, cancel: cancel, layerTap: layerTap);
+                    crossStates: stageCross, crossLen: crossLen, tokenIds: tokenIds, advanceCache: last, cancel: cancel, layerTap: layerTap,
+                    rope: rope, layerAddends: layerAddends);
             }
             catch
             {
@@ -500,6 +516,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         IReadOnlyList<Tensor?>? layerAddends = null)
     {
         ThrowIfDisposed();
+        if (_cfg.Bidirectional)
+        {
+            if (_cfg.Mla is not null || _cfg.Indexer is not null)
+                throw new NotSupportedException("Bidirectional attention is built for standard attention only; MLA and sparse-indexer attention are causal.");
+            if (posStart != 0 || cache.CurrentLength != 0 || !advanceCache)
+                throw new NotSupportedException("Bidirectional attention runs one prefill from an empty cache at position 0; a continued or chunked call is not defined.");
+        }
         int last = endLayer ?? _layers.Length;
         if (startLayer < 0 || last > _layers.Length || startLayer > last)
             throw new ArgumentException($"Invalid layer range [{startLayer}, {last}) for a stack of {_layers.Length}.");
@@ -966,6 +989,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         HartsyInference.LLM.Generation.DeviceSamplerConfig? sampler = null, ulong rngState = 0, ulong embedRow = 0)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         bool applyRepPenalty = repetitionPenalty != 1.0f && history != 0 && historyCount != 0;
         if (applyRepPenalty) backend.AppendTokenHistoryStep(history, historyCount, deviceTokenId);
 
@@ -1069,6 +1093,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         Tensor cosTable, Tensor sinTable, ulong devicePos, Tensor outHidden)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1092,6 +1117,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         Tensor cosTable, Tensor sinTable, ulong devicePos, Tensor outHidden)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1107,6 +1133,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     public Tensor ForwardBatchDecode(IBackend backend, Tensor embeds, ReadOnlySpan<int> positions, IKvCache[] caches)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Batched decode");
         if (_cfg.Indexer is not null) throw new NotSupportedException("Batched decode does not run sparse-attention indexer models.");
         int b = (int)embeds.Shape[1];
         if (positions.Length != b || caches.Length != b)
@@ -1276,6 +1303,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// site, and this helper neither knows nor assumes.</summary>
     private static Tensor MakeResident(IBackend backend, Tensor source) => ProjectionOps.MakeResident(backend, source);
 
+    /// <summary>Refuses a bidirectional model on a decode path that is causal-only (graph decode, batched decode).</summary>
+    private void RefuseBidirectional(string path)
+    {
+        if (_cfg.Bidirectional)
+            throw new NotSupportedException($"{path} is causal; a bidirectional model (TransformerConfig.Bidirectional) runs only through ForwardEmbeds prefill.");
+    }
+
     private void ThrowIfDisposed()
     {
         if (_disposed != 0) throw new ObjectDisposedException(nameof(GenericTransformer));
@@ -1306,6 +1340,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     private sealed class Layer
     {
+        /// <summary>The MoE block of this layer, or null for a dense layer.</summary>
+        internal MoeFeedForward? MoeBlock => _moe;
+
+        /// <summary>Per-row router indices for the next forward (see <see cref="GenericTransformer.MoeRowRouters"/>); set by the owner, read by the MoE block.</summary>
+        internal int[]? MoeRowRouters;
+
         private readonly TransformerConfig _cfg;
         private Tensor? _inNorm, _postNorm;       // pre-attn norm; pre-MLP norm (Gemma: pre_feedforward)
         private Tensor? _postAttnNorm, _postFfnNorm;   // Gemma sandwich norms (post-attn / post-FFN, pre-residual)
@@ -1457,7 +1497,9 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 if (_cfg.AttentionBias) throw new NotSupportedException("A fused qkv_proj checkpoint with attention biases is not supported; the biases would have to be fused with it.");
                 Tensor fused = w[$"{prefix}.self_attn.qkv_proj.weight"];
-                if (fused.QuantInfo is not null) throw new NotSupportedException($"{prefix}.self_attn.qkv_proj.weight carries per-row quantization scales; row views of it would lose them.");
+                // Per-row scales narrow with their rows (QuantWeightInfo.SliceRows); only int8_tensorwise is sliced. Every other format keeps the refusal.
+                if (fused.QuantInfo is { } fusedQuant && fusedQuant.Format != "int8_tensorwise")
+                    throw new NotSupportedException($"{prefix}.self_attn.qkv_proj.weight is {fusedQuant.Format}; its row views would lose the per-row scales. Only int8_tensorwise splits.");
                 long qRows = (long)_cfg.NumHeads * _cfg.HeadDimFor(layerIndex), kvRows = (long)_cfg.NumKvHeads * _cfg.HeadDimFor(layerIndex);
                 if (fused.Shape.Rank != 2 || fused.Shape[0] != qRows + 2 * kvRows)
                     throw new InvalidDataException($"{prefix}.self_attn.qkv_proj.weight must have {qRows + 2 * kvRows} rows (q {qRows} + k {kvRows} + v {kvRows}), got {fused.Shape}.");
@@ -1465,6 +1507,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 _qW = fused.SliceRows(0, qRows);
                 _kW = fused.SliceRows(qRows, kvRows);
                 _vW = fused.SliceRows(qRows + kvRows, kvRows);
+                if (fused.QuantInfo is { } qkvInfo)
+                {
+                    string key = $"{prefix}.self_attn.qkv_proj.weight";
+                    _qW.QuantInfo = qkvInfo.SliceRows(0, qRows, key);
+                    _kW.QuantInfo = qkvInfo.SliceRows(qRows, kvRows, key);
+                    _vW.QuantInfo = qkvInfo.SliceRows(qRows + kvRows, kvRows, key);
+                }
                 _qkvSplitsAreViews = true;
             }
             else
@@ -1645,7 +1694,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         {
             if (_moe is not null)
             {
-                Tensor moeOut = _moe.Forward(backend, preMlp, n);
+                Tensor moeOut = _moe.Forward(backend, preMlp, n, null, MoeRowRouters);
                 preMlp.Dispose();
                 return moeOut;
             }
@@ -1991,7 +2040,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 new KvAttentionCall
                 {
                     KvLength = posStart + t, QueryOffset = posStart, SlidingWindow = window, Softcap = _cfg.AttnLogitSoftcap,
-                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias,
+                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias, Bidirectional = _cfg.Bidirectional,
                 });
             blockBias?.Dispose();
             attn = NormHeads(backend, attn);

@@ -92,7 +92,7 @@ public static class GenerationDispatch
                 ? new IpAdapter { PromptImages = [.. promptPaths.Select(LoadImage)] } : null,
             ReferenceImages = SplitPaths(parameters.GetStringOrNull("reference-images")) is { Length: > 0 } refPaths
                 ? [.. refPaths.Select(LoadImage)] : null,
-            Components = BuildImageComponents(parameters),
+            Components = BuildImageComponents(parameters, spec),
             Extra = BuildImageExtra(parameters),
         };
 
@@ -841,15 +841,27 @@ public static class GenerationDispatch
         return duo ? null : "blurry, low quality, distorted, watermark";
     }
 
-    /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.</summary>
-    private static ComponentOverrides? BuildImageComponents(ParamState parameters)
+    /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
+    /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies
+    /// it); every other family keeps the Qwen slot.</summary>
+    internal static ComponentOverrides? BuildImageComponents(ParamState parameters, ModelSpec spec)
     {
         string? vae = parameters.GetStringOrNull("vae");
         string? textEncoder = parameters.GetStringOrNull("text-encoder");
         string? vision = parameters.GetStringOrNull("vision-encoder");
-        return vae is null && textEncoder is null && vision is null
-            ? null
-            : new ComponentOverrides { Vae = vae, Qwen = textEncoder, TextEncoderVision = vision };
+        if (vae is null && textEncoder is null && vision is null)
+        {
+            return null;
+        }
+        bool ming = string.Equals(spec.Catalog?.Id, "ming-image", StringComparison.Ordinal)
+            || (textEncoder is not null && spec.LocalPath is not null && MingImagePackageResolver.IsMingImagePath(spec.LocalPath));
+        return new ComponentOverrides
+        {
+            Vae = vae,
+            Qwen = ming ? null : textEncoder,
+            Ling = ming ? textEncoder : null,
+            TextEncoderVision = vision,
+        };
     }
 
     private static ComponentOverrides? BuildVideoComponents(ParamState parameters)
