@@ -51,4 +51,9 @@ public enum ModelArchitecture
     /// <summary>Z-Image NextDiT (<c>noise_refiner</c> + <c>context_refiner</c> stacks). Turbo, Base and their
     /// fine-tunes such as NitroFusion2 share this layout; the variant is chosen by the recipe, not here.</summary>
     ZImage,
+
+    /// <summary>Ming-Image S3-DiT (Z-Image layout plus the <c>attention.comfy_attention.config</c> tensors of its int8 build). Both
+    /// capabilities and both releases share it; the package resolver picks capability and release, not this enum. The bf16 builds
+    /// carry no such tensor and are not detected here.</summary>
+    MingImage,
 }
