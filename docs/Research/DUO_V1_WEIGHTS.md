@@ -233,7 +233,7 @@ The 640x832 run failed after its second denoise step with `OutOfVramException`: 
 
 `--full-precision` (none by default, as in the published H3 image int8 build) stores the named layers unrotated with `full_precision_matrix_mult`. CUDA then dequantizes them on the device and runs a dense GEMM, so their activations are not quantized. They are unrotated because the device unpack takes unrotated rows only (and needs the device dequant kernels); a rotated full-precision layer would be dequantized on the host on every call. The H3 MLP calls fc2 through a plain linear, which that unpack serves (read from the code, not run).
 
-**Measured on the CPU (this PC, 2026-12-04, commit `780ed9f2e`).** The int8 path here is the CPU's (weight-only: dequantized to BF16, F32 activations), so none of these rows includes CUDA's activation quantization.
+**Measured on the CPU (this PC, 2026-12-04, commit `aadd97057`).** The int8 path here is the CPU's (weight-only: dequantized to BF16, F32 activations), so none of these rows includes CUDA's activation quantization.
 
 | What | Checkpoint | Reference | Metric | Result |
 |---|---|---|---|---|
