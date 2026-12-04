@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
@@ -107,6 +108,22 @@ public sealed class Qwen4EngineParityTests
         using Qwen4ReferenceModel reference = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"), c => c with { IndexerBudget = 0 });
         using Qwen4Model engine = Qwen4Model.Load(Path.Combine(dir, "model"), backend, c => c with { IndexerBudget = 0 });
         AssertClose("empty rows", reference.Logits(ids), engine.Logits(ids));
+    }
+
+    /// <summary>A backend with no Qwen4 path is refused by name at load, before any backend op runs.</summary>
+    [Fact]
+    public void Load_RefusesNonCpuBackend()
+    {
+        IBackend other = DispatchProxy.Create<IBackend, NonCpuBackendStub>();
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => Qwen4Model.Load(Path.Combine(Root, "tiny", "model"), other));
+        Assert.Contains("CPU backend only", ex.Message);
+    }
+
+    /// <summary>Any call on this stand-in fails the test: the load-time refusal must not reach the backend.</summary>
+    public class NonCpuBackendStub : DispatchProxy
+    {
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) =>
+            throw new InvalidOperationException($"backend call {targetMethod?.Name} before the Qwen4 refusal");
     }
 
     private static int[] ReadIds(string dir) =>
