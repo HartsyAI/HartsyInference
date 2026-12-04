@@ -221,6 +221,37 @@ The 640x832 run failed after its second denoise step with `OutOfVramException`: 
 
 **Not verified:** pictures or quality, parity with upstream, a conditioned generation, 640x1024, and any size above 448x640 on the 4090.
 
+## Int8 repack of the Realization DiT (B8, 2026-12-04)
+
+`DuoRepack quantize --merged <dir> --out <dir> [--group 256] [--full-precision none|<layer,...>]` reads a `DuoRepack merge --drop-adaln` output (the LoRA already merged and rounded into BF16 as upstream merges it) and writes it in the layout of the published MiniMax-H3 int8 build. The four linears of each of the 50 blocks (`attn.qkv_proj`, `attn.out_proj`, `mlp.fc1`, `mlp.fc2`) become ConvRot-rotated I8 rows (`.weight`), an F32 per-row `.weight_scale [rows, 1]` and a `.comfy_quant` descriptor `{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}`. Every other tensor is copied byte for byte. The output folder must be new or empty; the merge it reads is checked against its manifest and never written.
+
+**Kept as stored (BF16 or F32):** norms and q/k norms, both patch projections, `condition_proj`, the time embedder, the two token-refiner blocks (text rows only), the final layer (its `adaln_proj` and both heads), `rope.inv_freq`. The block `adaln_proj` layers are absent; the AdaLN tables replace them. This set matches the header of the published H3 image int8 build (read 2026-12-04: the same four linears of the 50 blocks are I8, token refiner and final layer BF16/F32) and the `ignore` list of the ModelOpt FP8 release (plan §2.2).
+
+**Size, computed from the shapes, not measured:** 50 × (21,504 × 5,376 + 5,376 × 7,168 + 28,672 × 5,376 + 5,376 × 14,336) = 19,267,584,000 int8 weights (19.27 GB) plus 12 MB of scales, plus about 0.84B BF16/F32 parameters (about 1.7 GB): about 21 GB, against 38 GB for the BF16 `--drop-adaln` merge.
+
+**Loader.** The recipe reads it in `realization/merged` like a BF16 merge: the manifest names `DuoRepack quantize`, format `int8_tensorwise` and `drop_adaln true`, and carries the merge's `lora_sha256`, `backbone_identity`, family, alpha, qkv input, heads and head dim, checked as for a merge (another release's LoRA or family is refused). It also records the merge folder and its manifest's sha256. The table file is required. A block linear that does not arrive as I8 with its row scale is refused at load. CUDA keeps the rows packed: its resident int8 GEMM rotates the activations and quantizes them per token (W8A8). A backend without an int8 path (the CPU) widens them to BF16 on the host.
+
+`--full-precision` (none by default, as in the published build) stores the named layers unrotated with `full_precision_matrix_mult`. CUDA then dequantizes them on the device and runs a dense GEMM, so their activations are not quantized. They are unrotated because the device unpack takes unrotated rows only; a rotated full-precision layer would be dequantized on the host on every call.
+
+**Measured on the CPU (this PC, 2026-12-04, commit `29c012d0b`).** The int8 path here is the CPU's (weight-only: dequantized to BF16, F32 activations), so none of these rows includes CUDA's activation quantization.
+
+| What | Checkpoint | Reference | Metric | Result |
+|---|---|---|---|---|
+| Decode error per tensor class, real shapes | H3 image DiT `minimax_h3_image_pruned_bf16.safetensors` (trained H3 block linears with Duo's four block shapes; **not the Duo weights**, which are not on this PC), blocks 0, 16, 33, 49 | the BF16 weights | relative L2 of the weight, and of its product with 8 Gaussian input rows | qkv 9.40e-3 to 9.45e-3, out_proj 1.00e-2 to 1.24e-2, fc1 9.40e-3 to 9.44e-3, fc2 9.90e-3 to 1.01e-2 (products within 1% of these); bound 2e-2 set before the run |
+| Codec against the published build | the same file and `minimax_h3_image_pruned_int8_convrot.safetensors`, block 0 | the published int8 rows | scales; levels | scales equal to 2.1e-7 relative; levels equal for 91.8 to 94.1%, one step apart for the rest except 14 of 385M levels (two steps). The published quantizer rounds some values differently (cause not traced); the layout and scales are the same |
+| Decode error per tensor class | synthetic DiT, hidden 256, ffn 256, 4 blocks, one input column in 64 scaled by 8 | BF16 weights | relative L2 | 7.4e-3 for each class rotated; 2.0e-2 unrotated (the full-precision storage) |
+| Per-block output error | same model, first chunk, 2 Euler steps | BF16 run, same inputs and noise | relative L2 of the clean video latent | one block int8: 2.6e-3 to 3.3e-3; all four: 5.9e-3; bound 5e-2 set before the run |
+| Rollout drift | same model, 6 chunks, history window of 2 chunks (evicting from chunk 2), replayed noise | BF16 rollout with its own history | relative L2 per chunk | 5.1e-3 to 5.9e-3, largest over first 1.00; bounds 5e-2 per chunk and growth ≤ 4, set before the run |
+| Recipe end to end | the synthetic release of the recipe tests (hidden 8, ConvRot group 4) | the BF16 merge it was made from | soundtrack max abs, frame max byte | 3.5e-6, 1 level |
+
+The synthetic models show that drift does not compound on a random 4-block model. They do not show it for 50 trained blocks. That needs the GPU job, which also measures what the CPU cannot: the activation quantization of the CUDA path.
+
+**Fit, computed, not measured.** At 320x384 the int8 DiT (about 21 GB), plus the activation reserve and 2.4 GB of history, does not fit beside the codecs on the 4090, as main places them (13.4 GB free at denoise in JOB B1d). It streams like the BF16 DiT, but each step re-uploads about 21 GB instead of 42 GB. The host page cache needs 21 GB to keep it warm instead of 38 GB, so a 40 GiB cap leaves room for it. Whether it can stay resident when the codecs are placed only around decodes depends on the activation reserve at each size. That belongs to the memory plan of PR #1620 (not on main at this commit) and is not decided here. The GPU job measures it.
+
+**The ModelOpt FP8 release (`Duo-1.0-distill-quant` @ `3198ac8a`, 47.0 GB) has no reader.** Facts from the research pass (header of shard 1): F8_E4M3 `qkv_proj`, `out_proj`, `mlp.fc1` and `mlp.fc2` with an F32 per-output-channel `weight_scale`, dynamic per-token FP8 activations at run time, everything else BF16, including the 26 GB of block `adaln_proj`. It is the distilled LoRA merged and then quantized, and upstream's offline runtime dequantizes it to BF16. No copy is on this PC or recorded on the box, and `ApplyFp8ScaledDequant` takes a scalar `weight_scale` only. It is deferred: the int8 repack of the distilled merge covers the same need from files already on the box.
+
+**Not built:** a Q8_0 GGUF form of the DiT. **Not verified:** any of this on the Duo weights or on CUDA, speed, VRAM, host memory, pictures or quality.
+
 ## Licence
 
 All four upstream repos ship the MiniMax H3 Community License (`license_name: minimax-h3-community-license`, `LICENSE` 17,604 B, `NOTICE` 121 B). Binding points from the research pass, §II to §V and Exhibit A:
@@ -240,3 +271,4 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 - Merge-at-load at larger sizes (JOB B1d, 2026-12-04): 320x384 and 448x640 completed on the 4090; 640x832 failed during the decode with `OutOfVramException` (a 71 MB allocation refused with 50 MB free), so sizes above 448x640 do not yet fit on the 4090. A fix is in progress; 640x1024 was not run.
 - Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`), but a streamed run still promotes them while it runs, until about 1.5 GB of device memory is free (read from the code, not run). Real-weight runs pass `vram.noAutopromote=true`.
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
+- The int8 repack ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) is checked on the CPU only: on synthetic models, and against trained H3 image block weights as a proxy. Its run on the Duo weights on the 4090 has not happened: speed, memory, CUDA's activation quantization and drift over 6 chunks against the BF16 merge.
