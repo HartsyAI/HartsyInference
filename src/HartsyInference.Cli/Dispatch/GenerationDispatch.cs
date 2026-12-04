@@ -842,8 +842,9 @@ public static class GenerationDispatch
     }
 
     /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
-    /// <c>--text-encoder</c> is the Ling encoder for the Ming-Image catalog entry only; every other family keeps the Qwen slot.</summary>
-    private static ComponentOverrides? BuildImageComponents(ParamState parameters, ModelSpec spec)
+    /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies
+    /// it); every other family keeps the Qwen slot.</summary>
+    internal static ComponentOverrides? BuildImageComponents(ParamState parameters, ModelSpec spec)
     {
         string? vae = parameters.GetStringOrNull("vae");
         string? textEncoder = parameters.GetStringOrNull("text-encoder");
@@ -852,7 +853,8 @@ public static class GenerationDispatch
         {
             return null;
         }
-        bool ming = string.Equals(spec.Catalog?.Id, "ming-image", StringComparison.Ordinal);
+        bool ming = string.Equals(spec.Catalog?.Id, "ming-image", StringComparison.Ordinal)
+            || (textEncoder is not null && spec.LocalPath is not null && MingImagePackageResolver.IsMingImagePath(spec.LocalPath));
         return new ComponentOverrides
         {
             Vae = vae,

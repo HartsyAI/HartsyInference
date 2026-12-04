@@ -52,8 +52,8 @@ public enum ModelArchitecture
     /// fine-tunes such as NitroFusion2 share this layout; the variant is chosen by the recipe, not here.</summary>
     ZImage,
 
-    /// <summary>Ming-Image S3-DiT (Z-Image layout plus the <c>attention.comfy_attention.config</c> tensors of its int8 build). Both
-    /// capabilities and both releases share it; the package resolver picks capability and release, not this enum. The bf16 builds
-    /// carry no such tensor and are not detected here.</summary>
+    /// <summary>Ming-Image S3-DiT (Z-Image layout). Identified by the safetensors <c>config</c> metadata
+    /// (<c>transformer.image_model = ming_image</c>) or the transformer folder's capability <c>config.json</c>, never by tensor
+    /// names. Both capabilities and both releases share it; the package resolver picks capability and release.</summary>
     MingImage,
 }

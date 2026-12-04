@@ -1,9 +1,11 @@
 using System.Text.Json;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Registry;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
@@ -36,7 +38,8 @@ public enum MingImageTask
 public sealed record MingImageComponent(MingImageComponentKind Kind, string Path, bool Identified, string? Sha256, string Evidence);
 
 /// <summary>A resolved Ming-Image package: the capability and release the engine acts on, with where each came from.
-/// <see cref="Release"/> is <see cref="MingImageRelease.Unidentified"/> for a directory whose transformer is not in the manifest.</summary>
+/// <see cref="Release"/> is <see cref="MingImageRelease.Unidentified"/> for a directory whose transformer is not in the manifest
+/// and that no caller variant names.</summary>
 public sealed record MingImagePackage
 {
     /// <summary>The path the caller gave.</summary>
@@ -64,7 +67,7 @@ public sealed record MingImagePackage
     public IReadOnlyList<string> Warnings { get; init; } = [];
 }
 
-/// <summary>A package contradiction or an unidentified file the caller did not name. Thrown by name; nothing is guessed.</summary>
+/// <summary>A package contradiction, an incomplete package, or an unidentified file the caller did not name. Thrown by name; nothing is guessed.</summary>
 public sealed class MingImagePackageException : HartsyInferenceException
 {
     /// <summary>Creates the exception with a message that names the package file.</summary>
@@ -84,7 +87,8 @@ public sealed record MingImageFact(string Path, long Bytes, string? Sha256 = nul
 /// <summary>A component-config profile already validated against upstream's rules: the capability it declares and the file it came from.</summary>
 /// <param name="Capability">The declared capability.</param>
 /// <param name="Source">The config file(s) the capability came from, for evidence and errors.</param>
-public sealed record MingImageConfigProfile(MingImageCapability Capability, string Source);
+/// <param name="VaeValidated">True when <c>vae/config.json</c> was read and validated; a legacy root profile does not read it.</param>
+public sealed record MingImageConfigProfile(MingImageCapability Capability, string Source, bool VaeValidated = false);
 
 /// <summary>Everything <see cref="MingImagePackageResolver.Decide"/> needs, gathered by <see cref="MingImagePackageResolver.ResolveAsync"/>
 /// (or built directly by a test). Pure data: no file is read by the decision.</summary>
@@ -94,7 +98,7 @@ public sealed record MingImageConfigProfile(MingImageCapability Capability, stri
 /// <param name="Transformer">The transformer facts.</param>
 /// <param name="Variant">The caller's variant, or null.</param>
 /// <param name="TextEncoder">The caller's text encoder, or null.</param>
-/// <param name="Vae">The caller's VAE file, or null (a directory's VAE is validated by its config).</param>
+/// <param name="Vae">The caller's VAE file, or null.</param>
 public sealed record MingImageEvidence(string Path, bool IsDirectory, MingImageConfigProfile? Configs, MingImageFact Transformer,
     ModelVariant? Variant, MingImageFact? TextEncoder, MingImageFact? Vae);
 
@@ -134,6 +138,7 @@ public static class MingImagePackageResolver
             {
                 throw new MingImagePackageException($"Ming-Image package '{Name(path)}' has no transformer/*.safetensors weights.");
             }
+            // A sharded transformer has no single file to hash, so it is never identified by the manifest; a caller variant names it.
             MingImageFact transformer = weights.Length == 1
                 ? await FactAsync(weights[0], cancel, probe: true)
                 : await FactAsync(transformerDirectory, cancel, probe: true, bytes: -1);
@@ -148,13 +153,18 @@ public static class MingImagePackageResolver
         }
 
         MingImagePackage package = Decide(evidence);
-        Logs.Info($"[MingImage] '{Name(path)}' → {package.Capability} {package.Release} from {package.Evidence}.");
+        Logs.Info($"[MingImage] '{Name(path)}' → {CapabilityLabel(package.Capability)} {ReleaseLabel(package.Release)} from {package.Evidence}.");
         foreach (string warning in package.Warnings)
         {
             Logs.Warning($"[MingImage] {warning}");
         }
         return package;
     }
+
+    /// <summary>Whether a checkpoint file or package directory is a Ming-Image transformer, by its header metadata or its
+    /// transformer folder's capability config (see <see cref="ModelArchitectureDetector"/>). Reads headers only.</summary>
+    public static bool IsMingImagePath(string path) =>
+        PipelineFactory.DetectArchitecture(path) == ModelArchitecture.MingImage;
 
     /// <summary>The pure decision over gathered facts. No I/O, no logging.</summary>
     /// <exception cref="MingImagePackageException">A contradiction, or an unidentified file with no variant named.</exception>
@@ -166,7 +176,7 @@ public static class MingImagePackageResolver
         MingImageFile? known = transformer.Sha256 is null ? null : MingImageManifest.FindBySha256(transformer.Bytes, transformer.Sha256);
         if (known is not null && known.Kind != MingImageComponentKind.Transformer)
         {
-            throw Mismatch(evidence.Path, $"'{known.FileName}' is a {known.Kind}, not a transformer");
+            throw Mismatch(evidence.Path, $"'{known.FileName}' is a {KindLabel(known.Kind)}, not a transformer");
         }
 
         MingImageCapability capability;
@@ -181,8 +191,8 @@ public static class MingImagePackageResolver
             identified = true;
             if (evidence.Configs is { } configs && configs.Capability != capability)
             {
-                throw Mismatch(evidence.Path, $"{configs.Source} declares {configs.Capability}, but the transformer is the manifest's "
-                    + $"{known.FileName}, which is {capability}");
+                throw Mismatch(evidence.Path, $"{configs.Source} declares {CapabilityLabel(configs.Capability)}, but the transformer is the "
+                    + $"manifest's {known.FileName}, which is {CapabilityLabel(capability)}");
             }
         }
         else if (evidence.IsDirectory)
@@ -209,25 +219,29 @@ public static class MingImagePackageResolver
             identified = false;
         }
 
+        // A caller variant on a manifest file must agree with it. On a directory or an unidentified file it is the caller's
+        // declaration: it sets the release, which stays unidentified (not hashed) and is labelled as the caller's.
         if (evidence.Variant is not null && (known is not null || evidence.IsDirectory))
         {
             (MingImageRelease variantRelease, MingImageCapability variantCapability) = MingImageVariants.Describe(evidence.Variant);
             if (variantCapability != capability)
             {
-                throw Mismatch(evidence.Path, $"the caller's variant '{evidence.Variant.Id}' is {variantCapability}, but the package is {capability}");
+                throw Mismatch(evidence.Path, $"the caller's variant '{evidence.Variant.Id}' is {CapabilityLabel(variantCapability)}, "
+                    + $"but the package is {CapabilityLabel(capability)}");
             }
             if (known is not null && variantRelease != release)
             {
-                throw Mismatch(evidence.Path, $"the caller's variant '{evidence.Variant.Id}' is {variantRelease}, but the manifest says {release}");
+                throw Mismatch(evidence.Path, $"the caller's variant '{evidence.Variant.Id}' is {ReleaseLabel(variantRelease)}, "
+                    + $"but the manifest says {ReleaseLabel(release)}");
             }
             if (known is null)
             {
                 release = variantRelease;
-                source += $"; caller variant '{evidence.Variant.Id}' declares {variantRelease}";
+                source += $"; caller variant '{evidence.Variant.Id}' declares {ReleaseLabel(variantRelease)} (not hashed)";
             }
         }
 
-        // Pad-token keys never choose the capability; they must agree with it.
+        // Pad-token keys never choose the capability; they must agree with it, both tokens or neither.
         if (capability == MingImageCapability.Design && (transformer.CapPad || transformer.XPad))
         {
             throw Mismatch(evidence.Path, "the weights carry cap_pad_token or x_pad_token, which only Design-Layer (learned padding) "
@@ -235,30 +249,36 @@ public static class MingImagePackageResolver
         }
         if (capability == MingImageCapability.DesignLayer && !(transformer.CapPad && transformer.XPad))
         {
-            throw Mismatch(evidence.Path, "the weights lack cap_pad_token and x_pad_token, which Design-Layer (learned padding) "
-                + "requires");
+            throw Mismatch(evidence.Path, "the weights lack cap_pad_token or x_pad_token, which Design-Layer (learned padding) "
+                + "requires as a pair");
         }
 
         MingImageComponent transformerComponent = new(MingImageComponentKind.Transformer, transformer.Path, identified,
             transformer.Sha256, source);
+
         MingImageComponent? textEncoder = null;
         if (evidence.TextEncoder is { } te)
         {
             MingImageFile? teKnown = te.Sha256 is null ? null : MingImageManifest.FindBySha256(te.Bytes, te.Sha256);
             if (teKnown is not null && teKnown.Kind != MingImageComponentKind.TextEncoder)
             {
-                throw Mismatch(te.Path, $"'{teKnown.FileName}' is a {teKnown.Kind}, not a text encoder");
+                throw Mismatch(te.Path, $"'{teKnown.FileName}' is a {KindLabel(teKnown.Kind)}, not a text encoder");
             }
             if (teKnown is not null)
             {
                 if (release != MingImageRelease.Unidentified && teKnown.Release != release)
                 {
-                    throw Mismatch(te.Path, $"{teKnown.FileName} is {teKnown.Release}, but the transformer is {release}: a known mismatch");
+                    throw Mismatch(te.Path, $"{teKnown.FileName} is release {ReleaseLabel(teKnown.Release!.Value)}, but the transformer is "
+                        + $"{ReleaseLabel(release)}: a known mismatch");
                 }
                 if (teKnown.LayerTextEncoder && capability == MingImageCapability.Design)
                 {
                     throw Mismatch(te.Path, $"{teKnown.FileName} is a layer text encoder, which pairs only with Design-Layer, "
                         + "but the transformer is Design: a known mismatch");
+                }
+                if (release == MingImageRelease.Unidentified)
+                {
+                    warnings.Add($"text encoder '{Name(te.Path)}' is identified, but the transformer's release is not: pairing not verified");
                 }
                 textEncoder = new MingImageComponent(MingImageComponentKind.TextEncoder, te.Path, true, te.Sha256,
                     $"manifest {teKnown.FileName}");
@@ -276,7 +296,7 @@ public static class MingImagePackageResolver
             MingImageFile? vaeKnown = vaeFact.Sha256 is null ? null : MingImageManifest.FindBySha256(vaeFact.Bytes, vaeFact.Sha256);
             if (vaeKnown is not null && vaeKnown.Kind != MingImageComponentKind.Vae)
             {
-                throw Mismatch(vaeFact.Path, $"'{vaeKnown.FileName}' is a {vaeKnown.Kind}, not a VAE");
+                throw Mismatch(vaeFact.Path, $"'{vaeKnown.FileName}' is a {KindLabel(vaeKnown.Kind)}, not a VAE");
             }
             if (vaeKnown is not null)
             {
@@ -291,8 +311,18 @@ public static class MingImagePackageResolver
         }
         else if (evidence.IsDirectory)
         {
-            vae = new MingImageComponent(MingImageComponentKind.Vae, System.IO.Path.Combine(evidence.Path, "vae"), true, null,
-                "vae/config.json (validated)");
+            bool validated = evidence.Configs?.VaeValidated ?? false;
+            string vaeFolder = System.IO.Path.Combine(evidence.Path, "vae");
+            if (validated)
+            {
+                vae = new MingImageComponent(MingImageComponentKind.Vae, vaeFolder, true, null, "vae/config.json (validated)");
+            }
+            else
+            {
+                vae = new MingImageComponent(MingImageComponentKind.Vae, vaeFolder, false, null,
+                    "not read: the legacy inference_profile.json does not validate vae/config.json");
+                warnings.Add($"VAE '{Name(vaeFolder)}' was not validated: the legacy inference_profile.json does not read vae/config.json");
+            }
         }
 
         return new MingImagePackage
@@ -337,6 +367,25 @@ public static class MingImagePackageResolver
         }
     }
 
+    /// <summary>The user-facing name of a release: <c>0.1</c>, <c>0.2</c>, or <c>unidentified</c>.</summary>
+    public static string ReleaseLabel(MingImageRelease release) => release switch
+    {
+        MingImageRelease.V0_1 => "0.1",
+        MingImageRelease.V0_2 => "0.2",
+        _ => "unidentified",
+    };
+
+    /// <summary>The user-facing name of a capability: <c>Design</c> or <c>Design-Layer</c>.</summary>
+    public static string CapabilityLabel(MingImageCapability capability) =>
+        capability == MingImageCapability.DesignLayer ? "Design-Layer" : "Design";
+
+    private static string KindLabel(MingImageComponentKind kind) => kind switch
+    {
+        MingImageComponentKind.Transformer => "transformer",
+        MingImageComponentKind.TextEncoder => "text encoder",
+        _ => "VAE",
+    };
+
     private static async Task<MingImageFact?> OptionalFactAsync(string? path, CancellationToken cancel)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -361,12 +410,18 @@ public static class MingImagePackageResolver
             return new MingImageFact(path, size, sha);
         }
         CheckpointProbe header = CheckpointProbe.Read(path);
+        if (header.Keys.Count == 0)
+        {
+            // An unreadable header would make the pad check pass vacuously, so it is refused instead.
+            throw new MingImagePackageException($"Ming-Image transformer '{Name(path)}' has no readable tensor header; its pad tokens cannot be checked.");
+        }
         return new MingImageFact(path, size, sha, HasKey(header, "cap_pad_token"), HasKey(header, "x_pad_token"));
     }
 
     private static bool HasKey(CheckpointProbe probe, string name) =>
         probe.Keys.Any(key => string.Equals(key, name, StringComparison.Ordinal) || key.EndsWith("." + name, StringComparison.Ordinal));
 
+    // Hints match ids and aliases (SwarmUI-style names), which Catalog.Find does not: Find matches ids only.
     private static ModelVariant FindVariant(string name)
     {
         string trimmed = name.Trim();
@@ -384,7 +439,8 @@ public static class MingImagePackageResolver
 
 /// <summary>Strict readers for the component configs and the legacy root profile, following upstream <c>inference_profile.py</c>
 /// (pinned at 041945f5c36d20cbf0fc6debc0a810a747e19644): a partial capability pair is an error, unknown or missing legacy fields are
-/// errors, booleans are not integers, and a legacy profile must agree with the component configs when both exist.</summary>
+/// errors, booleans and integers are checked by JSON kind before any conversion, and a legacy profile must agree with the component
+/// configs when both exist.</summary>
 internal static class MingImageConfigs
 {
     private const string TransformerConfig = "transformer/config.json";
@@ -430,11 +486,13 @@ internal static class MingImageConfigs
             MingImageConfigProfile legacy = ReadLegacy(legacyPath);
             if (legacy.Capability != capability)
             {
-                throw Fail(legacyPath, $"disagrees with {TransformerConfig}: the component configs derive {capability}, but this declares {legacy.Capability}");
+                throw Fail(legacyPath, $"disagrees with {TransformerConfig}: the component configs derive "
+                    + $"{MingImagePackageResolver.CapabilityLabel(capability)}, but this declares "
+                    + MingImagePackageResolver.CapabilityLabel(legacy.Capability));
             }
             source += $" (agrees with {LegacyProfile})";
         }
-        return new MingImageConfigProfile(capability, source);
+        return new MingImageConfigProfile(capability, source, VaeValidated: true);
     }
 
     private static MingImageConfigProfile LegacyOrNeither(string directory, string legacyPath)
@@ -487,11 +545,7 @@ internal static class MingImageConfigs
         {
             if (root.TryGetProperty(key, out JsonElement channels))
             {
-                if (!channels.TryGetInt32(out int value) || channels.ValueKind != JsonValueKind.Number)
-                {
-                    throw Fail(path, $"{key} must be an integer");
-                }
-                declared.Add(value);
+                declared.Add(RequireInteger(path, channels, key));
             }
         }
         if (declared.Count == 0)
@@ -523,7 +577,7 @@ internal static class MingImageConfigs
         {
             throw Fail(path, $"contains unsupported fields: {string.Join(", ", unknown)}");
         }
-        if (!root.GetProperty("schema_version").TryGetInt32(out int schema) || schema != 1)
+        if (RequireInteger(path, root.GetProperty("schema_version"), "schema_version") != 1)
         {
             throw Fail(path, "schema_version must be the integer 1");
         }
@@ -534,10 +588,7 @@ internal static class MingImageConfigs
         {
             throw Fail(path, "multi_frame_output must be a boolean");
         }
-        if (!root.GetProperty("vae_input_channels").TryGetInt32(out int channels) || root.GetProperty("vae_input_channels").ValueKind != JsonValueKind.Number)
-        {
-            throw Fail(path, "vae_input_channels must be an integer");
-        }
+        int channels = RequireInteger(path, root.GetProperty("vae_input_channels"), "vae_input_channels");
         string sampleMode = StringField(path, root, "vae_sample_mode");
         if (channels != 4 || sampleMode != "argmax")
         {
@@ -551,6 +602,17 @@ internal static class MingImageConfigs
             _ => throw Fail(path, $"profile '{profile}' is inconsistent with alignment_padding_mode '{padding}' and "
                 + $"multi_frame_output {frames.ToString().ToLowerInvariant()}"),
         };
+    }
+
+    /// <summary>A JSON number with an integer value, named by its field. The kind is checked before any conversion, so a string or
+    /// boolean is refused by name rather than as a type exception.</summary>
+    private static int RequireInteger(string path, JsonElement value, string field)
+    {
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out int number))
+        {
+            throw Fail(path, $"{field} must be an integer");
+        }
+        return number;
     }
 
     private static string StringField(string path, JsonElement root, string field)
