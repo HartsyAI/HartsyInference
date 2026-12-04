@@ -92,6 +92,17 @@ public static partial class EngineKnobs
         Bool("numerics.longcatDitBf16", true, KnobScope.Runtime, KnobDomain.Numerics,
             "Converts a dense F32 LongCat DiT to BF16 at load, as the reference loads it (54.3 GB F32 is more than the host cap); off keeps F32.");
 
+    /// <summary>The precision of Depth Pro 2's attention (the backbone and the focal trunk): <c>f16</c> (default) lets the CUDA backend store Q, K, P and V in 16 bits and use
+    /// cuDNN's fused attention; <c>f32</c> keeps the dense F32 attention, exact; <c>bf16</c> is the same with BF16 (about 5 times the error of F16, not recommended). Read when a model loads.</summary>
+    public static readonly Knob<string?> DepthPro2Attention =
+        Str("numerics.depthPro2Attention", null, KnobScope.Runtime, KnobDomain.Numerics,
+            "Depth Pro 2 attention precision on CUDA: f16 (default: fused cuDNN attention, about 25% faster; metric-depth error median 0.01 to 0.04%, p95 0.1 to 0.24%, single pixels up to 2 to 6%) or f32 (exact, equal to the official Python to 0.01%); bf16 is not recommended. Read when the model loads.");
+
+    /// <summary>Lets Depth Pro 2's GEMMs and F32 attention use the backend's TF32 default (CUDA, Ampere and later) instead of plain F32. Read on every call.</summary>
+    public static readonly Knob<bool> DepthPro2Tf32 =
+        Bool("numerics.depthPro2Tf32", false, KnobScope.Runtime, KnobDomain.Numerics,
+            "Lets Depth Pro 2's GEMMs and F32 attention use TF32 on CUDA (Ampere and later) instead of exact F32; faster, with a measured metric-depth error.");
+
     /// <summary>Activation dtype for opted-in DiT block/attention hot paths; 0 forces F32 instead of the default F16.</summary>
     public static readonly Knob<bool> DitF16 =
         Bool("numerics.ditF16", true, KnobScope.Runtime, KnobDomain.Numerics, "Activation dtype for opted-in DiT block/attention hot paths; 0 forces F32 instead of the default F16.");

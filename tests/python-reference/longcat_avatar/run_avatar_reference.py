@@ -267,6 +267,22 @@ def main():
     pipe.dit = dit
     mark("DiT loaded")
 
+    # The decode runs inside generate_ai2v with the DiT still on the card: on a 24 GB card it then has about 1 GiB (measured: OOM in the Wan VAE's interpolate).
+    # When the decode starts the DiT and its LoRAs are done with, so park them in host memory first (one segment per run here).
+    own_decode = vae.decode
+
+    def decode_with_dit_parked(*a, **k):
+        if pipe.dit is not None:
+            pipe.dit.to("cpu")
+            for network in getattr(pipe.dit, "lora_dict", {}).values():
+                for lora in network.loras:
+                    lora.to("cpu")
+            free(device)
+            print("[runner] DiT parked in host memory for the VAE decode", flush=True)
+        return own_decode(*a, **k)
+
+    vae.decode = decode_with_dit_parked
+
     # 4. The starting noise: the demo's generator draws it in prepare_latents; it is drawn here the same way and saved.
     generator = torch.Generator(device=device).manual_seed(args.seed)
     own_prepare = pipe.prepare_latents
