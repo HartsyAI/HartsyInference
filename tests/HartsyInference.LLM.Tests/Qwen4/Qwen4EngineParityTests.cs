@@ -116,14 +116,18 @@ public sealed class Qwen4EngineParityTests
     {
         IBackend other = DispatchProxy.Create<IBackend, NonCpuBackendStub>();
         NotSupportedException ex = Assert.Throws<NotSupportedException>(() => Qwen4Model.Load(Path.Combine(Root, "tiny", "model"), other));
-        Assert.Contains("CPU backend only", ex.Message);
+        Assert.Contains("CPU and CUDA backends only", ex.Message);
     }
 
-    /// <summary>Any call on this stand-in fails the test: the load-time refusal must not reach the backend.</summary>
+    /// <summary>Any op call on this stand-in fails the test: the load-time refusal must not run a backend op. The device kind is the one
+    /// property the refusal reads, so it answers Vulkan (not CUDA) and the refusal fires.</summary>
     public class NonCpuBackendStub : DispatchProxy
     {
-        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args) =>
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Device") return HartsyInference.Core.Backends.DeviceKind.Vulkan();
             throw new InvalidOperationException($"backend call {targetMethod?.Name} before the Qwen4 refusal");
+        }
     }
 
     internal static int[] ReadIds(string dir) =>

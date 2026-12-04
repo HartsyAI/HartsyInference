@@ -45,22 +45,27 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
-    /// <exception cref="NotSupportedException">The backend has no Qwen4 path yet (CUDA and Vulkan are not built).</exception>
+    /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
     public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        if (backend is not CpuBackend)
-            throw new NotSupportedException($"Qwen4Model runs on the CPU backend only; {backend.GetType().Name} has no Qwen4 path yet.");
+        RequireQwen4Backend(backend);
         return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust));
+    }
+
+    /// <summary>Refuses a backend with no Qwen4 path by name. The CPU and CUDA backends have one; any other backend is refused before it runs an op.</summary>
+    internal static void RequireQwen4Backend(IBackend backend)
+    {
+        if (backend is CpuBackend || backend.Device.IsCuda) return;
+        throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {backend.GetType().Name} has no Qwen4 path yet.");
     }
 
     /// <summary>Builds the trunk from already-read weights (the safetensors reader or <see cref="Qwen4GgufWeights"/>), taking ownership of them.</summary>
     internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        if (backend is not CpuBackend)
-            throw new NotSupportedException($"Qwen4Model runs on the CPU backend only; {backend.GetType().Name} has no Qwen4 path yet.");
+        RequireQwen4Backend(backend);
         Qwen4Model model = new(backend, loaded);
         try
         {
@@ -141,7 +146,28 @@ public sealed partial class Qwen4Model : IDisposable
     public float[] Project(float[] hidden, int rows)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return HostMath.Linear(hidden, _w["lm_head.weight"], rows, _d, _V);
+        return Lin(hidden, rows, _d, _V, "lm_head.weight");
+    }
+
+    /// <summary>A projection <c>y = x Wᵀ</c> on the backend: <paramref name="x"/> is <c>[rows, inDim]</c> host F32, the result
+    /// <c>[rows, outDim]</c>. The weight is the <paramref name="outDim"/> × <paramref name="inDim"/> slice of <c>_w[key]</c> at
+    /// <paramref name="offset"/>, kept as a backend tensor for the life of the model.</summary>
+    private float[] Lin(ReadOnlySpan<float> x, int rows, int inDim, int outDim, string key, int offset = 0)
+    {
+        using Tensor xT = HostMath.Tensor(x, rows, inDim);
+        using Tensor yT = new(new TensorShape(rows, outDim), DType.F32);
+        _backend.Linear(yT, xT, WeightTensor(key, offset, outDim, inDim), null);
+        return yT.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>The backend tensor of <c>_w[key]</c> from <paramref name="offset"/> (<paramref name="outDim"/> × <paramref name="inDim"/> values), built once.</summary>
+    private Tensor WeightTensor(string key, int offset, int outDim, int inDim)
+    {
+        string cacheKey = $"{key}@{offset}";
+        if (_tensors.TryGetValue(cacheKey, out Tensor? t)) return t;
+        t = HostMath.Tensor(_w[key].AsSpan(offset, outDim * inDim), outDim, inDim);
+        _tensors[cacheKey] = t;
+        return t;
     }
 
     private float[] Hidden(int[] ids, List<float[]>? streams)
