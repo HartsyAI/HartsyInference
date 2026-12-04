@@ -44,6 +44,9 @@ public sealed class DuoConversationScriptTests : IDisposable
     [InlineData("""{ "portrait": "../p.png", "turns": [ { "at": 0, "text": "a" } ] }""", "outside the folder")]
     [InlineData("""{ "turns": [ { "at": 0, "wav": "missing.wav" } ] }""", "does not exist")]
     [InlineData("""{ "turns": [ { "at": -1, "text": "a" } ] }""", "0 s or later")]
+    [InlineData("""{ "turns": [ { "text": "a" } ] }""", "has no \"at\"")]
+    [InlineData("""{ "turns": [ { "at": 0, "text": "a", "speed": 2 } ] }""", "is not a conversation script")]
+    [InlineData("""{ "voice": "v.wav", "turns": [ { "at": 0, "text": "a" } ] }""", "is not a conversation script")]
     public void RefusesAMalformedScriptByName(string json, string reason)
     {
         Write(json);

@@ -1,3 +1,5 @@
+using HartsyInference.Core.Backends;
+
 namespace HartsyInference.Engine.Features.DuoConversation;
 
 /// <summary>One device's share of a Duo conversation's memory plan, in bytes. <paramref name="AvailableBytes"/> is what the device can still hand out
@@ -6,6 +8,9 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// the history at its capacity and one denoise step's scratch; the DiT's own weights stream from the host.</summary>
 public sealed record DuoDeviceNeed(string Device, long AvailableBytes, long IntentBytes, long RealizationBytes, long HistoryBytes)
 {
+    /// <summary>The device by kind and ordinal, which tells two cards of one model apart where <see cref="Device"/> may not.</summary>
+    public DeviceKind Kind { get; init; }
+
     /// <summary>True when the device reports no memory figure, so nothing can be checked.</summary>
     public bool Unknown => AvailableBytes < 0;
 

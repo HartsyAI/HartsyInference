@@ -35,10 +35,15 @@ public sealed class DuoCommandTests : IDisposable
         Assert.Contains("--intent-quant-cache", DuoCommand.Refusal(Settings(quant: "q6_k"), text), StringComparison.Ordinal);
         Assert.Contains("--intent-split", DuoCommand.Refusal(Settings(split: "30,x"), text), StringComparison.Ordinal);
         Assert.Contains("ffmpeg ('no-such-ffmpeg-here') does not run", DuoCommand.Refusal(ok, text), StringComparison.Ordinal);
+        Assert.Contains("nothing is downloaded, so give the Whisper model's path",
+            DuoCommand.Refusal(Settings(speech: "whisper:base"), spoken), StringComparison.Ordinal);
+        Assert.Contains("is not empty", DuoCommand.Refusal(Settings(output: _dir), text), StringComparison.Ordinal);
     }
 
-    private DuoCommand.Settings Settings(string? modelPath = "", string? quant = null, string? split = null) => new()
+    private DuoCommand.Settings Settings(string? modelPath = "", string? quant = null, string? split = null, string? speech = null,
+        string? output = null) => new()
     {
         Script = _dir, ModelPath = modelPath == "" ? _dir : modelPath, IntentQuant = quant, IntentSplit = split, Ffmpeg = "no-such-ffmpeg-here",
+        SpeechModel = speech, Output = output,
     };
 }

@@ -94,7 +94,7 @@ internal static class DuoEndpoints
         {
             IResult result = await WithSession(id, registry, async entry =>
             {
-                DuoStreamOutput end = await queue.EnqueueAsync(() => Task.Run(entry.Session.End, ct), ct);
+                DuoStreamOutput end = await queue.EnqueueAsync(() => Task.Run(() => entry.Session.End(ct), ct), ct);
                 return Results.Ok(new { video = Video(end.Video), audio = Audio(entry, end.Audio) });
             });
             await registry.CloseAsync(id);

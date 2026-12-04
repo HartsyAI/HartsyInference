@@ -23,12 +23,14 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     private const int Width = DuoReleaseFixture.TextDim;
 
     private readonly DuoReleaseFixture _release = new();
+    private readonly DuoReleaseFixture _distilled = new(distilled: true);
     private readonly CpuBackend _cpu = new();
 
     public void Dispose()
     {
         _cpu.Dispose();
         _release.Dispose();
+        _distilled.Dispose();
     }
 
     /// <summary>A typed turn: two gated listening chunks while the user speaks, two spoken chunks, then four waits end the reply. Each chunk is one
@@ -134,25 +136,132 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     }
 
     /// <summary>Two turns in one session: the second turn starts on the clock where the first reply ended (after its leading silence), the Intent's
-    /// context is never reset, and the second turn's blocks differ from the same rows rendered without the first turn's history.</summary>
+    /// context is never reset, and the carried history shapes the blocks: the same conversation with a shorter window (one clean block of history
+    /// instead of two; same rows, same per-block noise) gives the same first two blocks, where the windows hold the same history, and different
+    /// blocks after them, the second turn's included.</summary>
     [Fact]
     public void SecondTurn_ReusesTheSessionAndItsHistory()
     {
         static int[] Script(int chunk) => chunk is 2 or 12 ? DuoConversationFakes.Say("hey") : DuoConversationFakes.Listen();
-        using Harness h = Open(Script);
-        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
-        List<DuoConversationChunk> first = Drain(h.Session);
+        (List<DuoConversationChunk> first, List<DuoConversationChunk> second, int resets) = TwoTurns(Script);
         Assert.Equal(7, first.Count);
-        h.Session.Push(DuoUserTurn.FromText(7.0, "and you"));
-        List<DuoConversationChunk> second = Drain(h.Session);
-
         // 7.0 s is chunk 9: chunks 7 and 8 are the leading silence of the second turn.
         Assert.Equal(7, second[0].Index);
         Assert.Equal(DuoIntentText.Blank, second[0].UserText);
         Assert.Equal("and ", second[2].UserText);
         Assert.True(second.Single(c => c.Index == 12).Speak);
-        Assert.Equal(1, h.Forward.Resets);
+        Assert.Equal(1, resets);
         Assert.DoesNotContain(second, c => c.Interrupted);
+
+        (List<DuoConversationChunk> shortFirst, List<DuoConversationChunk> shortSecond, _) = TwoTurns(Script, windowFrames: 34);
+        Assert.Equal(second.Select(c => c.Text), shortSecond.Select(c => c.Text));
+        // Chunk k carries block k - 1: blocks 0 and 1 see the same history in both windows, block 2 onwards does not.
+        Assert.Equal(first[1].Audio, shortFirst[1].Audio);
+        Assert.Equal(first[2].Audio, shortFirst[2].Audio);
+        Assert.NotEqual(first[4].Audio, shortFirst[4].Audio);
+        Assert.NotEqual(second[^1].Audio, shortSecond[^1].Audio);
+    }
+
+    /// <summary>A silent spoken turn (the recogniser hears nothing) pushed during a reply is skipped at push: the reply goes on, nothing is marked
+    /// interrupted, and the next real turn interrupts the reply once, with its own words.</summary>
+    [Fact]
+    public void SilentTurn_DoesNotCutTheReply()
+    {
+        DuoScriptedTranscriber silence = new([]);
+        using Harness h = Open(chunk => chunk >= 2 && chunk < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen(), silence);
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> chunks = [];
+        for (int k = 0; k < 4; k++) chunks.Add(h.Session.Next()!);
+        h.Session.Push(DuoUserTurn.FromSpeech(2.5, new float[11_333]));
+        Assert.Equal(1, h.Session.SkippedTurns);
+        for (int k = 0; k < 2; k++) chunks.Add(h.Session.Next()!);
+        Assert.All(chunks, c => Assert.False(c.Interrupted));
+        Assert.True(chunks[^1].Speak);
+        h.Session.Push(DuoUserTurn.FromText(4.5, "wait stop"));
+        chunks.AddRange(Drain(h.Session));
+        DuoConversationChunk cut = Assert.Single(chunks, c => c.Interrupted);
+        Assert.Equal(6, cut.Index);
+        Assert.Equal("wait ", cut.UserText);
+    }
+
+    /// <summary>A turn whose words the alignment cannot place (here text the tokenizer refuses: not Unicode NFC) is skipped with its reason and the
+    /// session goes on, instead of failing.</summary>
+    [Fact]
+    public void UnalignableTurn_IsSkippedNotFatal()
+    {
+        DuoScriptedTranscriber asr = new([("cafe\u0301", 0.1, 0.4)]);
+        using Harness h = Open(_ => DuoConversationFakes.Listen(), asr);
+        h.Session.Push(DuoUserTurn.FromSpeech(0, new float[11_333]));
+        Assert.Null(h.Session.Next());
+        Assert.Equal(1, h.Session.SkippedTurns);
+        // The skipped turn rendered nothing, so the next turn starts the clock, after one chunk of leading silence.
+        h.Session.Push(DuoUserTurn.FromText(1.0, "hi there"));
+        DuoConversationChunk first = h.Session.Next()!;
+        Assert.Equal(0, first.Index);
+        Assert.Equal(DuoIntentText.Blank, first.UserText);
+    }
+
+    /// <summary>One call at a time: a push from another thread while a pull runs is refused with a clear error, and the pull completes.</summary>
+    [Fact]
+    public void ConcurrentCall_IsRefused()
+    {
+        using Harness h = Open(_ => DuoConversationFakes.Listen());
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        Exception? refused = null;
+        DuoConversationChunk? chunk = h.Session.Next(_ =>
+        {
+            // A thread of its own: a waited task can run inline on the waiting thread, which already holds the call.
+            Thread other = new(() =>
+            {
+                try
+                {
+                    h.Session.Push(DuoUserTurn.FromText(5, "more"));
+                }
+                catch (InvalidOperationException ex)
+                {
+                    refused = ex;
+                }
+            });
+            other.Start();
+            other.Join();
+        });
+        Assert.NotNull(chunk);
+        Assert.Contains("one call at a time", Assert.IsType<InvalidOperationException>(refused).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The distilled release in a conversation: its re-noise solver at the release's own 4 steps and shift 5 (the plan leaves the shift
+    /// unset), cancelled mid-block and run again with outputs equal to an uncancelled run.</summary>
+    [Fact]
+    public void Distilled_RenoisesAndRerunsACancelledBlock()
+    {
+        static int[] Script(int chunk) => chunk == 2 ? DuoConversationFakes.Say("yes") : DuoConversationFakes.Listen();
+        List<DuoConversationChunk> reference;
+        using (Harness plain = Open(Script, distilled: true))
+        {
+            plain.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+            reference = Drain(plain.Session);
+        }
+        using Harness h = Open(Script, distilled: true);
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> chunks = [h.Session.Next()!, h.Session.Next()!];
+        using CancellationTokenSource cancel = new();
+        Assert.ThrowsAny<OperationCanceledException>(() => h.Session.Next(step => { if (step == 2) cancel.Cancel(); }, cancel.Token));
+        chunks.AddRange(Drain(h.Session));
+        Assert.Equal(reference.Count, chunks.Count);
+        for (int k = 0; k < chunks.Count; k++)
+        {
+            Assert.Equal(reference[k].Audio, chunks[k].Audio);
+            Assert.All(chunks[k].Audio, v => Assert.True(float.IsFinite(v)));
+        }
+    }
+
+    private (List<DuoConversationChunk> First, List<DuoConversationChunk> Second, int Resets) TwoTurns(Func<int, int[]> script, int windowFrames = 51)
+    {
+        using Harness h = Open(script, windowFrames: windowFrames);
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        List<DuoConversationChunk> first = Drain(h.Session);
+        h.Session.Push(DuoUserTurn.FromText(7.0, "and you"));
+        return (first, Drain(h.Session), h.Forward.Resets);
     }
 
     /// <summary>A memory plan that does not fit is refused at open with the numbers and what to change, before the portrait is encoded or anything is
@@ -171,7 +280,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.True(asr.Disposed);
     }
 
-    /// <summary>A block that fails on the device leaves no weight placed, faults the session (the Intent and the history may disagree), and disposing
+    /// <summary>A block that fails on the device leaves no weight placed by the conversation (the books count placed weights; the history cache and
+    /// the decoders' tensors are freed by their owners on dispose, not booked here), faults the session (the Intent and the history may disagree), and disposing
     /// leaves the device as it was. An Intent failure faults it the same way without touching the device.</summary>
     [Fact]
     public void FailureInAPhase_LeavesNoDeviceMemory()
@@ -228,6 +338,41 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         output.WriteLine($"mp4: {record.Mp4Path ?? "not muxed (ffmpeg absent here)"}");
     }
 
+    /// <summary>A conversation that ends exactly at the cap was not stopped by it; a folder that already holds files is refused, since leftover frames
+    /// would join the video.</summary>
+    [Fact]
+    public void Recorder_EndingAtTheCapIsNotCappedAndAUsedFolderIsRefused()
+    {
+        string dir = Path.Combine(_release.Root, "exact");
+        using (Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen()))
+        {
+            DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7);
+            Assert.Equal(7, record.Chunks);
+            Assert.False(record.Capped);
+        }
+        using Harness again = Open(_ => DuoConversationFakes.Listen());
+        Assert.Contains("not empty", Assert.Throws<ArgumentException>(() =>
+            DuoConversationRecorder.Run(again.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7)).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A cancelled run keeps what ran before it: the frames published so far, the table and the soundtrack, and says it was cancelled.</summary>
+    [Fact]
+    public void Recorder_CancelledWritesWhatRan()
+    {
+        string dir = Path.Combine(_release.Root, "cancelled");
+        using CancellationTokenSource cancel = new();
+        using Harness h = Open(_ => DuoConversationFakes.Listen());
+        int seen = 0;
+        DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 64,
+            _ => { if (++seen == 2) cancel.Cancel(); }, cancel: cancel.Token);
+        Assert.True(record.Cancelled);
+        Assert.False(record.Capped);
+        Assert.Equal(2, record.Chunks);
+        Assert.Equal(17, Directory.GetFiles(dir, "frame_*.png").Length);
+        Assert.True(File.Exists(Path.Combine(dir, "audio.wav")));
+        Assert.Equal(3, File.ReadAllLines(Path.Combine(dir, "chunks.tsv")).Length);
+    }
+
     /// <summary>The chunk cap stops a conversation that would run on, and the record says so.</summary>
     [Fact]
     public void Recorder_StopsAtTheChunkCap()
@@ -249,12 +394,13 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
 
     /// <param name="keep">Takes the pipeline instead of the session owning it, as the engine's cache keeps it past a conversation.</param>
     private Harness Open(Func<int, int[]> script, IDuoUserSpeechTranscriber? asr = null, DuoTrackingDevice? device = null,
-        Action<DuoRecipePipeline>? keep = null)
+        Action<DuoRecipePipeline>? keep = null, bool distilled = false, int windowFrames = 51)
     {
         IBackend backend = device?.Backend ?? _cpu;
         Failure failure = new();
         DuoCodecs codecs = DuoReleaseFixture.Codecs(DuoReleaseFixture.ReferenceEncoder());
-        DuoRecipePipeline pipeline = new DuoRecipe().Build(new RecipeContext { CheckpointPath = _release.Release, Backend = backend },
+        DuoRecipePipeline pipeline = new DuoRecipe(distilled).Build(
+            new RecipeContext { CheckpointPath = (distilled ? _distilled : _release).Release, Backend = backend },
             (_, _) => codecs with { Video = b => new DuoVideoStreamDecoder(b, window => failure.Fail ? throw new InvalidOperationException("injected decode failure") : Decoded(window)) });
         try
         {
@@ -263,7 +409,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
             DuoIntentStream stream = new(forward, tokens, "<chunk_708>", "A tiny test assistant.", new DuoIntentStreamOptions(MaxNewTokens: 16));
             IDuoRealization realization = pipeline.OpenConversation(new DuoRealizationOptions
             {
-                Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size, Steps = DuoReleaseFixture.Steps, Shift = 1.0, WindowFrames = 51,
+                Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size, Steps = distilled ? DuoReleaseFixture.DistilledSteps : DuoReleaseFixture.Steps,
+                WindowFrames = windowFrames,
                 Seed = 11, MaxBodyRows = 16,
                 Portrait = new ImageData { Rgb = DuoReleaseFixture.Portrait(48, 80, 5), Width = 48, Height = 80 },
             });

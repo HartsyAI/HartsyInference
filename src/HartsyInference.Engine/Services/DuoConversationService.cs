@@ -15,9 +15,9 @@ namespace HartsyInference.Engine.Services;
 
 /// <summary>Opens Duo conversations on an engine: plans the release's Realization through the video planner and leases its pipeline, opens the Intent
 /// (quantized and split as asked) and its protocol stream, encodes the user's still clip once, opens the recogniser, checks the memory plan and
-/// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the session holds the device
-/// slots for each pull. The Intent runs on backends of its own on the same devices, since its packed route changes settings on the backends it is
-/// given (<see cref="Qwen3VlChatModelOptions.KeepPackedWeightCasts"/>).</summary>
+/// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the device slots are held
+/// around the Intent's load, its prefix forward and the still encode, and the session holds them for each of its own device steps. The Intent
+/// runs on backends of its own on those devices, since its packed route changes settings on the backends it is given.</summary>
 public sealed class DuoConversationService(InferenceEngine engine) : IDuoConversationService
 {
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
@@ -62,16 +62,20 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             owned.Add(leased.Lease);
             DuoRecipePipeline pipeline = leased.Pipeline as DuoRecipePipeline
                 ?? throw new ArgumentException($"'{request.Model.Requested}' is not a Duo release.", nameof(request));
-            // Opened before the Intent and the recogniser load: it places nothing, and an off-grid step count or a bad window is refused here.
+            // Opened before the Intent and the recogniser load: it places nothing, and an off-grid step count, a window past the row limit or a
+            // Realization that does not fit the device even without the Intent is refused here.
             realization = pipeline.OpenConversation(new DuoRealizationOptions
             {
                 Width = settings.Width, Height = settings.Height, Steps = settings.Steps, Shift = settings.FlowShift, WindowFrames = request.WindowFrames,
                 Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
             });
+            new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
             transcriber = request.SpeechModel is { } speech
                 ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
                 : null;
 
+            // The Intent's own backends: its packed route turns off cached weight casts on the backends it is given, which must not change the
+            // engine's shared one.
             IBackend primary = OwnBackend(engine.ComputeBackend.Device);
             owned.Add(primary);
             List<IBackend> extra = [];
@@ -81,29 +85,37 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 extra.Add(backend);
                 owned.Add(backend);
             }
+            IBackend[] gated = [engine.ComputeBackend, primary, .. extra];
+            IBackend[] intentBackends = [primary, .. extra];
+            long[] before = [.. intentBackends.Select(Used)];
             Stopwatch watch = Stopwatch.StartNew();
-            DuoIntentModel intent = await Task.Run(() => DuoIntentModel.Open(intentDir, adapterDir, primary, new Qwen3VlChatModelOptions
+            DuoIntentModel intent;
+            DuoIntentStream stream;
+            DuoIntentVisual visual;
+            using (await DeviceGate.AcquireAllAsync(gated, cancel).ConfigureAwait(false))
             {
-                ProjectionPrecision = request.IntentQuant, QuantCachePath = request.IntentQuantCache,
-                ExtraStageBackends = extra.Count > 0 ? extra : null, StageLayers = request.IntentStageLayers, PlannedTokens = request.MaxIntentTokens,
-            }), cancel).ConfigureAwait(false);
-            owned.Insert(0, intent);
-            Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
-            (DuoIntentStream stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
-                new DuoIntentStreamOptions(request.MaxNewTokens, request.MaxIntentTokens));
-            owned.Insert(0, forward);
-            (DuoIntentVisual visual, Qwen3VlEncodedVision encoded) = EncodeStill(intent, request.UserImage);
-            owned.Insert(0, encoded);
+                intent = await Task.Run(() => DuoIntentModel.Open(intentDir, adapterDir, primary, new Qwen3VlChatModelOptions
+                {
+                    ProjectionPrecision = request.IntentQuant, QuantCachePath = request.IntentQuantCache,
+                    ExtraStageBackends = extra.Count > 0 ? extra : null, StageLayers = request.IntentStageLayers, PlannedTokens = request.MaxIntentTokens,
+                }), cancel).ConfigureAwait(false);
+                owned.Insert(0, intent);
+                Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
+                (stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
+                    new DuoIntentStreamOptions(request.MaxNewTokens, request.MaxIntentTokens));
+                owned.Insert(0, forward);
+                (visual, Qwen3VlEncodedVision encoded) = EncodeStill(intent, request.UserImage);
+                owned.Insert(0, encoded);
+            }
 
-            IReadOnlyList<DuoDeviceNeed> intentDevices = [.. new[] { primary }.Concat(extra).Select(b => Held(b))];
-            IBackend[] gated = [primary, .. extra];
+            IReadOnlyList<DuoDeviceNeed> intentDevices = [.. intentBackends.Select((b, i) => Share(b, before[i]))];
             // The session owns these from here, whether it opens or refuses.
             List<IDisposable> handed = [.. owned];
             (IDuoRealization opened, IDuoUserSpeechTranscriber? hearing) = (realization, transcriber);
             owned.Clear();
             (realization, transcriber) = (null, null);
             return DuoConversationSession.Open(stream, intent.Tokens, visual, opened, hearing, intentDevices, request.Options, handed,
-                () => DeviceGate.AcquireAll(gated));
+                token => DeviceGate.AcquireAll(gated, token));
         }
         catch
         {
@@ -117,6 +129,22 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         }
     }
 
+    /// <summary>Bytes in use on <paramref name="backend"/>'s device, or 0 when it reports no figure.</summary>
+    private static long Used(IBackend backend)
+    {
+        DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
+        return memory.TotalBytes <= 0 ? 0 : memory.TotalBytes - memory.FreeBytes;
+    }
+
+    /// <summary>The Intent's share of <paramref name="backend"/>'s device: what its load, prefix forward and still encode added to the use measured
+    /// before them, so the recogniser, other models and other processes are not counted as the Intent.</summary>
+    private static DuoDeviceNeed Share(IBackend backend, long usedBefore)
+    {
+        DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
+        long added = memory.TotalBytes <= 0 ? 0 : Math.Max(0, memory.TotalBytes - memory.FreeBytes - usedBefore);
+        return new DuoDeviceNeed(backend.Capabilities.Name, memory.TotalBytes <= 0 ? -1 : memory.FreeBytes, added, 0, 0) { Kind = backend.Device };
+    }
+
     /// <summary>A backend of the Intent's own on <paramref name="device"/>, the engine's device.</summary>
     private static IBackend OwnBackend(DeviceKind device) => device.Type switch
     {
@@ -125,14 +153,6 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         DeviceType.Vulkan => BackendFactory.Create($"vulkan:{device.Ordinal}"),
         _ => throw new NotSupportedException($"The Duo Intent cannot open a backend of its own on {device}."),
     };
-
-    /// <summary>What <paramref name="backend"/>'s device holds now, reported as the Intent's share once the Intent is loaded.</summary>
-    private static DuoDeviceNeed Held(IBackend backend)
-    {
-        DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
-        long used = memory.TotalBytes <= 0 ? 0 : memory.TotalBytes - memory.FreeBytes;
-        return new DuoDeviceNeed(backend.Capabilities.Name, memory.TotalBytes <= 0 ? -1 : memory.FreeBytes, used, 0, 0);
-    }
 
     /// <summary>The user's still as a 17-frame Intent chunk, encoded once.</summary>
     private static (DuoIntentVisual, Qwen3VlEncodedVision) EncodeStill(DuoIntentModel intent, ImageData? image)

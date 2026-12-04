@@ -14,7 +14,10 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
     /// <summary>The script's file name inside its folder.</summary>
     public const string FileName = "script.json";
 
-    private static readonly JsonSerializerOptions _json = new() { PropertyNameCaseInsensitive = true };
+    private static readonly JsonSerializerOptions _json = new()
+    {
+        PropertyNameCaseInsensitive = true, UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+    };
 
     /// <summary>True when any turn is speech, which needs a recogniser.</summary>
     public bool HasSpeech => Turns.Any(t => t.Speech is not null);
@@ -32,7 +35,7 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
         {
             file = JsonSerializer.Deserialize<ScriptFile>(File.ReadAllText(path), _json) ?? throw new InvalidDataException($"{path} is empty.");
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             throw new InvalidDataException($"{path} is not a conversation script: {ex.Message}", ex);
         }
@@ -41,16 +44,18 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
         for (int i = 0; i < file.Turns.Count; i++)
         {
             TurnFile turn = file.Turns[i] ?? throw new InvalidDataException($"{path}: turn {i} is null.");
+            if (turn.At is not double at)
+                throw new InvalidDataException($"{path}: turn {i} has no \"at\" (its start in seconds).");
             if (string.IsNullOrWhiteSpace(turn.Text) == string.IsNullOrEmpty(turn.Wav))
                 throw new InvalidDataException($"{path}: turn {i} needs one of text and wav.");
-            if (turns.Count > 0 && turn.At < turns[^1].StartSeconds)
-                throw new InvalidDataException($"{path}: turn {i} starts at {turn.At} s, before the turn ahead of it.");
+            if (turns.Count > 0 && at < turns[^1].StartSeconds)
+                throw new InvalidDataException($"{path}: turn {i} starts at {at} s, before the turn ahead of it.");
             try
             {
                 turns.Add(turn.Wav is { Length: > 0 } wav
-                    ? DuoUserTurn.FromSpeech(turn.At, AudioClipCodec.DecodeMono(new AudioClip { Data = File.ReadAllBytes(Inside(folder, wav, $"turn {i} wav")) },
+                    ? DuoUserTurn.FromSpeech(at, AudioClipCodec.DecodeMono(new AudioClip { Data = File.ReadAllBytes(Inside(folder, wav, $"turn {i} wav")) },
                         IDuoUserSpeechTranscriber.SampleRate))
-                    : DuoUserTurn.FromText(turn.At, turn.Text!, turn.Seconds));
+                    : DuoUserTurn.FromText(at, turn.Text!, turn.Seconds));
             }
             catch (ArgumentException ex)
             {
@@ -62,14 +67,18 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
             file.UserImage is { Length: > 0 } u ? Inside(folder, u, "userImage") : null, turns);
     }
 
-    /// <summary>A file the script names: relative, inside the folder, and present.</summary>
+    /// <summary>A file the script names: relative, inside the folder (a link must point inside it too), and present. Paths compare case-blind only
+    /// on Windows, where the file system is.</summary>
     private static string Inside(string folder, string name, string field)
     {
         if (Path.IsPathRooted(name)) throw new InvalidDataException($"{field}: {name} is an absolute path; the script names files inside its folder.");
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         string root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
         string full = Path.GetFullPath(Path.Combine(root, name));
-        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException($"{field}: {name} resolves outside the folder.");
+        if (!full.StartsWith(root, comparison)) throw new InvalidDataException($"{field}: {name} resolves outside the folder.");
         if (!File.Exists(full)) throw new InvalidDataException($"{field}: {name} does not exist.");
+        if (new FileInfo(full).ResolveLinkTarget(returnFinalTarget: true) is { } target && !target.FullName.StartsWith(root, comparison))
+            throw new InvalidDataException($"{field}: {name} is a link to a file outside the folder.");
         return full;
     }
 
@@ -86,7 +95,7 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
 
     private sealed class TurnFile
     {
-        public double At { get; set; }
+        public double? At { get; set; }
 
         public string? Text { get; set; }
 
