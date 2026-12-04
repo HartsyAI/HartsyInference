@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.461
+
+- MovieRoll's long clips no longer show dark patches (the text rows no longer read the video history) and MovieRoll uses F16 attention on CUDA by default, about 5 times faster at 864x480; checked through SwarmUI.
+
 ## alpha.460
 
 - MovieRoll now decodes long clips in chunks and plans its memory from the clip, so the default 81-frame 864x480 clip runs on a 24 GB card.

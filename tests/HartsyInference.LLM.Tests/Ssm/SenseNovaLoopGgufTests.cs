@@ -124,13 +124,40 @@ public sealed unsafe class SenseNovaLoopGgufTests
         }
     }
 
+    /// <summary>A quantized embedding table is not widened to an F32 copy of the whole table (4 GB on the 9B); a gather decodes only the rows it reads,
+    /// and they equal the same rows of the dequantized table.</summary>
+    [Fact]
+    public void QuantizedEmbedding_GathersRowsWithoutAnF32CopyOfTheTable()
+    {
+        (Dictionary<string, float[]> raw, _) = SenseNovaLoopTests.TinyWeights(11, Streams);
+        string path = Path.Combine(Path.GetTempPath(), $"sensenova_loop_embed_{Guid.NewGuid():N}.gguf");
+        try
+        {
+            WriteTinyGguf(path, raw, quantize: true, quantizeEmbedding: true);
+            using Qwen35Model model = Qwen35Model.Load(path);
+            Tensor table = model.EnumerateWeights().Single(t => t.Shape.Rank == 2 && t.Shape[0] == model.VocabSize && t.Shape[1] == Hidden);
+            Assert.Equal(DType.Q8_0, table.DType);
+            using Tensor widened = GgufDequantizer.Dequantize(table, DType.F32);
+            int[] ids = [5, 0, model.VocabSize - 1, 5];
+            using Tensor rows = new(new TensorShape(1, ids.Length, Hidden), DType.F32);
+            model.EmbedLookup(rows, ids);
+            ReadOnlySpan<float> got = rows.AsReadOnlySpan<float>(), all = widened.AsReadOnlySpan<float>();
+            for (int s = 0; s < ids.Length; s++)
+                Assert.True(got.Slice(s * Hidden, Hidden).SequenceEqual(all.Slice(ids[s] * Hidden, Hidden)), $"row of token {ids[s]}");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static Core.Rope.RopeScalingType YarnType => Core.Rope.RopeScalingType.Yarn;
 
     // ---- the converter, restated ---------------------------------------------------------------------------------------------
 
     /// <summary>Writes the tiny checkpoint the way the fork's converter lays out a GGUF, with Q8_0 where a row length allows when
     /// <paramref name="quantize"/> is set.</summary>
-    internal static void WriteTinyGguf(string path, Dictionary<string, float[]> hf, bool quantize, bool quantizeSsmOut = true)
+    internal static void WriteTinyGguf(string path, Dictionary<string, float[]> hf, bool quantize, bool quantizeSsmOut = true, bool quantizeEmbedding = false)
     {
         const string root = "model.language_model";
         int[] plan = [0, 1, 2, 1, 2, 3];
@@ -187,7 +214,7 @@ public sealed unsafe class SenseNovaLoopGgufTests
         }
         float[] OnePlus(float[] w) => w.Select(v => v + 1f).ToArray();
 
-        Add("token_embd.weight", hf[$"{root}.embed_tokens.weight"], Vocab, Hidden, false);
+        Add("token_embd.weight", hf[$"{root}.embed_tokens.weight"], Vocab, Hidden, quantizeEmbedding);
         Add("output_norm.weight", OnePlus(hf[$"{root}.norm.weight"]), 0, 0, false);
         for (int slot = 0; slot < plan.Length; slot++)
         {

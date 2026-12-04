@@ -17,6 +17,8 @@ public sealed class DepthPro2Network : IDisposable
     private readonly DepthPro2Preset _preset;
     private readonly Dinov3VisionEncoder _encoder;
     private readonly DepthPro2Head _head;
+    // The RoPE tables of the last image shape, kept on the device: a tensor under 1 MiB is otherwise uploaded again by every Rotary call (96 times an image).
+    private readonly Dinov3RopeCache _rope = new();
 
     /// <param name="weights">The checkpoint's tensors by their upstream names (an <c>apple/DepthPro2-*</c> <c>model.safetensors</c>).</param>
     /// <exception cref="InvalidOperationException">A weight is missing or has the wrong shape.</exception>
@@ -25,7 +27,7 @@ public sealed class DepthPro2Network : IDisposable
         ArgumentNullException.ThrowIfNull(preset);
         ArgumentNullException.ThrowIfNull(weights);
         _preset = preset;
-        _encoder = new Dinov3VisionEncoder(preset.Backbone);
+        _encoder = new Dinov3VisionEncoder(preset.Backbone, DepthPro2Attention.FromKnob());
         _encoder.LoadWeights(Dinov3TimmKeys.ToHuggingFace(weights, "encoder.", preset.Backbone));
         try
         {
@@ -38,7 +40,12 @@ public sealed class DepthPro2Network : IDisposable
         }
     }
 
-    public void Dispose() => _encoder.Dispose();
+    public void Dispose()
+    {
+        try { _rope.Dispose(); }
+        catch (ObjectDisposedException) { }   // the backend the tables were preloaded on is already gone
+        _encoder.Dispose();
+    }
 
     public DepthPro2Preset Preset => _preset;
 
@@ -58,7 +65,7 @@ public sealed class DepthPro2Network : IDisposable
         if (pixels.DType != DType.F32 || pixels.Shape.Rank != 4 || pixels.Shape[0] != 1 || pixels.Shape[1] != 3 || pixels.Shape[2] < 1 || pixels.Shape[3] < 1)
             throw new ArgumentException($"pixels must be F32 [1, 3, H, W]; got {pixels.DType} {pixels.Shape}.", nameof(pixels));
         int height = (int)pixels.Shape[2], width = (int)pixels.Shape[3];
-        using ExactGemmScope exact = new(backend);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
         using Tensor? padded = PadToMultiple(backend, pixels);
         Tensor full = InverseDepthOfPadded(backend, padded ?? pixels, observe);
         if (padded is null) return full;
@@ -79,7 +86,7 @@ public sealed class DepthPro2Network : IDisposable
             || frames.Shape[2] < 1 || frames.Shape[3] < 1)
             throw new ArgumentException($"frames must be F32 [T, 3, H, W]; got {frames.DType} {frames.Shape}.", nameof(frames));
         int height = (int)frames.Shape[2], width = (int)frames.Shape[3];
-        using ExactGemmScope exact = new(backend);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
         using Tensor? padded = PadToMultiple(backend, frames);
         Tensor full = InverseDepthOfPadded(backend, padded ?? frames, null, ring, rope);
         if (padded is null) return full;
@@ -91,8 +98,8 @@ public sealed class DepthPro2Network : IDisposable
     public Tensor[] EncodeTaps(IBackend backend, Tensor paddedPixels)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        using ExactGemmScope exact = new(backend);
-        return _encoder.EncodeIntermediates(backend, paddedPixels, _preset.ReassembledBlocks, _preset.CrossFrameBlocks);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
+        return _encoder.EncodeIntermediates(backend, paddedPixels, _preset.ReassembledBlocks, _preset.CrossFrameBlocks, _rope);
     }
 
     private Tensor InverseDepthOfPadded(IBackend backend, Tensor padded, Action<string, Tensor>? observe, CrossFrameKvRing? ring = null,
@@ -100,11 +107,16 @@ public sealed class DepthPro2Network : IDisposable
     {
         int patch = _preset.Backbone.PatchSize, prefix = 1 + _preset.Backbone.NumRegisterTokens;
         int frames = (int)padded.Shape[0], gridH = (int)padded.Shape[2] / patch, gridW = (int)padded.Shape[3] / patch;
-        Tensor[] taps = frames == 1 && ring is null ? EncodeTaps(backend, padded)
-            : _encoder.EncodeFrameIntermediates(backend, padded, _preset.ReassembledBlocks, _preset.CrossFrameBlocks, ring, rope);
+        Tensor[] taps;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "encoder"))
+            taps = frames == 1 && ring is null ? EncodeTaps(backend, padded)
+                : _encoder.EncodeFrameIntermediates(backend, padded, _preset.ReassembledBlocks, _preset.CrossFrameBlocks, ring, rope ?? (ring is null ? _rope : null));
         try
         {
-            if (frames == 1) return _head.Forward(backend, taps, prefix, gridH, gridW, observe);
+            if (frames == 1)
+            {
+                using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "head")) return _head.Forward(backend, taps, prefix, gridH, gridW, observe);
+            }
             Tensor result = new(new TensorShape(frames, 1, padded.Shape[2], padded.Shape[3]), DType.F32);
             Tensor[] frameTaps = new Tensor[taps.Length];
             try
