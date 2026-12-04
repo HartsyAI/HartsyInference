@@ -520,6 +520,20 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         return true;
     }
 
+    /// <summary>The tensor keys the reference needs from a checkpoint for this config (the text trunk, the PLE blocks and the
+    /// indexer weights of full-attention layers). Used to check a real checkpoint's index without loading its tensors.</summary>
+    public static IEnumerable<string> RequiredTensorKeys(Qwen4Config cfg)
+    {
+        foreach (string k in RequiredKeys(cfg)) yield return k;
+        // The shipped checkpoint stores the routed experts fused; the loader also accepts per-expert tensors (FuseExperts).
+        for (int i = 0; i < cfg.NumLayers; i++)
+        {
+            string p = Prefix + $"layers.{i}.";
+            yield return p + "mlp.experts.gate_up_proj";
+            yield return p + "mlp.experts.down_proj";
+        }
+    }
+
     private static IEnumerable<string> RequiredKeys(Qwen4Config cfg)
     {
         yield return Prefix + "embed_tokens.weight";
