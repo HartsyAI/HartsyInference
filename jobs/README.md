@@ -1,0 +1,3 @@
+# Job texts for the GPU test session (manager, 2026-12-04)
+
+These are the manager's job texts. HEADS: the PR branches named inside were merged; use origin/main at or after the SHA named in each job (for duo-dit-quant: 0c0e1bb21 includes PR #1626; duo-asr and duo-intent-fit: use origin/main at or after 81d9f2010; duo-conversation: PRs #1625/#1628/#1632 are still open, use the head the manager names). Not for merging; this branch is a courier.
