@@ -139,7 +139,8 @@ public sealed class DuoConversationSession : IDisposable
     /// <summary>Queues a user turn; a spoken one is transcribed now, chunk by chunk.</summary>
     /// <exception cref="NotSupportedException">The turn is speech and the session has no recogniser.</exception>
     /// <exception cref="InvalidOperationException">The session has ended or failed.</exception>
-    public void Push(DuoUserTurn turn)
+    /// <param name="cancel">Checked before each recogniser step of a spoken turn; a cancelled push queues nothing.</param>
+    public void Push(DuoUserTurn turn, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(turn);
         using Call call = Enter();
@@ -151,7 +152,7 @@ public sealed class DuoConversationSession : IDisposable
         {
             throw new ArgumentException("Turns are pushed in the order they start.", nameof(turn));
         }
-        PreparedTurn prepared = turn.Speech is { } pcm ? Transcribe(turn.StartSeconds, pcm) : FromText(turn);
+        PreparedTurn prepared = turn.Speech is { } pcm ? Transcribe(turn.StartSeconds, pcm, cancel) : FromText(turn);
         _lastStartChunk = prepared.StartChunk;
         if (prepared.Items.Length == 0)
         {
@@ -350,7 +351,7 @@ public sealed class DuoConversationSession : IDisposable
 
     /// <summary>Steps the recogniser over the turn's audio on the 0.708 s clock (from a reset, so its times are the turn's) and keeps the committed
     /// words with their times.</summary>
-    private PreparedTurn Transcribe(double startSeconds, float[] pcm)
+    private PreparedTurn Transcribe(double startSeconds, float[] pcm, CancellationToken cancel)
     {
         IDuoUserSpeechTranscriber transcriber = _transcriber
             ?? throw new NotSupportedException("This conversation was opened without a speech recogniser; push text turns.");
@@ -360,6 +361,7 @@ public sealed class DuoConversationSession : IDisposable
         int chunk = 0;
         for (long from = 0; from < pcm.Length; chunk++)
         {
+            cancel.ThrowIfCancellationRequested();
             long to = ChunkSampleEnd(chunk);
             float[] step = new float[to - from];
             pcm.AsSpan((int)from, (int)Math.Min(to, pcm.Length) - (int)from).CopyTo(step);

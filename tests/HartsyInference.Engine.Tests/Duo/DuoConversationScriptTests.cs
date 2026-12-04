@@ -22,7 +22,10 @@ public sealed class DuoConversationScriptTests : IDisposable
         float[] left = new float[8000], right = new float[8000];
         left[100] = 0.5f;
         File.WriteAllBytes(Path.Combine(_dir, "q.wav"), AudioClipCodec.EncodeWav(left, right, 8000));
-        Write("""{ "description": "A guide.", "portrait": "p.png", "turns": [ { "at": 0, "text": "hello there", "seconds": 1.5 }, { "at": 3.25, "wav": "q.wav" } ] }""");
+        Write("""
+            { "description": "A guide.", "portrait": "p.png",
+              "turns": [ { "at": 0, "text": "hello there", "seconds": 1.5 }, { "at": 3.25, "wav": "q.wav" } ] }
+            """);
 
         DuoConversationScript script = DuoConversationScript.Read(_dir);
 

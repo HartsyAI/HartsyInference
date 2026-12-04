@@ -29,7 +29,10 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
     {
         ArgumentException.ThrowIfNullOrEmpty(folder);
         string path = Path.Combine(folder, FileName);
-        if (!File.Exists(path)) throw new InvalidDataException($"{path} does not exist.");
+        if (!File.Exists(path))
+        {
+            throw new InvalidDataException($"{path} does not exist.");
+        }
         ScriptFile file;
         try
         {
@@ -39,22 +42,31 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
         {
             throw new InvalidDataException($"{path} is not a conversation script: {ex.Message}", ex);
         }
-        if (file.Turns is not { Count: > 0 }) throw new InvalidDataException($"{path} names no turns.");
+        if (file.Turns is not { Count: > 0 })
+        {
+            throw new InvalidDataException($"{path} names no turns.");
+        }
         List<DuoUserTurn> turns = [];
         for (int i = 0; i < file.Turns.Count; i++)
         {
             TurnFile turn = file.Turns[i] ?? throw new InvalidDataException($"{path}: turn {i} is null.");
             if (turn.At is not double at)
+            {
                 throw new InvalidDataException($"{path}: turn {i} has no \"at\" (its start in seconds).");
+            }
             if (string.IsNullOrWhiteSpace(turn.Text) == string.IsNullOrEmpty(turn.Wav))
+            {
                 throw new InvalidDataException($"{path}: turn {i} needs one of text and wav.");
+            }
             if (turns.Count > 0 && at < turns[^1].StartSeconds)
+            {
                 throw new InvalidDataException($"{path}: turn {i} starts at {at} s, before the turn ahead of it.");
+            }
             try
             {
                 turns.Add(turn.Wav is { Length: > 0 } wav
-                    ? DuoUserTurn.FromSpeech(at, AudioClipCodec.DecodeMono(new AudioClip { Data = File.ReadAllBytes(Inside(folder, wav, $"turn {i} wav")) },
-                        IDuoUserSpeechTranscriber.SampleRate))
+                    ? DuoUserTurn.FromSpeech(at, AudioClipCodec.DecodeMono(
+                        new AudioClip { Data = File.ReadAllBytes(Inside(folder, wav, $"turn {i} wav")) }, IDuoUserSpeechTranscriber.SampleRate))
                     : DuoUserTurn.FromText(at, turn.Text!, turn.Seconds));
             }
             catch (ArgumentException ex)
@@ -71,14 +83,25 @@ public sealed record DuoConversationScript(string? Description, string? Portrait
     /// on Windows, where the file system is.</summary>
     private static string Inside(string folder, string name, string field)
     {
-        if (Path.IsPathRooted(name)) throw new InvalidDataException($"{field}: {name} is an absolute path; the script names files inside its folder.");
+        if (Path.IsPathRooted(name))
+        {
+            throw new InvalidDataException($"{field}: {name} is an absolute path; the script names files inside its folder.");
+        }
         StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         string root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
         string full = Path.GetFullPath(Path.Combine(root, name));
-        if (!full.StartsWith(root, comparison)) throw new InvalidDataException($"{field}: {name} resolves outside the folder.");
-        if (!File.Exists(full)) throw new InvalidDataException($"{field}: {name} does not exist.");
+        if (!full.StartsWith(root, comparison))
+        {
+            throw new InvalidDataException($"{field}: {name} resolves outside the folder.");
+        }
+        if (!File.Exists(full))
+        {
+            throw new InvalidDataException($"{field}: {name} does not exist.");
+        }
         if (new FileInfo(full).ResolveLinkTarget(returnFinalTarget: true) is { } target && !target.FullName.StartsWith(root, comparison))
+        {
             throw new InvalidDataException($"{field}: {name} is a link to a file outside the folder.");
+        }
         return full;
     }
 

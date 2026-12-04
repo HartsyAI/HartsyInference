@@ -9,12 +9,13 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 
 /// <summary>Runs a scripted conversation to the end and writes it as it goes: every published frame as <c>frame_NNNN.png</c>, one line per chunk in
 /// <c>chunks.tsv</c> (decision, texts and the per-phase times against the 0.708 s clock), then the soundtrack (<c>audio.wav</c>) and the muxed
-/// <c>video.mp4</c>. Shared by the CLI and the API so a conversation looks the same whichever ran it.</summary>
+/// <c>video.mp4</c>. The CLI's offline route; the HTTP routes return each chunk instead.</summary>
 public static class DuoConversationRecorder
 {
     /// <summary>The chunk table's header.</summary>
     public const string TableHeader =
-        "chunk\tdecision\tsource\tinterrupted\tuser_text\tassistant_text\tasr_ms\tintent_ms\tdenoise_ms\tdecode_ms\twall_ms\tend_to_end_ms\treal_time_factor";
+        "chunk\tdecision\tsource\tinterrupted\tuser_text\tassistant_text\t"
+        + "asr_ms\tintent_ms\tdenoise_ms\tdecode_ms\twall_ms\tend_to_end_ms\treal_time_factor";
 
     /// <summary>Pushes <paramref name="turns"/>, pulls chunks until the conversation waits with nothing queued (or <paramref name="maxChunks"/> ran),
     /// ends it, and writes everything under <paramref name="directory"/>, which must be new or empty (leftover frames would join the video). A
@@ -30,9 +31,22 @@ public static class DuoConversationRecorder
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunks);
         if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
+        {
             throw new ArgumentException($"'{directory}' is not empty; a conversation is written to a new or empty folder.", nameof(directory));
+        }
         Directory.CreateDirectory(directory);
-        foreach (DuoUserTurn turn in turns) session.Push(turn);
+        bool cancelled = false;
+        try
+        {
+            foreach (DuoUserTurn turn in turns)
+            {
+                session.Push(turn, cancel);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled = true;
+        }
 
         StringBuilder table = new(TableHeader + "\n");
         List<float[]> audio = [];
@@ -49,11 +63,13 @@ public static class DuoConversationRecorder
                     FrameWriter.WriteFrame(directory, frames++, block.Rgb.AsSpan(f * bytes, bytes).ToArray(), block.Width, block.Height);
                 }
             }
-            if (sound.Length > 0) audio.Add(sound);
+            if (sound.Length > 0)
+            {
+                audio.Add(sound);
+            }
         }
 
-        bool cancelled = false;
-        while (timings.Count < maxChunks)
+        while (!cancelled && timings.Count < maxChunks)
         {
             DuoConversationChunk? chunk;
             try
@@ -65,14 +81,19 @@ public static class DuoConversationRecorder
                 cancelled = true;
                 break;
             }
-            if (chunk is null) break;
+            if (chunk is null)
+            {
+                break;
+            }
             Publish(chunk.Video, chunk.Audio);
             timings.Add(chunk.Timings);
             DuoChunkTimings t = chunk.Timings;
             table.Append(CultureInfo.InvariantCulture,
-                $"{chunk.Index}\t{(chunk.Speak ? "speak" : "wait")}\t{chunk.DecisionSource}\t{chunk.Interrupted}\t{Clean(chunk.UserText)}\t{Clean(chunk.Text)}\t")
+                $"{chunk.Index}\t{(chunk.Speak ? "speak" : "wait")}\t{chunk.DecisionSource}\t{chunk.Interrupted}\t")
+                .Append(CultureInfo.InvariantCulture, $"{Clean(chunk.UserText)}\t{Clean(chunk.Text)}\t")
                 .Append(CultureInfo.InvariantCulture,
-                $"{t.RecognitionMilliseconds:F1}\t{t.IntentMilliseconds:F1}\t{t.DenoiseMilliseconds:F1}\t{t.DecodeMilliseconds:F1}\t{t.WallMilliseconds:F1}\t")
+                $"{t.RecognitionMilliseconds:F1}\t{t.IntentMilliseconds:F1}\t{t.DenoiseMilliseconds:F1}\t")
+                .Append(CultureInfo.InvariantCulture, $"{t.DecodeMilliseconds:F1}\t{t.WallMilliseconds:F1}\t")
                 .Append(CultureInfo.InvariantCulture, $"{t.EndToEndMilliseconds:F1}\t{t.RealTimeFactor:F2}\n");
             File.WriteAllText(Path.Combine(directory, "chunks.tsv"), table.ToString());
             onChunk?.Invoke(chunk);

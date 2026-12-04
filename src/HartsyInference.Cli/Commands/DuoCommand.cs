@@ -23,7 +23,8 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
     {
         /// <summary>The folder holding <c>script.json</c>.</summary>
         [CommandArgument(0, "<script>")]
-        [Description("Folder with script.json: description, portrait and the user's turns ({ \"at\": s, \"text\": ... } or { \"at\": s, \"wav\": ... }).")]
+        [Description("Folder with script.json: description, portrait and the user's turns "
+            + "({ \"at\": s, \"text\": ... } or { \"at\": s, \"wav\": ... }).")]
         public string Script { get; init; } = "";
 
         [CommandOption("-m|--model")]
@@ -128,7 +129,10 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         {
             return Fail(ex.Message);
         }
-        if (Refusal(settings, script) is { } why) return Fail(why);
+        if (Refusal(settings, script) is { } why)
+        {
+            return Fail(why);
+        }
         try
         {
             return Run(settings, script);
@@ -162,8 +166,9 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         Stopwatch watch = Stopwatch.StartNew();
         using DuoConversationSession session = DuoConversationService.OpenAsync(engine, new DuoConversationRequest
         {
-            Model = spec, Portrait = portrait, Description = description, Width = settings.Width, Height = settings.Height, Steps = settings.Steps,
-            WindowFrames = settings.WindowFrames, Seed = settings.Seed, MaxNewTokens = settings.MaxNewTokens, MaxIntentTokens = settings.MaxIntentTokens,
+            Model = spec, Portrait = portrait, Description = description, Width = settings.Width, Height = settings.Height,
+            Steps = settings.Steps, WindowFrames = settings.WindowFrames, Seed = settings.Seed, MaxNewTokens = settings.MaxNewTokens,
+            MaxIntentTokens = settings.MaxIntentTokens,
             IntentQuant = quant, IntentQuantCache = settings.IntentQuantCache, IntentExtraDevices = Devices(settings.IntentDevices),
             IntentStageLayers = Split(settings.IntentSplit), UserImage = user, SpeechModel = settings.SpeechModel,
         }, cancel.Token).GetAwaiter().GetResult();
@@ -173,17 +178,22 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
 
         DuoConversationRecord record = DuoConversationRecorder.Run(session, script.Turns, output, settings.MaxChunks, chunk =>
         {
-            if (settings.Quiet) return;
+            if (settings.Quiet)
+            {
+                return;
+            }
             AnsiConsole.MarkupLine(Markup.Escape(string.Create(CultureInfo.InvariantCulture,
-                $"chunk {chunk.Index}: {(chunk.Speak ? "speak" : "wait ")} {chunk.Timings.EndToEndMilliseconds,8:F0} ms ({chunk.Timings.RealTimeFactor:F1}x) "
-                + $"intent {chunk.Timings.IntentMilliseconds:F0} denoise {chunk.Timings.DenoiseMilliseconds:F0} decode {chunk.Timings.DecodeMilliseconds:F0} | {chunk.Text}")));
+                $"chunk {chunk.Index}: {(chunk.Speak ? "speak" : "wait ")} {chunk.Timings.EndToEndMilliseconds,8:F0} ms "
+                + $"({chunk.Timings.RealTimeFactor:F1}x) intent {chunk.Timings.IntentMilliseconds:F0} "
+                + $"denoise {chunk.Timings.DenoiseMilliseconds:F0} decode {chunk.Timings.DecodeMilliseconds:F0} | {chunk.Text}")));
         }, settings.Ffmpeg, cancel.Token);
         string summary = string.Create(CultureInfo.InvariantCulture,
             $"{record.Chunks} chunks, {record.Frames} frames {record.Width}x{record.Height}; real-time factor mean {record.MeanRealTimeFactor:F1}x, "
             + $"worst {record.WorstRealTimeFactor:F1}x; total {watch.Elapsed.TotalSeconds:F1} s");
         summary += (record.Capped ? $"; stopped at --max-chunks {settings.MaxChunks}" : "") + (record.EndReason is { } end ? $"; ended: {end}" : "");
         AnsiConsole.MarkupLine(Markup.Escape(summary));
-        AnsiConsole.MarkupLine(Markup.Escape($"wrote {record.Directory}" + (record.Mp4Path is null ? " (no MP4: the mux failed)" : $", {record.Mp4Path}")));
+        string written = record.Mp4Path is null ? " (no MP4: the mux failed)" : $", {record.Mp4Path}";
+        AnsiConsole.MarkupLine(Markup.Escape($"wrote {record.Directory}{written}"));
         if (record.Cancelled)
         {
             AnsiConsole.MarkupLine("[yellow]Cancelled; the chunks before it are written.[/]");
@@ -197,29 +207,53 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
     internal static string? Refusal(Settings settings, DuoConversationScript script)
     {
         if (string.IsNullOrWhiteSpace(settings.ModelPath) || !Directory.Exists(settings.ModelPath))
+        {
             return "--model-path must name the release folder; nothing is downloaded.";
+        }
         if (string.IsNullOrWhiteSpace(settings.Description ?? script.Description))
+        {
             return "The assistant needs a description: --description or the script's description.";
+        }
         string? portrait = settings.Portrait ?? script.PortraitPath;
         if (portrait is null || !File.Exists(portrait))
+        {
             return "The assistant needs a portrait: --portrait or the script's portrait.";
+        }
         if (settings.UserImage is { } image && !File.Exists(image))
+        {
             return $"--user-image: {image} does not exist.";
+        }
         if (script.HasSpeech && string.IsNullOrWhiteSpace(settings.SpeechModel))
+        {
             return "The script has spoken turns; name a recogniser with --speech-model.";
+        }
         if (settings.SpeechModel is { } speech && !File.Exists(speech) && !Directory.Exists(speech))
+        {
             return $"--speech-model: '{speech}' is not a local file or folder; nothing is downloaded, so give the Whisper model's path.";
+        }
         if (settings.Output is { } output && Directory.Exists(output) && Directory.EnumerateFileSystemEntries(output).Any())
+        {
             return $"-o: '{output}' is not empty; leftover frames would join the video. Give a new or empty folder.";
+        }
         if (settings.IntentQuant is { } q && GgufQuantCache.ResolveQuant(q) is null)
+        {
             return $"--intent-quant: unknown block type '{q}'.";
+        }
         if (settings.IntentQuant is not null && string.IsNullOrWhiteSpace(settings.IntentQuantCache))
+        {
             return "--intent-quant needs --intent-quant-cache, the file its converted weights are cached in.";
+        }
         if (settings.IntentSplit is { } split && Split(split) is null)
+        {
             return $"--intent-split: '{split}' is not a comma-separated list of layer counts.";
+        }
         if (settings.MaxChunks < 1)
+        {
             return "--max-chunks must be at least 1.";
-        return FfmpegRuns(settings.Ffmpeg) ? null : $"ffmpeg ('{settings.Ffmpeg}') does not run; the conversation is muxed with it. Install it or pass --ffmpeg.";
+        }
+        return FfmpegRuns(settings.Ffmpeg)
+            ? null
+            : $"ffmpeg ('{settings.Ffmpeg}') does not run; the conversation is muxed with it. Install it or pass --ffmpeg.";
     }
 
     private static IReadOnlyList<string> Devices(string? list) =>
@@ -227,11 +261,17 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
 
     private static IReadOnlyList<int>? Split(string? list)
     {
-        if (list is null) return null;
+        if (list is null)
+        {
+            return null;
+        }
         List<int> counts = [];
         foreach (string part in list.Split(',', StringSplitOptions.TrimEntries))
         {
-            if (!int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out int n) || n < 1) return null;
+            if (!int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out int n) || n < 1)
+            {
+                return null;
+            }
             counts.Add(n);
         }
         return counts;
@@ -245,7 +285,10 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             {
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
             });
-            if (process is null) return false;
+            if (process is null)
+            {
+                return false;
+            }
             process.StandardOutput.ReadToEnd();
             process.WaitForExit();
             return process.ExitCode == 0;

@@ -352,7 +352,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         output.WriteLine($"mp4: {record.Mp4Path ?? "not muxed (ffmpeg absent here)"}");
     }
 
-    /// <summary>A conversation that ends exactly at the cap was not stopped by it; a folder that already holds files is refused, since leftover frames
+    /// <summary>A conversation that ends exactly at the cap was not stopped by it; a folder that already holds files is refused, since leftover
+    /// frames
     /// would join the video.</summary>
     [Fact]
     public void Recorder_EndingAtTheCapIsNotCappedAndAUsedFolderIsRefused()
@@ -369,7 +370,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
             DuoConversationRecorder.Run(again.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7)).Message, StringComparison.Ordinal);
     }
 
-    /// <summary>A cancelled run keeps what ran before it: the frames published so far, the table and the soundtrack, and says it was cancelled.</summary>
+    /// <summary>A cancelled run keeps what ran before it: the frames published so far, the table and the soundtrack, and says it was
+    /// cancelled.</summary>
     [Fact]
     public void Recorder_CancelledWritesWhatRan()
     {
