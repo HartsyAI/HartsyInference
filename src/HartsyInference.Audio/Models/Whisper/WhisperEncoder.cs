@@ -274,6 +274,7 @@ internal sealed unsafe class WhisperEncoderLayer
     private Tensor? _qWeight;
     private Tensor? _qBias;
     private Tensor? _kWeight;
+    private Tensor? _kBias;
     private Tensor? _vWeight;
     private Tensor? _vBias;
     private Tensor? _outWeight;
@@ -296,7 +297,8 @@ internal sealed unsafe class WhisperEncoderLayer
         _qWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.q_proj.weight"]);
         _qBias = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.q_proj.bias"]);
         _kWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.k_proj.weight"]);
-        // k_proj has no bias in Whisper.
+        // Whisper's k_proj has no bias; descendants that ship one (Qwen3-ASR's audio tower) get it applied.
+        _kBias = weights.TryGetValue($"{prefix}.self_attn.k_proj.bias", out Tensor? kBias) ? WhisperOps.EnsureF32(kBias) : null;
         _vWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.v_proj.weight"]);
         _vBias = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.v_proj.bias"]);
         _outWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.out_proj.weight"]);
@@ -305,7 +307,7 @@ internal sealed unsafe class WhisperEncoderLayer
             new AttentionLayerConfig { Heads = _cfg.NumHeads, KvHeads = _cfg.NumHeads, HeadDim = _cfg.HeadDim, ComputeDType = DType.F32 },
             new AttentionLayerWeights
             {
-                Query = _qWeight, QueryBias = _qBias, Key = _kWeight, Value = _vWeight, ValueBias = _vBias, Output = _outWeight, OutputBias = _outBias,
+                Query = _qWeight, QueryBias = _qBias, Key = _kWeight, KeyBias = _kBias, Value = _vWeight, ValueBias = _vBias, Output = _outWeight, OutputBias = _outBias,
             });
 
         _fc1Weight = WhisperOps.EnsureF32(weights[$"{prefix}.fc1.weight"]);
@@ -361,6 +363,7 @@ internal sealed unsafe class WhisperEncoderLayer
         if (_qWeight is not null) yield return _qWeight;
         if (_qBias is not null) yield return _qBias;
         if (_kWeight is not null) yield return _kWeight;
+        if (_kBias is not null) yield return _kBias;
         if (_vWeight is not null) yield return _vWeight;
         if (_vBias is not null) yield return _vBias;
         if (_outWeight is not null) yield return _outWeight;
