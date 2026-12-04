@@ -6,8 +6,9 @@ namespace HartsyInference.LLM.Qwen4;
 /// Qwen4-35B-A3B text trunk, CPU reference (phase 1). Float arrays, F32 arithmetic, no backend: it follows
 /// <c>modeling_qwen4_moe.py</c> at transformers c7dbc44 line by line so that the engine's Qwen4 path has a fixed
 /// target to match. Scope: the 4-stream gated residual, Gated DeltaNet and dense causal attention layers, the MoE
-/// with its shared expert, and the final mixer. Not in scope here (refused or skipped by name at load): the PLE n-gram
-/// embedding, the sparse attention indexer (its budget must cover the sequence), and the MTP layer.
+/// with its shared expert, and the final mixer. The per-layer n-gram embedding (PLE) is built
+/// (<see cref="Qwen4PleLayer"/>). Not in scope here (refused or skipped by name): the sparse attention indexer (its budget must cover the
+/// sequence) and the MTP layer (skipped).
 /// </summary>
 public sealed partial class Qwen4ReferenceModel : IDisposable
 {

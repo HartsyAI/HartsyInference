@@ -21,7 +21,8 @@ from safetensors.torch import save_file
 from transformers import AutoConfig, Qwen4MoeForConditionalGeneration
 
 SEED = 20260604
-SEQ = [3, 141, 59, 26, 5, 350, 89, 7, 12, 200, 44, 9]
+# EOS (255, the config's eos_token_id) appears inside the sequence, so the n-gram shift's segment reset is exercised.
+SEQ = [3, 141, 255, 26, 5, 350, 89, 255, 12, 200, 44, 9]
 
 
 def tiny_config(ple=False):

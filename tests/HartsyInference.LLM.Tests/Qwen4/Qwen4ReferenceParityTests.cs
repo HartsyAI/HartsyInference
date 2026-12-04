@@ -100,7 +100,7 @@ public sealed class Qwen4ReferenceParityTests
 
         float[] corrupted = (float[])want.Clone();
         corrupted[corrupted.Length / 2] += 0.05f;
-        Assert.NotNull(Record.Exception(() => AssertClose("corrupted", corrupted, a)));
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("corrupted", corrupted, a)));
     }
 
     /// <summary>Formula control: flipping the Gated DeltaNet output gate from sigmoid to SiLU must move the logits past the tolerance.</summary>
@@ -109,7 +109,7 @@ public sealed class Qwen4ReferenceParityTests
     {
         string dir = Path.Combine(Root, "tiny");
         using Qwen4ReferenceModel flipped = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"), c => c with { OutputGateSilu = true });
-        Assert.NotNull(Record.Exception(() => AssertClose("flipped gate", ReadExpected(dir, "logits"), flipped.Logits(ReadIds(dir)))));
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("flipped gate", ReadExpected(dir, "logits"), flipped.Logits(ReadIds(dir)))));
     }
 
     /// <summary>Formula control: removing the n-gram embedding from the reference must move the logits past the tolerance, so the
@@ -119,7 +119,7 @@ public sealed class Qwen4ReferenceParityTests
     {
         string dir = Path.Combine(Root, "tiny_ple");
         using Qwen4ReferenceModel withoutPle = Qwen4ReferenceModel.Load(Path.Combine(dir, "model"), c => c with { PleLayers = [] });
-        Assert.NotNull(Record.Exception(() => AssertClose("without PLE", ReadExpected(dir, "logits"), withoutPle.Logits(ReadIds(dir)))));
+        Assert.IsType<Xunit.Sdk.TrueException>(Record.Exception(() => AssertClose("without PLE", ReadExpected(dir, "logits"), withoutPle.Logits(ReadIds(dir)))));
     }
 
     // --- helpers -----------------------------------------------------------------------------------------------------

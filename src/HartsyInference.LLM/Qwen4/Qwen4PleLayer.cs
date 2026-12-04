@@ -146,7 +146,7 @@ internal sealed class Qwen4PleLayer
                 for (int c = 0; c < _d; c++) dot += keyN[t * _D + g * _d + c] * query[g * _d + c];
                 float gate = dot / MathF.Sqrt(_d);
                 float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
-                gate = gate < 0 ? -mag : mag;
+                gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;   // sign(gate) * sqrt(max(|gate|, 1e-6)); a zero gate stays zero
                 float sig = 1f / (1f + MathF.Exp(-gate));
                 for (int c = 0; c < _d; c++) gv[t * _D + g * _d + c] = sig * value[t * _d + c];
             }

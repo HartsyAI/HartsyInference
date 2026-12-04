@@ -46,6 +46,19 @@ public sealed record Qwen4Config
     public required int NgramVocabSizeBase { get; init; }
     public required int EosTokenId { get; init; }
 
+    /// <summary>The EOS id the n-gram hashing uses: the first entry when the config gives a list. Without PLE it is not read, so a
+    /// missing value only matters when a PLE layer is present (then it is required).</summary>
+    private static int ReadEos(JsonElement t, bool hasPle)
+    {
+        if (t.TryGetProperty("eos_token_id", out JsonElement eos))
+        {
+            if (eos.ValueKind == JsonValueKind.Number) return eos.GetInt32();
+            if (eos.ValueKind == JsonValueKind.Array && eos.GetArrayLength() > 0) return eos[0].GetInt32();
+        }
+        if (hasPle) throw new InvalidDataException("The n-gram hashing needs eos_token_id, and the config does not give one.");
+        return -1;
+    }
+
     /// <summary>True for a Gated DeltaNet layer, false for full attention.</summary>
     public bool IsLinear(int layer) => LinearLayers[layer];
 
@@ -113,12 +126,12 @@ public sealed record Qwen4Config
             IndexerBudget = t.GetProperty("indexer_budget").GetInt32(),
             OutputGateSilu = gateType == "silu",
             PleLayers = pleLayers,
-            PleEmbedDim = t.TryGetProperty("ple_embed_dim", out JsonElement ped) ? ped.GetInt32() : 0,
+            PleEmbedDim = t.TryGetProperty("ple_embed_dim", out JsonElement ped) ? ped.GetInt32() : t.GetProperty("hidden_size").GetInt32(),
             PleConvKernel = t.TryGetProperty("ple_conv_kernel_size", out JsonElement pck) ? pck.GetInt32() : 4,
             NgramSize = t.TryGetProperty("ngram_size", out JsonElement ng) ? ng.GetInt32() : 3,
             HeadsPerNgram = t.TryGetProperty("heads_per_ngram", out JsonElement hpn) ? hpn.GetInt32() : 8,
             NgramVocabSizeBase = t.TryGetProperty("ngram_vocab_size_base", out JsonElement nvb) ? nvb.GetInt32() : 10_000_000,
-            EosTokenId = t.TryGetProperty("eos_token_id", out JsonElement eos) && eos.ValueKind == JsonValueKind.Number ? eos.GetInt32() : 248044,
+            EosTokenId = ReadEos(t, pleLayers.Length > 0),
         };
     }
 }
