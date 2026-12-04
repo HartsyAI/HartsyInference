@@ -65,8 +65,9 @@ def tiny_config(ple=False, sparse=False):
         "indexer_n_heads": 4,
         "indexer_kv_heads": 1,
         "indexer_head_dim": 8,
-        # 8 tokens: two complete groups of 4 plus the tail, so the selection is exercised on a 12-token prompt.
-        "indexer_budget": 8 if sparse else 4096,
+        # 4 tokens = one group of 4: from the second group on, each query keeps one complete group plus its tail,
+        # so the selection is exercised on rows 7 to 11 of a 12-token prompt.
+        "indexer_budget": 4 if sparse else 4096,
         "indexer_compress_ratio": 4,
         "mtp_num_hidden_layers": 0,
         "tie_word_embeddings": False,

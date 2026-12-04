@@ -101,8 +101,11 @@ public sealed record Qwen4Config
             throw new InvalidDataException($"indexer_kv_heads {indexerKvHeads} is not built (the reference indexer has one shared key head).");
         int compress = t.TryGetProperty("indexer_compress_ratio", out JsonElement icr) ? icr.GetInt32() : 4;
         int budget = t.GetProperty("indexer_budget").GetInt32();
-        if (compress < 1 || budget < compress)
-            throw new InvalidDataException($"indexer_budget {budget} must hold at least one group of {compress} tokens.");
+        if (compress < 1 || budget < compress || budget % compress != 0)
+            throw new InvalidDataException($"indexer_budget {budget} must be a positive multiple of indexer_compress_ratio {compress}.");
+        int indexerHeadDim = t.TryGetProperty("indexer_head_dim", out JsonElement ihd0) ? ihd0.GetInt32() : 128;
+        if (indexerHeadDim <= 0 || t.GetProperty("head_dim").GetInt32() <= 0)
+            throw new InvalidDataException("Head widths must be positive.");
         if (t.TryGetProperty("norm_topk_prob", out JsonElement ntp) && ntp.ValueKind == JsonValueKind.False)
             throw new InvalidDataException("norm_topk_prob=false is not built in the reference.");
 
@@ -112,6 +115,8 @@ public sealed record Qwen4Config
         double theta = rope.GetProperty("rope_theta").GetDouble();
         double partial = rope.TryGetProperty("partial_rotary_factor", out JsonElement pf) ? pf.GetDouble() : 1.0;
         int headDim = t.GetProperty("head_dim").GetInt32();
+        if ((int)(headDim * partial) > (t.TryGetProperty("indexer_head_dim", out JsonElement ihd1) ? ihd1.GetInt32() : 128))
+            throw new InvalidDataException("The rotary width must not exceed indexer_head_dim (the indexer rotates the same pairs).");
 
         return new Qwen4Config
         {

@@ -16,7 +16,7 @@
     "heads_per_ngram": 8,
     "hidden_act": "silu",
     "hidden_size": 64,
-    "indexer_budget": 8,
+    "indexer_budget": 4,
     "indexer_compress_ratio": 4,
     "indexer_head_dim": 8,
     "indexer_kv_heads": 1,
