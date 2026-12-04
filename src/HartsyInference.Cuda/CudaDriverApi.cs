@@ -350,6 +350,12 @@ internal static partial class CudaDriverApi
     /// <summary>Memory pool attribute: bytes currently handed out to allocations (<c>cuuint64_t</c>, read-only).</summary>
     internal const int CU_MEMPOOL_ATTR_USED_MEM_CURRENT = 7;
 
+    /// <summary>Memory pool attribute: the high-water mark of the reserved bytes since the last reset (<c>cuuint64_t</c>; setting 0 resets it).</summary>
+    internal const int CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH = 6;
+
+    /// <summary>Memory pool attribute: the high-water mark of the used bytes since the last reset (<c>cuuint64_t</c>; setting 0 resets it).</summary>
+    internal const int CU_MEMPOOL_ATTR_USED_MEM_HIGH = 8;
+
     // ── Error Handling ──────────────────────────────────────────────────
 
     [LibraryImport(LibName)]

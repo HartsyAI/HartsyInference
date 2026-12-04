@@ -75,18 +75,31 @@ internal static class LongCatRecipeSupport
     internal const int ActivationTileRows = LongCatBlock.DefaultTileRows;
 
     /// <summary>The device headroom the streaming plan reserves before it sizes the resident prefix: the fixed context, pool and safety terms, plus
-    /// the step's activations. Activations split by what the tiling bounds: the per-token block copies that stay whole (about 14 × hidden F32 elements
-    /// per token: the residual, norm, joined Q, K and V, attention output) scale with the tokens, and one tile's fused QKV and SwiGLU intermediates
-    /// (3 × hidden + 3 × FFN per row) scale with the tile. The first 4090 runs measured the untiled estimate; the split is derived from it, not
-    /// re-measured, and needs a GPU re-check against a tiled run.</summary>
-    internal static long ActivationHeadroomBytes(long tokens, int hidden, int ffnHidden)
+    /// the step's activations. Activations split by what the tiling bounds: the per-token block copies that stay whole (<paramref name="wholeRows"/>
+    /// F32 rows of the hidden width per token, <see cref="WholeRowsPerToken"/> by default: the residual, norm, joined Q, K and V, attention output)
+    /// scale with the tokens, and one tile's fused QKV and SwiGLU intermediates (3 × hidden + 3 × FFN per row) scale with the tile. The first 4090
+    /// runs measured the untiled estimate; the split is derived from it, not re-measured, and needs a GPU re-check against a tiled run.</summary>
+    internal static long ActivationHeadroomBytes(long tokens, int hidden, int ffnHidden, int wholeRows = WholeRowsPerToken)
     {
         const long bytesPerElement = 4;
-        long wholePerToken = 14L * hidden * bytesPerElement;
+        long wholePerToken = (long)wholeRows * hidden * bytesPerElement;
         long tileRows = Math.Min(tokens, ActivationTileRows);
         long tileBytes = tileRows * (3L * hidden + 3L * ffnHidden) * bytesPerElement;
         return FixedPoolBytes + SafetyBytes + tokens * wholePerToken + tileBytes;
     }
+
+    /// <summary>The whole F32 rows of the hidden width per token the estimate counts by default: 14. The prefix sizing of every LongCat scope uses it.</summary>
+    internal const int WholeRowsPerToken = 14;
+
+    /// <summary>The whole rows per token the refusal of an uncached later run counts when the block self-attention runs F16 (cuDNN): 12, from the
+    /// forward peaks LongCatActivationPeakGpuTests measures. The F32 attention keeps 14: its tiled rows size their score tiles from the free memory,
+    /// so its peak follows what the card has free.</summary>
+    internal const int WholeRowsPerTokenF16Attention = 12;
+
+    /// <summary>The rows per token the chain's refusal counts: the later run's own figure, or the default when the later run's own scope also refuses
+    /// (it holds staged bytes, as with several speakers), so the two checks agree and a chain is not refused after segment 0.</summary>
+    internal static int ChainRefusalRows(LongCatLaterRunFigures figures, bool laterScopeRefuses) =>
+        laterScopeRefuses ? WholeRowsPerToken : figures.WholeRows;
 
     /// <summary>The attention tokens one denoise step sees at a latent grid: latent frames × (latent height / 2) × (latent width / 2), the DiT's 2×2 patch.</summary>
     internal static long TokenCount(int latentFrames, int latentHeight, int latentWidth) =>
@@ -199,18 +212,19 @@ internal static class LongCatRecipeSupport
         return null;
     }
 
-    /// <summary>The later runs' figures for one build: the token count of a later step, its KV cache bytes, the measured peak it may use, and whether
-    /// its cache is offloaded. A mixed (1.6) run is uncached: its step runs every context and new frame, holds no cache, has no measurement, and
-    /// does not offload.</summary>
-    internal sealed record LongCatLaterRunFigures(long Tokens, long CacheBytes, long? MeasuredPeak, bool OffloadKv);
+    /// <summary>The later runs' figures for one build: the token count of a later step, its KV cache bytes, the measured peak it may use, whether
+    /// its cache is offloaded, and the whole rows per token its refusal counts. A mixed (1.6) run is uncached: its step runs every context and new
+    /// frame, holds no cache, has no measurement, and does not offload; its refusal counts <see cref="WholeRowsPerTokenF16Attention"/> when the
+    /// self-attention runs F16, the uncached forward that figure was measured on. A cached run keeps <see cref="WholeRowsPerToken"/>.</summary>
+    internal sealed record LongCatLaterRunFigures(long Tokens, long CacheBytes, long? MeasuredPeak, bool OffloadKv, int WholeRows = WholeRowsPerToken);
 
     internal static LongCatLaterRunFigures LaterRunFigures(bool mixed, LongCatAvatarChainPlan plan, int latentHeight, int latentWidth,
-        LongCatConfig config, int pixelWidth, int pixelHeight, bool distilled, DeviceType device)
+        LongCatConfig config, int pixelWidth, int pixelHeight, bool distilled, DeviceType device, bool f16Attention = false)
     {
         if (mixed)
         {
             return new LongCatLaterRunFigures(TokenCount(plan.ContextLatents + 1 + plan.NewLatentsPerSegment, latentHeight, latentWidth), 0, null,
-                OffloadKv: false);
+                OffloadKv: false, f16Attention ? WholeRowsPerTokenF16Attention : WholeRowsPerToken);
         }
         return new LongCatLaterRunFigures(TokenCount(plan.NewLatentsPerSegment, latentHeight, latentWidth),
             CachedStepBytes(config, plan.ContextLatents + 1, latentHeight, latentWidth),
@@ -219,8 +233,8 @@ internal static class LongCatRecipeSupport
 
     /// <summary>The activation budget of a later run: the measured reserved peak plus its margin when the size was measured, else the per-token
     /// estimate (the fixed pool, the safety margin, and the activations of <paramref name="tokens"/> rows).</summary>
-    internal static long ActivationBudget(long tokens, int hidden, int ffnHidden, long? measuredPeakBytes) =>
-        measuredPeakBytes is long peak ? peak + MeasuredMarginBytes : ActivationHeadroomBytes(tokens, hidden, ffnHidden);
+    internal static long ActivationBudget(long tokens, int hidden, int ffnHidden, long? measuredPeakBytes, int wholeRows = WholeRowsPerToken) =>
+        measuredPeakBytes is long peak ? peak + MeasuredMarginBytes : ActivationHeadroomBytes(tokens, hidden, ffnHidden, wholeRows);
 
     /// <summary>The headroom a run reserves: the activation budget (see <see cref="ActivationBudget"/>) and the KV cache.</summary>
     internal static long BudgetHeadroomBytes(long tokens, int hidden, int ffnHidden, long? measuredPeakBytes, long cacheBytes) =>
@@ -242,23 +256,30 @@ internal static class LongCatRecipeSupport
         }
     }
 
-    /// <summary>The activation budget of a later run of <paramref name="tokens"/> rows, the figure its streaming scope reserves: measured when the size
-    /// has a measurement, else the per-token estimate.</summary>
-    internal static long LaterRunHeadroom(LongCatParts parts, long tokens, long? measuredPeakBytes = null) =>
-        ActivationBudget(tokens, parts.Dit.Config.HiddenSize, parts.Dit.Config.FfnHiddenDim, measuredPeakBytes);
+    /// <summary>The activation budget the chain's refusal counts for a later run of <paramref name="tokens"/> rows: measured when the size has a
+    /// measurement, else the per-token estimate at <paramref name="wholeRows"/> rows per token. The later run's own streaming scope still plans on
+    /// <see cref="WholeRowsPerToken"/>; a lower figure here only stops a refusal, it does not make more blocks resident.</summary>
+    internal static long LaterRunHeadroom(LongCatParts parts, long tokens, long? measuredPeakBytes = null, int wholeRows = WholeRowsPerToken) =>
+        ActivationBudget(tokens, parts.Dit.Config.HiddenSize, parts.Dit.Config.FfnHiddenDim, measuredPeakBytes, wholeRows);
 
     /// <summary>Before any segment runs: an upper bound on a later run's budget. The free memory is read after a pool trim. Only the shared weights
     /// not yet on the device are subtracted, so a shared weight that an earlier step already uploaded (the audio projection, once it is used twice)
     /// is not counted twice. A later run's free memory cannot exceed this, so a refusal here is one the later run would also get.
     /// <paramref name="stagedBytes"/> is the later run's cached-step bytes, which its scope has to cover as well; <paramref name="measuredPeakBytes"/>
-    /// is the size's measured reserved peak, or null when the size has none.</summary>
-    internal static void RequireChainRoom(IBackend backend, LongCatParts parts, long laterTokens, long stagedBytes, long? measuredPeakBytes = null)
+    /// is the size's measured reserved peak, or null when the size has none; <paramref name="wholeRows"/> is the estimate's rows per token
+    /// (<see cref="LongCatLaterRunFigures.WholeRows"/>). The figures are logged before the check, so a chain that passes records them too.</summary>
+    internal static void RequireChainRoom(IBackend backend, LongCatParts parts, long laterTokens, long stagedBytes, long? measuredPeakBytes = null,
+        int wholeRows = WholeRowsPerToken)
     {
         backend.TrimMemoryPool();
         if (!HasDeviceBudget(backend))
             return;
-        RequireRoom(backend.FreeMemoryBytes(), NonResidentSharedBytes(backend, parts.Dit), LaterRunHeadroom(parts, laterTokens, measuredPeakBytes),
-            stagedBytes, "The chain's later run");
+        long free = backend.FreeMemoryBytes(), shared = NonResidentSharedBytes(backend, parts.Dit);
+        long headroom = LaterRunHeadroom(parts, laterTokens, measuredPeakBytes, wholeRows);
+        Logs.Info($"[VRAM] longcat chain: the later run of {laterTokens} tokens counts {MiB(headroom)} MiB of activation headroom ("
+            + (measuredPeakBytes is null ? $"{wholeRows} rows per token" : "measured peak") + $"), {MiB(stagedBytes)} MiB of KV cache and "
+            + $"{MiB(shared)} MiB of shared weights to place, against {MiB(free)} MiB free: {(free - shared - headroom - stagedBytes) >> 20} MiB spare.");
+        RequireRoom(free, shared, headroom, stagedBytes, "The chain's later run");
     }
 
     /// <summary>Whether the backend has device memory to budget. One without it (the CPU, which reports a total of 0) has no room to check: its 0 free

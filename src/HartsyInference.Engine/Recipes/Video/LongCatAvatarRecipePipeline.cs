@@ -265,7 +265,7 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         // The later runs' figures: a mixed (1.6) run is uncached and not measured; a cached 1.5 run is sized on its cache and its measurement.
         bool mixed = _loraMix is not null;
         LongCatRecipeSupport.LongCatLaterRunFigures figures = LongCatRecipeSupport.LaterRunFigures(mixed, plan, latentHeight, latentWidth,
-            _parts.Dit.Config, pixelWidth, pixelHeight, _distilled, _backend.Device.Type);
+            _parts.Dit.Config, pixelWidth, pixelHeight, _distilled, _backend.Device.Type, _parts.Dit.AllowF16Attention);
         long? measuredPeak = figures.MeasuredPeak;
         Logs.Info(measuredPeak is long m
             ? $"[LongCatAvatarRecipePipeline] {pixelWidth}x{pixelHeight} has a measured later-run peak of {m >> 20} MiB reserved, plus a {LongCatRecipeSupport.MeasuredMarginBytes >> 20} MiB margin."
@@ -275,7 +275,9 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         // The measured later-run sizes are of one speaker, so a multi-speaker block's scratch is added to them.
         long speakerBytes = speakers is null ? 0
             : LongCatSpeakers.ScratchBytes(_parts.Dit.Config, speakers.GridHeight, speakers.GridWidth, latentFrames);
-        LongCatRecipeSupport.RequireChainRoom(_backend, _parts, laterTokens, laterCache + speakerBytes, measuredPeak);
+        // A later scope with staged bytes (a cache, or several speakers) refuses on the default rows itself, so this bound then counts the same.
+        LongCatRecipeSupport.RequireChainRoom(_backend, _parts, laterTokens, laterCache + speakerBytes, measuredPeak,
+            LongCatRecipeSupport.ChainRefusalRows(figures, laterScopeRefuses: laterCache + speakerBytes > 0));
 
         // Segment 0: an ordinary generation in its own streaming scope.
         float[] first = LongCatRecipeSupport.RunDenoiseStreamed(_backend, _parts.Dit,

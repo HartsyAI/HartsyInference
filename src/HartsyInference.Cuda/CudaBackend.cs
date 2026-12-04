@@ -162,6 +162,25 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         return ((long)reserved, (long)used);
     }
+
+    /// <summary>The default pool's high-water marks of reserved and used bytes since the last reset, read and then reset to the current figures
+    /// when <paramref name="reset"/> is set: a caller resets before a call and reads after it to get that call's peak.</summary>
+    public unsafe (long ReservedHighBytes, long UsedHighBytes) GetMemPoolHighWater(bool reset)
+    {
+        _context.EnsureCurrent();
+        CudaDriverApi.cuDeviceGetDefaultMemPool(out nint pool, _context.DeviceOrdinal).ThrowOnError();
+        ulong reserved = 0, used = 0;
+        CudaDriverApi.cuMemPoolGetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH, &reserved).ThrowOnError();
+        CudaDriverApi.cuMemPoolGetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_USED_MEM_HIGH, &used).ThrowOnError();
+        if (reset)
+        {
+            ulong zero = 0;
+            CudaDriverApi.cuMemPoolSetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH, &zero).ThrowOnError();
+            CudaDriverApi.cuMemPoolSetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_USED_MEM_HIGH, &zero).ThrowOnError();
+        }
+        return ((long)reserved, (long)used);
+    }
+
     private readonly string? _ptxDir;
 
     private const int LifecycleActive = 0;
