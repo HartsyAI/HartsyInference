@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Features.DuoConversation;
@@ -12,7 +13,9 @@ using Spectre.Console.Cli;
 namespace HartsyInference.Cli.Commands;
 
 /// <summary>Runs a scripted Duo conversation offline: the user's timestamped turns (text or WAV) from a folder, the assistant's reply rendered chunk
-/// by chunk, and the result written as frames, a soundtrack, a muxed MP4 and a per-chunk timing table.</summary>
+/// by chunk, and the result written as frames, a soundtrack, a muxed MP4 and a per-chunk timing table. Exit codes: 0 written, 1 refused or failed
+/// (also when only the MP4 mux failed: the frames and the soundtrack are written), 130 cancelled (the chunks before it are written). The model id
+/// must match the release folder's stage; the recipe refuses a mismatch before the Intent loads.</summary>
 public sealed class DuoCommand : Command<DuoCommand.Settings>
 {
     /// <summary>Options for <c>hartsy duo</c>.</summary>
@@ -85,7 +88,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         public string? UserImage { get; init; }
 
         [CommandOption("--speech-model")]
-        [Description("Whisper model for spoken turns (an id or a local path); required when the script has a wav turn.")]
+        [Description("Whisper model folder for spoken turns, a local path (an id would download); required when the script has a wav turn.")]
         public string? SpeechModel { get; init; }
 
         [CommandOption("--max-new-tokens")]
@@ -105,7 +108,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         public string Ffmpeg { get; init; } = "ffmpeg";
 
         [CommandOption("-o|--output")]
-        [Description("Directory to write the conversation to (default: a new folder under the output root).")]
+        [Description("New or empty directory to write the conversation to (default: a new folder under the output root).")]
         public string? Output { get; init; }
 
         [CommandOption("-q|--quiet")]
@@ -126,7 +129,25 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             return Fail(ex.Message);
         }
         if (Refusal(settings, script) is { } why) return Fail(why);
+        try
+        {
+            return Run(settings, script);
+        }
+        catch (OperationCanceledException)
+        {
+            AnsiConsole.MarkupLine("\n[yellow]Cancelled.[/]");
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            return CliErrors.Report(ex, Modality.Video);
+        }
+    }
 
+    /// <summary>Opens the conversation and records it. Returns 0 when the MP4 was written, 1 when only the frames and the soundtrack were (the mux
+    /// failed), 130 when cancelled (what ran before is written).</summary>
+    private static int Run(Settings settings, DuoConversationScript script)
+    {
         string description = settings.Description ?? script.Description!;
         ImageData portrait = ImageDataCodec.DecodeUpright(File.ReadAllBytes(settings.Portrait ?? script.PortraitPath!));
         string? userImagePath = settings.UserImage ?? script.UserImagePath;
@@ -163,6 +184,11 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         summary += (record.Capped ? $"; stopped at --max-chunks {settings.MaxChunks}" : "") + (record.EndReason is { } end ? $"; ended: {end}" : "");
         AnsiConsole.MarkupLine(Markup.Escape(summary));
         AnsiConsole.MarkupLine(Markup.Escape($"wrote {record.Directory}" + (record.Mp4Path is null ? " (no MP4: the mux failed)" : $", {record.Mp4Path}")));
+        if (record.Cancelled)
+        {
+            AnsiConsole.MarkupLine("[yellow]Cancelled; the chunks before it are written.[/]");
+            return 130;
+        }
         return record.Mp4Path is null ? 1 : 0;
     }
 
@@ -181,6 +207,10 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             return $"--user-image: {image} does not exist.";
         if (script.HasSpeech && string.IsNullOrWhiteSpace(settings.SpeechModel))
             return "The script has spoken turns; name a recogniser with --speech-model.";
+        if (settings.SpeechModel is { } speech && !File.Exists(speech) && !Directory.Exists(speech))
+            return $"--speech-model: '{speech}' is not a local file or folder; nothing is downloaded, so give the Whisper model's path.";
+        if (settings.Output is { } output && Directory.Exists(output) && Directory.EnumerateFileSystemEntries(output).Any())
+            return $"-o: '{output}' is not empty; leftover frames would join the video. Give a new or empty folder.";
         if (settings.IntentQuant is { } q && GgufQuantCache.ResolveQuant(q) is null)
             return $"--intent-quant: unknown block type '{q}'.";
         if (settings.IntentQuant is not null && string.IsNullOrWhiteSpace(settings.IntentQuantCache))

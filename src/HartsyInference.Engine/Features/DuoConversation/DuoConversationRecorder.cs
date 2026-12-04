@@ -17,7 +17,9 @@ public static class DuoConversationRecorder
         "chunk\tdecision\tsource\tinterrupted\tuser_text\tassistant_text\tasr_ms\tintent_ms\tdenoise_ms\tdecode_ms\twall_ms\tend_to_end_ms\treal_time_factor";
 
     /// <summary>Pushes <paramref name="turns"/>, pulls chunks until the conversation waits with nothing queued (or <paramref name="maxChunks"/> ran),
-    /// ends it, and writes everything under <paramref name="directory"/> (created).</summary>
+    /// ends it, and writes everything under <paramref name="directory"/>, which must be new or empty (leftover frames would join the video). A
+    /// cancelled run stops at the chunk it was in and still writes the soundtrack and the video of the chunks before it.</summary>
+    /// <exception cref="ArgumentException">The directory holds files.</exception>
     /// <param name="onChunk">Called after each chunk is written, for progress.</param>
     /// <param name="ffmpegPath">The executable the MP4 is muxed with.</param>
     public static DuoConversationRecord Run(DuoConversationSession session, IReadOnlyList<DuoUserTurn> turns, string directory, int maxChunks,
@@ -27,6 +29,8 @@ public static class DuoConversationRecorder
         ArgumentNullException.ThrowIfNull(turns);
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunks);
+        if (Directory.Exists(directory) && Directory.EnumerateFileSystemEntries(directory).Any())
+            throw new ArgumentException($"'{directory}' is not empty; a conversation is written to a new or empty folder.", nameof(directory));
         Directory.CreateDirectory(directory);
         foreach (DuoUserTurn turn in turns) session.Push(turn);
 
@@ -48,8 +52,20 @@ public static class DuoConversationRecorder
             if (sound.Length > 0) audio.Add(sound);
         }
 
-        while (timings.Count < maxChunks && session.Next(cancel: cancel) is { } chunk)
+        bool cancelled = false;
+        while (timings.Count < maxChunks)
         {
+            DuoConversationChunk? chunk;
+            try
+            {
+                chunk = session.Next(cancel: cancel);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+                break;
+            }
+            if (chunk is null) break;
             Publish(chunk.Video, chunk.Audio);
             timings.Add(chunk.Timings);
             DuoChunkTimings t = chunk.Timings;
@@ -61,12 +77,19 @@ public static class DuoConversationRecorder
             File.WriteAllText(Path.Combine(directory, "chunks.tsv"), table.ToString());
             onChunk?.Invoke(chunk);
         }
-        bool capped = timings.Count >= maxChunks;
-        DuoStreamOutput end = session.End();
-        Publish(end.Video, end.Audio);
+        // Capped only when the cap cut something: a conversation that ends exactly at the cap was not stopped by it.
+        bool capped = !cancelled && timings.Count >= maxChunks && !session.Waiting;
+        if (!cancelled)
+        {
+            DuoStreamOutput end = session.End();
+            Publish(end.Video, end.Audio);
+        }
         AudioBuffer? track = audio.Count == 0 ? null : DuoConversationSession.Soundtrack(audio);
         VideoOutputWriter.Written written = VideoOutputWriter.Finish(directory, track, DuoCodecSpec.Fps, ffmpegPath);
-        return new DuoConversationRecord(directory, written.Mp4Path, timings.Count, frames, width, height, capped, session.EndReason, timings);
+        return new DuoConversationRecord(directory, written.Mp4Path, timings.Count, frames, width, height, capped, session.EndReason, timings)
+        {
+            Cancelled = cancelled,
+        };
     }
 
     private static string Clean(string text) => text.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' ');

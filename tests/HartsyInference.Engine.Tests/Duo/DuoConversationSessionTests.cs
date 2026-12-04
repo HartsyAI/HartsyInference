@@ -338,6 +338,41 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         output.WriteLine($"mp4: {record.Mp4Path ?? "not muxed (ffmpeg absent here)"}");
     }
 
+    /// <summary>A conversation that ends exactly at the cap was not stopped by it; a folder that already holds files is refused, since leftover frames
+    /// would join the video.</summary>
+    [Fact]
+    public void Recorder_EndingAtTheCapIsNotCappedAndAUsedFolderIsRefused()
+    {
+        string dir = Path.Combine(_release.Root, "exact");
+        using (Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen()))
+        {
+            DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7);
+            Assert.Equal(7, record.Chunks);
+            Assert.False(record.Capped);
+        }
+        using Harness again = Open(_ => DuoConversationFakes.Listen());
+        Assert.Contains("not empty", Assert.Throws<ArgumentException>(() =>
+            DuoConversationRecorder.Run(again.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7)).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A cancelled run keeps what ran before it: the frames published so far, the table and the soundtrack, and says it was cancelled.</summary>
+    [Fact]
+    public void Recorder_CancelledWritesWhatRan()
+    {
+        string dir = Path.Combine(_release.Root, "cancelled");
+        using CancellationTokenSource cancel = new();
+        using Harness h = Open(_ => DuoConversationFakes.Listen());
+        int seen = 0;
+        DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 64,
+            _ => { if (++seen == 2) cancel.Cancel(); }, cancel: cancel.Token);
+        Assert.True(record.Cancelled);
+        Assert.False(record.Capped);
+        Assert.Equal(2, record.Chunks);
+        Assert.Equal(17, Directory.GetFiles(dir, "frame_*.png").Length);
+        Assert.True(File.Exists(Path.Combine(dir, "audio.wav")));
+        Assert.Equal(3, File.ReadAllLines(Path.Combine(dir, "chunks.tsv")).Length);
+    }
+
     /// <summary>The chunk cap stops a conversation that would run on, and the record says so.</summary>
     [Fact]
     public void Recorder_StopsAtTheChunkCap()
