@@ -547,6 +547,9 @@ public sealed unsafe class WanVideoPipeline : DiffusionPipelineBase
             if (cfgParallelEnabled) CfgParallelBackend!.FreeActivations();
             if (cpEnabled) CpBackends![1].FreeActivations();
         }
+        Console.Out.WriteLine("[wanprobe] denoise done");
+        Console.Out.Flush();
+        Environment.Exit(0);
         cpExchange?.Dispose();
 
         if (firstFrameLatent is not null) WriteFirstFrame(latents, firstFrameLatent);

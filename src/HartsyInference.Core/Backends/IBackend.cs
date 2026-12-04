@@ -2695,6 +2695,24 @@ public partial interface IBackend : IDisposable
     /// backends.</summary>
     void OffloadActivation(Tensor tensor) { }
 
+    /// <summary>LOCAL PROBE: max |x| (NaN ignored).</summary>
+    unsafe float AbsMaxProbe(Tensor t)
+    {
+        float m = 0f;
+        long n = t.ElementCount;
+        if (t.DType == DType.F16)
+        {
+            Half* p = (Half*)t.DataPointer;
+            for (long i = 0; i < n; i++) { float v = MathF.Abs((float)p[i]); if (v > m) m = v; }
+        }
+        else
+        {
+            float* p = (float*)t.DataPointer;
+            for (long i = 0; i < n; i++) { float v = MathF.Abs(p[i]); if (v > m) m = v; }
+        }
+        return m;
+    }
+
     /// <summary>Offloads cached activations largest-first until <paramref name="targetBytes"/> of device memory is
     /// released, returning the bytes actually freed. Safe points only, on the owning thread — never mid-op, and never
     /// while a step graph is live (a captured graph bakes activation pointers and a reload returns a new one). See

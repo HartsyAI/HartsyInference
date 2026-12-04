@@ -37,7 +37,7 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
     {
         _config = config;
         _blocks = new WanVideoBlock[config.NumLayers];
-        for (int i = 0; i < config.NumLayers; i++) _blocks[i] = new WanVideoBlock(config, crossAttnNorm: true);
+        for (int i = 0; i < config.NumLayers; i++) _blocks[i] = new WanVideoBlock(config, crossAttnNorm: true) { ProbeIndex = i };
         _rope = new WanRope(config.HeadDim, config.RopeTheta, config.RopeMaxSeqLen);
         _imgEmbedder = new WanImageEmbedder(config.Eps);
         _patchVec = config.InChannels * config.PatchSize.T * config.PatchSize.H * config.PatchSize.W;
@@ -134,6 +134,8 @@ public sealed unsafe class WanVideoTransformer : IDisposable, IStreamableDenoise
 
         WanVideoDebugDump.Dump("latent_in", latent);   // raw transformer input, so the Python reference recomputes every stage
         Tensor hidden = WanDitOps.Patchify(backend, latent, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchB);   // [S, dim]
+        WanRangeProbe.Forward++;
+        Console.Out.WriteLine($"[wanprobe] fwd={WanRangeProbe.Forward} t={string.Join(',', timesteps)} s={hidden.Shape[0]} dim={dim} blocks={_blocks.Length}");
         WanVideoDebugDump.Dump("patch_embed", hidden);
         WanVideoDebugDump.Dump("in_encoder", encoder);
         if (WanVideoDebugDump.Enabled)

@@ -4253,6 +4253,34 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     public bool SupportsF16Activations => true;
 
+    /// <summary>LOCAL PROBE: exact max |x| from the fp8 absmax pass-1 block maxima.</summary>
+    public unsafe float AbsMaxProbe(Tensor t)
+    {
+        using OpScope _op = EnterOp();
+        EnsureKernels();
+        int count = checked((int)t.ElementCount);
+        int blocks = CudaKernels.Fp8AbsMaxBlockCount(count);
+        ulong pIn = 0, pScratch = 0;
+        try
+        {
+            pIn = GpuTransferHelper.CopyToDevice(t);
+            pScratch = GpuTransferHelper.AllocateDevice((nuint)((blocks + 1) * sizeof(float)));
+            if (t.DType == DType.F16) _kernels!.LaunchFp8AbsMaxScaleF16(pIn, pScratch + sizeof(float), pScratch, count, _stream.Handle);
+            else if (t.DType == DType.F32) _kernels!.LaunchFp8AbsMaxScale(pIn, pScratch + sizeof(float), pScratch, count, _stream.Handle);
+            else throw new NotSupportedException($"AbsMaxProbe: {t.DType}");
+            float[] host = new float[blocks];
+            fixed (float* h = host) CudaMemory.CopyDeviceToHost(h, pScratch + sizeof(float), (nuint)(blocks * sizeof(float)));
+            float m = 0f;
+            foreach (float v in host) if (v > m) m = v;
+            return m;
+        }
+        finally
+        {
+            GpuTransferHelper.FreeDevice(pScratch);
+            GpuTransferHelper.FreeDevice(pIn);
+        }
+    }
+
     /// <summary>The GGUF block quants this backend dequantizes inside a GEMM, plus the ComfyUI packed formats its Linear branches read directly.</summary>
     /// <remarks>Exactly the set <c>LaunchGgufDequantToF16</c> dispatches — anything else has no kernel and must arrive
     /// wide. <c>I8</c> and <c>F4E2M1</c> are the int8_tensorwise and nvfp4 resident paths, which consume their scales
