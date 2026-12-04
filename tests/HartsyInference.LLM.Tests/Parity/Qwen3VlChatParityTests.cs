@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Parity;
@@ -90,6 +91,40 @@ public sealed unsafe class Qwen3VlChatParityTests : IDisposable
         AssertClose("stream hidden_states", Floats($"stream_hidden_{Capture}"), session.CapturedHiddenStates(0, stream), Bound);
     }
 
+    [Fact]
+    public void VisionAppendedInALaterSegment_MatchesOneForward()
+    {
+        // A live session appends vision chunk by chunk: the image in the first segment, both video blocks in the second.
+        int[] ids = Ints("input_ids");
+        int split = Array.LastIndexOf(ids, _config.ImageTokenId) + 2;
+        int vocab = _config.Text.VocabSize;
+        Qwen3VlVisualFeatures[] visuals = Visuals();
+        using Qwen3VlDecodeSession session = new(_decoder, _backend, new Qwen3VlSessionOptions(InitialCapacity: 4, CaptureHiddenState: Capture));
+        Func<Tensor, int, float[]> allLogits = (hidden, t) =>
+        {
+            using Tensor all = _decoder.Model.ProjectLogits(_backend, hidden, t);
+            return all.AsReadOnlySpan<float>()[..(t * vocab)].ToArray();
+        };
+        float[] first = session.Forward(ids.AsSpan(0, split), [visuals[0]], allLogits);
+        float[] second = session.Forward(ids.AsSpan(split), [visuals[1], visuals[2]], allLogits);
+        AssertClose("segmented logits", Floats("logits"), [.. first, .. second], Bound);
+        AssertClose("segmented hidden_states", Floats($"hidden_{Capture}"), session.CapturedHiddenStates(0, ids.Length), Bound);
+    }
+
+    [Theory]
+    [InlineData(null, 8, 8, true)]
+    [InlineData(278, 8, 2, false)]
+    [InlineData(null, 5, 5, true)]
+    public void Generator_StopsAtTheTurnEndOrTheLimit(int? stop, int maxTokens, int expectedCount, bool hitLimit)
+    {
+        // Tokens equal to generate's also show the sampler does not append to the history the decode loop keeps.
+        int[] want = Ints("generated");
+        Qwen3VlGenerator generator = new(_decoder, new StubTokenizer(stop), _backend);
+        Qwen3VlGeneration reply = generator.Generate(Ints("input_ids"), Visuals(), maxTokens);
+        Assert.Equal(want[..expectedCount], reply.Tokens);
+        Assert.Equal(hitLimit, reply.HitTokenLimit);
+    }
+
     public void Dispose()
     {
         _decoder.Dispose();
@@ -134,6 +169,28 @@ public sealed unsafe class Qwen3VlChatParityTests : IDisposable
         for (int i = 1; i < values.Length; i++)
             if (values[i] > values[best]) best = i;
         return best;
+    }
+
+    /// <summary>Numbers for text and one optional stop id; the tiny vocabulary has no real tokenizer.</summary>
+    private sealed class StubTokenizer(int? stop) : ILlmTokenizer
+    {
+        public int[] Encode(string text, bool addSpecial) => throw new NotSupportedException();
+
+        public int[] EncodeOrdinary(string text) => throw new NotSupportedException();
+
+        public string Decode(IReadOnlyList<int> ids) => string.Join(' ', ids);
+
+        public int? SpecialId(string token) => null;
+
+        public int? BosId => null;
+
+        public int? EosId => stop;
+
+        public IReadOnlyList<int> StopIds => stop is int s ? [s] : [];
+
+        public string? BosToken => null;
+
+        public string? EosToken => null;
     }
 
     private static void AssertClose(string what, float[] expected, float[] actual, double bound)
