@@ -30,10 +30,12 @@ public sealed class Qwen4ReferenceModel
 
     /// <summary>Loads a Qwen4 checkpoint directory (<c>config.json</c> plus shards and an index), converting every tensor to F32.</summary>
     /// <exception cref="InvalidDataException">The config asks for a feature this reference does not build, or a needed tensor is missing.</exception>
-    public static Qwen4ReferenceModel Load(string dir)
+    /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
+    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(dir);
         Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        if (adjust is not null) cfg = adjust(cfg);
         Dictionary<string, string> weightMap = ReadWeightMap(dir);
         Dictionary<string, float[]> w = new(StringComparer.Ordinal);
         foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
@@ -275,8 +277,8 @@ public sealed class Qwen4ReferenceModel
                 for (int v = 0; v < dv; v++)
                 {
                     float zv = z[t * valueDim + hv * dv + v];
-                    float sig = 1f / (1f + MathF.Exp(-zv));
-                    gated[t * valueDim + hv * dv + v] = normW[v] * (core[t * valueDim + hv * dv + v] * inv) * sig;
+                    float gate = _cfg.OutputGateSilu ? zv / (1f + MathF.Exp(-zv)) : 1f / (1f + MathF.Exp(-zv));
+                    gated[t * valueDim + hv * dv + v] = normW[v] * (core[t * valueDim + hv * dv + v] * inv) * gate;
                 }
             }
         float[] outp = new float[T * _d];

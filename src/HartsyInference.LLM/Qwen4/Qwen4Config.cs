@@ -28,7 +28,9 @@ public sealed record Qwen4Config
     public required int HcCount { get; init; }
     public required int HcLowRank { get; init; }
     public required int IndexerBudget { get; init; }
-    public required bool TieWordEmbeddings { get; init; }
+
+    /// <summary>The Gated DeltaNet output gate: SiLU when the config names it (or leaves it to <c>hidden_act</c>, which is SiLU), sigmoid when it names sigmoid.</summary>
+    public required bool OutputGateSilu { get; init; }
 
     /// <summary>True for a Gated DeltaNet layer, false for full attention.</summary>
     public bool IsLinear(int layer) => LinearLayers[layer];
@@ -48,8 +50,16 @@ public sealed record Qwen4Config
 
         if (t.TryGetProperty("ple_layer_ids", out JsonElement ple) && ple.GetArrayLength() > 0)
             throw new InvalidDataException("This Qwen4 reference does not build the per-layer n-gram embedding (ple_layer_ids is set); phase 2 adds it.");
-        if (t.TryGetProperty("output_gate_type", out JsonElement og) && og.ValueKind == JsonValueKind.String && og.GetString() != "sigmoid")
-            throw new InvalidDataException($"Unsupported output_gate_type '{og.GetString()}' (sigmoid is built).");
+        string hiddenAct = t.TryGetProperty("hidden_act", out JsonElement ha) ? ha.GetString() ?? "silu" : "silu";
+        if (hiddenAct != "silu")
+            throw new InvalidDataException($"hidden_act '{hiddenAct}' is not built in the reference (silu is).");
+        // The reference uses `output_gate_type or hidden_act`; absent or null means the hidden activation.
+        string gateType = t.TryGetProperty("output_gate_type", out JsonElement og) && og.ValueKind == JsonValueKind.String
+            ? og.GetString() ?? hiddenAct : hiddenAct;
+        if (gateType != "sigmoid" && gateType != "silu")
+            throw new InvalidDataException($"Unsupported output_gate_type '{gateType}' (sigmoid and silu are built).");
+        if (t.TryGetProperty("attention_bias", out JsonElement ab) && ab.ValueKind == JsonValueKind.True)
+            throw new InvalidDataException("attention_bias=true is not built in the reference (its q/k/v/o biases would be dropped).");
         if (t.TryGetProperty("norm_topk_prob", out JsonElement ntp) && ntp.ValueKind == JsonValueKind.False)
             throw new InvalidDataException("norm_topk_prob=false is not built in the reference.");
 
@@ -84,7 +94,7 @@ public sealed record Qwen4Config
             HcCount = t.GetProperty("hc_count").GetInt32(),
             HcLowRank = t.GetProperty("hc_lowrank").GetInt32(),
             IndexerBudget = t.GetProperty("indexer_budget").GetInt32(),
-            TieWordEmbeddings = !t.TryGetProperty("tie_word_embeddings", out JsonElement tie) || tie.GetBoolean(),
+            OutputGateSilu = gateType == "silu",
         };
     }
 }

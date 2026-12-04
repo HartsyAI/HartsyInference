@@ -26,13 +26,27 @@ public sealed class Qwen4ReferenceParityTests
     public void ResidualStreams_MatchTransformers_EveryLayer()
     {
         (int[] ids, Qwen4ReferenceModel model, _, _) = Load();
+        int layers = ReadMeta().GetProperty("num_layers").GetInt32();
         float[][] streams = model.Streams(ids);
+        Assert.Equal(layers, streams.Length);
         using SafeTensorFile expected = SafeTensorFile.Open(Path.Combine(Dir, "expected.safetensors"));
-        for (int i = 0; i < streams.Length; i++)
+        for (int i = 0; i < layers; i++)
         {
             float[] want = expected.ReadF32($"layer_{i}", out _);
             AssertClose($"layer_{i}", want, streams[i]);
         }
+    }
+
+    /// <summary>Formula control: flipping the Gated DeltaNet output gate from sigmoid to SiLU must move the logits past the
+    /// tolerance. A parity check that does not see this formula would pass here, so this shows the gate is exercised.</summary>
+    [Fact]
+    public void NegativeControl_OutputGateFormulaIsExercised()
+    {
+        (int[] ids, _, float[] wantLogits, _) = Load();
+        Qwen4ReferenceModel flipped = Qwen4ReferenceModel.Load(Path.Combine(Dir, "model"), c => c with { OutputGateSilu = true });
+        float[] got = flipped.Logits(ids);
+        Exception? failure = Record.Exception(() => AssertClose("flipped gate", wantLogits, got));
+        Assert.NotNull(failure);
     }
 
     /// <summary>Negative control: the comparison must have power. A different prompt must move the logits far more than the
@@ -40,7 +54,7 @@ public sealed class Qwen4ReferenceParityTests
     [Fact]
     public void NegativeControl_ComparisonDetectsDifferentInput()
     {
-        (int[] ids, Qwen4ReferenceModel model, float[] wantLogits, int vocab) = Load();
+        (int[] ids, Qwen4ReferenceModel model, float[] wantLogits, _) = Load();
         int[] other = (int[])ids.Clone();
         other[^1] = (other[^1] + 17) % 250;
         float[] a = model.Logits(ids), b = model.Logits(other);
@@ -50,7 +64,15 @@ public sealed class Qwen4ReferenceParityTests
 
         float[] corrupted = (float[])wantLogits.Clone();
         corrupted[corrupted.Length / 2] += 0.05f;
-        Assert.ThrowsAny<Exception>(() => AssertClose("corrupted", corrupted, model.Logits(ids)));
+        float[] got = model.Logits(ids);
+        Exception? failure = Record.Exception(() => AssertClose("corrupted", corrupted, got));
+        Assert.IsType<Xunit.Sdk.TrueException>(failure);
+    }
+
+    private static JsonElement ReadMeta()
+    {
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(Dir, "meta.json")));
+        return doc.RootElement.Clone();
     }
 
     private static (int[] ids, Qwen4ReferenceModel model, float[] logits, int vocab) Load()
