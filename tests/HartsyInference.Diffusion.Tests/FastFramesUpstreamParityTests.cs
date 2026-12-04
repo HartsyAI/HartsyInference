@@ -84,12 +84,14 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         List<FastFramesFrame> actual = streamed.Rollout(prompt, noise, Frames).ToList();
 
         // The streamed run must have streamed every block, or the test proves nothing about streaming.
+        System.Console.WriteLine($"STREAMED blocksStreamed={streamed.LastStreamedBlocks} blockCount={model.Transformer.BlockCount} frames={actual.Count}");
         Assert.Equal(model.Transformer.BlockCount, streamed.LastStreamedBlocks);
         Assert.Equal(Frames, actual.Count);
         for (int f = 0; f < Frames; f++)
         {
             AssertClose(expected[f].Latent, actual[f].Latent, $"streamed latent frame {f}", 1e-5);
             AssertClose(expected[f].Pixels, actual[f].Pixels, $"streamed pixels, latent frame {f}", 1e-5);
+            System.Console.WriteLine($"STREAMED frame={f} latentMaxAbs={expected[f].Latent.Zip(actual[f].Latent, (x, y) => Math.Abs(x - y)).DefaultIfEmpty(0f).Max():E3} pixelsMaxAbs={expected[f].Pixels.Zip(actual[f].Pixels, (x, y) => Math.Abs(x - y)).DefaultIfEmpty(0f).Max():E3}");
         }
     }
 
