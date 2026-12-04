@@ -15,8 +15,8 @@ public sealed record DuoRealizationOptions
     /// <summary>Denoise steps per block; on the release's stage grid.</summary>
     public required int Steps { get; init; }
 
-    /// <summary>The flow shift of the step grid.</summary>
-    public required double Shift { get; init; }
+    /// <summary>The flow shift of the step grid; null takes the release's own (1 causal, 5 distilled).</summary>
+    public double? Shift { get; init; }
 
     /// <summary>History window in frames, counting the current block: at least two 17-frame blocks. A conversation has no end, so there is no
     /// keep-all setting.</summary>
@@ -30,7 +30,4 @@ public sealed record DuoRealizationOptions
 
     /// <summary>Most Intent rows one block takes (the Intent's new-token limit), which bounds a block's rows.</summary>
     public required int MaxBodyRows { get; init; }
-
-    /// <summary>Bytes the Intent holds on the Realization's device, for the memory plan's report.</summary>
-    public long IntentBytesHere { get; init; }
 }

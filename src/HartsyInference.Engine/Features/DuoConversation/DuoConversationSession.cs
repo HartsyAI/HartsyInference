@@ -33,6 +33,7 @@ public sealed class DuoConversationSession : IDisposable
     private readonly Func<IDisposable>? _acquireDevices;
     private readonly Queue<PreparedTurn> _turns = new();
     private Pending? _pending;
+    private int _lastStartChunk;
     private Request? _request;
     private bool _lastReplyComplete = true;
     private bool _closed;
@@ -98,6 +99,8 @@ public sealed class DuoConversationSession : IDisposable
             if (intent.NextGlobal != 0 || realization.NextBlock != -1)
                 throw new ArgumentException("A conversation opens on a fresh Intent stream and a fresh Realization.", nameof(intent));
             DuoDeviceNeed need = realization.MemoryNeed(rows);
+            if (intentDevices?.FirstOrDefault(d => d.Device == need.Device) is { } shared)
+                need = need with { IntentBytes = shared.IntentBytes };
             DuoConversationMemoryPlan plan = new(need, intentDevices ?? []);
             Logs.Info($"[DuoConversation] Memory plan: {plan.Describe()}.");
             plan.RequireFits();
@@ -121,8 +124,9 @@ public sealed class DuoConversationSession : IDisposable
         if (EndReason is not null)
             throw new InvalidOperationException($"The conversation can take no more turns ({EndReason}); open a new one.");
         PreparedTurn prepared = turn.Speech is { } pcm ? Transcribe(turn.StartSeconds, pcm) : FromText(turn);
-        if (_turns.TryPeek(out PreparedTurn? last) && prepared.StartChunk < last.StartChunk)
+        if (prepared.StartChunk < _lastStartChunk)
             throw new ArgumentException("Turns are pushed in the order they start.", nameof(turn));
+        _lastStartChunk = prepared.StartChunk;
         _turns.Enqueue(prepared);
     }
 
