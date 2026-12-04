@@ -45,7 +45,8 @@ Gates for ✅:
   - 3D: vertex, face and splat arrays;
   - LLM: token ids.
 - **No Swarm route.** Vision, 3D and frame-interpolation rows are verified through CLI and HTTP API and say "no Swarm
-  route yet", by decision on 2026-11-01.
+  route yet", by decision on 2026-11-01. The one exception is Depth Pro 2 single-image metric depth (route
+  `HartsyInferenceMetricDepth`, decided 2026-12-03); its multi-view and video modes have no Swarm route.
 
 ## Phases
 

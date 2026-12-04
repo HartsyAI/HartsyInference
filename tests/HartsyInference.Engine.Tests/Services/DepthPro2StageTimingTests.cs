@@ -35,8 +35,11 @@ public sealed class DepthPro2StageTimingTests(ITestOutputHelper output)
             "h" => DepthPro2Preset.HugePlus,
             _ => DepthPro2Preset.Small,
         };
+        // HARTSY_DEPTHPRO2_ATTENTION=f32 (or f16, bf16) sets numerics.depthPro2Attention for this run; unset takes the default.
+        if (Environment.GetEnvironmentVariable("HARTSY_DEPTHPRO2_ATTENTION") is { Length: > 0 } attentionMode) KnobStore.Set(EngineKnobs.DepthPro2Attention, attentionMode);
         DepthPro2Model model = new(new DepthPro2Network(preset, depthLoader.GetAllTensors()));
         DepthPro2FocalEstimator estimator = new(focalLoader.GetAllTensors());
+        KnobStore.Clear(EngineKnobs.DepthPro2Attention);
         // HARTSY_DEPTHPRO2_NOCONVF32=1 runs the F32 convolutions on im2col + cuBLAS (numerics.convCudnnF32 off), for an interleaved A/B of the cuDNN route.
         bool convF32Off = Environment.GetEnvironmentVariable("HARTSY_DEPTHPRO2_NOCONVF32") == "1";
         bool? convF32Previous = KnobStore.HasOverride(EngineKnobs.ConvCudnnF32) ? EngineKnobs.ConvCudnnF32.Value : null;
