@@ -10,13 +10,16 @@ namespace HartsyInference.Diffusion.Models.Vae;
 /// the ones <see cref="VaeDecoder.DecodeTiled"/> has always used; the caller supplies the per-tile decode and its workspace estimate.</summary>
 internal static class VaeTileAccumulator
 {
-    /// <summary>Decodes <paramref name="latent"/> ([B, 3-ch-compatible C, H, W]) tile by tile into [B, 3, H*spatialScale, W*spatialScale].</summary>
-    /// <param name="decodeTile">Decodes one latent tile (already in <paramref name="weightDtype"/>) to RGB [B, 3, h*s, w*s].</param>
+    /// <summary>Decodes <paramref name="latent"/> ([B, C, H, W]) tile by tile into [B, outChannels, H*spatialScale, W*spatialScale].</summary>
+    /// <param name="decodeTile">Decodes one latent tile (already in <paramref name="weightDtype"/>) to [B, outChannels, h*s, w*s].</param>
     /// <param name="tileWorkspaceEstimate">Worst-case im2col workspace bytes for a latent tile of (h, w), before the backend band cap.</param>
+    /// <param name="outChannels">Channels the tile decoder emits: 3 for RGB (the default), 4 for Ming-Image's RGBA head.</param>
     public static unsafe Tensor Decode(
         IBackend backend, Tensor latent, int tileLatentSize, int overlapLatent, DType weightDtype, int spatialScale,
-        Func<Tensor, Tensor> decodeTile, Func<int, int, long> tileWorkspaceEstimate)
+        Func<Tensor, Tensor> decodeTile, Func<int, int, long> tileWorkspaceEstimate, int outChannels = 3)
     {
+        if (outChannels <= 0)
+            throw new ArgumentOutOfRangeException(nameof(outChannels), outChannels, "The decoder must emit at least one channel.");
         int batch = (int)latent.Shape[0];
         int latentCh = (int)latent.Shape[1];
         int latentH = (int)latent.Shape[2];
@@ -39,12 +42,12 @@ internal static class VaeTileAccumulator
         // CPU because each tile's contribution writes into different overlapping regions
         // and a GPU-side scatter would need extra kernels we don't have yet. The
         // accumulator buffers are tiny vs the savings (12 MB for 1024² RGB output).
-        TensorShape outShape = new TensorShape(batch, 3, rgbH, rgbW);
+        TensorShape outShape = new TensorShape(batch, outChannels, rgbH, rgbW);
         Tensor accumOutput = new Tensor(outShape, DType.F32);
         float* accumPtr = (float*)accumOutput.DataPointer;
         for (long i = 0; i < accumOutput.ElementCount; i++) accumPtr[i] = 0f;
 
-        // Single weight plane shared across the 3 channels.
+        // Single weight plane shared across the output channels.
         long weightCount = (long)rgbH * rgbW;
         float[] weightAccum = new float[weightCount];
 
@@ -188,7 +191,7 @@ internal static class VaeTileAccumulator
                         float w = wY * wX;
                         long outPixIdx = (long)outY * rgbW + outX;
                         weightAccum[outPixIdx] += w;
-                        for (int c = 0; c < 3; c++)
+                        for (int c = 0; c < outChannels; c++)
                         {
                             long outIdx = ((long)c * rgbH + outY) * rgbW + outX;
                             long tileIdx = ((long)c * rgbTileH + yy) * rgbTileW + xx;
@@ -203,7 +206,7 @@ internal static class VaeTileAccumulator
         // 4. Normalize by the weight accumulator. Pixels at the very edges of the
         // image have weightSum=1 (single tile contribution); interior pixels are
         // weighted averages of multiple tiles.
-        for (int c = 0; c < 3; c++)
+        for (int c = 0; c < outChannels; c++)
         {
             for (long i = 0; i < weightCount; i++)
             {
