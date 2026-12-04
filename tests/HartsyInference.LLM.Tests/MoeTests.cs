@@ -186,7 +186,7 @@ public sealed unsafe class MoeTests
                 if (bg >= 0) kept[bg] = true;
             }
             float[] tmp = new float[e];
-            for (int i = 0; i < e; i++) tmp[i] = kept[i / perGroup] ? choice[i] : 0f;
+            for (int i = 0; i < e; i++) tmp[i] = kept[i / perGroup] ? choice[i] : float.NegativeInfinity;   // HF masked_fill(-inf)
             int[] pick = new int[topK];
             float wsum = 0f;
             for (int kk = 0; kk < topK; kk++)

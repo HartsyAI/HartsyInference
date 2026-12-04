@@ -405,10 +405,57 @@ def build_vae(fx):
     (fx.dir / "vae_config.json").write_text(json.dumps(VAE_CFG, indent=2) + "\n", encoding="utf-8")
 
 
+ROTARY_CFG = dict(hidden_size=2048, num_attention_heads=16, num_key_value_heads=4, head_dim=128, partial_rotary_factor=0.5,
+                  rope_theta=600000.0, rope_scaling={"type": "video_rope", "factor": None}, max_position_embeddings=32768)
+
+
+def build_rotary(out_dir, up, git_sha, shims):
+    """Upstream rotary embedding at head_dim 128 with partial rotary 0.5 and video_rope, probed through upstream's own apply function.
+
+    positions have t, h and w all different. The combined cos and sin per rotary entry are read from upstream's output with unit-vector
+    probes: each probe's rotated output gives cos on its diagonal and sin on its partner entry, so no part of the section map is re-coded here.
+    """
+    import modeling_bailing_moe_v2 as mbm
+    from configuration_bailing_moe_v2 import BailingMoeV2Config
+
+    cfg = BailingMoeV2Config(**ROTARY_CFG)
+    rot = mbm.BailingMoeV2RotaryEmbedding3D(cfg)
+    T = 40
+    t = torch.arange(T)
+    positions = torch.stack([t, 2 * t + 5, 100 - 3 * t]).view(3, 1, T)   # t, h, w: pairwise different at every token
+    cos, sin = rot(torch.zeros(1, T, 128), positions)                     # upstream [3, 1, T, 64]
+    # Probe b is the unit vector on rotary entry b, carried by head b, so one apply gives all 64 entries.
+    probes = torch.zeros(1, 64, T, 128)
+    for b in range(64):
+        probes[0, b, :, b] = 1.0
+    rotated, _ = mbm.apply_3d_rotary_pos_emb(probes, torch.zeros_like(probes), cos, sin, mrope_section=[8, 12, 12], rope_type="video_rope")
+    cos_full = torch.stack([rotated[0, b, :, b] for b in range(64)], dim=-1)                       # [T, 64]
+    sin_full = torch.stack([rotated[0, m - 32, :, m] if m >= 32 else -rotated[0, m + 32, :, m] for m in range(64)], dim=-1)
+
+    fx = Fixture(out_dir)
+    fx.npy("positions", positions.view(3, T).to(torch.int64))
+    fx.npy("cos", cos_full.to(torch.float32))
+    fx.npy("sin", sin_full.to(torch.float32))
+    versions = {"python": sys.version.split()[0], "torch": torch.__version__, "numpy": np.__version__}
+    fx.write_meta({
+        "fixture_set": "rotary: BailingMoeV2 video_rope at head_dim 128, partial rotary 0.5",
+        "upstream": {"repo": UPSTREAM_REPO, "sha": UPSTREAM_SHA, "checked_against_git": git_sha is not None},
+        "shims": shims, "versions": versions,
+        "config": ROTARY_CFG,
+        "mrope_section": [8, 12, 12],
+        "reference_status": {
+            "cos, sin": "upstream-executed: BailingMoeV2RotaryEmbedding3D and apply_3d_rotary_pos_emb (video_rope), unmodified; combined per-entry values read through unit-vector probes",
+        },
+        "notes": ["cos and sin have 64 entries (the rotary width); entries 64-127 of a head are not rotated."],
+    })
+    print("wrote rotary fixture to", out_dir)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--upstream", required=True, help="checkout of inclusionAI/Ming-Image at UPSTREAM_SHA")
     ap.add_argument("--scratch", default=None, help="scratch folder for fetched library shims (not committed)")
+    ap.add_argument("--rotary-only", action="store_true", help="write only the rotary fixture (llm-out/rotary)")
     root = repo_root()
     ap.add_argument("--llm-out", default=str(root / "tests/HartsyInference.LLM.Tests/Fixtures/Ming"))
     ap.add_argument("--dit-out", default=str(root / "tests/HartsyInference.Diffusion.Tests/Fixtures/Ming"))
@@ -421,6 +468,9 @@ def main():
     sys.path.insert(0, str(up))
     shims = []
     transformers_mod, vae_mod = install_shims(scratch, shims)
+    if args.rotary_only:
+        build_rotary(Path(args.llm_out) / "rotary", up, git_sha, shims)
+        return
     import diffusers
     import modeling_bailingmm2 as bmm
 

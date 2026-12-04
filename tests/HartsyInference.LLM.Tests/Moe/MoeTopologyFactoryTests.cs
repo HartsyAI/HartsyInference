@@ -101,4 +101,15 @@ public sealed class MoeTopologyFactoryTests
         Assert.Throws<ArgumentException>(() => new RouterDescriptor(8, 2, 2, MoeRouteScoring.Sigmoid, GroupCount: 1, GroupsKept: 1).Validated());
     }
 
+
+    [Fact]
+    public void NamedRouters_AreReportedAsHostOnly_AndTheSingleRouterConfigStaysLowerable()
+    {
+        // BailingMoeV2's gate and image_gate pick one router per row. No backend kernel does that, so the router must not be lowered.
+        SparseModelTopology named = MoeTopologyFactory.FromTransformer(BailingMoeV2ConfigFactory.MingImageTextEncoder, DType.F32);
+        SparseModelTopology single = MoeTopologyFactory.FromTransformer(BailingMoeV2ConfigFactory.LingMini2_0, DType.F32);
+
+        Assert.False(named.Layers.First(static l => l.Moe is not null).Moe!.Router.CanLowerToBackend);
+        Assert.True(single.Layers.First(static l => l.Moe is not null).Moe!.Router.CanLowerToBackend);
+    }
 }
