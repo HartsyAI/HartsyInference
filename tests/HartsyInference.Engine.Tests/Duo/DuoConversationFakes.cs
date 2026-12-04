@@ -33,7 +33,10 @@ internal sealed class DuoConversationForward(int width) : IDuoIntentForward
         int start = _length;
         if (selected.Count == 0 && ids.Length > 1)
         {
-            if (FailAtChunk == Chunks) throw new InvalidOperationException("injected Intent failure");
+            if (FailAtChunk == Chunks)
+            {
+                throw new InvalidOperationException("injected Intent failure");
+            }
             _reply = Script(Chunks++);
             _at = 0;
         }
@@ -81,7 +84,10 @@ internal sealed class DuoScriptedTranscriber(IReadOnlyList<(string Text, double 
         List<DuoUserSpeechWord> final = [];
         for (int i = 0; i < words.Count; i++)
         {
-            if (words[i].End <= end && _sent.Add(i)) final.Add(Word(i));
+            if (words[i].End <= end && _sent.Add(i))
+            {
+                final.Add(Word(i));
+            }
         }
         Steps++;
         return new DuoUserSpeechChunk
@@ -162,7 +168,10 @@ internal sealed class DuoTrackingDevice
         {
             EverPlaced.Add(w);
             long bytes = w.DType.ComputeByteCount(w.ElementCount);
-            if (_placed.TryAdd(w, bytes)) ResidentBytes += bytes;
+            if (_placed.TryAdd(w, bytes))
+            {
+                ResidentBytes += bytes;
+            }
         }
     }
 

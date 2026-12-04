@@ -6,10 +6,18 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// 16 kHz mono speech. A turn that starts while the assistant is still replying interrupts the reply at the next block boundary.</summary>
 public sealed record DuoUserTurn
 {
+    /// <summary>Longest turn, spoken or typed, in seconds.</summary>
+    public const double MaxSeconds = 600;
+
+    /// <summary>Most characters of a typed turn.</summary>
+    public const int MaxTextCharacters = 4000;
+
     private DuoUserTurn(double startSeconds, string? text, float[]? speech, double? seconds)
     {
         if (!double.IsFinite(startSeconds) || startSeconds < 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(startSeconds), startSeconds, "A turn starts at a finite time of 0 s or later.");
+        }
         StartSeconds = startSeconds;
         Text = text;
         Speech = speech;
@@ -33,8 +41,14 @@ public sealed record DuoUserTurn
     public static DuoUserTurn FromText(double startSeconds, string text, double? seconds = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
-        if (seconds is double s && (!double.IsFinite(s) || s <= 0))
-            throw new ArgumentOutOfRangeException(nameof(seconds), seconds, "A text turn lasts a positive number of seconds.");
+        if (text.Length > MaxTextCharacters)
+        {
+            throw new ArgumentException($"A typed turn holds at most {MaxTextCharacters} characters; got {text.Length}.", nameof(text));
+        }
+        if (seconds is double s && (!double.IsFinite(s) || s <= 0 || s > MaxSeconds))
+        {
+            throw new ArgumentOutOfRangeException(nameof(seconds), seconds, $"A text turn lasts more than 0 and at most {MaxSeconds} seconds.");
+        }
         return new DuoUserTurn(startSeconds, text.Trim(), null, seconds);
     }
 
@@ -43,10 +57,21 @@ public sealed record DuoUserTurn
     public static DuoUserTurn FromSpeech(double startSeconds, float[] pcm16k)
     {
         ArgumentNullException.ThrowIfNull(pcm16k);
-        if (pcm16k.Length == 0) throw new ArgumentException("A speech turn needs audio.", nameof(pcm16k));
+        if (pcm16k.Length == 0)
+        {
+            throw new ArgumentException("A speech turn needs audio.", nameof(pcm16k));
+        }
+        if (pcm16k.Length > MaxSeconds * IDuoUserSpeechTranscriber.SampleRate)
+        {
+            double seconds = pcm16k.Length / (double)IDuoUserSpeechTranscriber.SampleRate;
+            throw new ArgumentException($"A speech turn lasts at most {MaxSeconds} seconds; got {seconds:F1}.", nameof(pcm16k));
+        }
         foreach (float v in pcm16k)
         {
-            if (!float.IsFinite(v)) throw new ArgumentException("The speech holds a value that is not finite.", nameof(pcm16k));
+            if (!float.IsFinite(v))
+            {
+                throw new ArgumentException("The speech holds a value that is not finite.", nameof(pcm16k));
+            }
         }
         return new DuoUserTurn(startSeconds, null, pcm16k, pcm16k.Length / (double)IDuoUserSpeechTranscriber.SampleRate);
     }

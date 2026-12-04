@@ -8,8 +8,15 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// stored and placed, and the user-speech recogniser. Unset render settings take the release recipe's defaults.</summary>
 public sealed record DuoConversationRequest
 {
-    /// <summary>The Duo release: a model id (<c>duo-v1-causal</c>, <c>duo-v1-2-causal</c>, <c>duo-v1-distill</c>) with the release folder as its local
-    /// path. The folder holds <c>realization/</c>, <c>codec/</c>, <c>intent/</c> and <c>intent_adapter/</c>.</summary>
+    /// <summary>Most tokens a conversation's Intent context may hold. Its F32 KV cache is allocated whole at open: 512 KiB per token for the
+    /// 32B Intent, 16 GiB at this limit.</summary>
+    public const int MaxIntentTokensLimit = 32_768;
+
+    /// <summary>Most tokens the Intent may decode per chunk.</summary>
+    public const int MaxNewTokensLimit = 1024;
+
+    /// <summary>The Duo release: a model id (<c>duo-v1-causal</c>, <c>duo-v1-2-causal</c>, <c>duo-v1-distill</c>) with the release folder as its
+    /// local path. The folder holds <c>realization/</c>, <c>codec/</c>, <c>intent/</c> and <c>intent_adapter/</c>.</summary>
     public required ModelSpec Model { get; init; }
 
     /// <summary>The assistant's portrait.</summary>
@@ -35,8 +42,9 @@ public sealed record DuoConversationRequest
     /// <summary>Most tokens the Intent decodes per chunk (upstream 128).</summary>
     public int MaxNewTokens { get; init; } = 128;
 
-    /// <summary>Most tokens the Intent's context holds; the conversation ends when it is full. Also the KV length a split plans for.</summary>
-    public int MaxIntentTokens { get; init; } = 8192;
+    /// <summary>Most tokens the Intent's context holds; the conversation ends when it is full. Its KV cache is allocated for all of them at open
+    /// (2 GiB for the 32B Intent at the default), and the split plans its stages for it.</summary>
+    public int MaxIntentTokens { get; init; } = 4096;
 
     /// <summary>A GGUF block type for the Intent decoder's projections (<c>Q6_K</c> on a 24 GB card with a second device); null keeps BF16.</summary>
     public DType? IntentQuant { get; init; }
@@ -50,11 +58,27 @@ public sealed record DuoConversationRequest
     /// <summary>Layers per Intent device, the engine's device first; null splits by free memory.</summary>
     public IReadOnlyList<int>? IntentStageLayers { get; init; }
 
-    /// <summary>A still image of the user shown to the Intent as every chunk's video; null shows mid-grey. Duo was trained on the user's camera.</summary>
+    /// <summary>A still image of the user shown to the Intent as every chunk's video; null shows mid-grey. Duo was trained on the user's
+    /// camera.</summary>
     public ImageData? UserImage { get; init; }
 
-    /// <summary>The recogniser for spoken turns (a Whisper id or path, see <see cref="Services.WhisperDuoUserSpeechTranscriber"/>); null takes text turns only.</summary>
+    /// <summary>The recogniser for spoken turns (a Whisper id or path, see <see cref="Services.WhisperDuoUserSpeechTranscriber"/>); null takes
+    /// text turns only.</summary>
     public string? SpeechModel { get; init; }
 
     public DuoConversationOptions Options { get; init; } = new();
+
+    /// <summary>Why the request's numbers are out of range, or null.</summary>
+    public string? Refusal()
+    {
+        if (MaxIntentTokens < 64 || MaxIntentTokens > MaxIntentTokensLimit)
+        {
+            return $"MaxIntentTokens must be 64 to {MaxIntentTokensLimit}; got {MaxIntentTokens}.";
+        }
+        if (MaxNewTokens < 1 || MaxNewTokens > MaxNewTokensLimit)
+        {
+            return $"MaxNewTokens must be 1 to {MaxNewTokensLimit}; got {MaxNewTokens}.";
+        }
+        return MaxNewTokens >= MaxIntentTokens ? "MaxNewTokens must be below MaxIntentTokens." : null;
+    }
 }

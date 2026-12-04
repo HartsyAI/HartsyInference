@@ -15,7 +15,9 @@ public sealed record DuoConversationOptions
     public void Validate()
     {
         if (!double.IsFinite(TextWordSeconds) || TextWordSeconds <= 0)
+        {
             throw new ArgumentOutOfRangeException(nameof(TextWordSeconds), TextWordSeconds, "Must be a positive number of seconds.");
+        }
         ArgumentOutOfRangeException.ThrowIfNegative(MaxLeadingChunks);
     }
 }

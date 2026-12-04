@@ -23,23 +23,34 @@ public static class DuoConversationService
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
     private const int StillWidth = 96, StillHeight = 72;
 
-    /// <summary>Opens a conversation. Refusals (planning issues, a memory plan that does not fit, a missing Intent folder) throw before any block runs,
-    /// and everything opened so far is released.</summary>
+    /// <summary>Opens a conversation. Refusals (planning issues, a memory plan that does not fit, a missing Intent folder) throw before any block
+    /// runs, and everything opened so far is released.</summary>
     /// <exception cref="ArgumentException">The request or its release does not fit Duo.</exception>
     /// <exception cref="InvalidOperationException">The memory plan does not fit.</exception>
-    public static async Task<DuoConversationSession> OpenAsync(InferenceEngine engine, DuoConversationRequest request, CancellationToken cancel = default)
+    public static async Task<DuoConversationSession> OpenAsync(InferenceEngine engine, DuoConversationRequest request,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Description);
         request.Options.Validate();
+        if (request.Refusal() is { } outOfRange)
+        {
+            throw new ArgumentException(outOfRange, nameof(request));
+        }
         string release = request.Model.LocalPath
             ?? throw new ArgumentException("A Duo conversation needs the release folder as the model's local path.", nameof(request));
         string intentDir = Path.Combine(release, "intent"), adapterDir = Path.Combine(release, "intent_adapter");
         if (!Directory.Exists(intentDir) || !Directory.Exists(adapterDir))
-            throw new ArgumentException($"'{release}' has no intent/ and intent_adapter/ folders; a conversation needs the release's Intent.", nameof(request));
+        {
+            // The message names no server path: it can reach an HTTP client.
+            throw new ArgumentException("The release folder has no intent/ and intent_adapter/ folders; a conversation needs the release's Intent.",
+                nameof(request));
+        }
         if (request.IntentQuant is not null && string.IsNullOrWhiteSpace(request.IntentQuantCache))
+        {
             throw new ArgumentException("A quantized Intent needs IntentQuantCache, the file its converted weights are cached in.", nameof(request));
+        }
 
         VideoRequest video = new()
         {
@@ -53,6 +64,8 @@ public static class DuoConversationService
         List<IDisposable> owned = [];
         IDuoRealization? realization = null;
         IDuoUserSpeechTranscriber? transcriber = null;
+        // The devices whose slots the device work and the teardown take; the Intent's backends join once they exist.
+        List<IBackend> slots = [engine.ComputeBackend];
         try
         {
             LeasedVideoRecipe leased = await Task.Run(() => engine.GetOrConstructVideoRecipeLeased(plan.Model,
@@ -62,12 +75,15 @@ public static class DuoConversationService
                 ?? throw new ArgumentException($"'{request.Model.Requested}' is not a Duo release.", nameof(request));
             // Opened before the Intent and the recogniser load: it places nothing, and an off-grid step count, a window past the row limit or a
             // Realization that does not fit the device even without the Intent is refused here.
-            realization = pipeline.OpenConversation(new DuoRealizationOptions
+            using (await DeviceGate.AcquireAllAsync(slots, cancel).ConfigureAwait(false))
             {
-                Width = settings.Width, Height = settings.Height, Steps = settings.Steps, Shift = settings.FlowShift, WindowFrames = request.WindowFrames,
-                Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
-            });
-            new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
+                realization = pipeline.OpenConversation(new DuoRealizationOptions
+                {
+                    Width = settings.Width, Height = settings.Height, Steps = settings.Steps, Shift = settings.FlowShift,
+                    WindowFrames = request.WindowFrames, Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
+                });
+                new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
+            }
             transcriber = request.SpeechModel is { } speech
                 ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
                 : null;
@@ -76,12 +92,14 @@ public static class DuoConversationService
             // engine's shared one.
             IBackend primary = OwnBackend(engine.ComputeBackend.Device);
             owned.Add(primary);
+            slots.Add(primary);
             List<IBackend> extra = [];
             foreach (string device in request.IntentExtraDevices)
             {
                 IBackend backend = BackendFactory.Create(device);
                 extra.Add(backend);
                 owned.Add(backend);
+                slots.Add(backend);
             }
             IBackend[] gated = [engine.ComputeBackend, primary, .. extra];
             IBackend[] intentBackends = [primary, .. extra];
@@ -95,7 +113,8 @@ public static class DuoConversationService
                 intent = await Task.Run(() => DuoIntentModel.Open(intentDir, adapterDir, primary, new Qwen3VlChatModelOptions
                 {
                     ProjectionPrecision = request.IntentQuant, QuantCachePath = request.IntentQuantCache,
-                    ExtraStageBackends = extra.Count > 0 ? extra : null, StageLayers = request.IntentStageLayers, PlannedTokens = request.MaxIntentTokens,
+                    ExtraStageBackends = extra.Count > 0 ? extra : null, StageLayers = request.IntentStageLayers,
+                    PlannedTokens = request.MaxIntentTokens,
                 }), cancel).ConfigureAwait(false);
                 owned.Insert(0, intent);
                 Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
@@ -119,11 +138,15 @@ public static class DuoConversationService
         }
         catch
         {
-            realization?.Dispose();
-            transcriber?.Dispose();
-            foreach (IDisposable item in owned)
+            // Releasing the Realization and the Intent frees what they placed, so it runs inside the slots.
+            using (DeviceGate.AcquireAll(slots, CancellationToken.None))
             {
-                item.Dispose();
+                realization?.Dispose();
+                transcriber?.Dispose();
+                foreach (IDisposable item in owned)
+                {
+                    item.Dispose();
+                }
             }
             throw;
         }
