@@ -33,10 +33,28 @@ public sealed partial class CudaBackend
     private void RunValidatedAttentionRows(AttentionKernelRow[] rows, in AttentionCall call)
     {
         if (EngineKnobs.AttentionCaptureDir.Value is { Length: > 0 } captureDir) CaptureAttentionCall(in call, captureDir);
+        bool scratchLog = HartsyInference.Core.Diagnostics.ScratchProbeTrace.AttnLog && HartsyInference.Core.Diagnostics.ScratchProbeTrace.Step1; // SCRATCH PROBE (not for commit)
+        ulong scratchFree = scratchLog ? (ulong)FreeVram() : 0UL;
+        bool scratchBf16Fits = scratchLog && Bf16CastFits(in call);
+        bool scratchTiledFits = scratchLog && TilesScores(in call);
         AttentionKernelRow row = AttentionExecution.RunValidated(rows, in call);
         if (row is DelegateAttentionRow { Branch: { } branch }) t_attentionRoute = branch;
         AttentionEvidence.Executed("cuda", row.Capability.Id, t_attentionRoute, in call, row.Capability.Lowering);
         AttentionPlanLog.Ran("cuda", row, in call);
+        if (scratchLog) LogScratchRow(row, in call, scratchFree, scratchBf16Fits, scratchTiledFits); // SCRATCH PROBE (not for commit)
+    }
+
+    /// <summary>SCRATCH PROBE (not for commit): one line per attention call of step 1, with the row chosen and the free-memory gates.</summary>
+    private void LogScratchRow(AttentionKernelRow row, in AttentionCall call, ulong free, bool bf16Fits, bool tiledFits)
+    {
+        string id = row.Capability.Id;
+        ulong castNeed = sizeof(ushort) * ((ulong)call.Query.Storage.ElementCount + (ulong)call.Key.Storage.ElementCount
+            + (ulong)call.Value.Storage.ElementCount + (ulong)call.Output.Storage.ElementCount);
+        ulong scoreNeed = (ulong)((long)call.Batch * call.Heads) * (ulong)call.QueryTokens * (ulong)call.KeyTokens * sizeof(float);
+        Console.WriteLine($"[ATTN] row={id} branch={t_attentionRoute} freeMiB={free >> 20} halfMiB={(free / 2) >> 20} "
+            + $"bf16Path={id.Contains("bf16", StringComparison.Ordinal)} tiledPath={id.StartsWith("tiled", StringComparison.Ordinal)} "
+            + $"bf16NeedMiB={castNeed >> 20} bf16Fits={bf16Fits} scoreNeedMiB={scoreNeed >> 20} tiledFits={tiledFits} "
+            + $"q={call.Query.DType} sq={call.QueryTokens} skv={call.KeyTokens} heads={call.Heads}");
     }
 
     /// <summary>The rows a call pinned to <paramref name="route"/> is planned over.</summary>
@@ -64,6 +82,11 @@ public sealed partial class CudaBackend
     /// <inheritdoc/>
     public void Attention(in AttentionCall call)
     {
+        if (HartsyInference.Core.Diagnostics.ScratchProbeTrace.AttnLog && HartsyInference.Core.Diagnostics.ScratchProbeTrace.Step1)
+        {
+            Console.WriteLine($"[ATTNCALL] route={call.Route} q={call.Query.DType} sq={call.QueryTokens} skv={call.KeyTokens} heads={call.Heads}"); // SCRATCH PROBE (not for commit)
+        }
+
         // Paged keys and values go to the flash rows, where only the paged decode row covers them.
         if (call.KvPages is not null && call.Route == AttentionRoute.Flash)
         {

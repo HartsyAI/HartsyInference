@@ -6334,8 +6334,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         long d, float scale, ulong pBias, long heads, AttentionMaskLayout biasLayout)
     {
         ulong scoresBuf = 0, pOnes = 0;
+        bool scratchHash = HartsyInference.Core.Diagnostics.ScratchProbeTrace.ConsumeTileArm(); // SCRATCH PROBE (not for commit)
         try
         {
+            if (scratchHash) ScratchTileBegin(); // SCRATCH PROBE (not for commit)
             (nuint freeBytes, _) = _context.GetMemoryInfo();
             long perRow = totalHeads * skv * sizeof(float);
             TileCap remembered;
@@ -6397,6 +6399,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
                 }
 
+                if (scratchHash) ScratchTileFeed(false, scoresBuf, totalHeads, curBr, tileStride, skv); // SCRATCH PROBE (not for commit)
+
                 // A key-only additive bias needs no [Sq,Skv] duplicate — one rank-1 accumulate covers a whole
                 // head's curBr rows. Looped per head/batch (not one accumulate across totalHeads*curBr) so a
                 // mask with more than one stored row applies the block that head/batch actually owns.
@@ -6413,6 +6417,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
                 // Row-softmax over Skv for the (totalHeads·curBr) packed rows.
                 _kernels!.LaunchAttentionSoftmax(scoresBuf, 0, (int)skv, (int)(totalHeads * curBr), false, _stream.Handle);
+                if (scratchHash) ScratchTileFeed(true, scoresBuf, totalHeads, curBr, tileStride, skv); // SCRATCH PROBE (not for commit)
 
                 // scores·V per head → out[q0:q0+curBr]
                 for (long bh = 0; bh < totalHeads; bh++)
@@ -6432,6 +6437,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
                 }
             }
+            if (scratchHash) ScratchTileFinish(Br, freeBytes, totalHeads, sq, skv); // SCRATCH PROBE (not for commit)
             Interlocked.Increment(ref _sdpaTiledExecutionCount);
         }
         finally

@@ -81,6 +81,7 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         (LongCatPrompt positive, LongCatPrompt negative) = LongCatRecipeSupport.EncodePrompts(_backend, _parts, request.Prompt,
             request.NegativePrompt ?? "");
         float[] noise = LongCatRecipeSupport.Noise(seed, _parts.Channels, latentFrames, latentHeight, latentWidth);
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatHashProbe.Print("noise", noise); // SCRATCH PROBE (not for commit)
 
         LongCatAvatarMode mode = LongCatAvatarMode.At2v;
         int condLatents = 0;
@@ -97,6 +98,9 @@ public sealed class LongCatAvatarRecipePipeline : IVideoRecipePipeline
         Action<GenerationProgress> bridge = RecipeProgressAdapter.Create(progress, cancel);
         float[] firstWindows = rawAudio.Length == frames * RowWidth ? rawAudio : rawAudio[..(frames * RowWidth)];
         (float[] audioTokens, float[] unconditionalTokens) = ProjectAudio(firstWindows, frames, latentFrames);
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatHashProbe.Print("audioWindows", firstWindows); // SCRATCH PROBE (not for commit)
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatHashProbe.Print("audioTokens", audioTokens);
+        HartsyInference.Diffusion.Pipelines.LongCat.LongCatHashProbe.Print("unconditionalTokens", unconditionalTokens);
         byte[][] decoded;
         if (plan is null)
         {

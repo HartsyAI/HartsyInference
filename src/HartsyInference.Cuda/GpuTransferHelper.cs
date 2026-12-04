@@ -1033,6 +1033,9 @@ internal static unsafe class GpuTransferHelper
 
     /// <summary>The allocation body, against an explicit state so the shared cache's <c>AllocateDevice</c> override
     /// can reach it without another ambient resolution.</summary>
+    // SCRATCH PROBE (not for commit): LONGCAT_POISON=1 fills each new device allocation with 0xFF (a NaN pattern for F32).
+    private static readonly bool PoisonDeviceAlloc = Environment.GetEnvironmentVariable("LONGCAT_POISON") == "1";
+
     internal static ulong AllocateDeviceFor(State s, nuint byteSize)
     {
         if (s.ArenaActive)
@@ -1052,7 +1055,13 @@ internal static unsafe class GpuTransferHelper
                     "remaining capture allocations fall back to pool nodes (set vram.graphArenaMb higher).");
             }
         }
-        return CudaMemory.Allocate(byteSize);
+        ulong fresh = CudaMemory.Allocate(byteSize);
+        if (PoisonDeviceAlloc)
+        {
+            // SCRATCH PROBE (not for commit): synchronous fill, so no stream order is needed for the new block.
+            CudaDriverApi.cuMemsetD8(fresh, 0xFF, byteSize).ThrowOnError();
+        }
+        return fresh;
     }
 
     /// <summary>Copies a tensor's host bytes to the device on the compute stream.</summary>

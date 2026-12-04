@@ -56,6 +56,7 @@ public sealed class LongCatAvatarPipeline
         if (run.Kind == LongCatAvatarSchedule.Kind.Distill8 && run.LoraGate is null)
             throw new InvalidOperationException("The 8-step distilled schedule needs its DMD LoRA gate; refusing to run the bare base at 8 steps.");
         Validate(run);
+        bool probeFirstSegment = LongCatHashProbe.NextDenoiseIsFirst(); // SCRATCH PROBE (not for commit)
         // The gate stays on for every step of this run; the stacked LoRA's strength (0.8) is its own, so the gate scale is 1.
         using IDisposable? loraScope = run.LoraGate?.Enable(1f);
         using LongCatRunTensors tensors = new(_dit.Config.CaptionChannels, _dit.Config.AudioOutputDim);
@@ -104,8 +105,10 @@ public sealed class LongCatAvatarPipeline
             {
                 run.Cancel.ThrowIfCancellationRequested();
                 float t = timesteps[i], dt = sigmasWithZero[i + 1] - sigmasWithZero[i];
+                HartsyInference.Core.Diagnostics.ScratchProbeTrace.Step1 = probeFirstSegment && i == 0; // SCRATCH PROBE (not for commit)
                 using Tensor velocity = Velocity(run, cache, state, condState, channels, frames, hw, cond, conditioning, t, guided, audioCond, audioUncond,
                     tensors);
+                HartsyInference.Core.Diagnostics.ScratchProbeTrace.Step1 = false; // SCRATCH PROBE (not for commit)
 
                 // The reference negates the model output for its scheduler and steps the noisy frames only: state += dt · (−velocity).
                 using Tensor step = new(state.Shape, DType.F32);
@@ -123,6 +126,14 @@ public sealed class LongCatAvatarPipeline
                 state.Dispose();
                 state = next;
                 run.OnProgress?.Invoke(new GenerationProgress(i + 1, run.Steps, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+                if (probeFirstSegment && i == 0) // SCRATCH PROBE: hash the latent after step 1 of segment 0
+                {
+                    LongCatHashProbe.Print("latentAfterStep1", state.AsReadOnlySpan<float>().ToArray());
+                    if (LongCatHashProbe.StopAfterStep1) // LONGCAT_HASH_STOP=0 lets the run continue for full-segment comparisons
+                    {
+                        Environment.Exit(3);
+                    }
+                }
             }
 
             float[] latents = LongCatFrameOps.JoinFrames(run.CondLatents, state.AsReadOnlySpan<float>().ToArray(), channels, frames, hw, cond);

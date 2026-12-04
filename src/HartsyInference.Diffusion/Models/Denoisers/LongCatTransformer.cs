@@ -204,10 +204,11 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
         LongCatBlockInputs inputs = new(frames, hw, conditioning.NumCondLatents, cos, sin, segments, FrameRowIndex(frames, hw));
 
         Tensor cur = hidden;
+        Action<string, Tensor>? blockProbe = Probe ?? (HartsyInference.Core.Diagnostics.ScratchProbeTrace.BlockHash ? HartsyInference.Core.Diagnostics.ScratchProbeTrace.BlockHook() : null); // SCRATCH PROBE (not for commit)
         for (int i = 0; i < _blocks.Length; i++)
         {
             BeforeBlockForward?.Invoke(i);
-            Tensor next = _blocks[i].Forward(backend, cur, text, timeEmbed, in inputs, Probe, Probe is null ? "" : $"block{i}", audioTokens);
+            Tensor next = _blocks[i].Forward(backend, cur, text, timeEmbed, in inputs, blockProbe, blockProbe is null ? "" : $"block{i}", audioTokens);
             cur.Dispose();
             cur = next;
         }

@@ -317,7 +317,23 @@ public sealed partial class LongCatBlock : IStreamingBlock
                 probe($"{stage}.k", k);
                 probe($"{stage}.v", v);
             }
+            bool scratchTile = probe is not null && stage == "block0" && HartsyInference.Core.Diagnostics.ScratchProbeTrace.Step1
+                && Environment.GetEnvironmentVariable("LONGCAT_TILE_HASH") == "1"; // SCRATCH PROBE (not for commit)
+            HartsyInference.Core.Diagnostics.ScratchProbeTrace.ArmTileHash = scratchTile;
             Tensor flat = SegmentedAttention.Run(backend, _selfAttention, q, k, v, inputs.Segments);
+            HartsyInference.Core.Diagnostics.ScratchProbeTrace.ArmTileHash = false;
+            if (probe is not null && stage == "block0" && HartsyInference.Core.Diagnostics.ScratchProbeTrace.Step1) // SCRATCH PROBE (not for commit)
+            {
+                probe($"{stage}.context", flat);
+                if (Environment.GetEnvironmentVariable("LONGCAT_REPLAY_ATTN") == "1")
+                {
+                    HartsyInference.Core.Diagnostics.ScratchProbeTrace.ArmTileHash = scratchTile;
+                    Tensor replay = SegmentedAttention.Run(backend, _selfAttention, q, k, v, inputs.Segments);
+                    HartsyInference.Core.Diagnostics.ScratchProbeTrace.ArmTileHash = false;
+                    probe($"{stage}.context_replay", replay);
+                    replay.Dispose();
+                }
+            }
             return _selfAttention.ProjectOutput(backend, flat);
         }
         finally

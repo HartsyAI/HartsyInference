@@ -12,6 +12,8 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     private readonly CudaContext _context;
     private readonly nint _computeStream;
     private readonly nint _uploadStream;
+    // SCRATCH PROBE (not for commit): LONGCAT_FENCE=1 makes the upload stream wait for the compute stream before each upload allocation.
+    private static readonly bool FenceBeforeUploadAlloc = Environment.GetEnvironmentVariable("LONGCAT_FENCE") == "1";
 
     // Pinned staging ring for PinUploadSource: weights are memcpy'd into a page-locked staging buffer and uploaded
     // async from there. Registering the mmap'd weight pages directly (cuMemHostRegister) is a trap: it needs
@@ -120,6 +122,14 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
                 nuint byteSize = GpuTransferHelper.ByteSize(weight);
                 // Allocate on the upload stream so this and the eventual cuMemFreeAsync (compute stream, on eviction)
                 // round-trip through the same stream-ordered pool; DeviceMempoolPolicy owns when it returns to the driver.
+                if (FenceBeforeUploadAlloc)
+                {
+                    // SCRATCH PROBE (not for commit): the upload stream waits for everything queued on the compute stream so far.
+                    CudaDriverApi.cuEventCreate(out nint probeFence, CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
+                    CudaDriverApi.cuEventRecord(probeFence, _computeStream).ThrowOnError();
+                    CudaDriverApi.cuStreamWaitEvent(_uploadStream, probeFence, CudaDriverApi.CU_EVENT_WAIT_DEFAULT).ThrowOnError();
+                    CudaDriverApi.cuEventDestroy(probeFence).ThrowOnError();
+                }
                 unregistered = CudaMemory.AllocateAsync(byteSize, _uploadStream);
                 UploadOne(weight, unregistered, byteSize, staging, ref stagingOffset);
                 // Register while the copy is in flight: ops only read it after AwaitWeights gates the compute
