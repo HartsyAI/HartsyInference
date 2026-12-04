@@ -17,6 +17,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// device that counts placed weights and a pool: the second run's free-memory readings equal the first's (a decoder left resident by <c>vram.keepModels</c> once
 /// changed the plan and so the clip), and the decode starts with the denoise's buffers returned.</summary>
 [Trait("Category", "SyntheticSmoke")]
+[Collection(MovieRollGenerateCollection.Name)]
 public sealed class MovieRollRunToRunMemoryTests
 {
     private const int Channels = 4;
@@ -39,13 +40,15 @@ public sealed class MovieRollRunToRunMemoryTests
         using MovieRollPipeline pipeline = new(fixture.Device.Backend, fixture.Dit, fixture.Vae, MovieRollSchedule.Base(4, 2, 5.0));
 
         Run first = fixture.Generate(pipeline);
-        // The condition the 4090 run hit: the profile keeps models resident, so the first decode leaves the decoder's weights on the device.
+        // The profile keeps models resident, which once left the decoder on the device; MovieRoll's decoder is exempt, so nothing stays placed.
         Assert.True(VramLevers.KeepResident(fixture.Device.Backend));
-        Assert.True(fixture.Device.ResidentBytes > 0, "the decoder's weights stay placed after the first generation");
+        Assert.Equal(0, fixture.Device.ResidentBytes);
         Run second = fixture.Generate(pipeline);
+        Assert.Equal(0, fixture.Device.ResidentBytes);
 
         Assert.NotEmpty(first.FreeReadings);
         Assert.Equal(first.FreeReadings, second.FreeReadings);
+        // A tiny clip's headroom is the 6 GiB floor, so no capacity flips its KV type: the readings check the plan, the frames only the reuse.
         Assert.Equal(first.Frames, second.Frames);
     }
 
@@ -251,4 +254,12 @@ public sealed class MovieRollRunToRunMemoryTests
             _dit.Dispose();
         }
     }
+}
+
+/// <summary>The MovieRoll test classes that generate or set engine-wide knobs (a dump path, the profile switch): run one at a time, so a knob one sets
+/// does not reach another's generation.</summary>
+[CollectionDefinition(Name)]
+public sealed class MovieRollGenerateCollection
+{
+    public const string Name = "MovieRollGenerate";
 }

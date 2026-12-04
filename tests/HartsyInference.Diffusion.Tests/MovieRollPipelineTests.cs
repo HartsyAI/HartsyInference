@@ -17,6 +17,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// noise, a rerun with the same seed is identical, and the decode of the scaled latents matches a hand decode on a 4-channel tiny VAE), not parity.
 /// Parity for the sampler loop is in <see cref="MovieRollRollingParityTests"/>.</summary>
 [Trait("Category", "SyntheticSmoke")]
+[Collection(MovieRollGenerateCollection.Name)]
 public sealed class MovieRollPipelineTests(ITestOutputHelper output)
 {
     private const int Channels = 4;

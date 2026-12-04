@@ -112,9 +112,15 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             // Unhooks the streamer and evicts its window, then finishes the device work that reads the DiT before its weights are released.
             stream.Dispose();
             Backend.Sync();
-            Backend.FreeWeights(_dit.EnumerateWeights());
             // Kept, the cached RoPE tables would sit beside the decode and in the next request's plan.
-            _dit.ReleaseRopeTables(Backend);
+            try
+            {
+                _dit.ReleaseRopeTables(Backend);
+            }
+            finally
+            {
+                Backend.FreeWeights(_dit.EnumerateWeights());
+            }
         }
     }
 
@@ -272,13 +278,19 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         finally
         {
             Backend.Sync();
-            Backend.FreeWeights(_dit.EnumerateSharedWeights());
-            _dit.ReleaseRopeTables(Backend);
+            try
+            {
+                _dit.ReleaseRopeTables(Backend);
+            }
+            finally
+            {
+                Backend.FreeWeights(_dit.EnumerateSharedWeights());
+            }
         }
     }
 
-    /// <summary>Frees the VAE decoder an earlier decode left resident (<c>vram.keepModels</c> keeps it) and trims the pool, so every generation of one instance
-    /// plans its KV cache type and resident prefix on the same free memory, and so the same output for a seed. The decode places the decoder again.</summary>
+    /// <summary>Frees a VAE decoder still resident (the decode releases it, so only after a decode that did not finish its release) and trims the pool, so every
+    /// generation of one instance plans its KV cache type and resident prefix on the same free memory, and so the same output for a seed.</summary>
     private void ReleaseBeforeDenoise()
     {
         if (_vaeResidency.IsResident)
@@ -341,7 +353,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
             using Tensor unscaled = new(latents.Shape, DType.F32);
             Backend.Scale(unscaled, latents, 1f / _vae.Config.ScalingFactor);
-            // The VAE's weights are placed for the decode and released after it, as the VRAM profile allows: a profile that keeps models resident keeps them.
+            // The decoder is placed for the decode and released after it even when vram.keepModels is on: re-uploading it is cheaper than holding it.
             _vaeResidency.Preload();
             try
             {
@@ -355,7 +367,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             finally
             {
                 Backend.Sync();
-                _vaeResidency.Release();
+                _vaeResidency.Release(force: true);
             }
         }
         finally
