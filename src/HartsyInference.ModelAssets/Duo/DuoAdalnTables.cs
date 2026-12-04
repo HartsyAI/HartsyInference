@@ -105,6 +105,47 @@ public static class DuoAdalnTables
         return result;
     }
 
+    /// <summary>The tables of every block in <paramref name="weights"/> held in memory, keyed as <see cref="DuoRepacker.WriteAdalnTables"/> writes them:
+    /// <c>blocks.N.adaln_proj.table</c> <c>[times * 3, 6 * hidden]</c> and <c>adaln_times</c> <c>[times]</c>, all F32 and owned by the caller.
+    /// Only one block's weight is read at a time; the weights are not changed.</summary>
+    /// <exception cref="InvalidDataException">The weights hold no <c>blocks.N.adaln_proj.linear.weight</c>, or one has an output count that is not 3 modalities.</exception>
+    public static Dictionary<string, Tensor> Build(IReadOnlyDictionary<string, Tensor> weights, IReadOnlyList<float> times,
+        DuoAdalnPrecision precision, Action<string>? log = null)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        ArgumentNullException.ThrowIfNull(times);
+        if (times.Count == 0) throw new ArgumentException("At least one time is needed.", nameof(times));
+        Tensor Get(string name) => weights.TryGetValue(name, out Tensor? t) ? t : throw new KeyNotFoundException($"The backbone has no tensor '{name}'.");
+
+        float[] timeArray = [.. times];
+        Tensor w2 = Get("time_embedder.proj_out.weight");
+        float[] embeddings = TimeEmbeddings(timeArray, Get("time_embedder.proj_in.weight"), weights.GetValueOrDefault("time_embedder.proj_in.bias"),
+            w2, weights.GetValueOrDefault("time_embedder.proj_out.bias"));
+        int embedDim = (int)w2.Shape[0];
+
+        Dictionary<string, Tensor> tables = new(StringComparer.Ordinal);
+        try
+        {
+            for (int block = 0; weights.TryGetValue($"blocks.{block}.adaln_proj.linear.weight", out Tensor? weight); block++)
+            {
+                long outDim = weight.Shape[0];
+                if (outDim % 3 != 0) throw new InvalidDataException($"'blocks.{block}.adaln_proj.linear.weight' has {outDim} outputs, not a multiple of the 3 modalities.");
+                log?.Invoke($"adaln table block {block}");
+                tables[$"blocks.{block}{DuoRepacker.BlockAdalnTableSuffix}"] = Project(embeddings, embedDim, weight,
+                    weights.GetValueOrDefault($"blocks.{block}.adaln_proj.linear.bias"), precision, new TensorShape(timeArray.Length * 3L, outDim / 3));
+            }
+            if (tables.Count == 0) throw new InvalidDataException("The weights hold no blocks.N.adaln_proj.linear.weight tensors.");
+            Tensor timesTensor = new(new TensorShape(timeArray.Length), DType.F32);
+            timeArray.CopyTo(timesTensor.AsSpan<float>());
+            tables[DuoRepacker.AdalnTimesKey] = timesTensor;
+            return tables;
+        }
+        catch
+        {
+            foreach (Tensor table in tables.Values) table.Dispose();
+            throw;
+        }
+    }
 
     private static unsafe float[] ToF32(Tensor tensor)
     {

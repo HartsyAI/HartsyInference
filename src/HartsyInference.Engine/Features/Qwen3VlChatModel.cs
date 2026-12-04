@@ -1,0 +1,276 @@
+using System.Text.Json;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.LLM.Models.Qwen3Vl;
+using HartsyInference.LLM.Sampling;
+using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Tokenizers;
+
+namespace HartsyInference.Engine.Features;
+
+/// <summary>A Qwen3-VL dense chat model (<c>qwen3_vl</c>) loaded from a HuggingFace folder: the text decoder (LLM package), the vision tower
+/// with its deepstack mergers (Diffusion package) and the image and video processors, all on one backend.</summary>
+/// <remarks>
+/// <para>Images and videos follow <c>Qwen3VLProcessor</c>: an image is one vision block (the still repeated over the temporal patch); a video is
+/// one block per pair of frames, an odd last frame repeated, and every frame of a clip shares one size picked for the whole clip. The tower
+/// attends within one temporal patch at a time, as transformers' per-frame <c>cu_seqlens</c> does. Resizing is bilinear where the reference
+/// uses bicubic, so outputs match transformers exactly only for inputs already at a size the processor keeps.</para>
+/// <para>Generic over the family: Duo's Intent (Qwen3-VL-32B) is one user of it, reading the captured hidden state of a
+/// <see cref="Qwen3VlDecodeSession"/>.</para>
+/// </remarks>
+public sealed class Qwen3VlChatModel : IDisposable
+{
+    private static readonly string[] VisionPrefixes = ["model.visual.", "visual."];
+    private static readonly float[] HalfMeanStd = [0.5f, 0.5f, 0.5f];
+
+    private readonly IDisposable _weights;
+    private readonly IBackend _backend;
+    private readonly long _videoMinPixels;
+    private readonly long _videoMaxPixels;
+    private int _disposed;
+
+    private Qwen3VlChatModel(Qwen3VlTextDecoder decoder, Qwen3VlVisionEncoder vision, Qwen3VlVisionConfig visionConfig,
+        Qwen3VlImageProcessor processor, (long Min, long Max) video, ILlmTokenizer? tokenizer, IDisposable weights, IBackend backend)
+    {
+        Decoder = decoder;
+        Vision = vision;
+        VisionConfig = visionConfig;
+        Processor = processor;
+        (_videoMinPixels, _videoMaxPixels) = video;
+        Tokenizer = tokenizer;
+        _weights = weights;
+        _backend = backend;
+    }
+
+    /// <summary>The text decoder.</summary>
+    public Qwen3VlTextDecoder Decoder { get; }
+
+    /// <summary>The vision tower.</summary>
+    public Qwen3VlVisionEncoder Vision { get; }
+
+    /// <summary>The vision tower's shape.</summary>
+    public Qwen3VlVisionConfig VisionConfig { get; }
+
+    /// <summary>The image processor (smart resize, normalisation, patch layout) from <c>preprocessor_config.json</c>.</summary>
+    public Qwen3VlImageProcessor Processor { get; }
+
+    /// <summary>The folder's <c>tokenizer.json</c>, or null when it has none.</summary>
+    public ILlmTokenizer? Tokenizer { get; }
+
+    /// <summary>Opens a Qwen3-VL folder (<c>config.json</c>, safetensors shards, optional <c>tokenizer.json</c>, <c>preprocessor_config.json</c>,
+    /// <c>video_preprocessor_config.json</c>) on <paramref name="backend"/> and makes the weights resident.</summary>
+    /// <param name="weightsPath">Weights elsewhere than the folder's shards: a directory of shards or one safetensors file holding the whole
+    /// model under transformers' keys (e.g. a single-file repack).</param>
+    /// <exception cref="InvalidDataException">The weights lack the vision tower or the text model's embedding, final norm or untied head.</exception>
+    public static Qwen3VlChatModel Open(string directory, IBackend backend, string? weightsPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(directory);
+        ArgumentNullException.ThrowIfNull(backend);
+        string configPath = Path.Combine(directory, HfCheckpointDirectory.ConfigFileName);
+        Qwen3VlConfig config = Qwen3VlConfig.FromFile(configPath);
+        Qwen3VlVisionConfig visionConfig;
+        using (JsonDocument doc = JsonDocument.Parse(File.ReadAllText(configPath)))
+        {
+            // transformers' Qwen3VLVisionPatchMerger runs nn.GELU() (exact) after the tanh-GELU blocks.
+            visionConfig = Qwen3VlVisionConfig.FromJson(doc.RootElement.GetProperty("vision_config")) with { MergerExactGelu = true };
+        }
+        if (visionConfig.DeepstackVisualIndexes.Length != config.DeepstackLayers)
+            throw new InvalidDataException($"vision_config declares {visionConfig.DeepstackVisualIndexes.Length} deepstack taps; the text model takes {config.DeepstackLayers}.");
+
+        string source = weightsPath ?? directory;
+        IReadOnlyList<string> files = Directory.Exists(source) ? HfCheckpointDirectory.WeightFiles(source) : [source];
+        CheckpointSource weights = CheckpointSource.OpenShards(files);
+        Qwen3VlTextDecoder? decoder = null;
+        Qwen3VlVisionEncoder? vision = null;
+        try
+        {
+            decoder = Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend);
+            vision = new Qwen3VlVisionEncoder(visionConfig);
+            vision.LoadWeights(VisionWeights(weights.Weights, source));
+            (long imageMin, long imageMax, float[] mean, float[] std) = ReadProcessor(Path.Combine(directory, "preprocessor_config.json"), 65_536, 16_777_216);
+            (long videoMin, long videoMax, _, _) = ReadProcessor(Path.Combine(directory, "video_preprocessor_config.json"), 128 * 32 * 32, 32 * 32 * 768);
+            Qwen3VlImageProcessor processor = new(visionConfig, (int)Math.Min(int.MaxValue, imageMin), (int)Math.Min(int.MaxValue, imageMax),
+                imageMean: mean, imageStd: std);
+            string tokenizerPath = Path.Combine(directory, "tokenizer.json");
+            ILlmTokenizer? tokenizer = null;
+            if (File.Exists(tokenizerPath))
+            {
+                using FileStream stream = File.OpenRead(tokenizerPath);
+                tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
+            }
+            if (backend is not CpuBackend)
+            {
+                // Resident up front: without it a device backend uploads each weight on the op that first reads it.
+                backend.PreloadWeightGroups(decoder.Model.EnumerateWeightGroups(includeRedundantSplits: false));
+                backend.PreloadWeights(vision.EnumerateWeights());
+            }
+            return new Qwen3VlChatModel(decoder, vision, visionConfig, processor, (videoMin, videoMax), tokenizer, weights, backend);
+        }
+        catch
+        {
+            vision?.Dispose();
+            decoder?.Dispose();
+            weights.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Encodes one RGB image <c>[3, H, W]</c> F32 in <c>[0, 1]</c> as a single vision block.</summary>
+    public Qwen3VlEncodedVision EncodeImage(Tensor rgb)
+    {
+        ThrowIfDisposed();
+        (Tensor pixels, int gridT, int gridH, int gridW) = Processor.Preprocess(rgb);
+        using (pixels)
+        {
+            return EncodePatches(pixels, gridT, gridH, gridW);
+        }
+    }
+
+    /// <summary>Encodes a video's frames (<c>[3, H, W]</c> F32 in <c>[0, 1]</c>, all one size, in time order) as one vision block per pair of
+    /// frames; an odd last frame is repeated. Lead each block with its timestamp from <see cref="Qwen3VlPrompt.Timestamps"/>.</summary>
+    public Qwen3VlEncodedVision EncodeVideo(IReadOnlyList<Tensor> frames)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(frames);
+        int temporal = VisionConfig.TemporalPatchSize;
+        if (frames.Count == 0) throw new ArgumentException("A video needs at least one frame.", nameof(frames));
+        (int h, int w) = ClipSize(frames.Count, (int)frames[0].Shape[1], (int)frames[0].Shape[2], VisionConfig, _videoMinPixels, _videoMaxPixels);
+        Tensor[] padded = [.. frames, .. Enumerable.Repeat(frames[^1], (temporal - frames.Count % temporal) % temporal)];
+        List<Qwen3VlVisualFeatures> blocks = [];
+        List<Tensor> owned = [];
+        try
+        {
+            for (int b = 0; b < padded.Length / temporal; b++)
+            {
+                (Tensor pixels, int gridT, int gridH, int gridW) = Processor.Preprocess(padded.AsSpan(b * temporal, temporal).ToArray(), h, w);
+                using (pixels)
+                {
+                    blocks.Add(EncodeBlock(pixels, gridH, gridW, owned));
+                }
+            }
+            return new Qwen3VlEncodedVision(blocks, owned);
+        }
+        catch
+        {
+            foreach (Tensor t in owned) t.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The one size every frame of a clip of <paramref name="frameCount"/> frames is resized to. transformers sizes the clip from
+    /// its frame count before padding it to whole temporal patches, so the count here is the unpadded one. A single frame, which
+    /// transformers' video resize refuses, is sized as one full temporal patch.</summary>
+    internal static (int Height, int Width) ClipSize(int frameCount, int height, int width, Qwen3VlVisionConfig vision, long minPixels,
+        long maxPixels) =>
+        Qwen3VlImageProcessor.VideoSmartResize(Math.Max(frameCount, vision.TemporalPatchSize), height, width, vision.TemporalPatchSize,
+            vision.PatchSize * vision.SpatialMergeSize, minPixels, maxPixels);
+
+    /// <summary>Encodes processor output <c>[gridT · gridH · gridW, patchDim]</c> (transformers' <c>pixel_values</c> or
+    /// <c>pixel_values_videos</c> for one image or video) as <paramref name="gridT"/> vision blocks, one per temporal patch.</summary>
+    public unsafe Qwen3VlEncodedVision EncodePatches(Tensor pixelValues, int gridT, int gridH, int gridW)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(pixelValues);
+        int perBlock = gridH * gridW;
+        int patchDim = VisionConfig.PatchEmbedInDim;
+        if (gridT < 1 || perBlock < 1 || pixelValues.DType != DType.F32 || pixelValues.ElementCount != (long)gridT * perBlock * patchDim)
+            throw new ArgumentException($"pixel values {pixelValues.Shape} {pixelValues.DType} do not hold a {gridT}x{gridH}x{gridW} grid of {patchDim}-wide F32 patches.", nameof(pixelValues));
+        List<Qwen3VlVisualFeatures> blocks = [];
+        List<Tensor> owned = [];
+        try
+        {
+            float* rows = (float*)pixelValues.DataPointer;
+            for (int b = 0; b < gridT; b++)
+            {
+                // Borrowed rows of one temporal patch: the tower attends within it only.
+                Tensor block = new(rows + (long)b * perBlock * patchDim, new TensorShape(perBlock, patchDim), DType.F32, pixelValues.Device);
+                blocks.Add(EncodeBlock(block, gridH, gridW, owned));
+            }
+            return new Qwen3VlEncodedVision(blocks, owned);
+        }
+        catch
+        {
+            foreach (Tensor t in owned) t.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>A new decode session on this model's decoder and backend.</summary>
+    public Qwen3VlDecodeSession OpenSession(Qwen3VlSessionOptions? options = null)
+    {
+        ThrowIfDisposed();
+        return new Qwen3VlDecodeSession(Decoder, _backend, options);
+    }
+
+    /// <summary>Generates a reply to <paramref name="promptIds"/> with <paramref name="visuals"/> in <paramref name="session"/> (a new one when
+    /// null). Null <paramref name="sampling"/> decodes greedily.</summary>
+    /// <exception cref="InvalidOperationException">The folder has no <c>tokenizer.json</c>.</exception>
+    public Qwen3VlGeneration Generate(int[] promptIds, IReadOnlyList<Qwen3VlVisualFeatures> visuals, int maxTokens,
+        SamplingOptions? sampling = null, Qwen3VlDecodeSession? session = null, Action<string>? onDelta = null, CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        ILlmTokenizer tokenizer = Tokenizer ?? throw new InvalidOperationException("The model folder has no tokenizer.json.");
+        Qwen3VlGenerator generator = new(Decoder, tokenizer, _backend);
+        return session is null
+            ? generator.Generate(promptIds, visuals, maxTokens, sampling, onDelta, cancel)
+            : generator.Generate(session, promptIds, visuals, maxTokens, sampling, onDelta, cancel);
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Vision.Dispose();
+        Decoder.Dispose();
+        _weights.Dispose();
+    }
+
+    private Qwen3VlVisualFeatures EncodeBlock(Tensor pixels, int gridH, int gridW, List<Tensor> owned)
+    {
+        Qwen3VlVisionEncoder.VisionOutput output = Vision.Forward(_backend, pixels, 1, gridH, gridW);
+        owned.Add(output.MergedTokens);
+        owned.AddRange(output.DeepstackFeatures);
+        int merge = VisionConfig.SpatialMergeSize;
+        return new Qwen3VlVisualFeatures(output.MergedTokens, output.DeepstackFeatures, gridH / merge, gridW / merge);
+    }
+
+    /// <summary>The <c>visual.*</c> subtree re-rooted to the tower's bare keys.</summary>
+    private static Dictionary<string, Tensor> VisionWeights(IReadOnlyDictionary<string, Tensor> weights, string origin)
+    {
+        foreach (string prefix in VisionPrefixes)
+        {
+            if (!weights.ContainsKey(prefix + "patch_embed.proj.weight")) continue;
+            Dictionary<string, Tensor> bare = new(StringComparer.Ordinal);
+            foreach ((string key, Tensor value) in weights)
+            {
+                if (key.StartsWith(prefix, StringComparison.Ordinal)) bare[key[prefix.Length..]] = value;
+            }
+            return bare;
+        }
+        throw new InvalidDataException($"'{origin}' holds no Qwen3-VL vision tower (model.visual.* or visual.*).");
+    }
+
+    /// <summary>A processor config's pixel bounds (<c>size.shortest_edge</c>/<c>longest_edge</c>, or the older <c>min_pixels</c>/<c>max_pixels</c>)
+    /// and normalisation; the given bounds and 0.5 statistics when the file or a field is absent.</summary>
+    private static (long Min, long Max, float[] Mean, float[] Std) ReadProcessor(string path, long min, long max)
+    {
+        float[] mean = HalfMeanStd, std = HalfMeanStd;
+        if (!File.Exists(path)) return (min, max, mean, std);
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+        JsonElement root = doc.RootElement;
+        if (root.TryGetProperty("size", out JsonElement size) && size.ValueKind == JsonValueKind.Object)
+        {
+            if (size.TryGetProperty("shortest_edge", out JsonElement s) && s.ValueKind == JsonValueKind.Number) min = s.GetInt64();
+            if (size.TryGetProperty("longest_edge", out JsonElement l) && l.ValueKind == JsonValueKind.Number) max = l.GetInt64();
+        }
+        if (root.TryGetProperty("min_pixels", out JsonElement minPixels) && minPixels.ValueKind == JsonValueKind.Number) min = minPixels.GetInt64();
+        if (root.TryGetProperty("max_pixels", out JsonElement maxPixels) && maxPixels.ValueKind == JsonValueKind.Number) max = maxPixels.GetInt64();
+        if (root.TryGetProperty("image_mean", out JsonElement m) && m.ValueKind == JsonValueKind.Array) mean = [.. m.EnumerateArray().Select(static e => e.GetSingle())];
+        if (root.TryGetProperty("image_std", out JsonElement d) && d.ValueKind == JsonValueKind.Array) std = [.. d.EnumerateArray().Select(static e => e.GetSingle())];
+        return (min, max, mean, std);
+    }
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+}

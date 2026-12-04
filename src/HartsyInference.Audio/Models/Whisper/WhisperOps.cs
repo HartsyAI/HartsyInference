@@ -44,16 +44,8 @@ internal static unsafe class WhisperOps
     /// operands skip TF32; the previous setting is restored even when the GEMM throws.</summary>
     public static void LinearFullPrecision(IBackend backend, Tensor output, Tensor input, Tensor weight, Tensor? bias)
     {
-        bool previous = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
-        try
-        {
-            backend.Linear(output, input, weight, bias);
-        }
-        finally
-        {
-            backend.HighPrecisionGemm = previous;
-        }
+        using ExactGemmScope exact = new(backend);
+        backend.Linear(output, input, weight, bias);
     }
 
     /// <summary>Reshapes [B, S, H*D] → [B, H, S, D] via element copy — the 4-D layout <see cref="IBackend.ScaledDotProductAttention"/> expects.</summary>

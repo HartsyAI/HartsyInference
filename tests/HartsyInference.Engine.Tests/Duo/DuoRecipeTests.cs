@@ -3,6 +3,8 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes;
@@ -13,14 +15,16 @@ using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Duo;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Engine.Tests.Duo;
 
 /// <summary>The Duo recipe on the CPU with a synthetic release: construction from the release folder, the output mapping, and the refusals.
 /// The codecs are fakes and nothing here uses released weights.</summary>
-public sealed class DuoRecipeTests : IDisposable
+public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
 {
     private readonly DuoReleaseFixture _release = new();
+    private readonly ITestOutputHelper _output = output;
     private readonly CpuBackend _backend = new();
 
     public void Dispose()
@@ -211,10 +215,181 @@ public sealed class DuoRecipeTests : IDisposable
         Assert.Equal(first.Audio!.Channels[0], second.Audio!.Channels[0]);
     }
 
-    /// <summary>The recipe merges the LoRA at load. A transformer built from the offline repack of the same release, driven by the same
-    /// session, must give the same frames and audio.</summary>
+    /// <summary>The recipe merges the LoRA at load and computes the AdaLN tables from the backbone. A <c>DuoRepack merge --drop-adaln</c> of the
+    /// same release in <c>realization/merged</c> with a <c>DuoRepack tables</c> file must give the same frames and audio, bit for bit, while the
+    /// host owns none of the merged weights. The weight-byte split is printed as the tiny-config memory measurement.</summary>
     [Fact]
-    public async Task TheLoadTimeMergeMatchesTheOfflineRepack()
+    public async Task AMergedRepackWithTablesGivesTheClipOfTheLoadTimeMerge()
+    {
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        VideoGenerationResult expected;
+        (long Owned, long Mapped) loadTime;
+        using (DuoRecipePipeline pipeline = Build())
+        {
+            expected = pipeline.Generate(request, settings, null, default);
+            loadTime = WeightBytes(pipeline);
+        }
+
+        _release.WriteMerged(dropAdaln: true);
+        _release.WriteTables(new DuoRecipe().StageTimes);
+        Directory.Delete(_release.Backbone, recursive: true);
+        Assert.True(DuoAssets.Resolve(_release.Release, null).Merged);
+        using DuoRecipePipeline merged = Build();
+        VideoGenerationResult result = merged.Generate(request, settings, null, default);
+        (long Owned, long Mapped) onDisk = WeightBytes(merged);
+
+        Assert.Equal(expected.Frames.SelectMany(f => f.Rgb).ToArray(), result.Frames.SelectMany(f => f.Rgb).ToArray());
+        Assert.Equal(expected.Audio!.Channels[0], result.Audio!.Channels[0]);
+        Assert.Equal(expected.Audio.Channels[1], result.Audio.Channels[1]);
+        // Both routes hold the same weight set, without any block adaln_proj; the merged route maps the rewritten weights instead of owning them.
+        Assert.Equal(loadTime.Owned + loadTime.Mapped, onDisk.Owned + onDisk.Mapped);
+        Assert.True(onDisk.Owned < loadTime.Owned, $"merged route owns {onDisk.Owned} bytes, load-time merge {loadTime.Owned}");
+        _output.WriteLine($"tiny config, DiT weight bytes: load-time merge owned {loadTime.Owned} + mapped {loadTime.Mapped}; "
+            + $"merged on disk owned {onDisk.Owned} + mapped {onDisk.Mapped}. Block adaln_proj in the backbone: {BlockAdalnBytes()} bytes, held by neither.");
+    }
+
+    /// <summary>A merge that kept its block <c>adaln_proj</c> and no table file: the tables are computed at load from the merged shards, and the
+    /// clip is again that of the load-time merge.</summary>
+    [Fact]
+    public async Task AMergedRepackThatKeptItsAdalnComputesTheTablesAtLoad()
+    {
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        VideoGenerationResult expected;
+        using (DuoRecipePipeline pipeline = Build())
+        {
+            expected = pipeline.Generate(request, settings, null, default);
+        }
+
+        _release.WriteMerged(dropAdaln: false);
+        using DuoRecipePipeline merged = Build();
+
+        Assert.Equal(expected.Frames.SelectMany(f => f.Rgb).ToArray(),
+            merged.Generate(request, settings, null, default).Frames.SelectMany(f => f.Rgb).ToArray());
+    }
+
+    /// <summary>The merged-on-disk loader reads only the manifest, the file sizes and the LoRA's hash: it accepts a merge of this release's own
+    /// LoRA with the settings the load-time merge uses and refuses anything else before a weight is opened.</summary>
+    [Fact]
+    public void AMergedFolderIsReadOnlyAsAMergeOfThisReleasesOwnLora()
+    {
+        _release.WriteMerged(dropAdaln: true);
+        string manifestPath = Path.Combine(_release.Merged, DuoRepackManifest.FileName);
+        string manifest = File.ReadAllText(manifestPath);
+        DuoAssets assets = DuoAssets.Resolve(_release.Release, null);
+        Assert.True(assets.Merged);
+        Assert.Equal((DuoReleaseFixture.Heads, DuoReleaseFixture.HeadDim), assets.MergedGeometry);
+        Assert.Equal(DuoRepackManifest.BackboneIdentity(_release.Backbone), assets.BackboneIdentity);
+        Assert.All(assets.BackboneShards, s => Assert.Equal(_release.Merged, Path.GetDirectoryName(s)));
+        Assert.Null(assets.AdalnTables);
+        // The catalog check accepts a release that holds only the merge.
+        Directory.Delete(_release.Backbone, recursive: true);
+        CatalogEntry entry = ModelCatalog.All.Single(e => e.Id == "duo-v1-causal");
+        Assert.Null(DuoRecipe.BackboneRefusal(new ModelSpec { Requested = entry.Id, Modality = Modality.Video, Catalog = entry, LocalPath = _release.Release }));
+
+        string Refusal() => Assert.Throws<NotSupportedException>(() => DuoAssets.Resolve(_release.Release, null)).Message;
+        void Edited(string from, string to) => File.WriteAllText(manifestPath, manifest.Replace(from, to, StringComparison.Ordinal));
+        string sha = DuoRepackManifest.LoraDataSha256(_release.Dcp);
+        Edited(sha, new string('0', 64));
+        Assert.Contains("Merge this release's own LoRA", Refusal(), StringComparison.Ordinal);
+        Edited(DuoRepackManifest.LoraSha256Source, "other");
+        Assert.Contains("does not record which LoRA", Refusal(), StringComparison.Ordinal);
+        Edited("DuoRepack merge", "DuoRepack tables");
+        Assert.Contains("not 'DuoRepack merge'", Refusal(), StringComparison.Ordinal);
+        Edited("\"models.student.\"", "\"models.generator.\"");
+        Assert.Contains("Merge again without --alpha", Refusal(), StringComparison.Ordinal);
+        Edited("\"alpha\": \"\"", "\"alpha\": \"64\"");
+        Assert.Contains("Merge again without --alpha", Refusal(), StringComparison.Ordinal);
+        Edited("\"HeadInterleaved\"", "\"Blocks\"");
+        Assert.Contains("Merge again without --alpha", Refusal(), StringComparison.Ordinal);
+        Edited($"\"{DuoRepackManifest.HeadsNote}\"", "\"other\"");
+        Assert.Contains($"does not record '{DuoRepackManifest.HeadsNote}'", Refusal(), StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, manifest);
+        string shard = Path.Combine(_release.Merged, "model-00002-of-00002.safetensors");
+        byte[] bytes = File.ReadAllBytes(shard);
+        File.AppendAllText(shard, " ");
+        Assert.Contains("changed after the merge", Refusal(), StringComparison.Ordinal);
+        File.WriteAllBytes(shard, bytes);
+        string index = Path.Combine(_release.Merged, "model.safetensors.index.json");
+        File.Move(index, index + ".gone");
+        Assert.Contains("missing", Refusal(), StringComparison.Ordinal);
+        File.Move(index + ".gone", index);
+        File.Delete(manifestPath);
+        Assert.Contains("DuoRepack merge", Refusal(), StringComparison.Ordinal);
+    }
+
+    /// <summary>The distilled release refuses a merge recorded under the causal family, and the model refuses a merge made with other heads.</summary>
+    [Fact]
+    public void AMergeOfAnotherFamilyOrGeometryIsRefused()
+    {
+        using DuoReleaseFixture distilled = new(distilled: true);
+        distilled.WriteMerged(dropAdaln: false);
+        Assert.NotNull(DuoAssets.Resolve(distilled.Release, null, distilled: true).MergedGeometry);
+        string manifestPath = Path.Combine(distilled.Merged, DuoRepackManifest.FileName);
+        File.WriteAllText(manifestPath, File.ReadAllText(manifestPath).Replace("\"models.generator.\"", "\"models.student.\"", StringComparison.Ordinal));
+        Assert.Throws<NotSupportedException>(() => DuoAssets.Resolve(distilled.Release, null, distilled: true));
+
+        _release.WriteMerged(dropAdaln: false);
+        manifestPath = Path.Combine(_release.Merged, DuoRepackManifest.FileName);
+        File.WriteAllText(manifestPath, File.ReadAllText(manifestPath).Replace(
+            $"\"{DuoRepackManifest.HeadsNote}\": \"{DuoReleaseFixture.Heads}\"", $"\"{DuoRepackManifest.HeadsNote}\": \"4\"", StringComparison.Ordinal));
+        Assert.Contains("reordered qkv as 4 heads", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ATableFileMustHoldTheStageInBf16FromThisBackbone()
+    {
+        _release.WriteMerged(dropAdaln: true);
+        Assert.Contains("DuoRepack tables --stage causal", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+
+        // A table file of the distilled grid lacks most causal times.
+        _release.WriteTables(new DuoRecipe(distilled: true).StageTimes);
+        Assert.Contains("--stage causal", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+        // F32 tables would make this route round differently from the load-time one.
+        _release.WriteTables(new DuoRecipe().StageTimes, DuoAdalnPrecision.F32);
+        Assert.Contains("needs Bf16Reference tables", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+        // Tables of another backbone: the merge recorded this one.
+        string manifestPath = Path.Combine(_release.Merged, DuoRepackManifest.FileName);
+        _release.WriteTables(new DuoRecipe().StageTimes);
+        string identity = DuoRepackManifest.BackboneIdentity(_release.Backbone);
+        File.WriteAllText(manifestPath, File.ReadAllText(manifestPath).Replace(identity, "index:other", StringComparison.Ordinal));
+        Assert.Contains("of backbone", Assert.Throws<NotSupportedException>(() => Build()).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The tables hold the release's own grid, and only the step counts whose F32 grid lies on it bit for bit run: at shift 1 the causal
+    /// stage takes 1, 2, 5, 25 and 50 (10 is not, by rounding), the distilled stage at shift 5 takes 1, 2 and 4. Another count is refused by the
+    /// run check, which a service-bound plan runs before the weights load, naming the counts that fit.</summary>
+    [Fact]
+    public async Task ARunWhoseGridTheTablesDoNotHoldIsRefusedNamingTheStepsThatFit()
+    {
+        Assert.Equal(new[] { 1, 2, 5, 25, 50 }, DuoRunInput.StepsOnStageGrid(DuoSchedule.CausalShift, distilled: false).ToArray());
+        Assert.Equal(new[] { 1, 2, 4 }, DuoRunInput.StepsOnStageGrid(DuoSchedule.DistillShift, distilled: true).ToArray());
+        Assert.NotNull(DuoRunInput.MissingTime(DuoSchedule.Grid(10, DuoSchedule.CausalShift), new DuoRecipe().StageTimes));
+
+        string manifest = Path.Combine(_release.RunFolder, "manifest.json");
+        File.WriteAllText(manifest, File.ReadAllText(manifest).Replace("\"steps\": 2", "\"steps\": 3", StringComparison.Ordinal));
+        VideoRequest request = Request() with { Steps = 3 };
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        ArgumentException error = Assert.Throws<ArgumentException>(() => DuoRunInput.Read(request, settings, Config()));
+        Assert.Contains("the steps that fit are: 1, 2, 5, 25, 50", error.Message, StringComparison.Ordinal);
+
+        // A service-bound plan is refused at construction, before the tables are computed or the LoRA merged.
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = "duo-v1-causal", Modality = Modality.Video, LocalPath = _release.Release };
+        VideoPlan plan = await engine.VideoPlanning.PlanAsync(spec, request);
+        DuoReleaseFixture.WriteLora(_release.Dcp, "models.generator.");
+        File.Delete(Path.Combine(_release.Release, "realization", "complete.json"));
+        error = Assert.Throws<ArgumentException>(() => new DuoRecipe().Build(
+            new RecipeContext { CheckpointPath = _release.Release, Backend = _backend, VideoPlan = plan }, (_, _) => DuoReleaseFixture.Codecs()));
+        Assert.Contains("steps that fit", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The plain <c>adaln_proj</c> linear route, recipe level: a transformer built from the offline repack with its block <c>adaln_proj</c>
+    /// and no tables, driven by its own session, against the recipe (load-time merge, BF16-reference tables). The two differ only by the tables'
+    /// BF16 rounding, so the soundtrack (the fake codec's window means) agrees to a bound and the difference is printed.</summary>
+    [Fact]
+    public async Task TheRecipeStaysCloseToThePlainAdalnLinearRoute()
     {
         using DuoRecipePipeline pipeline = Build();
         VideoRequest request = Request();
@@ -236,13 +411,36 @@ public sealed class DuoRecipeTests : IDisposable
         using DuoStreamCache cache = new(_backend, config.NumLayers, DuoReleaseFixture.Inner, input.CacheRows);
         using Diffusion.Models.Vae.DuoVideoStreamDecoder video = codecs.Video(_backend);
         using DuoAudioStreamDecoder audio = codecs.Audio(_backend);
-        DuoOutput expected = new DuoSession(transformer, _backend, config, input.Sample, DuoRopePolicy.New, cache, video, audio)
-            .Run(input.Run);
+        DuoOutput linear = new DuoSession(transformer, _backend, config, input.Sample, DuoRopePolicy.New, cache, video, audio).Run(input.Run);
 
-        byte[] expectedRgb = expected.Video.SelectMany(b => b.Rgb).ToArray();
-        Assert.Equal(expectedRgb, result.Frames.SelectMany(f => f.Rgb).ToArray());
-        Assert.Equal(DuoRecipePipeline.Soundtrack(expected.Audio).Channels[0], result.Audio!.Channels[0]);
+        float[] expected = DuoRecipePipeline.Soundtrack(linear.Audio).Channels[0], got = result.Audio!.Channels[0];
+        Assert.Equal(expected.Length, got.Length);
+        float diff = expected.Zip(got, (a, b) => MathF.Abs(a - b)).Max();
+        int pixels = linear.Video.SelectMany(b => b.Rgb).Zip(result.Frames.SelectMany(f => f.Rgb), (a, b) => Math.Abs(a - b)).Max();
+        _output.WriteLine($"recipe (BF16-reference tables) vs plain adaln_proj linear: soundtrack max |diff| {diff:E3}, frame max byte diff {pixels}.");
+        Assert.True(diff <= 1e-3f, $"soundtrack max |diff| {diff}");
+        Assert.True(pixels <= 2, $"frame max byte diff {pixels}");
     }
+
+    private static (long Owned, long Mapped) WeightBytes(DuoRecipePipeline pipeline)
+    {
+        long owned = 0, mapped = 0;
+        foreach (Tensor tensor in pipeline.Transformer.EnumerateWeights())
+        {
+            long bytes = tensor.DType.ComputeByteCount(tensor.ElementCount);
+            if (tensor.OwnsMemory)
+            {
+                owned += bytes;
+            }
+            else
+            {
+                mapped += bytes;
+            }
+        }
+        return (owned, mapped);
+    }
+
+    private static long BlockAdalnBytes() => DuoReleaseFixture.Layers * 18L * DuoReleaseFixture.Hidden * 6 * sizeof(ushort);
 
     [Fact]
     public async Task AShortWindowEvictsHistoryAndStillPublishesEveryBlock()
@@ -292,6 +490,90 @@ public sealed class DuoRecipeTests : IDisposable
         Refused(Request((DuoRecipePipeline.WindowFramesKey, 17)), settings);
         // A history past the cached forward's row limit is refused before any work.
         Refused(request, settings with { Width = 2048, Height = 2048 });
+    }
+
+    /// <summary>A portrait named by the run folder, or given as the request's reference image, is fitted and encoded by the video VAE's encoder at
+    /// generation, and gives the clip of the same portrait encoded ahead into the folder's referenceVideo (the expert input). Another portrait
+    /// gives another clip, so the reference reaches the output.</summary>
+    [Fact]
+    public async Task APortraitInTheFolderOrOnTheRequestGivesTheClipOfItsEncodedRows()
+    {
+        MiniMaxH3VideoVaeEncoder encoder = DuoReleaseFixture.ReferenceEncoder();
+        using DuoRecipePipeline pipeline = new DuoRecipe().Build(
+            new RecipeContext { CheckpointPath = _release.Release, Backend = _backend }, (_, _) => DuoReleaseFixture.Codecs(encoder));
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        const int width = 90, height = 70;
+        byte[] portrait = DuoReleaseFixture.Portrait(width, height, seed: 3);
+        byte[] fitted = DuoReferenceImage.Fit(portrait, width, height, DuoReleaseFixture.Size, DuoReleaseFixture.Size);
+        float[] rows = DuoReferenceImage.EncodeRows(_backend, encoder, fitted, DuoReleaseFixture.Size, DuoReleaseFixture.Size, new MiniMaxH3Config());
+        byte[] bytes = new byte[rows.Length * sizeof(float)];
+        Buffer.BlockCopy(rows, 0, bytes, 0, bytes.Length);
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "reference.bin"), bytes);
+        VideoGenerationResult encoded = pipeline.Generate(request, settings, null, default);
+
+        string manifestPath = Path.Combine(_release.RunFolder, "manifest.json");
+        string manifest = File.ReadAllText(manifestPath);
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "portrait.png"), PngEncoder.Encode(portrait, width, height));
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"", "\"referenceImage\": \"portrait.png\"",
+            StringComparison.Ordinal));
+        VideoGenerationResult fromFolder = pipeline.Generate(request, settings, null, default);
+
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\", ", "", StringComparison.Ordinal));
+        VideoRequest withImage = request with { ReferenceImages = [new ImageData { Rgb = portrait, Width = width, Height = height }] };
+        VideoPlan plan = await Plan(withImage);
+        Assert.True(plan.IsValid, string.Join("; ", plan.Issues.Select(i => i.Message)));
+        VideoGenerationResult fromRequest = pipeline.Generate(withImage, plan.EffectiveSettings, null, default);
+
+        VideoRequest other = request with
+        {
+            ReferenceImages = [new ImageData { Rgb = DuoReleaseFixture.Portrait(width, height, seed: 4), Width = width, Height = height }],
+        };
+        VideoGenerationResult fromOther = pipeline.Generate(other, plan.EffectiveSettings, null, default);
+
+        foreach (VideoGenerationResult result in new[] { fromFolder, fromRequest })
+        {
+            Assert.Equal(encoded.Frames.SelectMany(f => f.Rgb), result.Frames.SelectMany(f => f.Rgb));
+            Assert.Equal(encoded.Audio!.Channels[0], result.Audio!.Channels[0]);
+        }
+        Assert.NotEqual(encoded.Audio!.Channels[0], fromOther.Audio!.Channels[0]);
+    }
+
+    /// <summary>The reference comes one way only, a portrait needs an encoder, and the folder's portrait must decode.</summary>
+    [Fact]
+    public async Task AReferenceGivenTwiceOrNotAtAllOrUnencodableIsRefused()
+    {
+        using DuoRecipePipeline pipeline = Build();
+        VideoRequest request = Request();
+        VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
+        ImageData image = new() { Rgb = DuoReleaseFixture.Portrait(64, 64, seed: 5), Width = 64, Height = 64 };
+        string manifestPath = Path.Combine(_release.RunFolder, "manifest.json");
+        string manifest = File.ReadAllText(manifestPath);
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "portrait.png"), PngEncoder.Encode(image.Rgb, 64, 64));
+
+        ArgumentException twice = Assert.Throws<ArgumentException>(
+            () => pipeline.Generate(request with { ReferenceImages = [image] }, settings, null, default));
+        Assert.Contains("one reference", twice.Message, StringComparison.Ordinal);
+        // Both refusals are blocking plan issues, before any weights load.
+        Assert.False((await Plan(request with { ReferenceImages = [image] })).IsValid);
+        Assert.False((await Plan(request with { ReferenceImages = [image, image] })).IsValid);
+
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"",
+            "\"referenceVideo\": \"reference.bin\", \"referenceImage\": \"portrait.png\"", StringComparison.Ordinal));
+        Assert.Contains("both", Assert.Throws<InvalidDataException>(() => pipeline.Generate(request, settings, null, default)).Message,
+            StringComparison.Ordinal);
+
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\", ", "", StringComparison.Ordinal));
+        Assert.Contains("needs a reference", Assert.Throws<ArgumentException>(() => pipeline.Generate(request, settings, null, default)).Message,
+            StringComparison.Ordinal);
+
+        // The fake codecs carry no encoder, as a decode-only VAE file would.
+        File.WriteAllText(manifestPath, manifest.Replace("\"referenceVideo\": \"reference.bin\"", "\"referenceImage\": \"portrait.png\"",
+            StringComparison.Ordinal));
+        Assert.Throws<NotSupportedException>(() => pipeline.Generate(request, settings, null, default));
+        File.WriteAllBytes(Path.Combine(_release.RunFolder, "portrait.png"), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        Assert.Contains("referenceImage", Assert.Throws<InvalidDataException>(() => pipeline.Generate(request, settings, null, default)).Message,
+            StringComparison.Ordinal);
     }
 
     /// <summary>The outside file holds 3 bytes, so a reader that sized it would complain about its rows and not its place.</summary>

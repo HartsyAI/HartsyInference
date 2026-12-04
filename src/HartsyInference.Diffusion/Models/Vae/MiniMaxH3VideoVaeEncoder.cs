@@ -146,9 +146,38 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder
         {
             throw new ArgumentException($"Expected RGB [1, {_config.OutChannels}, T, H, W]; got {rgb.Shape}.", nameof(rgb));
         }
-        int frames = (int)rgb.Shape[2];
+        return EncodeNormalized(backend, NormalizePixels(rgb));
+    }
 
-        Tensor normalized = NormalizePixels(rgb);
+    /// <summary>Encodes one interleaved-RGB24 frame to <c>[1, 24, 1, H/16, W/16]</c> with the pixels taken as <c>byte / 255</c>, as the Duo codec's
+    /// <c>encode_reference</c> reads them, so the ImageNet normalisation sees the same single-precision values (no [-1, 1] round trip). The caller
+    /// owns the result.</summary>
+    public Tensor EncodeUnitRgbFrame(IBackend backend, ReadOnlySpan<byte> rgb24, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        if (width <= 0 || height <= 0 || rgb24.Length != (long)width * height * 3)
+        {
+            throw new ArgumentException($"expected {(long)width * height * 3} bytes for {width}x{height}; got {rgb24.Length}.", nameof(rgb24));
+        }
+        Tensor normalized = new Tensor(new TensorShape([1L, 3, 1, height, width]), DType.F32);
+        float* p = (float*)normalized.DataPointer;
+        long plane = (long)height * width;
+        for (int c = 0; c < 3; c++)
+        {
+            float mean = _config.PixelMean[c], std = _config.PixelStd[c];
+            for (long pix = 0; pix < plane; pix++)
+            {
+                p[c * plane + pix] = (rgb24[(int)(pix * 3 + c)] / 255f - mean) / std;
+            }
+        }
+        return EncodeNormalized(backend, normalized);
+    }
+
+    /// <summary>The stack, posterior mean and latent normalisation over pixels already in the encoder's normalised space; disposes
+    /// <paramref name="normalized"/>.</summary>
+    private Tensor EncodeNormalized(IBackend backend, Tensor normalized)
+    {
+        int frames = (int)normalized.Shape[2];
         Tensor moments;
         try
         {

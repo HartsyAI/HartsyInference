@@ -43,6 +43,24 @@ internal sealed class DuoReleaseFixture : IDisposable
 
     public string Dcp => Path.Combine(Release, "realization", "dcp");
 
+    public string Merged => Path.Combine(Release, "realization", DuoAssets.MergedFolderName);
+
+    public string Tables => Path.Combine(Release, "realization", DuoAssets.AdalnTablesRelativePath);
+
+    /// <summary>Writes <c>realization/merged</c> as <c>DuoRepack merge</c> does: the release's LoRA merged into its backbone, with the manifest
+    /// naming the tool and the LoRA's data hash.</summary>
+    public void WriteMerged(bool dropAdaln)
+    {
+        using DuoLoraSource lora = DuoLoraSource.FromDcp(Dcp);
+        DuoMergeOptions options = new() { Heads = Heads, HeadDim = HeadDim, DropBlockAdalnProj = dropAdaln };
+        IReadOnlyList<string> written = DuoRepacker.MergeBackbone(Backbone, lora, Merged, options);
+        DuoRepackManifest.WriteMerge(Merged, written, Backbone, Dcp, lora, options, new Dictionary<string, string>());
+    }
+
+    /// <summary>Writes <c>realization/adaln_tables</c> as <c>DuoRepack tables</c> does, for <paramref name="times"/>.</summary>
+    public void WriteTables(float[] times, DuoAdalnPrecision precision = DuoAdalnPrecision.Bf16Reference) =>
+        DuoRepacker.WriteAdalnTables(Backbone, times, Tables, precision);
+
     /// <summary>Fake codecs: video pixels follow the window's mean, and audio sample <c>s</c> of channel <c>c</c> of a window is
     /// <c>mean + s·1e-6 + c·0.25</c>, so a soundtrack shows which samples of which block it kept.</summary>
     public static DuoCodecs Codecs() => new(
@@ -50,6 +68,82 @@ internal sealed class DuoReleaseFixture : IDisposable
         backend => new DuoAudioStreamDecoder(backend, Audio, AudioIn, DuoCodecSpec.AudioHop, DuoCodecSpec.Get("duo_5_17").AudioLatents,
             lookaheadSteps: 0, contextSteps: 0),
         static () => []);
+
+    /// <summary><see cref="Codecs()"/> with a video VAE encoder for portraits.</summary>
+    public static DuoCodecs Codecs(MiniMaxH3VideoVaeEncoder encoder) => Codecs() with { ReferenceEncoder = encoder };
+
+    /// <summary>A seeded H3 video VAE encoder of the release's layout at 32 and 64 channels (16x spatial, 4x temporal, a channel change in the last
+    /// stage), for portraits of <see cref="Size"/> pixels.</summary>
+    public static MiniMaxH3VideoVaeEncoder ReferenceEncoder()
+    {
+        int[] channels = [32, 32, 32, 32, 64];
+        Dictionary<string, Tensor> weights = [];
+        int seed = 900;
+        void Conv(string prefix, int outC, int inC, int k)
+        {
+            int fanIn = inC * k * k * k;
+            weights[$"{prefix}.weight"] = Weight([outC, inC, k, k, k], Values(seed++, outC * fanIn, 2f / MathF.Sqrt(fanIn)));
+            weights[$"{prefix}.bias"] = Weight([outC], Values(seed++, outC, 0.1f));
+        }
+        void Norm(string prefix, int c)
+        {
+            weights[$"{prefix}.weight"] = Weight([c], Values(seed++, c, 0.2f).Select(v => v + 1f).ToArray());
+            weights[$"{prefix}.bias"] = Weight([c], Values(seed++, c, 0.1f));
+        }
+        Conv("encoder.conv_in", 32, 3, 3);
+        int previous = 32;
+        for (int stage = 0; stage < channels.Length; stage++)
+        {
+            string p = $"encoder.down.{stage}.block.0";
+            Norm($"{p}.norm1", previous);
+            Conv($"{p}.conv1", channels[stage], previous, 3);
+            Norm($"{p}.norm2", channels[stage]);
+            Conv($"{p}.conv2", channels[stage], channels[stage], 3);
+            if (previous != channels[stage])
+            {
+                Conv($"{p}.nin_shortcut", channels[stage], previous, 1);
+            }
+            if (stage < 4)
+            {
+                Conv($"encoder.down.{stage}.downsample.conv", channels[stage], channels[stage], 3);
+            }
+            previous = channels[stage];
+        }
+        Norm("encoder.norm_out", previous);
+        Conv("encoder.conv_out", 48, previous, 3);
+        Conv("quant_conv", 48, 48, 1);
+        MiniMaxH3VideoVaeEncoder encoder = new(new MiniMaxH3VideoVaeConfig
+        {
+            EncoderChannelMult = [1, 1, 1, 1, 2], EncoderSpaceDown = [2, 2, 2, 2, 1], EncoderTimeDown = [1, 2, 2, 1, 1], EncoderResBlocks = 1,
+        });
+        encoder.LoadWeights(weights);
+        return encoder;
+    }
+
+    /// <summary>An RGB24 portrait of <paramref name="width"/> by <paramref name="height"/>: a gradient with seeded noise.</summary>
+    public static byte[] Portrait(int width, int height, int seed)
+    {
+        Random random = new(seed);
+        byte[] rgb = new byte[width * height * 3];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int i = ((y * width) + x) * 3;
+                rgb[i] = (byte)Math.Clamp((255 * x / width) + random.Next(-20, 21), 0, 255);
+                rgb[i + 1] = (byte)Math.Clamp((255 * y / height) + random.Next(-20, 21), 0, 255);
+                rgb[i + 2] = (byte)random.Next(256);
+            }
+        }
+        return rgb;
+    }
+
+    private static Tensor Weight(long[] shape, float[] values)
+    {
+        Tensor tensor = new(new TensorShape(shape), DType.F32);
+        values.CopyTo(tensor.AsSpan<float>());
+        return tensor;
+    }
 
     public static void WriteLora(string folder, string prefix)
     {

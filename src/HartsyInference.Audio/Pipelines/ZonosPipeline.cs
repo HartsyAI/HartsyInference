@@ -113,9 +113,8 @@ public sealed unsafe class ZonosPipeline : IDisposable
 
         // Full-F32 GEMM: TF32 (the GPU default) accumulates ~1e-3 error per forward which, over the AR loop,
         // flips a sampled argmax and degenerates generation (verified: TF32 → babble/early-EOS, F32 → reference
-        // parity). No-op on CPU/Vulkan. Restored in the finally so other models keep TF32.
-        bool prevHighPrec = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
+        // parity). No-op on CPU/Vulkan. Closed after the loop, and by the using when the loop throws, so other models keep TF32.
+        using ExactGemmScope exact = new(backend);
 
         // GPU-resident the backbone + codebook weights so per-step decode ops don't pay a cache-miss H2D each.
         backend.PreloadWeights(_bb.EnumerateWeights());
@@ -169,7 +168,7 @@ public sealed unsafe class ZonosPipeline : IDisposable
             if (progress != null && (s & 63) == 0) progress(new(s, cap, sw.Elapsed.TotalMilliseconds));
         }
 
-        backend.HighPrecisionGemm = prevHighPrec;
+        exact.Dispose();
         int tReal = Math.Max(0, lastStep - maxDelay);
         sw.Stop();
         if (tReal <= 0) return (new int[0, ch], 0);

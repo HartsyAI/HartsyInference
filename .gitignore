@@ -86,6 +86,7 @@ Desktop.ini
 !/tests/HartsyInference.LLM.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Maxwell/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/LlamaPadding/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Qwen3Vl/*.safetensors
 !/tests/HartsyInference.ModelAssets.Tests/Fixtures/GgmlCodecs/*.safetensors
 !/tests/HartsyInference.ModelAssets.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s4_*.safetensors
@@ -106,6 +107,7 @@ Desktop.ini
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s2_*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/encoder/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/LtxVideo2VaeEncoder/*.safetensors
+!/tests/HartsyInference.Diffusion.Tests/Fixtures/Duo/duo_l3_*.safetensors
 *.gguf
 *.ckpt
 *.pt

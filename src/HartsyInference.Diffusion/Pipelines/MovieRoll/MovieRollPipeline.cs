@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -67,6 +68,8 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         ArgumentNullException.ThrowIfNull(noise);
         if (latentHeight <= 0) throw new ArgumentOutOfRangeException(nameof(latentHeight), "The latent height is positive.");
         if (latentWidth <= 0) throw new ArgumentOutOfRangeException(nameof(latentWidth), "The latent width is positive.");
+        ReleaseBeforeDenoise();
+        LogDeviceMemory("before the denoise plan");
 
         if (_dit.StreamsBlockWeights)
         {
@@ -109,7 +112,15 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             // Unhooks the streamer and evicts its window, then finishes the device work that reads the DiT before its weights are released.
             stream.Dispose();
             Backend.Sync();
-            Backend.FreeWeights(_dit.EnumerateWeights());
+            // Kept, the cached RoPE tables would sit beside the decode and in the next request's plan.
+            try
+            {
+                _dit.ReleaseRopeTables(Backend);
+            }
+            finally
+            {
+                Backend.FreeWeights(_dit.EnumerateWeights());
+            }
         }
     }
 
@@ -267,8 +278,48 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         finally
         {
             Backend.Sync();
-            Backend.FreeWeights(_dit.EnumerateSharedWeights());
+            try
+            {
+                _dit.ReleaseRopeTables(Backend);
+            }
+            finally
+            {
+                Backend.FreeWeights(_dit.EnumerateSharedWeights());
+            }
         }
+    }
+
+    /// <summary>Frees a VAE decoder still resident (the decode releases it, so only after a decode that did not finish its release) and trims the pool, so every
+    /// generation of one instance plans its KV cache type and resident prefix on the same free memory, and so the same output for a seed.</summary>
+    private void ReleaseBeforeDenoise()
+    {
+        if (_vaeResidency.IsResident)
+        {
+            Backend.Sync();
+            _vaeResidency.Release(force: true);
+        }
+        Backend.TrimMemoryPool();
+    }
+
+    /// <summary>Logs the device's memory at <paramref name="when"/>, after a sync so stream-ordered frees have landed: what the driver reports free and the
+    /// allocator pool's, the weights' and the activations' shares. Nothing on a backend that reports no device memory.</summary>
+    private void LogDeviceMemory(string when)
+    {
+        DeviceMemoryUsage usage = Backend.GetDeviceMemoryUsage();
+        if (usage.TotalBytes <= 0) return;
+        Backend.Sync();
+        usage = Backend.GetDeviceMemoryUsage();
+        Logs.Info($"[MovieRollPipeline] Device memory {when}: {DescribeDeviceMemory(usage)}.");
+    }
+
+    /// <summary>One reading as a log fragment; a figure the backend does not report is left out.</summary>
+    internal static string DescribeDeviceMemory(DeviceMemoryUsage usage)
+    {
+        string text = $"free {ByteFormat.Mb(usage.FreeBytes)} of {ByteFormat.Mb(usage.TotalBytes)}";
+        if (usage.PoolReservedBytes >= 0) text += $", pool reserved {ByteFormat.Mb(usage.PoolReservedBytes)} (used {ByteFormat.Mb(usage.PoolUsedBytes)})";
+        if (usage.WeightBytes >= 0) text += $", weights {ByteFormat.Mb(usage.WeightBytes)}";
+        if (usage.ActivationBytes >= 0) text += $", activations {ByteFormat.Mb(usage.ActivationBytes)}";
+        return text;
     }
 
     /// <summary>Returns the device memory the streamed blocks freed to the stream-ordered pool, so the card holds only what is live.</summary>
@@ -291,6 +342,9 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             using Tensor latents = Profiled(Backend, "sampling",
                 () => SampleLatents(options, qwen, byt5, negativeQwen, negativeByt5, latentHeight, latentWidth, noise));
             Logs.Info($"[MovieRollPipeline] Sampling took {Stopwatch.GetElapsedTime(sampleStart).TotalSeconds:F1} s.");
+            // The denoise's freed buffers are still reserved by the pool; the decode's guard assumes them returned.
+            Backend.Sync();
+            Backend.TrimMemoryPool();
             if (EngineKnobs.MovieRollDumpLatents.Value is { Length: > 0 } dumpPath) DumpLatents(dumpPath, latents);
             long decodeStart = Stopwatch.GetTimestamp();
             // The host's available memory at the start of the decode, so a slow decode carries its own explanation: a decode measured at 364 s against 24 s on a PC with 1 to 2 GB free paged.
@@ -299,11 +353,12 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             // The decoder takes the latent already divided by the scaling factor (movieroll_pipeline.py:decode_latents, latents / scaling_factor).
             using Tensor unscaled = new(latents.Shape, DType.F32);
             Backend.Scale(unscaled, latents, 1f / _vae.Config.ScalingFactor);
-            // The VAE's weights are placed for the decode and released after it, as the VRAM profile allows: a profile that keeps models resident keeps them.
+            // The decoder is placed for the decode and released after it even when vram.keepModels is on: re-uploading it is cheaper than holding it.
             _vaeResidency.Preload();
             try
             {
                 int chunk = _vae.ChunkFramesFor((int)unscaled.Shape[3], (int)unscaled.Shape[4], DecodeActivationBytes);
+                LogDeviceMemory("at the start of the decode (decoder weights placed)");
                 Tensor frames = Profiled(Backend, "decode", () => _vae.Decode(Backend, unscaled, chunk));
                 Backend.Sync();
                 Logs.Info($"[MovieRollPipeline] VAE decode took {Stopwatch.GetElapsedTime(decodeStart).TotalSeconds:F1} s.");
@@ -312,7 +367,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             finally
             {
                 Backend.Sync();
-                _vaeResidency.Release();
+                _vaeResidency.Release(force: true);
             }
         }
         finally

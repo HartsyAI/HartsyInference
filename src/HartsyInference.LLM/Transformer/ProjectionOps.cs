@@ -13,21 +13,6 @@ internal static class ProjectionOps
         else backend.Linear(output, input, weight, bias);
     }
 
-    /// <summary><see cref="Project"/> with <see cref="IBackend.HighPrecisionGemm"/> forced on for this call, so F32 operands skip TF32; the previous setting is restored even when the projection throws.</summary>
-    public static void ProjectPrecise(IBackend backend, Tensor output, Tensor input, Tensor weight, Tensor? bias, bool lowVram)
-    {
-        bool previous = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
-        try
-        {
-            Project(backend, output, input, weight, bias, lowVram);
-        }
-        finally
-        {
-            backend.HighPrecisionGemm = previous;
-        }
-    }
-
     /// <summary>F32 view-or-copy: dequantizes quantized tensors, casts 16-bit floats, returns the SAME reference when already F32 (callers check <c>ReferenceEquals</c> before disposing).</summary>
     /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight is plain I8 whose scale — and, under ConvRot, whose basis —
     /// lives on <see cref="Tensor.QuantInfo"/>, so it is not <c>IsQuantized</c> and a cast would read a different
