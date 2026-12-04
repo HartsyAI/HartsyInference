@@ -126,6 +126,12 @@ def main() -> None:
     save_file({k: v.contiguous() for k, v in model.state_dict().items()}, os.path.join(OUT, "model.safetensors"))
     with open(os.path.join(OUT, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg.to_dict(), f, indent=2)
+    # Bounds that keep the fixture's already-aligned sizes, so the engine's processor does not resize them.
+    for name, kind in (("preprocessor_config.json", "image"), ("video_preprocessor_config.json", "video")):
+        with open(os.path.join(OUT, name), "w", encoding="utf-8") as f:
+            json.dump({"size": {"shortest_edge": 64, "longest_edge": 1 << 20}, "patch_size": 4, "temporal_patch_size": 2,
+                       "merge_size": 2, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                       "processor_class": "Qwen3VLProcessor", f"{kind}_processor_type": "tiny"}, f, indent=2)
     print("seq", len(ids), "generated", generated.tolist(), "torch", torch.__version__, "transformers", transformers.__version__,
           file=sys.stderr)
 
