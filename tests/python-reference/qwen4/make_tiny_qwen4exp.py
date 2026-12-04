@@ -117,22 +117,22 @@ ple_meta = {}
 ple_layer_ids = t.get("ple_layer_ids") or []
 if ple_layer_ids:
     # The converter concatenates the PLE shards into one per_layer_token_embd tensor and writes the buffers as metadata.
-    L = ple_layer_ids[0] - 1
-    p = f"{P}layers.{L}.ple."
+    pl = ple_layer_ids[0] - 1
+    p = f"{P}layers.{pl}.ple."
     ek = p + "ple_embedding."
     shards, k = [], 0
     while f"{ek}ngram_embedding.shard_{k}.weight" in hf:
         shards.append(hf[f"{ek}ngram_embedding.shard_{k}.weight"])
         k += 1
     w["per_layer_token_embd.weight"] = np.concatenate(shards, axis=0).astype(np.float32)
-    b = f"blk.{L}."
+    b = f"blk.{pl}."
     w[b + "ple_key.weight"] = hf[p + "key_proj.weight"]
     w[b + "ple_value.weight"] = hf[p + "value_proj.weight"]
     w[b + "ple_conv1d.weight"] = hf[p + "conv1d.weight"].reshape(hf[p + "conv1d.weight"].shape[0], -1)
     for n in ("norm_key", "norm_query", "norm_conv"):
         w[b + "ple_" + n + ".weight"] = hf[p + n + ".weight"] + 1
     ple_meta = {
-        "qwen4exp.ple.layers": [L],
+        "qwen4exp.ple.layers": [pl],
         "qwen4exp.ple.layer_multipliers": [int(x) for x in hf[ek + "layer_multipliers"]],
         "qwen4exp.ple.head_offsets": [int(x) for x in hf[ek + "ngram_heads_offsets"]],
         "qwen4exp.ple.head_vocab_sizes": [int(x) for x in hf[ek + "ngram_heads_vocab_sizes"]],
@@ -166,9 +166,16 @@ meta.add_indexer_head_count(t["indexer_n_heads"])
 meta.add_indexer_key_length(t["indexer_head_dim"])
 meta.add_indexer_top_k(t["indexer_budget"])
 meta.add_ple_eos_token_id(t["eos_token_id"])
+meta.add_key_value("qwen4exp.ple.conv_kernel", t["ple_conv_kernel_size"], gguf.GGUFValueType.UINT32)
+meta.add_key_value("qwen4exp.ple.ngram_size", t["ngram_size"], gguf.GGUFValueType.UINT32)
+meta.add_key_value("qwen4exp.ple.heads_per_ngram", t["heads_per_ngram"], gguf.GGUFValueType.UINT32)
+meta.add_key_value("qwen4exp.embedding_length_per_layer_input", t["ple_embed_dim"], gguf.GGUFValueType.UINT32)
 for key, value in ple_meta.items():
     # Typed as INT64 explicitly: the multipliers exceed the int32 range that add_array infers.
-    meta.add_key_value(key, value, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT64)
+    if key == "qwen4exp.ple.layers":
+        meta.add_array(key, value)   # layer indices fit int32
+    else:
+        meta.add_key_value(key, value, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.INT64)
 for name, arr in w.items():
     meta.add_tensor(name, np.ascontiguousarray(arr.astype(np.float32)))
 meta.write_header_to_file()
