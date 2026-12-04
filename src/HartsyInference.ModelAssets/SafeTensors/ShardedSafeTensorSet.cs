@@ -140,45 +140,52 @@ public sealed class ShardedSafeTensorSet : IDisposable
         return tensor;
     }
 
-    /// <summary>Bytes per positional read of <see cref="ReadAhead"/>. A spinning disk streams at full speed with reads this large and
+    /// <summary>Bytes per positional read of <see cref="ReadCopy"/>. A spinning disk streams at full speed with reads this large and
     /// serves small scattered reads at a few MB/s.</summary>
-    public const int ReadAheadChunkBytes = 16 << 20;
+    public const int ReadChunkBytes = 16 << 20;
 
-    /// <summary>Called with (shard, file offset, bytes) for every read <see cref="ReadAhead"/> issues; a test seam.</summary>
+    /// <summary>Called with (shard, file offset, bytes) for every read <see cref="ReadCopy"/> issues; a test seam.</summary>
     internal Action<SafeTensorShard, long, int>? ReadObserver { get; set; }
 
-    /// <summary>Reads <paramref name="length"/> bytes of tensor <paramref name="name"/>, from byte <paramref name="offset"/> of its data,
-    /// through positional reads of <see cref="ReadAheadChunkBytes"/> in ascending order, and discards them, so a later access through the
-    /// mapping finds them in the page cache.</summary>
+    /// <summary>Copies <paramref name="shape"/>'s worth of tensor <paramref name="name"/>, from byte <paramref name="offset"/> of its data,
+    /// into a new owned tensor through positional reads of <see cref="ReadChunkBytes"/> in ascending order; nothing is touched through the
+    /// mapping. A view of part of a tensor (an expert's rows of a stacked tensor) passes its start and shape.</summary>
     /// <remarks>A mapped shard is advised <c>MADV_RANDOM</c> (<see cref="ShardSetOptions.AdviseRandom"/>), so on Linux each page fault
-    /// reads one page: touching a whole tensor through the mapping costs one disk request per page. Call this before such a touch.
-    /// The reads go through the mapping's own file handle; a pread-only shard is never mapped and is skipped.</remarks>
-    public void ReadAhead(string name, long offset, long length)
+    /// reads one page and touching a whole tensor through the mapping costs one disk request per page; on spinning disks that runs at a few
+    /// MB/s. A mapped shard is read through the mapping's own file handle (opened without a random-access hint); a pread-only shard through
+    /// its pread source.</remarks>
+    public unsafe Tensor ReadCopy(string name, long offset, TensorShape shape)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!Inventory.TryGetValue(name, out TensorLocation? location))
             throw new KeyNotFoundException($"Tensor '{name}' is not in the shard set from {Source}.");
-        if (offset < 0 || length < 0 || offset > location.ByteLength - length)
-            throw new ArgumentOutOfRangeException(nameof(length), $"Bytes [{offset}, {offset + length}) are outside '{name}' ({location.ByteLength} bytes).");
+        SafeTensorDTypes.ThrowIfNotMaterialisable(location.DType, name, location.Shard.Path);
+        long length = location.DType.ComputeByteCount(shape.ElementCount);
+        if (offset < 0 || offset > location.ByteLength - length)
+            throw new ArgumentOutOfRangeException(nameof(shape), $"Bytes [{offset}, {offset + length}) are outside '{name}' ({location.ByteLength} bytes).");
         SafeTensorShard shard = location.Shard;
-        // A pread-only shard is never mapped, so nothing would read these bytes through a mapping.
-        if (shard.PreadOnly || length == 0) return;
-        MmapHandle mapping = shard.Map(_options.AdviseRandom);
-        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(ReadAheadChunkBytes, length));
+        IWeightByteSource? pread = shard.PreadOnly ? shard.Source() : null;
+        MmapHandle? mapping = pread is null ? shard.Map(_options.AdviseRandom) : null;
+        Tensor tensor = new(shape, location.DType);
         try
         {
+            byte* destination = (byte*)tensor.DataPointer;
             for (long done = 0; done < length;)
             {
-                int chunk = (int)Math.Min(Math.Min(length - done, ReadAheadChunkBytes), buffer.Length);
+                int chunk = (int)Math.Min(length - done, ReadChunkBytes);
                 long at = location.FileOffset + offset + done;
                 ReadObserver?.Invoke(shard, at, chunk);
-                mapping.ReadAt(at, buffer.AsSpan(0, chunk));
+                Span<byte> span = new(destination + done, chunk);
+                if (pread is not null) pread.ReadAt(at, span);
+                else mapping!.ReadAt(at, span);
                 done += chunk;
             }
+            return tensor;
         }
-        finally
+        catch
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            tensor.Dispose();
+            throw;
         }
     }
 

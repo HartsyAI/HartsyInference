@@ -244,7 +244,7 @@ public static class GgufQuantCache
                 }
                 foreach (GgufCacheEntry entry in entries)
                 {
-                    writer.AddTensor(entry.Name, entry.Shape, entry.DType, entry.Produce, entry.ReadSource, entry.ProduceOrder);
+                    writer.AddTensor(entry.Name, entry.Shape, entry.DType, entry.Produce, entry.ReadSource);
                 }
                 writer.Flush();
             }

@@ -34,7 +34,6 @@ public sealed class GgufWriter : IDisposable
         public Tensor? Tensor { get; init; }
         public Func<Tensor>? Produce { get; init; }
         public Action? ReadSource { get; init; }
-        public long ProduceOrder { get; init; }
         public required TensorShape Shape { get; init; }
         public required DType DType { get; init; }
         public required uint GgufTypeId { get; init; }
@@ -66,21 +65,22 @@ public sealed class GgufWriter : IDisposable
     /// model larger than host memory holds one converted tensor at a time. <paramref name="produce"/> must return a tensor of
     /// exactly <paramref name="shape"/> and <paramref name="dtype"/> that the writer owns — an owned buffer or a fresh view
     /// (<see cref="Tensor.Reshape"/>) over borrowed memory, never a shared instance — and the writer disposes it once written.</summary>
-    public void AddTensor(string name, TensorShape shape, DType dtype, Func<Tensor> produce) => AddTensor(name, shape, dtype, produce, null, 0);
+    public void AddTensor(string name, TensorShape shape, DType dtype, Func<Tensor> produce) => AddTensor(name, shape, dtype, produce, null);
 
-    /// <summary>Registers a lazily produced tensor (see <see cref="AddTensor(string, TensorShape, DType, Func{Tensor})"/>) that
-    /// <see cref="Flush"/> produces in ascending <paramref name="produceOrder"/> (ties in registration order) rather than in registration
-    /// order; the file still lays tensors out in registration order, each written at its own offset. <paramref name="readSource"/>, when
-    /// given, runs just before the tensor's production, one tensor at a time in production order (never two at once), so whatever it
-    /// reads is read front to back and never more than <see cref="ProduceAhead"/> tensors ahead of the write.</summary>
-    public void AddTensor(string name, TensorShape shape, DType dtype, Func<Tensor> produce, Action? readSource, long produceOrder)
+    /// <summary>Registers a lazily produced tensor (see <see cref="AddTensor(string, TensorShape, DType, Func{Tensor})"/>) whose source
+    /// <paramref name="readSource"/> reads before <paramref name="produce"/> runs. The reads of all tensors run one at a time (never two at
+    /// once) in registration order, at most <see cref="ProduceAhead"/> tensors ahead of the write, while earlier tensors convert: register
+    /// tensors in the order their sources sit on disk and the source is read front to back.</summary>
+    public void AddTensor(string name, TensorShape shape, DType dtype, Func<Tensor> produce, Action? readSource)
     {
         ArgumentNullException.ThrowIfNull(produce);
-        Register(name, shape, dtype, null, produce, readSource, produceOrder);
+        Register(name, shape, dtype, null, produce, readSource);
     }
 
-    private void Register(string name, TensorShape shape, DType dtype, Tensor? tensor, Func<Tensor>? produce, Action? readSource = null,
-        long produceOrder = 0)
+    /// <summary>Called with the file position before each tensor's data is written; a test seam.</summary>
+    internal Action<long>? WriteObserver { get; set; }
+
+    private void Register(string name, TensorShape shape, DType dtype, Tensor? tensor, Func<Tensor>? produce, Action? readSource = null)
     {
         ThrowIfDisposed();
         if (string.IsNullOrEmpty(name)) throw new ArgumentException("Tensor name cannot be empty.", nameof(name));
@@ -95,7 +95,6 @@ public sealed class GgufWriter : IDisposable
             Tensor = tensor,
             Produce = produce,
             ReadSource = readSource,
-            ProduceOrder = produceOrder,
             Shape = shape,
             DType = dtype,
             GgufTypeId = MapDTypeToGgufId(dtype),
@@ -148,12 +147,9 @@ public sealed class GgufWriter : IDisposable
         for (long i = 0; i < padding; i++) w.Write((byte)0);
 
         long dataStart = fs.Position;
-        // Tensors are produced in ProduceOrder (a stable sort, so registration order by default), up to ProduceAhead at a time on the
-        // pool, and each is written at its own offset: the layout is the registration order whatever the production order, and a gap
-        // the writes skip reads back as zeros, as the alignment padding it stands for.
-        int[] order = [.. Enumerable.Range(0, _tensors.Count).OrderBy(i => _tensors[i].ProduceOrder)];
+        // Lazy tensors are produced up to ProduceAhead at a time on the pool and written strictly in registration order, front to back.
         Dictionary<int, Task<Tensor>> pending = [];
-        // Source reads form one chain, so they run one at a time in production order while earlier tensors convert and write.
+        // Source reads form one chain, so they run one at a time in registration order while earlier tensors convert and write.
         Task reads = Task.CompletedTask;
         void Start(int j)
         {
@@ -180,24 +176,20 @@ public sealed class GgufWriter : IDisposable
         int started = 0;
         try
         {
-            for (int k = 0; k < order.Length; k++)
+            for (int i = 0; i < _tensors.Count; i++)
             {
-                while (started < order.Length && started < k + _produceAhead) Start(order[started++]);
-                TensorEntry t = _tensors[order[k]];
-                fs.Position = dataStart + t.RelativeOffset;
+                while (started < _tensors.Count && started < i + _produceAhead) Start(started++);
+                TensorEntry t = _tensors[i];
+                long padToHere = dataStart + t.RelativeOffset - fs.Position;
+                for (long p = 0; p < padToHere; p++) w.Write((byte)0);
+                WriteObserver?.Invoke(fs.Position);
                 if (t.Tensor is not null)
                 {
                     WriteTensorData(w, t.Tensor);
                     continue;
                 }
-                using Tensor produced = pending.Remove(order[k], out Task<Tensor>? task) ? task.GetAwaiter().GetResult() : t.Produce!();
+                using Tensor produced = pending.Remove(i, out Task<Tensor>? task) ? task.GetAwaiter().GetResult() : t.Produce!();
                 WriteProduced(w, t, produced);
-            }
-            if (_tensors.Count > 0)
-            {
-                // A trailing empty tensor writes nothing; the file still ends where the layout does.
-                TensorEntry last = _tensors[^1];
-                fs.SetLength(Math.Max(fs.Length, dataStart + last.RelativeOffset + last.DType.ComputeByteCount(last.Shape.ElementCount)));
             }
         }
         finally
