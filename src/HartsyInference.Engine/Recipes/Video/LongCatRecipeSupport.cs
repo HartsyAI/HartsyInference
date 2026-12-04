@@ -499,6 +499,9 @@ internal static class LongCatRecipeSupport
             }
             loaders.Insert(firstLoraFile, merged);
         }
+        // Read by the blocks when they build their attention in LoadWeights.
+        dit.AllowF16Attention = AttentionF16For(context.TransformerBackends.All(static b => b is HartsyInference.Cuda.CudaBackend));
+        Logs.Info($"[LongCatRecipeSupport] numerics.longcatAttentionF16: block self-attention {(dit.AllowF16Attention ? "may narrow to F16 (CUDA)" : "stays F32")}.");
         dit.LoadWeights(weights, checkpoint.IsInt8);
 
         (IWanVaeDecoder decoder, IWanVaeEncoder encoder) = sides is null
@@ -519,6 +522,10 @@ internal static class LongCatRecipeSupport
         return new LongCatParts(dit, checkpoint.Config.InChannels, checkpoint.Config.CaptionChannels, hasAudio, decoder, encoder, umt5, tokenizer, dmdGate,
             opsdGate, cfgStepGate, refinementGate);
     }
+
+    /// <summary>Whether the DiT's block self-attention may narrow to F16: <c>numerics.longcatAttentionF16</c> (on by default) on CUDA only. CPU and Vulkan keep
+    /// the F32 attention whatever the knob says.</summary>
+    internal static bool AttentionF16For(bool cuda) => cuda && EngineKnobs.LongcatAttentionF16.Value;
 
     /// <summary>Under <c>numerics.longcatInt8WeightOnly</c>, marks every packed <c>int8_tensorwise</c> linear for a full-precision GEMM
     /// (<see cref="QuantWeightInfo.FullPrecisionMatMul"/>), which the CUDA backend reads: the weight is dequantized and the activations stay as they

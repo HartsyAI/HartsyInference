@@ -88,6 +88,13 @@ public static partial class EngineKnobs
         Bool("numerics.longcatDitBf16", true, KnobScope.Runtime, KnobDomain.Numerics,
             "Converts a dense F32 LongCat DiT to BF16 at load, as the reference loads it (54.3 GB F32 is more than the host cap); off keeps F32.");
 
+    /// <summary>Lets the LongCat DiT's block self-attention narrow to F16 on load (CUDA's fused cuDNN SDPA row, <c>cudnn.f32.sat</c>, instead of the F32 tiled or
+    /// materialized rows). On by default on CUDA; CPU and Vulkan are not changed, and the text and audio cross-attention stay F32. <c>false</c> keeps the exact F32
+    /// self-attention (a strict parity run sets it). The reference runs this attention in BF16 (flash attention).</summary>
+    public static readonly Knob<bool> LongcatAttentionF16 =
+        Bool("numerics.longcatAttentionF16", true, KnobScope.Construction, KnobDomain.Numerics,
+            "Narrows the LongCat DiT block self-attention to F16 on CUDA (fused cuDNN SDPA, much faster at long clips); false keeps the exact F32 self-attention.");
+
     /// <summary>The precision of Depth Pro 2's attention (the backbone and the focal trunk): <c>f16</c> (default) lets the CUDA backend store Q, K, P and V in 16 bits and use
     /// cuDNN's fused attention; <c>f32</c> keeps the dense F32 attention, exact; <c>bf16</c> is the same with BF16 (about 5 times the error of F16, not recommended). Read when a model loads.</summary>
     public static readonly Knob<string?> DepthPro2Attention =
