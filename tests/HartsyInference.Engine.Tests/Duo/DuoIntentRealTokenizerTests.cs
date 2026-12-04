@@ -33,6 +33,17 @@ public sealed class DuoIntentRealTokenizerTests
     }
 
     [AdapterFact]
+    public void DecomposedText_EncodesAsComposed_AndHasNoOffsets()
+    {
+        foreach (JsonElement item in Golden.Value.GetProperty("decomposed").EnumerateArray())
+        {
+            string text = item.GetProperty("text").GetString()!;
+            Assert.Equal(Ints(item.GetProperty("input_ids")), Tokens.Value.Encode(text));
+            Assert.Throws<NotSupportedException>(() => Tokens.Value.EncodeWithOffsets(text));
+        }
+    }
+
+    [AdapterFact]
     public void ReleasedAdapter_BecomesTheTextOverlay()
     {
         string folder = Environment.GetEnvironmentVariable(AdapterVariable)!;

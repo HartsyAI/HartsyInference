@@ -1375,5 +1375,31 @@
    }
   }
  ],
+ "decomposed": [
+  {
+   "text": "Café crème <wait>",
+   "input_ids": [
+    34,
+    2577,
+    963,
+    1560,
+    24267,
+    220,
+    151676
+   ]
+  },
+  {
+   "text": "Häuser und 가 <speak>",
+   "input_ids": [
+    39,
+    2305,
+    872,
+    2030,
+    35509,
+    220,
+    151680
+   ]
+  }
+ ],
  "source": "inclusionAI/Duo@068e357ede2bdea233b408645301e522f560da73 duo/models/intent/streaming.py StreamingIntent; tokenizer Duo-1.0-causal-base/intent_adapter@345945e90f7a4645b0b8234f38d786ff7a7ca8f6"
 }

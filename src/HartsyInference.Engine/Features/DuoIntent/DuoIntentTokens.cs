@@ -35,8 +35,12 @@ public sealed class DuoIntentTokens
 
     /// <summary>Encodes text and returns each token's character span <c>[Start, End)</c> in <paramref name="text"/>.</summary>
     /// <exception cref="InvalidDataException">The tokens' bytes do not spell the text (a normalising tokenizer).</exception>
+    /// <exception cref="NotSupportedException">The text is not in Unicode NFC: the tokenizer composes it first, and mapping offsets back
+    /// through that is not implemented.</exception>
     public (int[] Ids, (int Start, int End)[] Offsets) EncodeWithOffsets(string text)
     {
+        if (!text.IsNormalized(NormalizationForm.FormC))
+            throw new NotSupportedException("Intent text with decomposed characters (not Unicode NFC) has no token offsets here; compose it first.");
         int[] ids = Encode(text);
         byte[] utf8 = Encoding.UTF8.GetBytes(text);
         int[] charOfByte = new int[utf8.Length];

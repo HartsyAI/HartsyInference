@@ -73,12 +73,12 @@ public sealed class DuoIntentAdapterFile : IDisposable
         string configPath = Path.Combine(folder, ConfigFileName);
         (int rank, int alpha, int[] ids, HashSet<string> targets) = ReadConfig(configPath);
         Dictionary<string, (Tensor A, Tensor B)> projections = new(StringComparer.Ordinal);
+        Dictionary<string, Tensor> halves = new(StringComparer.Ordinal);
         Tensor? rows = null;
         using SafeTensorsLoader loader = new();
         try
         {
             loader.Load(Path.Combine(folder, WeightsFileName));
-            Dictionary<string, Tensor> halves = new(StringComparer.Ordinal);
             foreach (string key in loader.Descriptors.Keys.Order(StringComparer.Ordinal))
             {
                 if (key == TokenRowsKey)
@@ -125,6 +125,7 @@ public sealed class DuoIntentAdapterFile : IDisposable
         catch
         {
             rows?.Dispose();
+            foreach (Tensor half in halves.Values) half.Dispose();
             foreach ((Tensor a, Tensor b) in projections.Values)
             {
                 a.Dispose();

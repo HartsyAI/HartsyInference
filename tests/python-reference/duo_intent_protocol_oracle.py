@@ -336,6 +336,9 @@ def real_goldens(modules, adapter, common):
         ids = tokenizer.apply_chat_template(messages[:upto], tokenize=True, add_generation_prompt=True, return_dict=False)
         out["turns"].append(dict(messages=messages[:upto], input_ids=ids, decoded=tokenizer.decode(ids, skip_special_tokens=False,
                                                                                                clean_up_tokenization_spaces=False)))
+    # The tokenizer's NFC normalizer: decomposed text must give the composed text's ids.
+    out["decomposed"] = [dict(text=t, input_ids=tokenizer(t, add_special_tokens=False)["input_ids"])
+                         for t in ("Café crème <wait>", "Häuser und 가 <speak>")]
     from duo.preprocessing.pipeline import speech_crop
     for transcript, duration in (
             (dict(text="Hello, how are you doing today? I'm fine.", aligned_items=[

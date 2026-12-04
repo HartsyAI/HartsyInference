@@ -88,8 +88,14 @@ public static class HfTokenizerJson
             && im.ValueKind == JsonValueKind.True;
 
         return new GgufTokenizer(tokens, merges, tokenType, bosId, eosId, extraStopIds,
-            ignoreMerges: ignoreMerges, preTokenizer: pipeline);
+            ignoreMerges: ignoreMerges, preTokenizer: pipeline, normalizeNfc: ReadNormalizer(root));
     }
+
+    /// <summary>True when the <c>normalizer</c> is NFC (Qwen's files), which composes decomposed text before the split as Hugging Face
+    /// does. Other normalizers stay unapplied, as before.</summary>
+    private static bool ReadNormalizer(JsonElement root) =>
+        root.TryGetProperty("normalizer", out JsonElement normalizer) && normalizer.ValueKind == JsonValueKind.Object
+        && normalizer.TryGetProperty("type", out JsonElement type) && type.GetString() == "NFC";
 
     /// <summary>The special-token ids the <c>post_processor</c> wraps a single sequence in, which Hugging Face adds when it encodes with
     /// <c>add_special_tokens=True</c> (the default, and what a serving <c>/v1/completions</c> endpoint does with a raw prompt). A missing or null

@@ -120,6 +120,7 @@ public sealed unsafe class DuoIntentStreamModelTests(ITestOutputHelper output) :
     private void Report(string what, float[] expected, float[] actual)
     {
         Assert.Equal(expected.Length, actual.Length);
+        Assert.Contains(actual, v => v != 0f);
         double num = 0, den = 0;
         for (int i = 0; i < expected.Length; i++)
         {
