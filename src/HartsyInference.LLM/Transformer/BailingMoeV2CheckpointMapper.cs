@@ -105,7 +105,7 @@ public static class BailingMoeV2CheckpointMapper
         CheckpointConvertUtils.RequireFoldedCompanions(weights, "BailingMoeV2");
         foreach (string key in weights.Keys)
         {
-            if (key.EndsWith(".input_scale", StringComparison.Ordinal) || key.EndsWith(".weight_s_rel", StringComparison.Ordinal)
+            if (key.EndsWith(".input_scale", StringComparison.Ordinal) || key.EndsWith(".weight_correction", StringComparison.Ordinal) || key.EndsWith(".weight_s_rel", StringComparison.Ordinal)
                 || key.EndsWith(".weight_s_channel", StringComparison.Ordinal) || key.EndsWith(".weight_codebook", StringComparison.Ordinal))
                 throw new NotSupportedException($"BailingMoeV2 checkpoint: '{key}' is a quantisation companion the mapper does not fold; refusing it.");
         }
