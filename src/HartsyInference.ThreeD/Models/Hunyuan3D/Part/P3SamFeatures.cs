@@ -52,17 +52,8 @@ public sealed class P3SamFeatures : IDisposable
 
     internal Detail ExtractDetailed(double[] points, float[] normals, int count, P3SamVoxelPick pick, Random? random = null, bool keepStages = true)
     {
-        bool previous = _backend.HighPrecisionGemm;
-        if (ExactGemm)
-            _backend.HighPrecisionGemm = true;
-        try
-        {
-            return ExtractCore(points, normals, count, pick, random, keepStages);
-        }
-        finally
-        {
-            _backend.HighPrecisionGemm = previous;
-        }
+        using ExactGemmScope exact = new(_backend, ExactGemm);
+        return ExtractCore(points, normals, count, pick, random, keepStages);
     }
 
     private Detail ExtractCore(double[] points, float[] normals, int count, P3SamVoxelPick pick, Random? random, bool keepStages)

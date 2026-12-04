@@ -389,31 +389,31 @@ public sealed class CosyVoicePipeline : IDisposable
         if (_disposed != 0) throw new ObjectDisposedException(nameof(CosyVoicePipeline));
     }
 
-    /// <summary>Forces full-F32 GEMM on <paramref name="backend"/> and on every distinct layer-split stage backend,
-    /// restoring each one's previous setting on dispose so the caller's backend state is left untouched.</summary>
+    /// <summary>Forces full-F32 GEMM on <paramref name="backend"/> and on every layer-split stage backend, one
+    /// <see cref="ExactGemmScope"/> each, so the caller's backend state is restored on dispose. A backend that appears
+    /// twice just holds two counted scopes.</summary>
     private readonly struct HighPrecisionGemmScope : IDisposable
     {
-        private readonly List<(IBackend Backend, bool Prev)> _saved;
+        private readonly List<ExactGemmScope> _scopes;
 
         public HighPrecisionGemmScope(IBackend backend, LlmPlacement? placement)
         {
-            _saved = new(4) { (backend, backend.HighPrecisionGemm) };
-            backend.HighPrecisionGemm = true;
+            _scopes = new(4) { new ExactGemmScope(backend) };
             if (placement is not { IsSingle: false }) return;
-            foreach (LlmStage stage in placement.Stages)
+            try
             {
-                IBackend sb = stage.Backend;
-                bool seen = false;
-                for (int i = 0; i < _saved.Count && !seen; i++) seen = ReferenceEquals(_saved[i].Backend, sb);
-                if (seen) continue;
-                _saved.Add((sb, sb.HighPrecisionGemm));
-                sb.HighPrecisionGemm = true;
+                foreach (LlmStage stage in placement.Stages) _scopes.Add(new ExactGemmScope(stage.Backend));
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
         }
 
         public void Dispose()
         {
-            for (int i = _saved.Count - 1; i >= 0; i--) _saved[i].Backend.HighPrecisionGemm = _saved[i].Prev;
+            for (int i = _scopes.Count - 1; i >= 0; i--) _scopes[i].Dispose();
         }
     }
 }
