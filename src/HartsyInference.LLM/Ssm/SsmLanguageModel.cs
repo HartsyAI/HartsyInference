@@ -36,6 +36,8 @@ public sealed class SsmLanguageModel : IDisposable
             "rwkv7" => Rwkv7Model.Load(path),
             "rwkv6" or "rwkv" => RwkvModel.Load(path),
             "qwen35" or "qwen35moe" or "sensenova_loop" => Qwen35Model.Load(path, dequantizeToF32: dequantizeToF32),
+            // The Qwen4 trunk (gated residual, PLE, indexer, sigmoid output gate) is not built yet; refused by name, never run as qwen35.
+            "qwen4exp" => throw new NotSupportedException("The qwen4exp (Qwen4-35B-A3B) GGUF trunk is not built yet."),
             _ => throw new NotSupportedException($"'{architecture}' is not a supported SSM architecture."),
         };
         try
