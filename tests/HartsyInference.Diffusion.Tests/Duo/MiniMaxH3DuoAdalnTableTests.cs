@@ -54,14 +54,19 @@ public sealed class MiniMaxH3DuoAdalnTableTests(ITestOutputHelper output)
 
     /// <summary>The BF16-reference tables from <see cref="DuoAdalnTables.Build"/> and from the file <see cref="DuoRepacker.WriteAdalnTables"/> writes
     /// equal an independent BF16 rounding (round-to-nearest-even of the SiLU input row and of each output) bit for bit, and the two forwards that read
-    /// them are bit-identical. The distance to the F32 linear is the rounding upstream applies, reported here.</summary>
-    [Fact]
-    public void ABf16ReferenceTableIsExactFromMemoryAndFromItsFile()
+    /// them are bit-identical, with F32 weights and with BF16 weights plus a bias (the released form). The distance to the F32 linear is the rounding
+    /// the BF16-reference mode applies (read from upstream code, not compared against an upstream dump), reported here.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABf16ReferenceTableIsExactFromMemoryAndFromItsFile(bool bf16WithBias)
     {
         string folder = Path.Combine(Path.GetTempPath(), $"duo-adaln-{Guid.NewGuid():N}");
         try
         {
+            Action<Dictionary<string, Tensor>>? edit = bf16WithBias ? Bf16WithBias : null;
             Dictionary<string, Tensor> weights = Weights(Layers);
+            edit?.Invoke(weights);
             Dictionary<string, Tensor> built;
             Dictionary<string, float[]> reference;
             try
@@ -83,19 +88,19 @@ public sealed class MiniMaxH3DuoAdalnTableTests(ITestOutputHelper output)
                 Assert.Equal(Bits(values), Bits(source.Weights[key].AsReadOnlySpan<float>().ToArray()));
             }
 
-            using MiniMaxH3Transformer fromMemory = Transformer(Layers, blockAdaln: false);
+            using MiniMaxH3Transformer fromMemory = Transformer(Layers, blockAdaln: false, edit);
             fromMemory.UseDuoAdalnTables(built);
-            using MiniMaxH3Transformer fromFile = Transformer(Layers, blockAdaln: false);
+            using MiniMaxH3Transformer fromFile = Transformer(Layers, blockAdaln: false, edit);
             fromFile.UseDuoAdalnTables(new Dictionary<string, Tensor>(source.Weights));
             (float[] memoryVideo, float[] memoryAudio) = Forward(fromMemory);
             (float[] fileVideo, float[] fileAudio) = Forward(fromFile);
             Assert.Equal(Bits(memoryVideo), Bits(fileVideo));
             Assert.Equal(Bits(memoryAudio), Bits(fileAudio));
 
-            using MiniMaxH3Transformer linear = Transformer(Layers);
+            using MiniMaxH3Transformer linear = Transformer(Layers, edit: edit);
             (float[] linearVideo, _) = Forward(linear);
-            output.WriteLine($"BF16-reference table vs F32 adaln_proj linear: max |diff| {MaxAbs(linearVideo, memoryVideo):E3}, "
-                + $"max |output| {MaxAbs(linearVideo):E3} (the rounding upstream applies; not a tolerance).");
+            output.WriteLine($"BF16 weights with bias: {bf16WithBias}. BF16-reference table vs F32 adaln_proj linear: max |diff| {MaxAbs(linearVideo, memoryVideo):E3}, "
+                + $"max |output| {MaxAbs(linearVideo):E3} (the BF16-reference rounding; not a tolerance).");
         }
         finally
         {
@@ -232,7 +237,8 @@ public sealed class MiniMaxH3DuoAdalnTableTests(ITestOutputHelper output)
         Dictionary<string, float[]> tables = [];
         for (int block = 0; block < Layers; block++)
         {
-            float[] w = weights[$"blocks.{block}.adaln_proj.linear.weight"].AsReadOnlySpan<float>().ToArray();
+            float[] w = AsF32(weights[$"blocks.{block}.adaln_proj.linear.weight"]);
+            float[]? bias = weights.TryGetValue($"blocks.{block}.adaln_proj.linear.bias", out Tensor? b) ? AsF32(b) : null;
             int outDim = w.Length / TimeEmbedDim;
             float[] table = new float[TableTimes.Length * outDim];
             for (int t = 0; t < TableTimes.Length; t++)
@@ -245,7 +251,7 @@ public sealed class MiniMaxH3DuoAdalnTableTests(ITestOutputHelper output)
                 }
                 for (int n = 0; n < outDim; n++)
                 {
-                    double sum = 0;
+                    double sum = bias?[n] ?? 0;
                     for (int k = 0; k < TimeEmbedDim; k++) sum += (double)silu[k] * w[n * TimeEmbedDim + k];
                     // Output n of time t sits at row t * 3 + n / (6 * hidden), column n % (6 * hidden): the same row-major place.
                     table[t * outDim + n] = RoundBf16((float)sum);
@@ -270,13 +276,30 @@ public sealed class MiniMaxH3DuoAdalnTableTests(ITestOutputHelper output)
         List<SafeTensorsStreamWriter.Entry> entries = [];
         foreach ((string key, Tensor tensor) in weights.Where(w => w.Key.StartsWith("time_embedder.", StringComparison.Ordinal) || w.Key.Contains(".adaln_proj.", StringComparison.Ordinal)))
         {
-            float[] values = tensor.AsReadOnlySpan<float>().ToArray();
-            long[] dims = new long[tensor.Shape.Rank];
-            tensor.Shape.CopyDimsTo(dims);
-            entries.Add(new SafeTensorsStreamWriter.Entry(key, DType.F32, tensor.Shape, () => (MakeTensor(new TensorShape(dims), values), true)));
+            entries.Add(new SafeTensorsStreamWriter.Entry(key, tensor.DType, tensor.Shape, () => (tensor, false)));
         }
         SafeTensorsStreamWriter.Write(Path.Combine(folder, "model.safetensors"), entries);
     }
+
+    /// <summary>The released form of the block <c>adaln_proj</c>: BF16 weights (the tiny values rounded to nearest even, so the cast is exact) and
+    /// an F32 bias.</summary>
+    private static void Bf16WithBias(Dictionary<string, Tensor> weights)
+    {
+        for (int block = 0; block < Layers; block++)
+        {
+            string key = $"blocks.{block}.adaln_proj.linear.weight";
+            Tensor f32 = weights[key];
+            float[] rounded = f32.AsReadOnlySpan<float>().ToArray().Select(RoundBf16).ToArray();
+            using Tensor exact = MakeTensor(f32.Shape, rounded);
+            weights[key] = exact.CastTo(DType.BF16);
+            f32.Dispose();
+            weights[$"blocks.{block}.adaln_proj.linear.bias"] = MakeTensor(new TensorShape(f32.Shape[0]), Values(300 + block, (int)f32.Shape[0], 0.3f));
+        }
+    }
+
+    private static float[] AsF32(Tensor tensor) => tensor.DType == DType.BF16
+        ? tensor.AsReadOnlySpan<ushort>().ToArray().Select(b => BitConverter.UInt32BitsToSingle((uint)b << 16)).ToArray()
+        : tensor.AsReadOnlySpan<float>().ToArray();
 
     private static int[] Bits(float[] values) => values.Select(BitConverter.SingleToInt32Bits).ToArray();
 

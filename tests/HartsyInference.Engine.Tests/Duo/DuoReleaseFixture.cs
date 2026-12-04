@@ -51,15 +51,10 @@ internal sealed class DuoReleaseFixture : IDisposable
     /// naming the tool and the LoRA's data hash.</summary>
     public void WriteMerged(bool dropAdaln)
     {
-        IReadOnlyList<string> written;
-        using (DuoLoraSource lora = DuoLoraSource.FromDcp(Dcp))
-        {
-            written = DuoRepacker.MergeBackbone(Backbone, lora, Merged,
-                new DuoMergeOptions { Heads = Heads, HeadDim = HeadDim, DropBlockAdalnProj = dropAdaln });
-        }
-        DuoRepackManifest.Write(Merged, written,
-            new Dictionary<string, string> { ["backbone"] = Backbone, ["lora"] = Dcp, [DuoRepackManifest.LoraSha256Source] = DuoRepackManifest.LoraDataSha256(Dcp) },
-            new Dictionary<string, string> { [DuoRepackManifest.ToolNote] = "DuoRepack merge", ["drop_adaln"] = dropAdaln ? "true" : "false" });
+        using DuoLoraSource lora = DuoLoraSource.FromDcp(Dcp);
+        DuoMergeOptions options = new() { Heads = Heads, HeadDim = HeadDim, DropBlockAdalnProj = dropAdaln };
+        IReadOnlyList<string> written = DuoRepacker.MergeBackbone(Backbone, lora, Merged, options);
+        DuoRepackManifest.WriteMerge(Merged, written, Backbone, Dcp, lora, options, new Dictionary<string, string>());
     }
 
     /// <summary>Writes <c>realization/adaln_tables</c> as <c>DuoRepack tables</c> does, for <paramref name="times"/>.</summary>

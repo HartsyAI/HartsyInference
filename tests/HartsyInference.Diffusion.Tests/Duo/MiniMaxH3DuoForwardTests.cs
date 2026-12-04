@@ -504,7 +504,7 @@ public sealed class MiniMaxH3DuoForwardTests
 
     /// <summary>The tiny model: <paramref name="layers"/> blocks (block 0 has the same weights at any count), with or without the block
     /// <c>adaln_proj</c> weights.</summary>
-    internal static MiniMaxH3Transformer Transformer(int layers = 1, bool blockAdaln = true)
+    internal static MiniMaxH3Transformer Transformer(int layers = 1, bool blockAdaln = true, Action<Dictionary<string, Tensor>>? edit = null)
     {
         MiniMaxH3Transformer transformer = new(new MiniMaxH3Config
         {
@@ -522,6 +522,7 @@ public sealed class MiniMaxH3DuoForwardTests
             TimeEmbedDim = TimeEmbedDim,
         });
         Dictionary<string, Tensor> weights = Weights(layers);
+        edit?.Invoke(weights);
         if (!blockAdaln)
         {
             foreach (string key in weights.Keys.Where(k => k.StartsWith("blocks.", StringComparison.Ordinal) && k.Contains(".adaln_proj.", StringComparison.Ordinal)).ToList())

@@ -68,7 +68,6 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancel.ThrowIfCancellationRequested();
         DuoRunInput input = DuoRunInput.Read(request, settings, _config, _distilled);
-        RequireTabledTimes(input.Run);
         input.RequireHistoryFits(_config, _backend.GetDeviceMemoryUsage());
         int totalSteps = input.Sample.Blocks.Count * input.Run.Steps;
         Logs.Info($"[Duo] {input.Sample.Blocks.Count} blocks, {input.Run.Steps} steps each, {input.CacheRows} history rows; "
@@ -103,20 +102,6 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         {
             EndRun(_codecWeights, _codecs.Weights);
             EndRun(_dit, _transformer.EnumerateWeights);
-        }
-    }
-
-    /// <summary>Refuses a run whose flow times the AdaLN tables do not hold, before any work. The tables hold the release's own grid, so a run of
-    /// its own step count passes, and so does a step count whose grid falls on it (2 steps at shift 1 is <c>{0, 0.5, 1}</c>, inside the 50-step grid).</summary>
-    /// <exception cref="ArgumentException">A time of the run's grid has no table row.</exception>
-    private void RequireTabledTimes(DuoRun run)
-    {
-        IReadOnlyList<float> held = _transformer.DuoAdalnTimes;
-        if (held.Count > 0 && DuoRecipe.MissingTime(DuoSchedule.Grid(run.Steps, run.Shift), held) is float missing)
-        {
-            throw new ArgumentException(string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                $"{run.Steps} steps at shift {run.Shift} reach time {missing:R}, which the AdaLN tables of this release ({held.Count} times) do not hold. Use the release's own step count or one whose grid falls on it."),
-                nameof(run));
         }
     }
 

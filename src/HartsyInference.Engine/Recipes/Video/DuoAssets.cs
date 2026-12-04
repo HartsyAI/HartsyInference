@@ -24,6 +24,13 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
     /// LoRA already merged, so the recipe merges nothing.</summary>
     public bool Merged { get; init; }
 
+    /// <summary>For a merged release, the heads and head dim the merge reordered qkv with; the recipe checks them against the model.</summary>
+    public (int Heads, int HeadDim)? MergedGeometry { get; init; }
+
+    /// <summary><see cref="DuoRepackManifest.BackboneIdentity"/> of the backbone the weights come from: the release's shard set, or the one the
+    /// merge recorded. A table file must have been computed from the same backbone.</summary>
+    public string BackboneIdentity { get; init; } = "";
+
     /// <summary>The precomputed AdaLN tables, or null to compute them at load.</summary>
     public string? AdalnTables { get; init; }
 
@@ -31,7 +38,8 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
     /// file in that folder.</summary>
     /// <exception cref="FileNotFoundException">The LoRA or a codec file is missing.</exception>
     /// <exception cref="DirectoryNotFoundException">The backbone folder is missing.</exception>
-    /// <exception cref="NotSupportedException">The release is of the other stage, or the backbone folder is not the released shard set.</exception>
+    /// <exception cref="NotSupportedException">The release is of the other stage, the backbone folder is not the released shard set, or a
+    /// merged folder is not a merge of this release's LoRA with the settings the recipe uses.</exception>
     public static DuoAssets Resolve(string checkpointPath, ComponentOverrides? components, bool distilled = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
@@ -44,21 +52,30 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
         }
         RefuseOtherStage(realization, distilled ? "dmd" : "causal");
         string merged = Path.Combine(realization, MergedFolderName), tables = Path.Combine(realization, AdalnTablesRelativePath);
-        bool useMerged = Directory.Exists(merged);
-        return new DuoAssets(dcp, useMerged ? MergedShards(merged, dcp) : Backbone(Path.Combine(realization, "backbone")),
-            Codec(components?.VideoVae ?? components?.Vae, Path.Combine(root, "codec", "video_vae", "model.safetensors"), "video VAE"),
-            Codec(components?.AudioVae, Path.Combine(root, "codec", "audio_vae", "diffusion_pytorch_model.safetensors"), "audio VAE"))
+        string videoVae = Codec(components?.VideoVae ?? components?.Vae, Path.Combine(root, "codec", "video_vae", "model.safetensors"), "video VAE");
+        string audioVae = Codec(components?.AudioVae, Path.Combine(root, "codec", "audio_vae", "diffusion_pytorch_model.safetensors"), "audio VAE");
+        string? tableFile = File.Exists(tables) ? tables : null;
+        if (Directory.Exists(merged))
         {
-            Merged = useMerged,
-            AdalnTables = File.Exists(tables) ? tables : null,
-        };
+            MergedRelease release = ReadMerged(merged, dcp, distilled ? DuoRecipe.DistilledFamilyPrefix : DuoRecipe.CausalFamilyPrefix);
+            return new DuoAssets(dcp, release.Shards, videoVae, audioVae)
+            {
+                Merged = true, MergedGeometry = (release.Heads, release.HeadDim), BackboneIdentity = release.BackboneIdentity, AdalnTables = tableFile,
+            };
+        }
+        string backbone = Path.Combine(realization, "backbone");
+        IReadOnlyList<string> shards = Backbone(backbone);
+        return new DuoAssets(dcp, shards, videoVae, audioVae) { BackboneIdentity = DuoRepackManifest.BackboneIdentity(backbone), AdalnTables = tableFile };
     }
 
-    /// <summary>The shards of a <c>DuoRepack merge</c> output, accepted only when its manifest records the merge of this release's own LoRA data
-    /// (the 1.0 and 1.2 causal releases differ in that file alone) and every shard is listed there at the size written. Reads the manifest and
-    /// hashes the LoRA data (2.78 GB for a released LoRA); the shards themselves are not hashed.</summary>
-    /// <exception cref="NotSupportedException">The folder is not a merge of this release's LoRA, or its files do not match the manifest.</exception>
-    private static IReadOnlyList<string> MergedShards(string folder, string dcp)
+    private sealed record MergedRelease(IReadOnlyList<string> Shards, int Heads, int HeadDim, string BackboneIdentity);
+
+    /// <summary>A <c>DuoRepack merge</c> output, accepted only when its manifest records the merge of this release's own LoRA data (the 1.0 and 1.2
+    /// causal releases differ in that file alone) under <paramref name="family"/>, with alpha equal to the rank and per-head qkv input (what the
+    /// load-time merge does), and every file it lists is present at the size written. Reads the manifest and hashes the LoRA data (2.78 GB for a
+    /// released LoRA); the shards themselves are not hashed.</summary>
+    /// <exception cref="NotSupportedException">The folder is not such a merge, or its files do not match the manifest.</exception>
+    private static MergedRelease ReadMerged(string folder, string dcp, string family)
     {
         if (!File.Exists(Path.Combine(folder, DuoRepackManifest.FileName)))
         {
@@ -76,25 +93,43 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
             throw new NotSupportedException(
                 $"'{folder}' does not record which LoRA it merged ({DuoRepackManifest.LoraSha256Source}); merge again with this DuoRepack.");
         }
+        string Note(string key) => manifest.Notes.TryGetValue(key, out string? value) ? value
+            : throw new NotSupportedException($"'{folder}' does not record '{key}'; merge again with this DuoRepack.");
+        if (Note(DuoRepackManifest.FamilyNote) != family || Note(DuoRepackManifest.AlphaNote).Length != 0
+            || Note(DuoRepackManifest.InputQkvNote) != nameof(DuoQkvInput.HeadInterleaved))
+        {
+            throw new NotSupportedException(
+                $"'{folder}' was merged with family '{Note(DuoRepackManifest.FamilyNote)}', alpha '{Note(DuoRepackManifest.AlphaNote)}' and qkv input "
+                + $"'{Note(DuoRepackManifest.InputQkvNote)}'; this release loads with '{family}', alpha = rank and per-head qkv. Merge again without --alpha, --family or --input-qkv.");
+        }
+        if (!int.TryParse(Note(DuoRepackManifest.HeadsNote), out int heads) || !int.TryParse(Note(DuoRepackManifest.HeadDimNote), out int headDim)
+            || !manifest.Sources.TryGetValue(DuoRepackManifest.BackboneIdentitySource, out string? backbone))
+        {
+            throw new NotSupportedException($"'{folder}' does not record its heads, head dim and source backbone; merge again with this DuoRepack.");
+        }
         string actual = DuoRepackManifest.LoraDataSha256(dcp);
         if (!string.Equals(recorded, actual, StringComparison.OrdinalIgnoreCase))
         {
             throw new NotSupportedException(
                 $"'{folder}' merged the LoRA {recorded}; this release's LoRA in '{dcp}' is {actual}. Merge this release's own LoRA there.");
         }
-        Dictionary<string, long> listed = manifest.Files.ToDictionary(f => f.RelativePath, f => f.Bytes, StringComparer.Ordinal);
-        IReadOnlyList<string> shards = HfCheckpointDirectory.WeightFiles(folder);
-        foreach (string shard in shards)
+        foreach (DuoRepackFile file in manifest.Files)
         {
-            string name = Path.GetFileName(shard);
-            long bytes = new FileInfo(shard).Length;
-            if (!listed.TryGetValue(name, out long expected) || expected != bytes)
+            string path = Path.Combine(folder, file.RelativePath);
+            if (!File.Exists(path) || new FileInfo(path).Length != file.Bytes)
             {
                 throw new NotSupportedException(
-                    $"'{shard}' ({bytes} bytes) is not a file of the merge in '{folder}' at the size the manifest records; the folder was changed after the merge.");
+                    $"'{path}' is missing or not the {file.Bytes} bytes the manifest records; the folder was changed after the merge.");
             }
         }
-        return shards;
+        HashSet<string> listed = [.. manifest.Files.Select(f => f.RelativePath)];
+        IReadOnlyList<string> shards = HfCheckpointDirectory.WeightFiles(folder);
+        string? stray = shards.FirstOrDefault(s => !listed.Contains(Path.GetFileName(s)));
+        if (stray is not null)
+        {
+            throw new NotSupportedException($"'{stray}' is not a file of the merge in '{folder}'; the folder was changed after the merge.");
+        }
+        return new MergedRelease(shards, heads, headDim, backbone);
     }
 
     /// <summary>Where the backbone of the release at <paramref name="checkpointPath"/> belongs: the release folder, its LoRA folder or a

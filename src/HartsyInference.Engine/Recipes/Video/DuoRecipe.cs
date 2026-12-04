@@ -134,6 +134,11 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                     "Duo needs the full MiniMax-H3 Ref2VA backbone with audio and unpruned adaLN; this checkpoint is a different build.");
             }
             CheckPlannedRequest(context, config);
+            if (assets.MergedGeometry is { } geometry && geometry != (config.NumAttentionHeads, config.AttentionHeadDim))
+            {
+                throw new NotSupportedException(
+                    $"The merged repack reordered qkv as {geometry.Heads} heads of {geometry.HeadDim}; the model has {config.NumAttentionHeads} of {config.AttentionHeadDim}.");
+            }
             // The tables replace every block adaln_proj (13.0B parameters), so those weights leave the dictionary and are never read again.
             Dictionary<string, Tensor> tables = LoadAdalnTables(assets, weights, loaders);
             try
@@ -201,14 +206,12 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         input.RequireHistoryFits(config, context.Backend.GetDeviceMemoryUsage());
     }
 
-    /// <summary>The flow times of this release's sampler: <c>grid(51, shift 1)</c> for the causal releases, <c>grid(5, shift 5)</c> for the distilled one.
-    /// The AdaLN tables hold these, and a run whose own grid leaves them is refused.</summary>
-    internal float[] StageTimes => distilled
-        ? DuoSchedule.Grid(DuoSchedule.DistillSteps, DuoSchedule.DistillShift)
-        : DuoSchedule.Grid(DuoSchedule.CausalSteps, DuoSchedule.CausalShift);
+    /// <summary>The flow times of this release's sampler (<see cref="DuoRunInput.StageTimes"/>), which the AdaLN tables hold.</summary>
+    internal float[] StageTimes => DuoRunInput.StageTimes(distilled);
 
     /// <summary>The AdaLN tables for <see cref="StageTimes"/>: the release's <c>DuoRepack tables</c> file when it has one (borrowed from its mapping,
-    /// which joins <paramref name="loaders"/>), else computed here from the block <c>adaln_proj</c> weights with upstream's BF16 rounding. Computing reads
+    /// which joins <paramref name="loaders"/>), else computed here from the block <c>adaln_proj</c> weights with <see cref="DuoAdalnPrecision.Bf16Reference"/> rounding (read from upstream's
+    /// code, not compared against an upstream dump). Computing reads
     /// each block weight once (26 GB from the mapped shards) and holds only the tables (about 1 GB for 51 times, 0.1 GB for 5).</summary>
     /// <exception cref="NotSupportedException">The weights hold no block adaln_proj (a <c>--drop-adaln</c> merge) and there is no table file, or the file
     /// lacks a time of the stage.</exception>
@@ -219,11 +222,20 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         {
             CheckpointSource source = CheckpointSource.Open(file);
             loaders.Add(source);
+            IReadOnlyDictionary<string, string> metadata = source.Header.Metadata;
+            string precision = metadata.GetValueOrDefault(DuoRepacker.PrecisionMetadata) ?? "unrecorded";
+            string backbone = metadata.GetValueOrDefault(DuoRepackManifest.BackboneIdentitySource) ?? "unrecorded";
+            if (precision != nameof(DuoAdalnPrecision.Bf16Reference) || backbone != assets.BackboneIdentity)
+            {
+                throw new NotSupportedException(
+                    $"'{file}' holds {precision} tables of backbone {backbone}; this release needs {nameof(DuoAdalnPrecision.Bf16Reference)} tables of "
+                    + $"{assets.BackboneIdentity}, as the load-time route computes them. Write it with DuoRepack tables --precision bf16 from this release's backbone.");
+            }
             Dictionary<string, Tensor> read = new(source.Weights, StringComparer.Ordinal);
             float[] held = read.TryGetValue(DuoRepacker.AdalnTimesKey, out Tensor? times) && times.DType == DType.F32
                 ? times.AsReadOnlySpan<float>().ToArray()
                 : throw new InvalidDataException($"'{file}' has no F32 '{DuoRepacker.AdalnTimesKey}'; it is not a DuoRepack tables file.");
-            if (MissingTime(stage, held) is float missing)
+            if (DuoRunInput.MissingTime(stage, held) is float missing)
             {
                 throw new NotSupportedException(string.Create(CultureInfo.InvariantCulture,
                     $"'{file}' holds no table for time {missing:R} of this release's {stage.Length - 1}-step grid; write it with DuoRepack tables --stage {(distilled ? "distill" : "causal")}."));
@@ -239,22 +251,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
         Stopwatch watch = Stopwatch.StartNew();
         Dictionary<string, Tensor> built = DuoAdalnTables.Build(weights, stage, DuoAdalnPrecision.Bf16Reference);
-        Logs.Info($"[DuoRecipe] AdaLN tables: {stage.Length} times computed at load in {watch.ElapsedMilliseconds} ms (bf16 reference rounding).");
+        Logs.Info($"[DuoRecipe] AdaLN tables: {stage.Length} times computed at load in {watch.ElapsedMilliseconds} ms ({nameof(DuoAdalnPrecision.Bf16Reference)} rounding).");
         return built;
-    }
-
-    /// <summary>The first of <paramref name="needed"/> that <paramref name="held"/> lacks, compared by bits, or null.</summary>
-    internal static float? MissingTime(IEnumerable<float> needed, IEnumerable<float> held)
-    {
-        HashSet<int> bits = [.. held.Select(BitConverter.SingleToInt32Bits)];
-        foreach (float time in needed)
-        {
-            if (!bits.Contains(BitConverter.SingleToInt32Bits(time)))
-            {
-                return time;
-            }
-        }
-        return null;
     }
 
     private static bool IsBlockAdalnProj(string key) =>

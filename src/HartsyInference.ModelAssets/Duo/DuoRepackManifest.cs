@@ -14,6 +14,14 @@ public static class DuoRepackManifest
     /// <summary>The <c>notes</c> key naming the command that wrote the manifest (<c>DuoRepack merge</c>, <c>DuoRepack tables</c>).</summary>
     public const string ToolNote = "tool";
 
+    /// <summary>The <c>sources</c> key holding <see cref="BackboneIdentity"/> of the backbone a merge or a table file was made from.</summary>
+    public const string BackboneIdentitySource = "backbone_identity";
+
+    /// <summary>The <c>notes</c> keys of the merge settings a reader must agree with: LoRA key prefix, alpha (empty for alpha = rank),
+    /// input qkv order, heads and head dim, and whether the block adaln_proj was left out.</summary>
+    public const string FamilyNote = "family", AlphaNote = "alpha", InputQkvNote = "input_qkv", HeadsNote = "heads", HeadDimNote = "head_dim",
+        DropAdalnNote = "drop_adaln";
+
     /// <summary>What a manifest records: notes, sources and the written files.</summary>
     public sealed record Contents(IReadOnlyDictionary<string, string> Notes, IReadOnlyDictionary<string, string> Sources, IReadOnlyList<DuoRepackFile> Files);
 
@@ -28,6 +36,44 @@ public static class DuoRepackManifest
         if (data.Length == 0) throw new FileNotFoundException($"No LoRA data at '{loraPath}': expected a file or a folder of .distcp files.", loraPath);
         Array.Sort(data, StringComparer.Ordinal);
         return string.Join(',', data.Select(HashFile));
+    }
+
+    /// <summary>Identifies a backbone shard set without hashing its 66 GB: the sha256 of its <c>model.safetensors.index.json</c> (which names every
+    /// tensor and shard and its total size), or, with no index, the sorted shard names and sizes.</summary>
+    public static string BackboneIdentity(string backboneDir)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(backboneDir);
+        string index = Path.Combine(backboneDir, "model.safetensors.index.json");
+        if (File.Exists(index)) return "index:" + HashFile(index);
+        string[] shards = Directory.GetFiles(backboneDir, "*.safetensors", SearchOption.TopDirectoryOnly);
+        if (shards.Length == 0) throw new FileNotFoundException($"No safetensors shards in {backboneDir}.");
+        Array.Sort(shards, StringComparer.Ordinal);
+        return "shards:" + string.Join(',', shards.Select(s => $"{Path.GetFileName(s)}={new FileInfo(s).Length}"));
+    }
+
+    /// <summary>Writes the manifest of a <see cref="DuoRepacker.MergeBackbone"/> output: the files, the backbone and LoRA it read with their
+    /// identities, and every merge setting a reader must agree with. <paramref name="lora"/> is the source the merge read.</summary>
+    public static IReadOnlyList<DuoRepackFile> WriteMerge(string outputDir, IEnumerable<string> written, string backboneDir, string loraPath,
+        DuoLoraSource lora, DuoMergeOptions options, IReadOnlyDictionary<string, string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(lora);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(notes);
+        Dictionary<string, string> allNotes = new(notes, StringComparer.Ordinal)
+        {
+            [ToolNote] = "DuoRepack merge",
+            [FamilyNote] = lora.FamilyPrefix ?? "",
+            [AlphaNote] = options.Alpha?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "",
+            [InputQkvNote] = options.InputQkv.ToString(),
+            [HeadsNote] = options.Heads.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            [HeadDimNote] = options.HeadDim.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            [DropAdalnNote] = options.DropBlockAdalnProj ? "true" : "false",
+        };
+        return Write(outputDir, written, new Dictionary<string, string>
+        {
+            ["backbone"] = backboneDir, ["lora"] = loraPath, [LoraSha256Source] = LoraDataSha256(loraPath),
+            [BackboneIdentitySource] = BackboneIdentity(backboneDir),
+        }, allNotes);
     }
 
     /// <summary>Reads the manifest in <paramref name="folder"/>.</summary>

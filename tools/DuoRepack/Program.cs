@@ -89,12 +89,8 @@ try
                 DropBlockAdalnProj = options.ContainsKey("--drop-adaln"),
             };
             IReadOnlyList<string> written = DuoRepacker.MergeBackbone(backbone, lora, outDir, merge, Console.WriteLine);
-            notes["drop_adaln"] = merge.DropBlockAdalnProj ? "true" : "false";
-            // The recipe accepts this folder for a release only when that release's LoRA data hashes to this value.
-            DuoRepackManifest.Write(outDir, written, new Dictionary<string, string>
-            {
-                ["backbone"] = backbone, ["lora"] = loraPath, [DuoRepackManifest.LoraSha256Source] = DuoRepackManifest.LoraDataSha256(loraPath),
-            }, notes);
+            // The recipe accepts this folder only for the release whose LoRA data and merge settings it records.
+            DuoRepackManifest.WriteMerge(outDir, written, backbone, loraPath, lora, merge, notes);
             break;
         }
         case "tables":
@@ -115,7 +111,10 @@ try
                 string other => throw new ArgumentException($"--precision must be bf16 or f32, not '{other}'."),
             };
             DuoRepacker.WriteAdalnTables(backbone, times, Path.Combine(outDir, "duo_adaln_tables.safetensors"), precision, Console.WriteLine);
-            DuoRepackManifest.Write(outDir, ["duo_adaln_tables.safetensors"], new Dictionary<string, string> { ["backbone"] = backbone }, notes);
+            DuoRepackManifest.Write(outDir, ["duo_adaln_tables.safetensors"], new Dictionary<string, string>
+            {
+                ["backbone"] = backbone, [DuoRepackManifest.BackboneIdentitySource] = DuoRepackManifest.BackboneIdentity(backbone),
+            }, notes);
             break;
         }
         default:
