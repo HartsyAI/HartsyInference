@@ -55,6 +55,35 @@ public sealed class NativeDuoOpenRequest
     public AudioClip? Voice { get; set; }
 }
 
+/// <summary>The first message on <c>GET /v1/native/duo/ws</c>: the conversation, opened as <c>POST /v1/native/duo/sessions</c> opens it (same
+/// paths, limits and session cap), and how it runs live (see <see cref="Engine.Features.DuoConversation.DuoLiveOptions"/>).</summary>
+public sealed class NativeDuoLiveOpenRequest
+{
+    /// <summary>The conversation, exactly the body of <c>POST /v1/native/duo/sessions</c>.</summary>
+    public required NativeDuoOpenRequest Session { get; set; }
+
+    /// <summary>Chunks of lead the client holds before playing, 0 to 8.</summary>
+    public int LeadChunks { get; set; } = 1;
+
+    /// <summary>Finished chunks that may wait to be paced out before the server stops generating, 1 to 16.</summary>
+    public int MaxAheadChunks { get; set; } = 2;
+
+    /// <summary><c>vad</c> (the server ends a spoken turn after <see cref="VadSilenceMs"/> of quiet) or <c>client</c> (the client sends
+    /// <c>{"type":"turn_end"}</c>).</summary>
+    public string? Turns { get; set; }
+
+    public int VadSilenceMs { get; set; } = 600;
+
+    /// <summary>PCM encoding both ways: <c>pcm16</c> (default) or <c>f32</c>, little-endian.</summary>
+    public string? Format { get; set; }
+
+    /// <summary>Microphone rate; Duo hears 16 kHz only.</summary>
+    public int InputSampleRate { get; set; } = 16_000;
+
+    /// <summary>How frames are sent: <c>png</c> (default) or <c>rgb</c> (raw RGB8 rows).</summary>
+    public string? ImageFormat { get; set; }
+}
+
 /// <summary>Body of <c>POST /v1/native/duo/sessions/{id}/turns</c>: one user turn, typed (<see cref="Text"/>) or spoken (<see cref="Audio"/>, any
 /// WAV the engine reads, mixed to 16 kHz mono), starting <see cref="At"/> seconds into the conversation.</summary>
 public sealed class NativeDuoTurnRequest

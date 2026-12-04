@@ -305,6 +305,7 @@ public static class HartsyInferenceServiceExtensions
         app.MapRealtimeEndpoints();
         app.MapDuplexEndpoints();
         app.MapDuoEndpoints();
+        app.MapDuoLiveEndpoints();
         app.MapCompatEndpoints();
 
         // Observability/discovery surface. Neither is a liveness/readiness probe, so both stay behind the same
