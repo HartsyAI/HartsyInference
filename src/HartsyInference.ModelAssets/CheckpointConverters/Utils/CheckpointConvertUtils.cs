@@ -14,6 +14,69 @@ namespace HartsyInference.ModelAssets.CheckpointConverters.Utils;
 /// <summary>Shared utilities for converting LDM/CompVis checkpoint keys to diffusers format. Used by model-specific converters.</summary>
 public static unsafe class CheckpointConvertUtils
 {
+    /// <summary>Rewrites split diffusers-style attention in place: row-concats <c>{p}.to_q/to_k/to_v.weight</c> into
+    /// <c>{p}.qkv.weight</c> and renames <c>to_out.0</c>, <c>norm_q</c> and <c>norm_k</c> to <c>out</c>, <c>q_norm</c> and
+    /// <c>k_norm</c>, the fused layout <c>ZImageTransformer</c> loads. Every key ending in <c>.attention.to_q.weight</c> is
+    /// fused, so pass a dictionary that holds only the transformer's layers. Quantized or mixed-dtype Q/K/V are refused here.</summary>
+    public static void FuseSplitAttention(Dictionary<string, Tensor> weights)
+    {
+        List<string> qKeys = new();
+        foreach (string key in weights.Keys)
+            if (key.EndsWith(".attention.to_q.weight", StringComparison.Ordinal))
+                qKeys.Add(key);
+
+        foreach (string qKey in qKeys)
+        {
+            string prefix = qKey[..^"to_q.weight".Length];
+            Tensor q = weights[qKey];
+            Tensor k = weights[prefix + "to_k.weight"];
+            Tensor v = weights[prefix + "to_v.weight"];
+            // Refused before anything is allocated: an int8_tensorwise weight's scales are indexed by output row, so
+            // a concatenation along dim 0 would need its scales concatenated too, and keeping only Q's would run K
+            // and V at the wrong magnitude with no symptom until the image comes out as noise.
+            if (q.QuantInfo is not null || k.QuantInfo is not null || v.QuantInfo is not null)
+            {
+                throw new NotSupportedException(
+                    $"'{prefix}' ships split attention in {q.QuantInfo?.Format ?? "a per-row quantized"} "
+                    + "format, whose per-row scales cannot be fused here. Use a build with fused qkv weights.");
+            }
+            if (q.Fp8ScaleFactor != k.Fp8ScaleFactor || q.Fp8ScaleFactor != v.Fp8ScaleFactor)
+            {
+                throw new NotSupportedException(
+                    $"'{prefix}' has per-tensor fp8 scales that differ across Q/K/V "
+                    + $"({q.Fp8ScaleFactor}/{k.Fp8ScaleFactor}/{v.Fp8ScaleFactor}); one fused weight carries only one.");
+            }
+            if (q.DType != k.DType || q.DType != v.DType)
+            {
+                throw new NotSupportedException(
+                    $"'{prefix}' stores Q/K/V in three different dtypes "
+                    + $"({q.DType.Name}/{k.DType.Name}/{v.DType.Name}); one fused weight declares one encoding, so "
+                    + "concatenating their bytes would produce a tensor nothing can decode.");
+            }
+            // Block quants pack fixed-size blocks that never span a row, so the concatenation is byte-exact only
+            // while each row is a whole number of blocks — which SliceByteCount validates.
+            long qBytes = SliceByteCount(q, q.ElementCount);
+            long kBytes = SliceByteCount(k, k.ElementCount);
+            long vBytes = SliceByteCount(v, v.ElementCount);
+            Tensor fused = new Tensor(new TensorShape(q.Shape[0] + k.Shape[0] + v.Shape[0], q.Shape[1]), q.DType);
+            fused.Fp8ScaleFactor = q.Fp8ScaleFactor;
+            fused.Fp8InputScaleFactor = q.Fp8InputScaleFactor;
+            long fusedBytes = SliceByteCount(fused, fused.ElementCount);
+            byte* dst = (byte*)fused.DataPointer;
+            Buffer.MemoryCopy((void*)q.DataPointer, dst, fusedBytes, qBytes);
+            Buffer.MemoryCopy((void*)k.DataPointer, dst + qBytes, fusedBytes - qBytes, kBytes);
+            Buffer.MemoryCopy((void*)v.DataPointer, dst + qBytes + kBytes, fusedBytes - qBytes - kBytes, vBytes);
+            weights[prefix + "qkv.weight"] = fused;
+            weights.Remove(qKey);
+            weights.Remove(prefix + "to_k.weight");
+            weights.Remove(prefix + "to_v.weight");
+
+            if (weights.Remove(prefix + "to_out.0.weight", out Tensor? outW)) weights[prefix + "out.weight"] = outW;
+            if (weights.Remove(prefix + "norm_q.weight", out Tensor? nq)) weights[prefix + "q_norm.weight"] = nq;
+            if (weights.Remove(prefix + "norm_k.weight", out Tensor? nk)) weights[prefix + "k_norm.weight"] = nk;
+        }
+    }
+
     // ── UNet Shared ──────────────────────────────────────────
 
     /// <summary>Converts LDM ResNet sub-keys to diffusers format. Shared across all Stable Diffusion variants.</summary>

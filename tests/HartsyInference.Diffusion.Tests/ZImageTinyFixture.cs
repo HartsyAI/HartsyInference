@@ -17,21 +17,17 @@ internal static class ZImageTinyFixture
     internal const int CapFeat = 64;
     internal const int PatchDim = 16 * 2 * 2;
 
-    internal static ZImageConfig Config(ZImageConfig? overrides = null)
+    internal static ZImageConfig Config() => new()
     {
-        ZImageConfig baseline = new()
-        {
-            IsBase = true,
-            HiddenSize = Hidden,
-            NumHeads = Heads,
-            HeadDim = 128,
-            NumLayers = Layers,
-            NumRefinerLayers = Refiners,
-            FfnDim = FfnDim,
-            CapFeatDim = CapFeat,
-        };
-        return overrides ?? baseline;
-    }
+        IsBase = true,
+        HiddenSize = Hidden,
+        NumHeads = Heads,
+        HeadDim = 128,
+        NumLayers = Layers,
+        NumRefinerLayers = Refiners,
+        FfnDim = FfnDim,
+        CapFeatDim = CapFeat,
+    };
 
     /// <summary>Every transformer weight the tiny config loads, with small seeded values. Norm scales are near 1.</summary>
     internal static Dictionary<string, Tensor> Weights(int seed)

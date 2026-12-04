@@ -104,7 +104,7 @@ public sealed class QwenImageVaeDecoder : IDisposable
     private int _disposed;
 
     /// <summary>Output channels, read from the head conv weight: 3 for Qwen-Image's RGB head, 4 for Ming-Image's RGBA head.
-    /// Null before weights are loaded; the decode paths require loaded weights.</summary>
+    /// Returns 3 before weights are loaded (the RGB default); the decode paths require loaded weights.</summary>
     public int OutChannels => _headConvWeight is null ? 3 : (int)_headConvWeight.Shape[0];
 
     public QwenImageVaeDecoder(VaeConfig config)

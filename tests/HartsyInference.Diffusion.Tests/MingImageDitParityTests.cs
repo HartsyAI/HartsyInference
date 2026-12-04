@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.ModelAssets.CheckpointConverters;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 
@@ -35,7 +36,6 @@ public sealed unsafe class MingImageDitParityTests
         NumRefinerLayers = 1,
         FfnDim = 170,
         CapFeatDim = 48,
-        AdaLNEmbedDim = 64,
         AxesDims = [4, 6, 6],
         RopeTheta = 256f,
         TimestepScale = 1000f,
@@ -46,9 +46,9 @@ public sealed unsafe class MingImageDitParityTests
         SeqMultiOf = 32,
     };
 
-    /// <summary>Converter-named weights (the embedder aliases are renamed by the converter), with the diffusers attention
-    /// layout fused into the engine's <c>qkv</c> / <c>out</c> / <c>q_norm</c> / <c>k_norm</c> names. The fusion is a row
-    /// concatenation of <c>to_q</c>, <c>to_k</c>, <c>to_v</c>, which is the layout <c>ZImageBlock.SplitQkv</c> expects.</summary>
+    /// <summary>Converter-named weights (the embedder aliases are renamed by the converter), with the split diffusers attention
+    /// fused by the shared <see cref="CheckpointConvertUtils.FuseSplitAttention"/>. Production loading of the bf16 split-QKV
+    /// Ming DiT is not wired in this PR (the Quants milestone); the fixture reaches the engine only through this test.</summary>
     private static Dictionary<string, Tensor> EngineWeights(SafeTensorsLoader loader)
     {
         Dictionary<string, Tensor> raw = new();
@@ -56,31 +56,8 @@ public sealed unsafe class MingImageDitParityTests
             raw[key] = loader.GetTensor(key);
 
         Dictionary<string, Tensor> weights = ZImageCheckpointConverter.Convert(raw).Transformer;
-        foreach (string prefix in new[] { "layers.0.", "layers.1.", "noise_refiner.0.", "context_refiner.0." })
-            FuseAttention(weights, prefix);
+        CheckpointConvertUtils.FuseSplitAttention(weights);
         return weights;
-    }
-
-    private static void FuseAttention(Dictionary<string, Tensor> w, string p)
-    {
-        Tensor q = w[p + "attention.to_q.weight"], k = w[p + "attention.to_k.weight"], v = w[p + "attention.to_v.weight"];
-        Tensor qkv = new(new TensorShape(q.Shape[0] + k.Shape[0] + v.Shape[0], q.Shape[1]), q.DType);
-        long bytes = q.ElementCount * q.DType.SizeInBytes;
-        byte* dst = (byte*)qkv.DataPointer;
-        Buffer.MemoryCopy(q.DataPointer, dst, bytes, bytes);
-        Buffer.MemoryCopy(k.DataPointer, dst + bytes, bytes, bytes);
-        Buffer.MemoryCopy(v.DataPointer, dst + 2 * bytes, bytes, bytes);
-
-        w[p + "attention.qkv.weight"] = qkv;
-        w.Remove(p + "attention.to_q.weight");
-        w.Remove(p + "attention.to_k.weight");
-        w.Remove(p + "attention.to_v.weight");
-        w[p + "attention.out.weight"] = w[p + "attention.to_out.0.weight"];
-        w.Remove(p + "attention.to_out.0.weight");
-        w[p + "attention.q_norm.weight"] = w[p + "attention.norm_q.weight"];
-        w.Remove(p + "attention.norm_q.weight");
-        w[p + "attention.k_norm.weight"] = w[p + "attention.norm_k.weight"];
-        w.Remove(p + "attention.norm_k.weight");
     }
 
     /// <summary>Reads a little-endian float32 <c>.npy</c> (v1 or v2 header) into an F32 tensor of the header's shape.</summary>

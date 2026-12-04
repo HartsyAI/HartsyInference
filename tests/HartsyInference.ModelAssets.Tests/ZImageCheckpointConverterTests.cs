@@ -109,6 +109,55 @@ public sealed class ZImageCheckpointConverterTests
         Assert.Contains("x_embedder.weight", error.Message);
     }
 
+    /// <summary>A Zeta-Chroma-shaped header: a 3072-wide <c>x_embedder</c>, a <c>dec_net.*</c> pixel head, and optionally a leftover
+    /// <c>final_layer.linear</c> whose input width is not the 3072 hidden size. Z-Image's embedder checks would refuse that last one.</summary>
+    private static Dictionary<string, Tensor> ZetaShaped(bool withDecNet, bool withLeftoverFinalLayer)
+    {
+        const int zetaHidden = 3072, zetaPatch = 768;
+        Dictionary<string, Tensor> w = new()
+        {
+            ["x_embedder.weight"] = T(zetaHidden, zetaPatch),
+            ["x_embedder.bias"] = V(zetaHidden),
+            ["cap_embedder.1.weight"] = T(zetaHidden, 2560),
+        };
+        if (withDecNet)
+            w["dec_net.0.weight"] = T(zetaPatch, zetaHidden);
+        if (withLeftoverFinalLayer)
+        {
+            w["final_layer.linear.weight"] = T(zetaPatch, 2048);
+            w["final_layer.linear.bias"] = V(zetaPatch);
+        }
+        return w;
+    }
+
+    [Fact]
+    public void ZetaShapedHeader_ConvertsThroughTheZImageConverter_WithoutTheZImageEmbedderChecks()
+    {
+        ZImageCheckpointConverter.ConvertedWeights result = ZImageCheckpointConverter.Convert(ZetaShaped(withDecNet: true, withLeftoverFinalLayer: true));
+
+        Assert.Equal(3072, result.Transformer["x_embedder.weight"].Shape[0]);
+        Assert.True(result.Transformer.ContainsKey("dec_net.0.weight"));
+    }
+
+    [Fact]
+    public void ZetaShapedHeader_ConvertsThroughTheZetaConverter()
+    {
+        ZImageCheckpointConverter.ConvertedWeights result = ZetaChromaCheckpointConverter.Convert(ZetaShaped(withDecNet: true, withLeftoverFinalLayer: true));
+
+        Assert.Equal(3072, result.Transformer["x_embedder.weight"].Shape[0]);
+        Assert.True(ZetaChromaCheckpointConverter.IsZetaChroma(result.Transformer));
+    }
+
+    [Fact]
+    public void SameShapesWithoutDecNet_AreStillRefusedByName()
+    {
+        // The Z-Image checks stay in force for a checkpoint that is not Zeta-Chroma: the same leftover head is refused here.
+        ArgumentException error = Assert.Throws<ArgumentException>(() =>
+            ZImageCheckpointConverter.Convert(ZetaShaped(withDecNet: false, withLeftoverFinalLayer: true)));
+
+        Assert.Contains("final_layer.linear.weight", error.Message);
+    }
+
     /// <summary>Runs only when HARTSY_MING_IMAGE_DIT names an existing file; otherwise reported as skipped, never passed.</summary>
     [MingImageRealHeaderFact("HARTSY_MING_IMAGE_DIT")]
     public void RealMingInt8Header_EmbedderAndFinalLayer_ConvertWithPlainNames()

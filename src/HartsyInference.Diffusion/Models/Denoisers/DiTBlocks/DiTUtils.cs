@@ -164,6 +164,48 @@ public static unsafe class DiTUtils
         return output;
     }
 
+    /// <summary>Key padding bias <c>[batch, 1, 1, keys]</c> (F32) for one attention call. <paramref name="valid"/> holds
+    /// <c>batch·keys</c> host values, read as valid when non-zero; a valid key gets 0 and an invalid one gets
+    /// <paramref name="maskedValue"/>. Pass −∞ to exclude a key outright (docs/ATTENTION_CONTRACT.md §4: only −∞ in an
+    /// <c>AdditiveBias</c> excludes), or a finite sentinel where a route declares one. The tensor is staged for
+    /// <paramref name="backend"/> and joins <paramref name="scratch"/>; the caller releases it after the attention calls.</summary>
+    public static Tensor KeyPaddingBias(IBackend backend, ReadOnlySpan<float> valid, long batch, long keys, float maskedValue, List<Tensor> scratch)
+    {
+        if (valid.Length != batch * keys)
+            throw new ArgumentException($"The key mask must hold {batch * keys} values; got {valid.Length}.", nameof(valid));
+        Tensor host = new(new TensorShape([batch, 1, 1, keys]), DType.F32);
+        Span<float> destination = host.AsSpan<float>();
+        for (int i = 0; i < destination.Length; i++)
+            destination[i] = valid[i] != 0f ? 0f : maskedValue;
+        Tensor staged = StageHost(backend, host);
+        scratch.Add(staged);
+        return staged;
+    }
+
+    /// <summary>Makes a host-built tensor an activation of <paramref name="backend"/>, so every later reader shares one device
+    /// copy. On the CPU it is returned as it is; on a device it is copied up and the host copy disposed. Takes ownership of
+    /// <paramref name="host"/>.</summary>
+    public static Tensor StageHost(IBackend backend, Tensor host)
+    {
+        if (backend.Device.IsCpu)
+            return host;
+        Tensor device = new(host.Shape, host.DType);
+        try
+        {
+            backend.SliceRowsGeneric(device, host, 0);
+            return device;
+        }
+        catch
+        {
+            device.Dispose();
+            throw;
+        }
+        finally
+        {
+            host.Dispose();
+        }
+    }
+
     /// <summary>Splits a [B, S1+S2, D] tensor along the sequence dimension into [B, S1, D] and [B, S2, D].</summary>
     public static (Tensor first, Tensor second) SplitAlongSeqDim(Tensor combined, int firstSeqLen)
     {
