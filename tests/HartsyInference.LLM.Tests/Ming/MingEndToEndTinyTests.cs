@@ -3,7 +3,6 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Ming;
 using HartsyInference.LLM.Qwen4;
-using HartsyInference.LLM.Tests.Bailing;
 using HartsyInference.LLM.Transformer;
 using Xunit;
 
@@ -93,7 +92,7 @@ public sealed class MingEndToEndTinyTests
         {
             float[] query = model.ReadF32("query_tokens", out int[] queryShape);
             Assert.Equal(new[] { MingPrompt.QueryRows, textCfg.HiddenSize }, queryShape);
-            Dictionary<string, Tensor> comfy = BailingMoeV2TinyParityTests.ComfyTensors(model, BailingMoeV2TinyParityTests.Storage.F32);
+            Dictionary<string, Tensor> comfy = MingTinyCheckpoint.ComfyTensors(model, MingTinyCheckpoint.Storage.F32);
             foreach (Tensor t in comfy.Values) owned.Add(t);
             List<Tensor> allocated = [];
             Dictionary<string, Tensor> mapped = BailingMoeV2CheckpointMapper.Map(comfy, textCfg, allocated);
