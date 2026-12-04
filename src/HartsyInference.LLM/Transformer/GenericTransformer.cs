@@ -115,10 +115,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         return ProjectionOps.EnsureF32(t);
     }
 
-    /// <summary>True when every part can be byte-concatenated without losing a quantization companion.</summary>
-    /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight keeps its dequant scale on <see cref="Tensor.QuantInfo"/>,
-    /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale.
-    /// Fusion is a decode-time dispatch saving; the separate projections are already the packed-weight fast path.</remarks>
+    /// <summary>True when every part can be byte-concatenated without losing a quantization companion or a LoRA adjunct; see
+    /// <see cref="ProjectionOps.Fusable"/>.</summary>
     private static bool Fusable(params Tensor?[] parts) => ProjectionOps.Fusable(parts);
 
     /// <summary>Concatenates weight (<c>[N,K]</c>) or bias (<c>[N]</c>) tensors along dim 0 (output rows) via a plain byte-level copy — correct for any dtype, including block-quantized formats, since a GGUF/our quant block never spans two output rows. Load-time only, used to fuse separate Q/K/V or gate/up projections into a single larger GEMV dispatch. All parts must share dtype and (for 2D) K.</summary>

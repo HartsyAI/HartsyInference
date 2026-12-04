@@ -27,6 +27,7 @@
     <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- One spoken sentence (16 kHz mono) and Whisper-base's word times for it; the user-speech stand-in tests stream it. -->
     <None Include="Fixtures\Duo\user_speech_16k.*" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Duo\duo_intent_*.json" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

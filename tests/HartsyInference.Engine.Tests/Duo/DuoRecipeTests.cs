@@ -687,6 +687,23 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
     }
 
     [Fact]
+    public async Task IntentRowsWrittenByTheIntentAreWhatTheRunFolderReads()
+    {
+        // B5's output contract: the Intent's shared and body rows, written into the run folder, are the rows the recipe reads.
+        int width = DuoReleaseFixture.TextDim;
+        float[] shared = [.. Enumerable.Range(0, 4 * width).Select(i => i * 0.5f)];
+        float[][] bodies = [[.. Enumerable.Range(0, width).Select(i => -i - 1f)], [.. Enumerable.Range(0, 3 * width).Select(i => i + 100f)]];
+        HartsyInference.Engine.Features.DuoIntent.DuoIntentRunRows.Write(_release.RunFolder, shared, bodies, width);
+
+        DuoRunInput input = DuoRunInput.Read(Request(), (await Plan(Request())).EffectiveSettings, Config());
+        Assert.Equal(4, input.Sample.SharedDescriptionRows + input.Sample.SharedCueRows);
+        Assert.Equal([1, 3], input.Sample.Blocks.Select(b => b.BodyTextRows));
+        Assert.Equal(shared, input.Run.SharedText);
+        Assert.Equal(bodies[0], input.Run.BodyText[0]);
+        Assert.Equal(bodies[1], input.Run.BodyText[1]);
+    }
+
+    [Fact]
     public void TheSoundtrackKeepsEachBlocksOwnSpanOfTheClock()
     {
         Assert.Equal(new long[] { 0, 22667, 45334, 68000 }, Enumerable.Range(0, 4).Select(DuoRecipePipeline.FirstSample).ToArray());

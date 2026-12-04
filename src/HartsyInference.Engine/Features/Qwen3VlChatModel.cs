@@ -64,10 +64,33 @@ public sealed class Qwen3VlChatModel : IDisposable
     /// <param name="weightsPath">Weights elsewhere than the folder's shards: a directory of shards or one safetensors file holding the whole
     /// model under transformers' keys (e.g. a single-file repack).</param>
     /// <exception cref="InvalidDataException">The weights lack the vision tower or the text model's embedding, final norm or untied head.</exception>
-    public static Qwen3VlChatModel Open(string directory, IBackend backend, string? weightsPath = null)
+    public static Qwen3VlChatModel Open(string directory, IBackend backend, string? weightsPath = null) =>
+        Open(directory, backend, new Qwen3VlChatModelOptions { WeightsPath = weightsPath });
+
+    /// <summary>Opens a Qwen3-VL folder as <see cref="Open(string, IBackend, string?)"/> does, with the overrides in <paramref name="options"/>: an
+    /// overlay on the text model, another tokenizer, other video pixel bounds. The model takes ownership of the overlay; it is disposed with the
+    /// model, or here when the open fails.</summary>
+    /// <exception cref="InvalidDataException">As the other overload, or the overlay names a weight the checkpoint lacks.</exception>
+    public static Qwen3VlChatModel Open(string directory, IBackend backend, Qwen3VlChatModelOptions options)
     {
-        ArgumentNullException.ThrowIfNull(directory);
-        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(options);
+        try
+        {
+            ArgumentNullException.ThrowIfNull(directory);
+            ArgumentNullException.ThrowIfNull(backend);
+            return OpenCore(directory, backend, options);
+        }
+        catch
+        {
+            options.TextAdapter?.Dispose();
+            throw;
+        }
+    }
+
+    private static Qwen3VlChatModel OpenCore(string directory, IBackend backend, Qwen3VlChatModelOptions options)
+    {
+        string? weightsPath = options.WeightsPath;
+        Qwen3VlTextAdapter? adapter = options.TextAdapter;
         string configPath = Path.Combine(directory, HfCheckpointDirectory.ConfigFileName);
         Qwen3VlConfig config = Qwen3VlConfig.FromFile(configPath);
         Qwen3VlVisionConfig visionConfig;
@@ -86,16 +109,18 @@ public sealed class Qwen3VlChatModel : IDisposable
         Qwen3VlVisionEncoder? vision = null;
         try
         {
-            decoder = Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend);
+            // The decoder owns the adapter from here on, also when it fails to build.
+            decoder = Qwen3VlTextDecoder.FromWeights(weights.Weights, config, backend, adapter: Interlocked.Exchange(ref adapter, null));
             vision = new Qwen3VlVisionEncoder(visionConfig);
             vision.LoadWeights(VisionWeights(weights.Weights, source));
             (long imageMin, long imageMax, float[] mean, float[] std) = ReadProcessor(Path.Combine(directory, "preprocessor_config.json"), 65_536, 16_777_216);
             (long videoMin, long videoMax, _, _) = ReadProcessor(Path.Combine(directory, "video_preprocessor_config.json"), 128 * 32 * 32, 32 * 32 * 768);
+            (videoMin, videoMax) = options.VideoPixels ?? (videoMin, videoMax);
             Qwen3VlImageProcessor processor = new(visionConfig, (int)Math.Min(int.MaxValue, imageMin), (int)Math.Min(int.MaxValue, imageMax),
                 imageMean: mean, imageStd: std);
+            ILlmTokenizer? tokenizer = options.Tokenizer;
             string tokenizerPath = Path.Combine(directory, "tokenizer.json");
-            ILlmTokenizer? tokenizer = null;
-            if (File.Exists(tokenizerPath))
+            if (tokenizer is null && File.Exists(tokenizerPath))
             {
                 using FileStream stream = File.OpenRead(tokenizerPath);
                 tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
@@ -112,6 +137,7 @@ public sealed class Qwen3VlChatModel : IDisposable
         {
             vision?.Dispose();
             decoder?.Dispose();
+            adapter?.Dispose();
             weights.Dispose();
             throw;
         }
