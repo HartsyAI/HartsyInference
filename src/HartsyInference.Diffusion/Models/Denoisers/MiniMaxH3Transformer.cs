@@ -656,9 +656,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
 
     /// <summary>Shared H3 block implementation used by both the main 50-block trunk and each Fun control block.
     /// <paramref name="attention"/> picks the attention route. A dense bias is borrowed and applied only to the dense call; a tiled
-    /// bias only to the chunked call. Each throws here if it would run on the route it was not built for.</summary>
+    /// bias only to the chunked call. Each throws here if it would run on the route it was not built for.
+    /// <paramref name="duoAdalnTableRows"/> (Duo forwards only) reads the block's modulation from its precomputed table; see <see cref="Adaln"/>.</summary>
     private void ForwardNamedBlock(IBackend backend, ref Tensor h, Tensor tEmb, Tensor modIndex,
-        Tensor cos, Tensor sin, string p, int chunkRows, BlockAttention attention = default)
+        Tensor cos, Tensor sin, string p, int chunkRows, BlockAttention attention = default, int[]? duoAdalnTableRows = null)
     {
         int seq = (int)h.Shape[0];
         // A bias must run on the route it was built for. A dense bias on the chunked route, or a tile builder on the dense
@@ -672,7 +673,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         {
             throw new NotSupportedException($"A dense attention bias cannot run on the chunked route (seq={seq}, chunkRows={chunkRows}); use a tiled bias.");
         }
-        Tensor[] mod = Adaln(backend, tEmb, $"{p}.adaln_proj", expand: 6, modalities: 3);
+        Tensor[] mod = Adaln(backend, tEmb, $"{p}.adaln_proj", expand: 6, modalities: 3, duoAdalnTableRows);
         try
         {
             Tensor normed = Norm(backend, h, $"{p}.norm1.weight", _config.NormEps, BodyDType);
@@ -1186,24 +1187,15 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     }
 
     /// <summary>adaln projection: optional SiLU (dropped by the curve-basis checkpoints), one linear, split into
-    /// <paramref name="expand"/> chunks of <c>[rows*modalities, hidden]</c>.</summary>
-    private Tensor[] Adaln(IBackend backend, Tensor tEmb, string prefix, int expand, int modalities)
+    /// <paramref name="expand"/> chunks of <c>[rows*modalities, hidden]</c>. With <paramref name="duoTableRows"/> (Duo only), the
+    /// projection is read from the block's precomputed table instead, row <c>duoTableRows[r]*modalities + m</c> per time and modality.</summary>
+    private Tensor[] Adaln(IBackend backend, Tensor tEmb, string prefix, int expand, int modalities, int[]? duoTableRows = null)
     {
         int rows = (int)tEmb.Shape[0], hidden = _config.HiddenSize;
-        Tensor input = tEmb;
-        Tensor? silu = null;
-        if (!_config.UseAdalnCurves)
-        {
-            silu = new Tensor(tEmb.Shape, DType.F32);
-            backend.Silu(silu, tEmb);
-            input = silu;
-        }
-        // Linear sizes itself from the weight and the input row count, so shaping its output
-        // [rows*modalities, expand*hidden] is the free reinterpret the chunk split needs.
         int modRows = rows * modalities;
-        using Tensor proj = new Tensor(new TensorShape(modRows, (long)expand * hidden), DType.F32);
-        backend.Linear(proj, input, Require($"{prefix}.linear.weight"), Optional($"{prefix}.linear.bias"));
-        silu?.Dispose();
+        using Tensor proj = duoTableRows is null
+            ? AdalnProjection(backend, tEmb, prefix, modRows, (long)expand * hidden)
+            : DuoAdalnTableProjection(prefix, duoTableRows, modalities, (long)expand * hidden);
 
         Tensor[] parts = new Tensor[expand];
         for (int e = 0; e < expand; e++)
@@ -1212,6 +1204,22 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             backend.SliceLastDim(parts[e], proj, e * hidden);
         }
         return parts;
+    }
+
+    /// <summary>The adaln linear over <c>silu(tEmb)</c> (or the curve rows as they are), shaped <c>[modRows, width]</c>. Linear sizes itself
+    /// from the weight and the input row count, so that shape is the free reinterpret the chunk split needs.</summary>
+    private Tensor AdalnProjection(IBackend backend, Tensor tEmb, string prefix, int modRows, long width)
+    {
+        Tensor input = tEmb;
+        using Tensor? silu = _config.UseAdalnCurves ? null : new Tensor(tEmb.Shape, DType.F32);
+        if (silu is not null)
+        {
+            backend.Silu(silu, tEmb);
+            input = silu;
+        }
+        Tensor proj = new Tensor(new TensorShape(modRows, width), DType.F32);
+        backend.Linear(proj, input, Require($"{prefix}.linear.weight"), Optional($"{prefix}.linear.bias"));
+        return proj;
     }
 
     /// <summary>Per-token <c>out = h*(1+scale) + shift</c>. The modulation table is indexed per token inside the
@@ -1501,6 +1509,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         _disposed = true;
         foreach (Tensor t in _weights.Values) t.Dispose();
         _weights.Clear();
+        DisposeDuoAdalnTables();
         foreach (MiniMaxH3FunControlNet controlNet in _funControlNets)
         {
             controlNet.Dispose();

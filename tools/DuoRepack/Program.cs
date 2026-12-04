@@ -15,9 +15,12 @@ USAGE
                   [--input-qkv interleaved|blocks] [--drop-adaln] [--heads 56] [--head-dim 128]
       Merges the LoRA into every shard of the original-layout backbone (13 shards, about 66 GB BF16). The fused qkv comes out
       as [Q; K; V] blocks, the order the engine reads. --drop-adaln leaves out the 50 per-block adaln_proj layers (26 GB) for use
-      with the tables below. Needs disk for a full copy of the backbone.
+      with the tables below. Needs disk for a full copy of the backbone (about 40 GB with --drop-adaln). The Duo recipe reads
+      the output in place of the load-time merge when it is <release>/realization/merged, merged from that release's dcp.
   DuoRepack tables --backbone <dir> --out <dir> (--stage distill|causal | --times 0,0.0625,...) [--precision bf16|f32]
       The exact AdaLN tables of a fixed time list as <dir>/duo_adaln_tables.safetensors. distill is 5 times, causal 51.
+      The Duo recipe reads <release>/realization/adaln_tables/duo_adaln_tables.safetensors when present, else computes the
+      tables at load from the backbone's adaln_proj (bf16 precision).
 """;
 
 if (args.Length == 0 || args[0] is "-h" or "--help")
@@ -86,8 +89,8 @@ try
                 DropBlockAdalnProj = options.ContainsKey("--drop-adaln"),
             };
             IReadOnlyList<string> written = DuoRepacker.MergeBackbone(backbone, lora, outDir, merge, Console.WriteLine);
-            DuoRepackManifest.Write(outDir, written,
-                new Dictionary<string, string> { ["backbone"] = backbone, ["lora"] = loraPath }, notes);
+            // The recipe accepts this folder only for the release whose LoRA data and merge settings it records.
+            DuoRepackManifest.WriteMerge(outDir, written, backbone, loraPath, lora, merge, notes);
             break;
         }
         case "tables":
@@ -108,7 +111,10 @@ try
                 string other => throw new ArgumentException($"--precision must be bf16 or f32, not '{other}'."),
             };
             DuoRepacker.WriteAdalnTables(backbone, times, Path.Combine(outDir, "duo_adaln_tables.safetensors"), precision, Console.WriteLine);
-            DuoRepackManifest.Write(outDir, ["duo_adaln_tables.safetensors"], new Dictionary<string, string> { ["backbone"] = backbone }, notes);
+            DuoRepackManifest.Write(outDir, ["duo_adaln_tables.safetensors"], new Dictionary<string, string>
+            {
+                ["backbone"] = backbone, [DuoRepackManifest.BackboneIdentitySource] = DuoRepackManifest.BackboneIdentity(backbone),
+            }, notes);
             break;
         }
         default:

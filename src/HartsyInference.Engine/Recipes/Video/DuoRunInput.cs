@@ -72,7 +72,58 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
                 $"The run folder was made for {run.Steps} steps at shift {run.Shift}; the request asks for {settings.Steps} at {shift}."),
                 nameof(settings));
         }
+        RequireStageGrid(run.Steps, run.Shift, distilled);
         return new DuoRunInput(sample, run, cacheRows);
+    }
+
+    /// <summary>The flow times of the release's own sampler, which the AdaLN tables hold: <c>grid(51, shift 1)</c> for the causal releases,
+    /// <c>grid(5, shift 5)</c> for the distilled one.</summary>
+    public static float[] StageTimes(bool distilled) => distilled
+        ? DuoSchedule.Grid(DuoSchedule.DistillSteps, DuoSchedule.DistillShift)
+        : DuoSchedule.Grid(DuoSchedule.CausalSteps, DuoSchedule.CausalShift);
+
+    /// <summary>The first of <paramref name="needed"/> that <paramref name="held"/> lacks, compared by bits, or null.</summary>
+    public static float? MissingTime(IEnumerable<float> needed, IEnumerable<float> held)
+    {
+        HashSet<int> bits = [.. held.Select(BitConverter.SingleToInt32Bits)];
+        foreach (float time in needed)
+        {
+            if (!bits.Contains(BitConverter.SingleToInt32Bits(time)))
+            {
+                return time;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The step counts up to the release's own whose F32 grid at <paramref name="shift"/> lies on the stage grid bit for bit. Rounding
+    /// decides, not divisibility: at shift 1 the causal stage takes 1, 2, 5, 25 and 50, and the distilled stage at shift 5 takes 1, 2 and 4.</summary>
+    public static IReadOnlyList<int> StepsOnStageGrid(double shift, bool distilled)
+    {
+        float[] stage = StageTimes(distilled);
+        List<int> steps = [];
+        for (int n = 1; n < stage.Length; n++)
+        {
+            if (MissingTime(DuoSchedule.Grid(n, shift), stage) is null)
+            {
+                steps.Add(n);
+            }
+        }
+        return steps;
+    }
+
+    /// <summary>Refuses a run whose flow times the AdaLN tables cannot hold. The service checks a planned request before the weights load.</summary>
+    /// <exception cref="ArgumentException">A time of the run's grid is not on the stage grid.</exception>
+    private static void RequireStageGrid(int steps, double shift, bool distilled)
+    {
+        if (MissingTime(DuoSchedule.Grid(steps, shift), StageTimes(distilled)) is not float missing)
+        {
+            return;
+        }
+        IReadOnlyList<int> fitting = StepsOnStageGrid(shift, distilled);
+        throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+            $"{steps} steps at shift {shift} reach time {missing:R}, which is not on this release's {StageTimes(distilled).Length - 1}-step grid that the AdaLN tables hold. At shift {shift} the steps that fit are: {(fitting.Count == 0 ? "none" : string.Join(", ", fitting))}."),
+            nameof(steps));
     }
 
     /// <summary>Bytes of the history this run keeps on the backend: F32 keys and values for every row of every block.</summary>

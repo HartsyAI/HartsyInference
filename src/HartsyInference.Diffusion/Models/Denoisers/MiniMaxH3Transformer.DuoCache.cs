@@ -68,6 +68,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
             keyGroups.Add(g with { Start = g.Start + past, End = g.End + past });
         }
         KeyRangeSegment[] segments = DuoMask.Segments(DuoMask.Build(layout.Groups, keyGroups, DuoAttentionMode.Causal), seq, past + seq);
+        int[]? adalnRows = DuoAdalnTableRows(times);
 
         using Tensor tEmb = BuildTimeEmbedding(backend, times);
         using Tensor modIndex = BuildDuoModulationIndex(layout);
@@ -96,7 +97,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
                         keptKeys[block] = keys;
                         keptValues[block] = values;
                         return attn;
-                    }));
+                    }), adalnRows);
             }
 
             (Tensor video, Tensor? audio) = DuoHead(backend, stream, tEmb, layout, times.Length, audioRows is not null);

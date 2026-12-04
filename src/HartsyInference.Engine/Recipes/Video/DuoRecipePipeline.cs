@@ -56,6 +56,9 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         _codecWeights = new ResidentWeights(_backend, _codecs.Weights);
     }
 
+    /// <summary>The DiT this pipeline runs, for tests that inspect what it holds.</summary>
+    internal MiniMaxH3Transformer Transformer => _transformer;
+
     /// <inheritdoc/>
     public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings, IProgress<StepPreview>? progress,
         CancellationToken cancel)

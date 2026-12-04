@@ -11,9 +11,9 @@ namespace HartsyInference.Diffusion.Tests.Duo;
 /// visibility rules reach the output; they are not parity with upstream Duo (that is the L0/L1 step, against the Python reference).</summary>
 public sealed class MiniMaxH3DuoForwardTests
 {
-    private const int Hidden = 8, Heads = 2, HeadDim = 96, Inner = Heads * HeadDim, Ffn = 16, TextDim = 5;
-    private const int VideoIn = 96, AudioIn = 32, TimeEmbedDim = 6, TimeEmbedHidden = 8;
-    private const int VideoRowCount = 12, AudioRowCount = 6, TextRowCount = 5;
+    internal const int Hidden = 8, Heads = 2, HeadDim = 96, Inner = Heads * HeadDim, Ffn = 16, TextDim = 5;
+    internal const int VideoIn = 96, AudioIn = 32, TimeEmbedDim = 6, TimeEmbedHidden = 8;
+    internal const int VideoRowCount = 12, AudioRowCount = 6, TextRowCount = 5;
 
     [Fact]
     public void CausalReferenceRowsDoNotSeeNoisyRows()
@@ -448,7 +448,7 @@ public sealed class MiniMaxH3DuoForwardTests
 
     /// <summary>A layout over <paramref name="groups"/>, with positions that continue from <paramref name="rowOffset"/> so that a
     /// cached layout and the full layout it splits from carry the same rotary angles for the same rows.</summary>
-    private static DuoLayout CachedLayout(IReadOnlyList<DuoGroup> groups, int[] tags, int[] timeIds, int[] videoRows, int[] textRows,
+    internal static DuoLayout CachedLayout(IReadOnlyList<DuoGroup> groups, int[] tags, int[] timeIds, int[] videoRows, int[] textRows,
         int[] textSource, IReadOnlyList<int> noisy, int rowOffset)
     {
         int length = tags.Length;
@@ -477,11 +477,11 @@ public sealed class MiniMaxH3DuoForwardTests
         return result;
     }
 
-    private static IReadOnlyList<DuoGroup> RefinerGroups() => [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, TextRowCount)];
+    internal static IReadOnlyList<DuoGroup> RefinerGroups() => [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, TextRowCount)];
 
     private static float[] Times() => [0f, 0.7f];
 
-    private static DuoSampleInput OneBlock() => new()
+    internal static DuoSampleInput OneBlock() => new()
     {
         SampleId = 7,
         SharedDescriptionRows = 2,
@@ -502,12 +502,14 @@ public sealed class MiniMaxH3DuoForwardTests
         NoisyBlocks = [0],
     };
 
-    private static MiniMaxH3Transformer Transformer()
+    /// <summary>The tiny model: <paramref name="layers"/> blocks (block 0 has the same weights at any count), with or without the block
+    /// <c>adaln_proj</c> weights.</summary>
+    internal static MiniMaxH3Transformer Transformer(int layers = 1, bool blockAdaln = true, Action<Dictionary<string, Tensor>>? edit = null)
     {
         MiniMaxH3Transformer transformer = new(new MiniMaxH3Config
         {
             HiddenSize = Hidden,
-            NumLayers = 1,
+            NumLayers = layers,
             TokenRefinerNumLayers = 1,
             NumAttentionHeads = Heads,
             AttentionHeadDim = HeadDim,
@@ -519,7 +521,24 @@ public sealed class MiniMaxH3DuoForwardTests
             TimeEmbedHiddenSize = TimeEmbedHidden,
             TimeEmbedDim = TimeEmbedDim,
         });
-        transformer.LoadWeights(new Dictionary<string, Tensor>
+        Dictionary<string, Tensor> weights = Weights(layers);
+        edit?.Invoke(weights);
+        if (!blockAdaln)
+        {
+            foreach (string key in weights.Keys.Where(k => k.StartsWith("blocks.", StringComparison.Ordinal) && k.Contains(".adaln_proj.", StringComparison.Ordinal)).ToList())
+            {
+                weights[key].Dispose();
+                weights.Remove(key);
+            }
+        }
+        transformer.LoadWeights(weights);
+        return transformer;
+    }
+
+    /// <summary>The tiny model's weights, owned by the caller.</summary>
+    internal static Dictionary<string, Tensor> Weights(int layers = 1)
+    {
+        Dictionary<string, Tensor> weights = new()
         {
             ["video_patch_proj.weight"] = Weight(Hidden, VideoIn, 10),
             ["audio_patch_proj.weight"] = Weight(Hidden, AudioIn, 11),
@@ -548,20 +567,34 @@ public sealed class MiniMaxH3DuoForwardTests
             ["final_layer.adaln_proj.linear.weight"] = Weight(2 * Hidden, TimeEmbedDim, 24),
             ["final_layer.video_out.weight"] = Weight(VideoIn, Hidden, 25),
             ["final_layer.audio_out.weight"] = Weight(AudioIn, Hidden, 26),
-        });
-        return transformer;
+        };
+        for (int layer = 1; layer < layers; layer++)
+        {
+            int seed = 100 * layer;
+            string p = $"blocks.{layer}";
+            weights[$"{p}.norm1.weight"] = Ones(Hidden);
+            weights[$"{p}.norm2.weight"] = Ones(Hidden);
+            weights[$"{p}.adaln_proj.linear.weight"] = Weight(6 * Hidden * 3, TimeEmbedDim, seed);
+            weights[$"{p}.attn.qkv_proj.weight"] = Weight(3 * Inner, Hidden, seed + 1);
+            weights[$"{p}.attn.q_norm.weight"] = Ones(HeadDim);
+            weights[$"{p}.attn.k_norm.weight"] = Ones(HeadDim);
+            weights[$"{p}.attn.out_proj.weight"] = Weight(Hidden, Inner, seed + 2);
+            weights[$"{p}.mlp.fc1.weight"] = Weight(2 * Ffn, Hidden, seed + 3);
+            weights[$"{p}.mlp.fc2.weight"] = Weight(Hidden, Ffn, seed + 4);
+        }
+        return weights;
     }
 
     private static Tensor Weight(int rows, int cols, int seed) => MakeTensor(new TensorShape(rows, cols), Values(seed, rows * cols, 0.2f));
 
-    private static Tensor MakeTensor(TensorShape shape, float[] values)
+    internal static Tensor MakeTensor(TensorShape shape, float[] values)
     {
         Tensor tensor = new(shape, DType.F32);
         values.AsSpan().CopyTo(tensor.AsSpan<float>());
         return tensor;
     }
 
-    private static float[] Values(int seed, int count, float scale = 1f)
+    internal static float[] Values(int seed, int count, float scale = 1f)
     {
         float[] data = new float[count];
         for (int i = 0; i < count; i++)
