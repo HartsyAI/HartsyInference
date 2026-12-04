@@ -51,16 +51,22 @@ public static class DuoReferenceImage
     }
 
     /// <summary>The normalised posterior-mean latent <c>[1, 24, 1, height/16, width/16]</c> of a fitted RGB24 portrait, in float32 and not yet
-    /// rounded. The caller owns the result.</summary>
+    /// rounded. The encode runs with exact F32 GEMMs (<see cref="ExactGemmScope"/>, no TF32), as upstream encodes in float32: the reference
+    /// conditions every block of the clip. The caller owns the result.</summary>
     public static Tensor EncodeLatent(IBackend backend, MiniMaxH3VideoVaeEncoder encoder, ReadOnlySpan<byte> fitted, int width, int height)
     {
+        ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(encoder);
         int ratio = encoder.Config.VaeRatio;
         if (width % ratio != 0 || height % ratio != 0)
         {
             throw new ArgumentException($"The reference must be a multiple of {ratio} pixels on each side; got {width}x{height}.");
         }
-        Tensor latent = encoder.EncodeUnitRgbFrame(backend, fitted, width, height);
+        Tensor latent;
+        using (new ExactGemmScope(backend))
+        {
+            latent = encoder.EncodeUnitRgbFrame(backend, fitted, width, height);
+        }
         if (latent.Shape[2] != 1 || latent.Shape[3] != height / ratio || latent.Shape[4] != width / ratio)
         {
             latent.Dispose();

@@ -27,27 +27,28 @@ public sealed class DuoReferenceEncodeRealWeightParityTests(ITestOutputHelper ou
     public void TheCpuEncodeMatchesUpstream()
     {
         using CpuBackend backend = new();
-        Assert.True(Run(backend) <= 1e-5);
+        Assert.True(Run(backend).RelRms <= 1e-5);
     }
 
-    /// <summary>With TF32 off (<c>numerics.noTf32</c>, read at construction) the CUDA convolutions are plain F32 and held to the CPU bound.</summary>
+    /// <summary>The wired encode scopes exact F32 GEMMs itself, so a default CUDA backend (TF32 elsewhere) gives what a backend built with
+    /// <c>numerics.noTf32</c> gives, and both are held to the CPU bound.</summary>
     [Trait("Category", "GpuIntegration")]
     [CudaRealWeightsFact("DUO_L3_VAE", "DUO_L3_IMAGE", "DUO_L3_REFERENCE")]
-    public void TheCudaEncodeWithoutTf32MatchesUpstream()
+    public void TheCudaEncodeIsExactF32OnADefaultBackend()
     {
-        using IBackend backend = OpenCuda(noTf32: true);
-        Assert.True(Run(backend) <= 1e-5);
+        (double exactRms, float[] exact) = RunOn(noTf32: true);
+        (double wiredRms, float[] wired) = RunOn(noTf32: false);
+        double lanes = RelRms(wired, exact, out double lanesMax);
+        output.WriteLine($"default backend vs noTf32 backend: relRMS {lanes:E2}, max |diff| {lanesMax:E2}");
+        Assert.True(exactRms <= 1e-5 && wiredRms <= 1e-5);
+        Assert.True(lanes <= 1e-6);
     }
 
-    /// <summary>The default CUDA lane multiplies in TF32 (10-bit mantissa), which costs about three decimal places against F32.</summary>
-    [Trait("Category", "GpuIntegration")]
-    [CudaRealWeightsFact("DUO_L3_VAE", "DUO_L3_IMAGE", "DUO_L3_REFERENCE")]
-    public void TheDefaultCudaEncodeStaysNearUpstream()
+    private (double RelRms, float[] Latent) RunOn(bool noTf32)
     {
-        using IBackend backend = OpenCuda(noTf32: false);
-        Assert.True(Run(backend) <= 5e-3);
+        using IBackend backend = OpenCuda(noTf32);
+        return Run(backend);
     }
-
     private static IBackend OpenCuda(bool noTf32)
     {
         bool? previous = KnobStore.HasOverride(EngineKnobs.NoTf32) ? EngineKnobs.NoTf32.Value : null;
@@ -69,7 +70,7 @@ public sealed class DuoReferenceEncodeRealWeightParityTests(ITestOutputHelper ou
         }
     }
 
-    private double Run(IBackend backend)
+    private (double RelRms, float[] Latent) Run(IBackend backend)
     {
         string[] paths = Variables.Select(v => Environment.GetEnvironmentVariable(v)!).ToArray();
         using SafeTensorsLoader reference = new();
@@ -105,19 +106,10 @@ public sealed class DuoReferenceEncodeRealWeightParityTests(ITestOutputHelper ou
             using Tensor latent = DuoReferenceImage.EncodeLatent(backend, encoder, fitted, width, height);
             backend.FreeWeights(encoder.EnumerateWeights());
             using Tensor expected = reference.GetTensor("latent_f32");
-            ReadOnlySpan<float> a = latent.AsReadOnlySpan<float>(), e = expected.AsReadOnlySpan<float>();
-            Assert.Equal(e.Length, a.Length);
-            double diff = 0, norm = 0, maxAbs = 0;
-            for (int i = 0; i < e.Length; i++)
-            {
-                double d = a[i] - e[i];
-                diff += d * d;
-                norm += (double)e[i] * e[i];
-                maxAbs = Math.Max(maxAbs, Math.Abs(d));
-            }
-            double relRms = Math.Sqrt(diff / norm);
+            float[] actual = latent.AsReadOnlySpan<float>().ToArray();
+            double relRms = RelRms(actual, expected.AsReadOnlySpan<float>(), out double maxAbs);
             output.WriteLine($"{backend.GetType().Name} {width}x{height}: encode {watch.ElapsedMilliseconds} ms, relRMS {relRms:E2}, max |diff| {maxAbs:E2}");
-            return relRms;
+            return (relRms, actual);
         }
         finally
         {
@@ -126,5 +118,20 @@ public sealed class DuoReferenceEncodeRealWeightParityTests(ITestOutputHelper ou
                 tensor.Dispose();
             }
         }
+    }
+
+    private static double RelRms(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected, out double maxAbs)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double diff = 0, norm = 0;
+        maxAbs = 0;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            double d = actual[i] - expected[i];
+            diff += d * d;
+            norm += (double)expected[i] * expected[i];
+            maxAbs = Math.Max(maxAbs, Math.Abs(d));
+        }
+        return Math.Sqrt(diff / norm);
     }
 }
