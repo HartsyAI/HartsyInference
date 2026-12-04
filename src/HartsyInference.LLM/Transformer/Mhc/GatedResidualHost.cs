@@ -15,12 +15,25 @@ public static class GatedResidualHost
     /// <param name="hcNorm">RMSNorm weight, <c>n * d</c> values (applied as <c>1 + w</c>).</param>
     /// <param name="down">Low-rank down projection, <c>[r, n * d]</c>.</param>
     /// <param name="up">Low-rank up projection, <c>[n * d, r]</c>.</param>
-    /// <param name="injectWeight">Block-inject projection, <c>[n, n * d]</c>; null for the final mixer.</param>
+    /// <param name="injectWeight">Block-inject projection, <c>[n, n * d]</c>; empty for the final mixer (then pass an empty <paramref name="inject"/> too).</param>
+    /// <param name="scratch">Caller-owned scratch of <c>2 * n * d + r</c> values, so a per-token call allocates nothing.</param>
     public static void Read(ReadOnlySpan<float> x, int n, int d, int r, float eps, ReadOnlySpan<float> hcNorm,
-        ReadOnlySpan<float> down, ReadOnlySpan<float> up, ReadOnlySpan<float> injectWeight, Span<float> mixed, Span<float> inject)
+        ReadOnlySpan<float> down, ReadOnlySpan<float> up, ReadOnlySpan<float> injectWeight, Span<float> mixed, Span<float> inject,
+        Span<float> scratch)
     {
         int D = n * d;
-        float[] xn = new float[D], lowRank = new float[r], gate = new float[D];
+        Check(x.Length == D, nameof(x), D);
+        Check(hcNorm.Length == D, nameof(hcNorm), D);
+        Check(down.Length == r * D, nameof(down), r * D);
+        Check(up.Length == D * r, nameof(up), D * r);
+        Check(mixed.Length == d, nameof(mixed), d);
+        if (!inject.IsEmpty)
+        {
+            Check(inject.Length == n, nameof(inject), n);
+            Check(injectWeight.Length == n * D, nameof(injectWeight), n * D);
+        }
+        Check(scratch.Length == 2 * D + r, nameof(scratch), 2 * D + r);
+        Span<float> xn = scratch.Slice(0, D), gate = scratch.Slice(D, D), lowRank = scratch.Slice(2 * D, r);
         for (int g = 0; g < n; g++)
         {
             double ss = 0;
@@ -58,11 +71,23 @@ public static class GatedResidualHost
         }
     }
 
+    /// <summary>Scratch length <see cref="Read"/> needs for a stream of <paramref name="n"/> groups of <paramref name="d"/> values.</summary>
+    public static int ScratchLength(int n, int d, int r) => 2 * n * d + r;
+
     /// <summary>The write side: <c>y[g, c] = x[g, c] + inject[g] * sub[c]</c> for every group g.</summary>
     public static void Write(ReadOnlySpan<float> x, ReadOnlySpan<float> inject, ReadOnlySpan<float> sub, int n, int d, Span<float> y)
     {
+        Check(x.Length == n * d, nameof(x), n * d);
+        Check(inject.Length == n, nameof(inject), n);
+        Check(sub.Length == d, nameof(sub), d);
+        Check(y.Length == n * d, nameof(y), n * d);
         for (int g = 0; g < n; g++)
             for (int c = 0; c < d; c++)
                 y[g * d + c] = x[g * d + c] + inject[g] * sub[c];
+    }
+
+    private static void Check(bool ok, string name, int expected)
+    {
+        if (!ok) throw new ArgumentException($"{name} must have {expected} values.", name);
     }
 }

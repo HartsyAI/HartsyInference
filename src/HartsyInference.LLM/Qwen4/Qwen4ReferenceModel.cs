@@ -162,10 +162,11 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         float[] injW = withInject ? _w[hc + "block_inject_weight.weight"] : [];  // [n, D]
         float[] mixed = new float[T * _d];
         float[]? inject = withInject ? new float[T * _n] : null;
+        float[] scratch = new float[GatedResidualHost.ScratchLength(_n, _d, _r)];   // allocated once per call, reused per token
         for (int t = 0; t < T; t++)
         {
             GatedResidualHost.Read(x.AsSpan(t * _D, _D), _n, _d, _r, _cfg.RmsNormEps, hcNorm, down, up, injW,
-                mixed.AsSpan(t * _d, _d), inject is null ? [] : inject.AsSpan(t * _n, _n));
+                mixed.AsSpan(t * _d, _d), inject is null ? [] : inject.AsSpan(t * _n, _n), scratch);
         }
         return new GatedOut(mixed, inject);
     }
