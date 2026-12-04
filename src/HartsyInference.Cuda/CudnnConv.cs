@@ -137,13 +137,21 @@ internal sealed class CudnnConv : IDisposable
 
     private const long UidX = 1, UidW = 2, UidY = 3;
 
+    private static string ForwardKey(long n, long c, long h, long wIn, long k, long r, long s, long strideH, long strideW, long padH, long padWPre, long padWPost,
+        int dataType, long dilationH, long dilationW, bool exactFloat) =>
+        $"f|{n},{c},{h},{wIn}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}{(exactFloat ? "|x" : "")}";
+
+    /// <summary>Whether a plan for this forward convolution is already built: a caller that must not build one now (a stream capture is open) asks first.</summary>
+    public bool HasForwardPlan(long n, long c, long h, long wIn, long k, long r, long s, long strideH, long strideW, long padH, long padW, int dataType, bool exactFloat) =>
+        _plans.ContainsKey(ForwardKey(n, c, h, wIn, k, r, s, strideH, strideW, padH, padW, padW, dataType, 1, 1, exactFloat));
+
     /// <summary>Runs X[n,c,h,w] ⊛ W[k,c,r,s] → Y[n,k,outH,outW]. All pointers are device buffers of <paramref name="dataType"/> (CUDNN_DATA_HALF / CUDNN_DATA_BFLOAT16), contiguous NCHW. W-padding may be asymmetric (<paramref name="padWPre"/> zeros before, <paramref name="padWPost"/> after) — the backend graph API keeps PRE/POST paddings as separate attributes, which lets causal (left-padded) 1D convs run without an explicit pad-copy.</summary>
     public unsafe void Execute(ulong x, ulong w, ulong y,
         long n, long c, long h, long wIn, long k, long r, long s,
         long outH, long outW, long strideH, long strideW, long padH, long padWPre, long padWPost, int dataType,
         long dilationH = 1, long dilationW = 1, bool exactFloat = false)
     {
-        string key = $"f|{n},{c},{h},{wIn}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}{(exactFloat ? "|x" : "")}";
+        string key = ForwardKey(n, c, h, wIn, k, r, s, strideH, strideW, padH, padWPre, padWPost, dataType, dilationH, dilationW, exactFloat);
         Plan plan = _plans.GetOrAdd(key, _ =>
         {
             string family = $"f|{n},{c},{h}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";

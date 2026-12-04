@@ -39,9 +39,11 @@ public sealed class DepthPro2StageTimingTests(ITestOutputHelper output)
         DepthPro2FocalEstimator estimator = new(focalLoader.GetAllTensors());
         // HARTSY_DEPTHPRO2_NOCONVF32=1 runs the F32 convolutions on im2col + cuBLAS (numerics.convCudnnF32 off), for an interleaved A/B of the cuDNN route.
         bool convF32Off = Environment.GetEnvironmentVariable("HARTSY_DEPTHPRO2_NOCONVF32") == "1";
+        bool? convF32Previous = KnobStore.HasOverride(EngineKnobs.ConvCudnnF32) ? EngineKnobs.ConvCudnnF32.Value : null;
         if (convF32Off) KnobStore.Set(EngineKnobs.ConvCudnnF32, false);
         using CudaBackend device = new(0, Ernie5ModelGpuParityTests.PtxDirectory());
-        KnobStore.Clear(EngineKnobs.ConvCudnnF32);
+        if (convF32Previous is { } previousValue) KnobStore.Set(EngineKnobs.ConvCudnnF32, previousValue);
+        else KnobStore.Clear(EngineKnobs.ConvCudnnF32);
         int runs = int.TryParse(Environment.GetEnvironmentVariable(RunsVariable), out int n) && n > 0 ? n : 5;
         const int width = 1024, height = 576;
         byte[] image = Frame(width, height);

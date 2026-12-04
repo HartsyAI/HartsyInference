@@ -29,6 +29,7 @@ public sealed class VaeDecodeConvRouteGpuTests(ITestOutputHelper output)
             for (int arm = 0; arm < 2; arm++)
             {
                 bool route = arm == 1;
+                bool? previous = KnobStore.HasOverride(EngineKnobs.ConvCudnnF32) ? EngineKnobs.ConvCudnnF32.Value : null;
                 KnobStore.Set(EngineKnobs.ConvCudnnF32, route);
                 try
                 {
@@ -56,7 +57,8 @@ public sealed class VaeDecodeConvRouteGpuTests(ITestOutputHelper output)
                 }
                 finally
                 {
-                    KnobStore.Clear(EngineKnobs.ConvCudnnF32);
+                    if (previous is { } p) KnobStore.Set(EngineKnobs.ConvCudnnF32, p);
+                    else KnobStore.Clear(EngineKnobs.ConvCudnnF32);
                 }
             }
 

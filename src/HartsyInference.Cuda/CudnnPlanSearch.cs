@@ -105,11 +105,13 @@ internal static class CudnnPlanSearch
         }
     }
 
-    /// <summary>True when the engine carries a note that means its F32 result is not plain F32: tensor-core math (TF32 for F32 operands), inputs converted
-    /// down, or a reduced-precision reduction.</summary>
-    private static bool IsReducedPrecision(nint cfg) =>
-        (ReadNotes(cfg, out _) & ((1 << CUDNN_NUMERICAL_NOTE_TENSOR_CORE) | (1 << CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS)
-            | (1 << CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION))) != 0;
+    /// <summary>The notes that mean an engine's F32 result is not plain F32 (the exact lane skips these engines): tensor-core math (TF32 for F32 operands), down-converted
+    /// inputs, a reduced-precision reduction, and the FFT and Winograd algorithms, which round differently from a direct convolution (FFT error grows with the size).</summary>
+    private const int ExactExcludedNotes = (1 << CUDNN_NUMERICAL_NOTE_TENSOR_CORE) | (1 << CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS)
+        | (1 << CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION) | (1 << CUDNN_NUMERICAL_NOTE_FFT) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD)
+        | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_4x4) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_6x6) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_13x13);
+
+    private static bool IsReducedPrecision(nint cfg) => (ReadNotes(cfg, out _) & ExactExcludedNotes) != 0;
 
     /// <summary>Logs once per (<paramref name="what"/>, engine, shape) the first time this process sees a
     /// nondeterministic engine land for it, whether it was picked (knob off, or no deterministic alternative) or
