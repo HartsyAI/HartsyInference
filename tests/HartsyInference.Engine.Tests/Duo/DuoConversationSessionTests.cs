@@ -38,7 +38,12 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void TypedTurn_DecisionsBecomeBlocksAndOutputs()
     {
-        using Harness h = Open(chunk => chunk switch { 2 => DuoConversationFakes.Say("ok"), 3 => DuoConversationFakes.Say("go"), _ => DuoConversationFakes.Listen() });
+        using Harness h = Open(chunk => chunk switch
+        {
+            2 => DuoConversationFakes.Say("ok"),
+            3 => DuoConversationFakes.Say("go"),
+            _ => DuoConversationFakes.Listen(),
+        });
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = Drain(h.Session);
 
@@ -57,7 +62,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.All(chunks, c => Assert.True(c.Timings.DenoiseMilliseconds > 0 && c.Timings.WallMilliseconds >= c.Timings.DenoiseMilliseconds));
         DuoStreamOutput end = h.Session.End();
         Assert.Equal(chunks.Count - 1, Assert.Single(end.Video).Block);
-        Assert.Throws<InvalidOperationException>(() => h.Session.Next());
+        Assert.ThrowsAny<InvalidOperationException>(() => h.Session.Next());
         AudioBuffer track = DuoConversationSession.Soundtrack([.. chunks.Skip(1).Select(c => c.Audio), end.Audio]);
         Assert.Equal(DuoRecipePipeline.FirstSample(chunks.Count), track.Channels[0].Length);
     }
@@ -119,10 +124,13 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void TurnDuringReply_InterruptsAtTheNextBlock()
     {
-        using Harness h = Open(chunk => chunk < 9 ? (chunk < 2 ? DuoConversationFakes.Listen() : DuoConversationFakes.Say("and so on")) : DuoConversationFakes.Listen());
+        using Harness h = Open(chunk => chunk is >= 2 and < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen());
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [];
-        for (int k = 0; k < 4; k++) chunks.Add(h.Session.Next()!);
+        for (int k = 0; k < 4; k++)
+        {
+            chunks.Add(h.Session.Next()!);
+        }
         Assert.True(chunks[3].Speak);
         h.Session.Push(DuoUserTurn.FromText(2.0, "wait stop"));
         chunks.AddRange(Drain(h.Session));
@@ -171,10 +179,16 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         using Harness h = Open(chunk => chunk >= 2 && chunk < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen(), silence);
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [];
-        for (int k = 0; k < 4; k++) chunks.Add(h.Session.Next()!);
+        for (int k = 0; k < 4; k++)
+        {
+            chunks.Add(h.Session.Next()!);
+        }
         h.Session.Push(DuoUserTurn.FromSpeech(2.5, new float[11_333]));
         Assert.Equal(1, h.Session.SkippedTurns);
-        for (int k = 0; k < 2; k++) chunks.Add(h.Session.Next()!);
+        for (int k = 0; k < 2; k++)
+        {
+            chunks.Add(h.Session.Next()!);
+        }
         Assert.All(chunks, c => Assert.False(c.Interrupted));
         Assert.True(chunks[^1].Speak);
         h.Session.Push(DuoUserTurn.FromText(4.5, "wait stop"));
@@ -226,7 +240,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
             other.Join();
         });
         Assert.NotNull(chunk);
-        Assert.Contains("one call at a time", Assert.IsType<InvalidOperationException>(refused).Message, StringComparison.Ordinal);
+        Assert.Contains("one call at a time", Assert.IsAssignableFrom<InvalidOperationException>(refused).Message, StringComparison.Ordinal);
     }
 
     /// <summary>The distilled release in a conversation: its re-noise solver at the release's own 4 steps and shift 5 (the plan leaves the shift
@@ -275,14 +289,14 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         output.WriteLine(error.Message);
         Assert.Contains("does not fit", error.Message, StringComparison.Ordinal);
         Assert.Contains("history", error.Message, StringComparison.Ordinal);
-        Assert.Contains("Intent layers on the other device", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Lower the history window or the resolution", error.Message, StringComparison.Ordinal);
         Assert.Equal(0, device.Placements);
         Assert.True(asr.Disposed);
     }
 
     /// <summary>A block that fails on the device leaves no weight placed by the conversation (the books count placed weights; the history cache and
-    /// the decoders' tensors are freed by their owners on dispose, not booked here), faults the session (the Intent and the history may disagree), and disposing
-    /// leaves the device as it was. An Intent failure faults it the same way without touching the device.</summary>
+    /// the decoders' tensors are freed by their owners on dispose, not booked here), faults the session (the Intent and the history may disagree),
+    /// and disposing leaves the device as it was. An Intent failure faults it the same way without touching the device.</summary>
     [Fact]
     public void FailureInAPhase_LeavesNoDeviceMemory()
     {
@@ -296,10 +310,10 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
             long steady = device.ResidentBytes;
             int placed = device.Placements;
             h.FailDecode = true;
-            Assert.Contains("injected decode", Assert.Throws<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
+            Assert.Contains("injected decode", Assert.ThrowsAny<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
             Assert.True(device.Placements > placed);
             Assert.Equal(steady, device.ResidentBytes);
-            Assert.Contains("failed", Assert.Throws<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
+            Assert.Contains("failed", Assert.ThrowsAny<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
         }
         // The session is gone and the cached pipeline is not: nothing the conversation placed is left on the device.
         Assert.Equal(0, device.ResidentBytes);
@@ -311,7 +325,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.NotNull(intent.Session.Next());
         long before = device.ResidentBytes;
         int placements = device.Placements;
-        Assert.Contains("injected Intent", Assert.Throws<InvalidOperationException>(() => intent.Session.Next()).Message, StringComparison.Ordinal);
+        Assert.Contains("injected Intent", Assert.ThrowsAny<InvalidOperationException>(() => intent.Session.Next()).Message, StringComparison.Ordinal);
         Assert.Equal(placements, device.Placements);
         Assert.Equal(before, device.ResidentBytes);
     }
@@ -338,7 +352,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         output.WriteLine($"mp4: {record.Mp4Path ?? "not muxed (ffmpeg absent here)"}");
     }
 
-    /// <summary>A conversation that ends exactly at the cap was not stopped by it; a folder that already holds files is refused, since leftover frames
+    /// <summary>A conversation that ends exactly at the cap was not stopped by it; a folder that already holds files is refused, since leftover
+    /// frames
     /// would join the video.</summary>
     [Fact]
     public void Recorder_EndingAtTheCapIsNotCappedAndAUsedFolderIsRefused()
@@ -355,7 +370,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
             DuoConversationRecorder.Run(again.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7)).Message, StringComparison.Ordinal);
     }
 
-    /// <summary>A cancelled run keeps what ran before it: the frames published so far, the table and the soundtrack, and says it was cancelled.</summary>
+    /// <summary>A cancelled run keeps what ran before it: the frames published so far, the table and the soundtrack, and says it was
+    /// cancelled.</summary>
     [Fact]
     public void Recorder_CancelledWritesWhatRan()
     {
@@ -404,16 +420,56 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.False(device.Holds(videoWeight) || device.Holds(audioWeight));
     }
 
+    /// <summary>A call from inside a running call on the same thread (a progress callback) is refused, the dispose too, and the outer pull
+    /// finishes. An end cancelled while it waits for the devices does not close the conversation.</summary>
+    [Fact]
+    public void ReentrantCalls_AreRefusedAndACancelledEndCanBeRetried()
+    {
+        int waits = 0;
+        using Harness h = Open(_ => DuoConversationFakes.Listen(), acquire: token =>
+        {
+            waits++;
+            token.ThrowIfCancellationRequested();
+            return new Nothing();
+        });
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        Exception? inner = null, dispose = null;
+        DuoConversationChunk? chunk = h.Session.Next(_ =>
+        {
+            inner ??= Record.Exception(() => h.Session.Next());
+            dispose ??= Record.Exception(h.Session.Dispose);
+        });
+        Assert.NotNull(chunk);
+        Assert.Contains("inside a running one", Assert.IsAssignableFrom<InvalidOperationException>(inner).Message, StringComparison.Ordinal);
+        Assert.Contains("inside one of its own calls", Assert.IsAssignableFrom<InvalidOperationException>(dispose).Message, StringComparison.Ordinal);
+        using CancellationTokenSource cancelled = new();
+        cancelled.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => h.Session.End(cancelled.Token));
+        Assert.Single(h.Session.End().Video);
+        Assert.True(waits >= 3);
+    }
+
+    private sealed class Nothing : IDisposable
+    {
+        public void Dispose()
+        {
+        }
+    }
+
     private static List<DuoConversationChunk> Drain(DuoConversationSession session)
     {
         List<DuoConversationChunk> chunks = [];
-        while (session.Next() is { } chunk) chunks.Add(chunk);
+        while (session.Next() is { } chunk)
+        {
+            chunks.Add(chunk);
+        }
         return chunks;
     }
 
     /// <param name="keep">Takes the pipeline instead of the session owning it, as the engine's cache keeps it past a conversation.</param>
     private Harness Open(Func<int, int[]> script, IDuoUserSpeechTranscriber? asr = null, DuoTrackingDevice? device = null,
-        Action<DuoRecipePipeline>? keep = null, bool distilled = false, int windowFrames = 51, (Tensor Video, Tensor Audio)? codecWeights = null)
+        Action<DuoRecipePipeline>? keep = null, bool distilled = false, int windowFrames = 51, (Tensor Video, Tensor Audio)? codecWeights = null,
+        Func<CancellationToken, IDisposable>? acquire = null)
     {
         IBackend backend = device?.Backend ?? _cpu;
         Failure failure = new();
@@ -424,7 +480,11 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         }
         DuoRecipePipeline pipeline = new DuoRecipe(distilled).Build(
             new RecipeContext { CheckpointPath = (distilled ? _distilled : _release).Release, Backend = backend },
-            (_, _) => codecs with { Video = b => new DuoVideoStreamDecoder(b, window => failure.Fail ? throw new InvalidOperationException("injected decode failure") : Decoded(window)) });
+            (_, _) => codecs with
+            {
+                Video = b => new DuoVideoStreamDecoder(b,
+                    window => failure.Fail ? throw new InvalidOperationException("injected decode failure") : Decoded(window)),
+            });
         try
         {
             DuoConversationForward forward = new(Width) { Script = script };
@@ -432,13 +492,14 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
             DuoIntentStream stream = new(forward, tokens, "<chunk_708>", "A tiny test assistant.", new DuoIntentStreamOptions(MaxNewTokens: 16));
             IDuoRealization realization = pipeline.OpenConversation(new DuoRealizationOptions
             {
-                Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size, Steps = distilled ? DuoReleaseFixture.DistilledSteps : DuoReleaseFixture.Steps,
+                Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size,
+                Steps = distilled ? DuoReleaseFixture.DistilledSteps : DuoReleaseFixture.Steps,
                 WindowFrames = windowFrames,
                 Seed = 11, MaxBodyRows = 16,
                 Portrait = new ImageData { Rgb = DuoReleaseFixture.Portrait(48, 80, 5), Width = 48, Height = 80 },
             });
             DuoConversationSession session = DuoConversationSession.Open(stream, tokens, new DuoIntentVisual(9, 4, 4, 2), realization, asr,
-                owned: keep is null ? [pipeline] : []);
+                owned: keep is null ? [pipeline] : [], acquireDevices: acquire);
             keep?.Invoke(pipeline);
             return new Harness(session, forward, failure);
         }
@@ -449,16 +510,23 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         }
     }
 
-    /// <summary>A fake decode at the window's frame count and size whose pixels follow the window's mean, so frames show which latents they came from.</summary>
+    /// <summary>A fake decode at the window's frame count and size whose pixels follow the window's mean, so frames show which latents they came
+    /// from.</summary>
     private static Tensor Decoded(Tensor window)
     {
         int frames = DuoVideoDecodePlan.RawFramesFor((int)window.Shape[2]);
         double sum = 0;
-        foreach (float v in window.AsSpan<float>()) sum += v;
+        foreach (float v in window.AsSpan<float>())
+        {
+            sum += v;
+        }
         float mean = (float)(sum / window.ElementCount);
         Tensor decoded = new(new TensorShape(new long[] { 1, 3, frames, window.Shape[3] * 16, window.Shape[4] * 16 }), DType.F32);
         Span<float> o = decoded.AsSpan<float>();
-        for (int i = 0; i < o.Length; i++) o[i] = MathF.Tanh((mean * 8f) + (i % 997 * 0.001f));
+        for (int i = 0; i < o.Length; i++)
+        {
+            o[i] = MathF.Tanh((mean * 8f) + (i % 997 * 0.001f));
+        }
         return decoded;
     }
 

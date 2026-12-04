@@ -17,18 +17,24 @@ public sealed partial class DuoRecipePipeline
     /// folder, so the recipe does not read one before the weights load.</summary>
     public const string ConversationKey = "DuoConversation";
 
-    /// <summary>Opens a conversation's Realization over this pipeline: an open-ended block stream with its own history and decoders, seeded noise, and
+    /// <summary>Opens a conversation's Realization over this pipeline (the caller holds the device slots: a DiT an earlier run left resident is
+    /// released here): an open-ended block stream with its own history and decoders, seeded noise, and
     /// the portrait encoded at the prefill. The pipeline must outlive it (hold its lease); disposing it frees what it placed on the device.</summary>
-    /// <exception cref="ArgumentException">The options are out of range or off the release's step grid, or one block passes the row limit.</exception>
+    /// <exception cref="ArgumentException">The options are out of range or off the release's step grid, or one block passes the row
+    /// limit.</exception>
     internal IDuoRealization OpenConversation(DuoRealizationOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (options.Width <= 0 || options.Height <= 0 || options.Width % 32 != 0 || options.Height % 32 != 0)
+        {
             throw new ArgumentException($"Duo sizes are multiples of 32; got {options.Width}x{options.Height}.", nameof(options));
+        }
         int smallest = 2 * DuoCodecSpec.Get("duo_5_17").Frames;
         if (options.WindowFrames < smallest)
+        {
             throw new ArgumentException($"A conversation keeps a window of at least {smallest} frames; got {options.WindowFrames}.", nameof(options));
+        }
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxBodyRows);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Steps);
         double shift = options.Shift ?? (_distilled ? DuoSchedule.DistillShift : DuoSchedule.CausalShift);
@@ -73,21 +79,27 @@ public sealed partial class DuoRecipePipeline
         public int NextBlock => _stream?.NextBlock ?? -1;
 
         /// <remarks>The need is the run's peak from <see cref="DuoMemoryPlan"/> (the denoise, or a decode with its decoder placed when that fits with
-        /// <see cref="DuoMemoryPlan.PlacementMarginBytes"/> to spare, else with its weights uploaded per operation); the DiT's own weights stream.</remarks>
+        /// <see cref="DuoMemoryPlan.PlacementMarginBytes"/> to spare, else with its weights uploaded per operation); the DiT's own weights
+        /// stream.</remarks>
         public DuoDeviceNeed MemoryNeed(int sharedRows)
         {
             _owner._backend.TrimMemoryPool();
             DuoMemoryPlan plan = Plan(sharedRows);
             long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
             long need = plan.PeakBytes(plan.PlacesCodecs(available));
-            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, need, plan.HistoryBytes) { Kind = _owner._backend.Device };
+            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, need, plan.HistoryBytes)
+            {
+                Kind = _owner._backend.Device,
+            };
         }
 
         public void Prefill(float[] sharedRows, int rows)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_stream is not null)
+            {
                 throw new InvalidOperationException("The Realization is already prefilled.");
+            }
             MiniMaxH3Config config = _owner._config;
             using IDisposable unpromoted = Unpromoted();
             _owner._backend.TrimMemoryPool();
@@ -160,7 +172,10 @@ public sealed partial class DuoRecipePipeline
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
             try
             {
                 // What the conversation placed leaves with it, whatever the VRAM profile keeps: its plan counted on the Intent beside it.
@@ -205,7 +220,9 @@ public sealed partial class DuoRecipePipeline
         {
             DuoMemoryPlan plan = _plan ?? throw new InvalidOperationException("Prefill the Realization first.");
             if (_owner._dit.IsResident || _owner.DitFits(plan.PeakBytes(_placesCodecs) - plan.HistoryBytes))
+            {
                 TryPreload(_owner._dit, "DiT");
+            }
         }
 
         /// <summary>Ends a Realization phase: the codecs and a streamed DiT leave the device, so the Intent's next phase has the room it had. A DiT
@@ -223,12 +240,17 @@ public sealed partial class DuoRecipePipeline
             _owner.EndRun(_owner._dit, _owner._transformer.EnumerateWeights);
         }
 
-        /// <summary>A streamed DiT's weights promoted to resident copies would fill the room the plan counted for the history and the decodes.</summary>
-        private static IDisposable Unpromoted() => (KnobProfileScope.Current ?? KnobProfile.Create("duo")).With(EngineKnobs.NoAutopromote, true).Push();
+        /// <summary>A streamed DiT's weights promoted to resident copies would fill the room the plan counted for the history and the
+        /// decodes.</summary>
+        private static IDisposable Unpromoted() =>
+            (KnobProfileScope.Current ?? KnobProfile.Create("duo")).With(EngineKnobs.NoAutopromote, true).Push();
 
         private static float[] Draw(TorchCompatibleNoise.Stream noise, int count)
         {
-            if (count == 0) return [];
+            if (count == 0)
+            {
+                return [];
+            }
             using Tensor drawn = noise.Randn(new TensorShape(count));
             return drawn.AsSpan<float>().ToArray();
         }

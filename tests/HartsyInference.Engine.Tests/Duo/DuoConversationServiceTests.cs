@@ -22,7 +22,10 @@ public sealed class DuoConversationServiceTests : IDisposable
         using DuoConversationSession session = await engine.DuoConversations.OpenAsync(Request());
         session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [];
-        for (int k = 0; k < 3 && session.Next() is { } chunk; k++) chunks.Add(chunk);
+        for (int k = 0; k < 3 && session.Next() is { } chunk; k++)
+        {
+            chunks.Add(chunk);
+        }
 
         Assert.Equal([0, 1, 2], chunks.Select(c => c.Index));
         Assert.Equal("forced_wait_forward", chunks[0].DecisionSource);

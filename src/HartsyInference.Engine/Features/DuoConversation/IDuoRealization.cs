@@ -13,8 +13,8 @@ public interface IDuoRealization : IDisposable
     /// <summary>The block the next <see cref="Generate"/> denoises, or -1 before <see cref="Prefill"/>.</summary>
     int NextBlock { get; }
 
-    /// <summary>The device memory a conversation with <paramref name="sharedRows"/> shared Intent rows needs on the Realization's device, against what
-    /// it has now; checked before the prefill.</summary>
+    /// <summary>The device memory a conversation with <paramref name="sharedRows"/> shared Intent rows needs on the Realization's device, against
+    /// what it has now; checked before the prefill.</summary>
     DuoDeviceNeed MemoryNeed(int sharedRows);
 
     /// <summary>Encodes the portrait and commits it with the shared Intent rows (<paramref name="rows"/> rows of <see cref="TextWidth"/>).</summary>
@@ -22,7 +22,8 @@ public interface IDuoRealization : IDisposable
 
     /// <summary>Generates the next block from its Intent rows and returns what the decoders published after it.</summary>
     /// <exception cref="OperationCanceledException">Cancelled between denoise steps; the block was not committed.</exception>
-    /// <remarks>A failure other than cancellation can happen after the eviction or the commit; the history is then not the one before the call.</remarks>
+    /// <remarks>A failure other than cancellation can happen after the eviction or the commit; the history is then not the one before the
+    /// call.</remarks>
     DuoStreamOutput Generate(float[] bodyRows, int rows, Action<int>? onStep, CancellationToken cancel);
 
     /// <summary>Publishes what the decoders still hold. Generates nothing after it.</summary>

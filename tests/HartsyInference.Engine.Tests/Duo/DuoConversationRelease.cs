@@ -21,8 +21,14 @@ internal sealed class DuoConversationRelease : IDisposable
     {
         Fixture = new DuoReleaseFixture(textDim: IntentHidden);
         (_, _, int hidden, _) = DuoIntentReleaseFixture.Write(Fixture.Release);
-        if (hidden != IntentHidden) throw new InvalidOperationException($"The tiny Intent's hidden size is {hidden}, not {IntentHidden}.");
-        if (VideoRecipeRegistry.Resolve(Family) is null) VideoRecipeRegistry.Register(new Recipe());
+        if (hidden != IntentHidden)
+        {
+            throw new InvalidOperationException($"The tiny Intent's hidden size is {hidden}, not {IntentHidden}.");
+        }
+        if (VideoRecipeRegistry.Resolve(Family) is null)
+        {
+            VideoRecipeRegistry.Register(new Recipe());
+        }
     }
 
     public DuoReleaseFixture Fixture { get; }

@@ -21,8 +21,7 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// decisions are not parity with upstream's.</para>
 /// <para>One call at a time: a call made while another runs is refused with <see cref="InvalidOperationException"/>, and
 /// <see cref="Dispose"/> waits for a call in flight. Device work (the prefill, every pull, the end and the release) runs inside the device slots
-/// given at open.</para>
-/// </remarks>
+/// given at open.</para> </remarks>
 public sealed class DuoConversationSession : IDisposable
 {
     private readonly DuoIntentStream _intent;
@@ -73,8 +72,8 @@ public sealed class DuoConversationSession : IDisposable
     /// <summary>Turns that carried no word the Intent could use (silence, or words the alignment could not place), skipped with a log line.</summary>
     public int SkippedTurns { get; private set; }
 
-    /// <summary>Opens a conversation over an Intent stream (its system prefix already forwarded) and a Realization: checks the row widths and the memory
-    /// plan, then encodes the portrait and commits the shared rows. Takes ownership of <paramref name="realization"/>,
+    /// <summary>Opens a conversation over an Intent stream (its system prefix already forwarded) and a Realization: checks the row widths and the
+    /// memory plan, then encodes the portrait and commits the shared rows. Takes ownership of <paramref name="realization"/>,
     /// <paramref name="transcriber"/> and <paramref name="owned"/> (disposed in reverse order after the realization); on a refusal they are disposed
     /// before the exception leaves.</summary>
     /// <param name="userVisual">The user's video for every chunk: the still clip encoded once (see the remarks).</param>
@@ -89,7 +88,10 @@ public sealed class DuoConversationSession : IDisposable
     {
         ArgumentNullException.ThrowIfNull(realization);
         List<IDisposable> all = [realization];
-        if (transcriber is not null) all.Add(transcriber);
+        if (transcriber is not null)
+        {
+            all.Add(transcriber);
+        }
         all.AddRange(owned ?? []);
         try
         {
@@ -100,41 +102,57 @@ public sealed class DuoConversationSession : IDisposable
             options.Validate();
             int rows = intent.SharedRowCount;
             if (rows <= 0 || intent.SharedRows.Length != rows * realization.TextWidth)
+            {
                 throw new ArgumentException($"The Intent's shared rows are {intent.SharedRows.Length} values over {rows} rows; the DiT reads rows of "
                     + $"{realization.TextWidth}. The Intent and the Realization are not one release.", nameof(intent));
+            }
             if (intent.NextGlobal != 0 || realization.NextBlock != -1)
+            {
                 throw new ArgumentException("A conversation opens on a fresh Intent stream and a fresh Realization.", nameof(intent));
-            DuoDeviceNeed need = realization.MemoryNeed(rows);
-            if (intentDevices?.FirstOrDefault(d => d.Kind == need.Kind) is { } shared)
-                need = need with { IntentBytes = shared.IntentBytes };
-            DuoConversationMemoryPlan plan = new(need, intentDevices ?? []);
-            Logs.Info($"[DuoConversation] Memory plan: {plan.Describe()}.");
-            plan.RequireFits();
+            }
+            DuoConversationMemoryPlan plan;
             using (acquireDevices?.Invoke(CancellationToken.None))
             {
+                DuoDeviceNeed need = realization.MemoryNeed(rows);
+                if (intentDevices?.FirstOrDefault(d => d.Kind == need.Kind) is { } shared)
+                {
+                    need = need with { IntentBytes = shared.IntentBytes };
+                }
+                plan = new DuoConversationMemoryPlan(need, intentDevices ?? []);
+                Logs.Info($"[DuoConversation] Memory plan: {plan.Describe()}.");
+                plan.RequireFits();
                 realization.Prefill(intent.SharedRows, rows);
             }
             return new DuoConversationSession(intent, tokens, userVisual, realization, transcriber, options, all, plan, acquireDevices);
         }
         catch
         {
-            DisposeAll(all);
+            // The parts release what they placed, so they are released inside the slots, as the session's own Dispose does.
+            using (acquireDevices?.Invoke(CancellationToken.None))
+            {
+                DisposeAll(all);
+            }
             throw;
         }
     }
 
     /// <summary>Queues a user turn; a spoken one is transcribed now, chunk by chunk.</summary>
-    /// <exception cref="NotSupportedException">The turn is speech and the session has no recogniser.</exception>
+    /// <exception cref="ArgumentException">The turn is speech and the session has no recogniser.</exception>
     /// <exception cref="InvalidOperationException">The session has ended or failed.</exception>
-    public void Push(DuoUserTurn turn)
+    /// <param name="cancel">Checked before each recogniser step of a spoken turn; a cancelled push queues nothing.</param>
+    public void Push(DuoUserTurn turn, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(turn);
         using Call call = Enter();
         if (EndReason is not null)
-            throw new InvalidOperationException($"The conversation can take no more turns ({EndReason}); open a new one.");
+        {
+            throw new DuoConversationStateException($"The conversation can take no more turns ({EndReason}); open a new one.");
+        }
         if (StartChunk(turn.StartSeconds) < _lastStartChunk)
+        {
             throw new ArgumentException("Turns are pushed in the order they start.", nameof(turn));
-        PreparedTurn prepared = turn.Speech is { } pcm ? Transcribe(turn.StartSeconds, pcm) : FromText(turn);
+        }
+        PreparedTurn prepared = turn.Speech is { } pcm ? Transcribe(turn.StartSeconds, pcm, cancel) : FromText(turn);
         _lastStartChunk = prepared.StartChunk;
         if (prepared.Items.Length == 0)
         {
@@ -149,26 +167,37 @@ public sealed class DuoConversationSession : IDisposable
     /// <summary>Runs the next chunk, or returns null while the session waits for a turn (or has ended; see <see cref="EndReason"/>).</summary>
     /// <param name="onStep">Called after each denoise step of the chunk's block.</param>
     /// <exception cref="OperationCanceledException">Cancelled between denoise steps; the next pull runs the same chunk's block again.</exception>
-    /// <exception cref="InvalidOperationException">An earlier pull failed, so the Intent and the history may disagree; dispose the session.</exception>
+    /// <exception cref="InvalidOperationException">An earlier pull failed, so the Intent and the history may disagree; dispose the
+    /// session.</exception>
     public DuoConversationChunk? Next(Action<int>? onStep = null, CancellationToken cancel = default)
     {
         using Call call = Enter();
         cancel.ThrowIfCancellationRequested();
         if (EndReason is not null && _pending is null)
+        {
             return null;
+        }
         long start = Stopwatch.GetTimestamp();
         using IDisposable? devices = _acquireDevices?.Invoke(cancel);
         try
         {
             if (_pending is null && !Decide())
+            {
                 return null;
+            }
             Pending pending = _pending!;
             DuoStreamOutput output = _realization.Generate(pending.Chunk.Rows, pending.Chunk.TokenIds.Length, onStep, cancel);
             _pending = null;
             if (_realization.NextBlock != _intent.NextGlobal)
-                throw new InvalidOperationException($"The Realization stands at block {_realization.NextBlock} and the Intent at chunk {_intent.NextGlobal}.");
+            {
+                throw new InvalidOperationException(
+                    $"The Realization stands at block {_realization.NextBlock} and the Intent at chunk {_intent.NextGlobal}.");
+            }
             DuoIntentChunk chunk = pending.Chunk;
-            if (chunk.ReplyComplete) CloseRequest();
+            if (chunk.ReplyComplete)
+            {
+                CloseRequest();
+            }
             double wall = Stopwatch.GetElapsedTime(start).TotalMilliseconds + pending.EarlierMilliseconds;
             return new DuoConversationChunk
             {
@@ -198,8 +227,9 @@ public sealed class DuoConversationSession : IDisposable
     public DuoStreamOutput End(CancellationToken cancel = default)
     {
         using Call call = Enter();
-        _closed = true;
+        // Closed only once the slots are held, so an End cancelled while it waits can be called again.
         using IDisposable? devices = _acquireDevices?.Invoke(cancel);
+        _closed = true;
         return _realization.End();
     }
 
@@ -211,7 +241,9 @@ public sealed class DuoConversationSession : IDisposable
         ArgumentNullException.ThrowIfNull(decoded);
         int keep = (int)(DuoRecipePipeline.FirstSample(block + 1) - DuoRecipePipeline.FirstSample(block)), half = decoded.Length / 2;
         if (half < keep)
+        {
             throw new ArgumentException($"Block {block} decoded {half} samples per channel; its span needs {keep}.", nameof(decoded));
+        }
         return new AudioBuffer { Channels = [decoded[..keep], decoded[half..(half + keep)]], SampleRate = ModelAssets.Duo.DuoCodecSpec.SampleRate };
     }
 
@@ -242,9 +274,13 @@ public sealed class DuoConversationSession : IDisposable
             else
             {
                 if (!_turns.TryDequeue(out PreparedTurn? turn))
+                {
                     return false;
+                }
                 if (Build(turn) is { } built)
+                {
                     Start(built, interrupted: false);
+                }
                 continue;
             }
             Request request = _request!;
@@ -283,7 +319,9 @@ public sealed class DuoConversationSession : IDisposable
             DuoUserToken[] user = DuoUserSpeech.AlignedTokens(_tokens, turn.Text, items, 0);
             int[][] bodies = DuoUserSpeech.TokenChunks(user, count);
             if (bodies.All(b => b.Length == 0))
+            {
                 throw new InvalidDataException("no token of the turn's text falls in its chunks.");
+            }
             double[] recognition = new double[count];
             turn.Recognition.CopyTo(recognition, lead);
             return new Built(new DuoIntentRequest(user, bodies, DuoUserSpeech.BodyTexts(_tokens, bodies), [.. Enumerable.Repeat(_userVisual, count)]),
@@ -306,7 +344,10 @@ public sealed class DuoConversationSession : IDisposable
 
     private void CloseRequest()
     {
-        if (_request is null) return;
+        if (_request is null)
+        {
+            return;
+        }
         _intent.FinishRequest();
         _request = null;
     }
@@ -324,16 +365,17 @@ public sealed class DuoConversationSession : IDisposable
 
     /// <summary>Steps the recogniser over the turn's audio on the 0.708 s clock (from a reset, so its times are the turn's) and keeps the committed
     /// words with their times.</summary>
-    private PreparedTurn Transcribe(double startSeconds, float[] pcm)
+    private PreparedTurn Transcribe(double startSeconds, float[] pcm, CancellationToken cancel)
     {
         IDuoUserSpeechTranscriber transcriber = _transcriber
-            ?? throw new NotSupportedException("This conversation was opened without a speech recogniser; push text turns.");
+            ?? throw new ArgumentException("This conversation was opened without a speech recogniser; push text turns.");
         transcriber.Reset();
         List<DuoUserSpeechWord> words = [];
         List<double> stepMs = [];
         int chunk = 0;
         for (long from = 0; from < pcm.Length; chunk++)
         {
+            cancel.ThrowIfCancellationRequested();
             long to = ChunkSampleEnd(chunk);
             float[] step = new float[to - from];
             pcm.AsSpan((int)from, (int)Math.Min(to, pcm.Length) - (int)from).CopyTo(step);
@@ -352,8 +394,10 @@ public sealed class DuoConversationSession : IDisposable
         return new PreparedTurn(StartChunk(startSeconds), string.Join(' ', items.Select(i => i.Text)), items, chunks, recognition);
     }
 
-    /// <summary>The 16 kHz sample that ends chunk <paramref name="chunk"/> of a turn: 11,333 or 11,334 samples per chunk on the exact clock.</summary>
-    private static long ChunkSampleEnd(int chunk) => (long)Math.Floor((chunk + 1) * DuoChunkTimings.ChunkMilliseconds * IDuoUserSpeechTranscriber.SampleRate / 1000);
+    /// <summary>The 16 kHz sample that ends chunk <paramref name="chunk"/> of a turn: 11,333 or 11,334 samples per chunk on the exact
+    /// clock.</summary>
+    private static long ChunkSampleEnd(int chunk) =>
+        (long)Math.Floor((chunk + 1) * DuoChunkTimings.ChunkMilliseconds * IDuoUserSpeechTranscriber.SampleRate / 1000);
 
     /// <summary>Chunks that cover <paramref name="milliseconds"/> and every word's end.</summary>
     private static int ChunksFor(double milliseconds, IReadOnlyList<DuoAlignedItem> items)
@@ -369,15 +413,27 @@ public sealed class DuoConversationSession : IDisposable
     /// <summary>Takes the single call slot, refusing a second concurrent call, and checks the session can still be used.</summary>
     private Call Enter()
     {
+        if (Monitor.IsEntered(_calls))
+        {
+            throw new DuoConversationStateException(
+                "A conversation call was made from inside a running one (a progress callback); wait for it to return.");
+        }
         if (!Monitor.TryEnter(_calls))
-            throw new InvalidOperationException("Another call on this conversation is running; a conversation takes one call at a time.");
+        {
+            throw new DuoConversationStateException("Another call on this conversation is running; a conversation takes one call at a time.");
+        }
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_faulted)
-                throw new InvalidOperationException("An earlier step of this conversation failed, so the Intent and the history may disagree; open a new one.");
+            {
+                throw new DuoConversationStateException(
+                    "An earlier step of this conversation failed, so the Intent and the history may disagree; open a new one.");
+            }
             if (_closed)
-                throw new InvalidOperationException("The conversation has ended.");
+            {
+                throw new DuoConversationStateException("The conversation has ended.");
+            }
         }
         catch
         {
@@ -392,9 +448,16 @@ public sealed class DuoConversationSession : IDisposable
     /// placed.</remarks>
     public void Dispose()
     {
+        if (Monitor.IsEntered(_calls))
+        {
+            throw new DuoConversationStateException("The conversation cannot be disposed from inside one of its own calls (a progress callback).");
+        }
         lock (_calls)
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
             IDisposable? devices = null;
             try
             {
@@ -433,7 +496,9 @@ public sealed class DuoConversationSession : IDisposable
             }
         }
         if (errors.Count > 0)
+        {
             Logs.Error($"[DuoConversation] {errors.Count} part(s) did not release cleanly.", new AggregateException(errors));
+        }
     }
 
     /// <summary>A turn ready for the Intent: words with times relative to its start, its chunk count and each chunk's recognition time.</summary>

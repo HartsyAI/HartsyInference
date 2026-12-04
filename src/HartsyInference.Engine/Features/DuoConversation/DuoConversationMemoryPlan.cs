@@ -7,11 +7,35 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// Intent's share, the history at its capacity and one denoise step at once. Worked out from the code path, not measured.</summary>
 public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadOnlyList<DuoDeviceNeed> IntentDevices)
 {
-    /// <summary>Why the conversation cannot run, or null when it fits (or the device reports nothing).</summary>
+    /// <summary>Room an Intent device keeps past its loaded weights and KV for one chunk's forward (a few thousand rows through the decoder),
+    /// estimated, not measured.</summary>
+    public const long IntentActivationBytes = 1L << 30;
+
+    /// <summary>Why the conversation cannot run, or null when it fits (or the devices report nothing). The Realization device must hold the
+    /// Realization's peak, and the history beside one Intent forward; every other Intent device must keep room for its forward.</summary>
     public string? Refusal()
     {
+        foreach (DuoDeviceNeed device in IntentDevices)
+        {
+            bool realizationDevice = device.Kind == Realization.Kind;
+            if (!device.Unknown && !realizationDevice && device.AvailableBytes < IntentActivationBytes)
+            {
+                return $"The Duo Intent does not fit {device.Device}: it holds {Gb(device.IntentBytes)} there with its KV cache and leaves "
+                    + $"{Gb(device.AvailableBytes)}, under the {Gb(IntentActivationBytes)} a chunk's forward needs. Put fewer Intent layers on it, "
+                    + "quantize the Intent further, or lower MaxIntentTokens.";
+            }
+        }
+        if (!Realization.Unknown && Realization.HistoryBytes + IntentActivationBytes > Realization.AvailableBytes)
+        {
+            return $"The Duo Intent's forward does not fit {Realization.Device} beside the Realization's history: the history takes "
+                + $"{Gb(Realization.HistoryBytes)}, the forward about {Gb(IntentActivationBytes)}, and {Gb(Realization.AvailableBytes)} "
+                + "is available. "
+                + "Lower the history window or the resolution, or put fewer Intent layers on this device.";
+        }
         if (Realization.Fits)
+        {
             return null;
+        }
         return $"The Duo conversation does not fit {Realization.Device}: a Realization block needs about {Gb(Realization.RealizationBytes)} "
             + $"(history {Gb(Realization.HistoryBytes)}, the rest one denoise step) and {Gb(Realization.AvailableBytes)} is available with the "
             + $"Intent holding {Gb(Realization.IntentBytes)} there. Put more Intent layers on the other device, quantize the Intent further, or "
@@ -23,7 +47,9 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     public void RequireFits()
     {
         if (Refusal() is { } why)
+        {
             throw new DuoMemoryPlanException(why) { Plan = this };
+        }
     }
 
     /// <summary>One line for the log.</summary>

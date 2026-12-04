@@ -29,7 +29,10 @@ internal static class DuoIntentReleaseFixture
         {
             Tensor t = new(new TensorShape(rows, cols), DType.F32);
             Span<float> span = t.AsSpan<float>();
-            for (int i = 0; i < span.Length; i++) span[i] = (float)(random.NextDouble() * 2 - 1) * scale;
+            for (int i = 0; i < span.Length; i++)
+            {
+                span[i] = (float)(random.NextDouble() * 2 - 1) * scale;
+            }
             owned.Add(t);
             return t;
         }
@@ -47,7 +50,9 @@ internal static class DuoIntentReleaseFixture
         config["vision_end_token_id"] = Specials["<|vision_end|>"];
         File.WriteAllText(Path.Combine(baseDir, "config.json"), config.ToJsonString());
         foreach (string name in new[] { "preprocessor_config.json", "video_preprocessor_config.json" })
+        {
             File.Copy(Path.Combine(fixture, name), Path.Combine(baseDir, name));
+        }
         int hidden = config["text_config"]!["hidden_size"]!.GetValue<int>();
         int layers = config["text_config"]!["num_hidden_layers"]!.GetValue<int>();
         Random random = new(2026);
@@ -96,7 +101,10 @@ internal static class DuoIntentReleaseFixture
         }
         finally
         {
-            foreach (Tensor t in owned) t.Dispose();
+            foreach (Tensor t in owned)
+            {
+                t.Dispose();
+            }
         }
     }
 
@@ -104,9 +112,15 @@ internal static class DuoIntentReleaseFixture
     private static void WriteTokenizer(string path)
     {
         JsonObject vocab = [];
-        for (int b = 0; b < 256; b++) vocab[ByteLevelCodec.EncodeBytes([(byte)b])] = b;
+        for (int b = 0; b < 256; b++)
+        {
+            vocab[ByteLevelCodec.EncodeBytes([(byte)b])] = b;
+        }
         vocab["hi"] = 256;   // one merge: the BPE core needs at least one
-        for (int id = 257; id < 151_643; id++) vocab[$"filler{id}"] = id;
+        for (int id = 257; id < 151_643; id++)
+        {
+            vocab[$"filler{id}"] = id;
+        }
         JsonArray added = [];
         Dictionary<int, string> byId = Specials.ToDictionary(kv => kv.Value, kv => kv.Key);
         for (int id = 151_643; id < Vocab; id++)
@@ -120,7 +134,10 @@ internal static class DuoIntentReleaseFixture
         JsonObject root = new()
         {
             ["version"] = "1.0", ["added_tokens"] = added, ["normalizer"] = null,
-            ["pre_tokenizer"] = new JsonObject { ["type"] = "ByteLevel", ["add_prefix_space"] = false, ["trim_offsets"] = false, ["use_regex"] = true },
+            ["pre_tokenizer"] = new JsonObject
+            {
+                ["type"] = "ByteLevel", ["add_prefix_space"] = false, ["trim_offsets"] = false, ["use_regex"] = true,
+            },
             ["decoder"] = new JsonObject { ["type"] = "ByteLevel" },
             ["model"] = new JsonObject { ["type"] = "BPE", ["vocab"] = vocab, ["merges"] = new JsonArray(new JsonArray("h", "i")) },
         };
