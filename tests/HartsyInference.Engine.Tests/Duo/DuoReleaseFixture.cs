@@ -171,7 +171,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         }
     }
 
-    private static Tensor Video(Tensor window)
+    internal static Tensor Video(Tensor window)
     {
         int frames = DuoVideoDecodePlan.RawFramesFor((int)window.Shape[2]);
         int height = (int)window.Shape[3] * 16, width = (int)window.Shape[4] * 16;
@@ -185,7 +185,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         return output;
     }
 
-    private static Tensor Audio(Tensor window)
+    internal static Tensor Audio(Tensor window)
     {
         int samples = (int)window.Shape[3] * DuoCodecSpec.AudioHop;
         float mean = Mean(window);

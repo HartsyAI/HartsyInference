@@ -431,6 +431,55 @@ public sealed class MiniMaxH3DuoForwardTests
 
     private static Tensor HeadMajor(int rows) => new(new TensorShape(new long[] { 1, 1, rows, 4 }), DType.F32);
 
+    /// <summary>Slicing each block as the forward finishes it and committing the slices gives the cache a commit of the full rows gives, and a
+    /// commit of slices past the capacity leaves the cache as it was.</summary>
+    [Fact]
+    public void ASlicedCommitHoldsWhatAFullCommitHolds()
+    {
+        IBackend backend = TestBackends.Cpu;
+        IReadOnlyList<DuoGroup> groups =
+            [new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 0, 1), new DuoGroup(0, 0, DuoGroupKind.Clean, DuoModality.Audio, 2, 4)];
+        using Tensor keys0 = Rows(4, 0f), keys1 = Rows(4, 100f), values0 = Rows(4, 200f), values1 = Rows(4, 300f);
+        using DuoStreamCache full = new(backend, blocks: 2, width: 4, capacityRows: 5);
+        using DuoStreamCache sliced = new(backend, blocks: 2, width: 4, capacityRows: 5);
+
+        full.Commit([keys0, keys1], [values0, values1], groups);
+        sliced.CommitSliced([sliced.SliceGroups(keys0, values0, groups), sliced.SliceGroups(keys1, values1, groups)], groups);
+
+        Assert.Equal(full.Groups, sliced.Groups);
+        Assert.Equal(3, sliced.Length);
+        for (int b = 0; b < 2; b++)
+        {
+            (Tensor fullKeys, Tensor fullValues) = full.Store.Join(b, 0, full.Store.Count(b));
+            (Tensor slicedKeys, Tensor slicedValues) = sliced.Store.Join(b, 0, sliced.Store.Count(b));
+            using (fullKeys)
+            using (fullValues)
+            using (slicedKeys)
+            using (slicedValues)
+            {
+                Assert.Equal(fullKeys.AsSpan<float>().ToArray(), slicedKeys.AsSpan<float>().ToArray());
+                Assert.Equal(fullValues.AsSpan<float>().ToArray(), slicedValues.AsSpan<float>().ToArray());
+            }
+        }
+        // Three more rows pass the five-row capacity: refused, and the cache keeps its first commit.
+        Assert.Throws<InvalidOperationException>(() => sliced.CommitSliced(
+            [sliced.SliceGroups(keys0, values0, groups), sliced.SliceGroups(keys1, values1, groups)], groups));
+        Assert.Equal(3, sliced.Length);
+        Assert.Equal(2, sliced.Store.Count(0));
+    }
+
+    /// <summary>A head-major <c>[1, 1, rows, 4]</c> tensor whose values count up from <paramref name="first"/>.</summary>
+    private static Tensor Rows(int rows, float first)
+    {
+        Tensor tensor = HeadMajor(rows);
+        Span<float> values = tensor.AsSpan<float>();
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = first + i;
+        }
+        return tensor;
+    }
+
     [Fact]
     public void CachedForwardRefusesBidirectionalMode()
     {

@@ -309,17 +309,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         if (usage.TotalBytes <= 0) return;
         Backend.Sync();
         usage = Backend.GetDeviceMemoryUsage();
-        Logs.Info($"[MovieRollPipeline] Device memory {when}: {DescribeDeviceMemory(usage)}.");
-    }
-
-    /// <summary>One reading as a log fragment; a figure the backend does not report is left out.</summary>
-    internal static string DescribeDeviceMemory(DeviceMemoryUsage usage)
-    {
-        string text = $"free {ByteFormat.Mb(usage.FreeBytes)} of {ByteFormat.Mb(usage.TotalBytes)}";
-        if (usage.PoolReservedBytes >= 0) text += $", pool reserved {ByteFormat.Mb(usage.PoolReservedBytes)} (used {ByteFormat.Mb(usage.PoolUsedBytes)})";
-        if (usage.WeightBytes >= 0) text += $", weights {ByteFormat.Mb(usage.WeightBytes)}";
-        if (usage.ActivationBytes >= 0) text += $", activations {ByteFormat.Mb(usage.ActivationBytes)}";
-        return text;
+        Logs.Info($"[MovieRollPipeline] Device memory {when}: {usage.Describe()}.");
     }
 
     /// <summary>Returns the device memory the streamed blocks freed to the stream-ordered pool, so the card holds only what is live.</summary>

@@ -66,6 +66,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The emitted forwarder that lets a CPU backend stand in for a device whose memory books a test keeps (the Duo decode memory tests). -->
+    <Compile Include="..\HartsyInference.Diffusion.Tests\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
   </ItemGroup>
 

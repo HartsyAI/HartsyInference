@@ -667,7 +667,7 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
     }
 
     [Fact]
-    public async Task AHistoryPastTheAvailableMemoryIsRefusedByTheWindowName()
+    public async Task APeakPastTheAvailableMemoryIsRefusedByTheWindowName()
     {
         DuoRunInput input = DuoRunInput.Read(Request(), (await Plan(Request())).EffectiveSettings, Config());
         MiniMaxH3Config config = Config() with
@@ -677,13 +677,16 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
         };
         long history = input.HistoryBytes(config);
         Assert.Equal(input.CacheRows * 2L * 2 * 192 * 4, history);
+        DuoMemoryPlan plan = DuoMemoryPlan.For(input, config, codecBytes: 1L << 30, decodeBytes: 1L << 20, backend: null);
+        Assert.Equal(history + (1L << 30) + (1L << 20), plan.DecodePeakBytes);
+        long peak = plan.PeakBytes;
 
-        // Free memory short of the history is refused; the pool's unused reserve counts as available; no figure means no check.
+        // Free memory short of the peak is refused; the pool's unused reserve counts as available; no figure means no check.
         ArgumentException error = Assert.Throws<ArgumentException>(
-            () => input.RequireHistoryFits(config, new DeviceMemoryUsage(history - 1, 2 * history, -1, -1, -1, -1)));
+            () => plan.RequireFits(new DeviceMemoryUsage(peak - 1, 2 * peak, -1, -1, -1, -1), 64, 64));
         Assert.Contains(DuoRecipePipeline.WindowFramesKey, error.Message, StringComparison.Ordinal);
-        input.RequireHistoryFits(config, new DeviceMemoryUsage(history - 1, 2 * history, 10, 9, 0, 0));
-        input.RequireHistoryFits(config, new DeviceMemoryUsage(0, 0, -1, -1, -1, -1));
+        plan.RequireFits(new DeviceMemoryUsage(peak - 1, 2 * peak, 10, 9, 0, 0), 64, 64);
+        plan.RequireFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), 64, 64);
     }
 
     [Fact]

@@ -20,7 +20,8 @@ public sealed record DuoOutput(IReadOnlyList<DuoDecodedBlock> Video, IReadOnlyLi
 
 /// <summary>Runs one Duo conversation end to end: the chunk session denoises each block in order, and the clean latents stream through the video
 /// and audio decoders. The video rows of a block are unpacked into the decoder's <c>[1, 24, 5, H, W]</c> chunk with the H3 video layout. The
-/// decoders publish one block late, so the run ends with their End calls. The caller owns the decoders and the cache.</summary>
+/// decoders publish one block late, so the run ends with their End calls. The caller owns the decoders and the cache. Each decode runs inside
+/// the caller's decode scope, if it gives one, so the codec weights need be on the device only while they decode.</summary>
 public sealed class DuoSession
 {
     private const int ChunkLatents = 5;
@@ -30,11 +31,14 @@ public sealed class DuoSession
     private readonly DuoAudioStreamDecoder _audio;
     private readonly MiniMaxH3Config _config;
     private readonly DuoSampleInput _sample;
+    private readonly Func<IDisposable>? _decodeScope;
     private bool _ran;
 
+    /// <param name="decodeScope">Opened before the decoders run after each block and at the end, and disposed after them; null runs them as they are.</param>
     public DuoSession(MiniMaxH3Transformer transformer, IBackend backend, MiniMaxH3Config config, DuoSampleInput sample, DuoRopePolicy rope,
-        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio)
+        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio, Func<IDisposable>? decodeScope = null)
     {
+        _decodeScope = decodeScope;
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _sample = sample ?? throw new ArgumentNullException(nameof(sample));
         _video = video ?? throw new ArgumentNullException(nameof(video));
@@ -92,13 +96,17 @@ public sealed class DuoSession
             (float[] rows, float[] audioRows) = _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block],
                 run.Steps, run.Shift, onStep is null ? null : step => onStep(done + step), cancel, run.Renoise?[block]);
             using (Tensor chunk = Chunk(rows, block))
+            using (_decodeScope?.Invoke())
             {
                 video.AddRange(_video.OnChunk(chunk));
+                Publish(audio, _audio.OnBlock(audioRows));
             }
-            Publish(audio, _audio.OnBlock(audioRows));
         }
-        video.AddRange(_video.End());
-        Publish(audio, _audio.End());
+        using (_decodeScope?.Invoke())
+        {
+            video.AddRange(_video.End());
+            Publish(audio, _audio.End());
+        }
         return new DuoOutput(video, audio);
     }
 
