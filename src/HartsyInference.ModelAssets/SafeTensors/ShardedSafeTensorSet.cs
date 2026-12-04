@@ -140,6 +140,48 @@ public sealed class ShardedSafeTensorSet : IDisposable
         return tensor;
     }
 
+    /// <summary>Bytes per positional read of <see cref="ReadAhead"/>. A spinning disk streams at full speed with reads this large and
+    /// serves small scattered reads at a few MB/s.</summary>
+    public const int ReadAheadChunkBytes = 16 << 20;
+
+    /// <summary>Called with (shard, file offset, bytes) for every read <see cref="ReadAhead"/> issues; a test seam.</summary>
+    internal Action<SafeTensorShard, long, int>? ReadObserver { get; set; }
+
+    /// <summary>Reads <paramref name="length"/> bytes of tensor <paramref name="name"/>, from byte <paramref name="offset"/> of its data,
+    /// through positional reads of <see cref="ReadAheadChunkBytes"/> in ascending order, and discards them, so a later access through the
+    /// mapping finds them in the page cache.</summary>
+    /// <remarks>A mapped shard is advised <c>MADV_RANDOM</c> (<see cref="ShardSetOptions.AdviseRandom"/>), so on Linux each page fault
+    /// reads one page: touching a whole tensor through the mapping costs one disk request per page. Call this before such a touch.
+    /// The reads go through the mapping's own file handle; a pread-only shard is never mapped and is skipped.</remarks>
+    public void ReadAhead(string name, long offset, long length)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!Inventory.TryGetValue(name, out TensorLocation? location))
+            throw new KeyNotFoundException($"Tensor '{name}' is not in the shard set from {Source}.");
+        if (offset < 0 || length < 0 || offset > location.ByteLength - length)
+            throw new ArgumentOutOfRangeException(nameof(length), $"Bytes [{offset}, {offset + length}) are outside '{name}' ({location.ByteLength} bytes).");
+        SafeTensorShard shard = location.Shard;
+        // A pread-only shard is never mapped, so nothing would read these bytes through a mapping.
+        if (shard.PreadOnly || length == 0) return;
+        MmapHandle mapping = shard.Map(_options.AdviseRandom);
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(ReadAheadChunkBytes, length));
+        try
+        {
+            for (long done = 0; done < length;)
+            {
+                int chunk = (int)Math.Min(Math.Min(length - done, ReadAheadChunkBytes), buffer.Length);
+                long at = location.FileOffset + offset + done;
+                ReadObserver?.Invoke(shard, at, chunk);
+                mapping.ReadAt(at, buffer.AsSpan(0, chunk));
+                done += chunk;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     /// <summary>Returns the shard's positional-read source, opening it on first use. The set owns it; do not dispose it.</summary>
     public IWeightByteSource GetByteSource(SafeTensorShard shard)
     {

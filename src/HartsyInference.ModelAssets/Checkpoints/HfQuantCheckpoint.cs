@@ -88,6 +88,43 @@ public sealed partial class HfQuantCheckpoint : IDisposable
         }
     }
 
+    /// <summary>The shard set behind the checkpoint, for tests that observe its reads.</summary>
+    internal ShardedSafeTensorSet Set => _set;
+
+    /// <summary>Where the bulk of <paramref name="name"/>'s stored bytes sit: its shard's index and the file offset. Weights taken in this
+    /// order read each shard once, front to back.</summary>
+    public (int Shard, long Offset) SourcePosition(string name)
+    {
+        (string key, long offset, _) = MainExtent(Get(name));
+        TensorLocation location = _set.Inventory[key];
+        return (location.Shard.Index, location.FileOffset + offset);
+    }
+
+    /// <summary>Reads the bulk of <paramref name="name"/>'s stored bytes (the weight itself, or its expert's rows of a fused stack; not
+    /// its small scale companions) in large ascending reads, so converting it then finds them in the page cache
+    /// (see <see cref="ShardedSafeTensorSet.ReadAhead"/>).</summary>
+    public void ReadAhead(string name)
+    {
+        (string key, long offset, long length) = MainExtent(Get(name));
+        _set.ReadAhead(key, offset, length);
+    }
+
+    private (string Key, long Offset, long Length) MainExtent(HfQuantWeight w)
+    {
+        if (w.Storage == HfWeightStorage.GptqInt4)
+        {
+            string qweight = w.SourceKey + ".qweight";
+            return (qweight, 0, _set.Inventory[qweight].ByteLength);
+        }
+        if (w.StackedSource is { } stacked)
+        {
+            TensorLocation location = _set.Inventory[stacked];
+            long rowBytes = location.ByteLength / (location.Shape[0] * location.Shape[1]);
+            return (stacked, (w.StackedExpert * location.Shape[1] + w.StackedRowOffset) * rowBytes, w.Shape[0] * rowBytes);
+        }
+        return (w.SourceKey, 0, _set.Inventory[w.SourceKey].ByteLength);
+    }
+
     /// <summary>Whether <paramref name="path"/> names one of this checkpoint's files, through a symbolic link in any component.</summary>
     public bool IsSourceFile(string path) => _set.Shards.Any(shard => FileSystemPathIdentity.SamePath(shard.Path, path));
 

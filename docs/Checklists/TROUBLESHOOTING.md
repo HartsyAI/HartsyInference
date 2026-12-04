@@ -1233,6 +1233,14 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   `GgufRealFileCorrelationTests` dequantizes every tensor of a lower-bit file and correlates it with the Q8_0
   copy of the same model. Near 0.2 is a layout bug (a permuted scale read, a wrong sign table); 0.95–0.99 is
   the quantization's own loss. A model that loads and generates fluent garbage in one quant only is this.
+- **A load-time quant cache that converts from spinning disks at a few MB/s is faulting its source page by page.**
+  `ShardedSafeTensorSet` advises every mapped shard `MADV_RANDOM` (`ShardSetOptions.AdviseRandom`, Linux only), which turns off readahead,
+  so a CPU conversion that touches a whole tensor through the mapping reads it one page per fault. On the GPU box's RAID0 of two disks the
+  Qwen3-VL-32B Q6_K conversion read 4.8 MB/s against about 290 MB/s sequential; on NVMe the same faults are cheap, so it hid there.
+  `HfQuantWeightCache` now converts in shard file order and reads each weight ahead with 16 MiB positional reads
+  (`ShardedSafeTensorSet.ReadAhead`, one reader, at most `ProduceAhead` tensors ahead), and the writer keeps the name-ordered layout by
+  writing each tensor at its own offset. Code that touches a whole mapped tensor on the CPU elsewhere needs the same read first; device
+  uploads already read by `pread` (`MappedTensorReads`).
 
 ---
 

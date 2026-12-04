@@ -34,10 +34,18 @@ public static class HfQuantWeightCache
         if (converted.Count == 0) return (weights, checkpoint);
 
         GgufQuantError error = new();
+        // The cache lays weights out by name; they are converted in the order their bytes sit in the shards, each read ahead in large
+        // sequential reads, so a checkpoint on spinning disks streams instead of faulting its mapping page by page.
+        Dictionary<string, int> readRank = converted.OrderBy(w => checkpoint.SourcePosition(w.Name))
+            .Select(static (w, rank) => (w.Name, rank)).ToDictionary(static p => p.Name, static p => p.rank, StringComparer.Ordinal);
         IEnumerable<GgufCacheEntry> Entries() => converted.Select(w =>
         {
             DType dtype = target(w);
-            return new GgufCacheEntry(w.Name, w.Shape, dtype, () => checkpoint.Produce(w.Name, dtype, error));
+            return new GgufCacheEntry(w.Name, w.Shape, dtype, () => checkpoint.Produce(w.Name, dtype, error))
+            {
+                ReadSource = () => checkpoint.ReadAhead(w.Name),
+                ProduceOrder = readRank[w.Name],
+            };
         });
         Dictionary<string, object> metadata = new(StringComparer.Ordinal) { ["hartsy.cache.source"] = checkpoint.SourceIdentity };
         if (identity is not null)
