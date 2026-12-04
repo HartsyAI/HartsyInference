@@ -108,6 +108,95 @@ Host column: the fused gate/up copies `GenericTransformer` makes at the packed s
 
 **Not verified.** Anything on released weights (load time, host peak, VRAM placement, `<speak>`/`<wait>` decisions, speed); the packed GEMM with an adjunct on CUDA (`Qwen3VlQuantizedLoadTests.Cuda_PackedBaseWithAdapter_TracksTheCpuLoad` is written, GpuIntegration, not run); Vulkan (not attempted); how far the decisions move at each block type on the real model (the tiny-model figures above are random weights and say nothing about it); parity with upstream (BF16 needs an 80 GB card for a reference). The GPU jobs that measure these were handed to the GPU test session.
 
+## Speech front end (B6b, read 2026-12-04)
+
+**Files.** The `speech/` files of `inclusionAI/Duo-1.0-causal-base` @ `345945e9` match `Qwen/Qwen3-ASR-1.7B` @
+`7278e1e70fe206f11671096ffdd38061171dd6e5` and `Qwen/Qwen3-ForcedAligner-0.6B` @ `c7cbfc2048c462b0d63a45797104fc9db3ad62b7`. This was
+checked file by file against the HF listings: LFS sha256 for the weights, git blob ids for the rest. Duo adds only a 56 B
+`forced-aligner/configuration.json`.
+
+| File | Size | sha256 |
+|---|---|---|
+| `speech/recognizer/model-00001-of-00002.safetensors` | 4,220,320,824 B | `a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6` |
+| `speech/recognizer/model-00002-of-00002.safetensors` | 478,200,688 B | `6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc` |
+| `speech/forced-aligner/model.safetensors` | 1,835,544,544 B | `47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7` |
+
+Both checkpoints use the same vocabulary. `vocab.json` and `merges.txt` are git-blob-identical to the engine's embedded Qwen3 tokenizer files.
+There is no `tokenizer.json`.
+
+**Sources read.**
+- QwenLM/Qwen3-ASR @ `7c6daf77a2421100f5fb066495372c00129d39ff` (2026-06-26): `qwen_asr/core/transformers_backend/{modeling,configuration,processing}_qwen3_asr.py` and `qwen_asr/inference/{qwen3_asr,qwen3_forced_aligner,utils}.py`.
+- Duo @ `068e357`: `duo/preprocessing/speech.py` and `alignment.py`.
+- transformers v4.57.6, the version the configs name: `feature_extraction_whisper.py` and `integrations/sdpa_attention.py`.
+- Both `config.json` files, and the safetensors headers read by HTTP range requests (no weight data).
+
+**Architecture.**
+- **Shared audio tower** (`thinker.audio_tower`):
+  - Input: a 128-bin Whisper log-mel at the clip's own length, so `floor(samples / 160)` frames. The processor passes `padding=True` and
+    `truncation=False`, and the max−8 clamp spans the clip.
+  - Chunks of 100 frames (`2·n_window`), the tail zero-padded to the longest chunk, go through three Conv2D layers. Each layer is
+    3×3, stride 2, pad 1, 480 channels, followed by erf GELU. So 128×100 becomes 16×13.
+  - Then `conv_out`: Linear 7,680→1,024 with no bias, flattened channel-major. Then sinusoids that restart in every chunk.
+  - 24 pre-norm layers: d 1,024, 16 heads, FFN 4,096, GELU, **q, k and v all biased**.
+  - The head is `ln_post`, `proj1` (1,024→1,024), GELU, then `proj2` to 2,048 for the recogniser or 1,024 for the aligner.
+  - Tokens: 13 per whole chunk plus the tail's three-conv length (`_get_feat_extract_output_lengths`).
+  - **Attention span:** the encoder passes no mask, so the eager and SDPA paths attend across the whole clip. Only an explicit
+    `flash_attention_2` uses the `n_window_infer` (800 frames, 104-token) windows through varlen. `speech.py` sets no
+    `attn_implementation`, so Duo `main` runs full attention whichever of eager or SDPA transformers picks. The two spans agree for clips
+    up to 8 s; the engine implements both, with full as the default.
+  - **Version:** Duo pins `qwen-asr==0.0.6` (`pyproject.toml` @ `068e357`, extra `speech`), which requires `transformers==4.57.6`. The
+    six source files read above are byte-identical to those in the PyPI wheel `qwen_asr-0.0.6-py3-none-any.whl` (sha256 `b9c55a38…`).
+- **Recogniser:**
+  - Decoder: Qwen3-1.7B (28 layers, hidden 2,048, 16 heads, 8 KV heads of 128, MLP 6,144, θ 1e6, q/k RMSNorm).
+  - `lm_head` [151,936, 2,048] is stored. Six sampled rows are byte-equal to `embed_tokens`.
+  - Interleaved M-RoPE `[24,20,20]`, but `get_rope_index` gives all three axes the token position, so it reduces to 1D RoPE.
+  - Prompt: ChatML with an empty system turn, then `<|audio_start|>`, the `<|audio_pad|>`×N tokens, `<|audio_end|>`, then the opened
+    assistant turn.
+  - Greedy decoding with at most 1,024 new tokens (Duo's setting), stopping at 151645 or 151643.
+  - Output: `language X<asr_text>text`. `<asr_text>` (151704) is a non-special added token, so it survives `skip_special_tokens`.
+- **Forced aligner:**
+  - Decoder: Qwen3-0.6B (28 layers, hidden 1,024, MLP 3,072, embedding 152,064 rows), untied, with a 5,000-class `lm_head`.
+  - It is the same causal stack run once. The input has no chat template: `<|audio_start|>`, the audio pads, `<|audio_end|>`, then each
+    word followed by `<timestamp><timestamp>` (151705, only in the aligner's `tokenizer_config.json`).
+  - For each word, the argmax class at each `<timestamp>` position, times 80 ms, gives the start and end.
+  - `fix_timestamp` replaces values off the longest non-decreasing run.
+  - Words: whitespace split, keeping letters, numbers and `'`, with each CJK ideograph its own unit. Japanese and Korean need nagisa and
+    soynlp; the engine refuses them.
+- **Long audio:** chunks of at most 180 s with timestamps on (1,200 s without), cut at the quietest 100 ms within ±5 s.
+- **Duo's call:** `transcribe(audio, language=None, return_time_stamps=True)` on the recording's 16 kHz mono f32 (ffmpeg), BF16 on
+  `cuda:0`. It writes `{language, text, aligned_items[{text, start_ms, end_ms}]}`, which `alignment.py` maps onto Intent tokens
+  (`DuoUserSpeech` on the engine side).
+
+**Engine.**
+- `Audio/Models/Qwen3Asr`:
+  - `Qwen3AsrAudioEncoder` on the shared `WhisperEncoderLayer`, which now applies a `k_proj.bias` when one is stored.
+  - `Qwen3AsrThinker` on `GenericTransformer`, with the audio rows spliced in by `QwenOmniProcessor.SpliceAudioRows`.
+  - `Qwen3AsrRecognizer`, which is upstream's `transcribe`.
+  - `Qwen3AsrTokenizer` and `Qwen3AsrText`.
+- `Engine/Services/Qwen3AsrDuoUserSpeechTranscriber` steps the 0.708 s chunk clock over `DuoUserSpeechWindow`, which it shares with the
+  Whisper stand-in. Duo `main` recognises a whole recording once; the per-chunk window is an engine choice for the live route.
+- Weights are F32 on the towers and as stored (BF16) on the decoders. The embedding table is an F32 host gather.
+- **Device memory and residency:** about 6.8 GB on the device (towers 2.5 GB F32, decoders 3.4 + 0.9 GB BF16). The transcriber opens the
+  checkpoints from their folders, outside the engine's model cache and placement. On a 24 GB card that does not fit beside the Duo DiT at
+  448x640 (20.5 GB peak, JOB B1d). The conversation service (B7) has to sequence the two or put the recogniser on the second card.
+- **Live route:**
+  - Each step re-recognises the window of at most `ContextChunks` chunks (5.7 s by default) and caps decoding at
+    `16 + ceil(20 · window seconds)` tokens: 130 by default, against Duo's offline 1,024. The cap also sizes the KV cache.
+  - 20 tokens a second is about 2.5 times fast speech: about 4 English words or 8 CJK characters a second, at most about 2 tokens
+    per word and 1 per character. The 16 cover the `language X<asr_text>` prefix and the end token.
+  - A session cancellation token stops a decode.
+  - Upstream's repetition repair (`detect_and_fix_repetitions`) runs on every output, but after decoding, so it does not bound a
+    loop. The cap does.
+  - A window detected as Japanese or Korean keeps its text and gets no word times; only word times asked for a forced Japanese or
+    Korean are refused.
+
+**Verified (CPU, Windows PC, 2026-12-04, tiny random checkpoints; fixtures from `tools/qwen3asr/qwen3_asr_reference.py`).** That script
+runs upstream's modeling file with only its transformers imports replaced by shims, on torch 2.6.0 F32. Results are in
+[parity](../Checklists/PARITY_VERIFICATION.md#duo-v1--upstream-comparison-on-tiny-geometries-and-the-released-video-vae-encoder-no-dit-parity-on-released-weights).
+
+**Not verified.** Anything on the released weights: text, word times, speed and memory. Upstream on the released weights was not run either.
+The job texts are with the manager.
+
 ## First run on released weights (2026-11-27)
 
 JOB BL: `duo-v1-causal` on the `Duo-1.0-causal-base` release, `main` at `981965f36`, RTX 4090, host with 62 GiB of RAM (56 GiB available), the run's cgroup capped at 54 GiB, `vram.noAutopromote=true`, 320x384, 2 steps (the release runs 50), history window 34 frames. **The Intent rows, reference latent and noise were random draws, so the pictures mean nothing. This shows loading, merging, shapes, memory and time. It is not parity.**

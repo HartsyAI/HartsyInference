@@ -3,7 +3,8 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Tuning for <see cref="IDuoUserSpeechTranscriber"/>; the defaults suit the 0.708 s chunk clock.</summary>
 public sealed record DuoUserSpeechOptions
 {
-    /// <summary>Spoken language, always passed: an empty one makes a multilingual Whisper loop on silence.</summary>
+    /// <summary>Spoken language for the Whisper stand-in, always passed: an empty one makes a multilingual Whisper loop on
+    /// silence. Qwen3-ASR detects the language, as Duo does, and ignores this.</summary>
     public string Language { get; init; } = "en";
 
     /// <summary>Chunks of audio, the current one included, that every decode sees. Whisper decodes at most 30 s, so more
