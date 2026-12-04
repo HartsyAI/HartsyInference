@@ -47,11 +47,34 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
         _timesteps = Array.Empty<float>();
     }
 
-    private FlowMatchEulerDiscreteScheduler(float shift, double? shiftTerminal, bool dynamicShift)
+    // Set only by FromMuTrainingGrid: the exact mu and the training-timestep count of diffusers' step-count path.
+    private readonly double? _trainingGridMu;
+    private readonly int _trainingGridSteps;
+
+    private FlowMatchEulerDiscreteScheduler(float shift, double? shiftTerminal, bool dynamicShift,
+        double? trainingGridMu = null, int trainingGridSteps = 1000)
         : this(shift, (float?)shiftTerminal)
     {
         _dynamicShift = dynamicShift;
         _dynamicShiftTerminal = shiftTerminal;
+        _trainingGridMu = trainingGridMu;
+        _trainingGridSteps = trainingGridSteps;
+    }
+
+    /// <summary>diffusers' dynamic shifting on the step-count path: <c>set_timesteps(n, mu=mu)</c> with no explicit sigmas.
+    /// The grid is <c>linspace(numTrainTimesteps, 1, n) / numTrainTimesteps</c>, so the last denoise sigma is
+    /// <c>1/numTrainTimesteps</c> (not <c>1/n</c>, as <see cref="FromMu"/> uses), then <c>exp(mu) / (exp(mu) + (1/t − 1))</c>
+    /// and a terminal 0. Ming-Image's fixtures are on this grid. Computed in float64 and rounded once to float32.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><c>exp(mu)</c> is not a positive finite number, or
+    /// <paramref name="numTrainTimesteps"/> is below 2.</exception>
+    public static FlowMatchEulerDiscreteScheduler FromMuTrainingGrid(double mu, int numTrainTimesteps = 1000)
+    {
+        double expMu = Math.Exp(mu);
+        if (!double.IsFinite(expMu) || expMu <= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(mu), mu, $"Dynamic shift resolved to {expMu}; exp(mu) must be a positive finite number.");
+        if (numTrainTimesteps < 2)
+            throw new ArgumentOutOfRangeException(nameof(numTrainTimesteps), numTrainTimesteps, "The training grid needs at least two timesteps.");
+        return new FlowMatchEulerDiscreteScheduler((float)expMu, null, dynamicShift: true, trainingGridMu: mu, trainingGridSteps: numTrainTimesteps);
     }
 
     /// <summary>diffusers' dynamic shifting for a pipeline that passes <c>sigmas = np.linspace(1, 1/N, N)</c> and
@@ -167,6 +190,10 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
     /// cast to float32, and every later operation is float32 in numpy's order, so the order here is load-bearing.</summary>
     private float[] DynamicShiftSigmas(int numInferenceSteps)
     {
+        if (_trainingGridMu is double trainingMu)
+        {
+            return TrainingGridSigmas(trainingMu, numInferenceSteps, _trainingGridSteps);
+        }
         float[] sigmas = new float[numInferenceSteps + 1];
         double stop = 1.0 / numInferenceSteps;
         double step = numInferenceSteps > 1 ? (stop - 1.0) / (numInferenceSteps - 1) : 0.0;
@@ -187,6 +214,23 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
                 float oneMinus = 1.0f - sigmas[i];
                 sigmas[i] = 1.0f - oneMinus / scale;
             }
+        }
+        return sigmas;
+    }
+
+    /// <summary>diffusers' step-count path under dynamic shifting (see <see cref="FromMuTrainingGrid"/>): numpy's
+    /// <c>linspace</c> over the training timesteps, last point written as its stop value, then the time shift in float64.</summary>
+    private static float[] TrainingGridSigmas(double mu, int numInferenceSteps, int numTrainTimesteps = 1000)
+    {
+        double expMu = Math.Exp(mu);
+        float[] sigmas = new float[numInferenceSteps + 1];
+        double start = numTrainTimesteps, stop = 1.0;
+        double step = numInferenceSteps > 1 ? (stop - start) / (numInferenceSteps - 1) : 0.0;
+        for (int i = 0; i < numInferenceSteps; i++)
+        {
+            double timestep = i > 0 && i == numInferenceSteps - 1 ? stop : i * step + start;
+            double t = timestep / numTrainTimesteps;
+            sigmas[i] = (float)(expMu / (expMu + (1.0 / t - 1.0)));
         }
         return sigmas;
     }

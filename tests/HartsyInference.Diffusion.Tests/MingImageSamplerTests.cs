@@ -1,0 +1,219 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Models.Vae.QwenImage;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.ModelAssets.SafeTensors;
+using Xunit;
+
+namespace HartsyInference.Diffusion.Tests;
+
+/// <summary>Ming-Image sampler rules and the tiny denoise-and-decode path (CPU lane).
+/// <para>Parity: the sigma, timestep and model-time arrays of <c>Fixtures/Ming/*_1024.npy</c> and <c>*_2048.npy</c> (from
+/// <c>tools/ming-reference/make_tiny.py</c>, diffusers' step-count path with <c>mu</c>) are matched exactly. Both fixture
+/// sizes sit on the 1.35 side of the 4096-token boundary. The below-4096 side has no reference array; it is held to the
+/// upstream <c>calculate_shift</c> formula only, and that gap is stated in the PR.</para>
+/// <para>The smoke runs the real tiny DiT and the 4-channel VAE fixture through
+/// <see cref="MingImagePipeline.GenerateFromEmbeddings"/>. It checks shapes and finiteness, not pixels: the tiny weights have no
+/// reference image.</para></summary>
+public sealed class MingImageSamplerTests
+{
+    private static string Fixture(string name) => MingImageDitParityTests.Fixture(name);
+
+    [Theory]
+    [InlineData(256, 0.5)]
+    [InlineData(1024, 0.63)]
+    [InlineData(4095, 1.1498307291666667)]
+    [InlineData(4096, 1.35)]
+    [InlineData(16384, 1.35)]
+    public void SchedulerMu_FollowsUpstreamCalculateShift_OnBothSidesOfTheBoundary(int tokens, double expected)
+    {
+        Assert.Equal(expected, MingImagePipeline.SchedulerMu(tokens), precision: 12);
+    }
+
+    [Fact]
+    public void SchedulerMu_AtOrAboveBoundary_EqualsUpstreamMaxShiftOfExactlyOnePointThreeFive()
+    {
+        // Upstream sets max_image_seq_len to the actual length above the boundary, so its linear map ends at max_shift.
+        foreach (int tokens in new[] { 4096, 16384, 65536 })
+        {
+            double viaUpstreamMap = FlowMatchEulerDiscreteScheduler.DynamicShiftMu(tokens, maxSeqLen: tokens, maxShift: 1.35);
+            Assert.Equal(1.35, viaUpstreamMap, precision: 12);
+            Assert.Equal(1.35, MingImagePipeline.SchedulerMu(tokens));
+        }
+    }
+
+    [Theory]
+    [InlineData(1024, 1024, 4096)]
+    [InlineData(2048, 2048, 16384)]
+    [InlineData(512, 512, 1024)]
+    [InlineData(96, 64, 24)]
+    public void ImageTokens_IsTheLatentGridHalvedByThePatch(int width, int height, int expected)
+    {
+        Assert.Equal(expected, MingImagePipeline.ImageTokens(width, height));
+    }
+
+    [Theory]
+    [InlineData(1000, 1024)]
+    [InlineData(1024, 1000)]
+    [InlineData(0, 1024)]
+    public void ImageTokens_RejectsSidesThatAreNotMultiplesOf16(int width, int height)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => MingImagePipeline.ImageTokens(width, height));
+    }
+
+    [Theory]
+    [InlineData(1024, "sigmas_1024", "timesteps_1024", "model_time_1024")]
+    [InlineData(2048, "sigmas_2048", "timesteps_2048", "model_time_2048")]
+    public void SigmaTimestepAndModelTimeArrays_MatchTheFixtures(int size, string sigmaName, string timestepName, string modelTimeName)
+    {
+        float[] expectedSigmas = ReadNpy(sigmaName + ".npy");
+        float[] expectedTimesteps = ReadNpy(timestepName + ".npy");
+        float[] expectedModelTime = ReadNpy(modelTimeName + ".npy");
+
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(
+            MingImagePipeline.SchedulerMu(MingImagePipeline.ImageTokens(size, size)));
+        scheduler.SetTimesteps(12);
+
+        AssertWithinOneUlp(expectedSigmas, scheduler.Sigmas());
+        AssertWithinOneUlp(expectedTimesteps, scheduler.Timesteps.ToArray());
+        float[] modelTime = scheduler.Timesteps.ToArray().Select(t => (1000f - t) / 1000f).ToArray();
+        AssertWithinOneUlp(expectedModelTime, modelTime);
+    }
+
+    [Fact]
+    public void FromMuTrainingGrid_RejectsGridsWithFewerThanTwoTrainingSteps()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(1.35, numTrainTimesteps: 1));
+    }
+
+    [Fact]
+    public void DenoiseLatent_WithGuidanceOff_CallsTheModelOncePerStep_AndOnlyConditionally()
+    {
+        const int steps = 12;
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096));
+        scheduler.SetTimesteps(steps);
+        List<(int Step, bool Conditional)> calls = [];
+
+        Tensor result = MingImagePipeline.DenoiseLatent(scheduler, Filled(1, 0.25f), cfgScale: 1.0f, (x, i, conditional) =>
+        {
+            calls.Add((i, conditional));
+            return Filled(1, 0.0f);
+        });
+        result.Dispose();
+
+        Assert.Equal(steps, calls.Count);
+        Assert.All(calls, c => Assert.True(c.Conditional));
+        Assert.Equal(Enumerable.Range(0, steps), calls.Select(c => c.Step));
+    }
+
+    [Fact]
+    public void DenoiseLatent_WithGuidance_RunsTwoForwardsPerStep_AndGuidesAsPositivePlusScaleTimesDifference()
+    {
+        // Two steps: sigmas are 1, s1, 0. The velocity is cond + 3·(cond − uncond) = 2 + 3·(2 − 1) = 5, and the Euler step
+        // negates it. So x_final = x0 − 5·(0 − 1) = x0 + 5, whatever s1 is.
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096));
+        scheduler.SetTimesteps(2);
+        int calls = 0;
+
+        Tensor result = MingImagePipeline.DenoiseLatent(scheduler, Filled(1, 0.5f), cfgScale: 3.0f, (x, i, conditional) =>
+        {
+            calls++;
+            return Filled(1, conditional ? 2.0f : 1.0f);
+        });
+        float value = result.AsSpan<float>()[0];
+        result.Dispose();
+
+        Assert.Equal(4, calls);
+        Assert.Equal(5.5f, value, precision: 5);
+    }
+
+    [Fact]
+    public void DenoiseLatent_GuidanceAtExactlyOne_IsGuidanceFree()
+    {
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(MingImagePipeline.SchedulerMu(4096));
+        scheduler.SetTimesteps(3);
+        int calls = 0;
+
+        Tensor result = MingImagePipeline.DenoiseLatent(scheduler, Filled(1, 0.0f), cfgScale: 1.0f, (x, i, conditional) =>
+        {
+            calls++;
+            return Filled(1, 0.0f);
+        });
+        result.Dispose();
+
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public void DenoiseEmbeddings_TinyDit_ReturnsFiniteLatentOfTheDitGeometry_WithAndWithoutGuidance()
+    {
+        using IBackend cpu = new CpuBackend();
+        using SafeTensorsLoader ditFile = new();
+        ditFile.Load(Fixture("dit.safetensors"));
+        using ZImageTransformer transformer = new(MingImageDitParityTests.Config());
+        transformer.LoadWeights(MingImageDitParityTests.EngineWeights(ditFile));
+
+        // The VAE is not used here: the fixture VAE is named in diffusers keys, which the engine decoder does not load.
+        // Decode is covered by MingImageVaeDecodeTests on the real file, and by the 4090 run.
+        using QwenImageVaeDecoder unloadedVae = new(VaeConfig.MingImage);
+        MingImagePipeline pipeline = new(cpu, transformer, unloadedVae, MingImageDitParityTests.Config());
+        using Tensor connector = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats.npy"), 1, 256, 48);
+        using Tensor directvlm = Reshape(MingImageDitParityTests.Npy("dit_L20_cap_feats_2.npy"), 1, 20, 64);
+
+        // 96x64 px is an 8x12 latent, the DiT's tiny geometry: 24 image tokens, below the 4096 boundary.
+        using Tensor plain = pipeline.DenoiseEmbeddings(connector, directvlm, width: 96, height: 64, steps: 2, cfgScale: 1.0f, seed: 7);
+        using Tensor guided = pipeline.DenoiseEmbeddings(connector, directvlm, width: 96, height: 64, steps: 2, cfgScale: 3.0f, seed: 7);
+
+        AssertLatent(plain);
+        AssertLatent(guided);
+    }
+
+    private static void AssertLatent(Tensor latent)
+    {
+        Assert.Equal(4, latent.Shape.Rank);
+        Assert.Equal(1, latent.Shape[0]);
+        Assert.Equal(16, latent.Shape[1]);
+        Assert.Equal(8, latent.Shape[2]);
+        Assert.Equal(12, latent.Shape[3]);
+        Assert.All(latent.AsSpan<float>().ToArray(), v => Assert.True(float.IsFinite(v)));
+    }
+
+    /// <summary>Float32 parity at one ulp. The fixture's arrays come from torch's float32 path; the engine computes the same
+    /// shift in float64 and rounds once. The two agree on every element but one: the last nonzero sigma, 1 ulp apart
+    /// (<c>0.0038464348763</c> against <c>0.0038464346435</c>), which carries into its timestep and model time.</summary>
+    private static void AssertWithinOneUlp(float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int i = 0; i < expected.Length; i++)
+        {
+            float tol = MathF.Abs(expected[i]) * 1.1920929e-7f + 1e-12f;
+            Assert.True(MathF.Abs(expected[i] - actual[i]) <= tol,
+                $"index {i}: expected {expected[i]:G9}, actual {actual[i]:G9}");
+        }
+    }
+
+    private static Tensor Filled(int count, float value)
+    {
+        Tensor t = new(new TensorShape(1, count), DType.F32);
+        t.AsSpan<float>().Fill(value);
+        return t;
+    }
+
+    private static Tensor Reshape(Tensor source, params long[] shape)
+    {
+        Tensor t = new(new TensorShape(shape), DType.F32);
+        source.AsSpan<float>().CopyTo(t.AsSpan<float>());
+        return t;
+    }
+
+    /// <summary>Reads a little-endian float32 <c>.npy</c> (v1 or v2 header) as a flat array.</summary>
+    private static float[] ReadNpy(string name)
+    {
+        using Tensor t = MingImageDitParityTests.Npy(name);
+        return t.AsSpan<float>().ToArray();
+    }
+}

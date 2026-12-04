@@ -1,0 +1,185 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae.QwenImage;
+using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.Diffusion.Utilities;
+
+namespace HartsyInference.Diffusion.Pipelines;
+
+/// <summary>Ming-Image-0.2-Design text-to-image: denoise on the Z-Image DiT (zero-masked padding, two caption streams)
+/// and decode with the 4-channel Qwen-Image VAE. The text encoding (PR 2's conditioning stack) happens before this and
+/// hands in the two caption streams; the engine recipe maps the decoded tensor to <c>ImageResult</c>.
+/// <para>Sampling, as upstream runs it (verified against the tiny fixtures in <c>Fixtures/Ming</c>): the shift is
+/// <see cref="SchedulerMu"/> on the step-count training grid; the model time is <c>(1000 − t)/1000</c>; the velocity is
+/// negated before each Euler step; classifier-free guidance runs only above 1.0, as <c>pos + s·(pos − neg)</c>, with
+/// zeros as the negative for both streams. Guidance-free runs do one forward per step.</para>
+/// <para>Deliberately not implemented here (refused by the recipe, by name): non-default sampler, sigma shift override,
+/// packed fast path, step cache and CUDA graphs. Those are speed work for later.</para></summary>
+public sealed class MingImagePipeline
+{
+    /// <summary>The DiT's static patch factor times the VAE's spatial factor: image sides must be multiples of 16.</summary>
+    public const int PixelMultiple = 16;
+
+    private readonly IBackend _backend;
+    private readonly ZImageTransformer _transformer;
+    private readonly QwenImageVaeDecoder _vae;
+    private readonly ZImageConfig _config;
+
+    /// <summary>Wraps the constructed transformer, decoder and config. The caller owns their lifetimes.</summary>
+    public MingImagePipeline(IBackend backend, ZImageTransformer transformer, QwenImageVaeDecoder vae, ZImageConfig config)
+    {
+        _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        _transformer = transformer ?? throw new ArgumentNullException(nameof(transformer));
+        _vae = vae ?? throw new ArgumentNullException(nameof(vae));
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+    }
+
+    /// <summary>The dynamic-shift mu for an image of <paramref name="imageSeqLen"/> tokens (upstream <c>calculate_shift</c>
+    /// with base 256 → 0.5, max 4096 → 1.15 below 4096 tokens). At or above 4096 tokens upstream sets its max sequence
+    /// length to the actual length and its max shift to 1.35, which makes mu exactly 1.35.</summary>
+    public static double SchedulerMu(int imageSeqLen)
+    {
+        if (imageSeqLen <= 0)
+            throw new ArgumentOutOfRangeException(nameof(imageSeqLen), imageSeqLen, "Image token count must be positive.");
+        return imageSeqLen >= 4096
+            ? 1.35
+            : FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imageSeqLen, maxShift: 1.15);
+    }
+
+    /// <summary>Image tokens for a pixel size: <c>(H/16)·(W/16)</c>, the latent grid halved by the DiT's patch of 2.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">A side is not a positive multiple of 16.</exception>
+    public static int ImageTokens(int width, int height)
+    {
+        ValidateSize(width, height);
+        return (height / PixelMultiple) * (width / PixelMultiple);
+    }
+
+    /// <summary>Denoises and decodes one text-to-image generation from encoded caption streams.</summary>
+    /// <param name="connector">Connector stream, <c>[1, 256, capFeatDim]</c> (the query rows through <c>cap_embedder</c>).</param>
+    /// <param name="directvlm">Directvlm stream, <c>[1, L, dim]</c> (the hidden-state rows already at the DiT width), or null.</param>
+    /// <param name="cfgScale">Guidance scale. Values at or below 1.0 run without a negative pass.</param>
+    /// <returns>The decoded image <c>[1, 4, H, W]</c> (RGBA, alpha in channel 3). The caller disposes it.</returns>
+    public Tensor GenerateFromEmbeddings(Tensor connector, Tensor? directvlm, int width, int height, int steps,
+        float cfgScale, int seed)
+    {
+        using Tensor finalLatent = DenoiseEmbeddings(connector, directvlm, width, height, steps, cfgScale, seed);
+        return _vae.DecodeWithinBudget(_backend, finalLatent);
+    }
+
+    /// <summary>The denoise half of <see cref="GenerateFromEmbeddings"/>: the final latent <c>[1, C, H/8, W/8]</c>. The caller
+    /// disposes it. Split out so the DiT path can be exercised without a VAE whose keys match the engine's loader.</summary>
+    internal Tensor DenoiseEmbeddings(Tensor connector, Tensor? directvlm, int width, int height, int steps,
+        float cfgScale, int seed)
+    {
+        ArgumentNullException.ThrowIfNull(connector);
+        if (steps <= 0) throw new ArgumentOutOfRangeException(nameof(steps), steps, "Steps must be positive.");
+        int tokens = ImageTokens(width, height);
+        int latentH = height / 8, latentW = width / 8;
+        TensorShape latentShape = new(1, _config.InChannels, latentH, latentW);
+
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMuTrainingGrid(SchedulerMu(tokens));
+        scheduler.SetTimesteps(steps);
+
+        // Zeros are the negative for both streams, with the positive's shapes.
+        Tensor? negativeConnector = cfgScale > 1.0f ? ZeroLike(connector) : null;
+        Tensor? negativeDirectvlm = cfgScale > 1.0f && directvlm is not null ? ZeroLike(directvlm) : null;
+        Tensor latent = SeedGenerator.CreateNoise(latentShape, seed);
+        try
+        {
+            float[] timesteps = scheduler.Timesteps.ToArray();
+            latent = DenoiseLatent(scheduler, latent, cfgScale, (x, i, conditional) =>
+            {
+                // (1000 − t) / 1000, the model time this DiT is trained on.
+                float modelTime = (1000f - timesteps[i]) / 1000f;
+                return conditional
+                    ? _transformer.Forward(_backend, x, connector, modelTime, captionExtra: directvlm)
+                    : _transformer.Forward(_backend, x, negativeConnector!, modelTime, captionExtra: negativeDirectvlm);
+            });
+        }
+        finally
+        {
+            negativeConnector?.Dispose();
+            negativeDirectvlm?.Dispose();
+        }
+
+        return latent;
+    }
+
+    /// <summary>The Euler loop over a scheduler whose schedule is already set, with the predictor supplied by the caller.
+    /// <paramref name="predict"/> is called once per step when guidance is off and twice when it is on (conditional first).
+    /// It returns the raw model output; this loop negates it, applies guidance, and steps. Takes ownership of
+    /// <paramref name="latent"/> and returns the final latent (a new tensor). Exposed for the sampler tests.</summary>
+    internal static Tensor DenoiseLatent(FlowMatchEulerDiscreteScheduler scheduler, Tensor latent, float cfgScale,
+        Func<Tensor, int, bool, Tensor> predict)
+    {
+        bool guided = cfgScale > 1.0f;
+        for (int i = 0; i < scheduler.NumInferenceSteps; i++)
+        {
+            Tensor cond = predict(latent, i, true);
+            Tensor velocity = cond;
+            if (guided)
+            {
+                Tensor uncond = predict(latent, i, false);
+                velocity = Guide(cond, uncond, cfgScale);
+                cond.Dispose();
+                uncond.Dispose();
+            }
+            Negate(velocity);
+
+            Tensor next = new(latent.Shape, DType.F32);
+            scheduler.Step(next, velocity, latent, i);
+            velocity.Dispose();
+            latent.Dispose();
+            latent = next;
+        }
+        return latent;
+    }
+
+    /// <summary><c>pos + s·(pos − neg)</c> on F32 host tensors. The Z-Image convention, which Ming uses unchanged.</summary>
+    private static Tensor Guide(Tensor pos, Tensor neg, float scale)
+    {
+        if (pos.DType != DType.F32 || neg.DType != DType.F32)
+            throw new ArgumentException($"Guidance requires F32 model outputs; got {pos.DType} and {neg.DType}.");
+        if (!pos.Shape.Equals(neg.Shape))
+            throw new ArgumentException($"Guidance shape mismatch: {pos.Shape} vs {neg.Shape}.");
+        Tensor output = new(pos.Shape, DType.F32);
+        unsafe
+        {
+            float* p = (float*)pos.DataPointer;
+            float* n = (float*)neg.DataPointer;
+            float* o = (float*)output.DataPointer;
+            long count = pos.Shape.ElementCount;
+            for (long i = 0; i < count; i++)
+                o[i] = p[i] + scale * (p[i] - n[i]);
+        }
+        return output;
+    }
+
+    private static void Negate(Tensor t)
+    {
+        unsafe
+        {
+            float* p = (float*)t.DataPointer;
+            long count = t.Shape.ElementCount;
+            for (long i = 0; i < count; i++)
+                p[i] = -p[i];
+        }
+    }
+
+    private static Tensor ZeroLike(Tensor source)
+    {
+        Tensor zeros = new(source.Shape, source.DType);
+        unsafe
+        {
+            new Span<byte>((void*)zeros.DataPointer, checked((int)source.DType.ComputeByteCount(source.Shape.ElementCount))).Clear();
+        }
+        return zeros;
+    }
+
+    private static void ValidateSize(int width, int height)
+    {
+        if (width <= 0 || height <= 0 || width % PixelMultiple != 0 || height % PixelMultiple != 0)
+            throw new ArgumentOutOfRangeException(nameof(width), $"Ming-Image sizes must be positive multiples of {PixelMultiple}; got {width}x{height}.");
+    }
+}

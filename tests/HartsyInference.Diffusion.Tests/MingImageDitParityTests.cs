@@ -21,10 +21,10 @@ public sealed unsafe class MingImageDitParityTests
     private const double RelL2Tolerance = 1e-3;
     private const float MaxAbsTolerance = 5e-3f;
 
-    private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ming", name);
+    internal static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ming", name);
 
     /// <summary>The fixture's dit_config.json, expressed as an engine config. The timestep MLP is 256 → 1024 → 64, so the AdaLN width is 64.</summary>
-    private static ZImageConfig Config() => new()
+    internal static ZImageConfig Config() => new()
     {
         IsBase = true,
         PadStrategy = ZImagePadStrategy.ZeroMasked,
@@ -49,7 +49,7 @@ public sealed unsafe class MingImageDitParityTests
     /// <summary>Converter-named weights (the embedder aliases are renamed by the converter), with the diffusers attention
     /// layout fused into the engine's <c>qkv</c> / <c>out</c> / <c>q_norm</c> / <c>k_norm</c> names. The fusion is a row
     /// concatenation of <c>to_q</c>, <c>to_k</c>, <c>to_v</c>, which is the layout <c>ZImageBlock.SplitQkv</c> expects.</summary>
-    private static Dictionary<string, Tensor> EngineWeights(SafeTensorsLoader loader)
+    internal static Dictionary<string, Tensor> EngineWeights(SafeTensorsLoader loader)
     {
         Dictionary<string, Tensor> raw = new();
         foreach (string key in loader.Descriptors.Keys)
@@ -106,7 +106,7 @@ public sealed unsafe class MingImageDitParityTests
         return t;
     }
 
-    private static Tensor Npy(string name)
+    internal static Tensor Npy(string name)
     {
         Tensor t = Npy(name, out _);
         return t;
