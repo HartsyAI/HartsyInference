@@ -19,8 +19,9 @@ public sealed record Qwen3VlTextLoadOptions
     /// produces the logits a decision is read from. The embedding is never re-quantized: it is gathered on the host.</summary>
     public DType? HeadPrecision { get; init; }
 
-    /// <summary>The converted-weight cache file. Null uses <c>_gguf-cache</c> inside the checkpoint folder when it is writable, else a folder under
-    /// <c>~/.cache/hartsyinference/quant-cache</c>; pass an explicit path to keep the cache off either.</summary>
+    /// <summary>The converted-weight cache file (tens of GiB for a large model). Null uses <c>_gguf-cache</c> inside the checkpoint folder, the
+    /// repository convention; a folder that cannot be written (a read-only release, a Hugging Face snapshot) is refused rather than filling the
+    /// home directory, so pass a path for one.</summary>
     public string? QuantCachePath { get; init; }
 
     /// <summary>A layer split: each stage's layers run on its backend, the final norm and head on the last. Null runs every layer on the decoder's

@@ -137,6 +137,7 @@ public sealed class Qwen3VlChatModel : IDisposable
             }
             // Resident up front: without it a device backend uploads each weight on the op that first reads it. Under a split each stage
             // keeps what fits its device; the rest is uploaded when read.
+            if (textLoad.Converts && !options.KeepPackedWeightCasts) DropPackedWeightCasts(backend, textLoad.Placement);
             if (backend is not CpuBackend) backend.PreloadWeights(vision.EnumerateWeights());
             decoder.PreloadWeights(backend);
             return new Qwen3VlChatModel(decoder, vision, visionConfig, processor, (videoMin, videoMax), tokenizer, weights, backend);
@@ -271,8 +272,10 @@ public sealed class Qwen3VlChatModel : IDisposable
     }
 
     /// <summary>The layer split <paramref name="options"/> asks for, or null for one backend: explicit layer counts, or layers in proportion to
-    /// each stage's free device memory less <see cref="PlacementPlanner.PerDeviceReserveBytes"/>, the vision tower charged to the first stage and the
-    /// head to the last. Layer and head sizes are computed from the config at the requested block types (stored 16-bit otherwise).</summary>
+    /// each stage's room (free device memory less <see cref="PlacementPlanner.PerDeviceReserveBytes"/>, the vision tower charged to the first stage
+    /// and the head to the last). A layer is charged its projections at the requested block type (16-bit otherwise) and its F32 KV cache at
+    /// <see cref="Qwen3VlChatModelOptions.PlannedTokens"/>. A device stage whose share exceeds its room is logged: what does not fit is uploaded
+    /// per use.</summary>
     private static LlmPlacement? Split(Qwen3VlConfig config, IBackend backend, Qwen3VlChatModelOptions options,
         IReadOnlyDictionary<string, Tensor> weights, int? vocab)
     {
@@ -281,11 +284,23 @@ public sealed class Qwen3VlChatModel : IDisposable
             return options.StageLayers is null ? null
                 : throw new ArgumentException("StageLayers splits the layers over ExtraStageBackends; none were given.", nameof(options));
         }
+        if (options.PlannedTokens < 1)
+            throw new ArgumentOutOfRangeException(nameof(options), options.PlannedTokens, "PlannedTokens must be at least 1.");
         IBackend[] backends = [backend, .. extra];
         int layers = config.Text.NumLayers;
         TransformerConfig text = config.Text;
+        long kvCache = 2L * text.NumKvHeads * text.HeadDim * sizeof(float) * options.PlannedTokens;
         long perLayer = BlockBytes(options.ProjectionPrecision, (long)text.HiddenSize * text.HeadDim * (2L * text.NumHeads + 2L * text.NumKvHeads)
-            + 3L * text.HiddenSize * text.IntermediateSize);
+            + 3L * text.HiddenSize * text.IntermediateSize) + kvCache;
+        long head = BlockBytes(options.HeadPrecision, (long)(vocab ?? text.VocabSize) * text.HiddenSize);
+        long vision = weights.Where(w => VisionPrefixes.Any(p => w.Key.StartsWith(p, StringComparison.Ordinal)))
+            .Sum(w => Tensor.ComputeByteSize(w.Value.Shape, w.Value.DType));
+        long[] room = new long[backends.Length];
+        for (int i = 0; i < backends.Length; i++)
+        {
+            long held = (i == 0 ? vision : 0) + (i == backends.Length - 1 ? head : 0);
+            room[i] = Math.Max(0, backends[i].FreeMemoryBytes() - PlacementPlanner.PerDeviceReserveBytes - held);
+        }
         IReadOnlyList<int> counts;
         if (options.StageLayers is { } explicitCounts)
         {
@@ -295,17 +310,8 @@ public sealed class Qwen3VlChatModel : IDisposable
         }
         else
         {
-            long head = BlockBytes(options.HeadPrecision, (long)(vocab ?? text.VocabSize) * text.HiddenSize);
-            long vision = weights.Where(kv => VisionPrefixes.Any(p => kv.Key.StartsWith(p, StringComparison.Ordinal)))
-                .Sum(kv => Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType));
-            float[] room = new float[backends.Length];
-            for (int i = 0; i < backends.Length; i++)
-            {
-                long free = backends[i].FreeMemoryBytes() - PlacementPlanner.PerDeviceReserveBytes
-                    - (i == 0 ? vision : 0) - (i == backends.Length - 1 ? head : 0);
-                room[i] = Math.Max(0, free);
-            }
-            IReadOnlyList<LlmStagePlan> plan = PlacementPlanner.LlmSplitPlan([.. backends.Select((_, i) => $"stage{i}")], room, layers, perLayer);
+            IReadOnlyList<LlmStagePlan> plan = PlacementPlanner.LlmSplitPlan([.. backends.Select((_, i) => $"stage{i}")],
+                [.. room.Select(r => (float)r)], layers, perLayer);
             counts = [.. plan.Select(p => p.EndLayer - p.StartLayer)];
         }
         List<LlmStage> stages = [];
@@ -314,10 +320,26 @@ public sealed class Qwen3VlChatModel : IDisposable
         {
             stages.Add(new LlmStage(backends[i], start, start + counts[i]));
             start += counts[i];
+            long need = counts[i] * perLayer;
+            if (backends[i] is not CpuBackend && need > room[i])
+                Logs.Warning($"[Qwen3-VL] Stage {i} ({backends[i].Capabilities.Name}) needs about {need >> 20} MiB for {counts[i]} layers and their "
+                    + $"{options.PlannedTokens}-token KV; {room[i] >> 20} MiB is free past the reserve, so the rest is uploaded per use.");
         }
         Logs.Info($"[Qwen3-VL] Layer split: {string.Join(" + ", stages.Select(s => $"{s.Backend.Capabilities.Name}[{s.StartLayer},{s.EndLayer})"))}, "
-            + $"about {perLayer >> 20} MB per layer.");
+            + $"about {perLayer >> 20} MiB per layer with its KV.");
         return new LlmPlacement(stages);
+    }
+
+    /// <summary>Turns off cached 16-bit copies of packed weights on every device stage (see
+    /// <see cref="Qwen3VlChatModelOptions.KeepPackedWeightCasts"/>).</summary>
+    private static void DropPackedWeightCasts(IBackend backend, LlmPlacement? placement)
+    {
+        IEnumerable<IBackend> stages = placement is null ? [backend] : placement.Stages.Select(s => s.Backend).Distinct();
+        foreach (IBackend stage in stages.Where(b => b is not CpuBackend && b.CacheWeightCasts))
+        {
+            stage.CacheWeightCasts = false;
+            Logs.Info($"[Qwen3-VL] {stage.Capabilities.Name}: packed weights dequantize per prefill GEMM, no cached 16-bit copies.");
+        }
     }
 
     /// <summary>Device bytes of <paramref name="elements"/> weights at <paramref name="precision"/>, or 16-bit when none is requested.</summary>

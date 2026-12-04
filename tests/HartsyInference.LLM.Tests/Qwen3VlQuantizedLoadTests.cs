@@ -70,6 +70,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Measure($"wide {quant} layer-3 rows", wantRows, rows, bound);
         int same = GreedyAgreement(reference, quantized, prompt, 16);
         output.WriteLine($"wide {quant}: {same}/16 greedy steps pick the BF16 load's token");
+        Assert.True(same >= 15, $"wide {quant}: only {same}/16 greedy steps agree with the BF16 load");
     }
 
     /// <summary>The overlay (vocabulary cut, two replaced rows, rank-3 LoRA on q, k, v, o of every layer and on the head) on a Q4_K base, against
@@ -288,6 +289,72 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         };
     }
 
+    /// <summary>A checkpoint already quantized (an FP8 projection with a per-row scale) is refused by the conversion, which would otherwise widen
+    /// it and re-encode it without its scale, and by the as-stored load, which would cast it without its scale.</summary>
+    [Fact]
+    public void PreQuantizedCheckpoint_IsRefused()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43, fp8Projection: $"{Text}.layers.1.mlp.up_proj.weight");
+        NotSupportedException converted = Assert.Throws<NotSupportedException>(() => Qwen3VlTextDecoder.Open(dir, config, _backend,
+            options: new Qwen3VlTextLoadOptions { ProjectionPrecision = DType.Q8_0, QuantCachePath = Path.Combine(_root, "fp8.gguf") }));
+        Assert.Contains("layers.1.mlp.up_proj.weight", converted.Message);
+        Assert.Contains("Fp8Channel", converted.Message);
+        Assert.False(File.Exists(Path.Combine(_root, "fp8.gguf")));
+        // The as-stored load refuses it too (the checkpoint reader will not drop a per-row scale; an FP8 tensor without one stops in Store).
+        Exception stored = Assert.ThrowsAny<Exception>(() => Qwen3VlTextDecoder.Open(dir, config, _backend));
+        Assert.Contains("layers.1.mlp.up_proj.weight", stored.Message);
+    }
+
+    /// <summary>A second open with the same cache path maps the file it finds (not rewritten, same logits); another block type on that path
+    /// rebuilds it rather than reading the old one as the new type.</summary>
+    [Fact]
+    public void Cache_IsReusedAndRebuiltForAnotherPrecision()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 47);
+        string cache = Path.Combine(_root, "reuse.gguf");
+        int[] prompt = [5, 9, 300, 41, 7];
+        Qwen3VlTextLoadOptions q8 = new() { ProjectionPrecision = DType.Q8_0, QuantCachePath = cache };
+        float[] first;
+        using (Qwen3VlTextDecoder decoder = Qwen3VlTextDecoder.Open(dir, config, _backend, options: q8)) first = Run(decoder, prompt, []).Logits;
+        DateTime written = File.GetLastWriteTimeUtc(cache);
+        using (Qwen3VlTextDecoder decoder = Qwen3VlTextDecoder.Open(dir, config, _backend, options: q8))
+            Assert.Equal(first, Run(decoder, prompt, []).Logits);
+        Assert.Equal(written, File.GetLastWriteTimeUtc(cache));
+        using (Qwen3VlTextDecoder decoder = Qwen3VlTextDecoder.Open(dir, config, _backend, options: q8 with { ProjectionPrecision = DType.Q4_K }))
+            Assert.NotEqual(first, Run(decoder, prompt, []).Logits);
+        AssertCacheHolds(cache, DType.Q4_K, projections: config.Text.NumLayers * 7, head: false);
+    }
+
+    /// <summary>Without <see cref="Qwen3VlTextLoadOptions.QuantCachePath"/>, a folder that cannot hold the cache (a Hugging Face snapshot counts as
+    /// read-only) is refused with a message naming the option, rather than spilling the cache into the home directory.</summary>
+    [Fact]
+    public void DefaultCache_InAFolderItCannotWrite_IsRefused()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 53);
+        string snapshot = Path.Combine(_root, "hub", "snapshots", "abc123");
+        Directory.CreateDirectory(Path.GetDirectoryName(snapshot)!);
+        Directory.Move(dir, snapshot);
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => Qwen3VlTextDecoder.Open(snapshot, config, _backend,
+            options: new Qwen3VlTextLoadOptions { ProjectionPrecision = DType.Q8_0 }));
+        Assert.Contains("QuantCachePath", error.Message);
+    }
+
+    /// <summary>A one-stage placement naming a backend other than the decoder's is refused: the session would run on one and the weights would be
+    /// placed for the other.</summary>
+    [Fact]
+    public void SingleStagePlacementOnAnotherBackend_IsRefused()
+    {
+        using SafeTensorsLoader weights = new();
+        weights.Load(Path.Combine(FixtureDir, "model.safetensors"));
+        Qwen3VlConfig config = Qwen3VlConfig.FromFile(Path.Combine(FixtureDir, "config.json"));
+        using CpuBackend other = new();
+        Assert.Throws<ArgumentException>(() => Qwen3VlTextDecoder.FromWeights(weights.GetAllTensors(), config, _backend,
+            options: new Qwen3VlTextLoadOptions { Placement = LlmPlacement.Single(other, config.Text.NumLayers) }));
+        using Qwen3VlTextDecoder same = Qwen3VlTextDecoder.FromWeights(weights.GetAllTensors(), config, _backend,
+            options: new Qwen3VlTextLoadOptions { Placement = LlmPlacement.Single(_backend, config.Text.NumLayers) });
+        Assert.Null(same.Placement);
+    }
+
     public void Dispose()
     {
         foreach (Tensor t in _owned) t.Dispose();
@@ -308,7 +375,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>A random 4-layer Qwen3-VL text model with hidden 256, MLP 512, 8 heads of 32 (2 KV heads) and 512 tokens, stored BF16.</summary>
-    private (string Dir, Qwen3VlConfig Config) WriteWideBf16(int seed, int shards = 2)
+    private (string Dir, Qwen3VlConfig Config) WriteWideBf16(int seed, int shards = 2, string? fp8Projection = null)
     {
         string dir = Path.Combine(_root, $"wide-{seed}-{shards}");
         Directory.CreateDirectory(dir);
@@ -345,6 +412,18 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             w[$"{p}.mlp.gate_proj.weight"] = RandomTensor(random, 512, 256, 0.0625f);
             w[$"{p}.mlp.up_proj.weight"] = RandomTensor(random, 512, 256, 0.0625f);
             w[$"{p}.mlp.down_proj.weight"] = RandomTensor(random, 256, 512, 0.044f);
+        }
+        if (fp8Projection is not null)
+        {
+            // A compressed-tensors FP8 weight with a per-row scale, in a shard of its own (its values do not matter: the load must refuse it).
+            Tensor plain = w[fp8Projection];
+            w.Remove(fp8Projection);
+            Tensor fp8 = Track(new Tensor(plain.Shape, DType.F8E4M3));
+            fp8.AsSpan<byte>().Clear();
+            Tensor scale = Track(new Tensor(new TensorShape(plain.Shape[0], 1), DType.F32));
+            scale.AsSpan<float>().Fill(0.01f);
+            SafeTensorsWriter.Save(Path.Combine(dir, "model-fp8.safetensors"),
+                new Dictionary<string, Tensor> { [fp8Projection] = fp8, [fp8Projection + "_scale"] = scale });
         }
         WriteShards(dir, w, shards);
         return (dir, config);

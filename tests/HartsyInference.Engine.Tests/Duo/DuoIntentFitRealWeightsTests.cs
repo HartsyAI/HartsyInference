@@ -18,7 +18,7 @@ namespace HartsyInference.Engine.Tests.Duo;
 /// folders. Knobs: <c>DUO_INTENT_DEVICES</c> (<c>cuda:0+cuda:1</c>, <c>cuda:0</c>, <c>cpu</c>; default <c>cuda:0</c>), <c>DUO_INTENT_QUANT</c>
 /// (decoder projections: <c>q8_0</c>, <c>q6_k</c>, <c>q5_k</c>, <c>q4_k</c>, <c>native</c>), <c>DUO_INTENT_HEAD</c> (<c>native</c> or a block type),
 /// <c>DUO_INTENT_CACHE</c> (the converted-weight cache file; required with a block type), <c>DUO_INTENT_SPLIT</c> (layers per device, e.g.
-/// <c>44,20</c>; default by free memory), <c>DUO_INTENT_CHUNKS</c> (default 10), <c>DUO_INTENT_MAX_TOKENS</c> (the session's KV limit, default 8192),
+/// <c>44,20</c>; default by free memory), <c>DUO_INTENT_CHUNKS</c> (default 10), <c>DUO_INTENT_MAX_TOKENS</c> (the session's KV limit and the split's KV plan, default 4096: no cache doubling),
 /// <c>DUO_INTENT_OUT</c> (a folder for the decisions TSV), <c>DUO_INTENT_CACHE_CASTS</c> (<c>1</c> keeps cached 16-bit casts of packed weights;
 /// default off).</summary>
 /// <remarks>The chat is synthetic (a fixed description, an aligned English utterance over the first chunks, frames of a moving square), so the
@@ -60,7 +60,7 @@ public sealed class DuoIntentFitRealWeightsTests(ITestOutputHelper output)
     {
         using Opened opened = Open();
         DuoIntentModel model = opened.Model;
-        int chunks = EnvInt("DUO_INTENT_CHUNKS", 10), maxTokens = EnvInt("DUO_INTENT_MAX_TOKENS", 8192);
+        int chunks = EnvInt("DUO_INTENT_CHUNKS", 10), maxTokens = EnvInt("DUO_INTENT_MAX_TOKENS", 4096);
         int speak = model.Manifest.Speak!.Value.Id, wait = model.Manifest.Wait.Id;
 
         List<Qwen3VlEncodedVision> encoded = [];
@@ -171,11 +171,7 @@ public sealed class DuoIntentFitRealWeightsTests(ITestOutputHelper output)
         {
             foreach (string device in devices)
             {
-                IBackend backend = BackendFactory.Create(device.Trim());
-                // Every weight is preloaded where it fits; a cached 16-bit copy of a packed weight would spend the headroom the KV cache needs.
-                // DUO_INTENT_CACHE_CASTS=1 keeps the casts (faster prefill while VRAM is spare), for an A/B without a new build.
-                if (quant is not null && backend is not CpuBackend) backend.CacheWeightCasts = Environment.GetEnvironmentVariable("DUO_INTENT_CACHE_CASTS") == "1";
-                backends.Add(backend);
+                backends.Add(BackendFactory.Create(device.Trim()));
             }
             string label = $"{(quant?.Name ?? "native").ToLowerInvariant()}-head-{(head?.Name ?? "native").ToLowerInvariant()}-{string.Join('+', devices)}"
                 .Replace(':', '_');
@@ -185,6 +181,9 @@ public sealed class DuoIntentFitRealWeightsTests(ITestOutputHelper output)
             {
                 ProjectionPrecision = quant, HeadPrecision = head, QuantCachePath = cache,
                 ExtraStageBackends = backends.Count > 1 ? backends.Skip(1).ToList() : null, StageLayers = split,
+                PlannedTokens = EnvInt("DUO_INTENT_MAX_TOKENS", 4096),
+                // DUO_INTENT_CACHE_CASTS=1 keeps cached 16-bit casts of packed weights (faster prefill while memory is spare), for an A/B.
+                KeepPackedWeightCasts = Environment.GetEnvironmentVariable("DUO_INTENT_CACHE_CASTS") == "1",
             });
             Line($"open: {watch.Elapsed.TotalSeconds:F1} s");
             return new Opened(model, backends, label);

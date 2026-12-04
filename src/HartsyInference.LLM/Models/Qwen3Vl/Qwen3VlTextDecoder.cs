@@ -102,7 +102,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
     }
 
     /// <summary>Makes the weights resident on their devices: every weight on a single device backend, or each stage's weights on its backend up to
-    /// that device's free memory less a 2 GB reserve (what does not fit is uploaded when an op reads it). Nothing on the CPU.</summary>
+    /// that device's free memory less a 2 GiB reserve (what does not fit is uploaded when an op reads it). Nothing on the CPU.</summary>
     public void PreloadWeights(IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -144,8 +144,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         string directory = Directory.Exists(origin) ? origin : Path.GetDirectoryName(Path.GetFullPath(origin))!;
         string projection = options.ProjectionPrecision?.Name.ToLowerInvariant() ?? "native";
         string head = options.HeadPrecision?.Name.ToLowerInvariant() ?? "native";
-        string cachePath = options.QuantCachePath
-            ?? GgufQuantCache.DefaultPath(directory, $"qwen3-vl-text-{projection}-head-{head}-v{CacheVersion}.gguf");
+        string cachePath = options.QuantCachePath ?? DefaultCachePath(directory, $"qwen3-vl-text-{projection}-head-{head}-v{CacheVersion}.gguf");
         Dictionary<string, object> identity = new(StringComparer.Ordinal)
         {
             ["hartsy.qwen3_vl.cache_version"] = CacheVersion,
@@ -160,6 +159,11 @@ public sealed class Qwen3VlTextDecoder : IDisposable
             string prefix = Prefixes.FirstOrDefault(p => checkpoint.Weights.ContainsKey($"{p}.embed_tokens.weight"))
                 ?? throw new InvalidDataException($"'{origin}' holds no Qwen3-VL text embedding (model.language_model.embed_tokens.weight).");
             bool Include(string key) => IsTextKey(key, prefix);
+            // Produce would dequantize such a weight and re-encode it without its scales; only plain float checkpoints convert here.
+            HfQuantWeight? stored = checkpoint.Weights.Values.FirstOrDefault(w => Include(w.Name) && w.Storage != HfWeightStorage.Plain);
+            if (stored is not null)
+                throw new NotSupportedException($"'{stored.Name}' is stored as {stored.Storage}; re-quantizing reads a plain float (BF16, F16, F32) "
+                    + "checkpoint only. Load the unquantized release, or leave the precisions unset.");
             DType Target(HfQuantWeight w)
             {
                 DType? requested = w.Name == LmHeadKey ? options.HeadPrecision
@@ -190,6 +194,8 @@ public sealed class Qwen3VlTextDecoder : IDisposable
             LlmPlacement? placement = options?.Placement;
             if (placement is not null && placement.LayerCount != config.Text.NumLayers)
                 throw new ArgumentException($"The split covers {placement.LayerCount} layers; the model has {config.Text.NumLayers}.", nameof(options));
+            if (placement is { IsSingle: true } && backend is not null && !ReferenceEquals(placement.Stages[0].Backend, backend))
+                throw new ArgumentException("A one-stage placement must name the decoder's own backend; leave the placement unset instead.", nameof(options));
             IReadOnlyList<IBackend> stages = StageBackends(backend, placement);
             string prefix = Prefixes.FirstOrDefault(p => weights.ContainsKey($"{p}.embed_tokens.weight"))
                 ?? throw new InvalidDataException($"'{origin}' holds no Qwen3-VL text embedding (model.language_model.embed_tokens.weight).");
@@ -246,6 +252,18 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         return stages;
     }
 
+    /// <summary>The cache beside the checkpoint (<c>_gguf-cache</c> in its folder, the repository convention). A folder that cannot be written refuses
+    /// rather than falling back to the home directory, where a cache of tens of gigabytes would land unasked.</summary>
+    private static string DefaultCachePath(string directory, string fileName)
+    {
+        string path = GgufQuantCache.DefaultPath(directory, fileName);
+        string beside = Path.Combine(Path.GetFullPath(directory), "_gguf-cache");
+        if (!Path.GetFullPath(path).StartsWith(beside, StringComparison.Ordinal))
+            throw new InvalidOperationException($"'{directory}' cannot hold the converted-weight cache ({beside} is not writable, or the folder is a "
+                + "Hugging Face snapshot); pass QuantCachePath to choose where it goes.");
+        return path;
+    }
+
     private static bool IsTextKey(string key, string prefix) =>
         // The flat layout's model.* also holds a vision tower in some repacks; it is not this decoder's.
         key == LmHeadKey || (key.StartsWith(prefix + ".", StringComparison.Ordinal) && !key.StartsWith("model.visual.", StringComparison.Ordinal));
@@ -271,6 +289,8 @@ public sealed class Qwen3VlTextDecoder : IDisposable
             if (!device) return GgufDequantizer.Dequantize(t, DType.F32);
             return stages.All(b => b.SupportsResidentQuant(t)) ? t : GgufDequantizer.Dequantize(t, DType.F16);
         }
+        if (t.DType == DType.F8E4M3 || t.DType == DType.F8E5M2)
+            throw new NotSupportedException($"'{key}' is {t.DType.Name}; an FP8 checkpoint's scales are not read here. Load a BF16 release.");
         if (t.QuantInfo is not null)
             throw new NotSupportedException($"'{key}' carries {t.QuantInfo.Format} scales; Qwen3-VL loads float or GGUF block weights only.");
         return projection && device ? DenseWeightCasts.ForBackend(t, backend, key) : TensorCasts.EnsureF32(t);

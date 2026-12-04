@@ -39,4 +39,14 @@ public sealed record Qwen3VlChatModelOptions
     /// <summary>Layers per stage for a split, one count per stage (opening backend first), summing to the layer count. Null divides the layers in
     /// proportion to each device's free memory at load, less a reserve, the vision tower charged to the first stage and the head to the last.</summary>
     public IReadOnlyList<int>? StageLayers { get; init; }
+
+    /// <summary>The session length a split plans the F32 KV cache for, each layer's share charged to its stage. A session that outgrows its cache
+    /// doubles it by copy and holds the old and the new one at once, so plan for the largest session that will run. Default 4,096.</summary>
+    public int PlannedTokens { get; init; } = 4096;
+
+    /// <summary>With a block type requested, the model turns off <see cref="IBackend.CacheWeightCasts"/> on every device it runs on (the backends'
+    /// setting changes, so give the model backends of its own): a prefill GEMM then dequantizes a packed weight transiently instead of keeping a
+    /// 16-bit copy that spends the room the KV cache and activations need. True leaves the setting alone, which is faster for prefill when memory
+    /// is spare. Decode steps read packed weights directly either way.</summary>
+    public bool KeepPackedWeightCasts { get; init; }
 }
