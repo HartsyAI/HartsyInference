@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.462
+
+- Depth Pro 2 metric depth: F16 fused attention and an exact-F32 cuDNN convolution route make a warm S or B image about as fast as the official Python on a 12 GB RTX 3060 (S 103 ms, B 202 ms); SwarmUI gets a one-image depth route.
+
 ## alpha.461
 
 - MovieRoll's long clips no longer show dark patches (the text rows no longer read the video history) and MovieRoll uses F16 attention on CUDA by default, about 5 times faster at 864x480; checked through SwarmUI.
