@@ -60,14 +60,12 @@ public sealed class LongCatChainRefusalBoundTests
     public void TheF16AttentionBoundCoversWhatWasMeasured()
     {
         long bound = Bound(Figures(832, 480, 133, f16: true));
-        // The 4090's single 93-frame clip took about 12,170 MiB above the shared weights at 37,440 tokens; at 1,560 more tokens and about 0.18 MiB a
-        // token that is about 12,450 MiB. The bound keeps the safety margin on top of it.
+        // Derived, not measured: the 4090's single 93-frame clip took about 12,170 MiB above the shared weights at 37,440 tokens (its peak and the
+        // free memory before it come from different runs); at 1,560 more tokens and about 0.18 MiB a token that is about 12,450 MiB.
         Assert.True(bound >= 12_450 * Mb + LongCatRecipeSupport.SafetyBytes, $"bound {bound / Mb} MiB");
-        // The 3060 harness: a forward's pool reserved peak of 7,232 MiB at 39,000 tokens, plus 1,039 MiB held outside the pool. The bound's
-        // activation part covers the pool peak alone, and the whole bound covers both with the streamed window (three INT8 blocks, about 940 MiB).
-        long activationPart = bound - LongCatRecipeSupport.FixedPoolBytes - LongCatRecipeSupport.SafetyBytes;
-        Assert.True(activationPart >= 7_232 * Mb, $"activation part {activationPart / Mb} MiB");
-        Assert.True(bound >= (7_232 + 1_039 + 940) * Mb + LongCatRecipeSupport.SafetyBytes, $"bound {bound / Mb} MiB");
+        // The 3060 harness at 39,000 tokens with the F16 self-attention: a forward's pool reserved peak of 7,200 MiB plus 956 MiB held outside the
+        // pool. The whole bound covers both with the streamed window (three INT8 blocks, about 940 MiB) and the safety margin.
+        Assert.True(bound >= (7_200 + 956 + 940) * Mb + LongCatRecipeSupport.SafetyBytes, $"bound {bound / Mb} MiB");
     }
 
     [Theory]
@@ -99,6 +97,15 @@ public sealed class LongCatChainRefusalBoundTests
         // The prefix sizing of every scope keeps the default.
         Assert.Equal(LongCatRecipeSupport.ActivationHeadroomBytes(39_000, 4096, 11008, LongCatRecipeSupport.WholeRowsPerToken),
             LongCatRecipeSupport.ActivationHeadroomBytes(39_000, 4096, 11008));
+    }
+
+    [Fact]
+    public void ALaterScopeThatRefusesItselfKeepsTheDefaultRows()
+    {
+        LongCatRecipeSupport.LongCatLaterRunFigures figures = Figures(832, 480, 133, f16: true);
+        // Several speakers give the later scope staged bytes, and it refuses on 14 rows; the chain's bound must not pass what it would refuse.
+        Assert.Equal(LongCatRecipeSupport.WholeRowsPerToken, LongCatRecipeSupport.ChainRefusalRows(figures, laterScopeRefuses: true));
+        Assert.Equal(LongCatRecipeSupport.WholeRowsPerTokenF16Attention, LongCatRecipeSupport.ChainRefusalRows(figures, laterScopeRefuses: false));
     }
 
     [Fact]

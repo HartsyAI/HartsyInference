@@ -91,16 +91,15 @@ internal static class LongCatRecipeSupport
     /// <summary>The whole F32 rows of the hidden width per token the estimate counts by default: 14. The prefix sizing of every LongCat scope uses it.</summary>
     internal const int WholeRowsPerToken = 14;
 
-    /// <summary>The whole rows per token the refusal of an uncached later run counts when the block self-attention runs F16 (cuDNN): 12. Measured on
-    /// the RTX 3060 with the 1.6 INT8 release's first two blocks, the 1.6 LoRA pair, weight-only INT8 and five conditioning latents at the 832x480
-    /// grid (LongCatActivationPeakGpuTests): the allocator pool's reserved peak of one forward is 2,336, 4,672 and 7,232 MiB at 9,360, 24,960 and
-    /// 39,000 tokens, about 9.6 rows per token between the first two points and 11.7 between the last two, against 14 here. The 4090's single
-    /// 93-frame clip (37,440 tokens, F16 attention) took about 12,170 MiB above the shared weights at its whole-card peak (21,025 MiB peak less
-    /// the 2,465 MiB in use before the shared weights and the 6,387 MiB of them), against 15,554 MiB from 14 rows. At the later run's 39,000
-    /// tokens 12 rows gives 14,677 MiB, over the about 12,450 MiB that clip scales to plus the 1 GiB safety margin. Not yet checked against a
-    /// measured 4090 later run. The F32 attention keeps 14: its tiled rows size their score tiles from half the free memory, so its peak follows
-    /// what the card has free and is not a requirement.</summary>
+    /// <summary>The whole rows per token the refusal of an uncached later run counts when the block self-attention runs F16 (cuDNN): 12, from the
+    /// forward peaks LongCatActivationPeakGpuTests measures. The F32 attention keeps 14: its tiled rows size their score tiles from the free memory,
+    /// so its peak follows what the card has free.</summary>
     internal const int WholeRowsPerTokenF16Attention = 12;
+
+    /// <summary>The rows per token the chain's refusal counts: the later run's own figure, or the default when the later run's own scope also refuses
+    /// (it holds staged bytes, as with several speakers), so the two checks agree and a chain is not refused after segment 0.</summary>
+    internal static int ChainRefusalRows(LongCatLaterRunFigures figures, bool laterScopeRefuses) =>
+        laterScopeRefuses ? WholeRowsPerToken : figures.WholeRows;
 
     /// <summary>The attention tokens one denoise step sees at a latent grid: latent frames × (latent height / 2) × (latent width / 2), the DiT's 2×2 patch.</summary>
     internal static long TokenCount(int latentFrames, int latentHeight, int latentWidth) =>
