@@ -142,6 +142,20 @@ public sealed class MingImagePipeline
         return copy;
     }
 
+    /// <summary>Frees this pipeline's device residency for the DiT (weights, step graph, caches) so another model can be staged on the
+    /// same device. The host-side mappings stay, so <see cref="PreloadResidentWeights"/> re-uploads without re-reading the file.</summary>
+    public void EvictResidentWeights()
+    {
+        _backend.Sync();
+        _transformer.InvalidateStepGraph(_backend);
+        _transformer.ReleaseDeviceCache(_backend);
+        _backend.FreeWeights(_transformer.EnumerateWeights());
+        _backend.ReleaseAttentionExecutionCache();
+    }
+
+    /// <summary>Stages the DiT's weights on the device ahead of denoising.</summary>
+    public void PreloadResidentWeights() => _backend.PreloadWeights(_transformer.EnumerateWeights());
+
     /// <summary>Decodes a final latent to the RGBA tensor <c>[1, 4, H, W]</c> through the 4-channel VAE. The caller disposes it.</summary>
     public Tensor DecodeLatent(Tensor latent) => _vae.DecodeWithinBudget(_backend, latent);
 
@@ -163,7 +177,7 @@ public sealed class MingImagePipeline
     /// <summary>The denoise half of <see cref="GenerateFromEmbeddings"/>: the final latent <c>[1, C, H/8, W/8]</c>. The caller
     /// disposes it. Split out so the DiT path can be exercised without a VAE whose keys match the engine's loader.</summary>
     internal Tensor DenoiseEmbeddings(Tensor connector, Tensor? directvlm, int width, int height, int steps,
-        float cfgScale, int seed)
+        float cfgScale, int seed, Action<int, int>? onStep = null)
     {
         ArgumentNullException.ThrowIfNull(connector);
         if (steps <= 0) throw new ArgumentOutOfRangeException(nameof(steps), steps, "Steps must be positive.");
@@ -188,7 +202,7 @@ public sealed class MingImagePipeline
                 return conditional
                     ? _transformer.Forward(_backend, x, connector, modelTime, captionExtra: directvlm)
                     : _transformer.Forward(_backend, x, negativeConnector!, modelTime, captionExtra: negativeDirectvlm);
-            });
+            }, onStep);
         }
         finally
         {
@@ -204,7 +218,7 @@ public sealed class MingImagePipeline
     /// It returns the raw model output; this loop negates it, applies guidance, and steps. Takes ownership of
     /// <paramref name="latent"/> and returns the final latent (a new tensor). Exposed for the sampler tests.</summary>
     internal static Tensor DenoiseLatent(FlowMatchEulerDiscreteScheduler scheduler, Tensor latent, float cfgScale,
-        Func<Tensor, int, bool, Tensor> predict)
+        Func<Tensor, int, bool, Tensor> predict, Action<int, int>? onStep = null)
     {
         bool guided = cfgScale > 1.0f;
         for (int i = 0; i < scheduler.NumInferenceSteps; i++)
@@ -225,6 +239,7 @@ public sealed class MingImagePipeline
             velocity.Dispose();
             latent.Dispose();
             latent = next;
+            onStep?.Invoke(i + 1, scheduler.NumInferenceSteps);
         }
         return latent;
     }

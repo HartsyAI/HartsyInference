@@ -1,12 +1,13 @@
+using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
-using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -17,9 +18,10 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>A Ming-Image pipeline built from a resolved package. The prompt is encoded first, the text encoder is freed, and only
-/// then is the DiT loaded; the DiT and VAE stay resident across requests. The text encoder is reloaded per request, which is the
-/// cost of that ordering. Caching the encoded prompt is a later change (<c>EncodedPromptCache</c>).</summary>
+/// <summary>A Ming-Image pipeline built from a resolved package. The text encoder is loaded once and kept, so its host mappings
+/// are read once. Device residency is moved, never re-read: before the encoder runs, the DiT's device weights are freed when they
+/// are resident; after encoding, the encoder's device weights are freed before the DiT is staged again. The last encoded prompt is
+/// kept, so a repeated prompt skips the encoder entirely.</summary>
 public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
 {
     private readonly MingImagePackage _package;
@@ -27,11 +29,14 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
     private readonly IBackend _textBackend;
     private readonly IBackend[] _transformerBackends;
 
+    private MingTextEncoder? _encoder;
     private MingImagePipeline? _pipeline;
     private ZImageTransformer? _transformer;
     private QwenImageVaeDecoder? _vae;
     private SafeTensorsLoader? _vaeLoader;
     private IDisposable? _ditResources;
+    private bool _denoiserResident;
+    private LastPrompt? _lastPrompt;
     private int _disposed;
 
     /// <summary>Holds the resolved package and the backends. Nothing heavy loads until the first <see cref="Generate"/>.</summary>
@@ -54,26 +59,29 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
 
-        // 1. Encode with the text encoder, then free it before the DiT is resident.
-        (Tensor connector, Tensor directvlm) = EncodeThenFreeEncoder(request.Prompt);
-        Tensor latent;
-        try
+        // 1. Conditioning. A repeated prompt reuses the stored streams; otherwise the DiT's device weights make room first,
+        //    the encoder's weights are staged, the prompt is encoded, and the encoder's device weights are freed again.
+        LastPrompt conditioning = ConditioningFor(request.Prompt);
+
+        // 2. Stage the DiT (loaded once; re-staged after an eviction) and denoise.
+        EnsureDenoiserLoaded();
+        if (!_denoiserResident)
         {
-            // 2. Load the DiT and VAE on first use, then denoise.
-            EnsureDenoiserLoaded();
-            cancel.ThrowIfCancellationRequested();
-            latent = _pipeline!.DenoiseEmbeddings(connector, directvlm, settings.Width, settings.Height, settings.Steps,
-                settings.CfgScale, seed);
+            _pipeline!.PreloadResidentWeights();
+            _denoiserResident = true;
         }
-        finally
-        {
-            connector.Dispose();
-            directvlm.Dispose();
-        }
+        cancel.ThrowIfCancellationRequested();
+        int steps = settings.Steps;
+        Tensor latent = _pipeline!.DenoiseEmbeddings(conditioning.Connector, conditioning.Directvlm, settings.Width, settings.Height,
+            steps, settings.CfgScale, seed, onStep: (step, total) =>
+            {
+                progress?.Report(new StepPreview { Step = step, TotalSteps = total });
+                cancel.ThrowIfCancellationRequested();
+            });
 
         // 3. Decode through the 4-channel VAE and map to RGB and alpha.
-        using Tensor latentOwned = latent;
-        using Tensor decoded = _pipeline!.DecodeLatent(latentOwned);
+        using Tensor finalLatent = latent;
+        using Tensor decoded = _pipeline!.DecodeLatent(finalLatent);
         (byte[] rgb, byte[] alpha) = MingImagePipeline.ToPixelBytes(decoded);
         int width = (int)decoded.Shape[3];
         int height = (int)decoded.Shape[2];
@@ -100,20 +108,43 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
             {
                 ["arch"] = "ming-image",
                 ["size"] = $"{width}x{height}",
-                ["seed"] = seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                ["steps"] = settings.Steps.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                ["cfg"] = settings.CfgScale.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
+                ["steps"] = steps.ToString(CultureInfo.InvariantCulture),
+                ["cfg"] = settings.CfgScale.ToString(CultureInfo.InvariantCulture),
                 ["alpha"] = opaque ? "opaque" : "rgba",
             },
         };
     }
 
-    private (Tensor Connector, Tensor Directvlm) EncodeThenFreeEncoder(string prompt)
+    private LastPrompt ConditioningFor(string prompt)
     {
+        if (_lastPrompt is { } cached && string.Equals(cached.Prompt, prompt, StringComparison.Ordinal))
+            return cached;
+
+        EnsureEncoderLoaded();
+        if (_denoiserResident)
+        {
+            // The encoder needs the room the DiT occupies on the device.
+            _pipeline?.EvictResidentWeights();
+            _denoiserResident = false;
+        }
+
+        _textBackend.PreloadWeights(_encoder!.EnumerateWeights());
+        (Tensor connector, Tensor directvlm) = MingImagePipeline.EncodePrompt(_encoder!, _textBackend, prompt);
+        _textBackend.FreeWeights(_encoder!.EnumerateWeights());
+
+        _lastPrompt?.Dispose();
+        _lastPrompt = new LastPrompt(prompt, connector, directvlm);
+        return _lastPrompt;
+    }
+
+    private void EnsureEncoderLoaded()
+    {
+        if (_encoder is not null) return;
         string encoderPath = _package.TextEncoder?.Path
             ?? throw new InvalidOperationException("The Ming-Image package has no text encoder.");
-        using MingTextEncoder encoder = MingTextEncoder.Load(encoderPath);
-        return MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
+        _encoder = MingTextEncoder.Load(encoderPath);
+        Logs.Info("[MingImageRecipe] Text encoder loaded; it stays resident on the host between requests.");
     }
 
     private void EnsureDenoiserLoaded()
@@ -172,10 +203,28 @@ public sealed unsafe class MingImageRecipePipeline : IRecipePipeline
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _lastPrompt?.Dispose();
+        _lastPrompt = null;
+        _encoder?.Dispose();
+        _encoder = null;
         _vae?.Dispose();
         _vaeLoader?.Dispose();
         _transformer?.Dispose();
         _ditResources?.Dispose();
         _pipeline = null;
+    }
+
+    /// <summary>The conditioning of the last prompt. Owns its two streams.</summary>
+    private sealed class LastPrompt(string prompt, Tensor connector, Tensor directvlm) : IDisposable
+    {
+        public string Prompt { get; } = prompt;
+        public Tensor Connector { get; } = connector;
+        public Tensor Directvlm { get; } = directvlm;
+
+        public void Dispose()
+        {
+            Connector.Dispose();
+            Directvlm.Dispose();
+        }
     }
 }
