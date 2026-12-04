@@ -91,6 +91,14 @@ public static class ModelArchitectureDetector
         // The refiner stacks alone are shared with Lumina-Image-2.0 (NextDiT) and Zeta-Chroma (which adds a dec_net
         // head). Z-Image's own markers are its learned padding tokens and its t_embedder MLP, which Lumina replaces
         // with time_caption_embed.*.
+        // ── Ming-Image (before Z-Image: it has Z-Image's layout and, in int8 builds, the Z-Image-less comfy_attention.config
+        // tensors; a Design-Layer file also carries the learned pad tokens, so the pads alone would send it to Z-Image) ──
+        (ModelArchitecture.MingImage, k =>
+            k.HasPrefixAfterOptional("model.diffusion_model.", "noise_refiner.") &&
+            k.HasPrefixAfterOptional("model.diffusion_model.", "context_refiner.") &&
+            k.HasPrefixAfterOptional("model.diffusion_model.", "t_embedder.mlp.0.weight") &&
+            k.Keys.Any(key => key.EndsWith("attention.comfy_attention.config", StringComparison.Ordinal))),
+
         (ModelArchitecture.ZImage, k =>
             k.HasPrefixAfterOptional("model.diffusion_model.", "noise_refiner.") &&
             k.HasPrefixAfterOptional("model.diffusion_model.", "context_refiner.") &&
