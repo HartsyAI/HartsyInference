@@ -56,6 +56,7 @@ public sealed class LongCatAvatarPipeline
         if (run.Kind == LongCatAvatarSchedule.Kind.Distill8 && run.LoraGate is null)
             throw new InvalidOperationException("The 8-step distilled schedule needs its DMD LoRA gate; refusing to run the bare base at 8 steps.");
         Validate(run);
+        bool probeFirstSegment = LongCatHashProbe.NextDenoiseIsFirst(); // SCRATCH PROBE (not for commit)
         // The gate stays on for every step of this run; the stacked LoRA's strength (0.8) is its own, so the gate scale is 1.
         using IDisposable? loraScope = run.LoraGate?.Enable(1f);
         using LongCatRunTensors tensors = new(_dit.Config.CaptionChannels, _dit.Config.AudioOutputDim);
@@ -123,6 +124,11 @@ public sealed class LongCatAvatarPipeline
                 state.Dispose();
                 state = next;
                 run.OnProgress?.Invoke(new GenerationProgress(i + 1, run.Steps, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+                if (probeFirstSegment && i == 0) // SCRATCH PROBE: stop after step 1 of segment 0, once its latent is hashed
+                {
+                    LongCatHashProbe.Print("latentAfterStep1", state.AsReadOnlySpan<float>().ToArray());
+                    Environment.Exit(3);
+                }
             }
 
             float[] latents = LongCatFrameOps.JoinFrames(run.CondLatents, state.AsReadOnlySpan<float>().ToArray(), channels, frames, hw, cond);
