@@ -40,6 +40,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> ConvCudnn =
         Bool("numerics.convCudnn", true, KnobScope.Runtime, KnobDomain.Numerics, "Kill-switch for cuDNN convolution forward; 0 routes every 2D conv back through im2col+cuBLAS.");
 
+    /// <summary>Kill-switch for the F32 case of cuDNN convolution forward (kernels larger than 1x1; plain F32 unless the GEMM would use TF32); off keeps F32 convolutions on im2col + cuBLAS.</summary>
+    public static readonly Knob<bool> ConvCudnnF32 =
+        Bool("numerics.convCudnnF32", true, KnobScope.Construction, KnobDomain.Numerics, "Kill-switch for cuDNN convolution forward on F32 tensors (kernels larger than 1x1); off keeps F32 convolutions on im2col + cuBLAS.");
+
     /// <summary>Runs CSM's CFG cond+uncond as one B=2 batched backbone step; 0 restores the two separate stream steps.</summary>
     public static readonly Knob<bool> CsmCfgBatch =
         Bool("numerics.csmCfgBatch", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs CSM's CFG cond+uncond as one B=2 batched backbone step; 0 restores the two separate stream steps.");

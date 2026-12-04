@@ -37,7 +37,11 @@ public sealed class DepthPro2StageTimingTests(ITestOutputHelper output)
         };
         DepthPro2Model model = new(new DepthPro2Network(preset, depthLoader.GetAllTensors()));
         DepthPro2FocalEstimator estimator = new(focalLoader.GetAllTensors());
+        // HARTSY_DEPTHPRO2_NOCONVF32=1 runs the F32 convolutions on im2col + cuBLAS (numerics.convCudnnF32 off), for an interleaved A/B of the cuDNN route.
+        bool convF32Off = Environment.GetEnvironmentVariable("HARTSY_DEPTHPRO2_NOCONVF32") == "1";
+        if (convF32Off) KnobStore.Set(EngineKnobs.ConvCudnnF32, false);
         using CudaBackend device = new(0, Ernie5ModelGpuParityTests.PtxDirectory());
+        KnobStore.Clear(EngineKnobs.ConvCudnnF32);
         int runs = int.TryParse(Environment.GetEnvironmentVariable(RunsVariable), out int n) && n > 0 ? n : 5;
         const int width = 1024, height = 576;
         byte[] image = Frame(width, height);
@@ -67,7 +71,7 @@ public sealed class DepthPro2StageTimingTests(ITestOutputHelper output)
             File.WriteAllText($"{dump}-{preset.Name}.focal.txt", last.FocalLengthPx.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
         }
 
-        output.WriteLine($"WARM {preset.Name} {width}x{height} without stage syncs: min {warm.Min():F1} ms, median {Median(warm):F1} ms over {runs} runs [{string.Join(", ", warm.Select(ms => ms.ToString("F1")))}]");
+        output.WriteLine($"WARM {preset.Name}{(convF32Off ? " (im2col convs)" : "")} {width}x{height} without stage syncs: min {warm.Min():F1} ms, median {Median(warm):F1} ms over {runs} runs [{string.Join(", ", warm.Select(ms => ms.ToString("F1")))}]");
 
         KnobStore.Set(EngineKnobs.StageProfile, true);
         try

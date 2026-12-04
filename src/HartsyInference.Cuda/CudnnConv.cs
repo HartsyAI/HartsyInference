@@ -141,9 +141,9 @@ internal sealed class CudnnConv : IDisposable
     public unsafe void Execute(ulong x, ulong w, ulong y,
         long n, long c, long h, long wIn, long k, long r, long s,
         long outH, long outW, long strideH, long strideW, long padH, long padWPre, long padWPost, int dataType,
-        long dilationH = 1, long dilationW = 1)
+        long dilationH = 1, long dilationW = 1, bool exactFloat = false)
     {
-        string key = $"f|{n},{c},{h},{wIn}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";
+        string key = $"f|{n},{c},{h},{wIn}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}{(exactFloat ? "|x" : "")}";
         Plan plan = _plans.GetOrAdd(key, _ =>
         {
             string family = $"f|{n},{c},{h}|{k},{r},{s}|{strideH},{strideW},{padH},{padWPre},{padWPost}|{dilationH},{dilationW}|{dataType}";
@@ -151,7 +151,7 @@ internal sealed class CudnnConv : IDisposable
                 ? BucketFor(new Conv1dGeometry(false, n, c, k, s, strideW, padWPre, padWPost, dilationW, dataType), wIn, outW, family)
                 : null;
             return BuildPlan(backwardData: false, n, c, h, wIn, k, r, s, outH, outW, strideH, strideW, padH, padWPre, padWPost,
-                dataType, dilationH, dilationW, family, bucket);
+                dataType, dilationH, dilationW, family, bucket, exactFloat);
         });
         Run(plan, x, w, y);
     }
@@ -243,12 +243,12 @@ internal sealed class CudnnConv : IDisposable
     // always describes the forward geometry, so callers pass the slot dims accordingly.
     private Plan BuildPlan(bool backwardData, long n, long c, long h, long wIn, long k, long r, long s,
         long outH, long outW, long strideH, long strideW, long padH, long padWPre, long padWPost, int dataType,
-        long dilationH, long dilationW, string family, BucketRequest? bucket)
+        long dilationH, long dilationW, string family, BucketRequest? bucket, bool exactFloat = false)
         => BuildPlanNd(backwardData,
             [n, c, h, wIn], Packed([n, c, h, wIn]),
             [k, c, r, s], Packed([k, c, r, s]),
             [n, k, outH, outW], Packed([n, k, outH, outW]),
-            [strideH, strideW], [padH, padWPre], [padH, padWPost], [dilationH, dilationW], dataType, family, bucket);
+            [strideH, strideW], [padH, padWPre], [padH, padWPost], [dilationH, dilationW], dataType, family, bucket, exactFloat);
 
     /// <summary>Element strides of a contiguous rank-4 NCHW buffer.</summary>
     private static long[] Packed(long[] dims) => [dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1];
@@ -372,7 +372,7 @@ internal sealed class CudnnConv : IDisposable
     /// that choice does not fit this shape.</summary>
     private Plan BuildPlanNd(bool backwardData, long[] xDim, long[] xStr, long[] wDim, long[] wStr,
         long[] yDim, long[] yStr, long[] strides, long[] prePads, long[] postPads, long[] dilations, int dataType,
-        string family, BucketRequest? bucket)
+        string family, BucketRequest? bucket, bool exactFloat = false)
     {
         // Taken before this build's clock starts, so a first-use reference build is not counted twice.
         EngineChoice? choice = bucket is null ? null : ChoiceFor(bucket);
@@ -406,7 +406,7 @@ internal sealed class CudnnConv : IDisposable
             // `strides` is already the pure spatial-strides array (no leading N/C entries); wDim[2..] drops wDim's
             // [Cout,Cin] prefix to get the matching spatial kernel dims.
             string shape = ShapeSignature(backwardData, cIn: wDim[1], cOut: wDim[0], kernel: wDim.AsSpan(2), stride: strides, dataType);
-            (nint exec, long wsBytes) = CudnnPlanSearch.BuildExecutionPlan(_handle, graph, owned, MaxWorkspaceBytes, "conv", shape, probe);
+            (nint exec, long wsBytes) = CudnnPlanSearch.BuildExecutionPlan(_handle, graph, owned, MaxWorkspaceBytes, "conv", shape, probe, exactFloat);
             RecordBuild(family, Stopwatch.GetTimestamp() - buildStart, graphTicks, probe);
             return new Plan
             {
