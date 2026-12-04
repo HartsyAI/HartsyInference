@@ -31,14 +31,17 @@ public sealed partial class DuoRecipePipeline
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxBodyRows);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Steps);
         double shift = options.Shift ?? (_distilled ? DuoSchedule.DistillShift : DuoSchedule.CausalShift);
-        if (DuoRunInput.MissingTime(DuoSchedule.Grid(options.Steps, shift), DuoRunInput.StageTimes(_distilled)) is float missing)
+        DuoRunInput.RequireStageGrid(options.Steps, shift, _distilled);
+        Realization realization = new(this, options with { Shift = shift });
+        // The row limit with no shared rows yet: a window or size that cannot fit is refused before the Intent loads. Open checks the exact count.
+        realization.CheckRows(0);
+        if (_dit.IsResident)
         {
-            IReadOnlyList<int> fitting = DuoRunInput.StepsOnStageGrid(shift, _distilled);
-            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
-                $"{options.Steps} steps at shift {shift} reach time {missing:R}, which is not on this release's step grid; the steps that fit are: "
-                + $"{string.Join(", ", fitting)}."), nameof(options));
+            // A DiT an earlier run left resident would count against the conversation's plan; it is placed again only if it fits.
+            _backend.Sync();
+            _dit.Release(force: true);
         }
-        return new Realization(this, options with { Shift = shift });
+        return realization;
     }
 
     /// <summary>The Realization of one conversation over this pipeline's DiT and codecs.</summary>
@@ -68,12 +71,11 @@ public sealed partial class DuoRecipePipeline
         public DuoDeviceNeed MemoryNeed(int sharedRows)
         {
             MiniMaxH3Config config = _owner._config;
-            int rows = HistoryRows(sharedRows);
-            long history = (long)rows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
+            long history = DuoRunInput.HistoryBytes(HistoryRows(sharedRows), config);
             long need = history + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, _owner._backend);
             Core.Backends.DeviceMemoryUsage memory = _owner._backend.GetDeviceMemoryUsage();
             long available = memory.TotalBytes <= 0 ? -1 : memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
-            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available, 0, need, history);
+            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available, 0, need, history) { Kind = _owner._backend.Device };
         }
 
         public void Prefill(float[] sharedRows, int rows)
@@ -158,27 +160,26 @@ public sealed partial class DuoRecipePipeline
             }
         }
 
-        /// <summary>The reference, the shared rows and the window's clean blocks; refuses a window whose history and one block of
-        /// <see cref="DuoRealizationOptions.MaxBodyRows"/> pass the cached forward's row limit.</summary>
+        /// <summary>Refuses a window whose history and one block of <see cref="DuoRealizationOptions.MaxBodyRows"/> pass the cached forward's row
+        /// limit.</summary>
+        public void CheckRows(int sharedRows) => HistoryRows(sharedRows);
+
+        /// <summary>The reference, the shared rows and the window's clean blocks, through the run-folder route's own count and limit check.</summary>
         private int HistoryRows(int sharedRows)
         {
-            DuoCodecSpec codec = DuoCodecSpec.Get("duo_5_17");
-            int blockRows = (_reference with { Frames = codec.Latents }).VideoRows + (2 * codec.AudioLatents);
-            int historyBlocks = (_options.WindowFrames / codec.Frames) - 1;
-            long rows = _reference.VideoRows + sharedRows + ((long)historyBlocks * blockRows);
-            int multiple = DuoLayoutBuilder.Multiple;
-            long current = ((long)_options.MaxBodyRows + blockRows + multiple - 1) / multiple * multiple;
-            if (rows + current > MiniMaxH3Transformer.MaxDuoDenseBiasRows)
-                throw new ArgumentException($"The history ({rows} rows) and one block ({current} rows) pass the cached forward's "
-                    + $"{MiniMaxH3Transformer.MaxDuoDenseBiasRows} rows. Lower the history window or the resolution.");
-            return (int)rows;
+            DuoSampleInput sample = new()
+            {
+                SampleId = 0, SharedDescriptionRows = sharedRows, SharedCueRows = 0, Reference = _reference,
+                Blocks = [DuoBlockStream.BlockInput(0, _options.MaxBodyRows, _reference with { Frames = DuoCodecSpec.Get("duo_5_17").Latents })],
+                CleanBlocks = 0, NoisyBlocks = [],
+            };
+            return DuoRunInput.HistoryRows(sample, (_options.WindowFrames / DuoCodecSpec.Get("duo_5_17").Frames) - 1);
         }
 
         /// <summary>Places the DiT when it fits beside the history and preloads the codecs, as a run does.</summary>
         private void PlacePhase()
         {
-            long history = (long)_historyRows * _owner._config.NumLayers * 2 * _owner._config.NumAttentionHeads * _owner._config.AttentionHeadDim
-                * sizeof(float);
+            long history = DuoRunInput.HistoryBytes(_historyRows, _owner._config);
             if (_owner._dit.IsResident || _owner.DitFits(history))
                 TryPreload(_owner._dit, "DiT");
             TryPreload(_owner._codecWeights, "codec");
