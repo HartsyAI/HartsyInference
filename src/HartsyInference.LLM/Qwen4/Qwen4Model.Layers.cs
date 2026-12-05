@@ -197,6 +197,9 @@ public sealed partial class Qwen4Model
             float[] up = Lin(x, n, d, I, mp + $"experts.{e}.up_proj.weight");
             float[] act = SiluTimes(gate, up, n * I, I);
             float[] expOut = Lin(act, n, I, d, mp + $"experts.{e}.down_proj.weight");
+            // The routed experts are the bulk of the checkpoint and do not all fit the card: each expert's device copies are released
+            // after use (the backend keeps uploaded weights until freed), so the next token re-uploads only what it routes to.
+            _backend.FreeWeights([_m[mp + $"experts.{e}.gate_proj.weight"], _m[mp + $"experts.{e}.up_proj.weight"], _m[mp + $"experts.{e}.down_proj.weight"]]);
             for (int r = 0; r < n; r++)
             {
                 int t = tokensOf[e][r];

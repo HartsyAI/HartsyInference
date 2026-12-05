@@ -72,13 +72,13 @@ Qwen-MoE shared-expert path is unit-test-verified against an HF reference (no 14
 | **Gemma-4 31B-dense / 26B-A4B-MoE** | Same `gemma4` arch/config/forward path as the verified E2B row above — the 26B-A4B variant additionally exercises `ParallelDenseMoeBranch` (routed-expert FFN running IN PARALLEL WITH the dense/"shared" branch, each own pre/post norm, summed — a genuinely different pattern from every other MoE arch here, which fuses a shared expert into the router output instead) and `ComputeRouterLogits`'s separately-normalized router input. ([details](#gemma-4-31b-dense--26b-a4b-moe)) |
 | **Muse Spark Open** (`muse-spark`, 816B-A42B, text) | 🔧 Text decoder built and checked on synthetic weights only: GGUFs from llama.cpp's muse-spark converter load (every quant type it writes); logits match transformers on every quant, reasoning and `<atem:invoke>` tool calls are parsed. HF-format weights map only through the library API: the engine does not load a Muse Spark HF directory. Not run on the real checkpoint; no GPU measurement. ([details](#muse-spark-open)) |
 
-## Qwen4-35B-A3B (`qwen4_moe` HF, `qwen4exp` GGUF) — in progress (🔬, not runnable)
+## Qwen4-35B-A3B (`qwen4_moe` HF, `qwen4exp` GGUF) — in progress (🔬, runs on CUDA, real weights not checked against a reference)
 
 | Path | Evidence and remaining gap |
 |---|---|
 | CPU reference and engine trunk (tiny fixtures) | Matches transformers within 1e-3 (`Qwen4ReferenceParityTests`, `Qwen4EngineParityTests`, 41 Qwen4 CPU tests pass with the GPU hidden). |
 | CUDA trunk (tiny fixtures) | Passes within 1e-3 on the RTX 3060 (`Qwen4CudaParityTests`, 4 tests, GPU lane). Projections run on `IBackend.Linear`; the sigmoid-gate delta scan is the host reference; gated residual read, PLE, indexer and router top-k run on the host. Stacked on #1619; see [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). |
-| Real weights (ggml-org Q4_K_M, 3 shards) | Not runnable. The load refuses: the GGUF expands to 211,784 MiB of F32 on the host (measured on the 2026-12-04 probe; host limit 1,024 MiB). Missing: quantized-resident weights, on-demand PLE rows, expert offload from the placement planner, load time, tokens/s, prefill time and peak VRAM. |
+| Real weights (ggml-org Q4_K_M, 3 shards) | Loads and runs on the 3060 (2026-12-04): 31,002 matrices packed, load 13.5 s, an 8-token full-recompute forward 91.2 s with finite logits, sampled VRAM peak 2,052 MiB (3 s sampling). Not verified: logits against a reference, tokens/s, prefill vs decode, the 4090 run. Packed routed experts are released after each use; the PLE table is read by row. |
 | Vulkan, vision, tool calling, FP8/NVFP4, LoRA, MTP | Not built. Vulkan and other backends are refused by name at load. |
 
 ## VLMs (vision-language) — mixed verification
