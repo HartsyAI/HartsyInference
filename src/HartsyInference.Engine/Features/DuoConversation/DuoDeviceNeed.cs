@@ -11,6 +11,9 @@ public sealed record DuoDeviceNeed(string Device, long AvailableBytes, long Inte
     /// <summary>The device by kind and ordinal, which tells two cards of one model apart where <see cref="Device"/> may not.</summary>
     public DeviceKind Kind { get; init; }
 
+    /// <summary>What the speech recogniser holds on this device, placed at open (reported, already outside the available figure).</summary>
+    public long RecognizerBytes { get; init; }
+
     /// <summary>True when the device reports no memory figure, so nothing can be checked.</summary>
     public bool Unknown => AvailableBytes < 0;
 

@@ -120,6 +120,28 @@ public sealed unsafe class Qwen3AsrRecognizerTests
         transcriber.Flush();
     }
 
+    /// <summary>A conversation releases its recogniser while it holds the device slot, which is not re-entrant: opened for that, the
+    /// transcriber's release does not take the slot again (on a GPU it would wait on itself), while a decode still takes it.</summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 0)]
+    public void Release_TakesTheDeviceSlotOnlyWhenTheOwnerDoesNotHoldIt(bool disposedInsideDeviceSlot, int takenByRelease)
+    {
+        using Tiny tiny = Tiny.Open(new TinyPrompts("English"), ownedByCaller: false);
+        using CpuBackend backend = new();
+        int taken = 0;
+        Qwen3AsrDuoUserSpeechTranscriber transcriber = new(tiny.Recognizer, backend, new DuoUserSpeechOptions { HoldBackSeconds = 0 },
+            () =>
+            {
+                taken++;
+                return new CancellationTokenSource();
+            }, disposedInsideDeviceSlot: disposedInsideDeviceSlot);
+        transcriber.Step(Wave(11_333, -1));
+        Assert.Equal(1, taken);
+        transcriber.Dispose();
+        Assert.Equal(1 + takenByRelease, taken);
+    }
+
     [Fact]
     public void Bf16StoredCheckpoint_GivesTheF32Results()
     {

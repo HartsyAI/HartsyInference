@@ -127,8 +127,12 @@ public sealed class DuoConversationRouteTests : IAsyncLifetime
         await AssertRefused(Open(modelPath: "../elsewhere"), HttpStatusCode.BadRequest, "outside the models root");
         await AssertRefused(Open(modelPath: Path.GetTempPath()), HttpStatusCode.BadRequest, "outside the models root");
         await AssertRefused(Open(intentQuantCache: "../cache.gguf"), HttpStatusCode.BadRequest, "intentQuantCache");
-        // An id would be fetched; over HTTP the recogniser is a path under the models root.
-        await AssertRefused(Open(speechModel: "whisper:base"), HttpStatusCode.NotFound, "speechModel");
+        // An id is looked up under the models root only, and never fetched: missing, it is a 404 naming the folder relative to the root.
+        await AssertRefused(Open(speechModel: "whisper:base"), HttpStatusCode.NotFound, "audio/stt/openai--whisper-base under the models root");
+        await AssertRefused(Open(speechModel: "../elsewhere"), HttpStatusCode.BadRequest, "outside the models root");
+        await AssertRefused(Open(speechModel: "whisper:base", speechEngine: "deepspeech"), HttpStatusCode.BadRequest, "Unknown speech engine");
+        await AssertRefused(Open(speechEngine: "qwen3-asr"), HttpStatusCode.BadRequest, "speechEngine needs speechModel");
+        await AssertRefused(Open(speechModel: "release", speechEngine: "qwen3-asr"), HttpStatusCode.NotFound, "no recognizer/config.json");
         await AssertRefused(Open(intentDevices: ["cpu; rm"]), HttpStatusCode.BadRequest, "is not a device");
         await AssertRefused(Open(maxIntentTokens: 262_144), HttpStatusCode.BadRequest, "MaxIntentTokens");
         Assert.Equal(HttpStatusCode.NotFound, (await _http.PostAsync("/v1/native/duo/sessions/nope/next", null)).StatusCode);
@@ -192,7 +196,7 @@ public sealed class DuoConversationRouteTests : IAsyncLifetime
         Engine.Audio.AudioClipCodec.EncodeWav(new float[(int)(seconds * 16_000)], null, 16_000);
 
     private static object Open(bool voice = false, string modelPath = "release", string? intentQuantCache = null, string? speechModel = null,
-        string[]? intentDevices = null, int maxIntentTokens = 4096) => new
+        string[]? intentDevices = null, int maxIntentTokens = 4096, string? speechEngine = null) => new
     {
         model = DuoConversationRelease.Family,
         modelPath,
@@ -205,6 +209,7 @@ public sealed class DuoConversationRouteTests : IAsyncLifetime
         maxIntentTokens,
         intentQuantCache,
         speechModel,
+        speechEngine,
         intentDevices,
         voice = voice ? new { data = Convert.ToBase64String([1, 2, 3]) } : null,
     };

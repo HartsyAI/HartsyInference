@@ -36,6 +36,7 @@
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoConversationHarness.cs" Link="Shared\DuoConversationHarness.cs" />
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoConversationFakes.cs" Link="Shared\DuoConversationFakes.cs" />
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoIntentTestTokenizer.cs" Link="Shared\DuoIntentTestTokenizer.cs" />
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoSpeechFolders.cs" Link="Shared\DuoSpeechFolders.cs" />
     <Compile Include="..\HartsyInference.Diffusion.Tests\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <!-- The soak client the box jobs run against the live Duo route, driven here against the in-process server. -->
     <Compile Include="..\..\tools\DuoLiveClient\DuoLiveSoak.cs" Link="Shared\DuoLiveSoak.cs" />

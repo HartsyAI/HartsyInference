@@ -205,8 +205,8 @@ runs upstream's modeling file with only its transformers imports replaced by shi
 The conversation loop replaces the run folder with live inputs. `DuoConversationSession` (`Engine/Features/DuoConversation`) takes pushed user
 turns and produces chunks:
 
-- **Turns.** A turn is typed text, or 16 kHz speech that `IDuoUserSpeechTranscriber` transcribes chunk by chunk as it is pushed. The Whisper
-  stand-in is the shipped transcriber.
+- **Turns.** A turn is typed text, or 16 kHz speech that `IDuoUserSpeechTranscriber` transcribes chunk by chunk as it is pushed. The recogniser
+  is chosen per conversation (see Recogniser below): the Whisper stand-in or Qwen3-ASR, Duo's own.
 - **Per pull.** Each pull runs one 0.708 s chunk: the Intent's `<speak>`/`<wait>` decision and its rows, that chunk's Realization block against
   the sliding history, and what the stream decoders publish. Both decoders run one block late, so a pull returns the previous block.
 - **Intent and block together.** Chunk k's Intent decision and block k commit together. A cancelled pull keeps the decision and runs the block
@@ -219,7 +219,7 @@ two choices mean the decisions are not parity with upstream.
 - **Engine.** `IInferenceEngine.DuoConversations.OpenAsync(DuoConversationRequest)`, in this order:
   1. Plans the release through the video planner and leases its Duo pipeline.
   2. Opens the Realization (`DuoRecipePipeline.OpenConversation`) and refuses an off-grid step count or window before anything loads.
-  3. Opens the recogniser.
+  3. Opens the recogniser (resolved before step 1, so a bad one is refused before anything loads).
   4. Opens the Intent on backends of its own, quantized and split as asked.
   5. Checks the memory plan with the Intent's weights placed, before anything else runs on the Intent (see Memory plan).
   6. Forwards the Intent's system prefix, which allocates the whole KV context, and encodes the user still.
@@ -244,11 +244,48 @@ two choices mean the decisions are not parity with upstream.
   | A typed turn | | 4,000 characters |
 
   Duo v1 has no voice input, so a voice clip is refused.
+- **Recogniser.** `DuoSpeechSelection` resolves it for the engine, the CLI and both HTTP opens, so all of them accept and refuse the same
+  references with the same messages. Nothing is downloaded.
+  - `whisper` (the default when a model is named) takes a Whisper id or a Whisper model folder.
+    - An id names a known size: `whisper:base`, `whisper:large-v3-turbo` or `distilwhisper:large-v3`. An unknown size such as `whisper:junk`
+      is refused rather than read as base. The id is looked up only under the models root, in `audio/stt/<owner>--<name>` (`whisper:base`
+      reads `audio/stt/openai--whisper-base`). If the files are missing, it is refused with that folder named relative to the root.
+    - A reference whose name before any `:` is `whisper` or `distilwhisper` is an id. To use a local folder literally named `whisper`, write
+      it as a path (`./whisper`).
+    - A folder needs `vocab.json`, `merges.txt`, `model.safetensors`, and a `config.json` whose `model_type` is `whisper`.
+    - Both forms open from the folder (`WhisperPipeline.LoadFromDirectory`), so no optional file is fetched either. The geometry is the
+      release preset when the folder's name is a release's (`openai--whisper-base`); otherwise it comes from `config.json`.
+    - A folder without `generation_config.json` loads with a warning: word times then use the default alignment heads, and no decode
+      suppression applies.
+    - An id shares the engine's STT cache with `hartsy transcribe` under its repo id (`openai/whisper-base`), so a model one of them loaded is
+      reused by the other. A folder is cached under its full path.
+  - `qwen3-asr` takes a release's speech folder, the one holding `recognizer/` and `forced-aligner/` (`<release>/speech`).
+    - Every file the loader reads is checked first:
+      - in `recognizer/`: `config.json` (`qwen3_asr`), `tokenizer_config.json`, `vocab.json`, `merges.txt` and its shards;
+      - in `forced-aligner/`: `config.json` (`qwen3_asr` with a `qwen3_forced_aligner` thinker), `tokenizer_config.json` and its shards.
+
+      The tokenizer's vocabulary comes from `recognizer/` only.
+    - It opens through `Qwen3AsrDuoUserSpeechTranscriber.Open`, outside the engine's model cache. The conversation releases it inside its device
+      slots.
+  - A folder of the other engine is refused, naming the right engine: a Qwen3-ASR checkpoint under `whisper`, or `recognizer/` or
+    `forced-aligner/` given instead of the speech folder.
+  - **Memory.** The recogniser's weights are placed on the engine's (the Realization's) device right after it opens. That happens inside the
+    device slots and before the Intent's share is measured. Their measured size is the plan's `recogniser` figure, and both plan checks count it.
+    So a recogniser that does not fit is a memory-plan refusal at open (422 over HTTP), not an out-of-memory error at the first spoken turn. The
+    sizes are about 0.3 GB for whisper-base and about 6.8 GB for Qwen3-ASR (JOB A1). The plan is checked right after the recogniser is placed,
+    before the Intent loads. Putting the recogniser on the Intent's second card is not done yet.
+  - Refusals name no absolute path, so they can reach an HTTP client.
+    - Over HTTP, missing files are a 404.
+    - Files that are there but do not open are a 422 (`DuoSpeechModelException`); the server log has the cause.
+    - A reference that is neither an id nor a folder under the root is a 400, with the CLI's text.
 - **CLI.** `hartsy duo <folder>` runs a scripted conversation offline.
   - `script.json` names the description, the portrait, an optional user still, and timestamped `text` or `wav` turns.
   - It writes `frame_NNNN.png`, `chunks.tsv` (per chunk: decision, texts, recognition, Intent, denoise, decode, wall and end-to-end times, and
     the real-time factor), `audio.wav` and `video.mp4`.
-  - Nothing is downloaded: `--model-path` and a local `--speech-model` are required.
+  - Nothing is downloaded: `--model-path` is required.
+  - Spoken turns need `--speech-model`: a Whisper id found under the models root or a Whisper folder, or the release's speech folder with
+    `--speech-engine qwen3-asr`. `--speech-engine` is `whisper` (default) or `qwen3-asr`, and needs `--speech-model`. A script with a `wav`
+    turn and no `--speech-model` is refused before anything loads, and so is a reference the engine would refuse, with the engine's message.
   - Devices: `-b/--backend` and `--gpu <ordinal>` pick the engine's device, which runs the Realization and is the Intent's first stage.
     `--intent-devices` lists the further stages, separated by `,` or `+` (`--gpu 1 --intent-devices cuda:0`). The engine's own device is not
     listed again; a repeat or an unknown selector is refused before anything loads.
@@ -262,6 +299,10 @@ two choices mean the decisions are not parity with upstream.
   - `DELETE {id}` closes the session. It waits for a call in flight and is idempotent.
   - Every client path (release folder, Intent quant cache, recogniser) must lie under the models root. The quant cache defaults to
     `_cache/duo-intent` there.
+  - The recogniser is `speechModel` with `speechEngine` (`whisper`, the default, or `qwen3-asr`), as on the CLI. A Whisper id stays an id,
+    looked up under the models root. A folder is a path under the root, relative to it or absolute. An unknown engine, an engine without a
+    model, a path outside the root, or a reference that is neither an id nor a folder is a 400; missing files are a 404, and files that do not
+    open are a 422.
   - One conversation is open at a time by default (`MaxDuoSessions`). A second gets a 429.
   - Status codes:
 
@@ -285,6 +326,18 @@ two choices mean the decisions are not parity with upstream.
   - Every HTTP refusal and race listed above, except a client disconnect mid-pull, which is not tested.
 - **Not run:** any released-weight conversation, CUDA or the 4090 + 3060 split (the box jobs are written), the spoken path with a real
   recogniser over HTTP, and Qwen3-ASR in the loop.
+- **Recogniser selection (CPU, Windows PC, 2026-12-04):**
+  - the resolver's ids, folders, model-type checks, refusals and messages;
+  - the CLI, the HTTP open and the live open refusing alike;
+  - the service opening the selection it resolved for each engine, using a scripted recogniser behind a seam;
+  - the recogniser's weights placed at open and counted by the plan, on a memory-tracking device: a plan they sink is refused before the
+    Intent's first forward;
+  - a tiny random Whisper folder loading from its `config.json`, opening as Duo selects it, and decoding a chunk;
+  - files present but not loadable refused without a path;
+  - a whisper-base folder opened as Duo selects it, hearing the saved clip on CPU.
+
+  Qwen3-ASR opened through the selection on real or tiny weights has not run. The tiny fixture has no tokenizer, and the released weights are
+  not on this PC.
 
 ## Live route (B9, built 2026-12-04; CPU tiny models only)
 
@@ -308,7 +361,8 @@ two choices mean the decisions are not parity with upstream.
   score comes from loudness (`EnergyVadModel`), not the Silero network, so it suits a close microphone in a quiet room. With `turns: client`, the
   client's `turn_end` ends one. A turn starts on the conversation's own clock (its next chunk), not the wall clock. On hardware slower than real
   time the wall clock runs ahead, and a turn placed by wall time would wait for the conversation before it could interrupt a reply. A turn
-  pushed during a reply interrupts it at the next block, as in the request/response routes. Without a recogniser (`speechModel`), microphone
+  pushed during a reply interrupts it at the next block, as in the request/response routes. Without a recogniser (`speechModel`, with
+  `speechEngine` as in the HTTP open), microphone
   audio is counted and dropped and only typed turns are heard.
 - **Reply latency.** A spoken turn is pushed once it has ended, and the conversation then replays it on its own clock from its next chunk: the
   turn's chunks of listening run first, and the reply follows them. So the reply starts at least the utterance's length plus `vadSilenceMs`

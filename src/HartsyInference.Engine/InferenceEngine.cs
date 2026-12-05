@@ -209,6 +209,9 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public ITranscribeService Transcribe => _transcribe.Value;
 
+    /// <summary>The concrete transcription service, for engine-internal steps that need more than <see cref="ITranscribeService"/>.</summary>
+    internal TranscribeService TranscribeInternal => _transcribe.Value;
+
     /// <inheritdoc/>
     public IVoiceConversionService VoiceConversion => _voiceConversion.Value;
 

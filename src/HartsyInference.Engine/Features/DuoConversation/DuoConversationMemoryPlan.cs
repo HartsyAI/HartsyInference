@@ -14,11 +14,14 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     /// <summary>The plan for <paramref name="realization"/> with <paramref name="sharedRows"/> shared rows over what the Intent holds on each device
     /// now: the Realization device's need, with the Intent's share on that device (matched by kind and ordinal) in its <c>IntentBytes</c>. Reads the
     /// devices' memory, so the caller holds their slots. Called with the Intent's weights loaded and again once its context and still are placed.</summary>
-    public static DuoConversationMemoryPlan Measure(IDuoRealization realization, int sharedRows, IReadOnlyList<DuoDeviceNeed> intentDevices)
+    /// <param name="recognizerBytes">What the speech recogniser placed on the Realization device at open; it is already outside the available
+    /// figure, and is reported beside the Intent's share.</param>
+    public static DuoConversationMemoryPlan Measure(IDuoRealization realization, int sharedRows, IReadOnlyList<DuoDeviceNeed> intentDevices,
+        long recognizerBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(realization);
         ArgumentNullException.ThrowIfNull(intentDevices);
-        DuoDeviceNeed need = realization.MemoryNeed(sharedRows);
+        DuoDeviceNeed need = realization.MemoryNeed(sharedRows) with { RecognizerBytes = recognizerBytes };
         if (intentDevices.FirstOrDefault(d => d.Kind == need.Kind) is { } shared)
         {
             need = need with { IntentBytes = shared.IntentBytes };
@@ -44,7 +47,7 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
         {
             return $"The Duo Intent's forward does not fit {Realization.Device} beside the Realization's history: the history takes "
                 + $"{Gb(Realization.HistoryBytes)}, the forward about {Gb(IntentActivationBytes)}, and {Gb(Realization.AvailableBytes)} "
-                + "is available. "
+                + $"is available{Recognizer(" with")}. "
                 + "Lower the history window or the resolution, or put fewer Intent layers on this device.";
         }
         if (Realization.Fits)
@@ -53,8 +56,8 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
         }
         return $"The Duo conversation does not fit {Realization.Device}: a Realization block needs about {Gb(Realization.RealizationBytes)} "
             + $"(history {Gb(Realization.HistoryBytes)}, the rest one denoise step) and {Gb(Realization.AvailableBytes)} is available with the "
-            + $"Intent holding {Gb(Realization.IntentBytes)} there. Put more Intent layers on the other device, quantize the Intent further, or "
-            + "lower the history window or the resolution.";
+            + $"Intent holding {Gb(Realization.IntentBytes)}{Recognizer()} there. Put more Intent layers on the other device, quantize the Intent "
+            + "further, or lower the history window or the resolution.";
     }
 
     /// <summary>Refuses a conversation that does not fit, before the portrait is encoded or any block runs.</summary>
@@ -70,8 +73,12 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     /// <summary>One line for the log.</summary>
     public string Describe() =>
         $"Realization on {Realization.Device}: needs {Gb(Realization.RealizationBytes)} (history {Gb(Realization.HistoryBytes)}), "
-        + $"{(Realization.Unknown ? "no memory figure" : Gb(Realization.AvailableBytes) + " available")}; Intent "
+        + $"{(Realization.Unknown ? "no memory figure" : Gb(Realization.AvailableBytes) + " available")}"
+        + (Realization.RecognizerBytes > 0 ? $"; recogniser {Gb(Realization.RecognizerBytes)}" : "") + "; Intent "
         + string.Join(", ", IntentDevices.Select(d => $"{d.Device} {Gb(d.IntentBytes)}"));
+
+    private string Recognizer(string lead = " and") =>
+        Realization.RecognizerBytes > 0 ? $"{lead} the speech recogniser holding {Gb(Realization.RecognizerBytes)}" : "";
 
     private static string Gb(long bytes) => string.Create(CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 }

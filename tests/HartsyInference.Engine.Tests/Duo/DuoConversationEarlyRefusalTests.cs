@@ -1,5 +1,7 @@
 using System.Globalization;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Tests;
 using HartsyInference.Engine.Features.DuoConversation;
 using HartsyInference.Engine.Dispatch;
@@ -73,6 +75,38 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             + "Intent further, or lower the history window or the resolution.", peak.Refusal());
     }
 
+    /// <summary>The recogniser's weights are placed at open, before the plan, so it counts them: on a device the conversation fits only without them
+    /// the open is refused right after they are placed (no Intent forward runs and the refusal names them), and where it fits the plan reports them.
+    /// Placed lazily at the first spoken decode instead, they would have landed after both checks.</summary>
+    [Fact]
+    public async Task TheRecognisersWeights_ArePlacedAtOpenAndCountedByThePlan()
+    {
+        const long Recogniser = 64L << 20;
+        const long Probe = 1_500_000_000;
+        long threshold;
+        using (Attempt probe = await Attempt.OpenAsync(_release, Probe))
+        {
+            DuoDeviceNeed need = Assert.IsType<DuoConversationSession>(probe.Session).MemoryPlan.Realization;
+            threshold = Math.Max(need.HistoryBytes + DuoConversationMemoryPlan.IntentActivationBytes, need.RealizationBytes) + (Probe - need.AvailableBytes);
+        }
+
+        using (Attempt heard = await Attempt.OpenAsync(_release, 1L << 40, Recogniser))
+        {
+            DuoConversationSession session = Assert.IsType<DuoConversationSession>(heard.Session);
+            Assert.Equal(Recogniser, session.MemoryPlan.Realization.RecognizerBytes);
+            Assert.Contains($"recogniser {Gb(Recogniser)}", session.MemoryPlan.Describe(), StringComparison.Ordinal);
+            Assert.True(heard.Recogniser!.Placed);
+        }
+
+        using Attempt refused = await Attempt.OpenAsync(_release, threshold, Recogniser);
+        DuoMemoryPlanException error = Assert.IsType<DuoMemoryPlanException>(refused.Refusal);
+        Assert.Equal(Recogniser, Assert.IsType<DuoConversationMemoryPlan>(error.Plan).Realization.RecognizerBytes);
+        Assert.Contains($"the speech recogniser holding {Gb(Recogniser)}", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, refused.IntentLinears);
+        Assert.True(refused.Recogniser!.Disposed);
+        Assert.False(refused.Device.Holds(refused.Recogniser.Weight), "a refused open releases the recogniser's weights");
+    }
+
     private static string Gb(long bytes) => string.Create(CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 
     /// <summary>One open of the service over a device of <see cref="DuoTrackingDevice.Capacity"/> bytes, kept until disposed.</summary>
@@ -99,7 +133,10 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         /// <summary>Linear ops the Intent's backend ran: every forward runs some, loading weights runs none.</summary>
         public int IntentLinears => Volatile.Read(ref _linears);
 
-        public static async Task<Attempt> OpenAsync(DuoConversationRelease release, long capacity)
+        /// <summary>The recogniser the open placed, when one was asked for.</summary>
+        public PlacingTranscriber? Recogniser { get; private set; }
+
+        public static async Task<Attempt> OpenAsync(DuoConversationRelease release, long capacity, long recognizerBytes = 0)
         {
             CpuBackend engineCpu = new(), intentCpu = new();
             DuoTrackingDevice device = new(engineCpu) { Capacity = capacity };
@@ -107,10 +144,17 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             DuoConversationService service = new(attempt._engine)
             {
                 IntentBackendFactory = _ => device.Attach(intentCpu, () => Interlocked.Increment(ref attempt._linears)),
+                TranscriberFactory = (_, _) => Task.FromResult<IDuoUserSpeechTranscriber>(
+                    attempt.Recogniser = new PlacingTranscriber(device.Backend, recognizerBytes)),
             };
+            DuoConversationRequest request = Request(release);
+            if (recognizerBytes > 0)
+            {
+                request = request with { SpeechModel = WhisperFolder(release) };
+            }
             try
             {
-                attempt.Session = await service.OpenAsync(Request(release));
+                attempt.Session = await service.OpenAsync(request);
             }
             catch (DuoMemoryPlanException refused)
             {
@@ -127,11 +171,55 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             _engineCpu.Dispose();
         }
 
+        /// <summary>A folder the resolver takes as a Whisper checkpoint; the factory stands in for what it would open.</summary>
+        private static string WhisperFolder(DuoConversationRelease release)
+        {
+            string folder = Path.Combine(release.Fixture.Root, "whisper-stand-in");
+            Directory.CreateDirectory(folder);
+            foreach (string name in (string[])["vocab.json", "merges.txt", "model.safetensors"])
+            {
+                File.WriteAllText(Path.Combine(folder, name), "");
+            }
+            File.WriteAllText(Path.Combine(folder, "config.json"), """{"model_type":"whisper"}""");
+            return folder;
+        }
+
         private static DuoConversationRequest Request(DuoConversationRelease release) => new()
         {
             Model = ModelResolver.Resolve(DuoConversationRelease.Family, release.Release, Modality.Video), Portrait = DuoConversationRelease.Portrait(),
             Description = "A tiny test assistant.", Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size, Steps = DuoReleaseFixture.Steps,
             MaxNewTokens = 3, MaxIntentTokens = 4096,
         };
+    }
+
+    /// <summary>A recogniser whose weights are one tensor of the given size, placed on the device when asked and freed on release.</summary>
+    private sealed class PlacingTranscriber(IBackend backend, long bytes) : IDuoUserSpeechTranscriber
+    {
+        public Tensor Weight { get; } = new(new TensorShape(Math.Max(1, bytes / sizeof(float))), DType.F32);
+
+        public bool Placed { get; private set; }
+
+        public bool Disposed { get; private set; }
+
+        public void PlaceWeights()
+        {
+            backend.PreloadWeights([Weight]);
+            Placed = true;
+        }
+
+        public DuoUserSpeechChunk Step(ReadOnlySpan<float> chunkPcm) => throw new NotSupportedException();
+
+        public IReadOnlyList<DuoUserSpeechWord> Flush() => [];
+
+        public void Reset()
+        {
+        }
+
+        public void Dispose()
+        {
+            backend.FreeWeights([Weight]);
+            Weight.Dispose();
+            Disposed = true;
+        }
     }
 }

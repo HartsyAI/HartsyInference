@@ -17,13 +17,31 @@ namespace HartsyInference.Engine.Services;
 /// (quantized and split as asked) and its protocol stream, encodes the user's still clip once, opens the recogniser, checks the memory plan and
 /// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the device slots are held
 /// around the Intent's load, its prefix forward and the still encode, and the session holds them for each of its own device steps. The Intent
-/// runs on backends of its own on those devices, since its packed route changes settings on the backends it is given. The memory plan is checked
-/// twice: as soon as the Intent's weights are loaded (before its prefix forward, its context and the still encode), and again with all of it placed.</summary>
+/// runs on backends of its own on those devices, since its packed route changes settings on the backends it is given. The recogniser's weights are
+/// placed on the engine's device right after it opens, so the memory plan counts them. The plan is checked once the recogniser is placed, as soon
+/// as the Intent's weights are loaded (before its prefix forward, its context and the still encode), and again with all of it placed.</summary>
 public sealed class DuoConversationService(InferenceEngine engine) : IDuoConversationService
 {
     /// <summary>Makes the backend the Intent runs on for the engine's device; null makes a fresh one of the device's kind. The seam the tests put a
     /// memory-tracking device behind. The service owns what it returns.</summary>
     internal Func<DeviceKind, IBackend>? IntentBackendFactory { get; init; }
+
+    /// <summary>Opens the resolved recogniser; null opens it on the engine (<see cref="DuoSpeechSelection"/>). The seam the tests put a scripted
+    /// recogniser behind to see which selection the service opens. The session owns what it returns.</summary>
+    internal Func<DuoSpeechSelection, CancellationToken, Task<IDuoUserSpeechTranscriber>>? TranscriberFactory { get; init; }
+
+    /// <summary>The request's recogniser, resolved, or null for typed turns only.</summary>
+    /// <exception cref="ArgumentException">An engine without a model, an unknown engine, or a reference that is not one.</exception>
+    /// <exception cref="FileNotFoundException">The recogniser's files are not on disk; nothing is downloaded.</exception>
+    internal static DuoSpeechSelection? SpeechSelection(DuoConversationRequest request)
+    {
+        if (request.SpeechModel is null)
+        {
+            return string.IsNullOrWhiteSpace(request.SpeechEngine) ? null
+                : throw new ArgumentException("A speech engine needs a speech model: the files it opens from.", nameof(request));
+        }
+        return DuoSpeechSelection.Resolve(request.SpeechEngine, request.SpeechModel);
+    }
 
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
     private const int StillWidth = 96, StillHeight = 72;
@@ -32,6 +50,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
     /// runs, and everything opened so far is released.</summary>
     /// <exception cref="ArgumentException">The request or its release does not fit Duo.</exception>
     /// <exception cref="DuoMemoryPlanException">The memory plan does not fit.</exception>
+    /// <exception cref="FileNotFoundException">The recogniser's files are not on disk.</exception>
+    /// <exception cref="DuoSpeechModelException">The recogniser's files are there but do not open.</exception>
     public async Task<DuoConversationSession> OpenAsync(DuoConversationRequest request, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -59,6 +79,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         {
             throw new ArgumentException("A quantized Intent needs IntentQuantCache, the file its converted weights are cached in.", nameof(request));
         }
+        // Resolved before anything loads, through the resolver the CLI and the HTTP open check with, so all three refuse alike.
+        DuoSpeechSelection? speech = SpeechSelection(request);
 
         VideoRequest video = new()
         {
@@ -92,9 +114,21 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 });
                 new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
             }
-            transcriber = request.SpeechModel is { } speech
-                ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
-                : null;
+            transcriber = speech is null ? null
+                : await (TranscriberFactory ?? ((selection, token) => selection.OpenAsync(engine, token)))(speech, cancel).ConfigureAwait(false);
+            long recognizerBytes = 0;
+            if (transcriber is not null)
+            {
+                // Placed now, before the Intent's share is measured, so both plan checks count it; at its first decode it would land after them.
+                using (await DeviceGate.AcquireAllAsync(slots, cancel).ConfigureAwait(false))
+                {
+                    long used = Used(engine.ComputeBackend);
+                    transcriber.PlaceWeights();
+                    recognizerBytes = Math.Max(0, Used(engine.ComputeBackend) - used);
+                    Logs.Info($"[DuoConversation] Recogniser ({speech!.Engine}) placed: {recognizerBytes / 1e9:F2} GB on the Realization's device.");
+                    new DuoConversationMemoryPlan(realization.MemoryNeed(0) with { RecognizerBytes = recognizerBytes }, []).RequireFits();
+                }
+            }
 
             // The Intent's own backends: its packed route turns off cached weight casts on the backends it is given, which must not change the
             // engine's shared one.
@@ -128,7 +162,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
                 // The weights are placed; the prefix forward, the context's KV and the still are not. A plan the weights alone already sink is
                 // refused here, before any of them; Open checks again with their share added.
-                RequireRoomBeforeForward(realization, intent, request.Description, intentBackends, before);
+                RequireRoomBeforeForward(realization, intent, request.Description, intentBackends, before, recognizerBytes);
                 // The whole context's KV is allocated now, so the Intent's measured share is its share for the conversation: a cache that grew
                 // later would double by copy beside the Realization's history.
                 (stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
@@ -145,7 +179,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             owned.Clear();
             (realization, transcriber) = (null, null);
             return DuoConversationSession.Open(stream, intent.Tokens, visual, opened, hearing, intentDevices, request.Options, handed,
-                token => DeviceGate.AcquireAll(gated, token));
+                token => DeviceGate.AcquireAll(gated, token), recognizerBytes);
         }
         catch
         {
@@ -169,10 +203,10 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
     /// cref="DuoConversationSession.Open"/> checks the whole. The caller holds the device slots.</summary>
     /// <exception cref="DuoMemoryPlanException">The plan does not fit.</exception>
     private static void RequireRoomBeforeForward(IDuoRealization realization, DuoIntentModel intent, string description, IBackend[] intentBackends,
-        long[] before)
+        long[] before, long recognizerBytes)
     {
         int rows = DuoIntentPrefix.Build(intent.Tokens, intent.Manifest.ChunkToken, description).SelectedRows.Length;
-        DuoConversationMemoryPlan plan = DuoConversationMemoryPlan.Measure(realization, rows, Shares(intentBackends, before));
+        DuoConversationMemoryPlan plan = DuoConversationMemoryPlan.Measure(realization, rows, Shares(intentBackends, before), recognizerBytes);
         Logs.Info($"[DuoConversation] Memory plan with the Intent's weights loaded: {plan.Describe()}.");
         plan.RequireFits();
     }
