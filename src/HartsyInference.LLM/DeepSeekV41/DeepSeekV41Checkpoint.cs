@@ -78,16 +78,7 @@ public sealed class DeepSeekV41Checkpoint : IDisposable
         DeepSeekV41Config config = DeepSeekV41Config.Load(info.ConfigPath);
         IHfKeyMapper mapper = HfKeyMappers.ForSafeTensors(flavor);
 
-        // Only the official index's total_size is trusted: the NVIDIA index copies it though its shards are larger, the MLX
-        // index still counts four stale shards, and the EXL3 index declares 0 (all read from the real repos).
-        ShardSetOptions options = new()
-        {
-            PreadOnlyShards = EngramShardNames(info.IndexPath, mapper),
-            RequireTotalSizeMatch = flavor == QuantFlavor.Official,
-            // 475 GiB of routed experts, mapped and touched a few rows at a time: readahead would drag neighbours into the page cache.
-            AdviseRandom = true,
-        };
-        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(info.Root, options);
+        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(info.Root, ShardOptions(EngramShardNames(info.IndexPath, mapper), flavor));
         try
         {
             return Build(info, config, flavor, mapper, shards);
@@ -168,6 +159,18 @@ public sealed class DeepSeekV41Checkpoint : IDisposable
 
     /// <inheritdoc />
     public void Dispose() => Shards.Dispose();
+
+    /// <summary>How the shards are opened: the Engram shards pread-only, the total size checked for the official index only, and every
+    /// mapping advised <c>MADV_RANDOM</c>.</summary>
+    internal static ShardSetOptions ShardOptions(IReadOnlyCollection<string> preadOnlyShards, QuantFlavor flavor) => new()
+    {
+        PreadOnlyShards = preadOnlyShards,
+        // Only the official index's total_size is trusted: the NVIDIA index copies it though its shards are larger, the MLX
+        // index still counts four stale shards, and the EXL3 index declares 0 (all read from the real repos).
+        RequireTotalSizeMatch = flavor == QuantFlavor.Official,
+        // 475 GiB of routed experts, mapped and touched a few rows at a time: readahead would drag neighbours into the page cache.
+        AdviseRandom = true,
+    };
 
     private static DeepSeekV41Checkpoint Build(
         HfCheckpointInfo info, DeepSeekV41Config config, QuantFlavor flavor, IHfKeyMapper mapper, ShardedSafeTensorSet shards)

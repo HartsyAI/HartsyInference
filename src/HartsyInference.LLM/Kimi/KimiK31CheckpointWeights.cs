@@ -74,7 +74,7 @@ public sealed class KimiK31CheckpointWeights : IKimiK31WeightStore
         }
     }
 
-    internal ShardedSafeTensorSet Set =>_set ?? throw new ObjectDisposedException(nameof(KimiK31CheckpointWeights));
+    internal ShardedSafeTensorSet Set => _set ?? throw new ObjectDisposedException(nameof(KimiK31CheckpointWeights));
 
     /// <inheritdoc/>
     public void Dispose()

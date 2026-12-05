@@ -80,10 +80,16 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     }
 
     /// <summary>Opens the given safetensors files as one checkpoint.</summary>
-    public static HfQuantCheckpoint OpenFiles(IReadOnlyList<string> files, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
+    public static HfQuantCheckpoint OpenFiles(IReadOnlyList<string> files, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock) =>
+        OpenFiles(files, new ShardSetOptions(), gptqGroupSize, fp8BlockSize);
+
+    /// <summary>As <see cref="OpenFiles(IReadOnlyList{string}, int, int)"/>, opening the shards with <paramref name="setOptions"/>.</summary>
+    public static HfQuantCheckpoint OpenFiles(IReadOnlyList<string> files, ShardSetOptions setOptions, int gptqGroupSize = 128,
+        int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
     {
         ArgumentNullException.ThrowIfNull(files);
-        ShardedSafeTensorSet set = ShardedSafeTensorSet.OpenFiles(files);
+        ArgumentNullException.ThrowIfNull(setOptions);
+        ShardedSafeTensorSet set = ShardedSafeTensorSet.OpenFiles(files, setOptions);
         try
         {
             return new HfQuantCheckpoint(set, gptqGroupSize, fp8BlockSize);

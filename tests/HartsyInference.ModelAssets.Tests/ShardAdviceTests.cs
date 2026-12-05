@@ -149,6 +149,93 @@ public sealed class ShardAdviceTests : IDisposable
         }
     }
 
+    [Fact]
+    public unsafe void SingleFileWideningThroughSafeTensorsLoaderReadsEachWeightOnceAndWidensToTheSameBytes()
+    {
+        const int nvRows = 256, nvCols = 512;
+        int scaleRows = (nvRows + 127) / 128 * 128, scaleCols = (nvCols / 16 + 3) / 4 * 4;
+        Dictionary<string, Tensor> tensors = new(StringComparer.Ordinal)
+        {
+            ["a.weight"] = Int8(Rows, Cols, 4),
+            ["a.weight_scale"] = Scales(Rows, 4),
+            ["b.weight"] = Bytes(DType.U8, new TensorShape(nvRows, nvCols / 2), static i => (byte)(i * 37 + i / 7)),
+            ["b.weight_scale"] = Bytes(DType.F8E4M3, new TensorShape(scaleRows, scaleCols), static i => (byte)(0x30 + i % 16)),
+            ["b.weight_scale_2"] = Scales(1, 5),
+        };
+        string path = Path.Combine(_dir, "single.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+        foreach (Tensor t in tensors.Values) t.Dispose();
+
+        using SafeTensorsLoader loader = new();
+        loader.Load(path);
+        Dictionary<string, Tensor> mapped = loader.GetAllTensors();
+        Dictionary<string, Tensor> owned = new(StringComparer.Ordinal);
+        foreach ((string name, Tensor view) in mapped)
+        {
+            Tensor copy = new(view.Shape, view.DType);
+            long bytes = view.DType.ComputeByteCount(view.ElementCount);
+            new ReadOnlySpan<byte>(view.DataPointer, (int)bytes).CopyTo(new Span<byte>(copy.DataPointer, (int)bytes));
+            owned[name] = copy;
+        }
+        try
+        {
+            Dictionary<string, Tensor> fromMapping = Packed(mapped), fromMemory = Packed(owned);
+            List<(long Offset, int Bytes)> reads = [];
+            ShardedSafeTensorSet.OwnedCopyObserver = (offset, bytes) => reads.Add((offset, bytes));
+            QuantizedWeightPolicy.PreparedWeights newWay;
+            try
+            {
+                newWay = QuantizedWeightPolicy.PrepareFor(fromMapping, _ => false, "test", DType.BF16);
+            }
+            finally
+            {
+                ShardedSafeTensorSet.OwnedCopyObserver = null;
+            }
+            using (newWay)
+            using (QuantizedWeightPolicy.PreparedWeights oldWay = QuantizedWeightPolicy.PrepareFor(fromMemory, _ => false, "test", DType.BF16))
+            {
+                Assert.Equal(2, newWay.WidenedCount);
+                foreach (string key in new[] { "a", "b" })
+                {
+                    Tensor x = fromMapping[key], y = fromMemory[key];
+                    Assert.Equal(y.DType, x.DType);
+                    Assert.Equal(y.Shape, x.Shape);
+                    long bytes = x.DType.ComputeByteCount(x.ElementCount);
+                    Assert.True(new ReadOnlySpan<byte>(x.DataPointer, checked((int)bytes)).SequenceEqual(new ReadOnlySpan<byte>(y.DataPointer, (int)bytes)),
+                        $"'{key}' widened to different bytes");
+                }
+            }
+            SafeTensorDescriptor a = loader.Descriptors["a.weight"], b = loader.Descriptors["b.weight"];
+            Assert.Equal(a.ByteLength + b.ByteLength, reads.Sum(r => (long)r.Bytes));
+            AssertCoversOnceAscending([.. reads.Where(r => r.Offset >= a.DataOffset && r.Offset < a.DataOffset + a.ByteLength)], a.DataOffset, a.ByteLength);
+            AssertCoversOnceAscending([.. reads.Where(r => r.Offset >= b.DataOffset && r.Offset < b.DataOffset + b.ByteLength)], b.DataOffset, b.ByteLength);
+        }
+        finally
+        {
+            foreach (Tensor t in owned.Values) t.Dispose();
+        }
+
+        // The weights as a ComfyUI-format load leaves them: an int8_tensorwise weight with its row scale, and an nvfp4 weight relabelled from
+        // its U8 storage with its block and global scales.
+        static Dictionary<string, Tensor> Packed(Dictionary<string, Tensor> stored)
+        {
+            Tensor a = stored["a.weight"];
+            a.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = stored["a.weight_scale"], ConvRotGroupSize = 0 };
+            Tensor u8 = stored["b.weight"];
+            Tensor b = u8.ReinterpretAs(DType.F4E2M1, new TensorShape(u8.Shape[0], u8.Shape[1] * 2));
+            b.QuantInfo = new QuantWeightInfo { Format = "nvfp4", BlockScale = stored["b.weight_scale"], GlobalScale = stored["b.weight_scale_2"] };
+            return new Dictionary<string, Tensor>(StringComparer.Ordinal) { ["a"] = a, ["b"] = b };
+        }
+    }
+
+    private static Tensor Bytes(DType dtype, TensorShape shape, Func<int, byte> value)
+    {
+        Tensor t = new(shape, dtype);
+        Span<byte> span = t.AsSpan<byte>();
+        for (int i = 0; i < span.Length; i++) span[i] = value(i);
+        return t;
+    }
+
     private static void AssertCoversOnceAscending(List<(long Offset, int Bytes)> reads, long start, long length)
     {
         long at = start;

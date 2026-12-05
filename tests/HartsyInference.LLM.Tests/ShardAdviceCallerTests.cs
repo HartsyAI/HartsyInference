@@ -1,5 +1,8 @@
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.DeepSeekV41;
+using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Kimi;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.LLM.Models.Ergo;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -14,6 +17,7 @@ namespace HartsyInference.LLM.Tests;
 public sealed class ShardAdviceCallerTests : IDisposable
 {
     private const string TextPrefix = "language_model.";
+    private const string EngramTable = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "hartsy-advice-llm-" + Guid.NewGuid().ToString("N"));
 
@@ -68,6 +72,58 @@ public sealed class ShardAdviceCallerTests : IDisposable
     }
 
     [Fact]
+    public void ErgoLayerRangeLoadsMapTheirShardsForSparseExpertReads()
+    {
+        using ErgoHfLoader loader = ErgoHfLoader.LoadLayers(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ergo", "tiny", "mxfp4"), 0, 1);
+        AssertMappedWith(loader.Shards, adviseRandom: true);
+    }
+
+    [Fact]
+    public void DeepSeekV41OpensItsShardsForSparseExpertReads()
+    {
+        // No DeepSeek-V4.1 fixture exists; this pins the options Open passes to OpenIndex.
+        ShardSetOptions options = DeepSeekV41Checkpoint.ShardOptions(["engram.safetensors"], QuantFlavor.Official);
+        Assert.True(options.AdviseRandom);
+        Assert.Equal(["engram.safetensors"], options.PreadOnlyShards);
+    }
+
+    [Fact]
+    public void Hy4FlashMapsItsTablesForRowReadsWithOrWithoutAnIndex()
+    {
+        string data = Hy4FlashData();
+        using (Hy4FlashCheckpoint files = Hy4FlashCheckpoint.Open(data))
+        {
+            using Tensor table = files.Read(EngramTable);
+            AssertMappedWith(files.Set, adviseRandom: true);
+        }
+
+        const string shard = "model-00001-of-00001.safetensors";
+        File.Copy(Path.Combine(data, "config.json"), Path.Combine(_dir, "config.json"));
+        File.Copy(Path.Combine(data, "weights.safetensors"), Path.Combine(_dir, shard));
+        List<string> names;
+        using (ShardedSafeTensorSet probe = ShardedSafeTensorSet.OpenFiles([Path.Combine(_dir, shard)]))
+            names = [.. probe.Inventory.Keys];
+        File.WriteAllText(Path.Combine(_dir, "model.safetensors.index.json"),
+            System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, Dictionary<string, string>>
+            {
+                ["weight_map"] = names.ToDictionary(static name => name, static _ => shard, StringComparer.Ordinal),
+            }));
+        using Hy4FlashCheckpoint indexed = Hy4FlashCheckpoint.Open(_dir);
+        using Tensor indexedTable = indexed.Read(EngramTable);
+        AssertMappedWith(indexed.Set, adviseRandom: true);
+    }
+
+    private static string Hy4FlashData()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir is not null && !Directory.Exists(Path.Combine(dir, "tests", "python-reference", "hy4_flash", "data", "bf16")))
+            dir = Path.GetDirectoryName(dir);
+        return dir is null
+            ? throw new DirectoryNotFoundException("tests/python-reference/hy4_flash/data/bf16 not found.")
+            : Path.Combine(dir, "tests", "python-reference", "hy4_flash", "data", "bf16");
+    }
+
+    [Fact]
     public void MiniMaxM3KeepsStoredWeightsAsViewsOfAMappingWithReadahead()
     {
         MiniMaxM3TinyCheckpoint.Write(_dir);
@@ -110,7 +166,10 @@ public sealed class ShardAdviceCallerTests : IDisposable
                 $"'{name}' as {type.Name} differs from producing it from the mapping");
             bool kept = w.Storage == HfWeightStorage.Plain && w.StoredDType == type;
             Assert.Equal(!kept, actual.OwnsMemory);
-            if (!kept) converted += oracle.Set.Inventory[w.SourceKey].ByteLength;
+            // The fixture stores plain unstacked weights only, so a converted weight's source is its own bytes in the stored dtype.
+            Assert.Equal(HfWeightStorage.Plain, w.Storage);
+            Assert.Null(w.StackedSource);
+            if (!kept) converted += w.StoredDType.ComputeByteCount(w.Shape.ElementCount);
             compared++;
         }
 

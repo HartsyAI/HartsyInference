@@ -62,7 +62,7 @@ public sealed class BlockFp8CheckpointWeights : IModelWeightSource, IDisposable
         return weight;
     }
 
-    internal HfQuantCheckpoint Checkpoint =>_checkpoint ?? throw new ObjectDisposedException(nameof(BlockFp8CheckpointWeights));
+    internal HfQuantCheckpoint Checkpoint => _checkpoint ?? throw new ObjectDisposedException(nameof(BlockFp8CheckpointWeights));
 
     /// <inheritdoc />
     public void Dispose()

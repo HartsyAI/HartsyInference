@@ -183,8 +183,10 @@ public sealed class ShardedSafeTensorSet : IDisposable
         // An owned tensor kept alive by a registered view would resolve to that view's file, at a meaningless offset.
         if (!MappedTensorReads.IsMappedView(view) || !TensorFileExtents.TryGet(view, out MmapHandle? owner, out long fileOffset))
             return null;
-        return CopyInChunks(view.Shape, view.DType, fileOffset, view.DType.ComputeByteCount(view.ElementCount), null, owner,
-            OwnedCopyObserver);
+        long length = view.DType.ComputeByteCount(view.ElementCount);
+        if (fileOffset < 0 || fileOffset > owner.ByteLength - length)
+            return null;
+        return CopyInChunks(view.Shape, view.DType, fileOffset, length, null, owner, OwnedCopyObserver);
     }
 
     private static unsafe Tensor CopyInChunks(TensorShape shape, DType dtype, long fileOffset, long length, IWeightByteSource? pread,
