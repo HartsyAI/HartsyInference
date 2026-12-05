@@ -3,11 +3,12 @@ using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The Ming-Image decoded-channel mapping (inclusionAI/Ming-Image@041945f5, see <see cref="MingImageVaeOutput"/>).</summary>
+/// <summary>The Ming-Image decoded-channel mapping (inclusionAI/Ming-Image@041945f5, see <see cref="MingImageVaeOutput"/>). The
+/// <c>ToUnit</c> cases check the mapping values; the constant cases only pin the cited numbers.</summary>
 public sealed class MingImageVaeOutputTests
 {
     [Fact]
-    public void FourChannels_WithAlphaAsTheFourth()
+    public void Constants_DeclareTheFourthChannelAsAlpha()
     {
         Assert.Equal(4, MingImageVaeOutput.Channels);
         Assert.Equal(3, MingImageVaeOutput.AlphaChannel);
@@ -25,7 +26,7 @@ public sealed class MingImageVaeOutputTests
     }
 
     [Fact]
-    public void VaeConfig_MingImage_DividesByTheScalarScale()
+    public void VaeConfig_MingImage_HasTheCitedScaleAndZeroShift()
     {
         Assert.Equal(8.0064f, VaeConfig.MingImage.ScalingFactor);
         Assert.Equal(0f, VaeConfig.MingImage.ShiftFactor);

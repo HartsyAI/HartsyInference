@@ -70,8 +70,11 @@ internal static class SanaWmConditioning
         return normed;
     }
 
-    /// <summary>Additive cross-attention bias <c>[B, 1, 1, L]</c>: 0 for valid caption tokens, -10000 for padding. The mask is read
-    /// on the host.</summary>
+    /// <summary>Additive cross-attention bias <c>[B, 1, 1, L]</c>: 0 for valid caption tokens, −10000 for padding. The mask is read
+    /// on the host. The −10000 is a finite additive term, not an exclusion (docs/ATTENTION_CONTRACT.md §4: a finite value keeps its
+    /// probability mass as written). Its mass is exp(−10000 + the row's max score), which underflows to 0 in F32 and F16 unless
+    /// scores reach about ±9900, so pad keys draw no probability in practice. It is kept as-is so this PR changes no SANA-WM numerics; converting
+    /// it to −∞ would be a declared numerical change of that model.</summary>
     internal static Tensor MaskBias(IBackend backend, Tensor mask, long batch, long textTokens, List<Tensor> scratch) =>
         MaskBias(backend, mask.AsReadOnlySpan<float>(), batch, textTokens, scratch);
 

@@ -10,8 +10,11 @@ using static HartsyInference.Diffusion.Tests.MingImageFixture;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The tiny Ming-Image DiT on CUDA: ZeroMasked padding with the −∞ key bias on the cuDNN/generic attention rows, against the
-/// fixture reference and against the CPU backend. Runs only on a device; reported as skipped otherwise.</summary>
+/// <summary>The tiny Ming-Image DiT on CUDA: ZeroMasked padding with the −∞ key bias, against the fixture reference and against the
+/// CPU backend. Runs only on a device; reported as skipped otherwise.
+/// <para>Coverage limits: the fixture head dim is 16, below cuDNN's minimum of 32, so these tests do not reach cuDNN, and no test asserts
+/// which attention row ran. Vulkan has no coverage in this file. The F16 cases run through <c>ForwardPacked</c>, where the non-base
+/// activation dtype (<c>DitDtype.Act</c>) applies; the F32 classic <c>Forward</c> is only the F32 route.</para></summary>
 /// <remarks>Acceptance, written before the first CUDA run. F32 token stream: relative L2 ≤ 1e-2 and max abs ≤ 2e-2 against the
 /// fixture (CUDA GEMMs round through TF32/BF16 operands, so the bound is looser than the CPU test's 1e-3). F16 stream (the non-base
 /// activation dtype): relative L2 ≤ 5e-2 and max abs ≤ 1e-1. Every output must be finite; a −∞ key bias that leaked into a softmax
@@ -62,6 +65,31 @@ public sealed class MingImageDitCudaTests
         Assert.True(maxAbs <= 1e-5f, $"Pad contents changed a valid token on CUDA: max abs {maxAbs:E3}.");
     }
 
+    /// <summary>ZeroMasked with head dim 32 (cuDNN's minimum), on seeded weights with image and caption pads. It exercises the −∞
+    /// bias at a head dim cuDNN accepts. Which attention row runs is not asserted; the test checks finite output and agreement
+    /// with the CPU backend.</summary>
+    [CudaDeviceFact]
+    public void ZeroMasked_HeadDim32_OnCuda_MatchesCpuAndStaysFinite()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using IBackend cpu = new CpuBackend();
+        ZImageConfig config = ZImageTinyFixture.Config(headDim: 32) with { PadStrategy = ZImagePadStrategy.ZeroMasked };
+        // 8×8 latent: 16 image tokens (padded to 32); 40 caption tokens (padded to 64). Both pads are masked on this route.
+        Tensor latent = ZImageTinyFixture.Fill(new TensorShape(1, 16, 8, 8), seed: 11);
+        Tensor caption = ZImageTinyFixture.Fill(new TensorShape(1, 40, ZImageTinyFixture.CapFeat), seed: 13);
+
+        using ZImageTransformer onCpu = new(config);
+        onCpu.LoadWeights(ZImageTinyFixture.Weights(seed: 7, headDim: 32));
+        using ZImageTransformer onGpu = new(config);
+        onGpu.LoadWeights(ZImageTinyFixture.Weights(seed: 7, headDim: 32));
+
+        Tensor reference = onCpu.Forward(cpu, latent, caption, sigma: 0.5f);
+        Tensor device = onGpu.Forward(cuda, latent, caption, sigma: 0.5f);
+        Assert.True(device.AsSpan<float>().ToArray().All(float.IsFinite), "The CUDA output holds a non-finite value.");
+        (float maxAbs, double relL2) = Compare(device, reference);
+        Assert.True(relL2 <= F32RelL2 && maxAbs <= F32MaxAbs, $"Head dim 32 CUDA vs CPU: relL2 {relL2:E3}, maxAbs {maxAbs:E3}");
+    }
+
     private static void AssertFixture(int l, bool isBase, double relBound, float maxBound)
     {
         using IBackend cuda = GpuDevices.OpenCuda();
@@ -75,7 +103,11 @@ public sealed class MingImageDitCudaTests
         float sigma = Npy("dit_t.npy").AsSpan<float>()[0];
         Tensor latent = Latent(l), caption = Caption(l), extra = Extra(l);
 
-        Tensor onCuda = transformer.Forward(cuda, latent, caption, sigma, captionExtra: extra);
+        // The F16 stream exists only in ForwardPacked (non-base); the F32 route runs the classic Forward.
+        Tensor onCuda = isBase
+            ? transformer.Forward(cuda, latent, caption, sigma, captionExtra: extra)
+            : transformer.UnpatchifyPacked(transformer.ForwardPacked(cuda, transformer.PatchifyLatent(cuda, latent), caption, sigma,
+                hPacked: 4, wPacked: 6, captionExtra: extra), 16, 4, 6);
         Assert.True(onCuda.AsSpan<float>().ToArray().All(float.IsFinite), $"L={l}: the CUDA output holds a non-finite value.");
         (float maxAbs, double relL2) = Compare(onCuda, expected);
         Assert.True(relL2 <= relBound && maxAbs <= maxBound, $"L={l} isBase={isBase} CUDA vs fixture: relL2 {relL2:E3}, maxAbs {maxAbs:E3}");

@@ -11,9 +11,12 @@ namespace HartsyInference.Diffusion.Models.Vae;
 /// Its denormalize maps every channel with <c>x / 2 + 0.5</c> clamped to [0, 1] (diffusers code, not pinned by this repo), and
 /// the 4-channel result becomes RGBA. Channel 3 is therefore alpha, on the same [0, 1] mapping as RGB.</item>
 /// </list>
-/// <para>This engine blends all four channels alike with normalized tent weights (<see cref="VaeTileAccumulator"/>), so alpha
-/// and RGB share one seam treatment. That weighting is not upstream's crossfade: seam values may differ from upstream's tiled path
-/// (no clamp, <c>blend_v</c>/<c>blend_h</c>). Verify the seams against upstream in PR 3b-2. <see cref="ToUnit"/> applies the final mapping.</para></summary>
+/// <para>Status in PR 3a: <see cref="ToUnit"/> has no production caller yet. The alpha mapping and the [-1, 1] clamp are not applied to
+/// the decoded output in this PR; PR 3b-2 wires them.</para>
+/// <para>Tile clamp difference: this engine's <c>QwenImageVaeDecoder.Decode</c> clamps every tile to [-1, 1] before
+/// <see cref="VaeTileAccumulator"/> blends the tiles (the clamp at <c>QwenImageVaeDecoder.cs</c>, step 7). Upstream's tiled path
+/// (<c>tiled_decode</c>, :974) calls the decoder directly and does not clamp per tile, and it blends with <c>blend_v</c>/<c>blend_h</c>
+/// crossfades (:1019-1045). The seam values therefore differ from upstream. PR 3b-2 must verify seams against upstream.</para></summary>
 internal static class MingImageVaeOutput
 {
     /// <summary>Decoder channels: R, G, B, then alpha.</summary>
