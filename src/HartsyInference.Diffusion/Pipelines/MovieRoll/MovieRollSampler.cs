@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 
@@ -155,8 +156,12 @@ public sealed class MovieRollSampler
             int[] sizes = picked.Select(part => (int)part.Shape[2]).ToArray();
             using Tensor joined = Concat(picked);
             using Tensor noisy = ContextNoise(joined, options.ContextNoise, noise);
+            (int chunksBefore, int tokensBefore) = FirstLayerHeld(cache);
             int recomputed = _dit.StreamRecompute(_backend, noisy, sizes, cache, options.FullHistoryBlocks);
             RecomputeCount++;
+            (int chunksAfter, int tokensAfter) = FirstLayerHeld(cache);
+            Logs.Info($"[MovieRollSampler] KV recompute at chunk {outputs.Count - 1}: cache {chunksBefore} chunks, {tokensBefore} tokens -> "
+                + $"{chunksAfter} chunks, {tokensAfter} tokens (first, middle and last {options.KvRecomputeRecentK} of {outputs.Count} decoded chunks).");
             return recomputed;
         }
 
@@ -249,6 +254,13 @@ public sealed class MovieRollSampler
         Tensor output = new(clean.Shape, DType.F32);
         _backend.AffineMix(output, clean, eps, 1f - sigma, sigma);
         return output;
+    }
+
+    /// <summary>The chunks and tokens the cache's first layer holds, the layer whose chunk count triggers a recompute.</summary>
+    private static (int Chunks, int Tokens) FirstLayerHeld(MovieRollKvCache cache)
+    {
+        IReadOnlyList<int> frames = cache.CachedChunkSizes(cache.FirstLayer!);
+        return (frames.Count, frames.Sum() * cache.Height * cache.Width);
     }
 
     /// <summary>MovieRoll's recompute selection with one event: the first chunk, the middle of the run, and the most recent <paramref name="recentK"/>.</summary>

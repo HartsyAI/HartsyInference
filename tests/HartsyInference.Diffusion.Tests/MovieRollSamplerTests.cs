@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Pipelines.MovieRoll;
@@ -12,6 +13,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// <summary>The rolling sampler on the tiny DiT checkpoint. These are invariant tests, not reference parity: the rolling loop has no Python
 /// transcription yet. They check the output layout, that classifier-free guidance at scale 1 reproduces the unguided run, and that the recompute
 /// and distilled paths complete with a consistent cache.</summary>
+[Collection(DiffusionLogSinkCollection.Name)]
 public sealed class MovieRollSamplerTests
 {
     private const int Channels = 4;
@@ -62,6 +64,91 @@ public sealed class MovieRollSamplerTests
         IReadOnlyList<(int Start, int End)> ranges = cache.FrameRanges(HunyuanVideo15Dit.StreamLayerName(0));
         Assert.Equal(3, ranges.Count);
         Assert.Equal(3, ranges[ranges.Count - 1].End);
+    }
+
+    [Fact]
+    public void RecomputeLogsOneLineAtTheEmitThatRecomputes()
+    {
+        // Chunks of one frame, threshold 4, recent 1: chunks 0 to 3 are encoded (the cache reaches 4 chunks), chunk 4 rebuilds it from chunks 0, 2 and 4
+        // (first, middle, last), and chunk 5 is encoded again (3 chunks, below the threshold). One recompute, so one line, at chunk 4.
+        List<string> lines = CaptureRecomputeLines(() =>
+        {
+            using Fixture fixture = new();
+            using MovieRollKvCache cache = fixture.NewCache();
+            using Tensor output = fixture.Sample(cache, Options(numChunks: 7, recompute: true, threshold: 4), fixture.Schedule(), cfg: null, seed: 13);
+        });
+
+        Assert.Equal(
+            ["[MovieRollSampler] KV recompute at chunk 4: cache 4 chunks, 24 tokens -> 3 chunks, 18 tokens (first, middle and last 1 of 5 decoded chunks)."],
+            lines);
+    }
+
+    [Fact]
+    public void RecomputeLogsNothingWhenTheCacheStaysBelowTheThresholdOrRecomputeIsOff()
+    {
+        List<string> below = CaptureRecomputeLines(() =>
+        {
+            using Fixture fixture = new();
+            using MovieRollKvCache cache = fixture.NewCache();
+            using Tensor output = fixture.Sample(cache, Options(numChunks: 7, recompute: true, threshold: 18), fixture.Schedule(), cfg: null, seed: 13);
+        });
+        List<string> off = CaptureRecomputeLines(() =>
+        {
+            using Fixture fixture = new();
+            using MovieRollKvCache cache = fixture.NewCache();
+            using Tensor output = fixture.Sample(cache, Options(numChunks: 7, recompute: false, threshold: 4), fixture.Schedule(), cfg: null, seed: 13);
+        });
+
+        Assert.Empty(below);
+        Assert.Empty(off);
+    }
+
+    [Theory]
+    [InlineData(19, false)]
+    [InlineData(20, true)]
+    public void TheDefaultThresholdFirstRecomputesAtTheTwentiethChunk(int numChunks, bool fires)
+    {
+        // The cache holds 18 chunks after the 18th emit (chunk index 17); the recompute is the 19th emit (chunk 18), and the last real chunk is
+        // never emitted, so the shortest clip that recomputes has 20 chunks (321 frames at the product's 5 + 4 x 19 latent frames).
+        List<string> lines = CaptureRecomputeLines(() =>
+        {
+            using Fixture fixture = new();
+            using MovieRollKvCache cache = fixture.NewCache();
+            using Tensor output = fixture.Sample(cache, Options(numChunks, recompute: true, threshold: 18), fixture.Schedule(), cfg: null, seed: 3);
+        });
+
+        if (!fires)
+        {
+            Assert.Empty(lines);
+            return;
+        }
+
+        string line = Assert.Single(lines);
+        Assert.StartsWith("[MovieRollSampler] KV recompute at chunk 18: cache 18 chunks, 108 tokens -> 3 chunks, 18 tokens", line, StringComparison.Ordinal);
+    }
+
+    /// <summary>The recompute lines logged while <paramref name="run"/> executes. The logger is process-wide, so the class runs in the one collection
+    /// that does not run beside other tests.</summary>
+    private static List<string> CaptureRecomputeLines(Action run)
+    {
+        List<string> lines = [];
+        LogLevel minLevel = Logs.MinLevel;
+        Logs.MinLevel = LogLevel.Info;
+        Logs.SetLogger((level, message) =>
+        {
+            if (level == LogLevel.Info && message.Contains("KV recompute", StringComparison.Ordinal)) lines.Add(message);
+        });
+        try
+        {
+            run();
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+            Logs.MinLevel = minLevel;
+        }
+
+        return lines;
     }
 
     [Fact]
