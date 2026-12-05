@@ -126,7 +126,7 @@ public sealed class Qwen4EngineParityTests
             throw new InvalidOperationException($"backend call {targetMethod?.Name} before the Qwen4 refusal");
     }
 
-    private static int[] ReadIds(string dir) =>
+    internal static int[] ReadIds(string dir) =>
         ReadMeta(dir).GetProperty("input_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
 
     private static JsonElement ReadMeta(string dir)
@@ -135,13 +135,13 @@ public sealed class Qwen4EngineParityTests
         return doc.RootElement.Clone();
     }
 
-    private static float[] ReadExpected(string dir, string name)
+    internal static float[] ReadExpected(string dir, string name)
     {
         using SafeTensorFile expected = SafeTensorFile.Open(Path.Combine(dir, "expected.safetensors"));
         return expected.ReadF32(name, out _);
     }
 
-    private static void AssertClose(string what, float[] want, float[] got)
+    internal static void AssertClose(string what, float[] want, float[] got)
     {
         Assert.Equal(want.Length, got.Length);
         float worst = 0;

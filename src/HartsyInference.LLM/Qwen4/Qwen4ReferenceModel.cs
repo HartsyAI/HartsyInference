@@ -57,7 +57,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         try
         {
             // Files stay open: the n-gram table is read by row on demand, so its shards must outlive Load.
-            Dictionary<string, SafeTensorFile> fileOf = new(StringComparer.Ordinal);
+            Dictionary<string, IRowTable> fileOf = new(StringComparer.Ordinal);
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
             {
@@ -71,26 +71,33 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
                     w[kv.Key] = file.ReadF32(kv.Key, out _);
                 }
             }
-            foreach (string key in RequiredKeys(cfg))
-            {
-                if (!w.ContainsKey(key)) throw new InvalidDataException($"The Qwen4 checkpoint has no tensor '{key}'.");
-            }
-            for (int i = 0; i < cfg.NumLayers; i++)
-            {
-                FuseExperts(w, cfg, i);
-            }
-            Dictionary<int, Qwen4PleLayer> ple = [];
-            foreach (int layer in cfg.PleLayers)
-            {
-                ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
-            }
-            return new Qwen4Weights(cfg, w, ple, owned);
+            return Finish(cfg, w, fileOf, owned);
         }
         catch
         {
             foreach (IDisposable d in owned) d.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Checks the HF-named F32 tensors a Qwen4 trunk reads, fuses the experts and builds the PLE layers. Shared by the safetensors
+    /// reader and the GGUF reader (<see cref="Qwen4GgufWeights"/>), so both feed the trunk through one path.</summary>
+    internal static Qwen4Weights Finish(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, IRowTable> fileOf, List<IDisposable> owned)
+    {
+        foreach (string key in RequiredKeys(cfg))
+        {
+            if (!w.ContainsKey(key)) throw new InvalidDataException($"The Qwen4 checkpoint has no tensor '{key}'.");
+        }
+        for (int i = 0; i < cfg.NumLayers; i++)
+        {
+            FuseExperts(w, cfg, i);
+        }
+        Dictionary<int, Qwen4PleLayer> ple = [];
+        foreach (int layer in cfg.PleLayers)
+        {
+            ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
+        }
+        return new Qwen4Weights(cfg, w, ple, owned);
     }
 
     /// <inheritdoc/>

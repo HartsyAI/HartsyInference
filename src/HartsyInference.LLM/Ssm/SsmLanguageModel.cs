@@ -1,7 +1,9 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Models.Lfm3;
 using HartsyInference.LLM.Models.Spark;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -27,8 +29,10 @@ public sealed class SsmLanguageModel : IDisposable
 
     /// <summary>Loads the GGUF at <paramref name="path"/>, whose <c>general.architecture</c> is <paramref name="architecture"/> (caller already knows this from a cheap metadata peek — see <see cref="IsSsmArchitecture"/>).</summary>
     /// <param name="dequantizeToF32">For the Qwen3.5 family: expand the quantized weights to F32 at load (a backend without a quantized multiply).</param>
-    public static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32 = false)
+    /// <param name="backend">The backend a <c>qwen4exp</c> trunk runs on (the CPU only); the other architectures ignore it.</param>
+    public static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32 = false, IBackend? backend = null)
     {
+        if (architecture == "qwen4exp") return LoadQwen4Gguf(path, backend ?? throw new ArgumentNullException(nameof(backend), "The qwen4exp route needs a backend."));
         ISsmModel model = architecture switch
         {
             "mamba2" => Mamba2Model.Load(path),
@@ -51,7 +55,25 @@ public sealed class SsmLanguageModel : IDisposable
         }
     }
 
+    /// <summary>The Qwen4 trunk from a <c>qwen4exp</c> GGUF. Its tokenizer is the GGUF's embedded BPE and its template the Qwen4 chat encoder, as the Hugging Face route uses.</summary>
+    private static SsmLanguageModel LoadQwen4Gguf(string path, IBackend backend)
+    {
+        Qwen4SsmModel model = Qwen4SsmModel.Load(path, backend);
+        try
+        {
+            ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(model.Metadata);
+            IChatTemplate template = new ChatTemplateEncoderAdapter(new Qwen4ConversationEncoder());
+            return new SsmLanguageModel(model, "qwen4exp", tokenizer, template);
+        }
+        catch
+        {
+            model.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>True for the Hugging Face <c>model_type</c> values <see cref="LoadHuggingFace"/> loads.</summary>
+
     public static bool IsHuggingFaceFamily(string modelType) => modelType is Lfm3Config.ModelType or SparkConfig.ModelType;
 
     /// <summary>Loads a Hugging Face directory of a family that carries its own state: the decoder plus a tokenizer from <c>tokenizer.json</c> and the template from <c>chat_template.jinja</c>.</summary>
