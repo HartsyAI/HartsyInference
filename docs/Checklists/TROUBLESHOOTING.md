@@ -1244,7 +1244,7 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   written front to back in that order. Other code that touches a whole mapped tensor on the CPU needs the same treatment. `MappedUploadStaging` reads a registered mapped tensor by `pread` before its upload; whether every device upload
   goes through it was not checked.
 - **CPU code that walks a whole mapped safetensors tensor at a few MB/s on spinning disks is likely faulting it page by page** (the cause is
-  read from the code; no Linux run has isolated the advice). A shard mapped with `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux
+  read from the code; one Linux run has isolated the advice, for LongCat's INT8 widening: see the measurement below the table). A shard mapped with `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux
   only), which turns off readahead. The GPU box's RAID0 of two disks served the old Qwen3-VL-32B Q6_K cache conversion (name order, four
   conversions at once, all through the mapping) at 4.8 MB/s against 288 MB/s for `dd bs=16M`. NVMe serves the same faults fast, so PCs never
   show it. `AdviseRandom` is now opt-in, for checkpoints too large to page in whose mapped tensors are touched sparsely. Code that converts a
@@ -1265,6 +1265,16 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   | `BlockFp8CheckpointWeights.cs:31` (ERNIE-5.5, Sage S2.1 Flash, Maxwell) | FP8 weights stay views; Maxwell streams experts per forward; ERNIE and Sage not traced | on |
   | `ErgoHfLoader.cs:70`, `:109` | MXFP4 experts stay views of a 1.1T mapping; shared projections transposed once at load | on |
   | `Hy4FlashCheckpoint.cs:40`, `:41` | only the embedding and Engram tables are mapped, read by row; the rest is pread | on |
+
+  **Measured once (JOB R, 2026-12-04, the GPU box: i7-6900K, RAID0 of two spinning disks; engine main `e77f456dc`).** `LongCatInt8WideningLoadTimeTests`, LongCat's INT8 CPU widening of `base_model_int8` (15.88 GB: 633 MiB of other weights and 15,113 MiB of INT8), page cache cold before each run, `MemoryMax 52G`. One run per arm is recorded, no repeat:
+
+  | Arm | Time | Rate | Max RSS | `md0` read rate |
+  |---|---|---|---|---|
+  | A1, mapped with `MADV_RANDOM` (the old behaviour) | 416.3 s | 38.1 MB/s | 15.8 GB | median 38 MB/s (peak 47) |
+  | A2, the policy path of PR #1637 (owned 16 MiB reads) | 79.6 s, includes Open | 199.0 MB/s | 33.4 GB | median 204 MB/s |
+  | A3, mapped, readahead (no advice) | 85.2 s | 185.9 MB/s | 16.0 GB | not given |
+
+  A2 passes the rule fixed before the run (at least 100 MB/s). A1 and A3 read the same bytes through the mapping and differ in the advice alone: 4.9 times, so the advice by itself costs the time. The two fast arms reach 186 to 199 MB/s, below the 290 MB/s raw sequential rate; a cause such as the smaller reads of the widening was **not tested**. A2's max RSS is about twice the mapped arms' (cause not examined). **Not measured:** the other loader folders on the box (`maxwell-v1-flash`, `deepseek-v4.1-flash`). The Diffusion test project is VSTest, so run it as `dotnet test <csproj> -o <dir> --filter LongCatInt8WideningLoadTimeTests`.
 
   Load-time walks that still go through an advised mapping, and fault page by page on Linux: Kimi widening its dense weights to F32, Ergo transposing its shared projections, and `DeepSeekV41HostModelLoader.cs:152-160` (`Reader.Matrix` and `Reader.Vector` dequantize whole dense projections to F32). They need `ReadCopy` before they run from spinning disks. Whether every device
   upload of a borrowed weight reads by `pread` (`MappedUploadStaging`) was not checked.

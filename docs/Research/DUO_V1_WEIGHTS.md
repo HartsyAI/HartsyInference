@@ -517,7 +517,7 @@ An earlier head of the same PR (`777cac217`, before the 1.5 GiB placement margin
 
 **Loader.** The recipe reads it in `realization/merged` like a BF16 merge: the manifest names `DuoRepack quantize`, format `int8_tensorwise` and `drop_adaln true`, and carries the merge's `lora_sha256`, `backbone_identity`, family, alpha, qkv input, heads and head dim, checked as for a merge (another release's LoRA or family is refused). It also records the merge folder and the sha256 of the merge's manifest as provenance; nothing checks that hash at load. The table file is required. A block linear that does not arrive as `int8_tensorwise` I8 with its row scale, a repack without the four linears of every block, and int8 weights in a folder whose manifest names a BF16 merge are refused at load. CUDA keeps the rows packed: its resident int8 GEMM rotates the activations and quantizes them per token (W8A8). A backend without an int8 path (the CPU) widens them to BF16 on the host.
 
-`--full-precision` (none by default, as in the published H3 image int8 build) stores the named layers unrotated with `full_precision_matrix_mult`. CUDA then dequantizes them on the device and runs a dense GEMM, so their activations are not quantized. They are unrotated because the device unpack takes unrotated rows only (and needs the device dequant kernels); a rotated full-precision layer would be dequantized on the host on every call. The H3 MLP calls fc2 through a plain linear, which that unpack serves (read from the code, not run).
+`--full-precision` (none by default, as in the published H3 image int8 build) stores the named layers unrotated with `full_precision_matrix_mult`. CUDA then dequantizes them on the device and runs a dense GEMM, so their activations are not quantized. That is per-row int8 weights, **not BF16**, despite the flag's name. They are unrotated because the device unpack takes unrotated rows only (and needs the device dequant kernels); a rotated full-precision layer would be dequantized on the host on every call. The H3 MLP calls fc2 through a plain linear, which that unpack serves (read from the code; Q7 and Q9 of [JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04) then ran it on released weights).
 
 **Measured on the CPU (this PC, 2026-12-04, commit `aadd97057`).** The int8 path here is the CPU's (weight-only: dequantized to BF16, F32 activations), so none of these rows includes CUDA's activation quantization.
 
@@ -538,7 +538,7 @@ What the CPU rows measure: weight error alone (no activation quantization), comp
 
 **The ModelOpt FP8 release (`Duo-1.0-distill-quant` @ `3198ac8a`, 47.0 GB) has no reader.** Facts from the research pass (header of shard 1): F8_E4M3 `qkv_proj`, `out_proj`, `mlp.fc1` and `mlp.fc2` with an F32 per-output-channel `weight_scale`, dynamic per-token FP8 activations at run time, everything else BF16, including the 26 GB of block `adaln_proj`. It is the distilled LoRA merged and then quantized, and upstream's offline runtime dequantizes it to BF16. No copy is on this PC or recorded on the box, and `ApplyFp8ScaledDequant` takes a scalar `weight_scale` only. It is deferred: the int8 repack of the distilled merge covers the same need from files already on the box.
 
-**Not built:** a Q8_0 GGUF form of the DiT. **Not verified (when written; the CPU and 3060 rows above are still synthetic):** the Duo weights on CUDA, speed, VRAM and host memory ran afterwards in JOB Q. That run **fails the pre-set drift bound**, so the int8 repack is not accepted for the causal release. Pictures and quality were never checked.
+**Not built:** a Q8_0 GGUF form of the DiT (the weight-error gate for building it was not met and the reader accepts only `int8_tensorwise`; see the Q8_0 investigation in JOB Q). **Not verified (when written; the CPU and 3060 rows above are still synthetic):** the Duo weights on CUDA, speed, VRAM and host memory ran afterwards in JOB Q. The first run **failed the pre-set drift bound**, and the later runs (fc2 unrotated, 12 blocks, a TF32-off control) showed that criterion cannot discriminate quantizers; the repack stays an opt-in lower-memory mode and is not the default for the causal release. Pictures and quality were never checked.
 
 ## JOB A1: Qwen3-ASR and the forced aligner on the released weights (2026-12-04)
 
@@ -582,7 +582,7 @@ The reported GB/h rates are the run's monitor figures. They are not the cache si
 
 `DuoRepack quantize` ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) on released weights, then runs on the GPU box's RTX 4090 (Linux). Repacks: PR #1626, main `0c0e1bb21`. The CUDA runs' commits are not recorded beyond that PR. Run folders are random draws, so **the pictures are not quality evidence; this is not parity.**
 
-**Result first: the int8 repack works end to end on CUDA and saves host RAM (3.3 to 3.7 GB of max RSS against 54 to 57 GB for the BF16 merge-at-load), but it fails the drift bound that was fixed before the run (Q6 below), so it is NOT accepted for the causal release. The bound was not moved.** The fc2 full-precision fallback (Q7) is queued; its result is not recorded here.
+**Result first: the int8 repack works end to end on CUDA and saves host RAM (3.3 to 3.7 GB of max RSS against 54 to 57 GB for the BF16 merge-at-load), but it fails the drift bound that was fixed before the run (Q6 below), so it is NOT accepted for the causal release. The bound was not moved.** The fc2 full-precision fallback (Q7), the 12-block run (Q8), an all-unrotated variant (Q9) and a no-quantization control (Q10) ran afterwards and are recorded after Q6 below: the 'block N at most twice block 0' criterion passed for Q7 at 6 blocks, failed for Q7 at 12 blocks, and **fails a BF16 run with TF32 turned off**, so it is not a valid acceptance test. The int8 repack stays an opt-in lower-memory mode and is not the default.
 
 **Repacks (CPU only).**
 
@@ -615,13 +615,61 @@ BF16 merge-at-load on the same release, from JOB B1d (engine main `cd1651d31`, b
 
 Block 0 passes (2.938 at most 8). Block 5 is 2.35 times block 0, above the 2 times limit (5.876). Audio mean absolute difference 2.143e-6, max 6.1e-5 over 272,000 samples. BF16 merge-at-load: wall 6:30, max RSS 57.4 GB, step 9.1-11.4 s on a block's first pass and 4.5-4.6 s on the second. Int8: wall 4:01, max RSS 3.55 GB, first pass 12.6-14.6 s, second 6.2-6.3 s, 4090 peak 16,681 MiB.
 
-**Not verified:** any quality (random inputs); parity with upstream; a conditioned run; the Q7 fallback; the comparator is the engine's own BF16 merge-at-load, not upstream, so it says how far int8 moves from the BF16 run, not how far either is from upstream.
+**Q7 to Q10 (2026-12-04, the GPU box (Linux): RTX 4090 and RTX 3060, i7-6900K, RAID0 of two spinning disks).** Same setting for all four: released 1.2 causal release, engine main `0c0e1bb21`, random run-folder inputs, 320x384, 2 steps, seed 1, 17 frames per block, frames compared in 0 to 255 levels (mean absolute difference over a block's frames, maximum in brackets) against the engine's BF16 merge-at-load output of the same inputs. The comparator is not upstream, and the pictures are not quality evidence. Whether Q7 onward used Q6's run folder is not recorded here.
+
+| Block | Q6: all four linears ConvRot int8 (6 blocks) | Q7: fc2 unrotated per-row int8 (6 blocks) | Q8: the Q7 repack (12 blocks) | Q9: all four unrotated (6 blocks) | Q10 control: BF16, TF32 off, no quantization (12 blocks) | Q8 over Q10 |
+|---|---|---|---|---|---|---|
+| 0 | 2.938 | 3.223 (88) | 3.223 (88) | 3.365 (73) | 0.737 (30) | 4.37 |
+| 1 | 4.688 | 4.419 (74) | 4.419 (not given) | 5.144 (65) | 1.744 (39) | 2.53 |
+| 2 | 5.651 | 4.986 (74) | 4.986 (not given) | 5.175 (72) | 2.345 (48) | 2.13 |
+| 3 | 6.138 | 5.702 (91) | 5.702 (not given) | 5.905 (69) | 2.473 (46) | 2.31 |
+| 4 | 6.479 | 5.715 (83) | 5.715 (not given) | 7.308 (90) | 2.603 (59) | 2.20 |
+| 5 | 6.897 | 6.224 (98) | 6.249 (104) | 8.177 (98) | 2.772 (69) | 2.25 |
+| 6 | | | 6.437 (not given) | | 2.912 (73) | 2.21 |
+| 7 | | | 6.760 (not given) | | 3.052 (72) | 2.21 |
+| 8 | | | 7.025 (not given) | | 3.096 (80) | 2.27 |
+| 9 | | | 7.181 (not given) | | 3.233 (76) | 2.22 |
+| 10 | | | 7.711 (not given) | | 3.807 (139) | 2.03 |
+| 11 | | | 8.458 (119) | | 3.906 (100) | 2.17 |
+| Last block over block 0 | 2.35 (block 5) | 1.93 (block 5) | 2.62 (block 11) | block 5 is 8.177 against a gate of 5.95 | 5.30 (block 11) | |
+
+The Q6 column repeats the table above for comparison. The last column divides the Q8 mean by the Q10 mean of the same block, as reported.
+
+**Q7: fc2 stored unrotated, 6 blocks (102 frames).** fc2 is per-row int8 **without** ConvRot rotation, dequantized on the device and run through a dense GEMM, so its activations are not quantized. **This is not BF16**, whatever the CLI flag's name (`--full-precision`) suggests. The bound was fixed before any run: block 0 mean at most 8 and block 5 at most twice block 0 (6.45). **PASS**: block 0 3.223, block 5 6.224, ratio 1.93, a margin of 0.22 levels. Audio mean absolute difference 2.063e-6. Repack 20 GB, 0 linears widened on the host, 4 min 21 s wall, GPU peak 16,711 MiB. **Q7b**, the same run repeated: frames and audio byte-identical to Q7 (run-to-run spread 0 for these inputs). Q6 for comparison: block 0 2.938, block 5 6.897 (2.35 times), FAIL. The one change from Q6 to Q7 is that fc2 moves to unrotated storage.
+
+**Q8: the Q7 repack at 12 blocks (204 frames).** The bound was fixed before the run (recorded 19:33:59 in `duo-quant/q8-bound.txt` on the box): block 11 at most twice block 0 (6.446). **FAIL**: block 11 is 8.458, a ratio of 2.62. Audio mean absolute difference 1.724e-6. Int8 5:52 wall against 8:09 for the BF16 merge-at-load, max RSS 3.8 GB against 56.6 GB, GPU peak 16,865 against 15,914 MiB. Blocks 0 to 4 equal Q7's to three decimals, but block 5 reads 6.249 (max 104) here against 6.224 (max 98) in Q7. **That difference is unexplained**: Q7b reproduced Q7 byte for byte, so it is not noise between identical runs; the run folder's identity across Q7 and Q8 is not recorded, the 12-block BF16 comparator is a separate run, and the cause was not investigated. Both values are kept as measured.
+
+**Q9: all four linears unrotated per-row int8, weight-only on the device (activations untouched), 6 blocks.** The gate was fixed before the run: block 5 at most 5.95 to proceed to 204 frames. Block 5 is 8.177, **worse than Q6 and Q7**, so the gate was not met and the 204-frame run was not started. Mean of 11 timed steps, BF16 7,476 ms, Q6 int8 path 9,803, Q7 9,585, Q9 (dense after unpack) 9,928, so Q9 is about 1.3% slower than the Q6 path and 3.6% slower than Q7 (page-cache dependent, indicative; the conditions of these timed steps are not recorded, and they are not comparable with JOB B1d's 5,210 ms). No Q9 audio figure is recorded.
+
+**Q8_0 investigation (CPU only, no PR; the commit and the exact H3 file are not recorded).** The question was whether a Q8_0 form of the DiT would beat ConvRot int8 by a margin worth building. Weight error alone, no activations, on the H3 image DiT block linears (trained weights with block shapes close to Duo's: **a proxy, not the Duo weights**), blocks 0, 16, 33 and 49, relative L2 per weight:
+
+| Weight form | Relative L2 |
+|---|---|
+| ConvRot int8 (the repack's form) | 9.40e-3 to 1.24e-2 |
+| Per-row int8, unrotated | 1.02e-2 to 2.68e-2 |
+| Q8_0 | 5.35e-3 to 6.88e-3 |
+| Q6_K | 2.22e-2 to 2.65e-2 |
+
+Q8_0's error is 1.5 to 2.3 times below ConvRot int8's, under the 3 times gate fixed before the investigation, so nothing was built. Q6_K and Q5_K are worse than ConvRot int8 (Q5_K's figures are not recorded here). The engine has dequant kernels for Q8_0 and Q6_K and runs large-M GEMMs as dequant to F16 or BF16 plus cuBLAS (weight-only); `DuoAssets.ReadMerged` accepts only `int8_tensorwise`, so a Q8_0 DiT would also need a reader. Not measured: the product error with real activations, and any Duo weight.
+
+**Q10 control: BF16 merge-at-load, 12 blocks, TF32 off, no quantization.** Run with `--set numerics.noTf32=true --set numerics.sdpaNoTf32=true` (the perf flags line read `Tf32Gemm=False Tf32Sdpa=False`) against the default BF16 output of the same inputs. Audio mean absolute difference 1.389e-6. All 204 frames and the audio differ from the default run. Block 11 over block 0 is 5.30.
+
+**What these runs show.**
+
+- The pre-set verdicts stand as measured and none was moved: Q6 FAIL (2.35 against 2), Q7 PASS at 6 blocks (1.93), Q8 FAIL at 12 blocks (2.62), Q9 gate not met.
+- **The 'block N at most twice block 0' criterion is not a valid acceptance test.** Q10 changes no weight and quantizes nothing, and it fails the criterion by a wide margin (5.30 against 2). A criterion that a benign perturbation fails cannot tell quantizers apart, so neither the Q7 pass at 6 blocks nor the Q8 fail at 12 is evidence of acceptance or rejection. The ratio measures how a difference grows over blocks of this model on these inputs.
+- **A post-hoc reading, not a test.** Per block, Q8 over Q10 is 2.0 to 2.5 for blocks 1 to 11 and 4.37 for block 0, with no upward trend: the int8 difference looks like a roughly constant multiple (about 2.2 times) of the TF32-off difference. It comes from one control, one seed and one input folder, and was read after the runs. A better criterion (int8-against-BF16 drift relative to a benign perturbation's drift, per block) has to be fixed before any new run; no such bound is set here, and this reading does not accept the repack.
+- The differences are in levels of 255 on random inputs, so none of this says how the pictures look.
+
+**Product status: unchanged.** The int8 repack is an opt-in lower-memory mode (3.5 GB of host RAM instead of 57 GB; steps 15 to 35 percent slower), **not the default**. The causal release's default stays the BF16 merged route (warm page cache) or merge-at-load. No quality claim: random inputs, no conditioned run, no upstream parity.
+
+**Not verified:** any quality; parity with upstream (the comparator is the engine's own BF16 merge-at-load, so these figures say how far int8 moves from the BF16 run, not how far either is from upstream); a conditioned run; the distilled release with the Q7 repack (the 21.34-level pair in Q5 is the all-ConvRot repack); Q9 beyond 6 blocks; Q10 or any run on a second seed or input folder, and any repeat other than Q7b; a Q8_0 DiT (not built); the unexplained block 5 difference between Q7 and Q8; the 3060 and Vulkan for these runs.
 
 ## Quant cache converter read order (PR #1634, 2026-12-04)
 
 The Q6_K conversion of the released Intent on the GPU box first ran at 7.2 GB/h with the old converter (2.36 GB of the cache in 20 minutes; test host at 10% of one core; `md0` reads mean 4.8 MB/s, while raw sequential `dd` on the same RAID0 gave 288 MB/s and two parallel streams 129 and 133 MB/s). The code reading names two causes: `ShardSetOptions.AdviseRandom` (default on) advises every mapped shard `MADV_RANDOM`, which turns off readahead, and the conversion ran in name order with 4 parallel conversions. PR #1634 reads each tensor sequentially through owned 16 MiB reads in file order. Cold sequential read of intent shard 2 (4,875,990,528 B): 16.74 s, 291 MB/s (page-cache residency 0 before, 4,650 of 4,650 MiB after). The new converter's conversions are in JOB I1 (reported 220 and 162 GB/h). The repack tool, which reads differently (sequentially), read its source at 256 to 276 MB/s in JOB Q. The mechanism and the fix are in [troubleshooting](../Checklists/TROUBLESHOOTING.md#llm--gguf-loading-gotchas) (the bullet "A load-time quant cache that converts from spinning disks at a few MB/s").
 
-**Not isolated:** the share of each cause (the two were fixed together). **Not done:** an audit of the `AdviseRandom` default across other loaders, and the MiniMax-M3 and LongCat INT8 Linux loaders (in progress elsewhere; no result here).
+**Not isolated:** the share of each cause (the two were fixed together). The audit of the `AdviseRandom` default across the other loaders, including MiniMax-M3 and LongCat INT8, is PR #1637's; the advice itself was isolated once for the LongCat INT8 widening on this box ([troubleshooting](../Checklists/TROUBLESHOOTING.md#llm--gguf-loading-gotchas), the bullet "CPU code that walks a whole mapped safetensors tensor").
 
 ## Licence
 
@@ -642,5 +690,5 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 - Merge-at-load at larger sizes: after PR #1620 (JOB B1e, 2026-12-04), 640x832, 640x1024 and 640x1280 complete in one block on the 4090. Still open: two blocks at those sizes, and keeping the codecs resident across the denoise when they fit with 1.5 GB to spare (each placement of the video decoder costs 30 to 34 s on that box, once per decoding call).
 - Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`); since the 640x832 fix a Duo run turns auto-promotion off for its own flow, so `vram.noAutopromote=true` is no longer needed (read from the code, not yet run on released weights).
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
-- The int8 repack ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) ran on the Duo weights on the 4090 ([JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04)): it works end to end and holds host RSS near 3.5 GB, but fails the pre-set drift bound over 6 blocks (block 5 at 2.35 times block 0, limit 2) and is not accepted for the causal release. Open: the fc2 full-precision fallback (Q7, queued, no result), the distilled pair's 21.34-level mean difference (no bound set), and any upstream comparison.
+- The int8 repack ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) ran on the Duo weights on the 4090 ([JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04)): it works end to end and holds host RSS near 3.5 GB, but fails the pre-set drift bound over 6 blocks (block 5 at 2.35 times block 0, limit 2) and is not accepted for the causal release by that bound. Q7 to Q10 (same section) then ran: fc2 unrotated passed it at 6 blocks and failed it at 12, and a BF16 run with TF32 off, with no quantization, fails it too (block 11 at 5.30 times block 0), so the criterion is not a valid acceptance test. The repack stays an opt-in lower-memory mode, not the default. Open: a new acceptance criterion, fixed before any run (for example int8-against-BF16 drift relative to a benign perturbation's drift, per block); the distilled pair's 21.34-level mean difference (no bound set); and any upstream comparison.
 - The Intent ran on released weights at Q6_K and Q4_K on the 4090 + 3060 ([JOB I1](#job-i1-the-intent-on-released-weights-2026-12-04)) and Qwen3-ASR with the forced aligner ran on one clip ([JOB A1](#job-a1-qwen3-asr-and-the-forced-aligner-on-the-released-weights-2026-12-04)); neither has an upstream or BF16 comparison, and no released-weight conversation (Intent, recogniser and Realization together) has run.
