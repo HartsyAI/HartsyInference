@@ -7,7 +7,7 @@ Nothing here has run. These jobs are for the GPU test session only, and the user
 - The only exception is the build: a worktree inside the box's existing checkout (`$REPO`), as the earlier Duo jobs did.
 - Nothing goes on `/` outside that worktree, and nothing is deleted.
 
-**Code.** Build PR #1645 (branch `feat/duo-asr-fit`) at head `e3d69f25ce34eb4b7c5c8fcf64123784ec232e2b`, or at a later head only if the manager names one. Record
+**Code.** Build PR #1645 (branch `feat/duo-asr-fit`) at head `3e0e356b592f4332a7504486af7ac9d419f8d166`, or at a later head only if the manager names one. Record
 `git rev-parse HEAD` in every report.
 
 **What changed since the 2026-12-05 refusal.**
@@ -48,8 +48,14 @@ Placements, with the recogniser R = 4.09 GB (3,896 MiB) and the aligner A = 1.53
 
 S2 therefore runs `--speech-device 0,cpu --intent-split 36,28`. The margins are under half a GB on each card, and the 3060 figures are
 estimates, so a refusal at open is possible. That is a result: the plan line gives the real figures. S2 allows one retry, described there.
-The CPU aligner's speed has not been measured anywhere. The CPU widens every BF16 weight to F32 at each Linear, so it may be slow. S1b's
-third run times it first, and S2's recognition times come from `chunks.tsv`.
+The CPU aligner's speed has not been measured anywhere. A model placed on the CPU is now held in F32 (about 5 GB of host memory for the
+aligner), so its Linears no longer widen BF16 weights at every call. The arithmetic still runs on the CPU, though, so it is not expected to
+keep the 0.708 s clock; this setup suits a scripted run. S1b's third run times it first, and S2's recognition times come from `chunks.tsv`.
+While the aligner runs, the 4090's slot is released.
+
+**Working memory is not in the plan's margin.** The 0.47 GB left on the 4090 does not include what the recogniser needs while it decodes:
+activations, the BF16 input casts, and a cuBLAS workspace the pool keeps. S2 therefore samples both cards every 2 s and records the 4090's
+use after the first spoken turn.
 
 ## Rules (every job)
 
@@ -121,7 +127,7 @@ Use the gate as `if $W/gate.sh | tee -a $W/logs/gate.log | grep -q '^GPU free$';
 ## S0 Build, preflight, script and option checks (no GPU; budget 45 min)
 
 ```
-cd $REPO && git fetch origin feat/duo-asr-fit && git worktree add $WT e3d69f25ce34eb4b7c5c8fcf64123784ec232e2b && cd $WT && git rev-parse HEAD | tee $W/logs/s0-sha.log
+cd $REPO && git fetch origin feat/duo-asr-fit && git worktree add $WT 3e0e356b592f4332a7504486af7ac9d419f8d166 && cd $WT && git rev-parse HEAD | tee $W/logs/s0-sha.log
 timeout 1500 dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -c Release -f net10.0 > $W/logs/s0-build-cli.log 2>&1; echo "cli exit $?" >> $W/logs/s0-build-cli.log; tail -4 $W/logs/s0-build-cli.log
 timeout 1500 dotnet build tests/HartsyInference.Engine.Tests/HartsyInference.Engine.Tests.csproj -c Release > $W/logs/s0-build-tests.log 2>&1; echo "tests exit $?" >> $W/logs/s0-build-tests.log; tail -4 $W/logs/s0-build-tests.log
 ls -la $SPEECH $SPEECH/recognizer $SPEECH/forced-aligner $REL $Q4 > $W/logs/s0-ls.log 2>&1; cat $W/logs/s0-ls.log
@@ -170,7 +176,7 @@ This is the real-weight check of the tower precision.
 
 **Bounds (set before the run):**
 - the text and the words of the BF16-tower run equal those of the F32-tower run;
-- every word's start and end lies within 0.080 s (one timestamp class) of the F32 run's;
+- every word's start and end lies within one timestamp class (80 ms, compared in whole milliseconds) of the F32 run's;
 - the same holds with the aligner on the CPU.
 
 The test prints what each placement put on the device, and the decode times.
@@ -227,14 +233,16 @@ Realization load lines.
 ```
 if $W/gate.sh | tee -a $W/logs/gate.log | grep -q '^GPU free$'; then \
  df -h / && ($W/sampler.sh $W/logs/s2-mem.log & echo $! > $W/logs/sampler.pid) && \
+ (nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -lms 2000 > $W/logs/s2-gpu2s.log & echo $! > $W/logs/smi.pid) && \
  systemd-run --user --scope -p MemoryMax=52G -p MemorySwapMax=0 /usr/bin/time -v timeout 3300 \
   dotnet $WT/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll duo $W/script -m duo-v1-2-causal --model-path $REL -b cuda \
    --width 320 --height 384 --steps 2 --window-frames 51 --seed 1 --intent-quant q4_k --intent-quant-cache $Q4 \
    --intent-devices cuda:1 --intent-split 36,28 --max-intent-tokens 4096 --max-chunks 12 \
    --speech-engine qwen3-asr --speech-model $SPEECH --speech-device 0,cpu -o $W/out/s2-qwen3asr \
    --set paths.allowDownloads=false --set paths.modelsRoot=/mnt/model-storage/Models --set vram.noAutopromote=true \
-  > $W/logs/s2.log 2>&1; echo "exit $?" >> $W/logs/s2.log; kill $(cat $W/logs/sampler.pid); \
- grep -E "Recogniser|Memory plan|Layer split|uploaded per use|Heard|does not fit|open " $W/logs/s2.log; tail -6 $W/logs/s2.log; cat $W/out/s2-qwen3asr/chunks.tsv; \
+  > $W/logs/s2.log 2>&1; echo "exit $?" >> $W/logs/s2.log; kill $(cat $W/logs/sampler.pid) $(cat $W/logs/smi.pid); \
+ grep -E "Recogniser|Memory plan|Layer split|uploaded per use|Heard|does not fit|open |[Mm]emory|VRAM|OutOfVram|out of memory" $W/logs/s2.log | head -60; \
+ tail -6 $W/logs/s2.log; cat $W/out/s2-qwen3asr/chunks.tsv; \
 else tail -3 $W/logs/gate.log; echo "GPU busy: not launched"; fi
 ```
 
@@ -256,8 +264,24 @@ splits.
 - the run ends without hanging. The conversation releases the recogniser inside its device slots; a stall after the summary line is a
   deadlock, so report how long it hung and the last log lines.
 
-A memory-plan refusal at open is a result, handled as above. An out-of-memory error during the run is a defect. A line saying a layer is
-`uploaded per use` means the split did not fit the 3060's preload: report it, together with the decode times.
+A memory-plan refusal at open is a result, handled as above. A line saying a layer is `uploaded per use` means the split did not fit the
+3060's preload: report it, together with the decode times.
+
+**The 4090 after the first spoken turn.** From `s2-gpu2s.log`, report the 4090's `memory.used`:
+- at open, the last sample before chunk 0;
+- the peak while chunks 0 to 6 are heard;
+- the peak over the whole run.
+
+Report them beside the plan line's available figure and the log's device-memory lines. The difference is the recogniser's working memory,
+which the plan does not count.
+
+**An out-of-memory error mid-run** (`OutOfVram`, `out of memory`, `CUDA_ERROR_OUT_OF_MEMORY`) is a defect of this plan: the margin did not
+cover the recogniser's working memory. Report all of these, and do not retry with another split; the manager decides:
+- the chunk it happened in, from the last `chunk N` line;
+- the stage it happened in (recognition, Intent, denoise or decode, from the stack trace);
+- the last 40 log lines;
+- the 4090's samples from `s2-gpu2s.log` for the 30 s before it;
+- whether the process exited or hung.
 
 ## Report (S1b and S2)
 
