@@ -51,7 +51,7 @@ public sealed class GgufLanguageModel : IDisposable
         => new(null, owner, config, transformer, tokenizer, template);
 
     /// <summary>Architectures that are NOT <see cref="GenericTransformer"/> decoders — dense/MoE-transformer config inference (head_count etc.) is meaningless and throws for these (e.g. mamba2's <c>attention.head_count</c> is 0, so head_dim = hidden/heads divides by zero); route them through <see cref="Ssm.SsmLanguageModel"/> instead.</summary>
-    internal static readonly HashSet<string> SsmArchitectures = ["mamba", "mamba2", "rwkv6", "rwkv", "rwkv7", "qwen35", "qwen35moe", "sensenova_loop"];
+    internal static readonly HashSet<string> SsmArchitectures = ["mamba", "mamba2", "rwkv6", "rwkv", "rwkv7", "qwen35", "qwen35moe", "sensenova_loop", "qwen4exp"];
 
     internal static ILlmTokenizer BuildTokenizer(GgufMetadata meta)
     {
@@ -124,6 +124,8 @@ public sealed class GgufLanguageModel : IDisposable
         // after a full stop into two newline tokens (ids 198, 198) where the reference has one (271).
         "qwen2" or "kolibri1" => PreTokenizerFamily.Qwen2,
         "qwen35" => PreTokenizerFamily.Qwen35,
+        // qwen4exp GGUFs write pre = qwen4; the Qwen4 HF tokenizer splits with the Qwen3.5 pattern (Qwen4ChatEncoder.PreTokenPattern).
+        "qwen4" => PreTokenizerFamily.Qwen35,
         "tekken" or "pixtral" => PreTokenizerFamily.Tekken,
         _ => PreTokenizerFamily.Default,
     };
