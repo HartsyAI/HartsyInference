@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -33,6 +34,9 @@ public sealed class Qwen4SsmModel : ISsmModel
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(backend);
+        // Refuse a device backend before the weights are read: the host expansion is the expensive step, and FromWeights would only refuse after it.
+        if (backend is not CpuBackend)
+            throw new NotSupportedException($"The qwen4exp trunk runs on the CPU backend only; {backend.GetType().Name} has no Qwen4 path yet.");
         GgufMetadata metadata;
         Qwen4Config cfg;
         using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
