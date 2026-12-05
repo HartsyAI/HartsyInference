@@ -43,7 +43,7 @@ internal static class Qwen4GgufConfig
             IndexerHeads = (int)Required(m, "attention.indexer.head_count"),
             IndexerKvHeads = 1,
             IndexerHeadDim = (int)Required(m, "attention.indexer.key_length"),
-            IndexerCompressRatio = compress.Length > 0 ? compress[0] : 4,
+            IndexerCompressRatio = CompressRatio(compress, linear),
             // qwen4exp is sigmoid-gated; the GGUF carries no flag for the output gate, so the reader fixes it here.
             OutputGateSilu = false,
             PleLayers = m.GetIntArray($"{Arch}.ple.layers") ?? [],
@@ -55,6 +55,19 @@ internal static class Qwen4GgufConfig
             NgramVocabSizeBase = 0,
             EosTokenId = (int)Required(m, "ple.eos_token_id"),
         };
+    }
+
+    /// <summary>The indexer's pooling group size. The GGUF stores one ratio per layer (0 on the linear-attention layers, the group size on the
+    /// full-attention ones); the trunk reads one value, so every full-attention layer must agree. No array means the config default, 4.</summary>
+    internal static int CompressRatio(int[] compress, bool[] linear)
+    {
+        if (compress.Length == 0) return 4;
+        int[] full = [.. compress.Where((_, i) => i < linear.Length && !linear[i])];
+        if (full.Length == 0) return 4;
+        if (full[0] < 1) throw new InvalidDataException($"The qwen4exp GGUF's full-attention compress ratio is {full[0]}; it must be at least 1.");
+        if (full.Any(r => r != full[0]))
+            throw new InvalidDataException("The qwen4exp GGUF's full-attention compress ratios differ between layers; the trunk reads one indexer_compress_ratio.");
+        return full[0];
     }
 
     private static double Required(GgufMetadata m, string key)
