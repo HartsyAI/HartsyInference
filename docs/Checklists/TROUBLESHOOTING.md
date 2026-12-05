@@ -1234,7 +1234,8 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   copy of the same model. Near 0.2 is a layout bug (a permuted scale read, a wrong sign table); 0.95–0.99 is
   the quantization's own loss. A model that loads and generates fluent garbage in one quant only is this.
 - **A load-time quant cache that converts from spinning disks at a few MB/s is likely faulting its source page by page** (cause read from
-  the code, not yet confirmed by a run on Linux). `ShardedSafeTensorSet` advises every mapped shard `MADV_RANDOM`
+  the code; the new reader's conversions on the box ran about 24 to 30 times faster, but the two causes were not separated, see the
+  [Duo page](../Research/DUO_V1_WEIGHTS.md#quant-cache-converter-read-order-pr-1634-2026-12-04)). `ShardedSafeTensorSet` advises every mapped shard `MADV_RANDOM`
   (`ShardSetOptions.AdviseRandom`, Linux only), which turns off readahead, so a CPU conversion that touches a whole tensor through the mapping
   reads it one page per fault. On the GPU box's RAID0 of two disks the Qwen3-VL-32B Q6_K conversion read 4.8 MB/s against 288 MB/s for
   `dd bs=16M`; NVMe serves the same faults fast, so PCs never showed it. `HfQuantWeightCache` now registers and converts weights in shard
