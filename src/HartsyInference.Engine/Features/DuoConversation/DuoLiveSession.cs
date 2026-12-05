@@ -153,7 +153,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Records how long the client write of one output took.</summary>
+    /// <summary>Records how long sending one output took (the host's encode and client write).</summary>
     public void RecordSend(TimeSpan elapsed) => _stages["send"].Record(elapsed.Ticks * 100);
 
     /// <summary>The outputs in order, each released in its slot of the output clock. Completes when the conversation ends (its context is full,

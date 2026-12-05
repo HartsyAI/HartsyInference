@@ -113,7 +113,7 @@ public sealed record DuoLiveRealTime(bool Capable, string Basis, int WindowChunk
 /// <param name="Late">Outputs that were ready after a client with the lead needed them.</param>
 /// <param name="Rebases">Stalls after which the output clock restarted.</param>
 /// <param name="Queued">Finished chunks waiting to be paced out now.</param>
-/// <param name="Stages">Latency per stage: recognition, intent, denoise, decode, pull (the whole pull), endToEnd, send (the client write),
+/// <param name="Stages">Latency per stage: recognition, intent, denoise, decode, pull (the whole pull), endToEnd, send (the encode and the client write),
 /// lateness (ready time past the slot a client with the lead needed).</param>
 /// <param name="MicSamples">Microphone samples received.</param>
 /// <param name="MicSamplesIgnored">Microphone samples dropped because the conversation has no recogniser.</param>

@@ -324,7 +324,7 @@ two choices mean the decisions are not parity with upstream.
     pull, endToEnd, send and lateness.
   - `realTime.capable` is false until a window of 8 chunks has been measured. It turns true only when the window's p90 end-to-end holds
     708 ms and no output in it was late.
-  - No hardware the project has measured holds it: the merged-route denoise on the 4090 was 4.6 to 6.9 s per step.
+  - No hardware the project has measured holds it: JOB B1e measured a denoise step on the 4090 at 4.6 to 6.9 s (merge-at-load route, 320x384 to 640x1024, 2 steps per block).
 - **Lifetime.** A client that closes or drops cancels the pull in flight between denoise steps. On every way out the worker stops, the
   conversation is disposed (inside the device slots) and the cap slot is released.
 - **Soak client.** `tools/DuoLiveClient` streams a WAV, looped with gaps, as a real-time microphone. It records each chunk's arrival, pacing, clock

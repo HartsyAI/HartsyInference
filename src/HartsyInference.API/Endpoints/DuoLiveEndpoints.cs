@@ -276,11 +276,12 @@ internal static class DuoLiveEndpoints
         long chunks = 0;
         await foreach (DuoLiveChunk item in live.ReadPacedAsync(ct))
         {
+            // The send stage counts the frame encode and the client write.
+            long started = Stopwatch.GetTimestamp();
             (object header, byte[] payload) = Encode(item, wire);
             await sending.WaitAsync(ct);
             try
             {
-                long started = Stopwatch.GetTimestamp();
                 await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(header, json), WebSocketMessageType.Text, true, ct);
                 await socket.SendAsync(payload, WebSocketMessageType.Binary, true, ct);
                 live.RecordSend(Stopwatch.GetElapsedTime(started));

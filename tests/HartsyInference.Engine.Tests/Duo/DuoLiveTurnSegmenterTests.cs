@@ -39,6 +39,34 @@ public sealed class DuoLiveTurnSegmenterTests
         Assert.InRange(turn.Pcm.Length, 0.5 * Rate, 0.6 * Rate);
     }
 
+    /// <summary>The saved speech clip looped as the box soak streams it (6 s of silence after each, 60 s, 1.2 s of quiet ends a turn): the energy
+    /// VAD finds one turn per repetition, each about the clip's speech, and its 0.9 s pause does not split it.</summary>
+    [Fact]
+    public void Vad_FindsEachRepetitionOfTheSavedClipAsOneTurn()
+    {
+        float[] clip = DuoUserSpeechFixture.Clip();
+        int period = clip.Length + (6 * Rate);
+        float[] stream = new float[60 * Rate];
+        for (int at = 0; at < stream.Length; at += period)
+        {
+            clip.AsSpan(0, Math.Min(clip.Length, stream.Length - at)).CopyTo(stream.AsSpan(at));
+        }
+        DuoLiveTurnSegmenter segmenter = new(DuoLiveTurnMode.Vad, silenceMs: 1200);
+        List<DuoLiveSpeech> turns = [];
+        for (int at = 0; at < stream.Length; at += 320)
+        {
+            turns.AddRange(segmenter.Push(stream.AsSpan(at, Math.Min(320, stream.Length - at))));
+        }
+        if (segmenter.EndTurn() is { } open)
+        {
+            turns.Add(open);
+        }
+
+        Assert.Equal(6, turns.Count);
+        Assert.All(turns, t => Assert.InRange(t.Pcm.Length / (double)Rate, 3.0, 4.6));
+        Assert.All(turns.Select((t, i) => t.StartSample - (i * (long)period)), offset => Assert.InRange(offset, -0.2 * Rate, 1.0 * Rate));
+    }
+
     [Fact]
     public void Client_TakesEverythingBetweenMarks()
     {
