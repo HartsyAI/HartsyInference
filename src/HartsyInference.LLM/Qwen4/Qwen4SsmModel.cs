@@ -87,8 +87,8 @@ public sealed class Qwen4SsmModel : ISsmModel
         _ids.AddRange(ids);
         int rows = _ids.Count;
         float[] hidden = _model.Hidden(_ids.ToArray());
-        float[] logits = _model.Project(hidden, rows);
-        return logits.AsSpan((rows - 1) * VocabSize, VocabSize).ToArray();
+        int width = _model.Config.HiddenSize;
+        return _model.Project(hidden.AsSpan((rows - 1) * width, width).ToArray(), 1);
     }
 
     /// <inheritdoc />
