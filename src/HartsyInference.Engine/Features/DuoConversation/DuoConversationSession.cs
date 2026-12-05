@@ -119,12 +119,7 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
             DuoConversationMemoryPlan plan;
             using (acquireDevices?.Invoke(CancellationToken.None))
             {
-                DuoDeviceNeed need = realization.MemoryNeed(rows);
-                if (intentDevices?.FirstOrDefault(d => d.Kind == need.Kind) is { } shared)
-                {
-                    need = need with { IntentBytes = shared.IntentBytes };
-                }
-                plan = new DuoConversationMemoryPlan(need, intentDevices ?? []);
+                plan = DuoConversationMemoryPlan.Measure(realization, rows, intentDevices ?? []);
                 Logs.Info($"[DuoConversation] Memory plan: {plan.Describe()}.");
                 plan.RequireFits();
                 realization.Prefill(intent.SharedRows, rows);

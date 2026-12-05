@@ -138,9 +138,21 @@ internal sealed class DuoTrackingDevice
 
     public DuoTrackingDevice(CpuBackend inner)
     {
+        Backend = Attach(inner);
+    }
+
+    /// <summary>Another backend over <paramref name="inner"/> that books its placed weights on this same device, as a second model sharing one
+    /// card would; disposing it disposes only <paramref name="inner"/>. <paramref name="onLinear"/>, when given, is called before each Linear (every
+    /// forward through a decoder runs some), which then runs on <paramref name="inner"/>.</summary>
+    public IBackend Attach(CpuBackend inner, Action? onLinear = null)
+    {
         IBackend books = DispatchProxy.Create<IBackend, Proxy>();
-        ((Proxy)(object)books).Device = this;
-        Backend = ForwardingBackend.Create(inner, intercept: books, intercepted: Proxy.Members);
+        Proxy proxy = (Proxy)(object)books;
+        proxy.Device = this;
+        proxy.Inner = inner;
+        proxy.OnLinear = onLinear;
+        return ForwardingBackend.Create(inner, intercept: books,
+            intercepted: onLinear is null ? Proxy.Members : new HashSet<string>(Proxy.Members, StringComparer.Ordinal) { "Linear" });
     }
 
     public IBackend Backend { get; }
@@ -196,6 +208,10 @@ internal sealed class DuoTrackingDevice
 
         internal object? Device { get; set; }
 
+        internal IBackend? Inner { get; set; }
+
+        internal Action? OnLinear { get; set; }
+
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
             DuoTrackingDevice device = (DuoTrackingDevice)Device!;
@@ -214,6 +230,9 @@ internal sealed class DuoTrackingDevice
                 case "TrimMemoryPool":
                     device.PoolBytes = 0;
                     return null;
+                case "Linear":
+                    OnLinear!();
+                    return targetMethod.Invoke(Inner, args);
                 default:
                     throw new NotSupportedException($"{targetMethod.Name} is forwarded to the CPU backend.");
             }
