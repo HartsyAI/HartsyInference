@@ -430,7 +430,7 @@ public sealed class DuoLiveSpeechRouteTests : IAsyncLifetime
 
     /// <summary>Opens tiny-release conversations through the harness: a scripted recogniser, a memory-tracking device, and the pipeline kept
     /// outside the session as the engine's cache keeps it.</summary>
-    private sealed class HarnessDuoService(DuoConversationHarness harness) : IDuoConversationService
+    internal sealed class HarnessDuoService(DuoConversationHarness harness) : IDuoConversationService
     {
         public DuoTrackingDevice Device { get; } = new(harness.Cpu);
 
@@ -454,6 +454,99 @@ public sealed class DuoLiveSpeechRouteTests : IAsyncLifetime
             "get_BackendSelector" or "get_BackendDescription" => "fake",
             _ => throw new NotSupportedException($"The fake engine does not serve {method?.Name}."),
         };
+    }
+}
+
+/// <summary>The live route's input caps and open timeout with the server options set low: dropped turns as <c>warning</c> events, the
+/// <c>input_flood</c> end with a policy-violation close, and a client that never sends the open message.</summary>
+[Collection("ModelsRootKnob")]
+public sealed class DuoLiveCapsRouteTests : IAsyncLifetime
+{
+    private readonly DuoConversationHarness _harness = new();
+    private DuoLiveSpeechRouteTests.HarnessDuoService _service = null!;
+    private WebApplication? _app;
+    private Uri _address = null!;
+
+    public async Task InitializeAsync()
+    {
+        _service = new DuoLiveSpeechRouteTests.HarnessDuoService(_harness);
+        KnobStore.Set(EngineKnobs.ModelsRoot, _harness.Release.Root);
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddHartsyInference(options =>
+        {
+            options.DuoLiveMaxPendingTurns = 1;
+            options.DuoLiveDroppedTurnLimit = 3;
+            options.DuoLiveOpenTimeoutSeconds = 1;
+        });
+        IInferenceEngine engine = DispatchProxy.Create<IInferenceEngine, DuoLiveSpeechRouteTests.DuoFakeEngine>();
+        ((DuoLiveSpeechRouteTests.DuoFakeEngine)(object)engine).Service = _service;
+        builder.Services.AddSingleton(engine);
+        _app = builder.Build();
+        _app.MapHartsyInferenceEndpoints();
+        await _app.StartAsync();
+        _address = new Uri(_app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First());
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_app is not null)
+        {
+            await _app.DisposeAsync();
+        }
+        KnobStore.Clear(EngineKnobs.ModelsRoot);
+        _service.Kept?.Dispose();
+        _harness.Dispose();
+    }
+
+    /// <summary>Typed turns flooded at a conversation that holds one waiting: each drop is a <c>warning</c>, three in a row end it with
+    /// <c>input_flood</c>, and the socket closes as a policy violation after the final statistics.</summary>
+    [Fact]
+    public async Task AFloodOfTurns_IsWarnedThenClosed()
+    {
+        using ClientWebSocket socket = await DuoLiveClient.ConnectAsync(_address);
+        await DuoLiveClient.SendAsync(socket, new
+        {
+            session = new { model = "duo-v1-causal", modelPath = "release", portrait = Convert.ToBase64String(PngEncoder.Encode(new byte[48 * 80 * 3], 48, 80)),
+                description = "A tiny test assistant." },
+        });
+        Assert.Equal("ready", (await DuoLiveClient.ReceiveJsonAsync(socket)).GetProperty("type").GetString());
+        for (int i = 0; i < 12; i++)
+        {
+            await DuoLiveClient.SendAsync(socket, new { type = "text", text = $"turn number {i}" });
+        }
+        List<JsonElement> events = [];
+        while (true)
+        {
+            (WebSocketMessageType type, byte[] data) = await DuoLiveClient.ReceiveAsync(socket);
+            if (type == WebSocketMessageType.Close)
+            {
+                break;
+            }
+            if (type == WebSocketMessageType.Text)
+            {
+                events.Add(DuoLiveClient.Json(data));
+            }
+        }
+        string[] kinds = [.. events.Select(e => e.GetProperty("type").GetString()!)];
+        Assert.Contains(events, e => e.GetProperty("type").GetString() == "warning"
+            && e.GetProperty("message").GetString()!.Contains("dropped", StringComparison.Ordinal));
+        Assert.Contains(events, e => e.GetProperty("type").GetString() == "ended" && e.GetProperty("reason").GetString() == "input_flood");
+        Assert.Equal("stats", kinds[^1]);
+        Assert.Equal(WebSocketCloseStatus.PolicyViolation, socket.CloseStatus);
+    }
+
+    /// <summary>A client that upgrades and sends nothing gets the HTTP error shape after the open timeout, and the socket closes.</summary>
+    [Fact]
+    public async Task NoOpenMessage_IsRefusedAfterTheTimeout()
+    {
+        using ClientWebSocket socket = await DuoLiveClient.ConnectAsync(_address);
+        JsonElement error = await DuoLiveClient.ReceiveJsonAsync(socket);
+        Assert.Equal(("error", 400), (error.GetProperty("type").GetString(), error.GetProperty("status").GetInt32()));
+        Assert.Contains("No open message", error.GetRawText(), StringComparison.Ordinal);
+        (WebSocketMessageType type, byte[] _) = await DuoLiveClient.ReceiveAsync(socket);
+        Assert.Equal(WebSocketMessageType.Close, type);
+        Assert.Equal(WebSocketCloseStatus.PolicyViolation, socket.CloseStatus);
     }
 }
 

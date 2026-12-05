@@ -57,7 +57,11 @@ public sealed class HartsyInferenceServerOptions
     /// <summary>On <c>/v1/native/duo/ws</c>, how far ahead of real time a client's microphone may run before its audio is dropped.</summary>
     public double DuoLiveMicMarginSeconds { get; set; } = Engine.Features.DuoConversation.DuoLiveOptions.DefaultMicMarginSeconds;
 
-    /// <summary>On <c>/v1/native/duo/ws</c>, dropped turns after which the server ends the conversation (<c>input_flood</c>) and closes.</summary>
+    /// <summary>On <c>/v1/native/duo/ws</c>, seconds a client has after the upgrade to send the open message.</summary>
+    public double DuoLiveOpenTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>On <c>/v1/native/duo/ws</c>, dropped turns in a row (none accepted between them) after which the server ends the conversation
+    /// (<c>input_flood</c>) and closes.</summary>
     public int DuoLiveDroppedTurnLimit { get; set; } = Engine.Features.DuoConversation.DuoLiveOptions.DefaultDroppedTurnLimit;
 
     /// <summary>How long a live vision session may go with no frame, prompt or connected stream before the server closes it and frees its

@@ -64,7 +64,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
         FullMode = BoundedChannelFullMode.DropOldest,
         SingleReader = true,
     });
-    private long _chunks, _sent, _turnsPushed, _rejected, _micSamples, _micIgnored, _cameraIgnored, _dropped, _micDropped, _micAccepted;
+    private long _chunks, _sent, _turnsPushed, _rejected, _micSamples, _micIgnored, _cameraIgnored, _dropped, _droppedInRow, _micDropped, _micAccepted;
     private long _busyNs, _idleNs, _micStartNs = -1, _lastMicNoticeNs = -1;
     private int _pendingTurns;
     private long _pendingSamples;
@@ -127,8 +127,11 @@ public sealed class DuoLiveSession : IAsyncDisposable
         {
             _micStartNs = now;
         }
-        double allowedSeconds = ((now - _micStartNs) / 1e9) + _options.MicMarginSeconds;
-        long allowed = Math.Max(0, (long)(allowedSeconds * MicRate) - _micAccepted);
+        double elapsed = (now - _micStartNs) / 1e9;
+        // A client that was silent for a while gets no credit for it: the account never lags real time by more than the margin, so at most
+        // twice the margin can arrive at once.
+        _micAccepted = Math.Max(_micAccepted, (long)((elapsed - _options.MicMarginSeconds) * MicRate));
+        long allowed = Math.Max(0, (long)((elapsed + _options.MicMarginSeconds) * MicRate) - _micAccepted);
         if (pcm16k.Length > allowed)
         {
             Interlocked.Add(ref _micDropped, pcm16k.Length - allowed);
@@ -288,26 +291,34 @@ public sealed class DuoLiveSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Queues a closed turn for the worker unless <see cref="DuoLiveOptions.MaxPendingTurns"/> turns or
-    /// <see cref="DuoLiveOptions.MaxPendingSeconds"/> of speech already wait; a dropped turn is a notice, and
-    /// <see cref="DuoLiveOptions.DroppedTurnLimit"/> drops end the session (<c>input_flood</c>).</summary>
+    /// <summary>Queues a closed turn for the worker unless <see cref="DuoLiveOptions.MaxPendingTurns"/> turns already wait, or other turns wait and
+    /// with this one would pass <see cref="DuoLiveOptions.MaxPendingSeconds"/> of speech (a turn alone is bounded by the 600 s cut, not by this).
+    /// A dropped turn is a notice; <see cref="DuoLiveOptions.DroppedTurnLimit"/> drops in a row (no turn accepted between them) end the session
+    /// (<c>input_flood</c>).</summary>
     private void Queue(PendingTurn turn)
     {
         long samples = turn.Speech?.Length ?? 0;
         int waiting = Volatile.Read(ref _pendingTurns);
         double seconds = (Volatile.Read(ref _pendingSamples) + samples) / (double)MicRate;
-        if (waiting >= _options.MaxPendingTurns || seconds > _options.MaxPendingSeconds)
+        if (waiting >= _options.MaxPendingTurns || (waiting > 0 && seconds > _options.MaxPendingSeconds))
         {
-            long dropped = Interlocked.Increment(ref _dropped);
+            Interlocked.Increment(ref _dropped);
+            long inRow = Interlocked.Increment(ref _droppedInRow);
+            if (Volatile.Read(ref _endReason) == "input_flood")
+            {
+                // Already ending: counted, not reported again.
+                return;
+            }
             Notice($"A {(turn.Text is null ? "spoken" : "typed")} turn was dropped: {waiting} turn(s) are already waiting for the conversation "
                 + $"(at most {_options.MaxPendingTurns} turns and {_options.MaxPendingSeconds:F0} s of speech).");
-            if (dropped >= _options.DroppedTurnLimit && Interlocked.CompareExchange(ref _endReason, "input_flood", null) is null)
+            if (inRow >= _options.DroppedTurnLimit && Interlocked.CompareExchange(ref _endReason, "input_flood", null) is null)
             {
-                Notice($"{dropped} turns were dropped; the conversation ends.");
+                Notice($"{inRow} turns in a row were dropped; the conversation ends.");
                 RequestEnd();
             }
             return;
         }
+        Interlocked.Exchange(ref _droppedInRow, 0);
         Interlocked.Increment(ref _pendingTurns);
         Interlocked.Add(ref _pendingSamples, samples);
         _turns.Enqueue(turn);

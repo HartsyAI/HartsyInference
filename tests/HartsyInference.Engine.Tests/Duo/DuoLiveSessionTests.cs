@@ -249,9 +249,77 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         Assert.Equal("input_flood", stats.EndReason);
         Assert.True(stats.DroppedTurns >= 10, $"{stats.DroppedTurns} dropped");
         Assert.True(outputs[^1].IsEnd);
-        // Fair: never two pushes without a pull between them.
+        // Fair: never two pushes without a pull between them, and never a push while the conversation still holds a turn it has not begun
+        // (each turn here runs 1,000 chunks, so only the first two reach it: one begun, one queued).
         Assert.True(fake.NextCalls >= fake.Pushed.Count - 1, $"{fake.Pushed.Count} pushes, {fake.NextCalls} pulls");
+        Assert.Equal(0, fake.PushesWhileQueued);
+        Assert.Equal(2, fake.Pushed.Count);
         Assert.Contains("dropped", await NextNotice(live), StringComparison.Ordinal);
+    }
+
+    /// <summary>Drops end the session only when they come in a row: an accepted turn between them resets the count, so a conversation that
+    /// backs up now and then is not ended over an hour of occasional drops.</summary>
+    [Fact]
+    public async Task OccasionalDrops_DoNotEndTheSession()
+    {
+        FakeConversation fake = new(chunksPerTurn: 2);
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MaxPendingTurns = 1, DroppedTurnLimit = 3 });
+        await using IAsyncEnumerator<DuoLiveChunk> reader = live.ReadPacedAsync().GetAsyncEnumerator();
+        for (int round = 0; round < 4; round++)
+        {
+            // One or two dropped behind the one waiting (never three in a row), then the conversation drains and the next round's first turn
+            // is accepted, which resets the count.
+            live.PushText("one");
+            live.PushText("two");
+            live.PushText("three");
+            while (live.Stats().PendingTurns > 0 || fake.QueuedTurns > 0 || live.Stats().Chunks < fake.Pushed.Count * 2L)
+            {
+                Assert.True(await reader.MoveNextAsync());
+            }
+        }
+        DuoLiveStats stats = live.Stats();
+        Assert.True(stats.DroppedTurns >= 4, $"{stats.DroppedTurns} dropped");
+        Assert.Null(stats.EndReason);
+    }
+
+    /// <summary>A spoken turn longer than the pending-seconds cap is taken when nothing else waits (the 600 s cut bounds a turn alone; at the
+    /// defaults this is the 130 s turn against the 120 s cap, scaled down here to 3 s against 2 s); a second one behind it is dropped.</summary>
+    [Fact]
+    public async Task ALongTurnAlone_IsNotDroppedByTheSecondsCap()
+    {
+        FakeConversation fake = new(chunksPerTurn: 1_000_000);
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions
+        {
+            ChunkMilliseconds = Tick, Turns = DuoLiveTurnMode.Client, MaxPendingSeconds = 2, MicMarginSeconds = 5,
+        });
+        // A reader keeps the output moving; fill the conversation first so the next turns wait in the session's own queue.
+        Task<List<DuoLiveChunk>> reading = Read(live, int.MaxValue);
+        live.PushText("first");
+        await WaitFor(() => fake.Pushed.Count == 1 && fake.QueuedTurns == 0);
+        live.PushText("second");
+        await WaitFor(() => fake.QueuedTurns == 1);
+        live.PushUserAudio(Silence(3.0));
+        Assert.True(live.EndTurn());
+        Assert.Equal((1, 0L), (live.Stats().PendingTurns, live.Stats().DroppedTurns));
+        live.PushUserAudio(Silence(3.0));
+        Assert.True(live.EndTurn());
+        Assert.Equal((1, 1L), (live.Stats().PendingTurns, live.Stats().DroppedTurns));
+        await live.DisposeAsync();
+        await reading;
+    }
+
+    /// <summary>A client silent for a while gets no microphone credit for the silence: at most twice the margin goes through at once.</summary>
+    [Fact]
+    public async Task MicrophoneCredit_DoesNotBuildUpWhileSilent()
+    {
+        FakeConversation fake = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MicMarginSeconds = 0.5 });
+        live.PushUserAudio(Silence(0.1));
+        await Task.Delay(2_000);
+        live.PushUserAudio(Silence(3.0));
+        DuoLiveStats stats = live.Stats();
+        long accepted = stats.MicSamples - stats.MicSamplesDropped;
+        Assert.InRange(accepted, (long)(1.0 * 16_000), (long)(1.3 * 16_000));
     }
 
     /// <summary>A microphone far ahead of real time: audio past the margin is dropped and counted, with a notice.</summary>
@@ -317,6 +385,7 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
     {
         private readonly object _gate = new();
         private long _remaining;
+        private int _queued;
         private int _next, _nextCalls;
 
         public List<DuoUserTurn> Pushed { get; } = [];
@@ -339,7 +408,20 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
         public bool CanHearSpeech => hears;
 
-        public int QueuedTurns => 0;
+        /// <summary>Turns pushed and not begun: a turn begins when the one before it has run all its chunks, as in the real conversation.</summary>
+        public int QueuedTurns
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _queued;
+                }
+            }
+        }
+
+        /// <summary>Pushes made while a turn was still queued (the driver should wait for it to begin).</summary>
+        public int PushesWhileQueued { get; private set; }
 
         /// <summary>Push throws an <see cref="ArgumentException"/>, as the conversation does for a turn it cannot take.</summary>
         public bool RefuseTurns { get; init; }
@@ -353,7 +435,11 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
             lock (_gate)
             {
                 Pushed.Add(turn);
-                _remaining = Math.Min(int.MaxValue, _remaining + chunksPerTurn);
+                if (_queued > 0)
+                {
+                    PushesWhileQueued++;
+                }
+                _queued++;
             }
         }
 
@@ -363,6 +449,11 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
             cancel.ThrowIfCancellationRequested();
             lock (_gate)
             {
+                if (_remaining <= 0 && _queued > 0)
+                {
+                    _queued--;
+                    _remaining = chunksPerTurn;
+                }
                 if (_remaining <= 0)
                 {
                     EndReason ??= EndAfterTurn;

@@ -290,7 +290,7 @@ two choices mean the decisions are not parity with upstream.
   - It counts against the same `MaxDuoSessions` cap (a live conversation holds a slot for the socket's life, so an HTTP open gets a 429, and
     the other way round).
   - It opens through the long-running queue.
-  - The open message must arrive within 30 s of the upgrade and is held to the server's request body limit, as the HTTP open's body is.
+  - The open message must arrive within `DuoLiveOpenTimeoutSeconds` (30 s) of the upgrade and is held to the server's request body limit, as the HTTP open's body is.
   - A refusal is sent as `{"type":"error","status":N,"error":{...}}` with the HTTP body, then a policy-violation close.
   - Live options: `leadChunks` (0-8, default 1), `maxAheadChunks` (1-16, default 2), `turns` (`vad` or `client`), `vadSilenceMs` (200-5,000,
     default 600), `format` (`pcm16` or `f32`), `imageFormat` (`png` or `rgb`), `inputSampleRate` (16,000 only).
@@ -308,11 +308,14 @@ two choices mean the decisions are not parity with upstream.
   turn's chunks of listening run first, and the reply follows them. So the reply starts at least the utterance's length plus `vadSilenceMs`
   after the user started speaking, plus the time those chunks take to generate.
 - **Input caps (server options).**
-  - `DuoLiveMaxPendingTurns` (4) closed turns and `DuoLiveMaxPendingSeconds` (120 s) of speech may wait for the conversation. A turn past either
-    is dropped with a `warning` event. This is also the cap on typed turns: at most 4 wait, each at most 4,000 characters.
-  - After `DuoLiveDroppedTurnLimit` (16) drops the conversation ends (`ended: input_flood`) and the socket closes as a policy violation.
-  - The microphone may run at most `DuoLiveMicMarginSeconds` (3 s) ahead of real time, counted from its first sample; audio past that is dropped
-    with a `warning`.
+  - `DuoLiveMaxPendingTurns` (4) closed turns may wait for the conversation, and `DuoLiveMaxPendingSeconds` (120 s) of speech while more than one
+    waits; a turn alone is bounded only by the 600 s cut. A turn past either is dropped with a `warning` event. This is also the cap on typed
+    turns: at most 4 wait, each at most 4,000 characters.
+  - After `DuoLiveDroppedTurnLimit` (16) drops in a row (an accepted turn resets the count) the conversation ends (`ended: input_flood`) and the
+    socket closes as a policy violation. Drops after that are counted but not reported again.
+  - The microphone may run at most `DuoLiveMicMarginSeconds` (3 s) ahead of real time; audio past that is dropped with a `warning`. Silence earns
+    no credit: the account never lags real time by more than the margin, so at most twice the margin goes through at once.
+  - `DuoLiveOpenTimeoutSeconds` (30 s) bounds the wait for the open message. The caps are checked at startup.
   - A turn waits until the conversation has begun the one before it, and each push is followed by a pull, so turns neither pile up inside the
     conversation nor starve its chunks.
   - A spoken turn is cut so that, padding included, it is never longer than 600 s; speech that goes on opens the next turn.

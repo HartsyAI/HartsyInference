@@ -37,14 +37,15 @@ public sealed record DuoLiveOptions
     /// <summary>Closed turns (spoken or typed) that may wait for the conversation; a turn past this is dropped with a notice. 1 to 64.</summary>
     public int MaxPendingTurns { get; init; } = DefaultMaxPendingTurns;
 
-    /// <summary>Seconds of spoken audio that may wait for the conversation; a turn past this is dropped with a notice. 1 to 3,600.</summary>
+    /// <summary>Seconds of spoken audio that may wait for the conversation; a turn that would pass it while others wait is dropped with a notice
+    /// (a turn alone is bounded by the 600 s cut). 1 to 3,600.</summary>
     public double MaxPendingSeconds { get; init; } = DefaultMaxPendingSeconds;
 
     /// <summary>How far ahead of real time the microphone may run (counted from its first sample); audio past it is dropped with a notice.
     /// 0.5 to 60.</summary>
     public double MicMarginSeconds { get; init; } = DefaultMicMarginSeconds;
 
-    /// <summary>Dropped turns after which the session ends with <c>input_flood</c>. 1 to 1,000.</summary>
+    /// <summary>Dropped turns in a row (no turn accepted between them) after which the session ends with <c>input_flood</c>. 1 to 1,000.</summary>
     public int DroppedTurnLimit { get; init; } = DefaultDroppedTurnLimit;
 
     /// <summary>Length of a chunk on the output clock; tests shorten it. Every other caller keeps the 0.708 s of the model.</summary>
