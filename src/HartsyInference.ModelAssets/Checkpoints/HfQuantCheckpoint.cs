@@ -55,12 +55,19 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     }));
 
     /// <summary>Opens <paramref name="directory"/>'s <c>model.safetensors.index.json</c> shards, or its single <c>model.safetensors</c>.</summary>
-    public static HfQuantCheckpoint Open(string directory, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
+    public static HfQuantCheckpoint Open(string directory, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock) =>
+        Open(directory, new ShardSetOptions(), gptqGroupSize, fp8BlockSize);
+
+    /// <summary>As <see cref="Open(string, int, int)"/>, opening the shards with <paramref name="setOptions"/> (a sparse-expert reader sets
+    /// <see cref="ShardSetOptions.AdviseRandom"/>).</summary>
+    public static HfQuantCheckpoint Open(string directory, ShardSetOptions setOptions, int gptqGroupSize = 128,
+        int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
+        ArgumentNullException.ThrowIfNull(setOptions);
         ShardedSafeTensorSet set = File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
-            ? ShardedSafeTensorSet.OpenIndex(directory)
-            : ShardedSafeTensorSet.OpenFiles([Path.Combine(directory, "model.safetensors")]);
+            ? ShardedSafeTensorSet.OpenIndex(directory, setOptions)
+            : ShardedSafeTensorSet.OpenFiles([Path.Combine(directory, "model.safetensors")], setOptions);
         try
         {
             return new HfQuantCheckpoint(set, gptqGroupSize, fp8BlockSize);
@@ -73,10 +80,16 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     }
 
     /// <summary>Opens the given safetensors files as one checkpoint.</summary>
-    public static HfQuantCheckpoint OpenFiles(IReadOnlyList<string> files, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
+    public static HfQuantCheckpoint OpenFiles(IReadOnlyList<string> files, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock) =>
+        OpenFiles(files, new ShardSetOptions(), gptqGroupSize, fp8BlockSize);
+
+    /// <summary>As <see cref="OpenFiles(IReadOnlyList{string}, int, int)"/>, opening the shards with <paramref name="setOptions"/>.</summary>
+    public static HfQuantCheckpoint OpenFiles(IReadOnlyList<string> files, ShardSetOptions setOptions, int gptqGroupSize = 128,
+        int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
     {
         ArgumentNullException.ThrowIfNull(files);
-        ShardedSafeTensorSet set = ShardedSafeTensorSet.OpenFiles(files);
+        ArgumentNullException.ThrowIfNull(setOptions);
+        ShardedSafeTensorSet set = ShardedSafeTensorSet.OpenFiles(files, setOptions);
         try
         {
             return new HfQuantCheckpoint(set, gptqGroupSize, fp8BlockSize);
@@ -85,6 +98,97 @@ public sealed partial class HfQuantCheckpoint : IDisposable
         {
             set.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>The shard set behind the checkpoint, for tests that observe its reads.</summary>
+    internal ShardedSafeTensorSet Set => _set;
+
+    /// <summary>Where the first of <paramref name="name"/>'s stored bytes sit (the weight or a companion beside it): its shard's index and
+    /// the file offset. Weights taken in this order read each shard once, front to back.</summary>
+    public (int Shard, long Offset) SourcePosition(string name)
+    {
+        (string key, long offset, _) = SourceParts(Get(name))[0];
+        TensorLocation location = _set.Inventory[key];
+        return (location.Shard.Index, location.FileOffset + offset);
+    }
+
+    /// <summary>Reads every stored tensor <paramref name="name"/> is made of (the weight or its expert's rows of a fused stack, and its
+    /// scale and zero-point companions) into owned memory, in ascending file order with large positional reads
+    /// (<see cref="ShardedSafeTensorSet.ReadCopy"/>), for <see cref="Produce(StagedWeight, DType, GgufQuantError?)"/>. Converting from
+    /// the copy touches no mapping, so it neither faults page by page nor depends on what the page cache keeps.</summary>
+    public StagedWeight ReadSource(string name)
+    {
+        HfQuantWeight w = Get(name);
+        Dictionary<string, Tensor> parts = new(StringComparer.Ordinal);
+        try
+        {
+            foreach ((string key, long offset, TensorShape shape) in SourceParts(w)) parts[key] = _set.ReadCopy(key, offset, shape);
+            return new StagedWeight(name, parts, _set);
+        }
+        catch
+        {
+            foreach (Tensor part in parts.Values) part.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The stored tensors a weight is read from, in ascending (shard, offset) order: a key, the byte offset into it, and the shape
+    /// read (a fused stack yields only the expert's rows).</summary>
+    private List<(string Key, long Offset, TensorShape Shape)> SourceParts(HfQuantWeight w)
+    {
+        List<(string Key, long Offset, TensorShape Shape)> parts;
+        if (w.Storage == HfWeightStorage.Plain && w.StackedSource is { } stacked)
+        {
+            TensorLocation location = _set.Inventory[stacked];
+            long rowBytes = location.ByteLength / (location.Shape[0] * location.Shape[1]);
+            parts = [(stacked, (w.StackedExpert * location.Shape[1] + w.StackedRowOffset) * rowBytes, w.Shape)];
+        }
+        else
+        {
+            string module = w.SourceKey;
+            string?[] keys = w.Storage switch
+            {
+                HfWeightStorage.Fp8Block => [module, module + "_scale_inv"],
+                HfWeightStorage.Fp8Channel => [module, module + ScaleSuffix],
+                HfWeightStorage.GptqInt4 => [module + ".qweight", module + ".scales", module + ".qzeros", module + ".g_idx"],
+                HfWeightStorage.BlockRecipe => [module, w.Binding!.ScaleKey, w.Binding.GlobalScaleKey],
+                HfWeightStorage.Nf4 => [.. Nf4Keys(module)],
+                _ => [module],
+            };
+            parts = [.. keys.OfType<string>().Where(_set.Inventory.ContainsKey).Distinct().Select(k => (k, 0L, _set.Inventory[k].Shape))];
+        }
+        return [.. parts.OrderBy(p => _set.Inventory[p.Key].Shard.Index).ThenBy(p => _set.Inventory[p.Key].FileOffset + p.Offset)];
+    }
+
+    /// <summary>A weight's stored tensors read into owned memory by <see cref="ReadSource"/>. <see cref="Produce(StagedWeight, DType,
+    /// GgufQuantError?)"/> converts from it and disposes it; dispose it yourself if it is not produced.</summary>
+    public sealed class StagedWeight : IDisposable
+    {
+        private readonly Dictionary<string, Tensor> _parts;
+        private readonly ShardedSafeTensorSet _set;
+
+        internal StagedWeight(string name, Dictionary<string, Tensor> parts, ShardedSafeTensorSet set)
+        {
+            Name = name;
+            _parts = parts;
+            _set = set;
+        }
+
+        /// <summary>The weight the copy is of.</summary>
+        public string Name { get; }
+
+        /// <summary>A fresh view of a staged part; a key that was not staged is borrowed from the mapping.</summary>
+        internal Tensor View(string key) => _parts.TryGetValue(key, out Tensor? part) ? part.Reshape(part.Shape) : _set.GetTensor(key);
+
+        /// <summary>Hands a staged part to the caller, who then owns it.</summary>
+        internal Tensor Take(string key) => _parts.Remove(key, out Tensor? part) ? part : throw new KeyNotFoundException($"'{key}' was not staged.");
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            foreach (Tensor part in _parts.Values) part.Dispose();
+            _parts.Clear();
         }
     }
 
@@ -110,6 +214,13 @@ public sealed partial class HfQuantCheckpoint : IDisposable
         {
             throw new InvalidOperationException($"'{name}' is stored as {w.Storage}; it has no float view to borrow.");
         }
+        return BorrowFrom(w, null);
+    }
+
+    /// <summary>A plain weight as a fresh view of <paramref name="staged"/> (which holds an expert's rows only) or of the mapping.</summary>
+    private Tensor BorrowFrom(HfQuantWeight w, StagedWeight? staged)
+    {
+        if (staged is not null) return staged.View(w.StackedSource ?? w.SourceKey);
         if (w.StackedSource is null) return _set.GetTensor(w.SourceKey);
         Tensor stacked = _set.GetTensor(w.StackedSource);
         long rowsPerExpert = stacked.Shape[1];
@@ -117,21 +228,25 @@ public sealed partial class HfQuantCheckpoint : IDisposable
             .SliceRows(w.StackedExpert * rowsPerExpert + w.StackedRowOffset, w.Shape[0]);
     }
 
+    private Func<string, Tensor> Parts(StagedWeight? staged) => staged is null ? _set.GetTensor : staged.View;
+
     /// <summary>The weight as F32 <c>[out, in]</c>, a new tensor the caller owns.</summary>
-    public Tensor DequantizeF32(string name)
+    public Tensor DequantizeF32(string name) => DequantizeF32(Get(name), null);
+
+    private Tensor DequantizeF32(HfQuantWeight w, StagedWeight? staged)
     {
-        HfQuantWeight w = Get(name);
+        Func<string, Tensor> get = Parts(staged);
         switch (w.Storage)
         {
             case HfWeightStorage.Fp8Block:
             {
-                using Tensor q = _set.GetTensor(w.SourceKey);
-                using Tensor scale = _set.GetTensor(w.SourceKey + "_scale_inv");
+                using Tensor q = get(w.SourceKey);
+                using Tensor scale = get(w.SourceKey + "_scale_inv");
                 return Fp8BlockF32Codec.Dequantize(q, scale, Fp8BlockSize, Fp8BlockSize);
             }
             case HfWeightStorage.GptqInt4:
             {
-                (Tensor qweight, Tensor scales, Tensor? qzeros, Tensor? gIdx) = GptqParts(w);
+                (Tensor qweight, Tensor scales, Tensor? qzeros, Tensor? gIdx) = GptqParts(w, get);
                 using (qweight) using (scales) using (qzeros) using (gIdx)
                 {
                     return GptqInt4Codec.Dequantize(qweight, scales, qzeros, gIdx, GptqGroupSize);
@@ -140,38 +255,38 @@ public sealed partial class HfQuantCheckpoint : IDisposable
             case HfWeightStorage.Fp8Channel:
             {
                 // A row scale is a block grid of [rows, 1] over blocks one row high and the full row wide; a tensor scale is one block.
-                using Tensor q = _set.GetTensor(w.SourceKey);
-                using Tensor scale = _set.GetTensor(w.SourceKey + ScaleSuffix);
+                using Tensor q = get(w.SourceKey);
+                using Tensor scale = get(w.SourceKey + ScaleSuffix);
                 long rows = q.Shape[0], cols = q.Shape[1];
                 bool perTensor = scale.Shape.ElementCount == 1;
                 using Tensor grid = scale.Reshape(perTensor ? new TensorShape(1, 1) : new TensorShape(rows, 1));
                 return Fp8BlockF32Codec.Dequantize(q, grid, perTensor ? checked((int)rows) : 1, checked((int)cols));
             }
             case HfWeightStorage.BlockRecipe:
-                return DecodeRecipe(w);
+                return DecodeRecipe(w, get);
             case HfWeightStorage.Nf4:
             {
-                Tensor decoded = DecodeNf4(w);
+                Tensor decoded = DecodeNf4(w, get);
                 if (decoded.DType == DType.F32) return decoded;
                 using (decoded) return decoded.CastTo(DType.F32);
             }
             default:
             {
-                using Tensor view = Borrow(name);
+                using Tensor view = BorrowFrom(w, staged);
                 return view.CastTo(DType.F32);
             }
         }
     }
 
-    private Tensor DecodeRecipe(HfQuantWeight w)
+    private Tensor DecodeRecipe(HfQuantWeight w, Func<string, Tensor> get)
     {
         List<Tensor> held = [];
         try
         {
-            using Tensor stored = _set.GetTensor(w.SourceKey);
+            using Tensor stored = get(w.SourceKey);
             QuantWeightInfo info = w.Binding!.ToWeightInfo(key =>
             {
-                Tensor part = key.EndsWith(GlobalScaleSuffix, StringComparison.Ordinal) ? Reciprocal(_set.GetTensor(key)) : _set.GetTensor(key);
+                Tensor part = key.EndsWith(GlobalScaleSuffix, StringComparison.Ordinal) ? Reciprocal(get(key)) : get(key);
                 held.Add(part);
                 return part;
             });
@@ -199,12 +314,12 @@ public sealed partial class HfQuantCheckpoint : IDisposable
         }
     }
 
-    private Tensor DecodeNf4(HfQuantWeight w)
+    private Tensor DecodeNf4(HfQuantWeight w, Func<string, Tensor> get)
     {
         Dictionary<string, Tensor> parts = new(StringComparer.Ordinal);
         try
         {
-            foreach (string key in Nf4Keys(w.SourceKey)) parts[key] = _set.GetTensor(key);
+            foreach (string key in Nf4Keys(w.SourceKey)) parts[key] = get(key);
             return Nf4CompanionFold.DecodeWeight(parts, w.SourceKey);
         }
         finally
@@ -220,23 +335,32 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     /// <summary>The weight in <paramref name="target"/> dtype, a tensor the caller owns: a fresh view for a plain weight already in it,
     /// a bit-exact repack for a GPTQ weight to Q4_0, else a cast or quantization of the dequantized values. When
     /// <paramref name="error"/> is given, a quantization folds its round-trip error in.</summary>
-    public Tensor Produce(string name, DType target, GgufQuantError? error = null)
+    public Tensor Produce(string name, DType target, GgufQuantError? error = null) => Produce(Get(name), target, error, null);
+
+    /// <summary>As <see cref="Produce(string, DType, GgufQuantError?)"/>, from the owned copy <see cref="ReadSource"/> made, which this
+    /// disposes; a plain weight already in <paramref name="target"/> is the copy itself.</summary>
+    public Tensor Produce(StagedWeight staged, DType target, GgufQuantError? error = null)
     {
-        HfQuantWeight w = Get(name);
+        ArgumentNullException.ThrowIfNull(staged);
+        using (staged) return Produce(Get(staged.Name), target, error, staged);
+    }
+
+    private Tensor Produce(HfQuantWeight w, DType target, GgufQuantError? error, StagedWeight? staged)
+    {
         long rowLength = w.Shape.Rank == 0 ? 1 : w.Shape[w.Shape.Rank - 1];
         if (target.IsQuantized && rowLength % target.BlockElementCount != 0)
         {
             // The quantizer blocks the flattened tensor, so a ragged row would silently share blocks with the next one.
             throw new ArgumentException(
-                $"'{name}' has rows of {rowLength} values, not whole {target.Name} blocks of {target.BlockElementCount}.", nameof(target));
+                $"'{w.Name}' has rows of {rowLength} values, not whole {target.Name} blocks of {target.BlockElementCount}.", nameof(target));
         }
         if (w.Storage == HfWeightStorage.Plain && w.StoredDType == target)
         {
-            return Borrow(name);
+            return staged is null ? BorrowFrom(w, null) : staged.Take(w.StackedSource ?? w.SourceKey);
         }
         if (w.Storage == HfWeightStorage.GptqInt4 && target == DType.Q4_0)
         {
-            (Tensor qweight, Tensor scales, Tensor? qzeros, Tensor? gIdx) = GptqParts(w);
+            (Tensor qweight, Tensor scales, Tensor? qzeros, Tensor? gIdx) = GptqParts(w, Parts(staged));
             using (qweight) using (scales) using (qzeros) using (gIdx)
             {
                 return GptqInt4Codec.ToQ4_0(qweight, scales, qzeros, gIdx, GptqGroupSize);
@@ -244,10 +368,10 @@ public sealed partial class HfQuantCheckpoint : IDisposable
         }
         if (w.Storage == HfWeightStorage.Plain && !target.IsQuantized)
         {
-            using Tensor view = Borrow(name);
+            using Tensor view = BorrowFrom(w, staged);
             return view.CastTo(target);
         }
-        Tensor f32 = DequantizeF32(name);
+        Tensor f32 = DequantizeF32(w, staged);
         if (target == DType.F32) return f32;
         try
         {
@@ -263,12 +387,12 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     private HfQuantWeight Get(string name) =>
         _weights.TryGetValue(name, out HfQuantWeight? w) ? w : throw new KeyNotFoundException($"The checkpoint has no weight '{name}'.");
 
-    private (Tensor QWeight, Tensor Scales, Tensor? QZeros, Tensor? GIdx) GptqParts(HfQuantWeight w)
+    private (Tensor QWeight, Tensor Scales, Tensor? QZeros, Tensor? GIdx) GptqParts(HfQuantWeight w, Func<string, Tensor> get)
     {
         string module = w.SourceKey;
-        Tensor? qzeros = _set.Inventory.ContainsKey($"{module}.qzeros") ? _set.GetTensor($"{module}.qzeros") : null;
-        Tensor? gIdx = _set.Inventory.ContainsKey($"{module}.g_idx") ? _set.GetTensor($"{module}.g_idx") : null;
-        return (_set.GetTensor($"{module}.qweight"), _set.GetTensor($"{module}.scales"), qzeros, gIdx);
+        Tensor? qzeros = _set.Inventory.ContainsKey($"{module}.qzeros") ? get($"{module}.qzeros") : null;
+        Tensor? gIdx = _set.Inventory.ContainsKey($"{module}.g_idx") ? get($"{module}.g_idx") : null;
+        return (get($"{module}.qweight"), get($"{module}.scales"), qzeros, gIdx);
     }
 
     private HashSet<string> IndexNf4()

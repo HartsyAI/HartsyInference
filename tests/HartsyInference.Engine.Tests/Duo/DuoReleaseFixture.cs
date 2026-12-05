@@ -19,12 +19,13 @@ internal sealed class DuoReleaseFixture : IDisposable
     public const int SharedRows = 3, BodyRows = 2;
     private const int VideoIn = 96, AudioIn = 32, RefRows = 4, VideoRows = 20, AudioRows = 58;
 
-    public DuoReleaseFixture(bool distilled = false)
+    /// <param name="textDim">The DiT's text width; a conversation test sets it to the tiny Intent's hidden size.</param>
+    public DuoReleaseFixture(bool distilled = false, int textDim = TextDim)
     {
         Root = Path.Combine(Path.GetTempPath(), $"duo-recipe-{Guid.NewGuid():N}");
         Release = Path.Combine(Root, "release");
         RunFolder = Path.Combine(Root, "run");
-        WriteBackbone(Backbone);
+        WriteBackbone(Backbone, textDim);
         WriteLora(Dcp, distilled ? "models.generator." : "models.student.");
         Touch(Path.Combine(Release, "codec", "video_vae", "model.safetensors"));
         Touch(Path.Combine(Release, "codec", "audio_vae", "diffusion_pytorch_model.safetensors"));
@@ -67,7 +68,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         backend => new DuoVideoStreamDecoder(backend, Video),
         backend => new DuoAudioStreamDecoder(backend, Audio, AudioIn, DuoCodecSpec.AudioHop, DuoCodecSpec.Get("duo_5_17").AudioLatents,
             lookaheadSteps: 0, contextSteps: 0),
-        static () => []);
+        static () => [], static () => []);
 
     /// <summary><see cref="Codecs()"/> with a video VAE encoder for portraits.</summary>
     public static DuoCodecs Codecs(MiniMaxH3VideoVaeEncoder encoder) => Codecs() with { ReferenceEncoder = encoder };
@@ -171,7 +172,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         }
     }
 
-    private static Tensor Video(Tensor window)
+    internal static Tensor Video(Tensor window)
     {
         int frames = DuoVideoDecodePlan.RawFramesFor((int)window.Shape[2]);
         int height = (int)window.Shape[3] * 16, width = (int)window.Shape[4] * 16;
@@ -185,7 +186,7 @@ internal sealed class DuoReleaseFixture : IDisposable
         return output;
     }
 
-    private static Tensor Audio(Tensor window)
+    internal static Tensor Audio(Tensor window)
     {
         int samples = (int)window.Shape[3] * DuoCodecSpec.AudioHop;
         float mean = Mean(window);
@@ -217,14 +218,14 @@ internal sealed class DuoReleaseFixture : IDisposable
         File.WriteAllBytes(path, []);
     }
 
-    private static void WriteBackbone(string folder)
+    private static void WriteBackbone(string folder, int textDim)
     {
         Directory.CreateDirectory(folder);
         List<SafeTensorsStreamWriter.Entry> shared =
         [
             F32("video_patch_proj.weight", [Hidden, VideoIn], Values(10, Hidden * VideoIn)),
             F32("audio_patch_proj.weight", [Hidden, AudioIn], Values(11, Hidden * AudioIn)),
-            F32("condition_proj.weight", [Hidden, TextDim], Values(12, Hidden * TextDim)),
+            F32("condition_proj.weight", [Hidden, textDim], Values(12, Hidden * textDim)),
             F32("time_embedder.proj_in.weight", [8, 256], Values(13, 8 * 256, 0.2f)),
             F32("time_embedder.proj_out.weight", [6, 8], Values(14, 6 * 8)),
             F32("rope.inv_freq", [16], Ones(16)),

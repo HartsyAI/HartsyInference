@@ -119,6 +119,20 @@ public sealed class DuoVideoRouteTests : IAsyncLifetime
         Assert.DoesNotContain(Path.GetFileName(_release.Root), text, StringComparison.Ordinal);
     }
 
+    /// <summary>The conversation marker skips the recipe's run-folder checks before the weights load, so a video request cannot set it.</summary>
+    [Fact]
+    public async Task TheConversationMarkerIsA400OnTheVideoRoutes()
+    {
+        object body = new
+        {
+            model = Family, modelPath = _release.Release, save = false,
+            request = new { prompt = "", frames = DuoReleaseFixture.Frames, extra = new Dictionary<string, object> { [DuoRecipePipeline.ConversationKey] = "1" } },
+        };
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/video/stream", body);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains(DuoRecipePipeline.ConversationKey, await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ThePlanRouteAcceptsAFullPathUnderTheModelsRoot()
     {

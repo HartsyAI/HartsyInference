@@ -1233,6 +1233,51 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   `GgufRealFileCorrelationTests` dequantizes every tensor of a lower-bit file and correlates it with the Q8_0
   copy of the same model. Near 0.2 is a layout bug (a permuted scale read, a wrong sign table); 0.95–0.99 is
   the quantization's own loss. A model that loads and generates fluent garbage in one quant only is this.
+- **A load-time quant cache that converts from spinning disks at a few MB/s is likely faulting its source page by page** (cause read from
+  the code; the new reader's conversions on the box ran about 24 to 30 times faster, but the two causes were not separated, see the
+  [Duo page](../Research/DUO_V1_WEIGHTS.md#quant-cache-converter-read-order-pr-1634-2026-12-04)). `ShardedSafeTensorSet` advised every mapped shard `MADV_RANDOM` (opt-in since, next entry)
+  (`ShardSetOptions.AdviseRandom`, Linux only), which turns off readahead, so a CPU conversion that touches a whole tensor through the mapping
+  reads it one page per fault. On the GPU box's RAID0 of two disks the Qwen3-VL-32B Q6_K conversion read 4.8 MB/s against 288 MB/s for
+  `dd bs=16M`; NVMe serves the same faults fast, so PCs never showed it. `HfQuantWeightCache` now registers and converts weights in shard
+  file order: one reader copies each weight and its scale companions into owned memory with 16 MiB positional reads
+  (`HfQuantCheckpoint.ReadSource`, `ShardedSafeTensorSet.ReadCopy`), at most `ProduceAhead` weights ahead of the write, and the cache is
+  written front to back in that order. Other code that touches a whole mapped tensor on the CPU needs the same treatment. `MappedUploadStaging` reads a registered mapped tensor by `pread` before its upload; whether every device upload
+  goes through it was not checked.
+- **CPU code that walks a whole mapped safetensors tensor at a few MB/s on spinning disks is likely faulting it page by page** (the cause is
+  read from the code; one Linux run has isolated the advice, for LongCat's INT8 widening: see the measurement below the table). A shard mapped with `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux
+  only), which turns off readahead. The GPU box's RAID0 of two disks served the old Qwen3-VL-32B Q6_K cache conversion (name order, four
+  conversions at once, all through the mapping) at 4.8 MB/s against 288 MB/s for `dd bs=16M`. NVMe serves the same faults fast, so PCs never
+  show it. `AdviseRandom` is now opt-in, for checkpoints too large to page in whose mapped tensors are touched sparsely. Code that converts a
+  whole weight reads it into owned memory with 16 MiB positional reads instead of touching the mapping, each weight front to back:
+  `HfQuantCheckpoint.ReadSource` (`ShardedSafeTensorSet.ReadCopy`) for the quant cache and the MiniMax-M3 loader, which also take the weights in file order, and
+  `ShardedSafeTensorSet.ReadOwnedCopy` for every `QuantizedWeightPolicy` widening of a weight borrowed from a mapped safetensors file (a
+  shard set or `SafeTensorsLoader`; LongCat's INT8 release on a CPU shard among them), which takes them in dictionary order. Per caller:
+
+  | Caller | What touches the mapping | `AdviseRandom` |
+  |---|---|---|
+  | `HfQuantCheckpoint.cs:69`, `:92`: Qwen3-VL `Qwen3VlTextDecoder.cs:154`, MOSS-VL `MossVlTextDecoder.cs:135`, Haru `HaruPipeline.cs:66`, Drama 3 `FishAudioDrama3Model.cs:84` | quant cache converts through `ReadSource`; weights kept as stored stay views (Drama 3's expert offload reads a whole expert per miss); uses of the other views not traced | off |
+  | `MossVlVisionTower.cs:87`, `CheckpointRepacker/Program.cs:919` | every tower weight borrowed or decoded; whole-file NF4 conversion | off |
+  | `MiniMaxM3HfLoader.cs:41` | every text weight produced; converted ones through `ReadSource` in file order, stored-as-is ones stay views | off |
+  | `LongCatCheckpoint.cs:89` | every tensor mapped; F32 to BF16 hold, FP8 FFN conversion, INT8 widening (`QuantizedWeightPolicy.cs:121`) | off |
+  | `LongCatWeightFit.cs:37`, `KimiVisionInput.cs:81`, `ErgoLayerBytes.cs:21` | headers only | off |
+  | `DeepSeekV41Checkpoint.cs:81` | routed experts mapped and touched sparsely, 475 GiB (the reason the advice was added) | on |
+  | `KimiK31CheckpointWeights.cs:21` | packed routed experts stay views; dense weights widened once at load | on |
+  | `BlockFp8CheckpointWeights.cs:31` (ERNIE-5.5, Sage S2.1 Flash, Maxwell) | FP8 weights stay views; Maxwell streams experts per forward; ERNIE and Sage not traced | on |
+  | `ErgoHfLoader.cs:70`, `:109` | MXFP4 experts stay views of a 1.1T mapping; shared projections transposed once at load | on |
+  | `Hy4FlashCheckpoint.cs:40`, `:41` | only the embedding and Engram tables are mapped, read by row; the rest is pread | on |
+
+  **Measured once (JOB R, 2026-12-04, the GPU box: i7-6900K, RAID0 of two spinning disks; engine main `e77f456dc`).** `LongCatInt8WideningLoadTimeTests`, LongCat's INT8 CPU widening of `base_model_int8` (15.88 GB: 633 MiB of other weights and 15,113 MiB of INT8), page cache cold before each run, `MemoryMax 52G`. One run per arm is recorded, no repeat:
+
+  | Arm | Time | Rate | Max RSS | `md0` read rate |
+  |---|---|---|---|---|
+  | A1, mapped with `MADV_RANDOM` (the old behaviour) | 416.3 s | 38.1 MB/s | 15.8 GB | median 38 MB/s (peak 47) |
+  | A2, the policy path of PR #1637 (owned 16 MiB reads) | 79.6 s, includes Open | 199.0 MB/s | 33.4 GB | median 204 MB/s |
+  | A3, mapped, readahead (no advice) | 85.2 s | 185.9 MB/s | 16.0 GB | not given |
+
+  A2 passes the rule fixed before the run (at least 100 MB/s). A1 and A3 read the same bytes through the mapping and differ in the advice alone: 4.9 times, so the advice by itself costs the time. The two fast arms reach 186 to 199 MB/s, below the 290 MB/s raw sequential rate; a cause such as the smaller reads of the widening was **not tested**. A2's max RSS is about twice the mapped arms' (cause not examined). **Not measured:** the other loader folders on the box (`maxwell-v1-flash`, `deepseek-v4.1-flash`). The Diffusion test project is VSTest, so run it as `dotnet test <csproj> -o <dir> --filter LongCatInt8WideningLoadTimeTests`.
+
+  Load-time walks that still go through an advised mapping, and fault page by page on Linux: Kimi widening its dense weights to F32, Ergo transposing its shared projections, and `DeepSeekV41HostModelLoader.cs:152-160` (`Reader.Matrix` and `Reader.Vector` dequantize whole dense projections to F32). They need `ReadCopy` before they run from spinning disks. Whether every device
+  upload of a borrowed weight reads by `pread` (`MappedUploadStaging`) was not checked.
 
 ---
 
@@ -1492,6 +1537,11 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   the pipeline decode ran 55 s instead of 16 s (chunks of one); past 2^31 elements it refused the clip. Decode in latent-frame chunks (`HunyuanVideo15Vae.Decode(backend, latent,
   chunkFrames)`, the reference's T-cache scheme: causal-conv tails, attention history, first-frame upsample flag) and size the chunk from an activation budget
   (256 MiB for MovieRoll). Measured on the 3060: whole 42.5 s at 7,990 MiB, chunks of two 16.6 s at 8,929 MiB, chunks of one 13.9 s at 7,123 MiB.
+- **An out-of-memory error right after a denoise step is not always the decode.** Match the refused size against the run's tensors first. Duo's 1.2 causal
+  release at 640x832 (one block, RTX 4090, `cd1651d31`) asked for 71.1 MiB after its second step: one 2600-row key slice of 56 heads by 128, so the history
+  commit, not the VAE decode. That commit held every transformer block's full keys and values and then sliced them all, beside about 10 GB of codec weights
+  placed before the denoise (derived from the code and the log; after the fix 640x832, 640x1024 and 640x1280 completed on the 4090, JOB B1e). Slice each block as it finishes, place codecs only around their decodes, and plan
+  both peaks before the load (`DuoMemoryPlan`).
 - **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
   noise from one `torch.Generator`; seeding each draw with `seed + i` reproduces only the first. Keep the stream (`TorchCompatibleNoise.Stream`) and replay the
   reference's draws in call order when comparing.

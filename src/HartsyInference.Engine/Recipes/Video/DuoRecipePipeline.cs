@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
@@ -19,7 +20,7 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// encodes a portrait with the video VAE's encoder, runs a fresh <see cref="DuoSession"/> with a sliding clean-block history,
 /// and returns the 24 fps frames with their 32 kHz stereo audio. The prompt and the seed are not used: the folder holds the condition and
 /// the noise. Takes ownership of the transformer and every disposable it is given.</summary>
-public sealed class DuoRecipePipeline : IVideoRecipePipeline
+public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
 {
     /// <summary><see cref="VideoRequest.Extra"/> key for the run folder (see <see cref="DuoRunFiles"/>). Required.</summary>
     public const string RunFolderKey = "DuoRunFolder";
@@ -40,7 +41,8 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
     private readonly bool _distilled;
     private readonly IReadOnlyList<IDisposable> _owned;
     private readonly ResidentWeights _dit;
-    private readonly ResidentWeights _codecWeights;
+    private readonly ResidentWeights _videoCodec;
+    private readonly ResidentWeights _audioCodec;
     private int _disposed;
 
     /// <param name="ditResidentBytes">What the resident DiT needs beside the history: its weights and the activation reserve.</param>
@@ -55,7 +57,8 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         _distilled = distilled;
         _owned = owned ?? throw new ArgumentNullException(nameof(owned));
         _dit = new ResidentWeights(_backend, _transformer.EnumerateWeights);
-        _codecWeights = new ResidentWeights(_backend, _codecs.Weights);
+        _videoCodec = new ResidentWeights(_backend, _codecs.VideoWeights);
+        _audioCodec = new ResidentWeights(_backend, _codecs.AudioWeights);
     }
 
     /// <summary>The DiT this pipeline runs, for tests that inspect what it holds.</summary>
@@ -70,7 +73,13 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancel.ThrowIfCancellationRequested();
         DuoRunInput input = DuoRunInput.Read(request, settings, _config, _distilled);
-        input.RequireHistoryFits(_config, _backend.GetDeviceMemoryUsage());
+        // A streamed DiT's weights promoted to resident copies would fill the card the history and the commit need, unplanned.
+        using IDisposable unpromoted = (KnobProfileScope.Current ?? KnobProfile.Create("duo")).With(EngineKnobs.NoAutopromote, true).Push();
+        // Pooled frees of an earlier run do not count as free until the pool is trimmed.
+        _backend.TrimMemoryPool();
+        (DuoMemoryPlan plan, bool placeCodecs) = input.RequireMemory(_config, _codecs, settings.Width, settings.Height, _backend);
+        Logs.Info($"[Duo] Memory plan at {settings.Width}x{settings.Height}: {plan.Describe(placeCodecs)}; device "
+            + $"{_backend.GetDeviceMemoryUsage().Describe()}.");
         int totalSteps = input.Sample.Blocks.Count * input.Run.Steps;
         Logs.Info($"[Duo] {input.Sample.Blocks.Count} blocks, {input.Run.Steps} steps each, {input.CacheRows} history rows; "
             + "the prompt and seed are unused (Intent rows and noise come from the run folder).");
@@ -81,9 +90,8 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
             DuoRun run = input.Portrait is { } portrait
                 ? input.Run with { ReferenceVideo = EncodeReference(portrait, settings, input.Sample.Reference.VideoRows) }
                 : input.Run;
-            TryPreload(_codecWeights, "codec");
             // A DiT kept from an earlier run already takes its share of the free memory, so the fit test would turn it down.
-            if (_dit.IsResident || DitFits(input.HistoryBytes(_config)))
+            if (_dit.IsResident || DitFits(plan.PeakBytes(placeCodecs)))
             {
                 TryPreload(_dit, "DiT");
             }
@@ -91,7 +99,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
                 _config.NumAttentionHeads * _config.AttentionHeadDim, input.CacheRows);
             using DuoVideoStreamDecoder video = _codecs.Video(_backend);
             using DuoAudioStreamDecoder audio = _codecs.Audio(_backend);
-            DuoSession session = new(_transformer, _backend, _config, input.Sample, DuoRopePolicy.New, cache, video, audio);
+            // A decoder whose placement ran out of memory is not placed again in this run: the next attempt fails the same way, after another full read.
+            HashSet<DuoCodecKind> unplaceable = [];
+            DuoSession session = new(_transformer, _backend, _config, input.Sample, DuoRopePolicy.New, cache, video, audio,
+                kind => DecodeScope(kind, placeCodecs, unplaceable));
             Action<int>? onStep = progress is null
                 ? null
                 : done => progress.Report(new StepPreview { Step = done, TotalSteps = totalSteps });
@@ -106,14 +117,18 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         }
         finally
         {
-            EndRun(_codecWeights, _codecs.Weights);
+            EndRun(_videoCodec, _codecs.VideoWeights, force: true);
+            EndRun(_audioCodec, _codecs.AudioWeights, force: true);
             EndRun(_dit, _transformer.EnumerateWeights);
         }
     }
 
     /// <summary>The reference rows of <paramref name="portrait"/>: fitted to the output size and encoded as upstream does (see
     /// <see cref="DuoReferenceImage"/>). The encoder's device copies are freed afterwards, since it runs once per generation.</summary>
-    private float[] EncodeReference(ImageData portrait, VideoEffectiveSettings settings, int rows)
+    private float[] EncodeReference(ImageData portrait, VideoEffectiveSettings settings, int rows) =>
+        EncodeReference(portrait, settings.Width, settings.Height, rows);
+
+    private float[] EncodeReference(ImageData portrait, int width, int height, int rows)
     {
         MiniMaxH3VideoVaeEncoder encoder = _codecs.ReferenceEncoder
             ?? throw new NotSupportedException("This release's video VAE file carries no encoder, so a portrait cannot be encoded; give the run "
@@ -121,13 +136,13 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         Stopwatch watch = Stopwatch.StartNew();
         try
         {
-            byte[] fitted = DuoReferenceImage.Fit(portrait.Rgb, portrait.Width, portrait.Height, settings.Width, settings.Height);
-            float[] encoded = DuoReferenceImage.EncodeRows(_backend, encoder, fitted, settings.Width, settings.Height, _config);
+            byte[] fitted = DuoReferenceImage.Fit(portrait.Rgb, portrait.Width, portrait.Height, width, height);
+            float[] encoded = DuoReferenceImage.EncodeRows(_backend, encoder, fitted, width, height, _config);
             if (encoded.Length != rows * _config.VideoPatchDim)
             {
                 throw new InvalidOperationException($"The reference encoded to {encoded.Length / _config.VideoPatchDim} rows; the layout has {rows}.");
             }
-            Logs.Info($"[Duo] Reference: {portrait.Width}x{portrait.Height} portrait fitted to {settings.Width}x{settings.Height} and encoded "
+            Logs.Info($"[Duo] Reference: {portrait.Width}x{portrait.Height} portrait fitted to {width}x{height} and encoded "
                 + $"to {rows} rows in {watch.ElapsedMilliseconds} ms.");
             return encoded;
         }
@@ -138,14 +153,64 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         }
     }
 
-    /// <summary>Releases a preloaded model as the VRAM profile says. One that was not preloaded can still have weights on the device, because
-    /// CUDA makes a weight resident the second time an op uploads it; those are freed here, or they would stay while the pipeline is
-    /// cached.</summary>
-    private void EndRun(ResidentWeights model, Func<IEnumerable<Tensor>> weights)
+    /// <summary>Opens one decoder call: a streamed DiT's weights and the pool are cleared, then that decoder's weights are placed when the plan says
+    /// they fit (<paramref name="place"/>) and no placement of it failed earlier in the run (<paramref name="unplaceable"/>), whatever the VRAM
+    /// profile says, so neither the denoise nor the other decoder holds them.</summary>
+    private IDisposable DecodeScope(DuoCodecKind kind, bool place, HashSet<DuoCodecKind> unplaceable)
+    {
+        _backend.Sync();
+        if (!_dit.IsResident)
+        {
+            _backend.FreeWeights(_transformer.EnumerateWeights());
+        }
+        _backend.TrimMemoryPool();
+        try
+        {
+            long start = Stopwatch.GetTimestamp();
+            if (place && !unplaceable.Contains(kind) && !TryPreload(Codec(kind), $"{kind} codec"))
+            {
+                unplaceable.Add(kind);
+                Logs.Warning($"[Duo] The {kind} decoder is not placed again in this run; its later calls upload their weights per operation.");
+            }
+            Logs.Info($"[Duo] Device memory at a {kind} decode (weights " + (Codec(kind).IsResident
+                ? $"placed in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms" : "uploaded per operation")
+                + $"): {_backend.GetDeviceMemoryUsage().Describe()}.");
+        }
+        catch
+        {
+            EndDecode(kind);
+            throw;
+        }
+        return new DecodeEnd(this, kind);
+    }
+
+    /// <summary>The end of a <see cref="DecodeScope"/>: the decoder's weights leave the device, by name when they were not placed, since CUDA makes
+    /// a weight resident the second time an op uploads it.</summary>
+    private void EndDecode(DuoCodecKind kind)
+    {
+        _backend.Sync();
+        ResidentWeights codec = Codec(kind);
+        if (codec.IsResident)
+        {
+            codec.Release(force: true);
+        }
+        else
+        {
+            _backend.FreeWeights(_codecs.WeightsOf(kind));
+        }
+        _backend.TrimMemoryPool();
+    }
+
+    private ResidentWeights Codec(DuoCodecKind kind) => kind == DuoCodecKind.Video ? _videoCodec : _audioCodec;
+
+    /// <summary>Releases a preloaded model as the VRAM profile says (<paramref name="force"/> frees it anyway). One that was not preloaded can still
+    /// have weights on the device, because CUDA makes a weight resident the second time an op uploads it; those are freed here, or they would stay
+    /// while the pipeline is cached.</summary>
+    private void EndRun(ResidentWeights model, Func<IEnumerable<Tensor>> weights, bool force = false)
     {
         if (model.IsResident)
         {
-            model.Release();
+            model.Release(force);
         }
         else
         {
@@ -202,26 +267,30 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
             DuoCodecSpec.Fps);
     }
 
-    /// <summary>Whether the DiT can stay resident beside this run's F32 history. A backend that reports no free figure is taken to fit.</summary>
-    private bool DitFits(long historyBytes)
+    /// <summary>Whether the DiT can stay resident beside this run's memory peak (<see cref="DuoMemoryPlan.PeakBytes"/>). A backend that reports
+    /// no free figure is taken to fit.</summary>
+    private bool DitFits(long peakBytes)
     {
         (long freeBytes, _) = _backend.GetVramInfo();
-        bool fits = freeBytes <= 0 || freeBytes >= _ditResidentBytes + historyBytes;
-        Logs.Info($"[Duo] DiT {_ditResidentBytes / 1e9:F2} GB with reserve + history {historyBytes / 1e9:F2} GB vs "
+        bool fits = freeBytes <= 0 || freeBytes >= _ditResidentBytes + peakBytes;
+        Logs.Info($"[Duo] DiT {_ditResidentBytes / 1e9:F2} GB with reserve + run peak {peakBytes / 1e9:F2} GB vs "
             + $"{freeBytes / 1e9:F2} GB free: " + (fits ? "resident" : "streaming"));
         return fits;
     }
 
-    private static void TryPreload(ResidentWeights weights, string label)
+    /// <summary>Preloads <paramref name="weights"/>; false when they did not fit.</summary>
+    private static bool TryPreload(ResidentWeights weights, string label)
     {
         try
         {
             weights.Preload();
+            return true;
         }
         catch (OutOfVramException ex)
         {
             // Residency is an optimization: without it each operation uploads its own weights.
             Logs.Warning($"[Duo] {label} preload did not fit ({ex.Message}); streaming per call.");
+            return false;
         }
     }
 
@@ -237,7 +306,8 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
         try
         {
             _dit.Release(force: true);
-            _codecWeights.Release(force: true);
+            _videoCodec.Release(force: true);
+            _audioCodec.Release(force: true);
         }
         finally
         {
@@ -248,5 +318,10 @@ public sealed class DuoRecipePipeline : IVideoRecipePipeline
                 _owned[i].Dispose();
             }
         }
+    }
+
+    private sealed class DecodeEnd(DuoRecipePipeline owner, DuoCodecKind kind) : IDisposable
+    {
+        public void Dispose() => owner.EndDecode(kind);
     }
 }

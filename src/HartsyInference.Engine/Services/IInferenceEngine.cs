@@ -98,6 +98,9 @@ public interface IInferenceEngine : IDisposable
     IMeshPlanningService MeshPlanning =>
         throw new NotSupportedException("This inference-engine implementation does not expose mesh planning.");
 
+    /// <summary>Duo conversations (talking-avatar video and audio replies to user turns).</summary>
+    IDuoConversationService DuoConversations => throw new NotSupportedException("This inference-engine implementation does not host Duo conversations.");
+
     /// <summary>Interactive world sessions.</summary>
     IWorldService World { get; }
 

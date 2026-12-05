@@ -57,16 +57,19 @@ public sealed class DuoResidencyTests : IDisposable
         Assert.Subset(FreedAfterTheStop(), dit);
     }
 
+    /// <summary>The codecs are placed around each decode only, so a run stopped before its decoders never placed them; CUDA can still make
+    /// one resident on a second upload, so the run frees them by name.</summary>
     [Fact]
-    public async Task CodecsWhosePreloadDidNotFitAreFreedAfterTheRun()
+    public async Task CodecsAreNotPlacedBeforeTheDecodesAndAreFreedAfterTheRun()
     {
         using DuoRecipePipeline pipeline = Build();
         VideoRequest request = Request();
         VideoEffectiveSettings settings = await Settings(request);
-        _device.RefusePreloadOf = _codecWeight;
+        _device.FreeBytes = Ample;
 
         Run(pipeline, request, settings);
 
+        Assert.DoesNotContain(_device.Calls, c => c.Kind == nameof(IBackend.PreloadWeights) && c.Tensors.Contains(_codecWeight));
         Assert.Contains(_codecWeight, FreedAfterTheStop());
     }
 
@@ -125,7 +128,6 @@ public sealed class DuoResidencyTests : IDisposable
 
         HashSet<Tensor> freed = [.. _device.Calls.Where(c => c.Kind == nameof(IBackend.FreeWeights)).SelectMany(c => c.Tensors)];
         Assert.Subset(freed, dit);
-        Assert.Contains(_codecWeight, freed);
     }
 
     /// <summary>A backend being torn down refuses ops; the pipeline releases its host memory all the same.</summary>
@@ -184,7 +186,7 @@ public sealed class DuoResidencyTests : IDisposable
                     _device.Calls.Add((Stopped, []));
                     throw _stop();
                 },
-                Weights = () => [_codecWeight],
+                VideoWeights = () => [_codecWeight],
             };
         });
 
@@ -223,9 +225,6 @@ public sealed class DuoResidencyTests : IDisposable
         /// <summary>The free memory reported; 0, the CPU backend's own answer, reads as unknown.</summary>
         public long FreeBytes { get; set; }
 
-        /// <summary>A preload that includes this tensor runs out of memory.</summary>
-        public Tensor? RefusePreloadOf { get; set; }
-
         /// <summary>Every free is refused, as by a backend that takes no new ops.</summary>
         public bool RefuseFrees { get; set; }
 
@@ -248,10 +247,6 @@ public sealed class DuoResidencyTests : IDisposable
                 case nameof(IBackend.FreeWeights):
                     HashSet<Tensor> tensors = ((IEnumerable<Tensor>)args![0]!).ToHashSet();
                     Calls.Add((targetMethod.Name, tensors));
-                    if (targetMethod.Name == nameof(IBackend.PreloadWeights) && RefusePreloadOf is { } refused && tensors.Contains(refused))
-                    {
-                        throw new OutOfVramException("refused by the test");
-                    }
                     ObjectDisposedException.ThrowIf(RefuseFrees && targetMethod.Name == nameof(IBackend.FreeWeights), this);
                     break;
             }

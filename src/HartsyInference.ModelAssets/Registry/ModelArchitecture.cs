@@ -51,4 +51,9 @@ public enum ModelArchitecture
     /// <summary>Z-Image NextDiT (<c>noise_refiner</c> + <c>context_refiner</c> stacks). Turbo, Base and their
     /// fine-tunes such as NitroFusion2 share this layout; the variant is chosen by the recipe, not here.</summary>
     ZImage,
+
+    /// <summary>Ming-Image S3-DiT (Z-Image layout). Identified by the safetensors <c>config</c> metadata
+    /// (<c>transformer.image_model = ming_image</c>) or the transformer folder's capability <c>config.json</c>, never by tensor
+    /// names. Both capabilities and both releases share it; the package resolver picks capability and release.</summary>
+    MingImage,
 }
