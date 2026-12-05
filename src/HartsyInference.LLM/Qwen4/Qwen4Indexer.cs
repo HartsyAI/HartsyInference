@@ -12,7 +12,7 @@ internal static class Qwen4Indexer
 {
     /// <summary>Visibility of key <c>j</c> to query <c>t</c> on a full-attention layer (<c>[T, T]</c>; only <c>j &lt;= t</c> can be set).
     /// <paramref name="ip"/> is the layer's indexer prefix, e.g. <c>model.language_model.layers.3.self_attn.indexer.</c>.</summary>
-    internal static bool[,] Visibility(Qwen4Config cfg, IReadOnlyDictionary<string, float[]> w, float[] h, int T, string ip)
+    internal static bool[,] Visibility(Qwen4Config cfg, IReadOnlyDictionary<string, float[]> w, float[] h, int T, string ip, int[]? positions = null)
     {
         int d = cfg.HiddenSize;
         int Hi = cfg.IndexerHeads, Di = cfg.IndexerHeadDim, R = cfg.RotaryDim, G = cfg.IndexerCompressRatio;
@@ -37,7 +37,7 @@ internal static class Qwen4Indexer
         for (int t = 0; t < T; t++)
             for (int j = 0; j < half; j++)
             {
-                float ang = t * invFreq[j];
+                float ang = Qwen4Rope.Phase(positions, T, cfg.MropeSection, t, j) * invFreq[j];
                 float cs = MathF.Cos(ang), sn = MathF.Sin(ang);
                 for (int hh = 0; hh < Hi; hh++) RotatePair(q, (t * Hi + hh) * Di, j, half, cs, sn);
             }
@@ -56,7 +56,7 @@ internal static class Qwen4Indexer
         for (int g = 0; g < groups; g++)
             for (int j = 0; j < half; j++)
             {
-                float ang = g * G * invFreq[j];
+                float ang = Qwen4Rope.Phase(positions, T, cfg.MropeSection, g * G, j) * invFreq[j];
                 RotatePair(keys, g * Di, j, half, MathF.Cos(ang), MathF.Sin(ang));
             }
 

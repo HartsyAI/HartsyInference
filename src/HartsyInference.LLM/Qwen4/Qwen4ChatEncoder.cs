@@ -34,16 +34,25 @@ public static class Qwen4ChatEncoder
 
     private static readonly string[] Efforts = ["xhigh", "high", "low", "off"];
 
-    /// <summary>One message of the subset. <paramref name="Reasoning"/> is the assistant's reasoning, when it has any.</summary>
-    public sealed record Message(string Role, string? Content, string? Reasoning = null);
+    /// <summary>The three control ids an image run is framed by: <c>&lt;|vision_start|&gt;</c>, the placeholder, <c>&lt;|vision_end|&gt;</c>.</summary>
+    public readonly record struct VisionLayout(int VisionStart, int ImagePad, int VisionEnd);
 
-    /// <summary>A rendered segment: its text, and whether control tokens in it are recognised.</summary>
-    public readonly record struct Segment(string Text, bool AllowSpecial);
+    /// <summary>One piece of a message's content: a text run (<paramref name="Text"/> set), or an image of <paramref name="ImageTokens"/> placeholders.</summary>
+    public readonly record struct Piece(string? Text, int ImageTokens = 0);
+
+    /// <summary>One message of the subset. <paramref name="Reasoning"/> is the assistant's reasoning, when it has any. <paramref name="Pieces"/>, when set,
+    /// replaces <paramref name="Content"/> and interleaves text and image runs (user turns only).</summary>
+    public sealed record Message(string Role, string? Content, string? Reasoning = null, IReadOnlyList<Piece>? Pieces = null);
+
+    /// <summary>A rendered segment: its text, and whether control tokens in it are recognised. <paramref name="RawIds"/>, when set, is the segment's
+    /// token ids as they are (an image run's placeholders), and <paramref name="Text"/> is then only for the rendered text.</summary>
+    public readonly record struct Segment(string Text, bool AllowSpecial, int[]? RawIds = null);
 
     /// <summary>Builds the segments of a conversation, as <c>Qwen4ChatEncoder.encode</c> does for this subset.</summary>
+    /// <param name="vision">The image control ids, when the conversation may carry images; null refuses image pieces.</param>
     /// <exception cref="NotSupportedException">Tools, tool results, or an unbuilt option were asked for.</exception>
     public static IReadOnlyList<Segment> Encode(IReadOnlyList<Message> messages, string reasoningEffort = "high", bool addGenerationPrompt = false,
-        bool preserveThinking = true, bool hasTools = false)
+        bool preserveThinking = true, bool hasTools = false, VisionLayout? vision = null)
     {
         ArgumentNullException.ThrowIfNull(messages);
         if (hasTools) throw new NotSupportedException("Tools are not built in the phase 4 chat encoder.");
@@ -62,7 +71,19 @@ public static class Qwen4ChatEncoder
                 case "system":
                 case "user":
                     Sp(segs, $"{ImStart}{role}\n");
-                    Dt(segs, m.Content ?? "");
+                    if (m.Pieces is null)
+                        Dt(segs, m.Content ?? "");
+                    else
+                    {
+                        if (role != "user") throw new NotSupportedException("Images are built in user turns only.");
+                        foreach (Piece p in m.Pieces)
+                        {
+                            if (p.Text is not null) { Dt(segs, p.Text); continue; }
+                            if (vision is not { } v) throw new NotSupportedException("This conversation has no vision layout, so an image piece is refused.");
+                            if (p.ImageTokens < 1) throw new ArgumentException("An image run needs at least one placeholder.", nameof(messages));
+                            Raw(segs, [v.VisionStart, .. Enumerable.Repeat(v.ImagePad, p.ImageTokens), v.VisionEnd]);
+                        }
+                    }
                     Sp(segs, $"{ImEnd}\n");
                     break;
                 case "assistant":
@@ -129,8 +150,11 @@ public static class Qwen4ChatEncoder
         if (text.Length > 0) segs.Add(new Segment(text, AllowSpecial: false));
     }
 
+    private static void Raw(List<Segment> segs, int[] ids) => segs.Add(new Segment("", AllowSpecial: false, RawIds: ids));
+
     private static int[] TokenizeSegment(Segment s, ILlmTokenizer tokenizer)
     {
+        if (s.RawIds is not null) return s.RawIds;
         if (!s.AllowSpecial) return tokenizer.EncodeOrdinary(s.Text);
         // Scaffolding: a control token is its id; the text between control tokens is ordinary.
         List<int> ids = [];

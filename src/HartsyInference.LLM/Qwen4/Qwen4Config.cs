@@ -14,6 +14,10 @@ public sealed record Qwen4Config
     public required int HeadDim { get; init; }
     public required int RotaryDim { get; init; }
     public required double RopeTheta { get; init; }
+
+    /// <summary>The M-RoPE section sizes (temporal, height, width) of <c>rope_parameters.mrope_section</c>, or empty when the checkpoint has none.
+    /// Only an image's placeholder run reads the height and width axes; text positions are the same on all three, so an empty section is text RoPE.</summary>
+    public int[] MropeSection { get; init; } = [];
     public required float RmsNormEps { get; init; }
     public required bool[] LinearLayers { get; init; }
     public required int LinearConvKernel { get; init; }
@@ -114,6 +118,11 @@ public sealed record Qwen4Config
             throw new InvalidDataException("Only the default RoPE is built in the reference.");
         double theta = rope.GetProperty("rope_theta").GetDouble();
         double partial = rope.TryGetProperty("partial_rotary_factor", out JsonElement pf) ? pf.GetDouble() : 1.0;
+        if (rope.TryGetProperty("mrope_interleaved", out JsonElement mi) && mi.ValueKind == JsonValueKind.False)
+            throw new InvalidDataException("mrope_interleaved=false is not built in the reference (its M-RoPE layout is the interleaved one).");
+        int[] mropeSection = rope.TryGetProperty("mrope_section", out JsonElement ms) ? ms.EnumerateArray().Select(e => e.GetInt32()).ToArray() : [];
+        if (mropeSection.Length != 0 && mropeSection.Length != 3)
+            throw new InvalidDataException($"mrope_section must hold three sizes (temporal, height, width), got {mropeSection.Length}.");
         int headDim = t.GetProperty("head_dim").GetInt32();
         if ((int)(headDim * partial) > (t.TryGetProperty("indexer_head_dim", out JsonElement ihd1) ? ihd1.GetInt32() : 128))
             throw new InvalidDataException("The rotary width must not exceed indexer_head_dim (the indexer rotates the same pairs).");
@@ -128,6 +137,7 @@ public sealed record Qwen4Config
             HeadDim = headDim,
             RotaryDim = (int)(headDim * partial),
             RopeTheta = theta,
+            MropeSection = mropeSection,
             RmsNormEps = (float)t.GetProperty("rms_norm_eps").GetDouble(),
             LinearLayers = layerTypes.Select(s => s == "linear_attention").ToArray(),
             LinearConvKernel = t.GetProperty("linear_conv_kernel_dim").GetInt32(),
