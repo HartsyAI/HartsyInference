@@ -150,11 +150,10 @@ public sealed class ShardedSafeTensorSet : IDisposable
     /// <summary>Copies <paramref name="shape"/>'s worth of tensor <paramref name="name"/>, from byte <paramref name="offset"/> of its data,
     /// into a new owned tensor through positional reads of <see cref="ReadChunkBytes"/> in ascending order; nothing is touched through the
     /// mapping. A view of part of a tensor (an expert's rows of a stacked tensor) passes its start and shape.</summary>
-    /// <remarks>A mapped shard is advised <c>MADV_RANDOM</c> (<see cref="ShardSetOptions.AdviseRandom"/>), so on Linux each page fault
-    /// reads one page and touching a whole tensor through the mapping costs one disk request per page; on spinning disks that runs at a few
-    /// MB/s. A mapped shard is read through the mapping's own file handle (opened without a random-access hint); a pread-only shard through
-    /// its pread source.</remarks>
-    public unsafe Tensor ReadCopy(string name, long offset, TensorShape shape)
+    /// <remarks>A shard mapped with <c>MADV_RANDOM</c> (<see cref="ShardSetOptions.AdviseRandom"/>) faults one page at a time on Linux, and
+    /// even without it a fault-driven walk depends on what the page cache keeps; these reads do neither. A mapped shard is read through the
+    /// mapping's own file handle (opened without a random-access hint); a pread-only shard through its pread source.</remarks>
+    public Tensor ReadCopy(string name, long offset, TensorShape shape)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (!Inventory.TryGetValue(name, out TensorLocation? location))
@@ -166,15 +165,42 @@ public sealed class ShardedSafeTensorSet : IDisposable
         SafeTensorShard shard = location.Shard;
         IWeightByteSource? pread = shard.PreadOnly ? shard.Source() : null;
         MmapHandle? mapping = pread is null ? shard.Map(_options.AdviseRandom) : null;
-        Tensor tensor = new(shape, location.DType);
+        Action<SafeTensorShard, long, int>? observer = ReadObserver;
+        return CopyInChunks(shape, location.DType, location.FileOffset + offset, length, pread, mapping,
+            observer is null ? null : (at, chunk) => observer(shard, at, chunk));
+    }
+
+    /// <summary>Called with (file offset, bytes) for every read <see cref="ReadOwnedCopy"/> issues on this thread; a test seam.</summary>
+    [ThreadStatic]
+    internal static Action<long, int>? OwnedCopyObserver;
+
+    /// <summary>An owned copy of <paramref name="view"/>, a tensor borrowed from a mapped safetensors file (registered with
+    /// <see cref="TensorFileExtents"/>), read as <see cref="ReadCopy"/> reads; null when the view is not registered with its file.</summary>
+    /// <remarks>For CPU code that walks a whole mapped tensor once: the copy does not depend on the mapping's advice or the page cache.</remarks>
+    public static Tensor? ReadOwnedCopy(Tensor view)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        // An owned tensor kept alive by a registered view would resolve to that view's file, at a meaningless offset.
+        if (!MappedTensorReads.IsMappedView(view) || !TensorFileExtents.TryGet(view, out MmapHandle? owner, out long fileOffset))
+            return null;
+        long length = view.DType.ComputeByteCount(view.ElementCount);
+        if (fileOffset < 0 || fileOffset > owner.ByteLength - length)
+            return null;
+        return CopyInChunks(view.Shape, view.DType, fileOffset, length, null, owner, OwnedCopyObserver);
+    }
+
+    private static unsafe Tensor CopyInChunks(TensorShape shape, DType dtype, long fileOffset, long length, IWeightByteSource? pread,
+        MmapHandle? mapping, Action<long, int>? observe)
+    {
+        Tensor tensor = new(shape, dtype);
         try
         {
             byte* destination = (byte*)tensor.DataPointer;
             for (long done = 0; done < length;)
             {
                 int chunk = (int)Math.Min(length - done, ReadChunkBytes);
-                long at = location.FileOffset + offset + done;
-                ReadObserver?.Invoke(shard, at, chunk);
+                long at = fileOffset + done;
+                observe?.Invoke(at, chunk);
                 Span<byte> span = new(destination + done, chunk);
                 if (pread is not null) pread.ReadAt(at, span);
                 else mapping!.ReadAt(at, span);
