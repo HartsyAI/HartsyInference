@@ -155,7 +155,8 @@ public static class Program
             config.AddCommand<DuoCommand>("duo")
                 .WithDescription("Run a scripted Duo conversation offline: timestamped user turns in, the avatar's reply video and audio out.")
                 .WithExample("duo", "script-folder", "--model-path", "/models/Duo-1.2-causal-base", "--intent-quant", "q6_k",
-                    "--intent-quant-cache", "/scratch/intent-q6_k.gguf");
+                    "--intent-quant-cache", "/scratch/intent-q6_k.gguf")
+                .WithExample("duo", "script-folder", "--model-path", "/models/Duo-1.2-causal-base", "--gpu", "1", "--intent-devices", "cuda:0");
             config.AddCommand<RestoreCommand>("restore")
                 .WithDescription("Restore a degraded video or image with SeedVR2 (upscale, deartifact, denoise).")
                 .WithExample("restore", "old_clip.mp4", "-m", "seedvr2-3b");
