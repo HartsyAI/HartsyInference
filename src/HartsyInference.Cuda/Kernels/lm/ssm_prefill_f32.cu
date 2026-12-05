@@ -7,6 +7,8 @@
 //                                   over tokens: the rows of a head's [sv, sk] state never interact, so every
 //                                   row is its own scan and the whole state stays in registers
 //   ssm_gated_norm_prefill_f32      rmsnorm(o)·normW·silu(z) per (token, value head), in place
+//   ssm_gated_norm_sigmoid_prefill_f32  the Qwen4 gate: rmsnorm(o)·normW·sigmoid(z), same layout and launch
+//                                   (the delta scan is gate-agnostic; only the final norm differs)
 //
 // Launch order per layer: conv_split -> l2norm(q) -> l2norm(k) -> history_update -> delta -> gated_norm. The
 // history update must follow conv_split, which reads the old carry. Contracts and the host reference:
@@ -172,6 +174,26 @@ __global__ void ssm_gated_norm_prefill_f32(float* __restrict__ output, const flo
     {
         float zv = zr[c];
         o[c] = o[c] * inv * normW[c] * (zv / (1.0f + expf(-zv)));
+    }
+}
+
+// The Qwen4 output gate: identical to ssm_gated_norm_prefill_f32 with sigmoid(z) in place of silu(z). Kept as its own
+// entry so the SiLU entry's code does not change.
+__global__ void ssm_gated_norm_sigmoid_prefill_f32(float* __restrict__ output, const float* __restrict__ z,
+    const float* __restrict__ normW, unsigned int rows, unsigned int sv, float eps)
+{
+    unsigned int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    unsigned int lane = threadIdx.x & 31u;
+    if (row >= rows) return;
+    float* o = output + (size_t)row * sv;
+    const float* zr = z + (size_t)row * sv;
+    float var = 0.0f;
+    for (unsigned int c = lane; c < sv; c += 32u) var += o[c] * o[c];
+    float inv = 1.0f / sqrtf(warp_sum(var) / (float)sv + eps);
+    for (unsigned int c = lane; c < sv; c += 32u)
+    {
+        float zv = zr[c];
+        o[c] = o[c] * inv * normW[c] * (1.0f / (1.0f + expf(-zv)));
     }
 }
 

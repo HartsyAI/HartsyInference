@@ -14,10 +14,15 @@ public sealed partial class CudaKernels
     public const int SsmPrefillMaxKeyDim = 256;
 
     private CudaModule? _ssmPrefillModule;
-    private nint _ssmConvSplitPrefill, _ssmL2NormRows, _ssmConvHistoryUpdate, _ssmDeltaPrefill, _ssmGatedNormPrefill;
+    private nint _ssmConvSplitPrefill, _ssmL2NormRows, _ssmConvHistoryUpdate, _ssmDeltaPrefill, _ssmGatedNormPrefill,
+        _ssmGatedNormSigmoidPrefill;
 
     /// <summary>True when ssm_prefill_f32.ptx loaded.</summary>
     public bool HasSsmPrefillKernels => _ssmDeltaPrefill != 0;
+
+    /// <summary>True when the Qwen4 sigmoid-gate entry of ssm_prefill_f32.ptx loaded. A PTX built before that entry existed
+    /// leaves it false, and the sigmoid-gate prefill then falls back to the host reference.</summary>
+    public bool HasSsmSigmoidGateKernel => _ssmGatedNormSigmoidPrefill != 0;
 
     // Optional module: its absence leaves prefill on the host reference instead of failing construction.
     private void LoadSsmPrefillKernels()
@@ -31,6 +36,7 @@ public sealed partial class CudaKernels
         _ssmConvHistoryUpdate = _ssmPrefillModule.GetFunction("ssm_conv_history_update_f32");
         _ssmDeltaPrefill = _ssmPrefillModule.GetFunction("ssm_delta_prefill_f32");
         _ssmGatedNormPrefill = _ssmPrefillModule.GetFunction("ssm_gated_norm_prefill_f32");
+        _ssmGatedNormSigmoidPrefill = _ssmPrefillModule.TryGetFunction("ssm_gated_norm_sigmoid_prefill_f32");
     }
 
     /// <summary>Conv + SiLU + split over <paramref name="seq"/> tokens, the per-head L2 norms of q and k, then the carry
@@ -56,11 +62,15 @@ public sealed partial class CudaKernels
     }
 
     /// <summary>The delta-rule scan over <paramref name="seq"/> tokens into <paramref name="output"/>, then the gated norm
-    /// in place.</summary>
+    /// in place: silu(z) by default, sigmoid(z) (the Qwen4 gate) when <paramref name="sigmoidGate"/> is set. The scan is the
+    /// same for both gates; only the final norm entry differs.</summary>
     public unsafe void LaunchSsmDeltaPrefill(ulong output, ulong state, ulong q, ulong k, ulong v, ulong z, ulong alphaRaw,
-        ulong betaRaw, ulong dtBias, ulong ssmA, ulong normW, int seq, int hv, int sv, int sk, int repeat, float eps, nint stream)
+        ulong betaRaw, ulong dtBias, ulong ssmA, ulong normW, int seq, int hv, int sv, int sk, int repeat, float eps,
+        bool sigmoidGate, nint stream)
     {
         if (_ssmDeltaPrefill == 0) throw new InvalidOperationException("ssm_prefill_f32.ptx not present in the Ptx folder.");
+        nint gatedNorm = sigmoidGate ? _ssmGatedNormSigmoidPrefill : _ssmGatedNormPrefill;
+        if (gatedNorm == 0) throw new InvalidOperationException("ssm_prefill_f32.ptx has no sigmoid-gate entry; rebuild it from ssm_prefill_f32.cu.");
         if (sk > SsmPrefillMaxKeyDim) throw new NotSupportedException($"The CUDA delta-rule scan holds key heads up to {SsmPrefillMaxKeyDim} wide; got {sk}.");
         ulong oA = output, stA = state, qA = q, kA = k, vA = v, alA = alphaRaw, beA = betaRaw, dtA = dtBias, saA = ssmA;
         uint seqA = (uint)seq, hvA = (uint)hv, svA = (uint)sv, skA = (uint)sk, repA = (uint)repeat;
@@ -75,7 +85,7 @@ public sealed partial class CudaKernels
         float epsA = eps;
         void** norm = stackalloc void*[6];
         norm[0] = &oA; norm[1] = &zA; norm[2] = &nwA; norm[3] = &rowsA; norm[4] = &svA; norm[5] = &epsA;
-        CudaDriverApi.cuLaunchKernel(_ssmGatedNormPrefill, (rowsA + SsmRowsPerBlock - 1) / SsmRowsPerBlock, 1, 1, 32 * SsmRowsPerBlock,
+        CudaDriverApi.cuLaunchKernel(gatedNorm, (rowsA + SsmRowsPerBlock - 1) / SsmRowsPerBlock, 1, 1, 32 * SsmRowsPerBlock,
             1, 1, 0, stream, (nint)norm, 0).ThrowOnError();
     }
 
