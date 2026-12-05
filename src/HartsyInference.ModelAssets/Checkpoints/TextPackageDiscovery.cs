@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Runtime;
 using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
 
@@ -180,7 +181,7 @@ public static class TextPackageDiscovery
 
         return new TextModelPackage(
             RelativeId(scanRoot, checkpoint.Root), checkpoint.Root, TextPackageFormat.SafetensorsShards,
-            [.. shards.Select(f => Path.GetFileName(f))], shards.Sum(s => new FileInfo(s).Length),
+            [.. shards.Select(f => Path.GetFileName(f))], shards.Sum(LinkedFileLength.OrZero),
             checkpoint.ModelType, checkpoint.Flavor?.ToString(), [], speculation, problems);
     }
 
@@ -206,7 +207,7 @@ public static class TextPackageDiscovery
     private static bool IsDraftTensor(string name) => name.StartsWith("mtp.", StringComparison.Ordinal);
 
     private static TextModelPackage SingleGgufPackage(string scanRoot, string file) =>
-        new(RelativeId(scanRoot, file), file, TextPackageFormat.Gguf, [Path.GetFileName(file)], new FileInfo(file).Length,
+        new(RelativeId(scanRoot, file), file, TextPackageFormat.Gguf, [Path.GetFileName(file)], LinkedFileLength.OrZero(file),
             null, null, [], new(false, TextPackageSpeculation.GgufReason), []);
 
     /// <summary>The split whose parts share <paramref name="stem"/> and <paramref name="total"/>. When the stem comes with more than one total
@@ -227,7 +228,7 @@ public static class TextPackageDiscovery
         IReadOnlyList<string> names = [.. parts.Values.Select(f => Path.GetFileName(f))];
         return new TextModelPackage(
             RelativeId(scanRoot, Path.Combine(directory, name)), parts.Values[0], TextPackageFormat.SplitGguf, names,
-            parts.Values.Sum(f => new FileInfo(f).Length), null, null, [], new(false, TextPackageSpeculation.GgufReason), problems);
+            parts.Values.Sum(LinkedFileLength.OrZero), null, null, [], new(false, TextPackageSpeculation.GgufReason), problems);
     }
 
     /// <summary>Attaches a directory's <c>mmproj</c> to the model it belongs to. A lone model takes the first one (any others are named as problems). Several models sharing a directory cannot be told apart by name, so none takes it, and each says so.</summary>

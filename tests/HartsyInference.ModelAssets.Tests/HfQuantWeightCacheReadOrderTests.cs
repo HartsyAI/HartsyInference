@@ -102,6 +102,20 @@ public sealed class HfQuantWeightCacheReadOrderTests : IDisposable
     private static DType Target(HfQuantWeight w) =>
         w.Shape.Rank != 2 ? w.StoredDType : w.Name.EndsWith("lm_head.weight", StringComparison.Ordinal) ? DType.F32 : DType.Q8_0;
 
+    [Fact]
+    public void SourceIdentity_OfRegularFiles_IsEachShardsNameLengthAndWriteTime()
+    {
+        // The stamp every existing quant cache records: following links must leave it byte-identical for files that are not links.
+        IReadOnlyList<string> files = WriteCheckpoint();
+        using HfQuantCheckpoint checkpoint = HfQuantCheckpoint.OpenFiles(files);
+        string expected = string.Join(';', files.Select(f =>
+        {
+            FileInfo info = new(f);
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{info.Name}:{info.Length}:{info.LastWriteTimeUtc.Ticks}");
+        }));
+        Assert.Equal(expected, checkpoint.SourceIdentity);
+    }
+
     private static string NewCache(IReadOnlyList<string> files, string cache, int produceAhead, Action<ShardedSafeTensorSet>? observe = null)
     {
         HfQuantCheckpoint checkpoint = HfQuantCheckpoint.OpenFiles(files);

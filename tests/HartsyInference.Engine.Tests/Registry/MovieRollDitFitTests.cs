@@ -6,6 +6,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Registry;
@@ -115,20 +116,13 @@ public sealed class MovieRollDitFitTests
         Assert.NotNull(check.DeviceRefusal(FakeDevice.Create(totalBytes: 2 * Gb + 3 * Mb, freeBytes: 2 * Gb + 3 * Mb).Backend, file.Path));
     }
 
-    [Fact]
+    [SymbolicLinkFact]
     public void DeviceRefusal_ThroughASymbolicLink_CountsTheTargetsTensors()
     {
         // A link reports its own length, which fit any card under the file-length check this replaces.
         using TempDit file = TempDit.Write(DType.F32);
         string link = Path.Combine(Path.GetDirectoryName(file.Path)!, "linked-dit.safetensors");
-        try
-        {
-            File.CreateSymbolicLink(link, file.Path);
-        }
-        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
-        {
-            return;   // Windows without the symbolic-link privilege or developer mode
-        }
+        File.CreateSymbolicLink(link, file.Path);
         Assert.True(new FileInfo(link).Length < 1024 * 1024, "the link should report its own length, not the 4 MiB target's");
 
         IVideoDeviceCheck check = new MovieRollRecipe();

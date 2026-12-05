@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Runtime;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -47,7 +48,7 @@ public sealed class Qwen4TextModel : IHostReferenceTextModel
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         Qwen4Config.FromJson(File.ReadAllText(Path.Combine(directory, "config.json")));
-        long bytes = Directory.EnumerateFiles(directory, "*.safetensors").Sum(f => new FileInfo(f).Length);
+        long bytes = Directory.EnumerateFiles(directory, "*.safetensors").Sum(LinkedFileLength.Of);
         if (bytes > maxWeightBytes)
             throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of weights. The Qwen4 host reference loads every weight as F32 in host "
                 + $"memory and runs only checkpoints up to {maxWeightBytes / (1 << 20)} MiB; the released 35B-A3B checkpoint needs the device path, which is not built.");

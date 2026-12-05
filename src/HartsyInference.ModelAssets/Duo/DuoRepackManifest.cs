@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using HartsyInference.Core.Runtime;
 
 namespace HartsyInference.ModelAssets.Duo;
 
@@ -33,6 +34,24 @@ public static class DuoRepackManifest
 
     /// <summary>What a manifest records: notes, sources and the written files.</summary>
     public sealed record Contents(IReadOnlyDictionary<string, string> Notes, IReadOnlyDictionary<string, string> Sources, IReadOnlyList<DuoRepackFile> Files);
+
+    /// <summary>The first of <paramref name="files"/> under <paramref name="folder"/> that is missing or not the size the manifest records, or null. A
+    /// file behind a symbolic link is sized by its target, so a merge whose shards were linked into place still verifies.</summary>
+    public static DuoRepackFile? ChangedFile(string folder, IEnumerable<DuoRepackFile> files) => ChangedFile(folder, files, FileSystemPathIdentity.ReadLink);
+
+    /// <summary><see cref="ChangedFile(string, IEnumerable{DuoRepackFile})"/> with the link reader supplied, for tests where links cannot be created.</summary>
+    internal static DuoRepackFile? ChangedFile(string folder, IEnumerable<DuoRepackFile> files, Func<string, string?> readLink)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        foreach (DuoRepackFile file in files)
+        {
+            string path = Path.Combine(folder, file.RelativePath);
+            // OrZero is 0 for a missing file or a dangling link, so an empty recorded file must also exist.
+            long size = LinkedFileLength.OrZero(path, readLink);
+            if (size != file.Bytes || (size == 0 && !File.Exists(path))) return file;
+        }
+        return null;
+    }
 
     /// <summary>Identifies the LoRA a merge read by its data bytes: for a distributed-checkpoint folder, the sha256 of each <c>*.distcp</c> file in
     /// name order joined by commas (the released folders hold one, so this is that file's LFS sha256); for a file, its sha256. The <c>.metadata</c> is

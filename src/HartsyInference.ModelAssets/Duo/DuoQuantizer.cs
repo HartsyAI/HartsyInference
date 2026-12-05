@@ -223,14 +223,15 @@ public static class DuoQuantizer
             throw new InvalidDataException(
                 $"'{mergedDir}' kept the block adaln_proj; the quantized repack is read with the AdaLN tables, so quantize a 'DuoRepack merge --drop-adaln' output.");
         }
+        if (DuoRepackManifest.ChangedFile(mergedDir, manifest.Files) is { } changed)
+        {
+            throw new InvalidDataException($"'{Path.Combine(mergedDir, changed.RelativePath)}' is missing or not the {changed.Bytes} bytes the manifest "
+                + "records; the merge was changed after it was written.");
+        }
         List<string> shards = [];
         foreach (DuoRepackFile file in manifest.Files)
         {
             string path = Path.Combine(mergedDir, file.RelativePath);
-            if (!File.Exists(path) || new FileInfo(path).Length != file.Bytes)
-            {
-                throw new InvalidDataException($"'{path}' is missing or not the {file.Bytes} bytes the manifest records; the merge was changed after it was written.");
-            }
             if (file.RelativePath.EndsWith(".safetensors", StringComparison.Ordinal))
             {
                 shards.Add(path);

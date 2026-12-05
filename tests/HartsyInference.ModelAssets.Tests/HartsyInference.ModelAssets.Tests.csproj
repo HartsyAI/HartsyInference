@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
+    <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
   </ItemGroup>
 
 </Project>

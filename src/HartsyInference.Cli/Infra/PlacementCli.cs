@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
 using Spectre.Console.Cli;
 
@@ -146,7 +147,7 @@ public static class PlacementCli
         {
             if (!string.IsNullOrWhiteSpace(model) && File.Exists(model))
             {
-                return new FileInfo(model).Length;
+                return LinkedFileLength.Of(model);
             }
         }
         catch (Exception ex)

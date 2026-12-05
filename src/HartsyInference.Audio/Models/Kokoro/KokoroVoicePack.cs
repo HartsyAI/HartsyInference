@@ -1,3 +1,4 @@
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Kokoro;
@@ -44,7 +45,7 @@ public sealed class KokoroVoicePack : IDisposable
     /// count must be a multiple of 256.</summary>
     public static KokoroVoicePack LoadFromFile(string path)
     {
-        long size = new FileInfo(path).Length;
+        long size = LinkedFileLength.Of(path);
         if (size % BytesPerRow != 0)
             throw new InvalidDataException(
                 $"Voice pack '{path}' size {size} is not a multiple of {BytesPerRow} (one row of {StyleWidth} f32 floats). " +

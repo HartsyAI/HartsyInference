@@ -1097,7 +1097,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Whether the free device memory is too small to keep another variant of this checkpoint cached.</summary>
     private bool SameCheckpointBudgetTight(string checkpointPath, long measuredResidentBytes)
     {
-        long checkpointBytes = File.Exists(checkpointPath) ? new FileInfo(checkpointPath).Length : 0;
+        long checkpointBytes = LinkedFileLength.OrZero(checkpointPath);
         long estimatedBytes = PipelineEvictionPolicy.EstimateVariantBytes(measuredResidentBytes, checkpointBytes);
         long freeBytes = FreeAfterTrim(EnsureBackend());
         bool fits = PipelineEvictionPolicy.FitsBesideCached(freeBytes, estimatedBytes);

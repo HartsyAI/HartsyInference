@@ -47,10 +47,11 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     public IReadOnlyDictionary<string, HfQuantWeight> Weights => _weights;
 
     /// <summary>Names the files the weights come from: each shard's name, size and last write time. A cache built from this
-    /// checkpoint records it, so a replaced shard is noticed even when the new one has the same tensors.</summary>
+    /// checkpoint records it, so a replaced shard is noticed even when the new one has the same tensors. A linked shard is stamped by the file
+    /// behind the link, so one overwritten behind an unchanged link is noticed too.</summary>
     public string SourceIdentity => string.Join(';', _set.Shards.Select(static shard =>
     {
-        FileInfo file = new(shard.Path);
+        FileInfo file = new(FileSystemPathIdentity.Canonicalize(shard.Path));
         return string.Create(CultureInfo.InvariantCulture, $"{shard.FileName}:{file.Length}:{file.LastWriteTimeUtc.Ticks}");
     }));
 

@@ -127,14 +127,10 @@ internal sealed record DuoAssets(string LoraDirectory, IReadOnlyList<string> Bac
             throw new NotSupportedException(
                 $"'{folder}' merged the LoRA {recorded}; this release's LoRA in '{dcp}' is {actual}. Merge this release's own LoRA there.");
         }
-        foreach (DuoRepackFile file in manifest.Files)
+        if (DuoRepackManifest.ChangedFile(folder, manifest.Files) is { } changed)
         {
-            string path = Path.Combine(folder, file.RelativePath);
-            if (!File.Exists(path) || new FileInfo(path).Length != file.Bytes)
-            {
-                throw new NotSupportedException(
-                    $"'{path}' is missing or not the {file.Bytes} bytes the manifest records; the folder was changed after the merge.");
-            }
+            throw new NotSupportedException($"'{Path.Combine(folder, changed.RelativePath)}' is missing or not the {changed.Bytes} bytes the manifest "
+                + "records; the folder was changed after the merge.");
         }
         HashSet<string> listed = [.. manifest.Files.Select(f => f.RelativePath)];
         IReadOnlyList<string> shards = HfCheckpointDirectory.WeightFiles(folder);
