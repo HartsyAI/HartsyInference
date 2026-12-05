@@ -294,8 +294,8 @@ two choices mean the decisions are not parity with upstream.
     aligner runs. A device too full to take its share while the weights are placed is a memory-plan refusal (422).
   - **CPU aligner cost:** the reviewer estimated 1 to 3 s per live step when the BF16 weights were widened at each Linear.
     Holding the CPU-placed model in F32 removes that widening, but the aligner's arithmetic still runs on the CPU. The aligner on the CPU suits
-    scripted CLI runs; it is not expected to keep the 0.708 s clock. One test measured 3,262 and 3,011 ms for a run with the aligner on the
-    CPU (S1b, 4090 box; the pair is not labelled in the report), not a live step.
+    scripted CLI runs; it is not expected to keep the 0.708 s clock. The box measured 3,262 and 3,011 ms for the aligner-on-the-CPU arm
+    (S1b; the pair is not labelled in the report), not a live step.
   - **Memory.** The recogniser's weights are placed on their devices right after it opens. That happens inside the device slots and before the
     Intent's share is measured. What each device took is the plan's recogniser figure for that device: on the Realization's device the plan
     line's `recogniser N GB`, on an Intent device that device's figure (its refusal names it), and on a device of its own `recogniser N GB
@@ -356,8 +356,9 @@ two choices mean the decisions are not parity with upstream.
   - Every HTTP refusal and race listed above, except a client disconnect mid-pull, which is not tested.
 - **Not run (as of the CPU work; superseded in part, see the run section):** any released-weight conversation, CUDA or the 4090 + 3060 split,
   the spoken path with a real recogniser over HTTP, and Qwen3-ASR in the loop. Since then conversations with typed turns and Whisper-heard
-  turns have run on released weights on the 4090 + 3060 (J2, S1, J3, J6). Still not run: Qwen3-ASR in a conversation (its one attempt, S2,
-  was refused at open before #1645) and the spoken path over the HTTP session routes.
+  turns have run on released weights on the 4090 + 3060 (J2, S1, J3, J6). Not in the box report: a conversation with Qwen3-ASR (its one
+  attempt, S2, was refused at open before #1645), and which route J2, J3 and J6 took (S1 names the CLI's `--speech-model`; L1 was the live
+  route), so the spoken path over the HTTP session routes is not shown either.
 - **Recogniser selection (CPU, Windows PC, 2026-12-04):**
   - the resolver's ids, folders, model-type checks, refusals and messages;
   - the CLI, the HTTP open and the live open refusing alike;
@@ -397,8 +398,8 @@ two choices mean the decisions are not parity with upstream.
   measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner (now held in F32).
   **S1b on the 4090 since closed the first two** (identical words and word times, largest difference 0 ms; towers in BF16 placed 5.618 GB
   against F32's 6.868 GB, with the aligner on the CPU 4.085 GB; the CPU aligner took 3,262 and 3,011 ms; [figures](#conversations-on-released-weights-gpu-box-report-of-2026-12-05)).
-  The last two stay open: no conversation has run with the recogniser off the engine's device, and the CPU aligner's 3 s per step was
-  measured in the test, not in a live step.
+  The last two stay open: the box report has no conversation with the recogniser off the engine's device, and the CPU aligner's 3,262 and
+  3,011 ms (the pair is unlabelled) were measured in that test, not in a live step.
 
 ## Live route (B9, built 2026-12-04; CPU tiny models only)
 
@@ -492,7 +493,7 @@ two choices mean the decisions are not parity with upstream.
   - a full long-running queue delaying a conversation without ending it, and an oversized message refused with the final statistics.
 - **Not run (as of the CPU work; superseded in part):** any released-weight live conversation, CUDA, the 4090 + 3060 soak, Whisper or Qwen3-ASR behind the VAD,
   and a browser client. Since then one released-weight dry run ran (L1: 4 chunks delivered, a recogniser heard 10 words, 4 late chunks, flag false);
-  it is a dry run, not the soak, and its recogniser and the VAD's part in it are not restated. Still not run: Qwen3-ASR behind the route, a long soak, a browser client. There is no viewer page: the API serves no static assets.
+  it is a dry run, not the soak, and the report does not restate its recogniser or the VAD's part in it. Not shown: Qwen3-ASR behind the route (its recogniser is unstated), a long soak, a browser client. There is no viewer page: the API serves no static assets.
 
 ## First run on released weights (2026-11-27)
 
@@ -802,18 +803,20 @@ upstream reference, and no picture or audio is quality evidence: the inputs are 
   (4090 layers [0,40), 3060 [40,64)); Realization the BF16 merge-at-load release. Memory plan at open: the Realization needs 6.47 GB
   (history 4.21 GB) against 9.34 GB available; the Intent holds 14.89 GB on the 4090 and 9.93 GB on the 3060. Exit 0 after 1 h 51 min wall,
   510 frames (21.25 s of video). Real-time factor mean 304 and worst 345 (a factor of 1 is real time); about 215 s end to end per 0.708 s
-  chunk (denoise 190 to 215 s, decode about 24 s, Intent 0.8 s). The assistant's behaviour followed the script: it spoke at chunks 8 to 11,
-  the second turn interrupted it at chunk 12, it spoke again at 18 to 20, was interrupted at 21, and said "Okay." and " Bye." at chunks 25
-  and 26. The video's frames show clean rainbow bands up to about 10 s, and hatching, colour smear and streaks by 20 s. **The cause is
+  chunk (denoise 190 to 215 s, decode about 24 s, Intent 0.8 s). The assistant spoke at chunks 8 to 11; the second turn
+  interrupted it at chunk 12; it spoke again at chunks 18 to 20 and was interrupted at 21; "Okay." and " Bye." came at chunks 25 and 26 (the
+  turns are scripted, the replies are the model's). The video's frames show clean rainbow bands up to about 10 s, and hatching, colour smear and streaks by 20 s. **The cause is
   unknown:** the portrait is not a person, sampling was 2 steps, and whether the slow path changes pixels was not tested.
 - **S1: a WAV turn and typed turns, recogniser `--speech-model whisper:base` (the CLI flag).** Whisper placed 0.31 GB on the 4090 and
   heard 10 words over 7 chunks ('Hello there. Please turn the lights on in the kitchen.'), recognition 184.6, 39.9, 174.6, 82.8, 72.3, 67.8
   and 61.9 ms. The run hit its 2 h 15 min budget after 17 chunks, at 416 to 473 s per chunk with a cold DiT.
 - **S2: `qwen3-asr` as the recogniser, before #1645.** It placed 9.33 GB on the 4090 (the estimate was 6.8 GB), and the memory plan refused
   at open: 'The Duo Intent's forward does not fit CUDA ... 1.79 GB is available with the speech recogniser holding 9.33 GB'. Exit 1 after
-  2 min 21 s. The refusal worked as designed; no conversation ran. #1645 cut the footprint to 5.62 GB (computed); the conversation with
-  Qwen3-ASR has not been rerun since.
-- **S1b: Qwen3-ASR towers in BF16 against F32 on the 4090, after #1645 (a test of the recogniser alone, not a conversation).** The words
+  2 min 21 s. The refusal worked as designed; no conversation ran. #1645 cut the footprint to 5.62 GB (computed); the box report has no
+  conversation with Qwen3-ASR since.
+- **S1b: Qwen3-ASR towers in BF16 against F32 on the 4090, after #1645.** The report does not say how it was run; its three arms match the
+  three settings of the test written for the box (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass`: F32 towers, BF16 towers, a CPU aligner),
+  so it is read here as that recogniser-level check and not as a conversation. The words
   and the word times are identical (largest difference 0 ms). Placements: F32 towers 6.868 GB, BF16 towers 5.618 GB (against the computed
   5.62), BF16 towers with the aligner on the CPU 4.085 GB. Run times, two figures per setting as the report gives them without saying what
   the pair is: F32 towers 1,966 and 205 ms, BF16 towers 301 and 132 ms, CPU aligner 3,262 and 3,011 ms. Which clip it ran on is not
@@ -827,7 +830,9 @@ upstream reference, and no picture or audio is quality evidence: the inputs are 
 - **J6: the causal INT8 release (the Q7 repack, fc2 unrotated; [JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04)), 12
   chunks.** Whisper heard 10 words over 7 chunks. Denoise 238.2 to 238.9 s per chunk, decode mean 21.2 s, end to end mean 260.6 s,
   real-time factor mean 368; `md0` read 695,377 MiB, about 61 GB per chunk, which the report reads as three passes over the 20 GB DiT; the
-  host's mapped file pages (`RssFile`) averaged 19.8 GiB, the mapped Intent cache. Exit 0 after 3,264 s.
+  process's mapped file pages (`RssFile`) averaged 19.8 GiB, the mapped Intent cache. Exit 0 after 3,264 s. The report reuses the label J6:
+  this run is not JOB J6 of [JOB B1e](#job-b1e-the-decode-fit-fix-at-five-sizes-2026-12-04), which did not run, and it shows nothing about two
+  blocks at 640x832.
 - **L1: the live route dry run (`GET /v1/native/duo/ws`; distilled INT8, 4 steps, a cap of 3 chunks).** The report gives 4 chunks delivered and
   10 s of audio; exit 0 after 32 min 29 s; the server's maximum RSS 37.6 GB; Intent open 18.7 s; the plan line 'denoise peak 6.47 GB, decode
   peak 15.03 GB'. The recogniser heard 10 words over 6 chunks (its model is not restated). Denoise mean 385.2 s, decode mean 15.0 s, Intent
@@ -838,8 +843,7 @@ upstream reference, and no picture or audio is quality evidence: the inputs are 
   limiter: `memory.max` 56 GiB, `memory.high` max, no pressure, no direct reclaim (`pgsteal_kswapd` 118 million, `pgsteal_direct` 0). The
   host was full instead: `MemFree` 0.4 GiB, `Cached` 40.8 GB, the user slice 63.7 of 65.7 GB. Only 8.0 to 8.3 GiB (40 to 42 percent) of the
   20.0 GiB int8 DiT stayed resident, the shards cycling (the most recently read at 100 percent, the earlier ones at 2 to 4 percent), and
-  `md0` read at 220 to 270 MB/s, equal to the refaults of 56,000 to 66,000 pages/s: global reclaim, so every page read from disk was read
-  again. The Intent's GGUF cache (16.7 GB) stayed 100 percent resident and mapped although its weights are on the cards. This is the
+  `md0` read at 220 to 270 MB/s, equal to the refaults of 56,000 to 66,000 pages/s: global reclaim, with every page read from disk refaulted. The Intent's GGUF cache (16.7 GB) stayed 100 percent resident and mapped although its weights are on the cards. This is the
   diagnosis of J6 only: J3 and S1 are slow in the same way (a cold DiT, disk reads) but were not diagnosed like this. It does not close
   JOB B1c's open question (40G against 54G from the same cold state): J6 ran under 56 GiB.
 - **The fix under test is not on main.** PR #1647, a draft (head `a9138b786`), gives the Intent cache's host file pages back after the
