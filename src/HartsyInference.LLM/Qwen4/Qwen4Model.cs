@@ -3,16 +3,16 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
+using HartsyInference.ModelAssets.Gguf.Codecs;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
 
 namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>
-/// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/> (CPU for now). It runs the same forward as
-/// <see cref="Qwen4ReferenceModel"/>: the gated residual read and the write go through the shared <see cref="GatedResidualHost"/>
-/// and <see cref="IBackend.HcPostMix"/>, attention through <see cref="IBackend.ScaledDotProductAttention"/> with the sparse
-/// indexer's selection as an additive mask, the Gated DeltaNet through the shared conv and delta ops, and the norms and
-/// activations through the backend. Projections and the router's top-k are host F32 (<see cref="HostMath.Linear"/>).
+/// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/>. Every projection and expert multiply runs through
+/// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, or a quantized GGUF block format kept packed (CUDA only).
+/// The gated residual read is host code over the host floats; its write, attention, the Gated DeltaNet conv and delta scan, and the norms
+/// and activations go through the backend. The router's softmax and top-k are host code.
 /// </summary>
 public sealed partial class Qwen4Model : IDisposable
 {
@@ -23,7 +23,16 @@ public sealed partial class Qwen4Model : IDisposable
 
     /// <summary>The parsed checkpoint config.</summary>
     public Qwen4Config Config => _cfg;
+
+    /// <summary>Host F32 values: norms, gated-residual parameters, the indexer, the PLE projections and the small GDN parameters.</summary>
     private readonly Dictionary<string, float[]> _w;
+
+    /// <summary>The backend matrices, by trunk key (F32, or packed quantized on CUDA).</summary>
+    private readonly Dictionary<string, Tensor> _m;
+
+    /// <summary>For a GGUF checkpoint: grouped value head <c>g</c> is tiled index <c>_valueOrder[g]</c>. Null when the value heads are grouped.</summary>
+    private readonly int[]? _valueOrder;
+
     private readonly Dictionary<int, Qwen4PleLayer> _ple;
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
@@ -35,6 +44,8 @@ public sealed partial class Qwen4Model : IDisposable
         _backend = backend;
         _cfg = loaded.Config;
         _w = loaded.Weights;
+        _m = loaded.Matrices;
+        _valueOrder = loaded.ValueHeadOrder;
         _ple = loaded.Ple;
         _owned = loaded.Owned;
         _d = _cfg.HiddenSize;
@@ -62,10 +73,19 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>Builds the trunk from already-read weights (the safetensors reader or <see cref="Qwen4GgufWeights"/>), taking ownership of them.</summary>
+    /// <exception cref="NotSupportedException">The CPU backend was asked to multiply a quantized matrix: only the CUDA backend keeps quantized weights packed.</exception>
     internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded)
     {
         ArgumentNullException.ThrowIfNull(backend);
         RequireQwen4Backend(backend);
+        if (backend is CpuBackend)
+        {
+            foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
+            {
+                if (kv.Value.DType.IsQuantized)
+                    throw new NotSupportedException($"Qwen4Model on the CPU backend reads F32 matrices; '{kv.Key}' is {kv.Value.DType}, a packed quantized weight, which only the CUDA backend multiplies.");
+            }
+        }
         Qwen4Model model = new(backend, loaded);
         try
         {
@@ -150,24 +170,14 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>A projection <c>y = x Wᵀ</c> on the backend: <paramref name="x"/> is <c>[rows, inDim]</c> host F32, the result
-    /// <c>[rows, outDim]</c>. The weight is the <paramref name="outDim"/> × <paramref name="inDim"/> slice of <c>_w[key]</c> at
-    /// <paramref name="offset"/>, kept as a backend tensor for the life of the model.</summary>
-    private float[] Lin(ReadOnlySpan<float> x, int rows, int inDim, int outDim, string key, int offset = 0)
+    /// <c>[rows, outDim]</c>. The weight is the matrix <paramref name="key"/> of the checkpoint, as held (packed or F32).</summary>
+    private float[] Lin(ReadOnlySpan<float> x, int rows, int inDim, int outDim, string key)
     {
+        Tensor weight = _m[key];
         using Tensor xT = HostMath.Tensor(x, rows, inDim);
         using Tensor yT = new(new TensorShape(rows, outDim), DType.F32);
-        _backend.Linear(yT, xT, WeightTensor(key, offset, outDim, inDim), null);
+        _backend.Linear(yT, xT, weight, null);
         return yT.AsReadOnlySpan<float>().ToArray();
-    }
-
-    /// <summary>The backend tensor of <c>_w[key]</c> from <paramref name="offset"/> (<paramref name="outDim"/> × <paramref name="inDim"/> values), built once.</summary>
-    private Tensor WeightTensor(string key, int offset, int outDim, int inDim)
-    {
-        string cacheKey = $"{key}@{offset}";
-        if (_tensors.TryGetValue(cacheKey, out Tensor? t)) return t;
-        t = HostMath.Tensor(_w[key].AsSpan(offset, outDim * inDim), outDim, inDim);
-        _tensors[cacheKey] = t;
-        return t;
     }
 
     private float[] Hidden(int[] ids, List<float[]>? streams)
@@ -206,17 +216,35 @@ public sealed partial class Qwen4Model : IDisposable
         return final;
     }
 
+    /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
+    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened.</summary>
     private float[] Embed(int[] ids, int T)
     {
-        float[] embed = _w[Prefix + "embed_tokens.weight"];
+        Tensor table = _m[Prefix + "embed_tokens.weight"];
         float[] x = new float[T * _D];
+        float[] row = new float[_d];
         for (int t = 0; t < T; t++)
         {
             int id = ids[t];
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
-            for (int g = 0; g < _n; g++) Array.Copy(embed, id * _d, x, t * _D + g * _d, _d);
+            EmbedRow(table, id, row);
+            for (int g = 0; g < _n; g++) Array.Copy(row, 0, x, t * _D + g * _d, _d);
         }
         return x;
+    }
+
+    /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, or the codec's decode of its block bytes.</summary>
+    private static unsafe void EmbedRow(Tensor table, int id, float[] dst)
+    {
+        if (table.DType == DType.F32)
+        {
+            table.AsReadOnlySpan<float>().Slice(id * dst.Length, dst.Length).CopyTo(dst);
+            return;
+        }
+        if (!table.DType.IsQuantized || !GgufCodecRegistry.Supports(table.DType))
+            throw new NotSupportedException($"The Qwen4 embedding table is {table.DType}; the trunk has no row decode for it.");
+        long rowBytes = (long)dst.Length / table.DType.BlockElementCount * table.DType.BlockByteSize;
+        fixed (float* p = dst) GgufCodecRegistry.Get(table.DType).DequantizeToF32((byte*)table.DataPointer + id * rowBytes, p, dst.Length);
     }
 
     /// <summary>The gated residual read side for every row: the sublayer input and, with <paramref name="inject"/>, the write weights.</summary>
