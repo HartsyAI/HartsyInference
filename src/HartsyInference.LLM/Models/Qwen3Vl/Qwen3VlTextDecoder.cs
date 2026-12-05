@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -25,10 +26,11 @@ public sealed class Qwen3VlTextDecoder : IDisposable
     private readonly IDisposable? _weightOwner;
     private readonly List<Tensor> _converted;
     private readonly Qwen3VlTextAdapter? _adapter;
+    private readonly bool _fromQuantCache;
     private int _disposed;
 
     private Qwen3VlTextDecoder(Qwen3VlConfig config, GenericTransformer model, IDisposable? weightOwner, List<Tensor> converted,
-        Qwen3VlTextAdapter? adapter, LlmPlacement? placement)
+        Qwen3VlTextAdapter? adapter, LlmPlacement? placement, bool fromQuantCache)
     {
         Config = config;
         _model = model;
@@ -36,6 +38,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         _converted = converted;
         _adapter = adapter;
         Placement = placement;
+        _fromQuantCache = fromQuantCache;
     }
 
     /// <summary>The model's configuration; with an adapter that cuts the vocabulary, its text vocabulary is the cut one.</summary>
@@ -102,17 +105,21 @@ public sealed class Qwen3VlTextDecoder : IDisposable
     }
 
     /// <summary>Makes the weights resident on their devices: every weight on a single device backend, or each stage's weights on its backend up to
-    /// that device's free memory less a 2 GiB reserve (what does not fit is uploaded when an op reads it). Nothing on the CPU.</summary>
+    /// that device's free memory less a 2 GiB reserve (what does not fit is uploaded when an op reads it). Nothing on the CPU. A load through the quant
+    /// cache then advises away the cache's file pages under the resident weights (<see cref="EngineKnobs.DropResidentFilePages"/>).</summary>
     public void PreloadWeights(IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(backend);
         GenericTransformer model = Model;
         if (Placement is { IsSingle: false } placement)
         {
-            StagedWeightPreload.Preload(model, placement);
+            StagedWeightPreload.Preload(model, placement, dropFilePages: _fromQuantCache);
             return;
         }
-        if (backend is not CpuBackend) backend.PreloadWeightGroups(model.EnumerateWeightGroups(includeRedundantSplits: false));
+        if (backend is CpuBackend) return;
+        backend.PreloadWeightGroups(model.EnumerateWeightGroups(includeRedundantSplits: false));
+        if (EngineKnobs.DropResidentFilePages.Value ?? _fromQuantCache)
+            StagedWeightPreload.TryReleaseResidentFilePages(model, backend, 0, Config.Text.NumLayers, true, true, "decoder");
     }
 
     /// <inheritdoc/>
@@ -180,11 +187,11 @@ public sealed class Qwen3VlTextDecoder : IDisposable
             checkpoint.Dispose();
             throw;
         }
-        return Build(weights, owner, config, backend, origin, adapter, options);
+        return Build(weights, owner, config, backend, origin, adapter, options, fromQuantCache: true);
     }
 
     private static Qwen3VlTextDecoder Build(IReadOnlyDictionary<string, Tensor> weights, IDisposable? weightOwner, Qwen3VlConfig config,
-        IBackend? backend, string origin, Qwen3VlTextAdapter? adapter, Qwen3VlTextLoadOptions? options)
+        IBackend? backend, string origin, Qwen3VlTextAdapter? adapter, Qwen3VlTextLoadOptions? options, bool fromQuantCache = false)
     {
         List<Tensor> converted = [];
         GenericTransformer? model = null;
@@ -228,7 +235,8 @@ public sealed class Qwen3VlTextDecoder : IDisposable
             }
             model = new GenericTransformer(config.Text);
             model.LoadWeights(w, prefix, LmHeadKey);
-            return new Qwen3VlTextDecoder(config, model, weightOwner, converted, adapter, placement is { IsSingle: false } ? placement : null);
+            return new Qwen3VlTextDecoder(config, model, weightOwner, converted, adapter, placement is { IsSingle: false } ? placement : null,
+                fromQuantCache);
         }
         catch
         {
