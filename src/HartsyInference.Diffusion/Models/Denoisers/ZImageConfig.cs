@@ -2,9 +2,25 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
+/// <summary>How padded token slots are filled and whether they take part in attention.</summary>
+public enum ZImagePadStrategy
+{
+    /// <summary>Z-Image-Turbo and Base: padded slots get the learned <c>cap_pad_token</c> / <c>x_pad_token</c> and are
+    /// attended like real tokens. The default; byte-identical to the baseline.</summary>
+    Learned,
+
+    /// <summary>Ming-Image (Design): padded slots are zero-filled and excluded as attention keys through an additive
+    /// key bias, so no pad content can reach a valid token. The learned pad tokens are not read.</summary>
+    ZeroMasked,
+}
+
 /// <summary>Configuration for Z-Image transformers (Tongyi Lab, Apache 2.0). Lumina2/NextDiT architecture: 30 main DiT layers + 2 noise refiner blocks + 2 context refiner blocks. RMSNorm everywhere, multi-axis RoPE [32,48,48] θ=256, AdaLN with 4 outputs, SwiGLU FFN. See docs/Research/Z_IMAGE_ARCHITECTURE.md.</summary>
 public sealed record ZImageConfig
 {
+    /// <summary>Padding strategy for the image and caption sequences. <see cref="ZImagePadStrategy.Learned"/> is the
+    /// default and must stay bit-identical; <see cref="ZImagePadStrategy.ZeroMasked"/> is the Ming-Image route.</summary>
+    public ZImagePadStrategy PadStrategy { get; init; } = ZImagePadStrategy.Learned;
+
     /// <summary>Whether these are the undistilled Base weights. Base uses the official shift=6 schedule and keeps
     /// its transformer token stream in F32: its wider activation range is not covered by Turbo's F16 sandwich
     /// damping audit.</summary>
@@ -36,9 +52,6 @@ public sealed record ZImageConfig
 
     /// <summary>Caption feature dim into the transformer (2560, matches Qwen3-4B hidden_size). cap_embedder projects this to HiddenSize.</summary>
     public int CapFeatDim { get; init; } = 2560;
-
-    /// <summary>AdaLN embedding dim (256). Linear projects min(HiddenSize, 256) → 4*HiddenSize per modulation site.</summary>
-    public int AdaLNEmbedDim { get; init; } = 256;
 
     /// <summary>RMSNorm epsilon throughout.</summary>
     public float NormEps { get; init; } = 1e-5f;
@@ -120,10 +133,11 @@ public sealed record ZImageConfig
             ffnDim = (int)w1.Shape[0];
         }
 
+        // The converter emits the fused qkv weight ([3·hidden, hidden]); no to_q key exists after conversion.
         int hidden = 3840;
-        if (weights.TryGetValue("layers.0.attention.to_q.weight", out Tensor? toQ))
+        if (weights.TryGetValue("layers.0.attention.qkv.weight", out Tensor? qkv))
         {
-            hidden = (int)toQ.Shape[0];
+            hidden = (int)qkv.Shape[1];
         }
 
         return new ZImageConfig

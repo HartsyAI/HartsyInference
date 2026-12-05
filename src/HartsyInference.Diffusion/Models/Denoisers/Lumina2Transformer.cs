@@ -260,7 +260,7 @@ public sealed unsafe class Lumina2Transformer : IDisposable
         }
         else
         {
-            concat = ConcatAlongSeqDim(refinedCaption, refinedImage, batch, capLen, imgLen, hidden);
+            concat = DiTUtils.ConcatAlongSeqDim(refinedCaption, refinedImage);
         }
         refinedImage.Dispose();   // refinedCaption is cache-owned — not disposed here
 
@@ -404,7 +404,7 @@ public sealed unsafe class Lumina2Transformer : IDisposable
         }
         else
         {
-            concat = ConcatAlongSeqDim(refinedCaption, refinedImage, batch, capLen, imgLen, hidden);
+            concat = DiTUtils.ConcatAlongSeqDim(refinedCaption, refinedImage);
         }
         refinedImage.Dispose();
         refinedCaption.Dispose();
@@ -615,27 +615,6 @@ public sealed unsafe class Lumina2Transformer : IDisposable
                     }
                 }
             }
-        }
-        return output;
-    }
-
-    /// <summary>Concatenates two [B, S1, D] and [B, S2, D] tensors along the sequence dimension.</summary>
-    internal static Tensor ConcatAlongSeqDim(Tensor a, Tensor b, int batch, int seqA, int seqB, int dim)
-    {
-        int totalSeq = seqA + seqB;
-        TensorShape outShape = new TensorShape(batch, totalSeq, dim);
-        Tensor output = new Tensor(outShape, a.DType);
-
-        float* aPtr = (float*)a.DataPointer;
-        float* bPtr = (float*)b.DataPointer;
-        float* outPtr = (float*)output.DataPointer;
-
-        for (int bi = 0; bi < batch; bi++)
-        {
-            long aBytes = (long)seqA * dim * sizeof(float);
-            long bBytes = (long)seqB * dim * sizeof(float);
-            Buffer.MemoryCopy(aPtr + bi * seqA * dim, outPtr + bi * totalSeq * dim, aBytes, aBytes);
-            Buffer.MemoryCopy(bPtr + bi * seqB * dim, outPtr + bi * totalSeq * dim + seqA * dim, bBytes, bBytes);
         }
         return output;
     }

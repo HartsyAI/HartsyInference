@@ -102,6 +102,21 @@ public sealed record VaeConfig
     /// <summary>Preset for Z-Image (reuses Flux.1 VAE verbatim — same scale=0.3611, shift=0.1159, 16 channels, 8× downscale).</summary>
     public static VaeConfig ZImage => Flux;
 
+    /// <summary>Preset for Ming-Image-0.2-Design's VAE: the Qwen-Image VAE architecture with a 4-channel (RGBA) decoder head,
+    /// 16 latent channels, 8× downscale. The rescale is scalar, <c>latent / 8.0064</c>, with no shift and no per-channel
+    /// mean/std (the path <c>QwenImageVaeDecoder</c> takes when <see cref="LatentsMean"/> is null). The encoder stays
+    /// 3-channel here; 4-channel encode belongs to the Ming edit milestone. Division and the alpha mapping are cited in
+    /// <see cref="MingImageVaeOutput"/> (inclusionAI/Ming-Image@041945f5).</summary>
+    public static VaeConfig MingImage => new()
+    {
+        LatentChannels = 16,
+        ScalingFactor = 8.0064f,
+        ShiftFactor = 0.0f,
+        UsePostQuantConv = false,
+        UseQuantConv = false,
+        SampleSize = 1024,
+    };
+
     /// <summary>Preset for AuraFlow (reuses SDXL-compatible VAE with 4-channel latent).</summary>
     public static VaeConfig AuraFlow => Sdxl;
 
