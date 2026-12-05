@@ -25,6 +25,23 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
     /// memory-tracking device behind. The service owns what it returns.</summary>
     internal Func<DeviceKind, IBackend>? IntentBackendFactory { get; init; }
 
+    /// <summary>Opens the resolved recogniser; null opens it on the engine (<see cref="DuoSpeechSelection"/>). The seam the tests put a scripted
+    /// recogniser behind to see which selection the service opens. The session owns what it returns.</summary>
+    internal Func<DuoSpeechSelection, CancellationToken, Task<IDuoUserSpeechTranscriber>>? TranscriberFactory { get; init; }
+
+    /// <summary>The request's recogniser, resolved, or null for typed turns only.</summary>
+    /// <exception cref="ArgumentException">An engine without a model, an unknown engine, or a reference that is not one.</exception>
+    /// <exception cref="FileNotFoundException">The recogniser's files are not on disk; nothing is downloaded.</exception>
+    internal static DuoSpeechSelection? SpeechSelection(DuoConversationRequest request)
+    {
+        if (request.SpeechModel is null)
+        {
+            return request.SpeechEngine is null ? null
+                : throw new ArgumentException("A speech engine needs a speech model: the files it opens from.", nameof(request));
+        }
+        return DuoSpeechSelection.Resolve(request.SpeechEngine, request.SpeechModel);
+    }
+
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
     private const int StillWidth = 96, StillHeight = 72;
 
@@ -59,6 +76,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         {
             throw new ArgumentException("A quantized Intent needs IntentQuantCache, the file its converted weights are cached in.", nameof(request));
         }
+        // Resolved before anything loads, through the resolver the CLI and the HTTP open check with, so all three refuse alike.
+        DuoSpeechSelection? speech = SpeechSelection(request);
 
         VideoRequest video = new()
         {
@@ -92,9 +111,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 });
                 new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
             }
-            transcriber = request.SpeechModel is { } speech
-                ? await WhisperDuoUserSpeechTranscriber.OpenAsync(engine, model: speech, cancel: cancel).ConfigureAwait(false)
-                : null;
+            transcriber = speech is null ? null
+                : await (TranscriberFactory ?? ((selection, token) => selection.OpenAsync(engine, token)))(speech, cancel).ConfigureAwait(false);
 
             // The Intent's own backends: its packed route turns off cached weight casts on the backends it is given, which must not change the
             // engine's shared one.

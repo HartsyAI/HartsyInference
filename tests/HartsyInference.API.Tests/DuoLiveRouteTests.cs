@@ -136,6 +136,9 @@ public sealed class DuoLiveRouteTests : IAsyncLifetime
         await AssertRefused(new { session = Open(), leadChunks = 99 }, 400, "leadChunks");
         await AssertRefused(new { session = Open(), inputSampleRate = 48_000 }, 400, "16 kHz");
         await AssertRefused(new { session = Open(voice: true) }, 400, "Duo v1 has no voice input");
+        // The recogniser is checked by the HTTP open's code too.
+        await AssertRefused(new { session = Open(speechModel: "whisper:base", speechEngine: "deepspeech") }, 400, "Unknown speech engine");
+        await AssertRefused(new { session = Open(speechModel: "whisper:base") }, 404, "audio/stt/openai--whisper-base under the models root");
         await AssertRefused("not json", 400, "not valid JSON");
 
         HttpResponseMessage opened = await _http.PostAsJsonAsync("/v1/native/duo/sessions", Open());
@@ -216,7 +219,7 @@ public sealed class DuoLiveRouteTests : IAsyncLifetime
         }
     }
 
-    private static object Open(bool voice = false, string modelPath = "release") => new
+    private static object Open(bool voice = false, string modelPath = "release", string? speechModel = null, string? speechEngine = null) => new
     {
         model = DuoConversationRelease.Family,
         modelPath,
@@ -227,6 +230,8 @@ public sealed class DuoLiveRouteTests : IAsyncLifetime
         steps = DuoReleaseFixture.Steps,
         maxNewTokens = 3,
         maxIntentTokens = 4096,
+        speechModel,
+        speechEngine,
         voice = voice ? new { data = Convert.ToBase64String([1, 2, 3]) } : null,
     };
 }

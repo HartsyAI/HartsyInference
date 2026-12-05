@@ -90,8 +90,14 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         public string? UserImage { get; init; }
 
         [CommandOption("--speech-model")]
-        [Description("Whisper model folder for spoken turns, a local path (an id would download); required when the script has a wav turn.")]
+        [Description("The recogniser's files for spoken turns; required when the script has a wav turn. Whisper: an id found under the models "
+            + "root (whisper:base looks in audio/stt/openai--whisper-base) or a model folder. qwen3-asr: the release's speech folder (recognizer/ "
+            + "and forced-aligner/). Nothing is downloaded.")]
         public string? SpeechModel { get; init; }
+
+        [CommandOption("--speech-engine")]
+        [Description("The recogniser for spoken turns: whisper (default) or qwen3-asr, Duo's own. Needs --speech-model.")]
+        public string? SpeechEngine { get; init; }
 
         [CommandOption("--max-new-tokens")]
         [Description("Most tokens the Intent decodes per chunk (default 128).")]
@@ -173,6 +179,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             MaxIntentTokens = settings.MaxIntentTokens,
             IntentQuant = quant, IntentQuantCache = settings.IntentQuantCache, IntentExtraDevices = Devices(settings.IntentDevices),
             IntentStageLayers = Split(settings.IntentSplit), UserImage = user, SpeechModel = settings.SpeechModel,
+            SpeechEngine = settings.SpeechEngine,
         }, cancel.Token).GetAwaiter().GetResult();
         double openSeconds = watch.Elapsed.TotalSeconds;
         AnsiConsole.MarkupLine(Markup.Escape(string.Create(CultureInfo.InvariantCulture,
@@ -227,11 +234,17 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         }
         if (script.HasSpeech && string.IsNullOrWhiteSpace(settings.SpeechModel))
         {
-            return "The script has spoken turns; name a recogniser with --speech-model.";
+            return "The script has spoken turns; name a recogniser with --speech-model (a Whisper id or folder, or with --speech-engine qwen3-asr "
+                + "the release's speech folder).";
         }
-        if (settings.SpeechModel is { } speech && !File.Exists(speech) && !Directory.Exists(speech))
+        if (settings.SpeechModel is null && settings.SpeechEngine is not null)
         {
-            return $"--speech-model: '{speech}' is not a local file or folder; nothing is downloaded, so give the Whisper model's path.";
+            return "--speech-engine needs --speech-model, the files the recogniser opens from.";
+        }
+        // The engine resolves the same way when it opens, so a reference refused here would be refused there with this message.
+        if (settings.SpeechModel is { } speech && DuoSpeechSelection.Refusal(settings.SpeechEngine, speech) is { } heard)
+        {
+            return heard;
         }
         if (settings.Output is { } output && Directory.Exists(output) && Directory.EnumerateFileSystemEntries(output).Any())
         {

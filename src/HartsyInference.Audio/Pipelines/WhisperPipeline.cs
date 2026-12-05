@@ -106,6 +106,38 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         string repoDir = AudioModelCache.GetRepoDirectory(hfRepoId, "stt");
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
             .FetchAllAsync(hfRepoId, ModelFiles, category: "stt", ct: ct).ConfigureAwait(false);
+        return Build(hfRepoId, repoDir, fetched, cfg, resolvedCfg);
+    }
+
+    /// <summary>Loads a Whisper pipeline from a local folder holding <see cref="ModelFiles"/>, without touching the network. The
+    /// geometry is the release preset when <paramref name="modelName"/> (or the folder's name, with <c>--</c> read as <c>/</c>) is a
+    /// known release, else it is read from the folder's <c>config.json</c>.</summary>
+    /// <exception cref="FileNotFoundException">A required file is missing; the message names the file, not the folder.</exception>
+    public static WhisperPipeline LoadFromDirectory(string directory, string? modelName = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        Dictionary<string, string> files = new(StringComparer.Ordinal);
+        foreach (AudioModelFile file in ModelFiles)
+        {
+            string path = Path.Combine(directory, file.Name);
+            if (File.Exists(path))
+            {
+                files[file.Name] = path;
+            }
+            else if (file.Required)
+            {
+                throw new FileNotFoundException($"The Whisper folder has no {file.Name}.", file.Name);
+            }
+        }
+        string name = modelName ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)))
+            .Replace("--", "/", StringComparison.Ordinal);
+        WhisperConfig preset = KnownConfig(name) ?? ConfigFromJson(files["config.json"]);
+        return Build(name, directory, files, cfg: null, preset);
+    }
+
+    private static WhisperPipeline Build(string modelName, string repoDir, IReadOnlyDictionary<string, string> fetched, WhisperConfig? cfg,
+        WhisperConfig resolvedCfg)
+    {
         if (cfg is null) resolvedCfg = ApplyCheckpointVocab(resolvedCfg, fetched["config.json"]);
 
         SafeTensorsLoader loader = new();
@@ -124,7 +156,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
             ? WhisperDecodeSuppression.Load(generationConfig)
             : WhisperDecodeSuppression.None;
         IReadOnlyList<WhisperAlignmentHead> alignmentHeads = WhisperAlignmentHeads.Resolve(generationConfig, resolvedCfg);
-        return new WhisperPipeline(hfRepoId, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
+        return new WhisperPipeline(modelName, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
     }
 
     /// <summary>Convenience: transcribe a WAV file. Auto-resamples to 16 kHz and
@@ -449,7 +481,39 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
     /// <summary>Infers a <see cref="WhisperConfig"/> from a HuggingFace repo name. Covers
     /// the official OpenAI releases (multilingual and <c>.en</c>) plus the distil-whisper variants.
     /// Falls back to a load from the repo's <c>config.json</c> for unrecognized names (future work).</summary>
-    public static WhisperConfig InferConfig(string hfRepoId)
+    public static WhisperConfig InferConfig(string hfRepoId) => KnownConfig(hfRepoId) ?? throw new ArgumentException(
+        $"Unknown Whisper repo '{hfRepoId}'. Pass an explicit WhisperConfig to LoadAsync.", nameof(hfRepoId));
+
+    /// <summary>The geometry a folder's <c>config.json</c> gives, in Hugging Face's Whisper field names, for a checkpoint that is not a
+    /// known release. The language count follows the vocabulary: v3 and later (51,866 entries) added Cantonese.</summary>
+    private static WhisperConfig ConfigFromJson(string configJsonPath)
+    {
+        using FileStream fs = File.OpenRead(configJsonPath);
+        using JsonDocument doc = JsonDocument.Parse(fs);
+        JsonElement root = doc.RootElement;
+        int Int(string name, int fallback) => root.TryGetProperty(name, out JsonElement e) && e.TryGetInt32(out int v) ? v : fallback;
+        WhisperConfig defaults = new();
+        int vocab = Int("vocab_size", defaults.VocabSize);
+        return new WhisperConfig
+        {
+            VocabSize = vocab,
+            IsMultilingual = vocab >= WhisperTokenizer.MultilingualVocabSize,
+            NumMelBins = Int("num_mel_bins", defaults.NumMelBins),
+            MaxAudioPositions = Int("max_source_positions", defaults.MaxAudioPositions),
+            MaxTextPositions = Int("max_target_positions", defaults.MaxTextPositions),
+            EncoderLayers = Int("encoder_layers", defaults.EncoderLayers),
+            DecoderLayers = Int("decoder_layers", defaults.DecoderLayers),
+            HiddenSize = Int("d_model", defaults.HiddenSize),
+            NumHeads = Int("encoder_attention_heads", defaults.NumHeads),
+            IntermediateSize = Int("encoder_ffn_dim", defaults.IntermediateSize),
+            PadTokenId = Int("pad_token_id", defaults.PadTokenId),
+            ScaleEmbedding = root.TryGetProperty("scale_embedding", out JsonElement scale) && scale.ValueKind == JsonValueKind.True,
+            LanguageCount = vocab >= 51_866 ? 100 : 99,
+        };
+    }
+
+    /// <summary>The preset of a known release, or null.</summary>
+    private static WhisperConfig? KnownConfig(string hfRepoId)
     {
         string lower = hfRepoId.ToLowerInvariant();
         return lower switch
@@ -470,9 +534,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
             "distil-whisper/distil-large-v3.5" => WhisperConfig.DistilLargeV3_5,
             "distil-whisper/distil-medium.en" => WhisperConfig.DistilMediumEn,
             "distil-whisper/distil-small.en" => WhisperConfig.DistilSmallEn,
-            _ => throw new ArgumentException(
-                $"Unknown Whisper repo '{hfRepoId}'. Pass an explicit WhisperConfig to LoadAsync.",
-                nameof(hfRepoId)),
+            _ => null,
         };
     }
 

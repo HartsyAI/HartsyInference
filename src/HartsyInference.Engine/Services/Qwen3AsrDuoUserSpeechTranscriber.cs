@@ -40,13 +40,15 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     private readonly CancellationToken _cancel;
     private readonly Qwen3AsrOptions _asrOptions;
     private readonly DuoUserSpeechWindow _window;
+    private readonly bool _disposedInsideDeviceSlot;
     private int _disposed;
 
     /// <summary>Wraps <paramref name="recognizer"/>, which must have its aligner and which this transcriber then owns, running
     /// on <paramref name="backend"/>. <paramref name="sessionCancel"/> stops a decode in progress (the step then throws
-    /// <see cref="OperationCanceledException"/> and the session does not advance).</summary>
+    /// <see cref="OperationCanceledException"/> and the session does not advance). With <paramref name="disposedInsideDeviceSlot"/> the owner
+    /// disposes it while holding the slot <paramref name="acquireDevice"/> takes, so the release does not take it again: the slot is not re-entrant.</summary>
     public Qwen3AsrDuoUserSpeechTranscriber(Qwen3AsrRecognizer recognizer, IBackend backend, DuoUserSpeechOptions? options = null,
-        Func<IDisposable>? acquireDevice = null, CancellationToken sessionCancel = default)
+        Func<IDisposable>? acquireDevice = null, CancellationToken sessionCancel = default, bool disposedInsideDeviceSlot = false)
     {
         ArgumentNullException.ThrowIfNull(recognizer);
         ArgumentNullException.ThrowIfNull(backend);
@@ -57,6 +59,7 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         _backend = backend;
         _acquireDevice = acquireDevice;
         _cancel = sessionCancel;
+        _disposedInsideDeviceSlot = disposedInsideDeviceSlot;
         LiveTokenLimit = TokenLimit(resolved.ContextChunks);
         _asrOptions = new Qwen3AsrOptions { MaxNewTokens = LiveTokenLimit };
     }
@@ -81,20 +84,31 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     public static (string Recognizer, string Aligner) BundleFolders(string bundleRoot)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(bundleRoot);
-        return (Path.Combine(bundleRoot, "speech", "recognizer"), Path.Combine(bundleRoot, "speech", "forced-aligner"));
+        return SpeechFolders(Path.Combine(bundleRoot, "speech"));
+    }
+
+    /// <summary>The recogniser and aligner folders of a release's speech folder: <c>recognizer</c> and <c>forced-aligner</c> under
+    /// <paramref name="speechRoot"/>.</summary>
+    public static (string Recognizer, string Aligner) SpeechFolders(string speechRoot)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(speechRoot);
+        return (Path.Combine(speechRoot, "recognizer"), Path.Combine(speechRoot, "forced-aligner"));
     }
 
     /// <summary>Loads both checkpoints from their folders and opens the transcriber on <paramref name="engine"/>'s compute
-    /// backend, taking the device slot around each decode.</summary>
+    /// backend, taking the device slot around each decode. With <paramref name="disposedInsideDeviceSlot"/> the owner disposes it while
+    /// holding that slot (a conversation releases its parts inside the device slots), so the release does not take it again: the slot
+    /// is not re-entrant.</summary>
     public static Qwen3AsrDuoUserSpeechTranscriber Open(InferenceEngine engine, string recognizerDirectory, string alignerDirectory,
-        DuoUserSpeechOptions? options = null, CancellationToken sessionCancel = default)
+        DuoUserSpeechOptions? options = null, CancellationToken sessionCancel = default, bool disposedInsideDeviceSlot = false)
     {
         ArgumentNullException.ThrowIfNull(engine);
         IBackend backend = engine.ComputeBackend;
         Qwen3AsrRecognizer recognizer = Qwen3AsrRecognizer.Open(recognizerDirectory, alignerDirectory);
         try
         {
-            return new Qwen3AsrDuoUserSpeechTranscriber(recognizer, backend, options, () => DeviceGate.Acquire(backend), sessionCancel);
+            return new Qwen3AsrDuoUserSpeechTranscriber(recognizer, backend, options, () => DeviceGate.Acquire(backend), sessionCancel,
+                disposedInsideDeviceSlot);
         }
         catch
         {
@@ -131,7 +145,7 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         try
         {
             // The backend's device cache is not tied to the host tensors' lifetime.
-            using (_acquireDevice?.Invoke())
+            using (_disposedInsideDeviceSlot ? null : _acquireDevice?.Invoke())
             {
                 _backend.FreeWeights(_recognizer.EnumerateWeights());
             }

@@ -62,9 +62,13 @@ public sealed record DuoConversationRequest
     /// camera.</summary>
     public ImageData? UserImage { get; init; }
 
-    /// <summary>The recogniser for spoken turns (a Whisper id or path, see <see cref="Services.WhisperDuoUserSpeechTranscriber"/>); null takes
-    /// text turns only.</summary>
+    /// <summary>The recogniser's files for spoken turns, resolved by <see cref="Services.DuoSpeechSelection"/>: for Whisper an id
+    /// (<c>whisper:base</c>, found only under the models root) or a checkpoint folder; for Qwen3-ASR the release's speech folder. Null takes
+    /// typed turns only. Nothing is downloaded.</summary>
     public string? SpeechModel { get; init; }
+
+    /// <summary>The recogniser: <c>whisper</c> (null, the default) or <c>qwen3-asr</c>. It needs <see cref="SpeechModel"/>.</summary>
+    public string? SpeechEngine { get; init; }
 
     /// <summary>A voice clip for the assistant. Duo v1 has no voice input, so a request that sets it is refused.</summary>
     public AudioClip? Voice { get; init; }

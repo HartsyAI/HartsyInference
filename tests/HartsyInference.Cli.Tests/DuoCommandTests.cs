@@ -37,8 +37,7 @@ public sealed class DuoCommandTests : IDisposable
         Assert.Contains("--intent-quant-cache", DuoCommand.Refusal(Settings(quant: "q6_k"), text), StringComparison.Ordinal);
         Assert.Contains("--intent-split", DuoCommand.Refusal(Settings(split: "30,x"), text), StringComparison.Ordinal);
         Assert.Contains("ffmpeg ('no-such-ffmpeg-here') does not run", DuoCommand.Refusal(ok, text), StringComparison.Ordinal);
-        Assert.Contains("nothing is downloaded, so give the Whisper model's path",
-            DuoCommand.Refusal(Settings(speech: "whisper:base"), spoken), StringComparison.Ordinal);
+        Assert.Contains("--speech-engine needs --speech-model", DuoCommand.Refusal(Settings(speechEngine: "qwen3-asr"), text), StringComparison.Ordinal);
         Assert.Contains("is not empty", DuoCommand.Refusal(Settings(output: _dir), text), StringComparison.Ordinal);
     }
 
@@ -172,10 +171,24 @@ public sealed class DuoCommandTests : IDisposable
         public void Intercept(CommandContext context, CommandSettings settings) => Seen = settings as DuoCommand.Settings;
     }
 
+    [Fact]
+    public void SpeechEngineAndModelBindThroughTheParser_AndHelpListsThem()
+    {
+        (_, DuoCommand.Settings? seen, _) = Parse("duo", Path.Combine(_dir, "no-such-script"), "--speech-engine", "qwen3-asr", "--speech-model", _dir);
+        Assert.NotNull(seen);
+        Assert.Equal("qwen3-asr", seen.SpeechEngine);
+        Assert.Equal(_dir, seen.SpeechModel);
+
+        (_, _, string help) = Parse("duo", "--help");
+        string flat = string.Join(' ', help.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("--speech-engine", flat, StringComparison.Ordinal);
+        Assert.Contains("whisper (default) or qwen3-asr", flat, StringComparison.Ordinal);
+    }
+
     private DuoCommand.Settings Settings(string? modelPath = "", string? quant = null, string? split = null, string? speech = null,
-        string? output = null, string backend = "auto", int? gpu = null, string? devices = null) => new()
+        string? output = null, string backend = "auto", int? gpu = null, string? devices = null, string? speechEngine = null) => new()
     {
         Script = _dir, ModelPath = modelPath == "" ? _dir : modelPath, IntentQuant = quant, IntentSplit = split, Ffmpeg = "no-such-ffmpeg-here",
-        SpeechModel = speech, Output = output, Backend = backend, Gpu = gpu, IntentDevices = devices,
+        SpeechModel = speech, SpeechEngine = speechEngine, Output = output, Backend = backend, Gpu = gpu, IntentDevices = devices,
     };
 }

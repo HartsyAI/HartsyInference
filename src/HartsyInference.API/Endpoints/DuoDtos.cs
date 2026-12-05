@@ -48,8 +48,14 @@ public sealed class NativeDuoOpenRequest
     /// <summary>A base64 still of the user shown to the Intent as every chunk's video; null shows mid-grey.</summary>
     public string? UserImage { get; set; }
 
-    /// <summary>The recogniser for spoken turns (a Whisper id); null takes typed turns only.</summary>
+    /// <summary>The recogniser's files for spoken turns; null takes typed turns only. For <c>whisper</c>, an id found only under the models root
+    /// (<c>whisper:base</c> reads <c>audio/stt/openai--whisper-base</c>) or a Whisper model folder; for <c>qwen3-asr</c>, the release's speech
+    /// folder (holding <c>recognizer/</c> and <c>forced-aligner/</c>). A folder is a path under the models root, relative to it or absolute.
+    /// Nothing is downloaded.</summary>
     public string? SpeechModel { get; set; }
+
+    /// <summary>The recogniser: <c>whisper</c> (default) or <c>qwen3-asr</c>, Duo's own. Needs <see cref="SpeechModel"/>.</summary>
+    public string? SpeechEngine { get; set; }
 
     /// <summary>A voice clip for the assistant. Duo v1 has no voice input, so a request that sets it is refused with a 400.</summary>
     public AudioClip? Voice { get; set; }

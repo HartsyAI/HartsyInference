@@ -1,11 +1,12 @@
 using System.Text.RegularExpressions;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Gguf;
 
 namespace HartsyInference.API.Endpoints;
 
 /// <summary>Over HTTP every path a Duo conversation request names lies under the models root, the rule <see cref="DuoRunFolderGate"/> applies to a
-/// run folder: the release folder, the Intent's quant cache and the recogniser. The quant cache defaults to a server-chosen file under the models
+/// run folder: the release folder, the Intent's quant cache and the recogniser's folder (a Whisper id resolves only under it too). The quant cache defaults to a server-chosen file under the models
 /// root's <c>_cache</c> folder. A refusal repeats the value as the client sent it, never a resolved server path.</summary>
 internal static partial class DuoConversationGate
 {
@@ -21,11 +22,10 @@ internal static partial class DuoConversationGate
             return refused;
         }
         request.ModelPath = release;
-        if (Resolve(request.SpeechModel, modelsRoot, "speechModel", requiredKind: Kind.Existing, out string? speech) is { } speechRefused)
+        if (ConfineSpeech(request, modelsRoot) is { } speechRefused)
         {
             return speechRefused;
         }
-        request.SpeechModel = speech;
         if (Resolve(request.IntentQuantCache, modelsRoot, "intentQuantCache", requiredKind: Kind.Any, out string? cache) is { } cacheRefused)
         {
             return cacheRefused;
@@ -49,6 +49,47 @@ internal static partial class DuoConversationGate
             }
         }
         return null;
+    }
+
+    /// <summary>The recogniser: the engine's name checked, a folder confined under the models root and resolved in place, then both checked by the
+    /// engine's own resolver (<see cref="DuoSpeechSelection"/>), which a Whisper id resolves only under the models root. The resolver's messages
+    /// name no absolute path.</summary>
+    private static IResult? ConfineSpeech(NativeDuoOpenRequest request, string modelsRoot)
+    {
+        string engine;
+        try
+        {
+            engine = DuoSpeechSelection.EngineName(request.SpeechEngine);
+        }
+        catch (ArgumentException ex)
+        {
+            return Refuse("speechEngine:", ex.Message);
+        }
+        if (request.SpeechModel is not { } speech)
+        {
+            return request.SpeechEngine is null ? null : Refuse("speechEngine", "needs speechModel, the files the recogniser opens from.");
+        }
+        if (engine == DuoSpeechSelection.Qwen3Asr || !DuoSpeechSelection.IsWhisperId(speech))
+        {
+            if (Resolve(speech, modelsRoot, "speechModel", requiredKind: Kind.Folder, out string? folder) is { } refused)
+            {
+                return refused;
+            }
+            request.SpeechModel = folder;
+        }
+        try
+        {
+            DuoSpeechSelection.Resolve(engine, request.SpeechModel!);
+            return null;
+        }
+        catch (FileNotFoundException ex)
+        {
+            return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status404NotFound, $"speechModel: {ex.Message}", "invalid_request_error");
+        }
+        catch (ArgumentException ex)
+        {
+            return Refuse("speechModel:", ex.Message);
+        }
     }
 
     private enum Kind

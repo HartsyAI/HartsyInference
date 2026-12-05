@@ -97,12 +97,7 @@ internal static class SttCatalog
         LoadAsync = async (repo, cancel) =>
         {
             WhisperPipeline pipeline = await WhisperPipeline.LoadAsync(repo, ct: cancel).ConfigureAwait(false);
-            return new SttRunner((backend, audio, request) =>
-                pipeline.TranscribeAudio(backend, audio, 16_000, ToWhisperOptions(request, pipeline.IsMultilingual)), pipeline)
-            {
-                MaxInputSeconds = WhisperPipeline.WindowSeconds,
-                Timed = (backend, audio, request) => TimedWhisper(pipeline, backend, audio, request),
-            };
+            return WhisperRunner(pipeline);
         },
     };
 
@@ -114,12 +109,7 @@ internal static class SttCatalog
         LoadAsync = async (repo, cancel) =>
         {
             WhisperPipeline pipeline = await WhisperPipeline.LoadAsync(repo, ct: cancel).ConfigureAwait(false);
-            return new SttRunner((backend, audio, request) =>
-                pipeline.TranscribeAudio(backend, audio, 16_000, ToWhisperOptions(request, pipeline.IsMultilingual)), pipeline)
-            {
-                MaxInputSeconds = WhisperPipeline.WindowSeconds,
-                Timed = (backend, audio, request) => TimedWhisper(pipeline, backend, audio, request),
-            };
+            return WhisperRunner(pipeline);
         },
     };
 
@@ -233,6 +223,20 @@ internal static class SttCatalog
             };
         },
     };
+
+    /// <summary>The batch Whisper runner over <paramref name="pipeline"/>, which it owns: plain and timed decodes of one 30 s window.
+    /// Whisper and distil-whisper load through it, whether from a repo or a local folder.</summary>
+    internal static ISttRunner WhisperRunner(WhisperPipeline pipeline) => new SttRunner((backend, audio, request) =>
+        pipeline.TranscribeAudio(backend, audio, 16_000, ToWhisperOptions(request, pipeline.IsMultilingual)), pipeline)
+    {
+        MaxInputSeconds = WhisperPipeline.WindowSeconds,
+        Timed = (backend, audio, request) => TimedWhisper(pipeline, backend, audio, request),
+    };
+
+    /// <summary>Whether <paramref name="id"/> is a catalog family that times words (Whisper and distil-whisper), so it can hear a Duo
+    /// conversation.</summary>
+    internal static bool TimesWords(string id) =>
+        Registry.TryGetValue(id ?? string.Empty, out SttModelDescriptor? descriptor) && (descriptor == Whisper || descriptor == DistilWhisper);
 
     /// <summary>The Whisper family's timed decode: one span per word, aligned through cross-attention, when the
     /// request asks for word timestamps (aligning its known text when it has one); otherwise the model's native
