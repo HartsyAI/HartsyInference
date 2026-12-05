@@ -106,7 +106,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
 
     /// <summary>Makes the weights resident on their devices: every weight on a single device backend, or each stage's weights on its backend up to
     /// that device's free memory less a 2 GiB reserve (what does not fit is uploaded when an op reads it). Nothing on the CPU. A load through the quant
-    /// cache then gives back the cache's file pages under the resident weights (<see cref="EngineKnobs.DropResidentFilePages"/>).</summary>
+    /// cache then advises away the cache's file pages under the resident weights (<see cref="EngineKnobs.DropResidentFilePages"/>).</summary>
     public void PreloadWeights(IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -119,7 +119,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         if (backend is CpuBackend) return;
         backend.PreloadWeightGroups(model.EnumerateWeightGroups(includeRedundantSplits: false));
         if (EngineKnobs.DropResidentFilePages.Value ?? _fromQuantCache)
-            StagedWeightPreload.ReleaseResidentFilePages(model, backend, 0, Config.Text.NumLayers, true, true, "decoder");
+            StagedWeightPreload.TryReleaseResidentFilePages(model, backend, 0, Config.Text.NumLayers, true, true, "decoder");
     }
 
     /// <inheritdoc/>

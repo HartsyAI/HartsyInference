@@ -38,25 +38,41 @@ internal static class StagedWeightPreload
                 $"[preload] stage {s} [{stage.StartLayer},{stage.EndLayer}) kept={stageLoad.Count} on its device.");
             stage.Backend.PreloadWeights(stageLoad);
             if (EngineKnobs.DropResidentFilePages.Value ?? dropFilePages)
-                ReleaseResidentFilePages(model, stage.Backend, stage.StartLayer, stage.EndLayer, s == 0, last, $"stage {s}");
+                TryReleaseResidentFilePages(model, stage.Backend, stage.StartLayer, stage.EndLayer, s == 0, last, $"stage {s}");
         }
     }
 
-    /// <summary>Gives back the mapped file pages of the weights in layers <c>[start, end)</c> (and the stage's non-layer weights) that are resident on
-    /// <paramref name="backend"/>, plus the split gate/up and q/k/v originals of each layer whose weights are all resident: their bytes reach the device
-    /// only through the fused copy. Nothing else is touched, so a weight that streams per use keeps its pages.</summary>
-    /// <returns>The bytes the kernel was advised to drop (0 off Linux).</returns>
+    /// <summary><see cref="ReleaseResidentFilePages"/> as a best-effort step: a failure is logged and the load goes on with the pages kept.</summary>
+    public static long TryReleaseResidentFilePages(GenericTransformer model, IBackend backend, int start, int end, bool isFirstStage, bool isLastStage,
+        string label)
+    {
+        try
+        {
+            return ReleaseResidentFilePages(model, backend, start, end, isFirstStage, isLastStage, label);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            HartsyInference.Core.Logging.Logs.Warning($"[preload] {label}: advising the resident weights' file pages away failed; they stay cached. {ex.Message}");
+            return 0;
+        }
+    }
+
+    /// <summary>Advises away the mapped file pages of the weights in layers <c>[start, end)</c> (and the stage's non-layer weights) that are resident on
+    /// <paramref name="backend"/>, plus the split gate/up and q/k/v originals of every fused layer: their bytes reach the device only through the fused
+    /// copy, resident or streamed. Nothing else is touched, so a weight that streams per use keeps its pages, and so does the embedding (a tied head
+    /// that is resident is still gathered on the host).</summary>
+    /// <returns>The bytes advised (0 off Linux).</returns>
     public static long ReleaseResidentFilePages(GenericTransformer model, IBackend backend, int start, int end, bool isFirstStage, bool isLastStage,
         string label)
     {
+        Tensor? embedding = model.EmbeddingTable;
         List<Tensor> release = [];
         foreach (Tensor t in model.EnumerateStageWeights(start, end, isFirstStage, isLastStage, includeRedundantSplits: false))
-            if (backend.IsWeightResident(t)) release.Add(t);
+            if (!ReferenceEquals(t, embedding) && backend.IsWeightResident(t)) release.Add(t);
         for (int layer = start; layer < end; layer++)
         {
             HashSet<Tensor> primary = new(model.EnumerateStageWeights(layer, layer + 1, false, false, includeRedundantSplits: false),
                 ReferenceEqualityComparer.Instance);
-            if (!primary.All(backend.IsWeightResident)) continue;
             foreach (Tensor t in model.EnumerateStageWeights(layer, layer + 1, false, false, includeRedundantSplits: true))
                 if (!primary.Contains(t)) release.Add(t);
         }
@@ -66,10 +82,10 @@ internal static class StagedWeightPreload
         long requested = ranges.Sum(static r => r.Length);
         long dropped = MappedFilePages.Drop(ranges);
         HartsyInference.Core.Logging.Logs.Info(OperatingSystem.IsLinux()
-            ? $"[preload] {label}: dropped {dropped / (1024.0 * 1024.0):F1} MiB of host file pages (of {requested / (1024.0 * 1024.0):F1} MiB mapped) "
-                + "under weights resident on the device."
-            : $"[preload] {label}: {requested / (1024.0 * 1024.0):F1} MiB of mapped weights are resident on the device; their file pages are left to "
-                + "the OS (dropping them is Linux only).");
+            ? $"[preload] {label}: advised away {dropped / (1024.0 * 1024.0):F1} MiB of host file pages (of {requested / (1024.0 * 1024.0):F1} MiB "
+                + "mapped) under weights resident on the device and split originals of fused layers."
+            : $"[preload] {label}: {requested / (1024.0 * 1024.0):F1} MiB of mapped weights are resident on the device or superseded by fused copies; "
+                + "their file pages are left to the OS (advising them away is Linux only).");
         return dropped;
     }
 }

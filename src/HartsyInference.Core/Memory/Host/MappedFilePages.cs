@@ -2,7 +2,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Memory.Host;
 
-/// <summary>Finds the file ranges borrowed tensors view and gives their pages back to the kernel once nothing on the host reads them.</summary>
+/// <summary>Finds the file ranges borrowed tensors view and advises their pages away once nothing on the host reads them.</summary>
 public static unsafe class MappedFilePages
 {
     /// <summary>The file ranges <paramref name="tensors"/> view, merged per mapping where they touch or overlap; owned tensors and views of
@@ -40,7 +40,7 @@ public static unsafe class MappedFilePages
         return merged;
     }
 
-    /// <summary>Drops the pages of each range (<see cref="MmapHandle.DropPages"/>) and returns the bytes the kernel was advised to drop: 0 off Linux.</summary>
+    /// <summary>Advises the pages of each range away (<see cref="MmapHandle.DropPages"/>) and returns the bytes advised: 0 off Linux.</summary>
     public static long Drop(IReadOnlyList<MappedFileRange> ranges)
     {
         ArgumentNullException.ThrowIfNull(ranges);

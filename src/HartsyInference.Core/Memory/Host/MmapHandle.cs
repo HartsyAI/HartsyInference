@@ -1,6 +1,7 @@
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
 using Microsoft.Win32.SafeHandles;
 
 namespace HartsyInference.Core.Memory.Host;
@@ -146,15 +147,14 @@ public sealed unsafe partial class MmapHandle : IDisposable
     [DllImport("libc", EntryPoint = "madvise")]
     private static extern int Madvise(nint address, nuint length, int advice);
 
-    /// <summary>Asks the kernel to drop the file pages of a byte range that nothing on the host will read again (Linux only): the range is unmapped
-    /// from this process (<c>MADV_DONTNEED</c>), then its clean page-cache pages are dropped (<c>POSIX_FADV_DONTNEED</c>). The mapping stays valid:
-    /// a later read faults the pages back from the file.</summary>
-    /// <returns>The bytes advised, the range shrunk inward to whole pages; 0 off Linux or when the kernel refuses.</returns>
+    /// <summary>Advises the kernel that nothing on the host will read a byte range again (Linux only): <c>MADV_DONTNEED</c> on this process's
+    /// view of the range, so its page-table entries no longer hold the pages, then <c>POSIX_FADV_DONTNEED</c> on the file, so the clean pages no
+    /// other process maps leave the page cache. The range stays mapped and read-only: a later read faults the bytes back from the file. Dirty,
+    /// writeback and otherwise mapped pages are skipped by the kernel, so the count is what was advised, not what left memory.</summary>
+    /// <returns>The bytes advised, the range shrunk inward to whole pages; 0 off Linux, after <see cref="Dispose"/>, or when a call fails
+    /// (logged with its error number).</returns>
     public long DropPages(long offset, long length)
     {
-        nint ptr = _basePointer;
-        if (ptr == 0)
-            throw new ObjectDisposedException(nameof(MmapHandle));
         if (offset < 0 || length < 0 || offset > ByteLength - length)
             throw new ArgumentOutOfRangeException(nameof(length), $"Range [{offset}, {offset + length}) is outside the {ByteLength}-byte mapping.");
         long page = Environment.SystemPageSize;
@@ -163,24 +163,42 @@ public sealed unsafe partial class MmapHandle : IDisposable
         long end = (offset + length) / page * page;
         if (end <= start || !OperatingSystem.IsLinux())
             return 0;
-        bool referenced = false;
-        try
+        // Under the gate Dispose takes, so the view cannot be unmapped (and its address reused) between the check and the advice.
+        lock (_gate)
         {
-            // A mapped page is not dropped by fadvise, so the process's own mapping of the range goes first.
-            if (Madvise(ptr + (nint)start, (nuint)(end - start), (int)MmapAdvice.DontNeed) != 0)
+            nint ptr = _basePointer;
+            if (ptr == 0)
                 return 0;
-            _fileHandle.DangerousAddRef(ref referenced);
-            // posix_fadvise returns the error number itself rather than -1.
-            int fd = (int)_fileHandle.DangerousGetHandle();
-            return PosixFadvise(fd, start, end - start, PosixFadvDontNeed) == 0 ? end - start : 0;
-        }
-        catch (EntryPointNotFoundException) { return 0; }
-        catch (DllNotFoundException) { return 0; }
-        finally
-        {
-            if (referenced) _fileHandle.DangerousRelease();
+            bool referenced = false;
+            try
+            {
+                if (MadviseChecked(ptr + (nint)start, (nuint)(end - start), (int)MmapAdvice.DontNeed) != 0)
+                {
+                    Logs.Warning($"[mmap] madvise(MADV_DONTNEED) on '{FilePath}' [{start}, {end}) failed: errno {Marshal.GetLastPInvokeError()}.");
+                    return 0;
+                }
+                _fileHandle.DangerousAddRef(ref referenced);
+                // posix_fadvise returns the error number itself rather than -1.
+                int error = PosixFadvise((int)_fileHandle.DangerousGetHandle(), start, end - start, PosixFadvDontNeed);
+                if (error == 0)
+                    return end - start;
+                Logs.Warning($"[mmap] posix_fadvise(POSIX_FADV_DONTNEED) on '{FilePath}' [{start}, {end}) failed: errno {error}.");
+                return 0;
+            }
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException or ObjectDisposedException)
+            {
+                Logs.Warning($"[mmap] Advising the pages of '{FilePath}' away failed: {ex.Message}");
+                return 0;
+            }
+            finally
+            {
+                if (referenced) _fileHandle.DangerousRelease();
+            }
         }
     }
+
+    [LibraryImport("libc", EntryPoint = "madvise", SetLastError = true)]
+    private static partial int MadviseChecked(nint address, nuint length, int advice);
 
     [LibraryImport("libc", EntryPoint = "posix_fadvise")]
     private static partial int PosixFadvise(int fd, long offset, long length, int advice);
