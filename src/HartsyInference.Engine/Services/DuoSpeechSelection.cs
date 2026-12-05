@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using HartsyInference.Audio.Pipelines;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
@@ -19,6 +21,8 @@ namespace HartsyInference.Engine.Services;
 /// </list>
 /// Refusals name no absolute path, so they can reach an HTTP client: a folder is not echoed, and an id's expected folder is named relative to the
 /// models root.
+/// <para>A speech device places Qwen3-ASR (<see cref="RecognizerDevice"/>, <see cref="AlignerDevice"/>); Whisper always runs on the engine's
+/// device.</para>
 /// </remarks>
 public sealed record DuoSpeechSelection
 {
@@ -57,6 +61,12 @@ public sealed record DuoSpeechSelection
     /// <summary>The Hugging Face repo a Whisper id names (its folder's name and its cache key), or null for a folder.</summary>
     public string? WhisperRepo { get; init; }
 
+    /// <summary>The device Qwen3-ASR's recogniser runs on, as given (see <see cref="DeviceSelector"/>); null runs it on the engine's.</summary>
+    public string? RecognizerDevice { get; init; }
+
+    /// <summary>The device the forced aligner runs on, as given; null runs it beside the recogniser.</summary>
+    public string? AlignerDevice { get; init; }
+
     /// <summary>The engine <paramref name="engine"/> names, <see cref="Whisper"/> when it is null or blank.</summary>
     /// <exception cref="ArgumentException">It names neither engine.</exception>
     public static string EngineName(string? engine)
@@ -76,25 +86,30 @@ public sealed record DuoSpeechSelection
         !string.IsNullOrWhiteSpace(reference) && !Path.IsPathRooted(reference) && SttCatalog.TimesWords(ModelSelector.Parse(reference).Id);
 
     /// <summary>Resolves <paramref name="reference"/> for <paramref name="engine"/> (null takes <see cref="Whisper"/>) and checks its files are
-    /// on disk.</summary>
-    /// <exception cref="ArgumentException">The engine is unknown, or the reference is neither an id nor a folder of the kind it takes.</exception>
+    /// on disk. <paramref name="device"/> places Qwen3-ASR: one device for both models, or the recogniser's and the aligner's separated by a
+    /// comma (<c>0,cpu</c>). Each is an ordinal of the engine's GPU kind (<c>1</c>), <c>cuda:N</c>, <c>vulkan:N</c> or <c>cpu</c>; the syntax
+    /// is checked here, the device itself when the conversation opens.</summary>
+    /// <exception cref="ArgumentException">The engine is unknown, the reference is neither an id nor a folder of the kind it takes, or the device
+    /// is not one (or is given for Whisper).</exception>
     /// <exception cref="FileNotFoundException">The id's folder, or a folder's required files, are not on disk.</exception>
-    public static DuoSpeechSelection Resolve(string? engine, string reference)
+    public static DuoSpeechSelection Resolve(string? engine, string reference, string? device = null)
     {
         string name = EngineName(engine);
         if (string.IsNullOrWhiteSpace(reference))
         {
             throw new ArgumentException("A speech model must be named: a Whisper id or folder, or the Qwen3-ASR speech folder.", nameof(reference));
         }
-        return name == Qwen3Asr ? ResolveQwen3Asr(reference) : ResolveWhisper(reference);
+        (string Recognizer, string? Aligner)? devices = Devices(name, device);
+        DuoSpeechSelection selection = name == Qwen3Asr ? ResolveQwen3Asr(reference) : ResolveWhisper(reference);
+        return devices is { } placed ? selection with { RecognizerDevice = placed.Recognizer, AlignerDevice = placed.Aligner } : selection;
     }
 
     /// <summary>Why <see cref="Resolve"/> refuses, or null when it resolves.</summary>
-    public static string? Refusal(string? engine, string reference)
+    public static string? Refusal(string? engine, string reference, string? device = null)
     {
         try
         {
-            Resolve(engine, reference);
+            Resolve(engine, reference, device);
             return null;
         }
         catch (Exception ex) when (ex is ArgumentException or FileNotFoundException)
@@ -111,12 +126,40 @@ public sealed record DuoSpeechSelection
         : $"Speech model '{reference}' is neither a Whisper id (whisper:<size> or distilwhisper:<size>) nor an existing folder. Nothing is "
             + "downloaded.";
 
-    /// <summary>Opens the recogniser on <paramref name="engine"/>'s device. The caller disposes it inside the engine's device slot, as a
-    /// conversation releases its parts.</summary>
-    /// <exception cref="DuoSpeechModelException">The files are there but do not open; the message names no path, the log has the cause.</exception>
-    internal async Task<IDuoUserSpeechTranscriber> OpenAsync(InferenceEngine engine, CancellationToken cancel)
+    /// <summary>The backend selector <paramref name="device"/> (one entry of a speech device) names for an engine on <paramref name="engineDevice"/>:
+    /// an ordinal takes the engine's GPU kind, a selector is kept.</summary>
+    /// <exception cref="ArgumentException">An ordinal on an engine that runs on the CPU.</exception>
+    public static string DeviceSelector(string device, DeviceKind engineDevice)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(device);
+        string entry = device.Trim().ToLowerInvariant();
+        if (!IsOrdinal(entry))
+        {
+            return entry;
+        }
+        return engineDevice.Type switch
+        {
+            DeviceType.Cuda => $"cuda:{int.Parse(entry, CultureInfo.InvariantCulture)}",
+            DeviceType.Vulkan => $"vulkan:{int.Parse(entry, CultureInfo.InvariantCulture)}",
+            _ => throw new ArgumentException($"Speech device '{device}' is an ordinal, but the engine runs on {engineDevice}; name the device "
+                + "(cuda:N or vulkan:N) or cpu.", nameof(device)),
+        };
+    }
+
+    /// <summary>Opens the recogniser on the engine's device (see <see cref="OpenAsync(InferenceEngine, DuoSpeechPlacement, CancellationToken)"/>).</summary>
+    internal Task<IDuoUserSpeechTranscriber> OpenAsync(InferenceEngine engine, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(engine);
+        return OpenAsync(engine, DuoSpeechPlacement.On(engine.ComputeBackend), cancel);
+    }
+
+    /// <summary>Opens the recogniser on <paramref name="placement"/>'s devices. The caller disposes it inside those devices' slots, as a conversation
+    /// releases its parts. Whisper opens on the engine's device.</summary>
+    /// <exception cref="DuoSpeechModelException">The files are there but do not open; the message names no path, the log has the cause.</exception>
+    internal async Task<IDuoUserSpeechTranscriber> OpenAsync(InferenceEngine engine, DuoSpeechPlacement placement, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(placement);
         string folder = Path.GetFullPath(Folder);
         // A folder is labelled by its own name only, so a result or a refusal never carries a server path.
         string label = WhisperRepo ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
@@ -126,8 +169,8 @@ public sealed record DuoSpeechSelection
             {
                 (string recognizer, string aligner) = Qwen3AsrDuoUserSpeechTranscriber.SpeechFolders(folder);
                 // The session's cancellation is not the open's: a decode stops when its own call is cancelled.
-                return await Task.Run(() => Qwen3AsrDuoUserSpeechTranscriber.Open(engine, recognizer, aligner, disposedInsideDeviceSlot: true), cancel)
-                    .ConfigureAwait(false);
+                return await Task.Run(() => Qwen3AsrDuoUserSpeechTranscriber.Open(placement.Recognizer, placement.Aligner, recognizer, aligner,
+                    Qwen3AsrDuoUserSpeechTranscriber.TowerMatrixDType, disposedInsideDeviceSlot: true), cancel).ConfigureAwait(false);
             }
             ITranscriberLease lease = await engine.TranscribeInternal.OpenWhisperFolderAsync(folder, WhisperRepo ?? folder, WhisperRepo, cancel)
                 .ConfigureAwait(false);
@@ -148,6 +191,33 @@ public sealed record DuoSpeechSelection
                 + "could not be read as that model. The server log has the cause.", ex);
         }
     }
+
+    /// <summary>The recogniser's and the aligner's devices <paramref name="device"/> gives, or null when it is null.</summary>
+    private static (string Recognizer, string? Aligner)? Devices(string engine, string? device)
+    {
+        if (device is null)
+        {
+            return null;
+        }
+        string[] entries = device.Split(',', StringSplitOptions.TrimEntries);
+        if (entries.Length > 2 || !entries.All(IsDevice))
+        {
+            throw new ArgumentException($"Speech device '{device}' is not a device: give an ordinal of the engine's GPU kind (1), cuda:N, vulkan:N or "
+                + $"cpu, and for {Qwen3Asr} optionally the forced aligner's after a comma (0,cpu).", nameof(device));
+        }
+        if (engine != Qwen3Asr)
+        {
+            throw new ArgumentException($"A speech device places {Qwen3Asr} only; {engine} runs on the engine's device. Leave the speech device out.",
+                nameof(device));
+        }
+        return (entries[0].ToLowerInvariant(), entries.Length == 2 ? entries[1].ToLowerInvariant() : null);
+    }
+
+    /// <summary>An ordinal (up to two digits) or a <c>cuda</c>, <c>vulkan</c> or <c>cpu</c> selector; <c>auto</c> names no device.</summary>
+    private static bool IsDevice(string entry) => IsOrdinal(entry)
+        || (BackendFactory.IsValidSelector(entry) && BackendFactory.Kind(entry) is "cuda" or "vulkan" or "cpu");
+
+    private static bool IsOrdinal(string entry) => entry.Length is > 0 and <= 2 && entry.All(char.IsAsciiDigit);
 
     private static DuoSpeechSelection ResolveWhisper(string reference)
     {

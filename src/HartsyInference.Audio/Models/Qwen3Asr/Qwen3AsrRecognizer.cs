@@ -65,16 +65,22 @@ public sealed class Qwen3AsrRecognizer : IDisposable
     public bool HasAligner => _aligner is not null;
 
     /// <summary>Loads the recogniser from <paramref name="recognizerDirectory"/> and, when given, the aligner from
-    /// <paramref name="alignerDirectory"/> (each a Hugging Face folder: <c>config.json</c>, tokenizer files, safetensors).</summary>
-    public static Qwen3AsrRecognizer Open(string recognizerDirectory, string? alignerDirectory)
+    /// <paramref name="alignerDirectory"/> (each a Hugging Face folder: <c>config.json</c>, tokenizer files, safetensors). Both audio
+    /// towers hold their matrices in <paramref name="towerMatrixDType"/> (F32, BF16 or F16; null: F32).</summary>
+    public static Qwen3AsrRecognizer Open(string recognizerDirectory, string? alignerDirectory, DType? towerMatrixDType = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(recognizerDirectory);
+        DType tower = towerMatrixDType ?? DType.F32;
+        if (!Qwen3AsrAudioEncoder.IsMatrixDType(tower))
+        {
+            throw new ArgumentException($"The audio towers hold their matrices in F32, BF16 or F16, not {tower}.", nameof(towerMatrixDType));
+        }
         List<IDisposable> sources = [];
         List<IDisposable> models = [];
         try
         {
-            Qwen3AsrThinker recognizer = OpenThinker(recognizerDirectory, sources, models);
-            Qwen3AsrThinker? aligner = alignerDirectory is null ? null : OpenThinker(alignerDirectory, sources, models);
+            Qwen3AsrThinker recognizer = OpenThinker(recognizerDirectory, tower, sources, models);
+            Qwen3AsrThinker? aligner = alignerDirectory is null ? null : OpenThinker(alignerDirectory, tower, sources, models);
             Qwen3AsrTokenizer tokenizer = alignerDirectory is null
                 ? Qwen3AsrTokenizer.FromDirectories(recognizerDirectory)
                 : Qwen3AsrTokenizer.FromDirectories(recognizerDirectory, alignerDirectory);
@@ -89,18 +95,31 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         }
     }
 
-    /// <summary>Every weight either model reads, for preloading around a call.</summary>
-    public IEnumerable<Tensor> EnumerateWeights() =>
-        _aligner is null ? _recognizer.EnumerateWeights() : _recognizer.EnumerateWeights().Concat(_aligner.EnumerateWeights());
+    /// <summary>Every weight either model reads, for preloading around a call (<see cref="Qwen3AsrThinker.EnumerateWeights"/>).</summary>
+    public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits = false) =>
+        RecognizerWeights(includeRedundantSplits).Concat(AlignerWeights(includeRedundantSplits));
+
+    /// <summary>The recogniser's weights, for placing it on its own device.</summary>
+    public IEnumerable<Tensor> RecognizerWeights(bool includeRedundantSplits = false) => _recognizer.EnumerateWeights(includeRedundantSplits);
+
+    /// <summary>The aligner's weights (none without it), for placing it on its own device.</summary>
+    public IEnumerable<Tensor> AlignerWeights(bool includeRedundantSplits = false) =>
+        _aligner?.EnumerateWeights(includeRedundantSplits) ?? [];
 
     /// <summary>Transcribes <paramref name="pcm16k"/> (mono, <see cref="SampleRate"/>); word times need the aligner and are
     /// skipped when <paramref name="options"/> turns them off. A chunk detected as a language the aligner cannot split into
     /// words (Japanese, Korean) keeps its text and gets no word times (<see cref="Qwen3AsrTranscription.AlignmentSkipped"/>).</summary>
     /// <exception cref="NotSupportedException">Word times are asked for a forced Japanese or Korean.</exception>
     public Qwen3AsrTranscription Transcribe(IBackend backend, ReadOnlySpan<float> pcm16k, Qwen3AsrOptions? options = null,
+        CancellationToken cancel = default) => Transcribe(backend, backend, pcm16k, options, cancel);
+
+    /// <summary><see cref="Transcribe(IBackend, ReadOnlySpan{float}, Qwen3AsrOptions?, CancellationToken)"/> with the recogniser on
+    /// <paramref name="backend"/> and the aligner on <paramref name="alignerBackend"/>; the caller holds both devices.</summary>
+    public Qwen3AsrTranscription Transcribe(IBackend backend, IBackend alignerBackend, ReadOnlySpan<float> pcm16k, Qwen3AsrOptions? options = null,
         CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(alignerBackend);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         Qwen3AsrOptions opts = options ?? new Qwen3AsrOptions();
         bool timed = opts.WordTimes;
@@ -134,7 +153,7 @@ public sealed class Qwen3AsrRecognizer : IDisposable
             }
             else if (timed && text.Trim().Length > 0)
             {
-                foreach (Qwen3AsrWord word in Align(backend, mel, frames, text, language, opts, cancel))
+                foreach (Qwen3AsrWord word in Align(alignerBackend, mel, frames, text, language, opts, cancel))
                 {
                     words.Add(word with
                     {
@@ -230,7 +249,7 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         return words;
     }
 
-    private static Qwen3AsrThinker OpenThinker(string directory, List<IDisposable> sources, List<IDisposable> models)
+    private static Qwen3AsrThinker OpenThinker(string directory, DType towerMatrixDType, List<IDisposable> sources, List<IDisposable> models)
     {
         Qwen3AsrConfig config = Qwen3AsrConfig.FromJson(File.ReadAllText(Path.Combine(directory, "config.json")));
         string[] shards = Directory.GetFiles(directory, "*.safetensors");
@@ -240,7 +259,7 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         sources.Add(source);
         Qwen3AsrThinker thinker = new(config);
         models.Add(thinker);
-        thinker.LoadWeights(source.Weights);
+        thinker.LoadWeights(source.Weights, towerMatrixDType: towerMatrixDType);
         return thinker;
     }
 

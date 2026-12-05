@@ -95,11 +95,24 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         yield return ("proj2.bias", [_cfg.OutputDim]);
     }
 
-    /// <summary>Loads the tower, failing before any state changes if a key is missing or mis-shaped.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "thinker.audio_tower")
+    /// <summary>The dtype the tower's matrices are held in (<see cref="LoadWeights"/>); convolutions, norms and biases are F32.</summary>
+    public DType MatrixDType { get; private set; } = DType.F32;
+
+    /// <summary>Whether the tower can hold its matrices in <paramref name="dtype"/>: F32, BF16 or F16.</summary>
+    public static bool IsMatrixDType(DType dtype) => dtype == DType.F32 || dtype == DType.BF16 || dtype == DType.F16;
+
+    /// <summary>Loads the tower, failing before any state changes if a key is missing or mis-shaped. The 2-D matrices (the stem's
+    /// <c>conv_out</c>, every layer's projections and MLP, <c>proj1</c>, <c>proj2</c>) are held in <paramref name="matrixDType"/>, taken as
+    /// stored when the checkpoint already has it (null: F32); the convolutions, norms and biases are F32.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "thinker.audio_tower", DType? matrixDType = null)
     {
         ArgumentNullException.ThrowIfNull(weights);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        DType held = matrixDType ?? DType.F32;
+        if (!IsMatrixDType(held))
+        {
+            throw new ArgumentException($"The audio tower holds its matrices in F32, BF16 or F16, not {held}.", nameof(matrixDType));
+        }
         List<string> problems = [];
         foreach ((string key, long[] shape) in ExpectedWeights())
         {
@@ -112,13 +125,13 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
             throw new InvalidOperationException(
                 $"Qwen3-ASR audio tower weights are invalid ({problems.Count} problems): {string.Join("; ", problems.Take(8))}");
         }
-        // Cast once into tensors this tower owns, so Dispose releases the F32 copies of a BF16 checkpoint.
+        // Cast once into tensors this tower owns, so Dispose releases the copies made from the checkpoint's dtype.
         ReleaseCasts();
         Dictionary<string, Tensor> f32 = new(StringComparer.Ordinal);
-        foreach ((string key, long[] _) in ExpectedWeights())
+        foreach ((string key, long[] shape) in ExpectedWeights())
         {
             Tensor source = weights[$"{prefix}.{key}"];
-            Tensor cast = WhisperOps.EnsureF32(source);
+            Tensor cast = Cast(source, shape.Length == 2 ? held : DType.F32);
             if (!ReferenceEquals(cast, source)) _casts.Add(cast);
             f32[key] = cast;
         }
@@ -129,7 +142,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         _conv3Weight = f32["conv2d3.weight"];
         _conv3Bias = f32["conv2d3.bias"];
         _convOutWeight = f32["conv_out.weight"];
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(f32, $"layers.{i}");
+        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(f32, $"layers.{i}", keepMatrixDType: true);
         _lnPostWeight = f32["ln_post.weight"];
         _lnPostBias = f32["ln_post.bias"];
         _proj1Weight = f32["proj1.weight"];
@@ -140,6 +153,7 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
             _lnPostWeight, _lnPostBias, _proj1Weight, _proj1Bias, _proj2Weight, _proj2Bias];
         foreach (WhisperEncoderLayer layer in _layers) device.AddRange(layer.EnumerateWeights());
         _deviceWeights = [.. device];
+        MatrixDType = held;
         _loaded = true;
     }
 
@@ -340,6 +354,16 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         return output;
     }
 
+    /// <summary><paramref name="source"/> in <paramref name="target"/>: itself when it already is, else a copy the caller owns (BF16 and F16
+    /// convert through F32, which holds both exactly).</summary>
+    private static Tensor Cast(Tensor source, DType target)
+    {
+        if (source.DType == target) return source;
+        if (source.DType == DType.F32 || target == DType.F32) return source.CastTo(target);
+        using Tensor wide = source.CastTo(DType.F32);
+        return wide.CastTo(target);
+    }
+
     private void ReleaseCasts()
     {
         foreach (Tensor cast in _casts) cast.Dispose();
@@ -347,8 +371,8 @@ public sealed unsafe class Qwen3AsrAudioEncoder : IDisposable
         _loaded = false;
     }
 
-    /// <summary>Releases the position table and the F32 copies cast from a 16-bit checkpoint; an F32 checkpoint's tensors stay
-    /// with <see cref="LoadWeights"/>'s caller.</summary>
+    /// <summary>Releases the position table and the copies <see cref="LoadWeights"/> cast; tensors it took as stored stay with its
+    /// caller.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;

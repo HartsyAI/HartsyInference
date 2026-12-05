@@ -1,5 +1,6 @@
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Pipelines;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Features.DuoConversation;
@@ -209,6 +210,62 @@ public sealed class DuoSpeechSelectionTests : IDisposable
     public void UnknownReferencesAndEngines_AreRefused(string? engine, string reference, string expected) =>
         Assert.StartsWith(expected, DuoSpeechSelection.Refusal(engine, reference), StringComparison.Ordinal);
 
+    /// <summary>A speech device places Qwen3-ASR: one device, or the recogniser's and the aligner's; the entries are kept as given, lower-cased.</summary>
+    [Theory]
+    [InlineData("1", "1", null)]
+    [InlineData("CUDA:1", "cuda:1", null)]
+    [InlineData("0, cpu", "0", "cpu")]
+    [InlineData("vulkan:0,cuda:1", "vulkan:0", "cuda:1")]
+    [InlineData("cpu", "cpu", null)]
+    public void ASpeechDevice_PlacesQwen3Asr(string device, string recognizer, string? aligner)
+    {
+        DuoSpeechSelection selection = DuoSpeechSelection.Resolve("qwen3-asr", SpeechFolder(), device);
+        Assert.Equal((recognizer, aligner), (selection.RecognizerDevice, selection.AlignerDevice));
+        Assert.Null(DuoSpeechSelection.Resolve("qwen3-asr", SpeechFolder()).RecognizerDevice);
+    }
+
+    /// <summary>A device that is not one, three of them, or any device for Whisper is refused with one message, before the files are looked at.</summary>
+    [Theory]
+    [InlineData("qwen3-asr", "auto", "Speech device 'auto' is not a device")]
+    [InlineData("qwen3-asr", "", "Speech device '' is not a device")]
+    [InlineData("qwen3-asr", "cuda:x", "Speech device 'cuda:x' is not a device")]
+    [InlineData("qwen3-asr", "cpu:1", "Speech device 'cpu:1' is not a device")]
+    [InlineData("qwen3-asr", "123", "Speech device '123' is not a device")]
+    [InlineData("qwen3-asr", "-1", "Speech device '-1' is not a device")]
+    [InlineData("qwen3-asr", "0,1,cpu", "Speech device '0,1,cpu' is not a device")]
+    [InlineData("qwen3-asr", "gpu1", "Speech device 'gpu1' is not a device")]
+    [InlineData(null, "1", "A speech device places qwen3-asr only; whisper runs on the engine's device.")]
+    public void ASpeechDeviceThatIsNotOne_IsRefused(string? engine, string device, string expected)
+    {
+        string reference = engine is null ? WhisperFolder(Path.Combine(_root, "w")) : SpeechFolder();
+        Assert.StartsWith(expected, DuoSpeechSelection.Refusal(engine, reference, device), StringComparison.Ordinal);
+        ArgumentException refused = Assert.Throws<ArgumentException>(() => DuoSpeechSelection.Resolve(engine, "no-such-folder", device));
+        Assert.Equal("device", refused.ParamName);
+    }
+
+    /// <summary>An ordinal takes the engine's GPU kind; a selector is kept; an ordinal on a CPU engine is refused naming the forms that work.</summary>
+    [Fact]
+    public void AnOrdinal_TakesTheEnginesGpuKind()
+    {
+        Assert.Equal("cuda:1", DuoSpeechSelection.DeviceSelector("1", DeviceKind.Cuda(0)));
+        Assert.Equal("vulkan:0", DuoSpeechSelection.DeviceSelector("0", DeviceKind.Vulkan(1)));
+        Assert.Equal("cpu", DuoSpeechSelection.DeviceSelector("CPU", DeviceKind.Cuda(0)));
+        Assert.Equal("cuda:1", DuoSpeechSelection.DeviceSelector("cuda:1", DeviceKind.Cpu));
+        Assert.StartsWith("Speech device '1' is an ordinal, but the engine runs on cpu",
+            Assert.Throws<ArgumentException>(() => DuoSpeechSelection.DeviceSelector("1", DeviceKind.Cpu)).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The service refuses a device without a model, as the CLI and the HTTP gate do.</summary>
+    [Fact]
+    public async Task TheService_RefusesASpeechDeviceWithoutAModel()
+    {
+        using DuoConversationRelease release = new();
+        using InferenceEngine engine = new("cpu");
+        ArgumentException refused = await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.DuoConversations.OpenAsync(Request(release) with { SpeechDevice = "1" }));
+        Assert.StartsWith("A speech device needs a speech model", refused.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("whisper:base", true)]
     [InlineData("distilwhisper", true)]
@@ -252,7 +309,7 @@ public sealed class DuoSpeechSelectionTests : IDisposable
         DuoScriptedTranscriber heard = new([("hello", 0.1, 0.5)]);
         DuoConversationService service = new(engine)
         {
-            TranscriberFactory = (selection, _) =>
+            TranscriberFactory = (selection, _, _) =>
             {
                 opened = selection;
                 return Task.FromResult<IDuoUserSpeechTranscriber>(heard);

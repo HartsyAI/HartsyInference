@@ -107,13 +107,86 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         Assert.False(refused.Device.Holds(refused.Recogniser.Weight), "a refused open releases the recogniser's weights");
     }
 
+    /// <summary>The recogniser is counted on the device it sits on: on a Realization device the conversation fits only without it, the open is
+    /// refused with it there and opens with it on a second device (<c>cuda:1</c>, built through the service's seam), where the plan reports it and
+    /// the Realization's figure carries none of it. With the aligner apart the two models are measured on their own devices.</summary>
+    [Fact]
+    public async Task TheRecogniser_IsCountedOnTheDeviceItSits()
+    {
+        const long Recogniser = 64L << 20, Aligner = 16L << 20;
+        const long Probe = 1_500_000_000;
+        long threshold;
+        using (Attempt probe = await Attempt.OpenAsync(_release, Probe))
+        {
+            DuoDeviceNeed need = Assert.IsType<DuoConversationSession>(probe.Session).MemoryPlan.Realization;
+            threshold = Math.Max(need.HistoryBytes + DuoConversationMemoryPlan.IntentActivationBytes, need.RealizationBytes) + (Probe - need.AvailableBytes);
+        }
+
+        using (Attempt here = await Attempt.OpenAsync(_release, threshold, Recogniser, speechDevice: null, qwen3Asr: true))
+        {
+            DuoMemoryPlanException error = Assert.IsType<DuoMemoryPlanException>(here.Refusal);
+            Assert.Equal(Recogniser, error.Plan!.Realization.RecognizerBytes);
+            Assert.Same(here.EngineBackend, here.Recogniser!.Placement!.Recognizer);
+        }
+
+        using (Attempt apart = await Attempt.OpenAsync(_release, threshold, Recogniser, speechDevice: "cuda:1", qwen3Asr: true))
+        {
+            DuoConversationSession session = Assert.IsType<DuoConversationSession>(apart.Session);
+            DuoConversationMemoryPlan plan = session.MemoryPlan;
+            Assert.Equal(0, plan.Realization.RecognizerBytes);
+            Assert.Equal(Recogniser, apart.Second.ResidentBytes);
+            DuoRecognizerShare share = Assert.Single(plan.RecognizerDevices);
+            Assert.Equal((DeviceKind.Cuda(1), Recogniser), (share.Kind, share.Bytes));
+            Assert.EndsWith($"; recogniser {Gb(Recogniser)} on {share.Device}", plan.Describe(), StringComparison.Ordinal);
+            Assert.Equal(["cuda:1"], apart.Built);
+            session.Dispose();
+            Assert.Equal(0, apart.Second.ResidentBytes);
+        }
+
+        using Attempt split = await Attempt.OpenAsync(_release, 1L << 40, Recogniser, speechDevice: "cuda:1,cuda:2", qwen3Asr: true, alignerBytes: Aligner);
+        DuoConversationMemoryPlan both = Assert.IsType<DuoConversationSession>(split.Session).MemoryPlan;
+        Assert.Equal([(DeviceKind.Cuda(1), Recogniser), (DeviceKind.Cuda(2), Aligner)], both.RecognizerDevices.Select(s => (s.Kind, s.Bytes)));
+        Assert.Equal(["cuda:1", "cuda:2"], split.Built);
+    }
+
+    /// <summary>A device the machine lacks is refused with its own message before anything loads, and an ordinal on an engine that runs on the CPU
+    /// names the forms that work.</summary>
+    [Fact]
+    public async Task ASpeechDeviceThatCannotBeBuilt_IsRefusedBeforeAnythingLoads()
+    {
+        using (Attempt missing = await Attempt.OpenAsync(_release, 1L << 40, 1, speechDevice: "cuda:7", qwen3Asr: true, expectArgument: true))
+        {
+            Assert.Equal("Speech device 'cuda:7': no such device in this test.", missing.Refusal!.Message);
+            Assert.Null(missing.Recogniser);
+            Assert.Equal(0, missing.IntentLinears);
+        }
+        using Attempt ordinal = await Attempt.OpenAsync(_release, 1L << 40, 1, speechDevice: "1", qwen3Asr: true, expectArgument: true);
+        Assert.StartsWith("Speech device '1' is an ordinal, but the engine runs on cpu; name the device (cuda:N or vulkan:N) or cpu.",
+            ordinal.Refusal!.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>An Intent device that also holds the recogniser names it in its refusal and offers to move it.</summary>
+    [Fact]
+    public void AnIntentDeviceHoldingTheRecogniser_NamesItInTheRefusal()
+    {
+        DuoDeviceNeed realization = new("NVIDIA GeForce RTX 4090", 9_000_000_000, 12_000_000_000, 6_470_000_000, 4_210_000_000) { Kind = DeviceKind.Cuda(0) };
+        DuoDeviceNeed second = new("NVIDIA GeForce RTX 3060", 600_000_000, 8_000_000_000, 0, 0) { Kind = DeviceKind.Cuda(1), RecognizerBytes = 4_080_000_000 };
+        Assert.Equal("The Duo Intent does not fit NVIDIA GeForce RTX 3060: it holds 8.00 GB there with its KV cache beside the speech recogniser's "
+            + "4.08 GB and leaves 0.60 GB, under the 1.07 GB a chunk's forward needs. Put fewer Intent layers on it, move the speech recogniser off it, "
+            + "quantize the Intent further, or lower MaxIntentTokens.", new DuoConversationMemoryPlan(realization, [second]).Refusal());
+        Assert.Equal(4_080_000_000, DuoConversationMemoryPlan.RecognizerOn([new DuoRecognizerShare(DeviceKind.Cuda(1), "3060", 4_080_000_000),
+            new DuoRecognizerShare(DeviceKind.Cpu, "CPU", 1)], second with { RecognizerBytes = 0 }));
+    }
+
     private static string Gb(long bytes) => string.Create(CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 
-    /// <summary>One open of the service over a device of <see cref="DuoTrackingDevice.Capacity"/> bytes, kept until disposed.</summary>
+    /// <summary>One open of the service over a device of <see cref="DuoTrackingDevice.Capacity"/> bytes, kept until disposed. A speech device
+    /// <c>cuda:N</c> is built through the service's seam as a second tracking device of that kind; <c>cuda:7</c> is one the machine lacks.</summary>
     private sealed class Attempt : IDisposable
     {
         private readonly InferenceEngine _engine;
         private readonly CpuBackend _engineCpu, _intentCpu;
+        private readonly List<CpuBackend> _speechCpus = [];
         private int _linears;
 
         private Attempt(CpuBackend engineCpu, CpuBackend intentCpu, DuoTrackingDevice device, InferenceEngine engine)
@@ -126,6 +199,15 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
 
         public DuoTrackingDevice Device { get; }
 
+        /// <summary>The engine's own backend.</summary>
+        public IBackend EngineBackend => Device.Backend;
+
+        /// <summary>The device <c>cuda:1</c> stands for.</summary>
+        public DuoTrackingDevice Second => Speech(DeviceKind.Cuda(1));
+
+        /// <summary>The selectors the service asked its seam to build.</summary>
+        public List<string> Built { get; } = [];
+
         public DuoConversationSession? Session { get; private set; }
 
         public Exception? Refusal { get; private set; }
@@ -136,7 +218,12 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         /// <summary>The recogniser the open placed, when one was asked for.</summary>
         public PlacingTranscriber? Recogniser { get; private set; }
 
-        public static async Task<Attempt> OpenAsync(DuoConversationRelease release, long capacity, long recognizerBytes = 0)
+        private Dictionary<DeviceKind, DuoTrackingDevice> SpeechDevices { get; } = [];
+
+        /// <summary>Opens with a recogniser when <paramref name="recognizerBytes"/> is positive: a Whisper stand-in, or Qwen3-ASR when
+        /// <paramref name="qwen3Asr"/> (which takes <paramref name="speechDevice"/>). <paramref name="expectArgument"/> keeps an argument refusal.</summary>
+        public static async Task<Attempt> OpenAsync(DuoConversationRelease release, long capacity, long recognizerBytes = 0, string? speechDevice = null,
+            bool qwen3Asr = false, long alignerBytes = 0, bool expectArgument = false)
         {
             CpuBackend engineCpu = new(), intentCpu = new();
             DuoTrackingDevice device = new(engineCpu) { Capacity = capacity };
@@ -144,13 +231,26 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             DuoConversationService service = new(attempt._engine)
             {
                 IntentBackendFactory = _ => device.Attach(intentCpu, () => Interlocked.Increment(ref attempt._linears)),
-                TranscriberFactory = (_, _) => Task.FromResult<IDuoUserSpeechTranscriber>(
-                    attempt.Recogniser = new PlacingTranscriber(device.Backend, recognizerBytes)),
+                TranscriberFactory = (_, placement, _) => Task.FromResult<IDuoUserSpeechTranscriber>(
+                    attempt.Recogniser = new PlacingTranscriber(placement, recognizerBytes, alignerBytes)),
+                SpeechBackendFactory = selector =>
+                {
+                    if (selector == "cuda:7")
+                    {
+                        throw new ArgumentException("no such device in this test.");
+                    }
+                    attempt.Built.Add(selector);
+                    CpuBackend inner = new();
+                    return attempt.Speech(DeviceKind.Cuda(BackendFactory.ParseOrdinal(selector))).Attach(inner);
+                },
             };
             DuoConversationRequest request = Request(release);
             if (recognizerBytes > 0)
             {
-                request = request with { SpeechModel = WhisperFolder(release) };
+                request = qwen3Asr
+                    ? request with { SpeechEngine = "qwen3-asr", SpeechModel = DuoSpeechFolders.Speech(Path.Combine(release.Fixture.Root, "speech")),
+                        SpeechDevice = speechDevice }
+                    : request with { SpeechModel = WhisperFolder(release) };
             }
             try
             {
@@ -160,7 +260,23 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             {
                 attempt.Refusal = refused;
             }
+            catch (ArgumentException refused) when (expectArgument)
+            {
+                attempt.Refusal = refused;
+            }
             return attempt;
+        }
+
+        /// <summary>The tracking device standing for <paramref name="kind"/>, made on first use.</summary>
+        public DuoTrackingDevice Speech(DeviceKind kind)
+        {
+            if (!SpeechDevices.TryGetValue(kind, out DuoTrackingDevice? device))
+            {
+                CpuBackend inner = new();
+                _speechCpus.Add(inner);
+                SpeechDevices[kind] = device = new DuoTrackingDevice(inner, kind);
+            }
+            return device;
         }
 
         public void Dispose()
@@ -169,6 +285,10 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             _engine.Dispose();
             _intentCpu.Dispose();
             _engineCpu.Dispose();
+            foreach (CpuBackend cpu in _speechCpus)
+            {
+                cpu.Dispose();
+            }
         }
 
         /// <summary>A folder the resolver takes as a Whisper checkpoint; the factory stands in for what it would open.</summary>
@@ -192,10 +312,15 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         };
     }
 
-    /// <summary>A recogniser whose weights are one tensor of the given size, placed on the device when asked and freed on release.</summary>
-    private sealed class PlacingTranscriber(IBackend backend, long bytes) : IDuoUserSpeechTranscriber
+    /// <summary>A recogniser whose weights are one tensor of the given size on its placement's recogniser device (and, with
+    /// <paramref name="alignerBytes"/>, one on the aligner's), placed when asked and freed on release.</summary>
+    private sealed class PlacingTranscriber(DuoSpeechPlacement placement, long bytes, long alignerBytes) : IDuoUserSpeechTranscriber
     {
         public Tensor Weight { get; } = new(new TensorShape(Math.Max(1, bytes / sizeof(float))), DType.F32);
+
+        public Tensor? AlignerWeight { get; } = alignerBytes > 0 ? new(new TensorShape(alignerBytes / sizeof(float)), DType.F32) : null;
+
+        public DuoSpeechPlacement? Placement => placement;
 
         public bool Placed { get; private set; }
 
@@ -203,7 +328,11 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
 
         public void PlaceWeights()
         {
-            backend.PreloadWeights([Weight]);
+            placement.Recognizer.PreloadWeights([Weight]);
+            if (AlignerWeight is not null)
+            {
+                placement.Aligner.PreloadWeights([AlignerWeight]);
+            }
             Placed = true;
         }
 
@@ -217,8 +346,13 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
 
         public void Dispose()
         {
-            backend.FreeWeights([Weight]);
+            placement.Recognizer.FreeWeights([Weight]);
             Weight.Dispose();
+            if (AlignerWeight is not null)
+            {
+                placement.Aligner.FreeWeights([AlignerWeight]);
+                AlignerWeight.Dispose();
+            }
             Disposed = true;
         }
     }

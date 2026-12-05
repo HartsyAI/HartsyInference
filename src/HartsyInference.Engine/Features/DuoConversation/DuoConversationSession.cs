@@ -86,12 +86,13 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
     /// <param name="intentDevices">What the Intent holds on each device, for the plan's report; the available figures already exclude it.</param>
     /// <param name="acquireDevices">Takes the devices (the engine's device slots) around the prefill, each pull, the end and the release; not held
     /// while a turn is transcribed, since the recogniser takes its own.</param>
-    /// <param name="recognizerBytes">What the recogniser placed on the Realization device at open, for the plan's report.</param>
+    /// <param name="recognizer">What the recogniser placed on each device at open, for the plan's report.</param>
     /// <exception cref="DuoMemoryPlanException">The memory plan does not fit.</exception>
     /// <exception cref="ArgumentException">The Intent's rows are not the width the DiT reads.</exception>
     public static DuoConversationSession Open(DuoIntentStream intent, DuoIntentTokens tokens, DuoIntentVisual userVisual, IDuoRealization realization,
         IDuoUserSpeechTranscriber? transcriber, IReadOnlyList<DuoDeviceNeed>? intentDevices = null, DuoConversationOptions? options = null,
-        IReadOnlyList<IDisposable>? owned = null, Func<CancellationToken, IDisposable>? acquireDevices = null, long recognizerBytes = 0)
+        IReadOnlyList<IDisposable>? owned = null, Func<CancellationToken, IDisposable>? acquireDevices = null,
+        IReadOnlyList<DuoRecognizerShare>? recognizer = null)
     {
         ArgumentNullException.ThrowIfNull(realization);
         List<IDisposable> all = [realization];
@@ -120,7 +121,7 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
             DuoConversationMemoryPlan plan;
             using (acquireDevices?.Invoke(CancellationToken.None))
             {
-                plan = DuoConversationMemoryPlan.Measure(realization, rows, intentDevices ?? [], recognizerBytes);
+                plan = DuoConversationMemoryPlan.Measure(realization, rows, intentDevices ?? [], recognizer);
                 Logs.Info($"[DuoConversation] Memory plan: {plan.Describe()}.");
                 plan.RequireFits();
                 realization.Prefill(intent.SharedRows, rows);
