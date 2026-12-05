@@ -1,6 +1,9 @@
+using System.Reflection;
 using System.Text.Json.Nodes;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.LLM.Transformer;
@@ -217,6 +220,136 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Assert.True(owned - fused < 64 * 1024, "more than the norms is held as F32");
     }
 
+    /// <summary>After the staged preload of the packed-cache route over two device stubs (the first holds its whole slice, the second only part), the
+    /// cache's file ranges given back are exactly those of the weights resident on their stage plus the split gate/up originals of the layers that are
+    /// wholly resident (their bytes reach the device through the fused copy); a weight left to stream keeps its pages, every mapped weight still reads
+    /// the bytes it read before (on Linux after a real drop), and <c>vram.dropResidentFilePages=false</c> gives nothing back.</summary>
+    [Fact]
+    public void StagedPreload_GivesBackTheCachePagesOfResidentWeightsOnly()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 59);
+        string cache = Path.Combine(_root, "pages.gguf");
+        IBackend first = ResidentStub.Create(1L << 40), second = ResidentStub.Create((2L << 30) + 200_000);
+        LlmPlacement split = new([new LlmStage(first, 0, 2), new LlmStage(second, 2, config.Text.NumLayers)]);
+        Qwen3VlTextLoadOptions load = new() { ProjectionPrecision = DType.Q8_0, HeadPrecision = DType.Q8_0, QuantCachePath = cache, Placement = split };
+        List<MappedFileRange> recorded = [];
+        void Record(IReadOnlyList<MappedFileRange> ranges)
+        {
+            lock (recorded) recorded.AddRange(ranges.Where(r => r.Mapping.FilePath == cache));
+        }
+
+        StagedWeightPreload.ReleaseObserver += Record;
+        try
+        {
+            using (KnobProfile.Create("pages-off").With(EngineKnobs.DropResidentFilePages, (bool?)false).Push())
+            using (Qwen3VlTextDecoder off = Qwen3VlTextDecoder.Open(dir, config, first, options: load))
+                off.PreloadWeights(first);
+            Assert.Empty(recorded);
+
+            using Qwen3VlTextDecoder decoder = Qwen3VlTextDecoder.Open(dir, config, first, options: load with
+            {
+                Placement = new LlmPlacement([new LlmStage(first, 0, 2), new LlmStage(second, 2, config.Text.NumLayers)]),
+            });
+            GenericTransformer model = decoder.Model;
+            Tensor[] all = [.. model.EnumerateWeights(includeRedundantSplits: true).Distinct(ReferenceEqualityComparer.Instance).Cast<Tensor>()];
+            Dictionary<Tensor, byte[]> before = new(ReferenceEqualityComparer.Instance);
+            foreach (Tensor t in all.Where(t => !t.OwnsMemory)) before[t] = Bytes(t);
+            decoder.PreloadWeights(first);
+
+            // What should be given back: resident weights, and the split originals of a wholly resident layer.
+            HashSet<Tensor> expected = new(ReferenceEqualityComparer.Instance);
+            foreach (LlmStage stage in decoder.Placement!.Stages)
+            {
+                bool last = stage.EndLayer == config.Text.NumLayers;
+                foreach (Tensor t in model.EnumerateStageWeights(stage.StartLayer, stage.EndLayer, stage.StartLayer == 0, last, includeRedundantSplits: false))
+                    if (stage.Backend.IsWeightResident(t)) expected.Add(t);
+                for (int l = stage.StartLayer; l < stage.EndLayer; l++)
+                {
+                    Tensor[] primary = [.. model.EnumerateStageWeights(l, l + 1, false, false, includeRedundantSplits: false)];
+                    if (!primary.All(stage.Backend.IsWeightResident)) continue;
+                    foreach (Tensor t in model.EnumerateStageWeights(l, l + 1, false, false, includeRedundantSplits: true))
+                        if (!primary.Contains(t)) expected.Add(t);
+                }
+            }
+            int residentGiven = 0, splitsGiven = 0, kept = 0;
+            foreach (Tensor t in before.Keys)
+            {
+                MappedFileRange range = Assert.Single(MappedFilePages.Of([t]));
+                bool covered = recorded.Any(r => r.Offset <= range.Offset && range.Offset + range.Length <= r.Offset + r.Length);
+                bool touched = recorded.Any(r => r.Offset < range.Offset + range.Length && range.Offset < r.Offset + r.Length);
+                if (expected.Contains(t))
+                {
+                    Assert.True(covered, $"a {t.DType} {t.Shape} weight that should be given back is not");
+                    if (IsResident(decoder, t)) residentGiven++;
+                    else splitsGiven++;
+                }
+                else
+                {
+                    Assert.False(touched, $"a {t.DType} {t.Shape} weight that streams had its pages given back");
+                    kept++;
+                }
+                Assert.Equal(before[t], Bytes(t));
+            }
+            output.WriteLine($"given back: {residentGiven} resident, {splitsGiven} split originals; kept: {kept}; {recorded.Sum(r => r.Length)} B in {recorded.Count} ranges");
+            Assert.True(residentGiven > 0 && splitsGiven > 0 && kept > 0, "the split did not exercise every class");
+        }
+        finally
+        {
+            StagedWeightPreload.ReleaseObserver -= Record;
+        }
+    }
+
+    /// <summary>An F32 checkpoint the CPU decoder borrows as stored: its logits are the same after every mapped weight's file pages were given back (on
+    /// Linux the pages are dropped and fault back from the file; elsewhere the drop is a no-op and this holds trivially).</summary>
+    [Fact]
+    public void Logits_AreUnchangedAfterTheMappedPagesAreDropped()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 61, storeAs: DType.F32);
+        using Qwen3VlTextDecoder decoder = Qwen3VlTextDecoder.Open(dir, config, _backend);
+        int[] prompt = [3, 7, 99, 450, 12];
+        float[] want = Run(decoder, prompt, []).Logits;
+        IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of(decoder.Model.EnumerateWeights(includeRedundantSplits: true));
+        Assert.NotEmpty(ranges);
+        long dropped = MappedFilePages.Drop(ranges);
+        output.WriteLine($"{ranges.Sum(r => r.Length)} B mapped in {ranges.Count} ranges; {dropped} B dropped");
+        Assert.Equal(want, Run(decoder, prompt, []).Logits);
+    }
+
+    private static bool IsResident(Qwen3VlTextDecoder decoder, Tensor t) => decoder.Placement!.Stages.Any(s => s.Backend.IsWeightResident(t));
+
+    private static byte[] Bytes(Tensor t) => new ReadOnlySpan<byte>(t.DataPointer, (int)t.DType.ComputeByteCount(t.ElementCount)).ToArray();
+
+    /// <summary>A device that keeps Q8_0 packed, reports <c>free</c> bytes and records what a preload made resident (each weight costs its size).</summary>
+    public class ResidentStub : DispatchProxy
+    {
+        private readonly HashSet<Tensor> _resident = new(ReferenceEqualityComparer.Instance);
+        private long _free;
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
+        {
+            "SupportsResidentQuant" when args?[0] is DType dtype => dtype == DType.Q8_0,
+            "SupportsResidentQuant" when args?[0] is Tensor t => t.DType == DType.Q8_0,
+            "get_Capabilities" => new BackendCapabilities { Name = "resident-stub", SupportsF16 = true, SupportsBF16 = true },
+            "FreeMemoryBytes" => _free,
+            "PreloadWeights" => Preload((IEnumerable<Tensor>)args![0]!),
+            "IsWeightResident" => _resident.Contains((Tensor)args![0]!),
+            _ => throw new NotSupportedException($"The resident stub has no {method?.Name}."),
+        };
+
+        private object? Preload(IEnumerable<Tensor> weights)
+        {
+            foreach (Tensor t in weights) _resident.Add(t);
+            return null;
+        }
+
+        public static IBackend Create(long free)
+        {
+            IBackend backend = Create<IBackend, ResidentStub>();
+            ((ResidentStub)(object)backend)._free = free;
+            return backend;
+        }
+    }
+
     /// <summary>The packed route on CUDA, with weight casts cached and not (the released-weight jobs turn them off): the wide model at Q8_0 and Q4_K (projections and head packed on the device, the rank-3 LoRA on q, k, v, o and
     /// the head carried as adjuncts, vocabulary cut and replaced rows) against the CPU load of the same cache (widened to F32), then the same load
     /// split over two backends on device 0 against one. Prefill logits, captured rows and a decode step (the fused quantized head GEMV) are reported;
@@ -375,7 +508,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>A random 4-layer Qwen3-VL text model with hidden 256, MLP 512, 8 heads of 32 (2 KV heads) and 512 tokens, stored BF16.</summary>
-    private (string Dir, Qwen3VlConfig Config) WriteWideBf16(int seed, int shards = 2, string? fp8Projection = null)
+    private (string Dir, Qwen3VlConfig Config) WriteWideBf16(int seed, int shards = 2, string? fp8Projection = null, DType? storeAs = null)
     {
         string dir = Path.Combine(_root, $"wide-{seed}-{shards}");
         Directory.CreateDirectory(dir);
@@ -425,12 +558,13 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             SafeTensorsWriter.Save(Path.Combine(dir, "model-fp8.safetensors"),
                 new Dictionary<string, Tensor> { [fp8Projection] = fp8, [fp8Projection + "_scale"] = scale });
         }
-        WriteShards(dir, w, shards);
+        WriteShards(dir, w, shards, storeAs);
         return (dir, config);
     }
 
-    /// <summary>Writes <paramref name="weights"/> as BF16 safetensors, split by name order into <paramref name="count"/> files.</summary>
-    private void WriteShards(string dir, IReadOnlyDictionary<string, Tensor> weights, int count)
+    /// <summary>Writes <paramref name="weights"/> as <paramref name="storeAs"/> (BF16 by default) safetensors, split by name order into
+    /// <paramref name="count"/> files.</summary>
+    private void WriteShards(string dir, IReadOnlyDictionary<string, Tensor> weights, int count, DType? storeAs = null)
     {
         Directory.CreateDirectory(dir);
         string[] names = [.. weights.Keys.Order(StringComparer.Ordinal)];
@@ -439,7 +573,8 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         {
             Dictionary<string, Tensor> shard = new(StringComparer.Ordinal);
             foreach (string name in names.Skip(s * per).Take(per))
-                shard[name] = Track(weights[name].DType == DType.BF16 ? weights[name].Reshape(weights[name].Shape) : weights[name].CastTo(DType.BF16));
+                shard[name] = Track(weights[name].DType == (storeAs ?? DType.BF16) ? weights[name].Reshape(weights[name].Shape)
+                    : weights[name].CastTo(storeAs ?? DType.BF16));
             SafeTensorsWriter.Save(Path.Combine(dir, $"model-{s + 1:D5}-of-{count:D5}.safetensors"), shard);
         }
     }

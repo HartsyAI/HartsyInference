@@ -6,8 +6,10 @@ using Microsoft.Win32.SafeHandles;
 namespace HartsyInference.Core.Memory.Host;
 
 /// <summary>Manages the lifetime of a memory-mapped file for zero-copy model weight loading.</summary>
-public sealed unsafe class MmapHandle : IDisposable
+public sealed unsafe partial class MmapHandle : IDisposable
 {
+    private const int PosixFadvDontNeed = 4;
+
     private nint _basePointer;
     private MemoryMappedFile? _mmf;
     private MemoryMappedViewAccessor? _accessor;
@@ -143,6 +145,45 @@ public sealed unsafe class MmapHandle : IDisposable
 
     [DllImport("libc", EntryPoint = "madvise")]
     private static extern int Madvise(nint address, nuint length, int advice);
+
+    /// <summary>Asks the kernel to drop the file pages of a byte range that nothing on the host will read again (Linux only): the range is unmapped
+    /// from this process (<c>MADV_DONTNEED</c>), then its clean page-cache pages are dropped (<c>POSIX_FADV_DONTNEED</c>). The mapping stays valid:
+    /// a later read faults the pages back from the file.</summary>
+    /// <returns>The bytes advised, the range shrunk inward to whole pages; 0 off Linux or when the kernel refuses.</returns>
+    public long DropPages(long offset, long length)
+    {
+        nint ptr = _basePointer;
+        if (ptr == 0)
+            throw new ObjectDisposedException(nameof(MmapHandle));
+        if (offset < 0 || length < 0 || offset > ByteLength - length)
+            throw new ArgumentOutOfRangeException(nameof(length), $"Range [{offset}, {offset + length}) is outside the {ByteLength}-byte mapping.");
+        long page = Environment.SystemPageSize;
+        // Inward, so a page shared with a neighbouring range that is still in use is left alone.
+        long start = (offset + page - 1) / page * page;
+        long end = (offset + length) / page * page;
+        if (end <= start || !OperatingSystem.IsLinux())
+            return 0;
+        bool referenced = false;
+        try
+        {
+            // A mapped page is not dropped by fadvise, so the process's own mapping of the range goes first.
+            if (Madvise(ptr + (nint)start, (nuint)(end - start), (int)MmapAdvice.DontNeed) != 0)
+                return 0;
+            _fileHandle.DangerousAddRef(ref referenced);
+            // posix_fadvise returns the error number itself rather than -1.
+            int fd = (int)_fileHandle.DangerousGetHandle();
+            return PosixFadvise(fd, start, end - start, PosixFadvDontNeed) == 0 ? end - start : 0;
+        }
+        catch (EntryPointNotFoundException) { return 0; }
+        catch (DllNotFoundException) { return 0; }
+        finally
+        {
+            if (referenced) _fileHandle.DangerousRelease();
+        }
+    }
+
+    [LibraryImport("libc", EntryPoint = "posix_fadvise")]
+    private static partial int PosixFadvise(int fd, long offset, long length, int advice);
 
     /// <summary>Releases the memory-mapped view and file via atomic pointer exchange.</summary>
     public void Dispose()

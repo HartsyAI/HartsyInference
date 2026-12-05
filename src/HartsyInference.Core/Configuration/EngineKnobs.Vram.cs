@@ -125,6 +125,15 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> NoAutopromote =
         Bool("vram.noAutopromote", false, KnobScope.Runtime, KnobDomain.Vram, "=1 disables promoting repeatedly-uploaded weights to resident device copies, restoring re-upload per use.");
 
+    /// <summary>Gives the host file pages of weights back to the kernel once they are resident on their device: unset = only for the routes that opt
+    /// in (the Qwen3-VL packed-cache route, the Duo Intent's), true = every staged LLM preload, false = never.</summary>
+    /// <remarks>The mapping stays valid, so a weight read on the host later (a re-upload after eviction) faults its pages back from disk.</remarks>
+    public static readonly Knob<bool?> DropResidentFilePages =
+        BoolOverride("vram.dropResidentFilePages", KnobScope.Runtime, KnobDomain.Vram,
+            "Drops the host page-cache pages of mapped weights once they are resident on their device (and of the split gate/up originals of a "
+            + "resident layer whose fused copy serves it). Unset = on for the Qwen3-VL packed-cache route (the Duo Intent), true = every staged LLM "
+            + "preload, false = never. A weight read on the host later faults back from disk.");
+
     /// <summary>Refuses a streamed run, before it loads, whose measured host weight copies exceed the machine's RAM less a 4 GiB reserve.</summary>
     public static readonly Knob<bool> HostRamRefuse =
         Bool("vram.hostRamRefuse", true, KnobScope.Runtime, KnobDomain.Vram,
