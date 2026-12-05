@@ -41,26 +41,41 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     /// <summary>Loads a Qwen4 checkpoint directory (<c>config.json</c> plus shards and an index), converting every tensor to F32.</summary>
     /// <exception cref="InvalidDataException">The config asks for a feature this reference does not build, or a needed tensor is missing.</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
-    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    /// <param name="loraAdapters">LoRA adapters requested on top of the checkpoint. Refused by name: the Qwen4 route has no adapter path.</param>
+    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null, IReadOnlyCollection<string>? loraAdapters = null)
     {
-        Qwen4Weights loaded = LoadWeights(dir, adjust);
+        Qwen4Weights loaded = LoadWeights(dir, adjust, loraAdapters);
         return new Qwen4ReferenceModel(loaded.Config, loaded.Weights, loaded.Ple, loaded.Owned);
     }
 
+    /// <summary>Refuses a LoRA request by name. The Qwen4 trunk has no PEFT application (see docs/Checklists/MODEL_STATUS_LLM.md, Qwen4 LoRA scope).</summary>
+    /// <exception cref="NotSupportedException">One or more adapters were requested.</exception>
+    internal static void RefuseLora(IReadOnlyCollection<string>? loraAdapters)
+    {
+        if (loraAdapters is { Count: > 0 })
+            throw new NotSupportedException($"LoRA is not built for Qwen4 (qwen4_moe): the trunk has no adapter path. Requested: {string.Join(", ", loraAdapters)}. "
+                + "Load the base checkpoint without adapters.");
+    }
+
     /// <summary>Reads a checkpoint into F32 tensors and the PLE layers, shared by the reference and the engine model. The returned
-    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller.</summary>
-    internal static Qwen4Weights LoadWeights(string dir, Func<Qwen4Config, Qwen4Config>? adjust)
+    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller. A block-FP8 or ModelOpt NVFP4 weight is decoded to F32 here
+    /// (see <see cref="Qwen4QuantizedWeights"/>); the trunk reads F32 only.</summary>
+    internal static Qwen4Weights LoadWeights(string dir, Func<Qwen4Config, Qwen4Config>? adjust, IReadOnlyCollection<string>? loraAdapters = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(dir);
-        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        RefuseLora(loraAdapters);
+        string json = File.ReadAllText(Path.Combine(dir, "config.json"));
+        Qwen4Config cfg = Qwen4Config.FromJson(json);
         if (adjust is not null) cfg = adjust(cfg);
+        (int blockRows, int blockCols) = Qwen4Config.Fp8WeightBlock(json);
         Dictionary<string, string> weightMap = ReadWeightMap(dir);
         List<IDisposable> owned = [];
         try
         {
             // Files stay open: the n-gram table is read by row on demand, so its shards must outlive Load.
             Dictionary<string, IRowTable> fileOf = new(StringComparer.Ordinal);
-            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            Dictionary<string, SafeTensorFile> tensorFile = new(StringComparer.Ordinal);
+            List<(string Key, string Dtype)> plain = [];
             foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
             {
                 SafeTensorFile file = SafeTensorFile.Open(Path.Combine(dir, byFile.Key));
@@ -69,9 +84,37 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
                 {
                     if (!IsUsed(kv.Key, cfg)) continue;
                     fileOf[kv.Key] = file;
+                    tensorFile[kv.Key] = file;
                     if (IsLazy(kv.Key)) continue;
-                    w[kv.Key] = file.ReadF32(kv.Key, out _);
+                    plain.Add((kv.Key, file.DtypeOf(kv.Key)));
                 }
+            }
+
+            // The companions a quantized weight reads with it are not weights of their own.
+            HashSet<string> companions = new(StringComparer.Ordinal);
+            foreach ((string key, string dtype) in plain)
+            {
+                if (!key.EndsWith(".weight", StringComparison.Ordinal)) continue;
+                if (dtype == Qwen4QuantizedWeights.Fp8Dtype) companions.Add(key + Qwen4QuantizedWeights.Fp8ScaleSuffix);
+                else if (dtype == Qwen4QuantizedWeights.Nvfp4PackedDtype)
+                {
+                    companions.Add(key + Qwen4QuantizedWeights.Nvfp4ScaleSuffix);
+                    companions.Add(key + Qwen4QuantizedWeights.Nvfp4GlobalSuffix);
+                }
+            }
+
+            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            foreach ((string key, string dtype) in plain)
+            {
+                if (companions.Contains(key)) continue;
+                if (dtype == Qwen4QuantizedWeights.Fp8Dtype && key.EndsWith(".weight", StringComparison.Ordinal))
+                    w[key] = Qwen4QuantizedWeights.ReadFp8Block(tensorFile, key, blockRows, blockCols);
+                else if (dtype == Qwen4QuantizedWeights.Nvfp4PackedDtype && key.EndsWith(".weight", StringComparison.Ordinal))
+                    w[key] = Qwen4QuantizedWeights.ReadNvfp4(tensorFile, key);
+                else if (dtype == Qwen4QuantizedWeights.Fp8Dtype)
+                    throw new InvalidDataException($"Tensor '{key}' is F8_E4M3 but not a weight matrix; the Qwen4 reader decodes only '*.weight' F8 tensors.");
+                else
+                    w[key] = tensorFile[key].ReadF32(key, out _);
             }
             return Finish(cfg, w, fileOf, owned);
         }
@@ -546,6 +589,58 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
             yield return ek + "ngram_heads_offsets";
             yield return ek + "ngram_embedding.shard_0.weight";
         }
+    }
+
+    /// <summary>How the keys of a checkpoint index divide for this config. <see cref="Needed"/>: read by the trunk, or a quantized companion
+    /// of one (<c>_scale_inv</c>, <c>_scale</c>, <c>_scale_2</c>), or a per-expert routed tensor. <see cref="Skipped"/>: known and not built, with
+    /// the reason. <see cref="Unclassified"/>: neither, so the reader does not know the tensor.</summary>
+    internal sealed record KeyClassification(IReadOnlyList<string> Needed, IReadOnlyList<(string Key, string Reason)> Skipped, IReadOnlyList<string> Unclassified);
+
+    private static readonly System.Text.RegularExpressions.Regex PerExpertKey = new(
+        @"^model\.language_model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj\.weight(_scale_inv|_scale|_scale_2)?$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Classifies the keys of a checkpoint index for <paramref name="cfg"/>. The vision tower, the MTP drafter (<c>mtp.*</c>) and the
+    /// further n-gram shards of a PLE table are skipped by name; anything else the trunk does not read is unclassified.</summary>
+    internal static KeyClassification ClassifyKeys(Qwen4Config cfg, IEnumerable<string> present)
+    {
+        HashSet<string> required = RequiredTensorKeys(cfg).ToHashSet(StringComparer.Ordinal);
+        string[] tablePrefixes = cfg.PleLayers.Select(l => Prefix + $"layers.{l}.ple.ple_embedding.ngram_embedding.shard_").ToArray();
+        List<string> needed = [], unclassified = [];
+        List<(string Key, string Reason)> skipped = [];
+        foreach (string k in present.OrderBy(k => k, StringComparer.Ordinal))
+        {
+            if (required.Contains(k) || IsCompanionOf(k, required) || PerExpertKey.IsMatch(k))
+            {
+                needed.Add(k);
+            }
+            else if (k.StartsWith("model.visual.", StringComparison.Ordinal))
+            {
+                skipped.Add((k, "vision tower: not built in the Qwen4 reference"));
+            }
+            else if (k.StartsWith("mtp.", StringComparison.Ordinal))
+            {
+                skipped.Add((k, "MTP drafter: skipped by name (speculative decoding is not built)"));
+            }
+            else if (tablePrefixes.Any(p => k.StartsWith(p, StringComparison.Ordinal)))
+            {
+                skipped.Add((k, "further n-gram table shard: read by row through the layer's table"));
+            }
+            else
+            {
+                unclassified.Add(k);
+            }
+        }
+        return new KeyClassification(needed, skipped, unclassified);
+    }
+
+    private static bool IsCompanionOf(string key, HashSet<string> required)
+    {
+        foreach (string suffix in new[] { Qwen4QuantizedWeights.Fp8ScaleSuffix, Qwen4QuantizedWeights.Nvfp4ScaleSuffix, Qwen4QuantizedWeights.Nvfp4GlobalSuffix })
+        {
+            if (key.EndsWith(suffix, StringComparison.Ordinal) && required.Contains(key[..^suffix.Length])) return true;
+        }
+        return false;
     }
 
     private static IEnumerable<string> RequiredKeys(Qwen4Config cfg)

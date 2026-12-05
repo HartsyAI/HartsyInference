@@ -4,9 +4,10 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
 
-/// <summary>Every tensor key of a real Qwen4 checkpoint is either needed by the reference or is a known skip (vision tower,
-/// MTP drafter). Reads only config.json and the index; no tensor is loaded. Runs when QWEN4_CHECKPOINT_DIR names a checkpoint
-/// folder; the category filter keeps it out of the CPU lane.</summary>
+/// <summary>Every tensor key of a real Qwen4 checkpoint is either needed by the reference (or a quantized companion of one) or is a known skip
+/// (vision tower, MTP drafter, further PLE shards). Reads only config.json and the index; no tensor is loaded. Runs when QWEN4_CHECKPOINT_DIR
+/// names a checkpoint folder; the category filter keeps it out of the CPU lane. The classification rules themselves run on every lane in
+/// <see cref="Qwen4KeyClassificationTests"/>.</summary>
 [Trait("Category", "Integration")]
 public sealed class Qwen4RealCheckpointKeysTests
 {
@@ -24,21 +25,12 @@ public sealed class Qwen4RealCheckpointKeysTests
 
         Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
         using JsonDocument index = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "model.safetensors.index.json")));
-        HashSet<string> present = index.RootElement.GetProperty("weight_map").EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        List<string> present = index.RootElement.GetProperty("weight_map").EnumerateObject().Select(p => p.Name).ToList();
 
-        List<string> missing = Qwen4ReferenceModel.RequiredTensorKeys(cfg).Where(k => !present.Contains(k)).ToList();
+        Qwen4ReferenceModel.KeyClassification c = Qwen4ReferenceModel.ClassifyKeys(cfg, present);
+        HashSet<string> needed = c.Needed.ToHashSet(StringComparer.Ordinal);
+        List<string> missing = Qwen4ReferenceModel.RequiredTensorKeys(cfg).Where(k => !needed.Contains(k)).ToList();
         Assert.True(missing.Count == 0, $"{missing.Count} required tensors are absent, first: {(missing.Count > 0 ? missing[0] : "")}");
-
-        HashSet<string> required = Qwen4ReferenceModel.RequiredTensorKeys(cfg).ToHashSet(StringComparer.Ordinal);
-        // The n-gram table shards of each PLE layer are read by row; their presence is checked through the required first shard.
-        string[] tablePrefixes = cfg.PleLayers.Select(l => $"model.language_model.layers.{l}.ple.ple_embedding.ngram_embedding.shard_").ToArray();
-        List<string> unclassified = present
-            .Where(k => !required.Contains(k))
-            .Where(k => !k.StartsWith("model.visual.", StringComparison.Ordinal))   // vision tower: not built here
-            .Where(k => !k.StartsWith("mtp.", StringComparison.Ordinal))             // MTP drafter: skipped by name
-            .Where(k => !tablePrefixes.Any(p => k.StartsWith(p, StringComparison.Ordinal)))   // further shards of a PLE table
-            .OrderBy(k => k, StringComparer.Ordinal)
-            .ToList();
-        Assert.True(unclassified.Count == 0, $"{unclassified.Count} keys are neither needed nor a known skip, first: {(unclassified.Count > 0 ? unclassified[0] : "")}");
+        Assert.True(c.Unclassified.Count == 0, $"{c.Unclassified.Count} keys are neither needed nor a known skip, first: {(c.Unclassified.Count > 0 ? c.Unclassified[0] : "")}");
     }
 }

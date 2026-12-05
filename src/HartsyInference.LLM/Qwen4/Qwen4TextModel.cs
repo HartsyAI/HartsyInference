@@ -59,16 +59,18 @@ public sealed class Qwen4TextModel : IHostReferenceTextModel
     /// <summary>Loads <paramref name="directory"/> onto the CPU backend; the result owns everything it opened.</summary>
     /// <exception cref="HartsyInferenceException">The checkpoint is larger than <see cref="MaxHostWeightBytes"/>, the config is not runnable, or the tokenizer is missing.</exception>
     public static Qwen4TextModel Load(IBackend backend, string directory, int maxSequenceTokens) =>
-        Load(backend, directory, maxSequenceTokens, MaxHostWeightBytes);
+        Load(backend, directory, maxSequenceTokens, MaxHostWeightBytes, null);
 
-    /// <summary>As <see cref="Load(IBackend, string, int)"/> with an explicit limit on the weight bytes the host reference accepts.</summary>
-    internal static Qwen4TextModel Load(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes)
+    /// <summary>As <see cref="Load(IBackend, string, int)"/> with an explicit limit on the weight bytes the host reference accepts. LoRA adapters are
+    /// refused by name before anything loads.</summary>
+    internal static Qwen4TextModel Load(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes, IReadOnlyCollection<string>? loraAdapters)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        Qwen4ReferenceModel.RefuseLora(loraAdapters);
         RequireLoadable(directory, maxWeightBytes);
         ILlmTokenizer tokenizer = TiktokenFileTokenizer.Load(Path.Combine(directory, TokenizerFile), Qwen4ChatEncoder.PreTokenPattern,
             Qwen4ChatEncoder.Specials, null, EndOfTurnId, [EndOfTextId, EndOfTurnId]);
-        Qwen4Model model = Qwen4Model.Load(directory, backend);
+        Qwen4Model model = Qwen4Model.Load(directory, backend, null, loraAdapters);
         try
         {
             Qwen4GenerationModel generation = new(model, backend, maxSequenceTokens);

@@ -25,34 +25,13 @@ public static unsafe class Fp8BlockF32Codec
         {
             throw new ArgumentException($"A block-FP8 weight is a rank-2 F8_E4M3 tensor, not {weight.Shape} {weight.DType.Name}.", nameof(weight));
         }
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockRows);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockCols);
         long rows = weight.Shape[0], cols = weight.Shape[1];
-        long gridRows = (rows + blockRows - 1) / blockRows, gridCols = (cols + blockCols - 1) / blockCols;
-        if (scaleInv.Shape.Rank != 2 || scaleInv.Shape[0] != gridRows || scaleInv.Shape[1] != gridCols)
-        {
-            throw new ArgumentException(
-                $"A [{rows}, {cols}] FP8 weight with {blockRows}x{blockCols} blocks needs a [{gridRows}, {gridCols}] scale, not {scaleInv.Shape}.",
-                nameof(scaleInv));
-        }
+        CheckScaleGrid(rows, cols, scaleInv.Shape, blockRows, blockCols, nameof(scaleInv));
         Tensor scales = scaleInv.DType == DType.F32 ? scaleInv : scaleInv.CastTo(DType.F32);
         Tensor output = new(new TensorShape(rows, cols), DType.F32);
         try
         {
-            float[] e4m3 = CheckpointConvertUtils.E4M3Table;
-            nint src = (nint)weight.DataPointer, dst = (nint)output.DataPointer, scale = (nint)scales.DataPointer;
-            CpuParallel.For((int)rows, rows * cols * 2, r =>
-            {
-                byte* rowSrc = (byte*)src + (long)r * cols;
-                float* rowDst = (float*)dst + (long)r * cols;
-                float* rowScale = (float*)scale + (r / blockRows) * gridCols;
-                for (long c0 = 0, block = 0; c0 < cols; c0 += blockCols, block++)
-                {
-                    float s = rowScale[block];
-                    long end = Math.Min(c0 + blockCols, cols);
-                    for (long c = c0; c < end; c++) rowDst[c] = e4m3[rowSrc[c]] * s;
-                }
-            });
+            Dequantize(weight.AsReadOnlySpan<byte>(), rows, cols, scales.AsReadOnlySpan<float>(), blockRows, blockCols, output.AsSpan<float>());
             return output;
         }
         catch
@@ -63,6 +42,56 @@ public static unsafe class Fp8BlockF32Codec
         finally
         {
             if (!ReferenceEquals(scales, scaleInv)) scales.Dispose();
+        }
+    }
+
+    /// <summary>The span form of <see cref="Dequantize(Tensor, Tensor, int, int)"/>: <paramref name="packed"/> is the whole
+    /// <c>[rows, cols]</c> E4M3 matrix, one byte per element, <paramref name="scaleGrid"/> the F32 row-major scale grid, and
+    /// <paramref name="dest"/> receives <c>rows * cols</c> floats. Host callers that hold bytes (the safetensors reader) use this form.</summary>
+    public static void Dequantize(ReadOnlySpan<byte> packed, long rows, long cols, ReadOnlySpan<float> scaleGrid, int blockRows, int blockCols, Span<float> dest)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(cols);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockCols);
+        if (packed.Length != rows * cols) throw new ArgumentException($"A [{rows}, {cols}] E4M3 matrix is {rows * cols} bytes, not {packed.Length}.", nameof(packed));
+        if (dest.Length != rows * cols) throw new ArgumentException($"A [{rows}, {cols}] matrix needs {rows * cols} floats, not {dest.Length}.", nameof(dest));
+        long gridCols = (cols + blockCols - 1) / blockCols;
+        long gridRows = (rows + blockRows - 1) / blockRows;
+        if (scaleGrid.Length != gridRows * gridCols)
+            throw new ArgumentException($"A [{rows}, {cols}] FP8 weight with {blockRows}x{blockCols} blocks needs a [{gridRows}, {gridCols}] scale grid, not {scaleGrid.Length} values.", nameof(scaleGrid));
+        if (rows == 0) return;
+
+        float[] e4m3 = CheckpointConvertUtils.E4M3Table;
+        fixed (byte* src = packed)
+        fixed (float* scale = scaleGrid)
+        fixed (float* dst = dest)
+        {
+            nint srcAddr = (nint)src, dstAddr = (nint)dst, scaleAddr = (nint)scale;
+            CpuParallel.For((int)rows, rows * cols * 2, r =>
+            {
+                byte* rowSrc = (byte*)srcAddr + r * cols;
+                float* rowDst = (float*)dstAddr + r * cols;
+                float* rowScale = (float*)scaleAddr + (r / blockRows) * gridCols;
+                for (long c0 = 0, block = 0; c0 < cols; c0 += blockCols, block++)
+                {
+                    float s = rowScale[block];
+                    long end = Math.Min(c0 + blockCols, cols);
+                    for (long c = c0; c < end; c++) rowDst[c] = e4m3[rowSrc[c]] * s;
+                }
+            });
+        }
+    }
+
+    /// <summary>Checks that a scale grid has the shape a <paramref name="rows"/> x <paramref name="cols"/> weight with these blocks needs.</summary>
+    public static void CheckScaleGrid(long rows, long cols, TensorShape scale, int blockRows, int blockCols, string paramName)
+    {
+        long gridRows = (rows + blockRows - 1) / blockRows, gridCols = (cols + blockCols - 1) / blockCols;
+        if (scale.Rank != 2 || scale[0] != gridRows || scale[1] != gridCols)
+        {
+            throw new ArgumentException(
+                $"A [{rows}, {cols}] FP8 weight with {blockRows}x{blockCols} blocks needs a [{gridRows}, {gridCols}] scale, not {scale}.",
+                paramName);
         }
     }
 }
