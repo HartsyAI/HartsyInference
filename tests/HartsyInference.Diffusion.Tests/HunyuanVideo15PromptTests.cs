@@ -57,6 +57,19 @@ public sealed class HunyuanVideo15PromptTests
         }
     }
 
+    /// <summary>The ByT5 ids the recipe encodes: the formatted glyph text's bytes plus EOS, null without quotes, and past the 256-token window cut to 255 plus EOS
+    /// (the real-weight comparison checks the same ids against upstream's tokenizer).</summary>
+    [Fact]
+    public void GlyphTokenIdsEncodeTheGlyphTextAndCutAtTheWindow()
+    {
+        Assert.Equal(ByT5Tokenizer.Encode("Text \"HI\". "), HunyuanVideo15Prompt.GlyphTokenIds("a sign says \"HI\""));
+        Assert.Null(HunyuanVideo15Prompt.GlyphTokenIds("no quotes at all"));
+        int[] cut = HunyuanVideo15Prompt.GlyphTokenIds($"a banner \"{new string('A', 300)}\"")!;
+        Assert.Equal(HunyuanVideo15Prompt.ByT5MaxTokens, cut.Length);
+        Assert.Equal(ByT5Tokenizer.EosId, cut[^1]);
+        Assert.Equal(ByT5Tokenizer.Encode("Text \"" + new string('A', 300))[..254], cut[..254]);
+    }
+
     [Fact]
     public void NullPromptHasNoGlyphText()
     {
