@@ -14,7 +14,7 @@ public sealed class Qwen4ShardedCudaTests
 {
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny");
 
-    [CudaMultiGpuFact]
+    [CudaFact(devices: 2)]
     public void Cuda_TwoDevices_MatchSingleDevice_Logits_Tiny()
     {
         string model = Path.Combine(Dir, "model");
@@ -26,7 +26,7 @@ public sealed class Qwen4ShardedCudaTests
         using IBackend cuda1 = new CudaBackend(1, ptx);
         using Qwen4Model single = Qwen4Model.Load(model, cuda0);
         using Qwen4Model sharded = Qwen4Model.Load(model,
-            new LlmPlacement([new LlmStage(cuda0, 0, split), new LlmStage(cuda1, split, layers)]));
+            new LlmPlacement([new LlmStage(cuda0, 0, split), new LlmStage(cuda1, split, layers)]), new Qwen4LoadOptions { ResidentWeights = true });
         Assert.Same(cuda1, sharded.LayerBackend(layers - 1));
         float[] logits = sharded.Logits(ids);
         Qwen4EngineParityTests.AssertClose("sharded logits", Qwen4EngineParityTests.ReadExpected(Dir, "logits"), logits);
@@ -34,7 +34,7 @@ public sealed class Qwen4ShardedCudaTests
     }
 
     /// <summary>The packed Q8_0 path split across two devices: both sides hold the same packed bytes, so the logits must agree within 1e-3.</summary>
-    [CudaMultiGpuFact]
+    [CudaFact(devices: 2)]
     public void Cuda_TwoDevices_PackedQ8_MatchSingleDevice_Logits_Tiny()
     {
         string model = Path.Combine(Dir, "model");
@@ -50,7 +50,8 @@ public sealed class Qwen4ShardedCudaTests
         Qwen4Weights splitWeights = Qwen4ReferenceModel.LoadWeights(model, null);
         Qwen4PackedQ8Tests.PackMatrices(splitWeights);
         using Qwen4Model sharded = Qwen4Model.FromWeights(
-            new LlmPlacement([new LlmStage(cuda0, 0, split), new LlmStage(cuda1, split, layers)]), splitWeights);
+            new LlmPlacement([new LlmStage(cuda0, 0, split), new LlmStage(cuda1, split, layers)]), splitWeights,
+            new Qwen4LoadOptions { ResidentWeights = true });
         Qwen4EngineParityTests.AssertClose("packed sharded vs single-device logits", single.Logits(ids), sharded.Logits(ids));
     }
 }

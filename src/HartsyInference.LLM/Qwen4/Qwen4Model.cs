@@ -1,5 +1,4 @@
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
@@ -21,10 +20,10 @@ public sealed partial class Qwen4Model : IDisposable
     /// <summary>The backend each decoder layer runs on: its stage's backend, one entry per layer.</summary>
     private readonly IBackend[] _layerBackends;
 
-    /// <summary>The backend the final norm and lm_head run on: the last stage's.</summary>
+    /// <summary>The backend lm_head runs on: the last stage's. The final gated read is host code.</summary>
     private readonly IBackend _outBackend;
 
-    /// <summary>True when experts are released after each use (single device); false when a split holds them resident.</summary>
+    /// <summary>True when routed experts are released after each use; false when they stay resident on their layer's device.</summary>
     private readonly bool _releaseExperts;
 
     private readonly Qwen4Config _cfg;
@@ -47,16 +46,12 @@ public sealed partial class Qwen4Model : IDisposable
     private readonly int _d, _n, _D, _r, _V;
     private bool _disposed;
 
-    private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded)
+    private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
         _cfg = loaded.Config;
-        _layerBackends = new IBackend[_cfg.NumLayers];
-        foreach (LlmStage stage in placement.Stages)
-        {
-            for (int i = stage.StartLayer; i < stage.EndLayer; i++) _layerBackends[i] = stage.Backend;
-        }
+        _layerBackends = placement.BackendPerLayer();
         _outBackend = placement.LastBackend;
-        _releaseExperts = placement.IsSingle;
+        _releaseExperts = !options.ResidentWeights;
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _valueOrder = loaded.ValueHeadOrder;
@@ -75,22 +70,32 @@ public sealed partial class Qwen4Model : IDisposable
     public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        RequireQwen4Backend(backend);
-        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust));
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust);
     }
 
-    /// <summary>Loads a Qwen4 checkpoint directory across the stages of <paramref name="placement"/>: each stage's decoder layers run on
-    /// its backend, and the final norm and lm_head run on the last stage's. Every stage backend must be a Qwen4 backend.</summary>
+    /// <summary>Loads a Qwen4 checkpoint directory across the stages of <paramref name="placement"/>: each stage's decoder layers run on its
+    /// backend, and lm_head runs on the last stage's. Every stage must be a CPU or CUDA backend; a split needs
+    /// <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
     /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
-    /// <exception cref="NotSupportedException">A stage's backend has no Qwen4 path, or a CPU stage would multiply a packed quantized weight.</exception>
-    public static Qwen4Model Load(string dir, LlmPlacement placement, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    /// <exception cref="NotSupportedException">A stage has no Qwen4 path, a split is not resident, or a stage's weights exceed its device budget.</exception>
+    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(placement);
-        foreach (LlmStage stage in placement.Stages) RequireQwen4Backend(stage.Backend);
+        return LoadOn(dir, _ => placement, options, adjust);
+    }
+
+    /// <summary>Reads the config and refuses an unrunnable placement before any weight file is read.</summary>
+    private static Qwen4Model LoadOn(string dir, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options,
+        Func<Qwen4Config, Qwen4Config>? adjust)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        Qwen4Config cfg = ReadConfig(dir, adjust);
+        LlmPlacement placement = placementFor(cfg.NumLayers);
+        RequirePlacement(placement, options, cfg.NumLayers);
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
         try
         {
-            return FromWeights(placement, loaded);
+            return FromWeights(placement, loaded, options);
         }
         catch
         {
@@ -99,11 +104,25 @@ public sealed partial class Qwen4Model : IDisposable
         }
     }
 
-    /// <summary>Refuses a backend with no Qwen4 path by name. The CPU and CUDA backends have one; any other backend is refused before it runs an op.</summary>
-    internal static void RequireQwen4Backend(IBackend backend)
+    private static Qwen4Config ReadConfig(string dir, Func<Qwen4Config, Qwen4Config>? adjust)
     {
-        if (backend is CpuBackend || backend.Device.IsCuda) return;
-        throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {backend.GetType().Name} has no Qwen4 path yet.");
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        return adjust is null ? cfg : adjust(cfg);
+    }
+
+    /// <summary>The one check a load runs before it reads weights: the placement tiles the layers, every stage is a CPU or CUDA backend, and a
+    /// split keeps its weights resident. Any other backend is refused before it runs an op.</summary>
+    internal static void RequirePlacement(LlmPlacement placement, Qwen4LoadOptions options, int numLayers)
+    {
+        placement.RequireCovers(numLayers, nameof(placement));
+        foreach (LlmStage stage in placement.Stages)
+        {
+            if (!stage.Backend.Device.IsCpu && !stage.Backend.Device.IsCuda)
+                throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {stage.Backend.Device} has no Qwen4 path yet.");
+        }
+        if (placement.Stages.Count > 1 && !options.ResidentWeights)
+            throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: a released expert is re-uploaded on every token, so the "
+                + "split would keep nothing on its devices.");
     }
 
     /// <summary>The CPU engine multiplies F32 matrices only: a packed matrix that this stage's layers, or lm_head on the last stage, would
@@ -142,31 +161,27 @@ public sealed partial class Qwen4Model : IDisposable
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(loaded);
-        return FromWeights(LlmPlacement.Single(backend, loaded.Config.NumLayers), loaded);
+        return FromWeights(LlmPlacement.Single(backend, loaded.Config.NumLayers), loaded, new Qwen4LoadOptions());
     }
 
-    /// <summary>Builds the trunk across the stages of <paramref name="placement"/>, taking ownership of <paramref name="loaded"/>. A placement
-    /// the trunk cannot run is refused before any weight is uploaded; on a refusal the weights stay with the caller to dispose.</summary>
-    /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
-    /// <exception cref="NotSupportedException">A stage's backend has no Qwen4 path, or a CPU stage would multiply a packed quantized weight.</exception>
-    internal static Qwen4Model FromWeights(LlmPlacement placement, Qwen4Weights loaded)
+    /// <summary>Builds the trunk across the stages of <paramref name="placement"/>, taking ownership of <paramref name="loaded"/>. Callers run
+    /// <see cref="RequirePlacement"/> first; this checks what needs the weights: a packed matrix on a CPU stage, and each device stage's budget.
+    /// A refusal before the trunk exists leaves the weights with the caller to dispose.</summary>
+    /// <exception cref="NotSupportedException">A CPU stage would multiply a packed quantized weight, or a device stage does not fit its budget.</exception>
+    internal static Qwen4Model FromWeights(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
         ArgumentNullException.ThrowIfNull(placement);
         ArgumentNullException.ThrowIfNull(loaded);
-        if (placement.LayerCount != loaded.Config.NumLayers)
-        {
-            throw new ArgumentException(
-                $"The placement covers {placement.LayerCount} layers; the checkpoint has {loaded.Config.NumLayers}.", nameof(placement));
-        }
+        ArgumentNullException.ThrowIfNull(options);
         foreach (LlmStage stage in placement.Stages)
         {
-            RequireQwen4Backend(stage.Backend);
-            if (stage.Backend is CpuBackend) RequireF32ForCpu(stage, placement.LastBackend, loaded);
+            if (stage.Backend.Device.IsCpu) RequireF32ForCpu(stage, placement.LastBackend, loaded);
         }
-        Qwen4Model model = new(placement, loaded);
+        Qwen4Model model = new(placement, loaded, options);
         try
         {
             model.BuildBackendParameters();
+            if (options.ResidentWeights) model.PlaceResidentStages(placement, options);
             return model;
         }
         catch
@@ -174,6 +189,66 @@ public sealed partial class Qwen4Model : IDisposable
             model.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Keeps each device stage's weights resident. Every stage's bytes must fit its device budget; all stages are checked before any
+    /// upload, so a refusal names the stage and uploads nothing. With <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now.</summary>
+    private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
+    {
+        List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];
+        foreach (LlmStage stage in placement.Stages)
+        {
+            if (stage.Backend.Device.IsCpu) continue;
+            bool last = ReferenceEquals(stage, placement.Stages[^1]);
+            List<KeyValuePair<string, Tensor>> matrices = StageMatrices(stage.StartLayer, stage.EndLayer, last);
+            long need = 0;
+            foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
+            long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
+            if (need > budget)
+            {
+                throw new NotSupportedException($"Qwen4 layers [{stage.StartLayer},{stage.EndLayer}){(last ? " and lm_head" : "")} need "
+                    + $"{need >> 20} MB on {stage.Backend.Device}, but its budget is {Math.Max(budget, 0) >> 20} MB "
+                    + $"({usage.FreeBytes >> 20} MB free less headroom). Spread the layers over more devices, or load without ResidentWeights.");
+            }
+            plans.Add((stage.Backend, matrices));
+        }
+        foreach ((IBackend backend, List<KeyValuePair<string, Tensor>> matrices) in plans)
+        {
+            if (options.PreloadExperts) backend.PreloadWeightGroups(PreloadGroups(matrices));
+        }
+    }
+
+    /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.</summary>
+    private List<KeyValuePair<string, Tensor>> StageMatrices(int start, int end, bool last)
+    {
+        List<KeyValuePair<string, Tensor>> matrices = [];
+        foreach (KeyValuePair<string, Tensor> kv in _m)
+        {
+            int layer = LayerOf(kv.Key);
+            bool mine = kv.Key == "lm_head.weight" ? last : layer >= start && layer < end;
+            if (mine) matrices.Add(kv);
+        }
+        return matrices;
+    }
+
+    /// <summary>Groups routed experts by projection (one device allocation per projection, one member per expert); other weights stand alone.</summary>
+    private static List<IReadOnlyList<Tensor>> PreloadGroups(List<KeyValuePair<string, Tensor>> matrices)
+    {
+        Dictionary<string, List<Tensor>> groups = new(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, Tensor> kv in matrices)
+        {
+            string group = kv.Key;
+            int experts = group.IndexOf(".experts.", StringComparison.Ordinal);
+            if (experts >= 0)
+            {
+                int index = experts + ".experts.".Length;
+                group = group[..index] + group[(group.IndexOf('.', index) + 1)..];
+            }
+            if (!groups.TryGetValue(group, out List<Tensor>? members)) groups[group] = members = [];
+            members.Add(kv.Value);
+        }
+        return [.. groups.Values.Cast<IReadOnlyList<Tensor>>()];
     }
 
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>

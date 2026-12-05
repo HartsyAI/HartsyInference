@@ -33,26 +33,13 @@ public sealed class Qwen4SsmModel : ISsmModel
     internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        // Refuse a backend with no Qwen4 path before the weights are read.
-        Qwen4Model.RequireQwen4Backend(backend);
         Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
-        Qwen4Model model = Qwen4Model.FromWeights(backend, Qwen4GgufWeights.Load(path, cfg));
-        return new Qwen4SsmModel(model, metadata);
-    }
-
-    /// <summary>Loads the trunk from the <c>qwen4exp</c> GGUF at <paramref name="path"/> across the stages of <paramref name="placement"/>: each
-    /// stage's decoder layers run on its backend, and the last stage runs the final norm and lm_head.</summary>
-    /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
-    /// <exception cref="NotSupportedException">A stage's backend has no Qwen4 path, or a CPU stage would multiply a packed quantized weight.</exception>
-    internal static Qwen4SsmModel Load(string path, LlmPlacement placement, int? vocabSize = null)
-    {
-        ArgumentNullException.ThrowIfNull(placement);
-        foreach (LlmStage stage in placement.Stages) Qwen4Model.RequireQwen4Backend(stage.Backend);
-        Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
+        LlmPlacement placement = LlmPlacement.Single(backend, cfg.NumLayers);
+        Qwen4Model.RequirePlacement(placement, new Qwen4LoadOptions(), cfg.NumLayers);
         Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
         try
         {
-            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded), metadata);
+            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, new Qwen4LoadOptions()), metadata);
         }
         catch
         {
