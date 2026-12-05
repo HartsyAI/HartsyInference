@@ -160,7 +160,7 @@ public sealed class MovieRollSampler
             int recomputed = _dit.StreamRecompute(_backend, noisy, sizes, cache, options.FullHistoryBlocks);
             RecomputeCount++;
             (int chunksAfter, int tokensAfter) = FirstLayerHeld(cache);
-            Logs.Info($"[MovieRollSampler] KV recompute at chunk {outputs.Count - 1}: cache {chunksBefore} chunks, {tokensBefore} tokens -> "
+            Logs.Info($"[MovieRollPipeline] KV recompute at chunk {outputs.Count - 1}: cache {chunksBefore} chunks, {tokensBefore} tokens -> "
                 + $"{chunksAfter} chunks, {tokensAfter} tokens (first, middle and last {options.KvRecomputeRecentK} of {outputs.Count} decoded chunks).");
             return recomputed;
         }

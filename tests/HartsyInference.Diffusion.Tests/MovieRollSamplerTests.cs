@@ -69,8 +69,7 @@ public sealed class MovieRollSamplerTests
     [Fact]
     public void RecomputeLogsOneLineAtTheEmitThatRecomputes()
     {
-        // Chunks of one frame, threshold 4, recent 1: chunks 0 to 3 are encoded (the cache reaches 4 chunks), chunk 4 rebuilds it from chunks 0, 2 and 4
-        // (first, middle, last), and chunk 5 is encoded again (3 chunks, below the threshold). One recompute, so one line, at chunk 4.
+        // Threshold 4, recent 1: chunks 0 to 3 are encoded, chunk 4 recomputes from chunks 0, 2 and 4, chunk 5 is encoded again.
         List<string> lines = CaptureRecomputeLines(() =>
         {
             using Fixture fixture = new();
@@ -79,7 +78,7 @@ public sealed class MovieRollSamplerTests
         });
 
         Assert.Equal(
-            ["[MovieRollSampler] KV recompute at chunk 4: cache 4 chunks, 24 tokens -> 3 chunks, 18 tokens (first, middle and last 1 of 5 decoded chunks)."],
+            ["[MovieRollPipeline] KV recompute at chunk 4: cache 4 chunks, 24 tokens -> 3 chunks, 18 tokens (first, middle and last 1 of 5 decoded chunks)."],
             lines);
     }
 
@@ -108,8 +107,7 @@ public sealed class MovieRollSamplerTests
     [InlineData(20, true)]
     public void TheDefaultThresholdFirstRecomputesAtTheTwentiethChunk(int numChunks, bool fires)
     {
-        // The cache holds 18 chunks after the 18th emit (chunk index 17); the recompute is the 19th emit (chunk 18), and the last real chunk is
-        // never emitted, so the shortest clip that recomputes has 20 chunks (321 frames at the product's 5 + 4 x 19 latent frames).
+        // The 18th emit leaves 18 cached chunks, the 19th (chunk 18) recomputes, and the last chunk is never emitted: 20 chunks is the shortest.
         List<string> lines = CaptureRecomputeLines(() =>
         {
             using Fixture fixture = new();
@@ -124,11 +122,10 @@ public sealed class MovieRollSamplerTests
         }
 
         string line = Assert.Single(lines);
-        Assert.StartsWith("[MovieRollSampler] KV recompute at chunk 18: cache 18 chunks, 108 tokens -> 3 chunks, 18 tokens", line, StringComparison.Ordinal);
+        Assert.StartsWith("[MovieRollPipeline] KV recompute at chunk 18: cache 18 chunks, 108 tokens -> 3 chunks, 18 tokens", line, StringComparison.Ordinal);
     }
 
-    /// <summary>The recompute lines logged while <paramref name="run"/> executes. The logger is process-wide, so the class runs in the one collection
-    /// that does not run beside other tests.</summary>
+    /// <summary>The recompute lines logged while <paramref name="run"/> executes; the logger is process-wide, hence the non-parallel collection.</summary>
     private static List<string> CaptureRecomputeLines(Action run)
     {
         List<string> lines = [];
