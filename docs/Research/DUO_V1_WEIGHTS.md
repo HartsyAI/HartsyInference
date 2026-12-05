@@ -280,6 +280,95 @@ two choices mean the decisions are not parity with upstream.
 - **Not run:** any released-weight conversation, CUDA or the 4090 + 3060 split (the box jobs are written), the spoken path with a real
   recogniser over HTTP, and Qwen3-ASR in the loop.
 
+## Live route (B9, built 2026-12-04; CPU tiny models only)
+
+`GET /v1/native/duo/ws` runs a conversation continuously over a WebSocket. `DuoLiveSession` (`Engine/Features/DuoConversation`) drives a
+`DuoConversationSession`; the route only reads, encodes and sends.
+
+- **Open.** The first message is `{"session": <the body of POST /v1/native/duo/sessions>, ...live options}`.
+  - The session is checked by the HTTP open's code: paths under the models root, the same limits.
+  - It counts against the same `MaxDuoSessions` cap (a live conversation holds a slot for the socket's life, so an HTTP open gets a 429, and
+    the other way round).
+  - It opens through the long-running queue.
+  - The open message must arrive within `DuoLiveOpenTimeoutSeconds` (30 s) of the upgrade and is held to the server's request body limit, as the HTTP open's body is.
+  - A refusal is sent as `{"type":"error","status":N,"error":{...}}` with the HTTP body, then a policy-violation close.
+  - Live options: `leadChunks` (0-8, default 1), `maxAheadChunks` (1-16, default 2), `turns` (`vad` or `client`), `vadSilenceMs` (200-5,000,
+    default 600), `format` (`pcm16` or `f32`), `imageFormat` (`png` or `rgb`), `inputSampleRate` (16,000 only).
+- **In.**
+  - Binary messages: 16 kHz mono microphone PCM, any length.
+  - Text messages: `{"type":"text","text":...}` (a typed turn), `{"type":"turn_end"}`, `{"type":"video_frame"}`, `{"type":"end"}` (publish the
+    last block and close), `{"type":"close"}`.
+- **Turns.** With `turns: vad` the server ends a spoken turn after `vadSilenceMs` of quiet. The endpointing is `SileroVadStream`'s; the speech
+  score comes from loudness (`EnergyVadModel`), not the Silero network, so it suits a close microphone in a quiet room. With `turns: client`, the
+  client's `turn_end` ends one. A turn starts on the conversation's own clock (its next chunk), not the wall clock. On hardware slower than real
+  time the wall clock runs ahead, and a turn placed by wall time would wait for the conversation before it could interrupt a reply. A turn
+  pushed during a reply interrupts it at the next block, as in the request/response routes. Without a recogniser (`speechModel`), microphone
+  audio is counted and dropped and only typed turns are heard.
+- **Reply latency.** A spoken turn is pushed once it has ended, and the conversation then replays it on its own clock from its next chunk: the
+  turn's chunks of listening run first, and the reply follows them. So the reply starts at least the utterance's length plus `vadSilenceMs`
+  after the user started speaking, plus the time those chunks take to generate.
+- **Input caps (server options).**
+  - `DuoLiveMaxPendingTurns` (4) closed turns may wait for the conversation, and `DuoLiveMaxPendingSeconds` (120 s) of speech while more than one
+    waits; a turn alone is bounded only by the 600 s cut. A turn past either is dropped with a `warning` event. This is also the cap on typed
+    turns: at most 4 wait, each at most 4,000 characters.
+  - After `DuoLiveDroppedTurnLimit` (16) drops in a row (an accepted turn resets the count) the conversation ends (`ended: input_flood`) and the
+    socket closes as a policy violation. Drops after that are counted but not reported again.
+  - The microphone may run at most `DuoLiveMicMarginSeconds` (3 s) ahead of real time; audio past that is dropped with a `warning`. Silence earns
+    no credit: the account never lags real time by more than the margin, so at most twice the margin goes through at once.
+  - `DuoLiveOpenTimeoutSeconds` (30 s) bounds the wait for the open message. The caps are checked at startup.
+  - A turn waits until the conversation has begun the one before it, and each push is followed by a pull, so turns neither pile up inside the
+    conversation nor starve its chunks.
+  - A spoken turn is cut so that, padding included, it is never longer than 600 s; speech that goes on opens the next turn.
+  - A turn the conversation refuses is reported with a `warning`, never dropped silently.
+- **Camera.** Frames are counted and not used: the Intent sees the open's `userImage` (or mid-grey) for every chunk, as in B7. Using the frames
+  needs a Qwen3-VL vision forward per chunk and per-chunk visuals in the session's turn requests. That is not cheap, so it was not done.
+- **Out.** Per output, a text `{"type":"chunk",...}` and exactly one binary message.
+  - The text event carries the decision, the texts, `timings`, `pacing` and the A/V `clock`, which is block, `frameStart`/`frames` at 24 fps and
+    `audioStartSample`/`audioSamples` at 32 kHz on one clock. Chunk k carries block k − 1, and the end carries the last block.
+  - The binary message is the frames (PNG or raw RGB; the server has no JPEG encoder) and then the interleaved stereo audio.
+  - `stats` arrive every 8 chunks and at the end; `ended` carries the reason (`client`, `context_limit` or `input_flood`); `warning` events
+    report dropped or refused turns and microphone audio dropped for running ahead.
+  - A message past the 8 MB limit mid-conversation is answered with a 400 `error`, then the final `stats` and a policy-violation close.
+- **Loop and back-pressure.** One worker owns every call (the session takes one at a time). It pushes the closed turns, otherwise pulls the next
+  chunk, and waits while the conversation has nothing to run. The session renders nothing without a turn, so the output pauses and its clock does
+  not advance. Finished chunks wait in a bounded queue of `maxAheadChunks`; when it is full the worker stops pulling. Nothing is dropped,
+  because every block is already in the history. Each push and pull takes a long-running queue slot, as the HTTP routes do. Since the
+  conversation was admitted at the open, those calls wait for a slot (`EnqueueAdmittedAsync`) instead of being refused when other clients
+  have filled the queue, so ordinary load delays a conversation but does not end it.
+- **Pacing.** `PacedClock` (`Core/Runtime`) is the slot arithmetic `DuplexVoiceSession` used, now shared by both:
+  - output k goes out in slot k (one chunk length per slot);
+  - an output ready after a client holding `leadChunks` needed it is late;
+  - a stall past the lead plus two slots restarts the clock from it;
+  - after a wait for a turn the clock restarts without counting a late output.
+- **Honesty.**
+  - `stats` give `chunksPerSecond` (the realised cadence, over producing time) against `realTimeChunksPerSecond` (1.41) and `realTimeFactor`.
+  - Latency histograms (count, mean, p50/p90/p99, max, buckets with 708 ms as a bound) cover each stage: recognition, intent, denoise, decode,
+    pull, endToEnd, send and lateness.
+  - `realTime.capable` is false until a window of 8 chunks has been measured. It turns true only when the 90th percentile of the window's raw
+    end-to-end times (with 8 chunks, their largest) is at most 708 ms and no output in it was late.
+  - No hardware the project has measured holds it: JOB B1e measured a denoise step on the 4090 at 4.6 to 6.9 s (merge-at-load route, 320x384 to 640x1024, 2 steps per block).
+- **Lifetime.** A client that closes or drops cancels the pull in flight between denoise steps. On every way out the worker stops, the
+  conversation is disposed (inside the device slots) and the cap slot is released.
+- **Soak client.** `tools/DuoLiveClient` streams a WAV, looped with gaps, as a real-time microphone. It records each chunk's arrival, pacing, clock
+  and timings (`chunks.tsv`), the last statistics (`stats.json`), every frame and the soundtrack, and a summary. It also checks that frames and
+  audio start within one sample of each other and follow on with no gap. It uses the standard library only.
+- **Verified (CPU, Windows PC, the tiny release as in B7, not parity):**
+  - the handshake and a typed turn paced out a slot apart, with 17 PNG frames and 22,667 stereo samples per block on one clock;
+  - the end with the last block, the final statistics with every stage, and the close;
+  - the refusals the HTTP open gives, and the shared cap both ways;
+  - a dropped client freeing the cap;
+  - microphone speech through the VAD heard by a scripted recogniser;
+  - back-pressure (the worker stays a fixed number of chunks ahead);
+  - idle restarts without a late output, the real-time flag off when slow and on when fast;
+  - device memory released after a stop mid-run (memory-tracking device);
+  - the soak client end to end;
+  - the energy VAD finding one turn per repetition of the saved speech clip looped as the soak streams it;
+  - the 600 s cut in both turn modes, refused turns reported, a typed-turn flood capped, fair and ended as `input_flood`, a microphone far
+    ahead of real time cut;
+  - a full long-running queue delaying a conversation without ending it, and an oversized message refused with the final statistics.
+- **Not run:** any released-weight live conversation, CUDA, the 4090 + 3060 soak (the box jobs are written), Whisper or Qwen3-ASR behind the VAD,
+  and a browser client. There is no viewer page: the API serves no static assets.
+
 ## First run on released weights (2026-11-27)
 
 JOB BL: `duo-v1-causal` on the `Duo-1.0-causal-base` release, `main` at `981965f36`, RTX 4090, host with 62 GiB of RAM (56 GiB available), the run's cgroup capped at 54 GiB, `vram.noAutopromote=true`, 320x384, 2 steps (the release runs 50), history window 34 frames. **The Intent rows, reference latent and noise were random draws, so the pictures mean nothing. This shows loading, merging, shapes, memory and time. It is not parity.**

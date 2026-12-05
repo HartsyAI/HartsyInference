@@ -22,23 +22,16 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
 {
     private const int Width = DuoReleaseFixture.TextDim;
 
-    private readonly DuoReleaseFixture _release = new();
-    private readonly DuoReleaseFixture _distilled = new(distilled: true);
-    private readonly CpuBackend _cpu = new();
+    private readonly DuoConversationHarness _harness = new();
 
-    public void Dispose()
-    {
-        _cpu.Dispose();
-        _release.Dispose();
-        _distilled.Dispose();
-    }
+    public void Dispose() => _harness.Dispose();
 
     /// <summary>A typed turn: two gated listening chunks while the user speaks, two spoken chunks, then four waits end the reply. Each chunk is one
     /// block; video comes one block late and the end publishes the last; every chunk carries audio and its timings.</summary>
     [Fact]
     public void TypedTurn_DecisionsBecomeBlocksAndOutputs()
     {
-        using Harness h = Open(chunk => chunk switch
+        using DuoTestConversation h = Open(chunk => chunk switch
         {
             2 => DuoConversationFakes.Say("ok"),
             3 => DuoConversationFakes.Say("go"),
@@ -73,7 +66,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     public void SpokenTurn_IsTranscribedPerChunk()
     {
         DuoScriptedTranscriber asr = new([("hello", 0.10, 0.40), ("there", 0.80, 1.10)]);
-        using Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("hi") : DuoConversationFakes.Listen(), asr);
+        using DuoTestConversation h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("hi") : DuoConversationFakes.Listen(), asr);
         h.Session.Push(DuoUserTurn.FromSpeech(0, new float[22_666]));
         List<DuoConversationChunk> chunks = Drain(h.Session);
 
@@ -95,13 +88,13 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     {
         static int[] Script(int chunk) => chunk is 2 or 3 ? DuoConversationFakes.Say("yes") : DuoConversationFakes.Listen();
         List<DuoConversationChunk> reference;
-        using (Harness plain = Open(Script))
+        using (DuoTestConversation plain = Open(Script))
         {
             plain.Session.Push(DuoUserTurn.FromText(0, "hi there"));
             reference = Drain(plain.Session);
         }
 
-        using Harness h = Open(Script);
+        using DuoTestConversation h = Open(Script);
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [h.Session.Next()!, h.Session.Next()!, h.Session.Next()!];
         using CancellationTokenSource cancel = new();
@@ -124,7 +117,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void TurnDuringReply_InterruptsAtTheNextBlock()
     {
-        using Harness h = Open(chunk => chunk is >= 2 and < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen());
+        using DuoTestConversation h = Open(chunk => chunk is >= 2 and < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen());
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [];
         for (int k = 0; k < 4; k++)
@@ -176,7 +169,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     public void SilentTurn_DoesNotCutTheReply()
     {
         DuoScriptedTranscriber silence = new([]);
-        using Harness h = Open(chunk => chunk >= 2 && chunk < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen(), silence);
+        using DuoTestConversation h = Open(chunk => chunk >= 2 && chunk < 9 ? DuoConversationFakes.Say("and so on") : DuoConversationFakes.Listen(), silence);
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [];
         for (int k = 0; k < 4; k++)
@@ -204,7 +197,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     public void UnalignableTurn_IsSkippedNotFatal()
     {
         DuoScriptedTranscriber asr = new([("cafe\u0301", 0.1, 0.4)]);
-        using Harness h = Open(_ => DuoConversationFakes.Listen(), asr);
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), asr);
         h.Session.Push(DuoUserTurn.FromSpeech(0, new float[11_333]));
         Assert.Null(h.Session.Next());
         Assert.Equal(1, h.Session.SkippedTurns);
@@ -219,7 +212,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void ConcurrentCall_IsRefused()
     {
-        using Harness h = Open(_ => DuoConversationFakes.Listen());
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen());
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         Exception? refused = null;
         DuoConversationChunk? chunk = h.Session.Next(_ =>
@@ -250,12 +243,12 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     {
         static int[] Script(int chunk) => chunk == 2 ? DuoConversationFakes.Say("yes") : DuoConversationFakes.Listen();
         List<DuoConversationChunk> reference;
-        using (Harness plain = Open(Script, distilled: true))
+        using (DuoTestConversation plain = Open(Script, distilled: true))
         {
             plain.Session.Push(DuoUserTurn.FromText(0, "hi there"));
             reference = Drain(plain.Session);
         }
-        using Harness h = Open(Script, distilled: true);
+        using DuoTestConversation h = Open(Script, distilled: true);
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> chunks = [h.Session.Next()!, h.Session.Next()!];
         using CancellationTokenSource cancel = new();
@@ -271,7 +264,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
 
     private (List<DuoConversationChunk> First, List<DuoConversationChunk> Second, int Resets) TwoTurns(Func<int, int[]> script, int windowFrames = 51)
     {
-        using Harness h = Open(script, windowFrames: windowFrames);
+        using DuoTestConversation h = Open(script, windowFrames: windowFrames);
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         List<DuoConversationChunk> first = Drain(h.Session);
         h.Session.Push(DuoUserTurn.FromText(7.0, "and you"));
@@ -283,7 +276,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void MemoryPlan_RefusesEarlyWithAClearMessage()
     {
-        DuoTrackingDevice device = new(_cpu) { Capacity = 4L << 20 };
+        DuoTrackingDevice device = new(_harness.Cpu) { Capacity = 4L << 20 };
         DuoScriptedTranscriber asr = new([]);
         DuoMemoryPlanException error = Assert.Throws<DuoMemoryPlanException>(() => Open(_ => [], asr, device));
         output.WriteLine(error.Message);
@@ -300,9 +293,9 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void FailureInAPhase_LeavesNoDeviceMemory()
     {
-        DuoTrackingDevice device = new(_cpu);
+        DuoTrackingDevice device = new(_harness.Cpu);
         DuoRecipePipeline? kept = null;
-        using (Harness h = Open(_ => DuoConversationFakes.Listen(), device: device, keep: p => kept = p))
+        using (DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), device: device, keep: p => kept = p))
         {
             h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
             Assert.NotNull(h.Session.Next());
@@ -319,7 +312,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.Equal(0, device.ResidentBytes);
         kept!.Dispose();
 
-        using Harness intent = Open(_ => DuoConversationFakes.Listen(), device: device);
+        using DuoTestConversation intent = Open(_ => DuoConversationFakes.Listen(), device: device);
         intent.Forward.FailAtChunk = 1;
         intent.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         Assert.NotNull(intent.Session.Next());
@@ -335,8 +328,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void Recorder_WritesFramesTableAndSoundtrack()
     {
-        string dir = Path.Combine(_release.Root, "conversation");
-        using Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen());
+        string dir = Path.Combine(_harness.Release.Root, "conversation");
+        using DuoTestConversation h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen());
         DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 64);
 
         Assert.Equal(7, record.Chunks);
@@ -358,14 +351,14 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void Recorder_EndingAtTheCapIsNotCappedAndAUsedFolderIsRefused()
     {
-        string dir = Path.Combine(_release.Root, "exact");
-        using (Harness h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen()))
+        string dir = Path.Combine(_harness.Release.Root, "exact");
+        using (DuoTestConversation h = Open(chunk => chunk == 2 ? DuoConversationFakes.Say("ok") : DuoConversationFakes.Listen()))
         {
             DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7);
             Assert.Equal(7, record.Chunks);
             Assert.False(record.Capped);
         }
-        using Harness again = Open(_ => DuoConversationFakes.Listen());
+        using DuoTestConversation again = Open(_ => DuoConversationFakes.Listen());
         Assert.Contains("not empty", Assert.Throws<ArgumentException>(() =>
             DuoConversationRecorder.Run(again.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 7)).Message, StringComparison.Ordinal);
     }
@@ -375,9 +368,9 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void Recorder_CancelledWritesWhatRan()
     {
-        string dir = Path.Combine(_release.Root, "cancelled");
+        string dir = Path.Combine(_harness.Release.Root, "cancelled");
         using CancellationTokenSource cancel = new();
-        using Harness h = Open(_ => DuoConversationFakes.Listen());
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen());
         int seen = 0;
         DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")], dir, maxChunks: 64,
             _ => { if (++seen == 2) cancel.Cancel(); }, cancel: cancel.Token);
@@ -393,9 +386,9 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void Recorder_StopsAtTheChunkCap()
     {
-        using Harness h = Open(_ => DuoConversationFakes.Say("go"));
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Say("go"));
         DuoConversationRecord record = DuoConversationRecorder.Run(h.Session, [DuoUserTurn.FromText(0, "hi there")],
-            Path.Combine(_release.Root, "capped"), maxChunks: 4);
+            Path.Combine(_harness.Release.Root, "capped"), maxChunks: 4);
         Assert.True(record.Capped);
         Assert.Equal(4, record.Chunks);
         Assert.Equal(4 * 17, record.Frames);
@@ -406,10 +399,10 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     [Fact]
     public void CodecWeights_ArePlacedOnlyAroundDecodes()
     {
-        DuoTrackingDevice device = new(_cpu);
+        DuoTrackingDevice device = new(_harness.Cpu);
         using Tensor videoWeight = new(new TensorShape(1024L), DType.F32);
         using Tensor audioWeight = new(new TensorShape(256L), DType.F32);
-        using Harness h = Open(_ => DuoConversationFakes.Listen(), device: device, codecWeights: (videoWeight, audioWeight));
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), device: device, codecWeights: (videoWeight, audioWeight));
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         Assert.NotNull(h.Session.Next());
         Assert.DoesNotContain(videoWeight, device.EverPlaced);
@@ -426,7 +419,7 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     public void ReentrantCalls_AreRefusedAndACancelledEndCanBeRetried()
     {
         int waits = 0;
-        using Harness h = Open(_ => DuoConversationFakes.Listen(), acquire: token =>
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), acquire: token =>
         {
             waits++;
             token.ThrowIfCancellationRequested();
@@ -466,82 +459,8 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         return chunks;
     }
 
-    /// <param name="keep">Takes the pipeline instead of the session owning it, as the engine's cache keeps it past a conversation.</param>
-    private Harness Open(Func<int, int[]> script, IDuoUserSpeechTranscriber? asr = null, DuoTrackingDevice? device = null,
+    private DuoTestConversation Open(Func<int, int[]> script, IDuoUserSpeechTranscriber? asr = null, DuoTrackingDevice? device = null,
         Action<DuoRecipePipeline>? keep = null, bool distilled = false, int windowFrames = 51, (Tensor Video, Tensor Audio)? codecWeights = null,
-        Func<CancellationToken, IDisposable>? acquire = null)
-    {
-        IBackend backend = device?.Backend ?? _cpu;
-        Failure failure = new();
-        DuoCodecs codecs = DuoReleaseFixture.Codecs(DuoReleaseFixture.ReferenceEncoder());
-        if (codecWeights is { } weights)
-        {
-            codecs = codecs with { VideoWeights = () => [weights.Video], AudioWeights = () => [weights.Audio] };
-        }
-        DuoRecipePipeline pipeline = new DuoRecipe(distilled).Build(
-            new RecipeContext { CheckpointPath = (distilled ? _distilled : _release).Release, Backend = backend },
-            (_, _) => codecs with
-            {
-                Video = b => new DuoVideoStreamDecoder(b,
-                    window => failure.Fail ? throw new InvalidOperationException("injected decode failure") : Decoded(window)),
-            });
-        try
-        {
-            DuoConversationForward forward = new(Width) { Script = script };
-            DuoIntentTokens tokens = DuoConversationFakes.Tokens();
-            DuoIntentStream stream = new(forward, tokens, "<chunk_708>", "A tiny test assistant.", new DuoIntentStreamOptions(MaxNewTokens: 16));
-            IDuoRealization realization = pipeline.OpenConversation(new DuoRealizationOptions
-            {
-                Width = DuoReleaseFixture.Size, Height = DuoReleaseFixture.Size,
-                Steps = distilled ? DuoReleaseFixture.DistilledSteps : DuoReleaseFixture.Steps,
-                WindowFrames = windowFrames,
-                Seed = 11, MaxBodyRows = 16,
-                Portrait = new ImageData { Rgb = DuoReleaseFixture.Portrait(48, 80, 5), Width = 48, Height = 80 },
-            });
-            DuoConversationSession session = DuoConversationSession.Open(stream, tokens, new DuoIntentVisual(9, 4, 4, 2), realization, asr,
-                owned: keep is null ? [pipeline] : [], acquireDevices: acquire);
-            keep?.Invoke(pipeline);
-            return new Harness(session, forward, failure);
-        }
-        catch
-        {
-            pipeline.Dispose();
-            throw;
-        }
-    }
-
-    /// <summary>A fake decode at the window's frame count and size whose pixels follow the window's mean, so frames show which latents they came
-    /// from.</summary>
-    private static Tensor Decoded(Tensor window)
-    {
-        int frames = DuoVideoDecodePlan.RawFramesFor((int)window.Shape[2]);
-        double sum = 0;
-        foreach (float v in window.AsSpan<float>())
-        {
-            sum += v;
-        }
-        float mean = (float)(sum / window.ElementCount);
-        Tensor decoded = new(new TensorShape(new long[] { 1, 3, frames, window.Shape[3] * 16, window.Shape[4] * 16 }), DType.F32);
-        Span<float> o = decoded.AsSpan<float>();
-        for (int i = 0; i < o.Length; i++)
-        {
-            o[i] = MathF.Tanh((mean * 8f) + (i % 997 * 0.001f));
-        }
-        return decoded;
-    }
-
-    private sealed class Failure
-    {
-        public bool Fail { get; set; }
-    }
-
-    private sealed record Harness(DuoConversationSession Session, DuoConversationForward Forward, Failure Failure) : IDisposable
-    {
-        public bool FailDecode
-        {
-            set => Failure.Fail = value;
-        }
-
-        public void Dispose() => Session.Dispose();
-    }
+        Func<CancellationToken, IDisposable>? acquire = null) =>
+        _harness.Open(script, asr, device, keep, distilled, windowFrames, codecWeights, acquire);
 }

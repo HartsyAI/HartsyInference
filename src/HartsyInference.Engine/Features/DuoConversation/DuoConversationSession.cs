@@ -22,7 +22,7 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// <para>One call at a time: a call made while another runs is refused with <see cref="InvalidOperationException"/>, and
 /// <see cref="Dispose"/> waits for a call in flight. Device work (the prefill, every pull, the end and the release) runs inside the device slots
 /// given at open.</para> </remarks>
-public sealed class DuoConversationSession : IDisposable
+public sealed class DuoConversationSession : IDuoConversation, IDisposable
 {
     private readonly DuoIntentStream _intent;
     private readonly DuoIntentTokens _tokens;
@@ -71,6 +71,12 @@ public sealed class DuoConversationSession : IDisposable
 
     /// <summary>Turns that carried no word the Intent could use (silence, or words the alignment could not place), skipped with a log line.</summary>
     public int SkippedTurns { get; private set; }
+
+    /// <summary>Turns pushed and not yet begun. Read it between calls, from the thread that makes them.</summary>
+    public int QueuedTurns => _turns.Count;
+
+    /// <summary>True when the session was opened with a recogniser, so spoken turns can be pushed.</summary>
+    public bool CanHearSpeech => _transcriber is not null;
 
     /// <summary>Opens a conversation over an Intent stream (its system prefix already forwarded) and a Realization: checks the row widths and the
     /// memory plan, then encodes the portrait and commits the shared rows. Takes ownership of <paramref name="realization"/>,
