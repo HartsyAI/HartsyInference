@@ -10,11 +10,8 @@ using Xunit;
 
 namespace HartsyInference.Engine.Tests.Registry;
 
-/// <summary>The MovieRoll DiT's device fit on a backend without weight streaming (Vulkan): the whole DiT is held at its checkpoint dtype (FP32 stays
-/// FP32 there), sized from the header's inventory, and refused against the card's free memory and size before anything is uploaded, with the F16 copy
-/// named as the fix when it would fit. A backend that streams (CUDA) or reports no device memory (CPU) is never refused. Figures for the RTX 4090 are
-/// the released file (33,291,800,480 B, all FP32) and the card's 24,564 MiB.</summary>
-[Trait("Category", "Integration")]
+/// <summary>The MovieRoll DiT's device fit on a backend without weight streaming: sized from the header at the dtype it is held in, refused before any
+/// upload with the F16 copy named when it would fit; a streaming (CUDA) or memoryless (CPU) backend is never refused.</summary>
 public sealed class MovieRollDitFitTests
 {
     private const long Mb = 1L << 20;
@@ -102,7 +99,9 @@ public sealed class MovieRollDitFitTests
         Assert.Contains("--model movieroll --dtype fp16", error.Message);
         // Only the fit's own questions reached the device: nothing was preloaded, uploaded or run.
         Assert.Empty(device.Calls.Except(FakeDevice.FitQueries));
-        Assert.Contains("GetDeviceMemoryUsage", device.Calls);
+        // The pool is trimmed before the free memory the decision uses is read.
+        int trim = device.Calls.IndexOf("TrimMemoryPool");
+        Assert.True(trim >= 0 && device.Calls.LastIndexOf("GetDeviceMemoryUsage") > trim, string.Join(", ", device.Calls));
     }
 
     [Fact]
@@ -117,10 +116,31 @@ public sealed class MovieRollDitFitTests
     }
 
     [Fact]
+    public void DeviceRefusal_ThroughASymbolicLink_CountsTheTargetsTensors()
+    {
+        // A link reports its own length, which fit any card under the file-length check this replaces.
+        using TempDit file = TempDit.Write(DType.F32);
+        string link = Path.Combine(Path.GetDirectoryName(file.Path)!, "linked-dit.safetensors");
+        try
+        {
+            File.CreateSymbolicLink(link, file.Path);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+        {
+            return;   // Windows without the symbolic-link privilege or developer mode
+        }
+        Assert.True(new FileInfo(link).Length < 1024 * 1024, "the link should report its own length, not the 4 MiB target's");
+
+        IVideoDeviceCheck check = new MovieRollRecipe();
+        string? refusal = check.DeviceRefusal(FakeDevice.Create(totalBytes: 2 * Gb + 3 * Mb, freeBytes: 2 * Gb + 3 * Mb).Backend, link);
+        Assert.NotNull(refusal);
+        Assert.Contains("of it FP32", refusal);
+    }
+
+    [Fact]
     public void Construct_OnANonStreamingCardThatHoldsTheF16Dit_PassesTheFit()
     {
-        // The same 1M elements stored as F16 (2 MiB) fit the 3 MiB: the decision is not a refusal. Construct itself is not run past the fit here,
-        // since the VAE it loads next is a side-model download.
+        // Not through Construct: the VAE it loads after the fit is a side-model download.
         using TempDit file = TempDit.Write(DType.F16);
         FakeDevice device = FakeDevice.Create(totalBytes: 2 * Gb + 3 * Mb, freeBytes: 2 * Gb + 3 * Mb);
         Assert.Null(MovieRollDitFit.Refusal(device.Backend,
@@ -175,17 +195,7 @@ public sealed class MovieRollDitFitTests
             return new TempDit(directory, path);
         }
 
-        public void Dispose()
-        {
-            try
-            {
-                Directory.Delete(_directory, recursive: true);
-            }
-            catch (IOException)
-            {
-                // A mapped file can outlive the test on Windows; the temp folder is cleaned up by the system.
-            }
-        }
+        public void Dispose() => Directory.Delete(_directory, recursive: true);
     }
 
     /// <summary>A device backend as the fit sees one: it answers the memory and capability questions, has a streaming cache only when asked to, and
@@ -193,7 +203,7 @@ public sealed class MovieRollDitFitTests
     public class FakeDevice : DispatchProxy
     {
         /// <summary>What the fit itself asks.</summary>
-        internal static readonly string[] FitQueries = ["get_StreamingCache", "GetDeviceMemoryUsage", "GetVramInfo", "get_Capabilities"];
+        internal static readonly string[] FitQueries = ["get_StreamingCache", "GetDeviceMemoryUsage", "GetVramInfo", "get_Capabilities", "TrimMemoryPool"];
 
         private readonly CpuBackend _cpu = new();
         private long _total;

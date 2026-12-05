@@ -6,24 +6,16 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Recipes.Video;
 
-/// <summary>Whether a backend without weight streaming (Vulkan) can hold the MovieRoll DiT. Such a backend uploads the whole DiT at the size it is held
-/// and keeps it there for the run: the checkpoint's dtype, except the dtypes <see cref="MovieRollRecipe.DitHalfCastSources"/> casts to F16 at load
-/// (BF16 everywhere, which is the same width; FP32 only on CUDA). So the released FP32 file is held as FP32 there and an F16 copy as F16.</summary>
-/// <remarks>The size comes from the tensor inventory in the file's header, not the file's length: a symbolic link reports its own length, which let a
-/// 33.29 GB DiT through. Only the weights are judged; the window's activations and the KV cache come on top and are planned per request. A backend with a
-/// streaming cache (CUDA) or one that reports no device memory (the CPU backend) is never refused and reads no header.</remarks>
+/// <summary>Whether a backend without weight streaming (Vulkan) can hold the whole MovieRoll DiT at the dtype it keeps it in.</summary>
+/// <remarks>Such a backend holds the checkpoint's dtype, except what <see cref="MovieRollRecipe.DitHalfCastSources"/> casts to F16 at load (BF16
+/// everywhere, FP32 only on CUDA), so the released FP32 file stays FP32. The size comes from the header's tensor inventory, not the file's length,
+/// which a symbolic link reports as its own. Only the weights are judged. A backend with a streaming cache (CUDA) or without device memory (CPU) is
+/// never refused and reads no header.</remarks>
 internal static class MovieRollDitFit
 {
-    /// <summary>The DiT's bytes as a backend holds them, and how many of those are FP32 weights the backend does not cast.</summary>
-    internal readonly record struct HeldDit(long Bytes, long F32Bytes)
-    {
-        /// <summary>The same DiT's bytes with its FP32 weights stored as F16: the size of an F16 copy.</summary>
-        public long F16CopyBytes => Bytes - (F32Bytes / 2);
-    }
-
     /// <summary>Why <paramref name="backend"/> cannot hold the DiT whose header inventory <paramref name="inventory"/> returns, or null.</summary>
-    /// <param name="checkFree">True compares the DiT with what the device can still hand out as well as with its size (at load, where the free memory is
-    /// what the upload will get); false compares it with the size alone (at planning, where a model still cached may be evicted before the load).</param>
+    /// <param name="checkFree">True compares the DiT with the device's free memory as well as its size (at load); false with its size alone (at
+    /// planning, where a model still cached may be evicted before the load).</param>
     public static string? Refusal(IBackend backend, Func<IEnumerable<SafeTensorDescriptor>> inventory, bool checkFree)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -31,6 +23,12 @@ internal static class MovieRollDitFit
         if (backend.StreamingCache is not null) return null;
         DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
         if (memory.TotalBytes <= 0) return null;
+        if (checkFree)
+        {
+            // Blocks the allocator still reserves count as used on Vulkan; returned first, the free figure is what the upload gets.
+            backend.TrimMemoryPool();
+            memory = backend.GetDeviceMemoryUsage();
+        }
         HeldDit dit = Held(inventory(), MovieRollRecipe.DitHalfCastSources(backend));
         long? available = checkFree ? memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes) : null;
         return Decide(backend.Capabilities.Name, memory.TotalBytes, available, dit);
@@ -53,8 +51,8 @@ internal static class MovieRollDitFit
         return new HeldDit(bytes, f32);
     }
 
-    /// <summary>The refusal for <paramref name="dit"/> on a non-streaming device of <paramref name="totalBytes"/> with <paramref name="availableBytes"/>
-    /// still free (null when only the size is judged), or null when it fits what is left after the per-device reserve. Pure: the probe is the caller's.</summary>
+    /// <summary>The refusal for <paramref name="dit"/> on a non-streaming device, or null when it fits what is left after the per-device reserve.</summary>
+    /// <param name="availableBytes">What the device can still hand out; null judges the device's size alone.</param>
     public static string? Decide(string backendName, long totalBytes, long? availableBytes, HeldDit dit)
     {
         long reserve = PlacementPlanner.PerDeviceReserveBytes;
@@ -73,5 +71,12 @@ internal static class MovieRollDitFit
         return $"MovieRoll cannot run on {backendName}: this backend has no weight streaming, so the whole DiT is uploaded at its checkpoint dtype and "
             + $"stays on the device. The DiT needs {needs}; the device has {have}, {ByteFormat.GbF1(usable)} usable after the {ByteFormat.GbF1(reserve)} "
             + $"kept for activations and the KV cache. {change}";
+    }
+
+    /// <summary>The DiT's bytes as a backend holds them, and how many of those are FP32 weights the backend does not cast.</summary>
+    internal readonly record struct HeldDit(long Bytes, long F32Bytes)
+    {
+        /// <summary>The same DiT with its FP32 weights stored as F16: the size of an F16 copy.</summary>
+        public long F16CopyBytes => Bytes - (F32Bytes / 2);
     }
 }
