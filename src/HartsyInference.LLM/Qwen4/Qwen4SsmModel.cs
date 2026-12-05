@@ -6,7 +6,7 @@ namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>A <c>qwen4exp</c> GGUF's Qwen4 trunk behind <see cref="ISsmModel"/>, so the shared SSM pipeline drives it like the other GGUF text models.</summary>
 /// <remarks>Full recompute, as <see cref="Qwen4GenerationModel"/>: the trunk keeps no key/value cache, so each call reruns it over the ids held so far.
-/// The state is the id list; <see cref="ResetState"/> clears it. The trunk runs on the CPU backend only; a device backend is refused when the model is built.</remarks>
+/// The state is the id list; <see cref="ResetState"/> clears it. The trunk runs on the CPU and CUDA backends; any other backend is refused before the weights are read.</remarks>
 public sealed class Qwen4SsmModel : ISsmModel
 {
     private readonly Qwen4Model _model;
@@ -28,11 +28,13 @@ public sealed class Qwen4SsmModel : ISsmModel
     /// <summary>Loads the trunk from the <c>qwen4exp</c> GGUF at <paramref name="path"/> onto <paramref name="backend"/>. The config comes from the file's metadata;
     /// <paramref name="vocabSize"/> defaults to the embedded tokenizer's token count.</summary>
     /// <exception cref="InvalidDataException">The file has no embedded tokenizer and no <paramref name="vocabSize"/> is given, or a key the reader needs is missing.</exception>
-    /// <exception cref="NotSupportedException">The backend is not the CPU, or the weights exceed what the host reference loads.</exception>
+    /// <exception cref="NotSupportedException">The backend has no Qwen4 path (CPU and CUDA have one), or a packed matrix reaches the CPU backend.</exception>
     internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(backend);
+        // Refuse a backend with no Qwen4 path before the weights are read.
+        Qwen4Model.RequireQwen4Backend(backend);
         GgufMetadata metadata;
         Qwen4Config cfg;
         using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
