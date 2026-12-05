@@ -42,12 +42,17 @@ public sealed class DuoIntentModel : IDisposable
     public DuoIntentProtocolManifest Manifest { get; }
 
     /// <summary>Opens the Intent from its base folder and adapter folder and runs the manifest's checks.</summary>
+    /// <param name="load">How the base is stored and placed: block types for the decoder's projections and head, the converted-weight cache,
+    /// a layer split (see <see cref="Qwen3VlChatModelOptions"/>). Its adapter, tokenizer and video bounds are the Duo ones and must be unset.
+    /// Null loads the BF16 base as stored, which fits no 24 GB card (see <c>docs/Research/DUO_V1_WEIGHTS.md</c>, Intent fit).</param>
     /// <exception cref="InvalidDataException">A protocol check fails, or the adapter does not fit the base.</exception>
-    public static DuoIntentModel Open(string intentFolder, string adapterFolder, IBackend backend)
+    public static DuoIntentModel Open(string intentFolder, string adapterFolder, IBackend backend, Qwen3VlChatModelOptions? load = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(intentFolder);
         ArgumentException.ThrowIfNullOrEmpty(adapterFolder);
         ArgumentNullException.ThrowIfNull(backend);
+        if (load is { TextAdapter: not null } or { Tokenizer: not null } or { VideoPixels: not null })
+            throw new ArgumentException("The Duo Intent sets its own adapter, tokenizer and video bounds.", nameof(load));
         DuoIntentProtocolManifest manifest = DuoIntentProtocolManifest.Read(Path.Combine(adapterFolder, DuoIntentProtocolManifest.FileName));
         string tokenizerPath = Path.Combine(adapterFolder, "tokenizer.json");
         ILlmTokenizer tokenizer;
@@ -58,7 +63,7 @@ public sealed class DuoIntentModel : IDisposable
             throw new InvalidDataException("The Intent protocol here needs the explicit speak token (Duo 1.0 and 1.2 declare it).");
         int vocab = TokenizerLength(tokenizerPath);
         Qwen3VlTextAdapter overlay = ToTextAdapter(adapter, vocab);
-        Qwen3VlChatModel chat = Qwen3VlChatModel.Open(intentFolder, backend, new Qwen3VlChatModelOptions
+        Qwen3VlChatModel chat = Qwen3VlChatModel.Open(intentFolder, backend, (load ?? new Qwen3VlChatModelOptions()) with
         {
             TextAdapter = overlay, Tokenizer = tokenizer, VideoPixels = VideoPixels,
         });
@@ -77,11 +82,14 @@ public sealed class DuoIntentModel : IDisposable
     }
 
     /// <summary>A protocol stream for <paramref name="description"/> on a new session of this model; dispose the returned forward with it.</summary>
-    public (DuoIntentStream Stream, Qwen3VlDuoIntentForward Forward) OpenStream(string description, DuoIntentStreamOptions? options = null)
+    /// <param name="reserveContext">Allocate the session's KV cache for <see cref="DuoIntentStreamOptions.MaxIntentTokens"/> at once, so it never
+    /// grows during the conversation.</param>
+    public (DuoIntentStream Stream, Qwen3VlDuoIntentForward Forward) OpenStream(string description, DuoIntentStreamOptions? options = null,
+        bool reserveContext = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         options ??= new DuoIntentStreamOptions();
-        Qwen3VlDuoIntentForward forward = new(Chat, Manifest.HiddenStateLayer ?? 50, options.MaxIntentTokens);
+        Qwen3VlDuoIntentForward forward = new(Chat, Manifest.HiddenStateLayer ?? 50, options.MaxIntentTokens, reserveContext);
         try
         {
             return (new DuoIntentStream(forward, Tokens, Manifest.ChunkToken, description, options), forward);

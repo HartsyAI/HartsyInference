@@ -2,8 +2,9 @@ namespace HartsyInference.Engine.Services;
 
 /// <summary>Turns the user's speech into per-chunk text for Duo's conversation loop: it is stepped once per 0.708 s chunk
 /// of 16 kHz mono audio, keeps the previous chunks as context, and reports the words heard with their times.</summary>
-/// <remarks>The shipped implementation is a stand-in on the engine's Whisper (<see cref="DuoUserSpeechChunk.IsStandIn"/>);
-/// Duo's own recogniser is Qwen3-ASR with Qwen3-ForcedAligner. Members run on one thread at a time. When the engine
+/// <remarks>Duo's own recogniser is <see cref="Qwen3AsrDuoUserSpeechTranscriber"/> (Qwen3-ASR with Qwen3-ForcedAligner);
+/// <see cref="WhisperDuoUserSpeechTranscriber"/> is a stand-in on the engine's Whisper (<see cref="DuoUserSpeechChunk.IsStandIn"/>).
+/// Members run on one thread at a time. When the engine
 /// releases its audio models a step throws <see cref="ObjectDisposedException"/> and the transcriber is opened again.</remarks>
 public interface IDuoUserSpeechTranscriber : IDisposable
 {
@@ -26,4 +27,10 @@ public interface IDuoUserSpeechTranscriber : IDisposable
 
     /// <summary>Forgets the session: the audio kept as context, the timeline and the committed words.</summary>
     void Reset();
+
+    /// <summary>Places the recogniser's weights on its device now rather than at its first decode, so a memory plan can count them. The caller holds
+    /// the device slot. The default places nothing.</summary>
+    void PlaceWeights()
+    {
+    }
 }

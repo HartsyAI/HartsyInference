@@ -1,0 +1,87 @@
+{
+  "fixture_set": "rotary: BailingMoeV2 video_rope at head_dim 128, partial rotary 0.5",
+  "upstream": {
+    "repo": "inclusionAI/Ming-Image",
+    "sha": "041945f5c36d20cbf0fc6debc0a810a747e19644",
+    "checked_against_git": true
+  },
+  "shims": [
+    {
+      "module": "transformers.modeling_rope_utils",
+      "kind": "module-file",
+      "repo": "huggingface/transformers",
+      "tag": "v4.57.1",
+      "path": "src/transformers/modeling_rope_utils.py",
+      "why": "upstream modeling_bailing_moe_v2.py imports ROPE_INIT_FUNCTIONS and dynamic_rope_update from it; installed transformers 4.41.0 lacks the module. RoPE init only.",
+      "applied": true,
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/v4.57.1/src/transformers/modeling_rope_utils.py",
+      "sha256": "55cc0c8cb76f592ab178b4662adcbdf4ad5012bb0b4249c0a96603141f18e9ac"
+    },
+    {
+      "module": "diffusers.models.autoencoders.vae:AutoencoderMixin",
+      "kind": "class-from-file",
+      "repo": "huggingface/diffusers",
+      "tag": "v0.36.0",
+      "path": "src/diffusers/models/autoencoders/vae.py",
+      "why": "upstream diffusion/autoencoder_kl_qwenimage.py imports AutoencoderMixin; installed diffusers 0.35.1 lacks it. The class is verbatim; it only sets use_tiling/use_slicing flags.",
+      "applied": true,
+      "url": "https://raw.githubusercontent.com/huggingface/diffusers/v0.36.0/src/diffusers/models/autoencoders/vae.py",
+      "sha256": "8a009d14dae8b0bd8228a4521da83d1caf606981ea136c61dc7f609c84f109ad"
+    }
+  ],
+  "versions": {
+    "python": "3.12.10",
+    "torch": "2.6.0+cu124",
+    "numpy": "2.5.4"
+  },
+  "config": {
+    "hidden_size": 2048,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 4,
+    "head_dim": 128,
+    "partial_rotary_factor": 0.5,
+    "rope_theta": 600000.0,
+    "rope_scaling": {
+      "type": "video_rope",
+      "factor": null
+    },
+    "max_position_embeddings": 32768
+  },
+  "mrope_section": [
+    8,
+    12,
+    12
+  ],
+  "reference_status": {
+    "cos, sin": "upstream-executed: BailingMoeV2RotaryEmbedding3D and apply_3d_rotary_pos_emb (video_rope), unmodified; combined per-entry values read through unit-vector probes"
+  },
+  "notes": [
+    "cos and sin have 64 entries (the rotary width); entries 64-127 of a head are not rotated."
+  ],
+  "entries": {
+    "positions": {
+      "file": "positions.npy",
+      "shape": [
+        3,
+        40
+      ],
+      "dtype": "int64"
+    },
+    "cos": {
+      "file": "cos.npy",
+      "shape": [
+        40,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "sin": {
+      "file": "sin.npy",
+      "shape": [
+        40,
+        64
+      ],
+      "dtype": "float32"
+    }
+  }
+}

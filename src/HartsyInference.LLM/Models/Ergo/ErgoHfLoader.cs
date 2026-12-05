@@ -26,6 +26,9 @@ public sealed record ErgoLoadOptions
 /// about 16 GiB of host memory (BF16; twice with <see cref="ErgoLoadOptions.WidenToF32"/>) across the 63 MoE layers, made once at load and not covered by <see cref="ErgoLoadOptions.MaxExpertCopyBytes"/>.</remarks>
 public sealed class ErgoHfLoader : IDisposable
 {
+    /// <summary>The MXFP4 experts stay views of a 1.1T mapping touched per routed token, so the shards are advised <c>MADV_RANDOM</c>.</summary>
+    private static readonly ShardSetOptions ShardOptions = new() { AdviseRandom = true };
+
     private readonly ShardedSafeTensorSet _shards;
     private readonly List<Tensor> _owned = [];
     private readonly ErgoLoadOptions _options;
@@ -46,6 +49,9 @@ public sealed class ErgoHfLoader : IDisposable
     /// <summary>The checkpoint's config.</summary>
     public ErgoHfConfig Config { get; }
 
+    /// <summary>The mapped shards the weights borrow.</summary>
+    internal ShardedSafeTensorSet Shards => _shards;
+
     /// <summary>The engine config <see cref="GenericTransformer"/> runs.</summary>
     public TransformerConfig Transformer { get; }
 
@@ -61,7 +67,7 @@ public sealed class ErgoHfLoader : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         ErgoHfConfig config = ErgoHfConfig.Load(Path.Combine(directory, "config.json"));
-        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(directory);
+        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(directory, ShardOptions);
         ErgoHfLoader? loader = null;
         try
         {
@@ -100,7 +106,7 @@ public sealed class ErgoHfLoader : IDisposable
         string[] paths = [.. files.Select(f => Path.Combine(directory, f))];
         foreach (string path in paths)
             if (!File.Exists(path)) throw new HartsyInferenceException($"Layers {firstLayer} to {firstLayer + count - 1} are in {Path.GetFileName(path)}, which is not in '{directory}'.");
-        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenFiles(paths);
+        ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenFiles(paths, ShardOptions);
         ErgoHfLoader? loader = null;
         try
         {

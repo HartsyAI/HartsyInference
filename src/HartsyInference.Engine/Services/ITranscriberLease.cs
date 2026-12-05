@@ -30,4 +30,10 @@ public interface ITranscriberLease : IDisposable
     /// implementation that does not expose timing.</summary>
     IReadOnlyList<WordSegment> TranscribeWords(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options) =>
         throw new NotSupportedException("This transcriber lease does not time words.");
+
+    /// <summary>Uploads the model's weights to the engine's device now rather than at the first call; the caller holds <see cref="DeviceGate"/>.
+    /// A lease whose model does not list its weights places nothing.</summary>
+    void PlaceWeights()
+    {
+    }
 }

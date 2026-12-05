@@ -192,6 +192,9 @@ public sealed class InferenceEngine : IInferenceEngine
     public IVideoPlanningService VideoPlanning => _video.Value;
 
     /// <inheritdoc/>
+    public IDuoConversationService DuoConversations => new DuoConversationService(this);
+
+    /// <inheritdoc/>
     public IMemoryEstimationService MemoryEstimation => _memoryEstimation.Value;
 
     /// <inheritdoc/>
@@ -205,6 +208,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public ITranscribeService Transcribe => _transcribe.Value;
+
+    /// <summary>The concrete transcription service, for engine-internal steps that need more than <see cref="ITranscribeService"/>.</summary>
+    internal TranscribeService TranscribeInternal => _transcribe.Value;
 
     /// <inheritdoc/>
     public IVoiceConversionService VoiceConversion => _voiceConversion.Value;
@@ -777,6 +783,8 @@ public sealed class InferenceEngine : IInferenceEngine
             ModelArchitecture.MiniMaxH3 => "minimax-h3",
             // Explicit: the fallback would lowercase to "minimaxh3image", which no recipe matches.
             ModelArchitecture.MiniMaxH3Image => "minimax-h3-image",
+            // Explicit: the fallback would lowercase to "mingimage", which no recipe matches.
+            ModelArchitecture.MingImage => "ming-image",
             // Needs an explicit case: the fallback lowercases the enum name to "qwenimage21", which no recipe
             // matches, so a bare --model-path would report the family as unsupported instead of routing.
             ModelArchitecture.QwenImage21 => "qwen-image-2.1",

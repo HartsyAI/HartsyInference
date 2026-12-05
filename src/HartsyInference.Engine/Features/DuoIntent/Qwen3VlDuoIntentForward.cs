@@ -10,11 +10,12 @@ public sealed class Qwen3VlDuoIntentForward : IDuoIntentForward, IDisposable
     private readonly Qwen3VlDecodeSession _session;
     private int _disposed;
 
-    /// <summary>A session on <paramref name="model"/> holding at most <paramref name="maxTokens"/> tokens.</summary>
-    public Qwen3VlDuoIntentForward(Qwen3VlChatModel model, int captureLayer = 50, int maxTokens = 262_144)
+    /// <summary>A session on <paramref name="model"/> holding at most <paramref name="maxTokens"/> tokens; with <paramref name="reserveAll"/> its
+    /// KV cache is allocated for all of them at once, so it never grows (a growth doubles by copy and holds both caches during the copy).</summary>
+    public Qwen3VlDuoIntentForward(Qwen3VlChatModel model, int captureLayer = 50, int maxTokens = 262_144, bool reserveAll = false)
     {
         ArgumentNullException.ThrowIfNull(model);
-        _session = model.OpenSession(Options(captureLayer, maxTokens));
+        _session = model.OpenSession(Options(captureLayer, maxTokens) with { InitialCapacity = reserveAll ? maxTokens : Math.Min(4096, maxTokens) });
         HiddenSize = model.Decoder.Config.Text.HiddenSize;
     }
 
@@ -33,6 +34,10 @@ public sealed class Qwen3VlDuoIntentForward : IDuoIntentForward, IDisposable
     /// <inheritdoc/>
     public int HiddenSize { get; }
 
+    /// <summary>When set, sees the logits after each forward's last token (over the model's vocabulary) before the greedy pick: a diagnostic
+    /// hook for reading how close a decision was (the <c>&lt;speak&gt;</c> against the <c>&lt;wait&gt;</c> logit). The array is borrowed.</summary>
+    public Action<float[]>? LogitsObserver { get; set; }
+
     /// <inheritdoc/>
     public DuoIntentForwardResult Forward(int[] ids, IReadOnlyList<DuoIntentVisual> visuals, IReadOnlyList<int> selected)
     {
@@ -48,6 +53,7 @@ public sealed class Qwen3VlDuoIntentForward : IDuoIntentForward, IDisposable
         }
         int start = _session.Length;
         float[] logits = _session.ForwardLogits(ids, blocks);
+        LogitsObserver?.Invoke(logits);
         float[] rows = new float[selected.Count * HiddenSize];
         for (int i = 0; i < selected.Count; i++)
         {

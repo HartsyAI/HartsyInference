@@ -799,6 +799,24 @@ public static class ModelCatalog
                         TargetSubdir = "LLM/qwen35moe", Role = "mmproj" },
                 },
             },
+            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. Status ValidationPending: the CPU
+            // reader is parity-checked on tiny fixtures only; the text-service dispatch and the real-weight run are not built (see the Phase 6 PR).
+            new CatalogEntry
+            {
+                Id = "qwen4exp", Modality = txt, DisplayName = "Qwen4-35B-A3B (Q4_K_M)",
+                Architecture = "hybrid GDN/attn + 256-expert MoE + shared expert + 4-stream gated residual + PLE (+vision)", Status = vp, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "transformer", Sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c" },
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "transformer", Sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634" },
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "transformer", Sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7" },
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "mmproj", Sha256 = "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491" },
+                },
+            },
             // Cloudflare Clef GGUF (Q2_K): 64-layer Qwen3.5 hybrid VLM for chat. The typed-decision release is "clef-flash".
             // Pending until the real-weight run is green.
             new CatalogEntry
@@ -1863,6 +1881,19 @@ public static class ModelCatalog
                     new() { Repo = "bytedance-research/Lance", RepoPath = "Lance_3B/vocab.json", TargetSubdir = "Stable-Diffusion/Lance/Lance_3B", Role = "tokenizer" },
                     new() { Repo = "bytedance-research/Lance", RepoPath = "Lance_3B/merges.txt", TargetSubdir = "Stable-Diffusion/Lance/Lance_3B", Role = "tokenizer" },
                     SideModels.Wan22Vae,
+                },
+            },
+            new CatalogEntry
+            {
+                // Licence: MIT (model card and repository LICENSE), ungated. Structural: the resolver, the catalog and the
+                // CLI mapping exist; the recipe, pipeline and sampler are the next PR, so it is not CLI-drivable yet.
+                Id = "ming-image", Modality = img, DisplayName = "Ming-Image 0.2 Design", Architecture = "Z-Image S3-DiT (Ling-mini-2.0 text encoder)",
+                Status = ModelStatus.Structural, CliDrivable = false, HuggingFaceRepo = "inclusionAI/Ming-Image-0.2-Design",
+                Assets = new ModelAsset[]
+                {
+                    SideModels.MingImageDit02DesignInt8,
+                    SideModels.MingImageTextEncoder02Int8ConvRot,
+                    SideModels.MingImageVae,
                 },
             },
             new CatalogEntry

@@ -33,7 +33,7 @@ public sealed record DuoUserSpeechChunk
     /// Duo's own recogniser is claimed for it.</summary>
     public required bool IsStandIn { get; init; }
 
-    /// <summary>Which recogniser produced the text, in the plan's naming (<c>whisper-stopgap</c>).</summary>
+    /// <summary>Which recogniser produced the text, in the plan's naming (<c>qwen3-asr</c> or <c>whisper-stopgap</c>).</summary>
     public required string Source { get; init; }
 
     /// <summary>The model that ran, for example <c>whisper:base</c>.</summary>

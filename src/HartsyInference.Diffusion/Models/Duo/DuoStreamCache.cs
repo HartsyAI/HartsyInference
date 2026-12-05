@@ -70,64 +70,89 @@ public sealed class DuoStreamCache : IDisposable
         {
             throw new ArgumentException($"A commit needs one key and one value tensor per block ({Blocks}); got {keys.Count} and {values.Count}.");
         }
-
-        int rows = 0;
-        foreach (DuoGroup g in layoutGroups)
-        {
-            if (g.Start < 0 || g.End <= g.Start)
-            {
-                throw new ArgumentException($"Group [{g.Start}, {g.End}) is empty or negative.", nameof(layoutGroups));
-            }
-            rows += g.End - g.Start;
-        }
-        if (rows > CapacityRows - Length)
-        {
-            throw new InvalidOperationException($"Committing {rows} rows to {Length} would exceed the {CapacityRows}-row capacity.");
-        }
-        for (int b = 0; b < Blocks; b++)
-        {
-            if (keys[b].Shape.Rank != 4 || values[b].Shape.Rank != 4)
-            {
-                throw new ArgumentException($"Block {b} needs head-major [1, heads, rows, head dim] tensors.");
-            }
-            foreach (DuoGroup g in layoutGroups)
-            {
-                if (g.End > keys[b].Shape[TokenAxis] || g.End > values[b].Shape[TokenAxis])
-                {
-                    throw new ArgumentException($"Group [{g.Start}, {g.End}) lies outside block {b}'s {keys[b].Shape[TokenAxis]} rows.", nameof(layoutGroups));
-                }
-            }
-        }
+        RequireRoom(layoutGroups);
 
         // Slice everything first; a failure here disposes the slices and leaves the cache as it was.
+        List<(Tensor Keys, Tensor Values)>[] slices = new List<(Tensor Keys, Tensor Values)>[Blocks];
+        try
+        {
+            for (int b = 0; b < Blocks; b++)
+            {
+                slices[b] = SliceGroups(keys[b], values[b], layoutGroups);
+            }
+        }
+        catch
+        {
+            DisposeSlices(slices);
+            throw;
+        }
+        CommitSliced(slices, layoutGroups);
+    }
+
+    /// <summary>The rows of <paramref name="layoutGroups"/> in one block's head-major keys and values, one pair per group, as new tensors the caller
+    /// owns. A cached forward slices each block as it finishes and frees the block's full keys and values, so a commit holds one copy of the rows it
+    /// keeps, never the full rows beside the slices. All or nothing: a failure frees the slices made so far.</summary>
+    internal List<(Tensor Keys, Tensor Values)> SliceGroups(Tensor keys, Tensor values, IReadOnlyList<DuoGroup> layoutGroups)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        ArgumentNullException.ThrowIfNull(values);
+        ArgumentNullException.ThrowIfNull(layoutGroups);
+        if (keys.Shape.Rank != 4 || values.Shape.Rank != 4)
+        {
+            throw new ArgumentException("A block needs head-major [1, heads, rows, head dim] tensors.");
+        }
+        foreach (DuoGroup g in layoutGroups)
+        {
+            RequireRows(g);
+            if (g.End > keys.Shape[TokenAxis] || g.End > values.Shape[TokenAxis])
+            {
+                throw new ArgumentException($"Group [{g.Start}, {g.End}) lies outside the block's {keys.Shape[TokenAxis]} rows.", nameof(layoutGroups));
+            }
+        }
         List<(Tensor Keys, Tensor Values)> slices = [];
         try
         {
             foreach (DuoGroup g in layoutGroups)
             {
-                for (int b = 0; b < Blocks; b++)
+                Tensor sliceKeys = SliceRows(keys, g.Start, g.End - g.Start);
+                try
                 {
-                    Tensor sliceKeys = SliceRows(keys[b], g.Start, g.End - g.Start);
-                    try
-                    {
-                        slices.Add((sliceKeys, SliceRows(values[b], g.Start, g.End - g.Start)));
-                    }
-                    catch
-                    {
-                        // The value slice failed, so the key slice is not in the list the catch below frees: free it here.
-                        sliceKeys.Dispose();
-                        throw;
-                    }
+                    slices.Add((sliceKeys, SliceRows(values, g.Start, g.End - g.Start)));
+                }
+                catch
+                {
+                    // The value slice failed, so the key slice is not in the list the catch below frees: free it here.
+                    sliceKeys.Dispose();
+                    throw;
                 }
             }
         }
         catch
         {
-            foreach ((Tensor k, Tensor v) in slices)
+            DisposeSlices([slices]);
+            throw;
+        }
+        return slices;
+    }
+
+    /// <summary>Appends slices made by <see cref="SliceGroups"/>, <paramref name="slices"/>[block][group], for the groups of one forward,
+    /// all or nothing. Takes ownership of every slice, also when it throws.</summary>
+    internal void CommitSliced(IReadOnlyList<List<(Tensor Keys, Tensor Values)>> slices, IReadOnlyList<DuoGroup> layoutGroups)
+    {
+        ArgumentNullException.ThrowIfNull(slices);
+        ArgumentNullException.ThrowIfNull(layoutGroups);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (slices.Count != Blocks || slices.Any(s => s is null || s.Count != layoutGroups.Count))
             {
-                k.Dispose();
-                v.Dispose();
+                throw new ArgumentException($"A commit needs one slice per group ({layoutGroups.Count}) in each of the {Blocks} blocks.", nameof(slices));
             }
+            RequireRoom(layoutGroups);
+        }
+        catch
+        {
+            DisposeSlices(slices);
             throw;
         }
 
@@ -137,21 +162,21 @@ public sealed class DuoStreamCache : IDisposable
         {
             prior[b] = _store.Count(b);
         }
-        int index = 0;
+        int group = 0, block = 0;
         try
         {
-            foreach (DuoGroup g in layoutGroups)
+            for (group = 0; group < layoutGroups.Count; group++)
             {
-                for (int b = 0; b < Blocks; b++, index++)
+                for (block = 0; block < Blocks; block++)
                 {
-                    _store.Append(b, slices[index].Keys, slices[index].Values);
+                    _store.Append(block, slices[block][group].Keys, slices[block][group].Values);
                 }
             }
         }
         catch
         {
-            // The store takes ownership of a pair even when its write throws, so the slice at `index` is already its own. Drop the
-            // segments this commit added, and free the slices after the failed one, which the store never saw.
+            // The store takes ownership of a pair even when its write throws, so the failed pair is already its own. Drop the segments this
+            // commit added, and free the slices after the failed one, which the store never saw.
             for (int b = 0; b < Blocks; b++)
             {
                 while (_store.Count(b) > prior[b])
@@ -159,10 +184,13 @@ public sealed class DuoStreamCache : IDisposable
                     _store.RemoveRange(b, _store.Count(b) - 1, 1);
                 }
             }
-            for (int i = index + 1; i < slices.Count; i++)
+            for (int g = group; g < layoutGroups.Count; g++)
             {
-                slices[i].Keys.Dispose();
-                slices[i].Values.Dispose();
+                for (int b = g == group ? block + 1 : 0; b < Blocks; b++)
+                {
+                    slices[b][g].Keys.Dispose();
+                    slices[b][g].Values.Dispose();
+                }
             }
             throw;
         }
@@ -230,6 +258,42 @@ public sealed class DuoStreamCache : IDisposable
             return;
         }
         _store.Dispose();
+    }
+
+    /// <summary>Refuses groups that are empty or that would take the cache past its capacity.</summary>
+    private void RequireRoom(IReadOnlyList<DuoGroup> layoutGroups)
+    {
+        int rows = 0;
+        foreach (DuoGroup g in layoutGroups)
+        {
+            RequireRows(g);
+            rows += g.End - g.Start;
+        }
+        if (rows > CapacityRows - Length)
+        {
+            throw new InvalidOperationException($"Committing {rows} rows to {Length} would exceed the {CapacityRows}-row capacity.");
+        }
+    }
+
+    private static void RequireRows(DuoGroup g)
+    {
+        if (g.Start < 0 || g.End <= g.Start)
+        {
+            throw new ArgumentException($"Group [{g.Start}, {g.End}) is empty or negative.", "layoutGroups");
+        }
+    }
+
+    /// <summary>Frees every slice held in <paramref name="slices"/>; a null entry is skipped.</summary>
+    internal static void DisposeSlices(IEnumerable<List<(Tensor Keys, Tensor Values)>?> slices)
+    {
+        foreach (List<(Tensor Keys, Tensor Values)>? block in slices)
+        {
+            foreach ((Tensor k, Tensor v) in block ?? [])
+            {
+                k.Dispose();
+                v.Dispose();
+            }
+        }
     }
 
     /// <summary>Copies rows <c>[start, start + length)</c> of a head-major tensor into a new tensor the caller owns.</summary>

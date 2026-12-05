@@ -14,6 +14,9 @@ public static class DuoVideoDecodePlan
 {
     private const int ChunkLatents = 5;
 
+    /// <summary>The longest window a call reads: two whole chunks and the next chunk's first two latents.</summary>
+    public const int MaxWindowLatents = (2 * ChunkLatents) + 2;
+
     /// <summary>The call made when chunk <paramref name="chunk"/> (0-based) arrives. Null for the first chunk, which publishes nothing.</summary>
     public static DuoDecodeStep? OnChunk(int chunk)
     {

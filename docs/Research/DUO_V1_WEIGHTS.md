@@ -51,11 +51,13 @@ A generation takes `VideoRequest.Extra["DuoRunFolder"]`: `manifest.json` (`steps
 
     hartsy video -m duo-v1-causal --model-path <release> --duo-run-folder <run> --duo-window-frames 34 --frames 34 -o <out>
 
-Over HTTP (`/v1/native/video/plan` and `/stream`) the run folder must exist under the models root, and a relative one is taken under it. A prompt or negative prompt, guidance, a sampler other than the release's, a scheduler, an audio flow shift, another frame rate, trim, boomerang or a size off the 32-pixel grid is a blocking plan issue (`video.request.unsupported`, 422); the run folder and the history are still checked at generation. A history larger than the device can still hand out is refused before the merge, naming the window key.
+Over HTTP (`/v1/native/video/plan` and `/stream`) the run folder must exist under the models root, and a relative one is taken under it. A prompt or negative prompt, guidance, a sampler other than the release's, a scheduler, an audio flow shift, another frame rate, trim, boomerang or a size off the 32-pixel grid is a blocking plan issue (`video.request.unsupported`, 422); the run folder and the history are still checked at generation. A run whose memory plan does not fit what the device can still hand out is refused before the merge, with the estimate against the free memory and the window key (see Device memory below).
 
 `Extra["DuoWindowFrames"]` sets the history window (default 144, the default of upstream's `--sliding-window-size` option, `data/inference_options.py`: seven clean blocks behind the current one; upstream's demo runtime passes 238, thirteen; -1 keeps all). Upstream facts the recipe follows (@068e357): the demo runtime sets the `new` RoPE policy (`inference_runtime/engine.py`, which also sets an `adaln_timestep` flag that no Python file there reads); each audio block is decoded alone and cut to `ceil(stop * 32000 / 24) - ceil(start * 32000 / 24)` samples (`serving/common.py::clock_block`). The latent mean and std of `video_vae.yaml` and `audio_vae.yaml` equal the engine's H3 defaults to F32 precision (compared 2026-11-26).
 
 Memory: the load-time merge makes about 40 GB of host copies beside the mapped BF16 backbone (computed; the measured figure is below). With the tables the 26 GB of block `adaln_proj` is read once at load and never again, and the tables add 1.0 GB (causal) or 0.1 GB (distilled) of heap. The merged route owns none of the weights: the host heap is the tables, and the about 40 GB of merged shards (with `--drop-adaln`) are mapped, reclaimable page cache. Measured on released weights for the 1.0 causal release on 2026-12-04 ([JOB B1](#job-b1-the-10-causal-release-both-host-memory-routes-2026-12-04)): the merge-at-load route peaked at 53.85 and 54.11 GiB of RSS, and the merged route read from disk at 2.93 GiB (about 54 GiB down to 2.9 GiB) with slower denoise calls. The distilled and 1.2 releases have a merge-at-load measurement ([rerun below](#rerun-with-the-adaln-tables-distilled-and-12-releases-2026-12-04), RSS for one run) and a merged-route measurement ([JOB B1b](#job-b1b-the-12-causal-and-distilled-releases-on-the-merged-route-2026-12-04): 2.98 to 3.37 GiB of RSS, a load to first denoise of 45 to 51 s, denoise calls of about 11 s for the distilled and about 106 s for the 1.2 release; [JOB B1c](#job-b1c-the-merged-route-repeated-with-host-disk-reads-sampled-2026-12-04) ties the spread to host page-cache residency of the merged shards). The history is held in F32, about 2.9 MB per row, so the default window at 576x768 (about 16,000 rows) needs about 46 GB on the backend (computed, not measured).
+
+Device memory (DiT streamed): a run turns auto-promotion off for itself (`vram.noAutopromote` pinned on its own flow), so a streamed DiT never fills the card the history needs. Each decoder's weights (the F32 video VAE decoder is 9.69 GB, header read 2026-12-04; the audio decoder is smaller) are placed only for a call that runs that decoder and taken off after it, whatever `vram.keepModels` says; before they come in, a streamed DiT's weights and the allocator pool are released. A commit slices each transformer block's kept rows as the block finishes, so it holds one copy of the rows it keeps. Before the merge and again at each generation, `DuoMemoryPlan` checks the denoise peak (history at its capacity and one cached forward's scratch with the DiT's activation reserve) and the decode peak (history, the H3 decoder's estimated scratch for a 12-latent window from `MiniMaxH3VideoVaeDecoder.EstimateDecodeBytes`, a 256 MiB headroom, and the decoder's weights). The weights are placed only when that leaves 1.5 GiB more to spare (`PlacementMarginBytes`); otherwise the decode uploads them per operation (slower) and the plan counts only the largest weight, and a decoder whose placement runs out of memory is not placed again in the run. A run is refused only when the denoise or the unplaced decode does not fit. Measured on the RTX 4090 (`777cac217`, 1.2 causal, one block, 2026-12-04, before the margin existed): 640x832 decoded placed with 1,400 MB smallest free at a decode on a plan margin of about 2.7 GB (GPU peak 23,105 MiB); 640x1024, on a plan margin of about 0.5 GB, ran out of memory placing the video decoder after the denoise, fell back to uploading per operation and finished (852 s wall). One placement of the video decoder took 30 to 34 s on that box (a cold 9.3 GB read from its RAID at about 290 MB/s, then the upload), and a run places it once per decoding call (blocks + 1 rounds), so placement is a real cost. The estimates are read from the code, not measured. The 640x832 failure that led to this is in [troubleshooting](../Checklists/TROUBLESHOOTING.md#video-specific-bugs).
 
 ## Intent (B5, read 2026-12-04)
 
@@ -78,7 +80,354 @@ Files of `inclusionAI/Duo-1.0-causal-base` @ `345945e9` (LFS sha256 checked agai
   data downloaded; script not committed).** 1,058 tensors: 64 text layers, final norm present, embedding and `lm_head` both [151936, 5120]
   BF16, 351 `model.visual.*` tensors. All 514 LoRA factors fit their base weight (A's columns equal the weight's inputs, B's rows its
   outputs, the head's B the cut 151,681), and the token delta's width equals the embedding's.
-- **Fit.** The base is 66.7 GB of BF16 (14 shards, byte-identical to MiniMax-H3's `text_encoder`). The engine's Qwen3-VL decoder loads every tensor (F32 on the CPU, 16-bit on a device), so the Intent fits neither the 4090 nor the GPU box's 62 GiB of host RAM today; a quantized or streamed Intent is phase B8.
+- **Fit.** The base is 66.7 GB of BF16 (14 shards, byte-identical to MiniMax-H3's `text_encoder`). Loaded as stored it fits neither the 4090 nor the GPU box's 62 GiB of host RAM; the route below re-quantizes it at load.
+
+## Intent fit (B8, built 2026-12-04; not yet run on released weights)
+
+*Update, same day: the route ran on the released weights on the GPU box, Q6_K and Q4_K, 4090 + 3060 (measured figures and decisions in [JOB I1](#job-i1-the-intent-on-released-weights-2026-12-04)). This section keeps the plan and the CPU checks as written; where it says "nothing measured", "not run" or "not yet run", read JOB I1.*
+
+**Route.** `DuoIntentModel.Open(intent, adapter, backend, new Qwen3VlChatModelOptions { ProjectionPrecision, HeadPrecision, QuantCachePath, ExtraStageBackends, StageLayers })`. The text decoder's projections (q, k, v, o, gate, up, down of all 64 layers) and optionally the head are converted once to a GGUF block type through the engine's existing converted-weight cache (`HfQuantCheckpoint` + `HfQuantWeightCache`, the MOSS-VL route): one tensor at a time is decoded from the mapped BF16 shards, quantized and appended to a cache file, which later loads map without converting. On CUDA the packed weights stay packed (CUDA has resident kernels for Q8_0, Q6_K, Q5_K and Q4_K); on the CPU they are widened to F32 after the round trip, so a CPU run computes with the rounded values a device holds. The Duo adapter is applied after the cache, as before: vocabulary cut to 151,681 rows (a row slice of the packed head), four embedding rows replaced in the stored BF16, and the rank-8 LoRA carried as unmerged F32 adjuncts on the packed projections and head, as PEFT runs it. The embedding is never quantized: it is a host gather table (F32, 2.9 GiB). The head stays BF16 unless `HeadPrecision` is set, because it alone gives the `<speak>`/`<wait>` logits. Layers split over the opening backend and `ExtraStageBackends` (an `LlmPlacement`; the hidden state is handed over through the host, the vision tower stays on the first device, the final norm and head go to the last), in proportion to free device memory or by explicit `StageLayers`. Each stage preloads what fits its device less 2 GiB; the rest is uploaded when an op reads it. A packed load turns off cached 16-bit casts on its device stages (`KeepPackedWeightCasts` keeps them), so a prefill GEMM dequantizes each packed weight transiently and the room stays with the KV cache. The split charges each layer its F32 KV cache at `PlannedTokens` (default 4,096) and logs a warning when a stage's share exceeds its room. Only a plain float checkpoint converts: an FP8, NF4 or GPTQ checkpoint is refused, since converting it would drop its scales. Nothing new was written for quantization itself: the cache, the GGUF quantizers, the packed CUDA kernels, the adjunct GEMM and the staged forward already existed; this phase connected them to the Qwen3-VL decoder and passed the M-RoPE tables and deepstack through the staged forward.
+
+**Why.** The engine already re-quantizes Hugging Face checkpoints at load with bounded memory, so no offline tool is needed: the cache write is the conversion, and it goes wherever `QuantCachePath` points. The default is the repository convention (`_gguf-cache` inside the checkpoint folder, as for MOSS-VL); a folder that cannot be written (a read-only release, a Hugging Face snapshot) is refused with a message naming `QuantCachePath`, rather than a 16 to 31 GiB cache landing in the home directory. The GPU jobs pass an explicit path under the scratch folder. Keeping the LoRA unmerged keeps upstream's numerics for the delta (F32, `2 · B(A x)`), and a rank-8 delta merged into a 4- to 8-bit grid would be rounded away.
+
+**Memory budget** (computed from the config, 2026-12-04; 1 GiB = 2³⁰ B; the measured Q6_K and Q4_K figures are in JOB I1). Per layer 487,587,840 projection weights; head and embedding 151,681 × 5,120 each after the cut; KV F32 0.5 MiB per token (64 layers, 8 KV heads of 128).
+
+| Projections | Layers on device | Per layer | Head (BF16 / Q8_0) | Placement on the box | Host, steady (computed) | Cache file |
+|---|---|---|---|---|---|---|
+| Q8_0 | 30.88 GiB | 0.48 GiB | 1.45 / 0.77 GiB | does not fit 4090 + 3060 with the 2 GiB per-stage reserve: about 54 of 64 layers resident, the rest uploaded per use | about 24 GiB | 30.9 GiB |
+| Q6_K | 23.84 GiB | 0.37 GiB | 1.45 / 0.77 GiB | 4090 + 3060, 45 + 19 layers, head BF16 on the 3060 (tight there: see below; 46 + 18 is the fallback) | about 20 GiB | 23.8 GiB |
+| Q5_K | 19.98 GiB | 0.31 GiB | 1.45 / 0.77 GiB | 4090 + 3060 with room (not the 4090 alone: about 24.4 GiB with a Q8_0 head, vision and KV) | about 18 GiB | 20.0 GiB |
+| Q4_K | 16.35 GiB | 0.26 GiB | 1.45 / 0.77 GiB | the 4090 alone at the edge (about 21 to 22 GiB with a Q8_0 head, vision, a 4,096-token KV and the CUDA context), or 4090 + 3060 | about 15 GiB | 16.3 GiB |
+
+Host column: the fused gate/up copies `GenericTransformer` makes at the packed size (12.8 GiB at Q6_K, 16.6 at Q8_0, 8.8 at Q4_K; q, k and v are not fused because they carry adjuncts), the F32 embedding (2.9 GiB), its BF16 cut copy (1.45 GiB) and the vision tower (about 1.2 GB of BF16 on disk, derived from the shard total). The first load also holds up to `GgufQuantCache.ParallelProduceAhead` (at most 4) tensors in F32 while it writes the cache (read from `GgufWriter`, which produces that many at a time and disposes each once written; not measured) (0.49 GiB per MLP projection, 2.9 GiB for the head when it converts). Mapped shard and cache pages count in RSS as file pages and are reclaimable. KV: F32, 32 MiB per layer at 4,096 tokens (2 GiB in all, over the stages in proportion to their layers). A session that outgrows its cache doubles it by copy, and the old and new caches coexist during the copy: 4,096 to 8,192 tokens peaks at 2 + 4 = 6 GiB across the stages. The jobs plan and cap the session at 4,096 tokens, so it never doubles. The conversation service (B7) allocates the whole context's KV when it opens (`MaxIntentTokens`, default 4,096, at most 32,768), so its cache never grows. At Q6_K 45 + 19 that is about 1.4 GiB on the 4090 and 0.6 GiB on the 3060 (computed, not measured). The service refuses at open any Intent device left with under 1 GiB for one chunk's forward. **The 3060 stage at Q6_K 45 + 19 is tight:** 19 layers (7.08 GiB) + the BF16 head (1.45 GiB) + its KV share (0.59 GiB) is about 9.1 GiB, against about 9.5 GiB left on a 12 GiB card after the CUDA context and the 2 GiB reserve. The fallback is 46 + 18 (8.7 GiB on the 3060; the 4090 then holds 46 layers, 18.6 GiB with KV, plus the vision tower), not 44 + 20, which would load the 3060 further. A layer the preload cannot fit is uploaded per use rather than failing. Quantize time on this PC (i7-9700K, 8 threads, one 25,600 × 5,120 tensor, 2026-12-04): Q8_0 0.78 s, Q6_K 2.69 s, Q5_K 2.25 s, Q4_K 1.36 s, so the 238 projection-sized tensors of the decoder take about 3 to 11 minutes of CPU before disk time.
+
+**Rejected.** (1) BF16 streamed from the host: 62.4 GB of BF16 layers do not fit the box's host RAM either, so every token would read them from disk. (2) An offline conversion tool beside `DuoRepack`: the load-time cache already is a one-time conversion to a file of the caller's choosing. (3) Merging the LoRA into the base and quantizing the sum: upstream never merges, and the delta would be rounded. (4) The engine's int8 ConvRot H3 text-encoder file: it stops at layer 49 and has no final norm or head. (5) Q8_0 fully resident: about 31 GiB of layers plus the head, vision tower, KV and two 2 GiB reserves exceed the two cards; it can run partly uploaded per use (optional job), and Q6_K is the largest type that fits resident. (6) A CPU stage for the layers that do not fit: the CPU has no packed GEMM, so those layers would widen to F32 (about 2 GiB per layer); a split that mixes CPU and device stages is refused.
+
+**Verified (CPU, Windows PC, i7-9700K, 2026-12-04, PR #1618 head `14168acf7`, tiny random models; the reference is the engine's own BF16 load or F32 merge, not upstream).** `Qwen3VlQuantizedLoadTests` (LLM tests) and `DuoIntentModelOpenTests.SplitAndQuantizedOpens_RunTheSameRequest` (Engine tests):
+- Re-quantized load against the BF16 load of the same multi-shard checkpoint, relative RMS: on the B4 fixture (hidden 64, Q8_0 only, with its image and video rows) prefill logits 1.54e-2, layer-4 rows 1.20e-2, decode logits 1.45e-2; on a wider model (hidden 256, MLP 512, 4 layers, head quantized too) prefill logits Q8_0 4.9e-3, Q6_K 2.2e-2, Q5_K 3.7e-2, Q4_K 8.1e-2, layer-3 rows 3.0e-3, 1.4e-2, 2.4e-2 and 4.8e-2, and 16 of 16 greedy steps pick the BF16 load's token for every type (the test holds it at 15 or more). The cache holds the requested type for every projection (and the head when asked); a second open maps it without rewriting it, and another block type on the same path rebuilds it.
+- The adapter on a Q4_K base (vocabulary cut, two replaced rows, LoRA on q, k, v, o of every layer and on the head) against the cache's own rounded weights widened to F32 with each delta merged by hand: prefill logits 2.7e-7, rows 2.0e-7, decode logits 2.8e-7 (bound 1e-5). On the CPU the packed weights are widened, so this checks the load order and that the adjuncts survive, not a packed GEMM with an adjunct.
+- A two-stage CPU split (layers 0-1 and 2-5, so a deepstack addend lands on the second stage) gives the one-backend logits, rows and decode step bit for bit; through `DuoIntentModel.Open` on a tiny synthetic release, the split gives the same chunk tokens and rows bit for bit, and a Q8_0 split runs the same three chunks.
+- The device route on a 4-shard checkpoint with a backend stub that keeps Q8_0 packed: every projection and the head stay views of the mapped cache (no 16- or 32-bit copy); the owned host bytes among the weights are the norms and the fused packed concatenations, at most one packed copy of the projections.
+- Refusals: a checkpoint with an FP8 projection (per-row scale) is refused by the conversion, before any cache is written, and by the as-stored load; a default cache path in a folder that cannot be written; a one-stage placement on a backend other than the decoder's.
+
+**Not verified when this was written; JOB I1 since ran the released weights and a tiny CUDA packed-weight test.** Still not verified after JOB I1: Vulkan (not attempted); parity with upstream or BF16 (BF16 is 66.7 GB and fits neither card nor the host); Q8_0 and Q5_K on the real model; any chat but one synthetic 10-chunk run.
+
+## Speech front end (B6b, read 2026-12-04)
+
+**Files.** The `speech/` files of `inclusionAI/Duo-1.0-causal-base` @ `345945e9` match `Qwen/Qwen3-ASR-1.7B` @
+`7278e1e70fe206f11671096ffdd38061171dd6e5` and `Qwen/Qwen3-ForcedAligner-0.6B` @ `c7cbfc2048c462b0d63a45797104fc9db3ad62b7`. This was
+checked file by file against the HF listings: LFS sha256 for the weights, git blob ids for the rest. Duo adds only a 56 B
+`forced-aligner/configuration.json`.
+
+| File | Size | sha256 |
+|---|---|---|
+| `speech/recognizer/model-00001-of-00002.safetensors` | 4,220,320,824 B | `a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6` |
+| `speech/recognizer/model-00002-of-00002.safetensors` | 478,200,688 B | `6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc` |
+| `speech/forced-aligner/model.safetensors` | 1,835,544,544 B | `47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7` |
+
+Both checkpoints use the same vocabulary. `vocab.json` and `merges.txt` are git-blob-identical to the engine's embedded Qwen3 tokenizer files.
+There is no `tokenizer.json`.
+
+**Sources read.**
+- QwenLM/Qwen3-ASR @ `7c6daf77a2421100f5fb066495372c00129d39ff` (2026-06-26): `qwen_asr/core/transformers_backend/{modeling,configuration,processing}_qwen3_asr.py` and `qwen_asr/inference/{qwen3_asr,qwen3_forced_aligner,utils}.py`.
+- Duo @ `068e357`: `duo/preprocessing/speech.py` and `alignment.py`.
+- transformers v4.57.6, the version the configs name: `feature_extraction_whisper.py` and `integrations/sdpa_attention.py`.
+- Both `config.json` files, and the safetensors headers read by HTTP range requests (no weight data).
+
+**Architecture.**
+- **Shared audio tower** (`thinker.audio_tower`):
+  - Input: a 128-bin Whisper log-mel at the clip's own length, so `floor(samples / 160)` frames. The processor passes `padding=True` and
+    `truncation=False`, and the max−8 clamp spans the clip.
+  - Chunks of 100 frames (`2·n_window`), the tail zero-padded to the longest chunk, go through three Conv2D layers. Each layer is
+    3×3, stride 2, pad 1, 480 channels, followed by erf GELU. So 128×100 becomes 16×13.
+  - Then `conv_out`: Linear 7,680→1,024 with no bias, flattened channel-major. Then sinusoids that restart in every chunk.
+  - 24 pre-norm layers: d 1,024, 16 heads, FFN 4,096, GELU, **q, k and v all biased**.
+  - The head is `ln_post`, `proj1` (1,024→1,024), GELU, then `proj2` to 2,048 for the recogniser or 1,024 for the aligner.
+  - Tokens: 13 per whole chunk plus the tail's three-conv length (`_get_feat_extract_output_lengths`).
+  - **Attention span:** the encoder passes no mask, so the eager and SDPA paths attend across the whole clip. Only an explicit
+    `flash_attention_2` uses the `n_window_infer` (800 frames, 104-token) windows through varlen. `speech.py` sets no
+    `attn_implementation`, so Duo `main` runs full attention whichever of eager or SDPA transformers picks. The two spans agree for clips
+    up to 8 s; the engine implements both, with full as the default.
+  - **Version:** Duo pins `qwen-asr==0.0.6` (`pyproject.toml` @ `068e357`, extra `speech`), which requires `transformers==4.57.6`. The
+    six source files read above are byte-identical to those in the PyPI wheel `qwen_asr-0.0.6-py3-none-any.whl` (sha256 `b9c55a38…`).
+- **Recogniser:**
+  - Decoder: Qwen3-1.7B (28 layers, hidden 2,048, 16 heads, 8 KV heads of 128, MLP 6,144, θ 1e6, q/k RMSNorm).
+  - `lm_head` [151,936, 2,048] is stored. Six sampled rows are byte-equal to `embed_tokens`; the whole tensor is (JOB A1, below).
+  - Interleaved M-RoPE `[24,20,20]`, but `get_rope_index` gives all three axes the token position, so it reduces to 1D RoPE.
+  - Prompt: ChatML with an empty system turn, then `<|audio_start|>`, the `<|audio_pad|>`×N tokens, `<|audio_end|>`, then the opened
+    assistant turn.
+  - Greedy decoding with at most 1,024 new tokens (Duo's setting), stopping at 151645 or 151643.
+  - Output: `language X<asr_text>text`. `<asr_text>` (151704) is a non-special added token, so it survives `skip_special_tokens`.
+- **Forced aligner:**
+  - Decoder: Qwen3-0.6B (28 layers, hidden 1,024, MLP 3,072, embedding 152,064 rows), untied, with a 5,000-class `lm_head`.
+  - It is the same causal stack run once. The input has no chat template: `<|audio_start|>`, the audio pads, `<|audio_end|>`, then each
+    word followed by `<timestamp><timestamp>` (151705, only in the aligner's `tokenizer_config.json`).
+  - For each word, the argmax class at each `<timestamp>` position, times 80 ms, gives the start and end.
+  - `fix_timestamp` replaces values off the longest non-decreasing run.
+  - Words: whitespace split, keeping letters, numbers and `'`, with each CJK ideograph its own unit. Japanese and Korean need nagisa and
+    soynlp; the engine refuses them.
+- **Long audio:** chunks of at most 180 s with timestamps on (1,200 s without), cut at the quietest 100 ms within ±5 s.
+- **Duo's call:** `transcribe(audio, language=None, return_time_stamps=True)` on the recording's 16 kHz mono f32 (ffmpeg), BF16 on
+  `cuda:0`. It writes `{language, text, aligned_items[{text, start_ms, end_ms}]}`, which `alignment.py` maps onto Intent tokens
+  (`DuoUserSpeech` on the engine side).
+
+**Engine.**
+- `Audio/Models/Qwen3Asr`:
+  - `Qwen3AsrAudioEncoder` on the shared `WhisperEncoderLayer`, which now applies a `k_proj.bias` when one is stored.
+  - `Qwen3AsrThinker` on `GenericTransformer`, with the audio rows spliced in by `QwenOmniProcessor.SpliceAudioRows`.
+  - `Qwen3AsrRecognizer`, which is upstream's `transcribe`.
+  - `Qwen3AsrTokenizer` and `Qwen3AsrText`.
+- `Engine/Services/Qwen3AsrDuoUserSpeechTranscriber` steps the 0.708 s chunk clock over `DuoUserSpeechWindow`, which it shares with the
+  Whisper stand-in. Duo `main` recognises a whole recording once; the per-chunk window is an engine choice for the live route.
+- Weights are F32 on the towers and as stored (BF16) on the decoders. The embedding table is an F32 host gather.
+- **Device memory and residency:** about 6.8 GB on the device (towers 2.5 GB F32, decoders 3.4 + 0.9 GB BF16). The transcriber opens the
+  checkpoints from their folders, outside the engine's model cache and placement. On a 24 GB card that does not fit beside the Duo DiT at
+  448x640 (20.5 GB peak, JOB B1d). The conversation service (B7) has to sequence the two or put the recogniser on the second card.
+- **Live route:**
+  - Each step re-recognises the window of at most `ContextChunks` chunks (5.7 s by default) and caps decoding at
+    `16 + ceil(20 · window seconds)` tokens: 130 by default, against Duo's offline 1,024. The cap also sizes the KV cache.
+  - 20 tokens a second is about 2.5 times fast speech: about 4 English words or 8 CJK characters a second, at most about 2 tokens
+    per word and 1 per character. The 16 cover the `language X<asr_text>` prefix and the end token.
+  - A session cancellation token stops a decode.
+  - Upstream's repetition repair (`detect_and_fix_repetitions`) runs on every output, but after decoding, so it does not bound a
+    loop. The cap does.
+  - A window detected as Japanese or Korean keeps its text and gets no word times; only word times asked for a forced Japanese or
+    Korean are refused.
+
+**Verified (CPU, Windows PC, 2026-12-04, tiny random checkpoints; fixtures from `tools/qwen3asr/qwen3_asr_reference.py`).** That script
+runs upstream's modeling file with only its transformers imports replaced by shims, on torch 2.6.0 F32. Results are in
+[parity](../Checklists/PARITY_VERIFICATION.md#duo-v1--upstream-comparison-on-tiny-geometries-and-the-released-video-vae-encoder-no-dit-parity-on-released-weights).
+
+**Not verified (as of the CPU work above; superseded in part).** The engine ran on the released weights on CUDA on 2026-12-04: text, word times, speed and memory are in [JOB A1](#job-a1-qwen3-asr-and-the-forced-aligner-on-the-released-weights-2026-12-04), for one 4.31 s English clip. Upstream on the released weights has still not run.
+
+## Conversation service (B7, built 2026-12-04; CPU tiny models only)
+
+The conversation loop replaces the run folder with live inputs. `DuoConversationSession` (`Engine/Features/DuoConversation`) takes pushed user
+turns and produces chunks:
+
+- **Turns.** A turn is typed text, or 16 kHz speech that `IDuoUserSpeechTranscriber` transcribes chunk by chunk as it is pushed. The recogniser
+  is chosen per conversation (see Recogniser below): the Whisper stand-in or Qwen3-ASR, Duo's own.
+- **Per pull.** Each pull runs one 0.708 s chunk: the Intent's `<speak>`/`<wait>` decision and its rows, that chunk's Realization block against
+  the sliding history, and what the stream decoders publish. Both decoders run one block late, so a pull returns the previous block.
+- **Intent and block together.** Chunk k's Intent decision and block k commit together. A cancelled pull keeps the decision and runs the block
+  again from the same noise, which is seeded per block.
+- **Turn timing.** A turn pushed while the reply runs interrupts it at the next block. A turn with no usable word is skipped.
+
+The Intent works a turn at a time, as upstream's offline reference does. The user's camera is not an input: every chunk shows one still. These
+two choices mean the decisions are not parity with upstream.
+
+- **Engine.** `IInferenceEngine.DuoConversations.OpenAsync(DuoConversationRequest)`, in this order:
+  1. Plans the release through the video planner and leases its Duo pipeline.
+  2. Opens the Realization (`DuoRecipePipeline.OpenConversation`) and refuses an off-grid step count or window before anything loads.
+  3. Opens the recogniser (resolved before step 1, so a bad one is refused before anything loads).
+  4. Opens the Intent on backends of its own, quantized and split as asked.
+  5. Checks the memory plan with the Intent's weights placed, before anything else runs on the Intent (see Memory plan).
+  6. Forwards the Intent's system prefix, which allocates the whole KV context, and encodes the user still.
+  7. Checks the memory plan again with those placed, and prefills the Realization.
+
+  Device work runs inside the engine's device slots. One call runs at a time.
+- **Memory plan.**
+  - The Realization device must hold `DuoMemoryPlan`'s peak for the conversation (the history at its capacity and one cached forward, or a
+    decode with its decoder placed when that fits with the 1.5 GiB placement margin). It must also hold the history beside one Intent forward.
+  - Every other Intent device must keep 1 GiB past the Intent's weights and KV. This figure is estimated.
+  - A plan that does not fit is refused at open with its figures (`DuoMemoryPlanException`).
+  - The first check is at step 5, right after the Intent loads and its share is measured: it uses the system prefix's row count (from the tokenizer, no forward) for the history, so a plan the weights alone sink is refused before the prefix forward, the KV and the still (about 18 s of the first real-weight refusal's 143 s; the rest was the Intent's 125 s load). The KV is allocated lazily at the first forward, so that check is a necessary condition and step 7 keeps the whole one. Both print the plan line and refuse with the same text.
+  - No check runs before the Intent loads. Its share on the Realization device is not computable from the split and the quant type alone: layers the preload cannot fit are uploaded per use, so the share is capped by the device, and the available figure after the first real-weight load (2.10 GB) sat at the 2 GiB per-device reserve the split leaves, which suggests the preload fills a card to its reserve (not verified). Predicting it needs the preload's fit logic as well as `Qwen3VlChatModel.Split`'s per-layer bytes, which that method keeps private; an uncapped estimate would refuse plans the post-load check passes. The plan line after the load is the earliest measured figure.
+- **Defaults and limits.**
+
+  | Setting | Default | Limit |
+  |---|---|---|
+  | `MaxIntentTokens` (KV allocated whole) | 4,096 (2 GiB of F32 KV for the 32B Intent) | 32,768 |
+  | `MaxNewTokens` per chunk | 128 | 1,024 |
+  | History window | 51 frames | at least 34 |
+  | A turn | | 600 s |
+  | A typed turn | | 4,000 characters |
+
+  Duo v1 has no voice input, so a voice clip is refused.
+- **Recogniser.** `DuoSpeechSelection` resolves it for the engine, the CLI and both HTTP opens, so all of them accept and refuse the same
+  references with the same messages. Nothing is downloaded.
+  - `whisper` (the default when a model is named) takes a Whisper id or a Whisper model folder.
+    - An id names a known size: `whisper:base`, `whisper:large-v3-turbo` or `distilwhisper:large-v3`. An unknown size such as `whisper:junk`
+      is refused rather than read as base. The id is looked up only under the models root, in `audio/stt/<owner>--<name>` (`whisper:base`
+      reads `audio/stt/openai--whisper-base`). If the files are missing, it is refused with that folder named relative to the root.
+    - A reference whose name before any `:` is `whisper` or `distilwhisper` is an id. To use a local folder literally named `whisper`, write
+      it as a path (`./whisper`).
+    - A folder needs `vocab.json`, `merges.txt`, `model.safetensors`, and a `config.json` whose `model_type` is `whisper`.
+    - Both forms open from the folder (`WhisperPipeline.LoadFromDirectory`), so no optional file is fetched either. The geometry is the
+      release preset when the folder's name is a release's (`openai--whisper-base`); otherwise it comes from `config.json`.
+    - A folder without `generation_config.json` loads with a warning: word times then use the default alignment heads, and no decode
+      suppression applies.
+    - An id shares the engine's STT cache with `hartsy transcribe` under its repo id (`openai/whisper-base`), so a model one of them loaded is
+      reused by the other. A folder is cached under its full path.
+  - `qwen3-asr` takes a release's speech folder, the one holding `recognizer/` and `forced-aligner/` (`<release>/speech`).
+    - Every file the loader reads is checked first:
+      - in `recognizer/`: `config.json` (`qwen3_asr`), `tokenizer_config.json`, `vocab.json`, `merges.txt` and its shards;
+      - in `forced-aligner/`: `config.json` (`qwen3_asr` with a `qwen3_forced_aligner` thinker), `tokenizer_config.json` and its shards.
+
+      The tokenizer's vocabulary comes from `recognizer/` only.
+    - It opens through `Qwen3AsrDuoUserSpeechTranscriber.Open`, outside the engine's model cache. The conversation releases it inside its device
+      slots.
+  - A folder of the other engine is refused, naming the right engine: a Qwen3-ASR checkpoint under `whisper`, or `recognizer/` or
+    `forced-aligner/` given instead of the speech folder.
+  - **Memory.** The recogniser's weights are placed on the engine's (the Realization's) device right after it opens. That happens inside the
+    device slots and before the Intent's share is measured. Their measured size is the plan's `recogniser` figure, and both plan checks count it.
+    So a recogniser that does not fit is a memory-plan refusal at open (422 over HTTP), not an out-of-memory error at the first spoken turn. The
+    sizes are about 0.3 GB for whisper-base and about 6.8 GB for Qwen3-ASR (JOB A1). The plan is checked right after the recogniser is placed,
+    before the Intent loads. Putting the recogniser on the Intent's second card is not done yet.
+  - Refusals name no absolute path, so they can reach an HTTP client.
+    - Over HTTP, missing files are a 404.
+    - Files that are there but do not open are a 422 (`DuoSpeechModelException`); the server log has the cause.
+    - A reference that is neither an id nor a folder under the root is a 400, with the CLI's text.
+- **CLI.** `hartsy duo <folder>` runs a scripted conversation offline.
+  - `script.json` names the description, the portrait, an optional user still, and timestamped `text` or `wav` turns.
+  - It writes `frame_NNNN.png`, `chunks.tsv` (per chunk: decision, texts, recognition, Intent, denoise, decode, wall and end-to-end times, and
+    the real-time factor), `audio.wav` and `video.mp4`.
+  - Nothing is downloaded: `--model-path` is required.
+  - Spoken turns need `--speech-model`: a Whisper id found under the models root or a Whisper folder, or the release's speech folder with
+    `--speech-engine qwen3-asr`. `--speech-engine` is `whisper` (default) or `qwen3-asr`, and needs `--speech-model`. A script with a `wav`
+    turn and no `--speech-model` is refused before anything loads, and so is a reference the engine would refuse, with the engine's message.
+  - Devices: `-b/--backend` and `--gpu <ordinal>` pick the engine's device, which runs the Realization and is the Intent's first stage.
+    `--intent-devices` lists the further stages, separated by `,` or `+` (`--gpu 1 --intent-devices cuda:0`). The engine's own device is not
+    listed again; a repeat or an unknown selector is refused before anything loads.
+  - Exit codes: 0 written; 1 refused or failed, including when only the mux failed; 130 cancelled, with the chunks before it written.
+- **HTTP.** All routes are under `/v1/native/duo/sessions`.
+  - `POST` opens a session through the long-running queue.
+  - `POST {id}/turns` pushes a turn: text, or a WAV of at most 128 MiB.
+  - `POST {id}/next` pulls one chunk: the previous block's frames as PNG and its audio as WAV, plus the timings. It answers 204 while the
+    conversation waits.
+  - `POST {id}/end` publishes the last block and closes the session.
+  - `DELETE {id}` closes the session. It waits for a call in flight and is idempotent.
+  - Every client path (release folder, Intent quant cache, recogniser) must lie under the models root. The quant cache defaults to
+    `_cache/duo-intent` there.
+  - The recogniser is `speechModel` with `speechEngine` (`whisper`, the default, or `qwen3-asr`), as on the CLI. A Whisper id stays an id,
+    looked up under the models root. A folder is a path under the root, relative to it or absolute. An unknown engine, an engine without a
+    model, a path outside the root, or a reference that is neither an id nor a folder is a 400; missing files are a 404, and files that do not
+    open are a 422.
+  - One conversation is open at a time by default (`MaxDuoSessions`). A second gets a 429.
+  - Status codes:
+
+    | Status | Meaning |
+    |---|---|
+    | 409 | A busy or ended session |
+    | 422 | A memory-plan refusal; the message starts with `duo.memory.does_not_fit` and gives the figures |
+    | 499 | A pull whose client disconnected |
+
+  - The video routes refuse the conversation marker (`Extra["DuoConversation"]`).
+- **Verified (CPU, Windows PC, tiny synthetic release with a tiny random Qwen3-VL Intent and fake decoders, not parity):**
+  - Session, engine service and HTTP routes end to end.
+  - Cancel and rerun equal to an uncancelled run.
+  - Interruption, and history carry (a shorter window changes the later blocks).
+  - Skipped silent and unalignable turns.
+  - The distilled re-noise path.
+  - Early refusals.
+  - No weight left placed after a failure.
+  - Decoder weights placed only around their decodes.
+  - Refusals of concurrent and re-entrant calls.
+  - Every HTTP refusal and race listed above, except a client disconnect mid-pull, which is not tested.
+- **Not run:** any released-weight conversation, CUDA or the 4090 + 3060 split (the box jobs are written), the spoken path with a real
+  recogniser over HTTP, and Qwen3-ASR in the loop.
+- **Recogniser selection (CPU, Windows PC, 2026-12-04):**
+  - the resolver's ids, folders, model-type checks, refusals and messages;
+  - the CLI, the HTTP open and the live open refusing alike;
+  - the service opening the selection it resolved for each engine, using a scripted recogniser behind a seam;
+  - the recogniser's weights placed at open and counted by the plan, on a memory-tracking device: a plan they sink is refused before the
+    Intent's first forward;
+  - a tiny random Whisper folder loading from its `config.json`, opening as Duo selects it, and decoding a chunk;
+  - files present but not loadable refused without a path;
+  - a whisper-base folder opened as Duo selects it, hearing the saved clip on CPU.
+
+  Qwen3-ASR opened through the selection on real or tiny weights has not run. The tiny fixture has no tokenizer, and the released weights are
+  not on this PC.
+
+## Live route (B9, built 2026-12-04; CPU tiny models only)
+
+`GET /v1/native/duo/ws` runs a conversation continuously over a WebSocket. `DuoLiveSession` (`Engine/Features/DuoConversation`) drives a
+`DuoConversationSession`; the route only reads, encodes and sends.
+
+- **Open.** The first message is `{"session": <the body of POST /v1/native/duo/sessions>, ...live options}`.
+  - The session is checked by the HTTP open's code: paths under the models root, the same limits.
+  - It counts against the same `MaxDuoSessions` cap (a live conversation holds a slot for the socket's life, so an HTTP open gets a 429, and
+    the other way round).
+  - It opens through the long-running queue.
+  - The open message must arrive within `DuoLiveOpenTimeoutSeconds` (30 s) of the upgrade and is held to the server's request body limit, as the HTTP open's body is.
+  - A refusal is sent as `{"type":"error","status":N,"error":{...}}` with the HTTP body, then a policy-violation close.
+  - Live options: `leadChunks` (0-8, default 1), `maxAheadChunks` (1-16, default 2), `turns` (`vad` or `client`), `vadSilenceMs` (200-5,000,
+    default 600), `format` (`pcm16` or `f32`), `imageFormat` (`png` or `rgb`), `inputSampleRate` (16,000 only).
+- **In.**
+  - Binary messages: 16 kHz mono microphone PCM, any length.
+  - Text messages: `{"type":"text","text":...}` (a typed turn), `{"type":"turn_end"}`, `{"type":"video_frame"}`, `{"type":"end"}` (publish the
+    last block and close), `{"type":"close"}`.
+- **Turns.** With `turns: vad` the server ends a spoken turn after `vadSilenceMs` of quiet. The endpointing is `SileroVadStream`'s; the speech
+  score comes from loudness (`EnergyVadModel`), not the Silero network, so it suits a close microphone in a quiet room. With `turns: client`, the
+  client's `turn_end` ends one. A turn starts on the conversation's own clock (its next chunk), not the wall clock. On hardware slower than real
+  time the wall clock runs ahead, and a turn placed by wall time would wait for the conversation before it could interrupt a reply. A turn
+  pushed during a reply interrupts it at the next block, as in the request/response routes. Without a recogniser (`speechModel`, with
+  `speechEngine` as in the HTTP open), microphone
+  audio is counted and dropped and only typed turns are heard.
+- **Reply latency.** A spoken turn is pushed once it has ended, and the conversation then replays it on its own clock from its next chunk: the
+  turn's chunks of listening run first, and the reply follows them. So the reply starts at least the utterance's length plus `vadSilenceMs`
+  after the user started speaking, plus the time those chunks take to generate.
+- **Input caps (server options).**
+  - `DuoLiveMaxPendingTurns` (4) closed turns may wait for the conversation, and `DuoLiveMaxPendingSeconds` (120 s) of speech while more than one
+    waits; a turn alone is bounded only by the 600 s cut. A turn past either is dropped with a `warning` event. This is also the cap on typed
+    turns: at most 4 wait, each at most 4,000 characters.
+  - After `DuoLiveDroppedTurnLimit` (16) drops in a row (an accepted turn resets the count) the conversation ends (`ended: input_flood`) and the
+    socket closes as a policy violation. Drops after that are counted but not reported again.
+  - The microphone may run at most `DuoLiveMicMarginSeconds` (3 s) ahead of real time; audio past that is dropped with a `warning`. Silence earns
+    no credit: the account never lags real time by more than the margin, so at most twice the margin goes through at once.
+  - `DuoLiveOpenTimeoutSeconds` (30 s) bounds the wait for the open message. The caps are checked at startup.
+  - A turn waits until the conversation has begun the one before it, and each push is followed by a pull, so turns neither pile up inside the
+    conversation nor starve its chunks.
+  - A spoken turn is cut so that, padding included, it is never longer than 600 s; speech that goes on opens the next turn.
+  - A turn the conversation refuses is reported with a `warning`, never dropped silently.
+- **Camera.** Frames are counted and not used: the Intent sees the open's `userImage` (or mid-grey) for every chunk, as in B7. Using the frames
+  needs a Qwen3-VL vision forward per chunk and per-chunk visuals in the session's turn requests. That is not cheap, so it was not done.
+- **Out.** Per output, a text `{"type":"chunk",...}` and exactly one binary message.
+  - The text event carries the decision, the texts, `timings`, `pacing` and the A/V `clock`, which is block, `frameStart`/`frames` at 24 fps and
+    `audioStartSample`/`audioSamples` at 32 kHz on one clock. Chunk k carries block k − 1, and the end carries the last block.
+  - The binary message is the frames (PNG or raw RGB; the server has no JPEG encoder) and then the interleaved stereo audio.
+  - `stats` arrive every 8 chunks and at the end; `ended` carries the reason (`client`, `context_limit` or `input_flood`); `warning` events
+    report dropped or refused turns and microphone audio dropped for running ahead.
+  - A message past the 8 MB limit mid-conversation is answered with a 400 `error`, then the final `stats` and a policy-violation close.
+- **Loop and back-pressure.** One worker owns every call (the session takes one at a time). It pushes the closed turns, otherwise pulls the next
+  chunk, and waits while the conversation has nothing to run. The session renders nothing without a turn, so the output pauses and its clock does
+  not advance. Finished chunks wait in a bounded queue of `maxAheadChunks`; when it is full the worker stops pulling. Nothing is dropped,
+  because every block is already in the history. Each push and pull takes a long-running queue slot, as the HTTP routes do. Since the
+  conversation was admitted at the open, those calls wait for a slot (`EnqueueAdmittedAsync`) instead of being refused when other clients
+  have filled the queue, so ordinary load delays a conversation but does not end it.
+- **Pacing.** `PacedClock` (`Core/Runtime`) is the slot arithmetic `DuplexVoiceSession` used, now shared by both:
+  - output k goes out in slot k (one chunk length per slot);
+  - an output ready after a client holding `leadChunks` needed it is late;
+  - a stall past the lead plus two slots restarts the clock from it;
+  - after a wait for a turn the clock restarts without counting a late output.
+- **Honesty.**
+  - `stats` give `chunksPerSecond` (the realised cadence, over producing time) against `realTimeChunksPerSecond` (1.41) and `realTimeFactor`.
+  - Latency histograms (count, mean, p50/p90/p99, max, buckets with 708 ms as a bound) cover each stage: recognition, intent, denoise, decode,
+    pull, endToEnd, send and lateness.
+  - `realTime.capable` is false until a window of 8 chunks has been measured. It turns true only when the 90th percentile of the window's raw
+    end-to-end times (with 8 chunks, their largest) is at most 708 ms and no output in it was late.
+  - No hardware the project has measured holds it: JOB B1e measured a denoise step on the 4090 at 4.6 to 6.9 s (merge-at-load route, 320x384 to 640x1024, 2 steps per block).
+- **Lifetime.** A client that closes or drops cancels the pull in flight between denoise steps. On every way out the worker stops, the
+  conversation is disposed (inside the device slots) and the cap slot is released.
+- **Soak client.** `tools/DuoLiveClient` streams a WAV, looped with gaps, as a real-time microphone. It records each chunk's arrival, pacing, clock
+  and timings (`chunks.tsv`), the last statistics (`stats.json`), every frame and the soundtrack, and a summary. It also checks that frames and
+  audio start within one sample of each other and follow on with no gap. It uses the standard library only.
+- **Verified (CPU, Windows PC, the tiny release as in B7, not parity):**
+  - the handshake and a typed turn paced out a slot apart, with 17 PNG frames and 22,667 stereo samples per block on one clock;
+  - the end with the last block, the final statistics with every stage, and the close;
+  - the refusals the HTTP open gives, and the shared cap both ways;
+  - a dropped client freeing the cap;
+  - microphone speech through the VAD heard by a scripted recogniser;
+  - back-pressure (the worker stays a fixed number of chunks ahead);
+  - idle restarts without a late output, the real-time flag off when slow and on when fast;
+  - device memory released after a stop mid-run (memory-tracking device);
+  - the soak client end to end;
+  - the energy VAD finding one turn per repetition of the saved speech clip looped as the soak streams it;
+  - the 600 s cut in both turn modes, refused turns reported, a typed-turn flood capped, fair and ended as `input_flood`, a microphone far
+    ahead of real time cut;
+  - a full long-running queue delaying a conversation without ending it, and an oversized message refused with the final statistics.
+- **Not run:** any released-weight live conversation, CUDA, the 4090 + 3060 soak (the box jobs are written), Whisper or Qwen3-ASR behind the VAD,
+  and a browser client. There is no viewer page: the API serves no static assets.
 
 ## First run on released weights (2026-11-27)
 
@@ -189,9 +538,195 @@ Dirty never exceeded 1 MB and Writeback never exceeded 0.3 MB in any B1c sample,
 
 The 640x832 run failed after its second denoise step with `OutOfVramException`: the driver refused a 71 MB allocation, with 50 MB of 24,082 MB free. 640x1024 was not run. Load to first denoise is about 4 min 40 s at every size (the log is buffered, so each figure is an upper bound); the backbone read of about 53 GB from a cold cache dominates it. The per-step time grew 6% and 11% over the 320x384 reference.
 
-**Sizes above 448x640 do not yet fit on the 4090 because of this decode failure.** A fix is in progress; nothing here claims one.
+The failure was in block 0's history commit, not the decode (see [troubleshooting](../Checklists/TROUBLESHOOTING.md#video-specific-bugs)); PR #1620 fixed it, measured in [JOB B1e](#job-b1e-the-decode-fit-fix-at-five-sizes-2026-12-04).
 
-**Not verified:** pictures or quality, parity with upstream, a conditioned generation, 640x1024, and any size above 448x640 on the 4090.
+**Not verified:** pictures or quality, parity with upstream, a conditioned generation.
+
+## JOB B1e: the decode-fit fix at five sizes (2026-12-04)
+
+`duo-v1-2-causal` (release 1.2 causal), merge-at-load route, RTX 4090 (24 GB), Linux box, `MemoryMax 54G`, one block (17 frames) unless noted, `--steps 2`, seed 1, `--duo-window-frames 34`, run-folder inputs random draws, PR #1620. Reference: the pre-fix JOB B1d runs above (engine `cd1651d31`). Metrics: exit, decode mode from the plan line, denoise step, GPU memory peak, smallest free memory at a decode. **The pictures are not quality evidence; this is not parity.**
+
+| Head | Size | Result | Decode | Denoise step | GPU peak | Before the fix (B1d) |
+|---|---|---|---|---|---|---|
+| `e9cf48ce6` | 320x384 | completed | placed | 5,242 ms | 14,764 MiB | 5,210 ms, 15,812 MiB |
+| `e9cf48ce6` | 448x640 | completed | placed | 5,653 ms | 18,513 MiB | 5,507 ms, 20,510 MiB |
+| `e9cf48ce6` | 320x384, 34 frames | completed | placed | 4,694 / 9,233 / 4,618 ms | 14,737 MiB | |
+| `e9cf48ce6` | 640x832 | completed | placed | 6,239 ms | 22,834 MiB | failed with `OutOfVramException` |
+| `e9cf48ce6` | 640x1024 | exit 0 | the video decoder's placement ran out of memory (a 128 MB request, 65 MB free); fell back to uploading per call | | | not run |
+| `e9cf48ce6` | 1024x1280 | refused early: exit 1 after 9 s, `needs about 27.34 GB` | | | | not run |
+| `46304cd5e` | 640x832 | completed | placed; smallest free at a decode 1,577 MB | 6,216 ms | 22,953 MiB | failed |
+| `46304cd5e` | 640x1024 | completed | uploaded per operation, as planned; no placement warning, no out-of-memory | 6,863 ms | 18,620 MiB | not run |
+| `46304cd5e` | 640x1280 | completed | uploaded per operation, as planned | 7,413 ms | 20,537 MiB | not run |
+
+An earlier head of the same PR (`777cac217`, before the 1.5 GiB placement margin) placed 640x832 with 1,400 MB smallest free (GPU peak 23,105 MiB, placement 34,363 ms). At 640x1024 the placement ran out of memory twice (30.3 to 30.5 s per attempt), after which the run fell back and finished in 852 s wall. Those two runs set the margin.
+
+**What this shows:** on the 4090, 640x832, 640x1024 and 640x1280 now complete in one block, where 640x832 failed before. The smaller sizes peak 1.0 to 2.0 GiB lower at about the same step time. An oversize request is refused in seconds, before the load.
+
+**Not verified:** two blocks at 640x832 or 640x1024 (JOB J6 did not run), a conditioned generation, picture or audio quality, parity with upstream, and the default with auto-promotion on. The recipe turns auto-promotion off for its own run; the logs quoted here do not show the knob, so that is not shown on the GPU.
+
+## Int8 repack of the Realization DiT (B8, 2026-12-04)
+
+`DuoRepack quantize --merged <dir> --out <dir> [--group 256] [--full-precision none|<layer,...>]` reads a `DuoRepack merge --drop-adaln` output (the LoRA already merged and rounded into BF16 as upstream merges it) and writes it in the layout of the published MiniMax-H3 image int8 build. The four linears of each of the 50 blocks (`attn.qkv_proj`, `attn.out_proj`, `mlp.fc1`, `mlp.fc2`) become ConvRot-rotated I8 rows (`.weight`), an F32 per-row `.weight_scale [rows, 1]` and a `.comfy_quant` descriptor `{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}`. Every other tensor is copied byte for byte. The output folder must be new or empty; the merge it reads is checked against its manifest and never written.
+
+**Kept as stored (BF16 or F32):** norms and q/k norms, both patch projections, `condition_proj`, the time embedder, the two token-refiner blocks (text rows only), the final layer (its `adaln_proj` and both heads), `rope.inv_freq`. The block `adaln_proj` layers are absent; the AdaLN tables replace them. This set matches the header of the published H3 image int8 build (read 2026-12-04: the same four linears of the 50 blocks are I8, token refiner and final layer BF16/F32) and the `ignore` list of the ModelOpt FP8 release (plan §2.2).
+
+**Size, computed from the shapes (the two repacks of [JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04) came out at 21,004,279,943 and 21,004,279,942 B):** 50 × (21,504 × 5,376 + 5,376 × 7,168 + 28,672 × 5,376 + 5,376 × 14,336) = 19,267,584,000 int8 weights (19.27 GB) plus 12 MB of scales, plus about 0.84B BF16/F32 parameters (about 1.7 GB on disk): about 21.0 GB on disk, against 40.2 GB for the BF16 `--drop-adaln` merge (the 38 GB JOB B1 recorded is 37.5 GiB; this section counts GB as 10^9 bytes). In memory the engine holds those 0.84B parameters as F32 (about 3.4 GB), so the int8 DiT takes about 22.6 GB of weights, against 42.0 GB for the BF16 one (38.5 + 3.4; the runs logged 42.04 GB).
+
+**Loader.** The recipe reads it in `realization/merged` like a BF16 merge: the manifest names `DuoRepack quantize`, format `int8_tensorwise` and `drop_adaln true`, and carries the merge's `lora_sha256`, `backbone_identity`, family, alpha, qkv input, heads and head dim, checked as for a merge (another release's LoRA or family is refused). It also records the merge folder and the sha256 of the merge's manifest as provenance; nothing checks that hash at load. The table file is required. A block linear that does not arrive as `int8_tensorwise` I8 with its row scale, a repack without the four linears of every block, and int8 weights in a folder whose manifest names a BF16 merge are refused at load. CUDA keeps the rows packed: its resident int8 GEMM rotates the activations and quantizes them per token (W8A8). A backend without an int8 path (the CPU) widens them to BF16 on the host.
+
+`--full-precision` (none by default, as in the published H3 image int8 build) stores the named layers unrotated with `full_precision_matrix_mult`. CUDA then dequantizes them on the device and runs a dense GEMM, so their activations are not quantized. That is per-row int8 weights, **not BF16**, despite the flag's name. They are unrotated because the device unpack takes unrotated rows only (and needs the device dequant kernels); a rotated full-precision layer would be dequantized on the host on every call. The H3 MLP calls fc2 through a plain linear, which that unpack serves (read from the code; Q7 and Q9 of [JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04) then ran it on released weights).
+
+**Measured on the CPU (this PC, 2026-12-04, commit `aadd97057`).** The int8 path here is the CPU's (weight-only: dequantized to BF16, F32 activations), so none of these rows includes CUDA's activation quantization.
+
+| What | Checkpoint | Reference | Metric | Result |
+|---|---|---|---|---|
+| Decode error per tensor class, real shapes | H3 image DiT `minimax_h3_image_pruned_bf16.safetensors` (trained H3 block linears with Duo's four block shapes; **not the Duo weights**, which are not on this PC), blocks 0, 16, 33, 49 | the BF16 weights | relative L2 of the weight, and of its product with 8 Gaussian input rows | qkv 9.40e-3 to 9.45e-3, out_proj 1.00e-2 to 1.24e-2, fc1 9.40e-3 to 9.44e-3, fc2 9.90e-3 to 1.01e-2 (products within 1% of these); bound 2e-2 set before the run |
+| Codec against the published H3 image int8 build (a characterisation; its threshold was set after the first reading) | the same file and `minimax_h3_image_pruned_int8_convrot.safetensors`, block 0 | the published int8 rows | scales; levels | scales equal to 2.1e-7 relative; levels equal for 91.8 to 94.1%, one step apart for the rest except 14 of 385M levels (two steps). The cause is traced: the published quantizer divides in BF16, its levels being `round(bf16(bf16(v) / bf16(s)))` of the rotated row `v` and the stored F32 scale `s` (on 32 rows of each block-0 linear, 3 to 4 levels in 172k to 459k differ from that formula, 8.7e-6 to 1.7e-5), and BF16's spacing of 0.5 for quotients from 64 to 127 gives the two-step cases. This codec rounds the exact F32 quotient; scales, rotation and row order are the same, so the loader reads both |
+| Decode error per tensor class | synthetic DiT, hidden 256, 4 heads of 128, ffn 512 (out_proj and fc2 rotate two groups of 256 per row), 4 blocks, one input column in 64 scaled by 8 | BF16 weights | relative L2 | 7.4e-3 to 8.0e-3 rotated; 2.0e-2 to 2.4e-2 unrotated (the full-precision storage) |
+| Per-block output error | same model, first chunk, 2 Euler steps | BF16 run, same inputs and noise | relative L2 of the clean video latent | one block int8: 2.5e-3 to 3.1e-3; all four: 5.4e-3; bound 5e-2 set before the run |
+| Rollout drift | same model, 6 chunks, history window of 2 chunks (evicting from chunk 2), replayed noise | BF16 rollout with its own history | relative L2 per chunk | 5.3e-3 to 5.9e-3, largest over first 1.08; bounds 5e-2 per chunk and growth ≤ 4, set before the run |
+| Recipe end to end | the synthetic release of the recipe tests (hidden 8, ConvRot group 4) | the BF16 merge it was made from | soundtrack max abs, frame max byte | 3.5e-6, 1 level |
+
+What the CPU rows measure: weight error alone (no activation quantization), compounding over 6 chunks of a random 4-block model at 2 steps; their bounds sit about 10 times above the measured values, so they catch a broken codec or loader, not a subtle loss. They say nothing about 50 trained blocks.
+
+**Measured on CUDA (this PC's RTX 3060, 2026-12-04, same commit, `DuoInt8GpuTests`, the synthetic DiT above).** With the rows packed, the resident int8 GEMM ran: the first chunk differs from the same int8 weights dequantized beforehand by 5.07e-3 relative L2 (a host-dequant fallback would give 0). Against the BF16 weights: packed int8 5.99e-3, dequantized int8 5.61e-3. The six-chunk rollout on CUDA, int8 against BF16: 5.97e-3 to 6.43e-3 per chunk, growth 1.07 (same bounds). These are the only measurements that include CUDA's activation quantization; 50 trained blocks need the box job.
+
+**Fit, computed, not measured.** At 320x384 the int8 DiT (about 22.6 GB of weights in memory), plus the activation reserve and 2.4 GB of history, does not fit beside the codecs on the 4090, as main places them (13.4 GB free at denoise in JOB B1d). It streams like the BF16 DiT, but each step re-uploads about 22.6 GB instead of 42.0 GB. The host page cache needs the 21.0 GB file warm instead of the 40.2 GB merge, so a 40 GiB cap leaves room for it. Whether it can stay resident when the codecs are placed only around decodes depends on the activation reserve at each size. That belongs to the memory plan of PR #1620 (not on main at this commit) and is not decided here. JOB Q measured the runs: the DiT streamed at 22.77 GB, and the GPU peaks are in its table.
+
+**The ModelOpt FP8 release (`Duo-1.0-distill-quant` @ `3198ac8a`, 47.0 GB) has no reader.** Facts from the research pass (header of shard 1): F8_E4M3 `qkv_proj`, `out_proj`, `mlp.fc1` and `mlp.fc2` with an F32 per-output-channel `weight_scale`, dynamic per-token FP8 activations at run time, everything else BF16, including the 26 GB of block `adaln_proj`. It is the distilled LoRA merged and then quantized, and upstream's offline runtime dequantizes it to BF16. No copy is on this PC or recorded on the box, and `ApplyFp8ScaledDequant` takes a scalar `weight_scale` only. It is deferred: the int8 repack of the distilled merge covers the same need from files already on the box.
+
+**Not built:** a Q8_0 GGUF form of the DiT (the weight-error gate for building it was not met and the reader accepts only `int8_tensorwise`; see the Q8_0 investigation in JOB Q). **Not verified (when written; the CPU and 3060 rows above are still synthetic):** the Duo weights on CUDA, speed, VRAM and host memory ran afterwards in JOB Q. The first run **failed the pre-set drift bound**, and the later runs (fc2 unrotated, 12 blocks, a TF32-off control) showed that criterion cannot discriminate quantizers; the repack stays an opt-in lower-memory mode and is not the default for the causal release. Pictures and quality were never checked.
+
+## JOB A1: Qwen3-ASR and the forced aligner on the released weights (2026-12-04)
+
+`Qwen3-ASR-1.7B` and `Qwen3-ForcedAligner-0.6B` as shipped in the `speech/` folder of `Duo-1.0-causal-base` @ `345945e9`, the three files of the [speech table](#speech-front-end-b6b-read-2026-12-04), sha256 checked against the HF LFS values (recognizer shards `a4cd1f1a…` and `6e0b9d9e…`, aligner `47831d0e…`). Engine main `81d9f2010` (PR #1627), the GPU box's RTX 3060 (12 GB, Linux; not the Windows PC's 3060), CUDA. `Qwen3AsrDuoUserSpeechRealWeightsTests` passed 2 of 2 (`Cuda_WholeClip_AndStream`, `Released_RecognizerHead_EqualsItsEmbedding`). Input: `user_speech_16k.wav` of the Duo tests, 4.31 s, 'Hello there. Please turn the lights on in the kitchen.' **Not parity: no upstream run exists on these weights, and the word times are checked against Whisper-base's, which are not ground truth.**
+
+| | Result |
+|---|---|
+| Recognition | language English; text exactly that sentence; 15 tokens |
+| Load | 3.4 s |
+| Whole clip | 2,892 ms cold, 443 ms warm |
+| Streamed (10 chunks, 0.708 s clock) | median 269 ms, max 319 ms per chunk; final text `Hello there Please turn the lights on in the kitchen` |
+| Memory | device peak 7,087 MiB (baseline 322 MiB); host VmHWM 11.96 GiB, RssAnon 7.08 GiB; test wall 13.9 s |
+| Head | `lm_head` equals `embed_tokens` byte for byte (622,329,856 B each) |
+
+Word times (s), start-end: Hello 0.080-0.480, there 0.480-0.800, Please 1.760-2.000, turn 2.000-2.320, the 2.320-2.320 (zero length, as the aligner output it), lights 2.320-2.720, on 2.720-2.880, in 2.880-2.960, the 2.960-3.040, kitchen 3.040-3.520. Against the Whisper-base times in `user_speech_16k.words.txt` they lie within -0.08 to +0.18 s.
+
+**Not verified:** parity with upstream `qwen-asr` on the real weights (no reference environment on the box); CUDA beyond this clip; Japanese or Korean alignment; long recordings (the 180 s chunking); Vulkan.
+
+## JOB I1: the Intent on released weights (2026-12-04)
+
+The Duo Intent, Qwen3-VL-32B plus the rank-8 adapter (`intent/` and `intent_adapter/` of `Duo-1.0-causal-base` @ `345945e9`), through the [Intent fit](#intent-fit-b8-built-2026-12-04-not-yet-run-on-released-weights) route (PR #1618 on main). GPU box (Linux): RTX 4090 24 GB + RTX 3060 12 GB, 62 GiB of host RAM, a RAID0 of two spinning disks (`md0`, about 290 MB/s sequential) under the source. **The chat is synthetic (10 chunks, a moving red square), and the Intent is not compared with BF16 or upstream: no reference can run (66.7 GB of BF16 fits neither card nor the host).**
+
+| Step | Checkpoint, backend, commit | Result |
+|---|---|---|
+| J0b: tiny CUDA packed-weight plus LoRA test | tiny model, 4090, engine main with #1618 (commit not recorded) | 1 passed; largest relRMS against the CPU 7.497e-3 (bound 1e-2); two-stage against one-stage 0 (bound 1e-5) |
+| Q6_K cache conversion | the released Intent, main `6c1177888` (PR #1634 converter), `MemoryMax 52G` | 25,598,404,224 B (24,412 MiB) in about 9 min (10:06 total); reported 220 GB/h (194-247 per minute); `md0` reads mean 160 MB/s, max 259; testhost CPU mean 170% of one core; VmRSS peak 42.65 GiB (RssAnon 18.49 GiB) |
+| Q6_K load (`Load_ReportsPlacementMemoryAndTime`) | same | Passed. 4090 layers [0,45), 3060 layers [45,64). After load 4090 20,604 MiB (weights 18,364), 3060 9,403 MiB (weights 8,757); after one forward 21,598 and 10,045 MiB |
+| Q6_K generation (`Generate_PrintsDecisionsAndSpeed`) | same, cache read not rebuilt, 4,096 max tokens | Passed in 20 s. 19 one-token steps at 62 ms (16.23 tok/s); prefill 11 segments, 1,024 tokens, 6.2 s |
+| Q4_K cache conversion (J3) | PR #1634 converter (commit not recorded for this run) | 17,553,204,864 B (16,740 MiB) in 8 min 14 s; reported 162 GB/h (144-185 per minute) |
+| Q4_K generation (J3) | same, layer split 4090 [0,48), 3060 [48,64), cache read not rebuilt | Passed in 20 s. 22.56 tok/s (44 ms per one-token step) in the summary lines |
+
+The reported GB/h rates are the run's monitor figures. They are not the cache size over the wall time (25.6 GB in about 9 min is about 171 GB/h; 17.55 GB in 8 min 14 s about 128 GB/h), and what the monitor counted is not recorded here; the old converter's 7.2 GB/h gives about 24 to 30 times either way ([converter](#quant-cache-converter-read-order-pr-1634-2026-12-04)).
+
+**Decisions, Q6_K, the 10 chunks.** Chunks 0-5 `<wait>`, forced by the speech gate (first margins -2.45, -5.15, -4.55, -4.16, -3.10, +3.26 at chunk 5). Chunks 6-9 `<speak>` by `intent_greedy`: 'I can hear you', '.', ' It's red', '.' (margins +3.28, +5.17, +4.34, +5.37). The test asserts finite values only.
+
+**Q6_K against Q4_K, same 10 chunks, same synthetic chat.** All 10 decisions equal. Committed text equal on chunks 0-7. Chunk 8: Q6_K ' It's red', Q4_K ' I see a red'. Chunk 9: Q6_K '.', Q4_K ' square.'. Largest first-margin difference 0.73 (chunk 8); every Q4_K margin is closer to zero than Q6_K's, with no sign flips. Q6_K is only the reference here: agreement says nothing about either against BF16 or upstream, and 10 chunks of one synthetic chat is a small sample. Speed: 22.56 tok/s (Q4_K) against 16.23 tok/s (Q6_K) in the summary lines, but the per-chunk times lie within about 3%, so the chunk-level run shows no clear speed difference. Q4_K needs less VRAM (48 layers on the 4090 against 45).
+
+**Not verified:** the decisions against BF16 or upstream; Q8_0 and Q5_K on the real model; a real conversation (speech, video, a live user); the Intent with the Realization in one process; Vulkan.
+
+## JOB Q: the int8 repack of the Realization DiT on the 4090 (2026-12-04)
+
+`DuoRepack quantize` ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) on released weights, then runs on the GPU box's RTX 4090 (Linux). Repacks: PR #1626, main `0c0e1bb21`. The CUDA runs' commits are not recorded beyond that PR. Run folders are random draws, so **the pictures are not quality evidence; this is not parity.**
+
+**Result first: the int8 repack works end to end on CUDA and saves host RAM (3.3 to 3.7 GB of max RSS against 54 to 57 GB for the BF16 merge-at-load), but it fails the drift bound that was fixed before the run (Q6 below), so it is NOT accepted for the causal release. The bound was not moved.** The fc2 full-precision fallback (Q7), the 12-block run (Q8), an all-unrotated variant (Q9) and a no-quantization control (Q10) ran afterwards and are recorded after Q6 below: the 'block N at most twice block 0' criterion passed for Q7 at 6 blocks, failed for Q7 at 12 blocks, and **fails a BF16 run with TF32 turned off**, so it is not a valid acceptance test. The int8 repack stays an opt-in lower-memory mode and is not the default.
+
+**Repacks (CPU only).**
+
+| Release | Wall | Max RSS | Output | Notes |
+|---|---|---|---|---|
+| 1.2 causal | 375 s | 3.82 GB | 21,004,279,943 B (21.0 GB) | 200 block linears `int8_tensorwise`, ConvRot group 256, full precision none; `lora_sha256` equals the source merge's (`05332963…88a7`) |
+| distilled | 374 s | 3.82 GB | 21,004,279,942 B | `lora_sha256` `27b0188a…5bd4` |
+
+**Q1b, tiny CUDA test on the 4090 (`DuoInt8GpuTests`):** 2 passed. Against the BF16 weights, packed int8 6.100e-3 and int8 dequantized beforehand 5.611e-3; packed against dequantized 5.146e-3, so the int8 GEMM ran. Six-chunk CUDA rollout 5.9e-3 to 6.5e-3 per chunk, growth 1.06.
+
+**Q4: released 1.2 causal, merge read through the repack, 2 steps per block, `MemoryMax 40G`.** The DiT streams (22.77 GB); the log read '200 int8 block linears, 0 widened to BF16 on the host for CUDA'.
+
+| Size, frames | Wall | Step | GPU peak | Max RSS |
+|---|---|---|---|---|
+| 320x384, 17 | 2:37 cold, 1:28 warm | 7,172 ms cold, 6,594 ms warm | 15,485 / 16,614 MiB | 3.32 GB |
+| 320x384, 34 (2 blocks) | 1:01 | 6.1-6.4 s, then 12.2-12.3 s for block 2's first pass | 16,605 MiB | 3.5 GB |
+| 448x640, 17 | 0:40 | 6.1 s | 19,368 MiB | 3.39 GB |
+| 448x640, 34 (2 blocks) | 1:03 | 6.2 s, 12.5-12.7 s, 6.4-6.5 s | 23,008-23,040 MiB (no OOM on the 24 GB card) | 3.68 GB |
+
+BF16 merge-at-load on the same release, from JOB B1d (engine main `cd1651d31`, before #1620): 320x384 5,210 ms per step, 15,812 MiB, 54.43 GiB RSS; 448x640 5,507 ms, 20,510 MiB, 54.81 GiB. With #1620 (JOB B1e) the GPU peaks were 14,764 and 18,513 MiB. The reported summary: int8 steps about 15 to 35% slower, host RSS about 15 times lower, GPU peaks similar. The pairs above range from about 11% (448x640) to about 39% (Q5), so read the pairs, not the range.
+
+**Q5: distilled, 4 steps, 320x384, 17 frames.** Int8 (warm): wall 1:08, steps 6.4, 6.2 and 6.3 s, GPU peak 16,614 MiB, max RSS 3.35 GB. BF16 merge-at-load (same box and session; commit not recorded): wall 5:15, 4.6 s per step, 13,794 MiB, 56.6 GB RSS. Frames, int8 against BF16: mean absolute difference 21.34 levels of 255, max 237; audio mean absolute difference 2.49e-4. **No bound was set for this pair.** The distilled sampler re-noises every step, which may amplify weight differences; this is a risk for the distilled int8 repack, not a finding.
+
+**Q6: drift test, 1.2 causal, 6 blocks (102 frames), 2 steps, 320x384, same run folder.** Bound fixed before the run: block 0 mean absolute difference at most 8 levels, and block 5 at most twice block 0. **FAIL on the drift criterion.** Int8 against BF16 merge-at-load:
+
+| Block | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| Mean absolute difference (levels) | 2.938 | 4.688 | 5.651 | 6.138 | 6.479 | 6.897 |
+| Max | 68 | 65 | 80 | 91 | 115 | 103 |
+
+Block 0 passes (2.938 at most 8). Block 5 is 2.35 times block 0, above the 2 times limit (5.876). Audio mean absolute difference 2.143e-6, max 6.1e-5 over 272,000 samples. BF16 merge-at-load: wall 6:30, max RSS 57.4 GB, step 9.1-11.4 s on a block's first pass and 4.5-4.6 s on the second. Int8: wall 4:01, max RSS 3.55 GB, first pass 12.6-14.6 s, second 6.2-6.3 s, 4090 peak 16,681 MiB.
+
+**Q7 to Q10 (2026-12-04, the GPU box (Linux): RTX 4090 and RTX 3060, i7-6900K, RAID0 of two spinning disks).** Same setting for all four: released 1.2 causal release, engine main `0c0e1bb21`, random run-folder inputs, 320x384, 2 steps, seed 1, 17 frames per block, frames compared in 0 to 255 levels (mean absolute difference over a block's frames, maximum in brackets) against the engine's BF16 merge-at-load output of the same inputs. The comparator is not upstream, and the pictures are not quality evidence. Whether Q7 onward used Q6's run folder is not recorded here.
+
+| Block | Q6: all four linears ConvRot int8 (6 blocks) | Q7: fc2 unrotated per-row int8 (6 blocks) | Q8: the Q7 repack (12 blocks) | Q9: all four unrotated (6 blocks) | Q10 control: BF16, TF32 off, no quantization (12 blocks) | Q8 over Q10 |
+|---|---|---|---|---|---|---|
+| 0 | 2.938 | 3.223 (88) | 3.223 (88) | 3.365 (73) | 0.737 (30) | 4.37 |
+| 1 | 4.688 | 4.419 (74) | 4.419 (not given) | 5.144 (65) | 1.744 (39) | 2.53 |
+| 2 | 5.651 | 4.986 (74) | 4.986 (not given) | 5.175 (72) | 2.345 (48) | 2.13 |
+| 3 | 6.138 | 5.702 (91) | 5.702 (not given) | 5.905 (69) | 2.473 (46) | 2.31 |
+| 4 | 6.479 | 5.715 (83) | 5.715 (not given) | 7.308 (90) | 2.603 (59) | 2.20 |
+| 5 | 6.897 | 6.224 (98) | 6.249 (104) | 8.177 (98) | 2.772 (69) | 2.25 |
+| 6 | | | 6.437 (not given) | | 2.912 (73) | 2.21 |
+| 7 | | | 6.760 (not given) | | 3.052 (72) | 2.21 |
+| 8 | | | 7.025 (not given) | | 3.096 (80) | 2.27 |
+| 9 | | | 7.181 (not given) | | 3.233 (76) | 2.22 |
+| 10 | | | 7.711 (not given) | | 3.807 (139) | 2.03 |
+| 11 | | | 8.458 (119) | | 3.906 (100) | 2.17 |
+| Last block over block 0 | 2.35 (block 5) | 1.93 (block 5) | 2.62 (block 11) | block 5 is 8.177 against a gate of 5.95 | 5.30 (block 11) | |
+
+The Q6 column repeats the table above for comparison. The last column divides the Q8 mean by the Q10 mean of the same block, as reported.
+
+**Q7: fc2 stored unrotated, 6 blocks (102 frames).** fc2 is per-row int8 **without** ConvRot rotation, dequantized on the device and run through a dense GEMM, so its activations are not quantized. **This is not BF16**, whatever the CLI flag's name (`--full-precision`) suggests. The bound was fixed before any run: block 0 mean at most 8 and block 5 at most twice block 0 (6.45). **PASS**: block 0 3.223, block 5 6.224, ratio 1.93, a margin of 0.22 levels. Audio mean absolute difference 2.063e-6. Repack 20 GB, 0 linears widened on the host, 4 min 21 s wall, GPU peak 16,711 MiB. **Q7b**, the same run repeated: frames and audio byte-identical to Q7 (run-to-run spread 0 for these inputs). Q6 for comparison: block 0 2.938, block 5 6.897 (2.35 times), FAIL. The one change from Q6 to Q7 is that fc2 moves to unrotated storage.
+
+**Q8: the Q7 repack at 12 blocks (204 frames).** The bound was fixed before the run (recorded 19:33:59 in `duo-quant/q8-bound.txt` on the box): block 11 at most twice block 0 (6.446). **FAIL**: block 11 is 8.458, a ratio of 2.62. Audio mean absolute difference 1.724e-6. Int8 5:52 wall against 8:09 for the BF16 merge-at-load, max RSS 3.8 GB against 56.6 GB, GPU peak 16,865 against 15,914 MiB. Blocks 0 to 4 equal Q7's to three decimals, but block 5 reads 6.249 (max 104) here against 6.224 (max 98) in Q7. **That difference is unexplained**: Q7b reproduced Q7 byte for byte, so it is not noise between identical runs; the run folder's identity across Q7 and Q8 is not recorded, the 12-block BF16 comparator is a separate run, and the cause was not investigated. Both values are kept as measured.
+
+**Q9: all four linears unrotated per-row int8, weight-only on the device (activations untouched), 6 blocks.** The gate was fixed before the run: block 5 at most 5.95 to proceed to 204 frames. Block 5 is 8.177, **worse than Q6 and Q7**, so the gate was not met and the 204-frame run was not started. Mean of 11 timed steps, BF16 7,476 ms, Q6 int8 path 9,803, Q7 9,585, Q9 (dense after unpack) 9,928, so Q9 is about 1.3% slower than the Q6 path and 3.6% slower than Q7 (page-cache dependent, indicative; the conditions of these timed steps are not recorded, and they are not comparable with JOB B1d's 5,210 ms). No Q9 audio figure is recorded.
+
+**Q8_0 investigation (CPU only, no PR; the commit and the exact H3 file are not recorded).** The question was whether a Q8_0 form of the DiT would beat ConvRot int8 by a margin worth building. Weight error alone, no activations, on the H3 image DiT block linears (trained weights with block shapes close to Duo's: **a proxy, not the Duo weights**), blocks 0, 16, 33 and 49, relative L2 per weight:
+
+| Weight form | Relative L2 |
+|---|---|
+| ConvRot int8 (the repack's form) | 9.40e-3 to 1.24e-2 |
+| Per-row int8, unrotated | 1.02e-2 to 2.68e-2 |
+| Q8_0 | 5.35e-3 to 6.88e-3 |
+| Q6_K | 2.22e-2 to 2.65e-2 |
+
+Q8_0's error is 1.5 to 2.3 times below ConvRot int8's, under the 3 times gate fixed before the investigation, so nothing was built. Q6_K and Q5_K are worse than ConvRot int8 (Q5_K's figures are not recorded here). The engine has dequant kernels for Q8_0 and Q6_K and runs large-M GEMMs as dequant to F16 or BF16 plus cuBLAS (weight-only); `DuoAssets.ReadMerged` accepts only `int8_tensorwise`, so a Q8_0 DiT would also need a reader. Not measured: the product error with real activations, and any Duo weight.
+
+**Q10 control: BF16 merge-at-load, 12 blocks, TF32 off, no quantization.** Run with `--set numerics.noTf32=true --set numerics.sdpaNoTf32=true` (the perf flags line read `Tf32Gemm=False Tf32Sdpa=False`) against the default BF16 output of the same inputs. Audio mean absolute difference 1.389e-6. All 204 frames and the audio differ from the default run. Block 11 over block 0 is 5.30.
+
+**What these runs show.**
+
+- The pre-set verdicts stand as measured and none was moved: Q6 FAIL (2.35 against 2), Q7 PASS at 6 blocks (1.93), Q8 FAIL at 12 blocks (2.62), Q9 gate not met.
+- **The 'block N at most twice block 0' criterion is not a valid acceptance test.** Q10 changes no weight and quantizes nothing, and it fails the criterion by a wide margin (5.30 against 2). A criterion that a benign perturbation fails cannot tell quantizers apart, so neither the Q7 pass at 6 blocks nor the Q8 fail at 12 is evidence of acceptance or rejection. The ratio measures how a difference grows over blocks of this model on these inputs.
+- **A post-hoc reading, not a test.** Per block, Q8 over Q10 is 2.0 to 2.5 for blocks 1 to 11 and 4.37 for block 0, with no upward trend: the int8 difference looks like a roughly constant multiple (about 2.2 times) of the TF32-off difference. It comes from one control, one seed and one input folder, and was read after the runs. A better criterion (int8-against-BF16 drift relative to a benign perturbation's drift, per block) has to be fixed before any new run; no such bound is set here, and this reading does not accept the repack.
+- The differences are in levels of 255 on random inputs, so none of this says how the pictures look.
+
+**Product status: unchanged.** The int8 repack is an opt-in lower-memory mode (3.5 GB of host RAM instead of 57 GB; steps 15 to 35 percent slower), **not the default**. The causal release's default stays the BF16 merged route (warm page cache) or merge-at-load. No quality claim: random inputs, no conditioned run, no upstream parity.
+
+**Not verified:** any quality; parity with upstream (the comparator is the engine's own BF16 merge-at-load, so these figures say how far int8 moves from the BF16 run, not how far either is from upstream); a conditioned run; the distilled release with the Q7 repack (the 21.34-level pair in Q5 is the all-ConvRot repack); Q9 beyond 6 blocks; Q10 or any run on a second seed or input folder, and any repeat other than Q7b; a Q8_0 DiT (not built); the unexplained block 5 difference between Q7 and Q8; the 3060 and Vulkan for these runs.
+
+## Quant cache converter read order (PR #1634, 2026-12-04)
+
+The Q6_K conversion of the released Intent on the GPU box first ran at 7.2 GB/h with the old converter (2.36 GB of the cache in 20 minutes; test host at 10% of one core; `md0` reads mean 4.8 MB/s, while raw sequential `dd` on the same RAID0 gave 288 MB/s and two parallel streams 129 and 133 MB/s). The code reading names two causes: `ShardSetOptions.AdviseRandom` (default on) advises every mapped shard `MADV_RANDOM`, which turns off readahead, and the conversion ran in name order with 4 parallel conversions. PR #1634 reads each tensor sequentially through owned 16 MiB reads in file order. Cold sequential read of intent shard 2 (4,875,990,528 B): 16.74 s, 291 MB/s (page-cache residency 0 before, 4,650 of 4,650 MiB after). The new converter's conversions are in JOB I1 (reported 220 and 162 GB/h). The repack tool, which reads differently (sequentially), read its source at 256 to 276 MB/s in JOB Q. The mechanism and the fix are in [troubleshooting](../Checklists/TROUBLESHOOTING.md#llm--gguf-loading-gotchas) (the bullet "A load-time quant cache that converts from spinning disks at a few MB/s").
+
+**Not isolated:** the share of each cause (the two were fixed together). The audit of the `AdviseRandom` default across the other loaders, including MiniMax-M3 and LongCat INT8, is PR #1637's; the advice itself was isolated once for the LongCat INT8 widening on this box ([troubleshooting](../Checklists/TROUBLESHOOTING.md#llm--gguf-loading-gotchas), the bullet "CPU code that walks a whole mapped safetensors tensor").
 
 ## Licence
 
@@ -209,6 +744,8 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 - The qkv order of the Comfy-Org H3 builds the engine runs (the `minimax-h3` catalog entry) is inferred from those runs working, not read from a file.
 - A real-weight LoRA merge against upstream's merged tensors (plan level L2) needs the 2.78 GB LoRA and backbone shards; not run.
 - Host memory: the AdaLN tables and the merged-on-disk route are built (2026-12-04) and checked on the tiny CPU model. On released weights both routes ran for the 1.0 causal release (JOB B1, 2026-12-04: about 54 GiB of host RSS against 2.93 GiB, merged output byte-identical to the load-time merge's, denoise 4.6 s against 11 to 27 s per call); for the distilled and 1.2 releases both routes ran as well (rerun above and JOB B1b below it). The merged route's denoise time depends on whether the 38 GB of merged shards are resident in the host page cache (JOB B1c, 2026-12-04: warm 11 to 15 s per step, cold about 140 s, about 42 GB re-read per step at about 290 MB/s; the host cache holds one release's weights at a time). Not isolated: whether the 40 GiB cap itself contributes. 9C, cold under 40G, re-read every step with the cgroup at 21.9 GiB, and the warm 54G run cannot separate cap from cache; a clean test needs the same cold state under 40G and 54G, not run.
-- Merge-at-load at larger sizes (JOB B1d, 2026-12-04): 320x384 and 448x640 completed on the 4090; 640x832 failed during the decode with `OutOfVramException` (a 71 MB allocation refused with 50 MB free), so sizes above 448x640 do not yet fit on the 4090. A fix is in progress; 640x1024 was not run.
-- Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`), but a streamed run still promotes them while it runs, until about 1.5 GB of device memory is free (read from the code, not run). Real-weight runs pass `vram.noAutopromote=true`.
+- Merge-at-load at larger sizes: after PR #1620 (JOB B1e, 2026-12-04), 640x832, 640x1024 and 640x1280 complete in one block on the 4090. Still open: two blocks at those sizes, and keeping the codecs resident across the denoise when they fit with 1.5 GB to spare (each placement of the video decoder costs 30 to 34 s on that box, once per decoding call).
+- Auto-promotion during a run: weights a run did not preload are freed after it (`471f605f5`); since the 640x832 fix a Duo run turns auto-promotion off for its own flow, so `vram.noAutopromote=true` is no longer needed (read from the code, not yet run on released weights).
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
+- The int8 repack ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) ran on the Duo weights on the 4090 ([JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04)): it works end to end and holds host RSS near 3.5 GB, but fails the pre-set drift bound over 6 blocks (block 5 at 2.35 times block 0, limit 2) and is not accepted for the causal release by that bound. Q7 to Q10 (same section) then ran: fc2 unrotated passed it at 6 blocks and failed it at 12, and a BF16 run with TF32 off, with no quantization, fails it too (block 11 at 5.30 times block 0), so the criterion is not a valid acceptance test. The repack stays an opt-in lower-memory mode, not the default. Open: a new acceptance criterion, fixed before any run (for example int8-against-BF16 drift relative to a benign perturbation's drift, per block); the distilled pair's 21.34-level mean difference (no bound set); and any upstream comparison.
+- The Intent ran on released weights at Q6_K and Q4_K on the 4090 + 3060 ([JOB I1](#job-i1-the-intent-on-released-weights-2026-12-04)) and Qwen3-ASR with the forced aligner ran on one clip ([JOB A1](#job-a1-qwen3-asr-and-the-forced-aligner-on-the-released-weights-2026-12-04)); neither has an upstream or BF16 comparison, and no released-weight conversation (Intent, recogniser and Realization together) has run.

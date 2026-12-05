@@ -132,6 +132,34 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         return FramePlan(latentFrames + padTokens, numChunks, padTokens);
     }
 
+    /// <summary>Device bytes a <see cref="Decode"/> of a <c>[1, 24, latentFrames, latentHeight, latentWidth]</c> latent holds at its peak beside
+    /// the decoder's weights, read from the tile-major code path, not measured: the output clip, one temporal chunk's canvas with its sliced part
+    /// and carried overlap (at most a second canvas), and the largest tile's block step, its attention scores counted as if materialized.</summary>
+    public long EstimateDecodeBytes(int latentFrames, int latentHeight, int latentWidth)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(latentFrames);
+        int ratio = _config.VaeRatio;
+        long plane = (long)latentHeight * ratio * latentWidth * ratio;
+        int tokens = latentFrames <= 1 ? 1 : Math.Min(latentFrames + PlanChunks(latentFrames).PadTokens, _config.TokensChunkSize + _config.TokenOverlap);
+        long output = (long)_config.OutChannels * OutputFrames(latentFrames) * plane * sizeof(float);
+        long canvas = (long)_config.OutChannels * tokens * _config.TemporalPatch * plane * sizeof(float);
+        int tileH = TileLatents(latentHeight), tileW = TileLatents(latentWidth);
+        long seq = (long)tokens * tileH * tileW + _config.NumSuffixTokens;
+        // The attention step holds 16 rows of the width (state, norm, qkv, q k v and their norms, head-major copies, output) and the scores;
+        // the feed-forward step holds three of the width and three of the inner width (gate and up, then the activation).
+        long attention = (seq * _config.Dim * 16 + (long)_config.Heads * seq * seq) * sizeof(float);
+        long feedForward = seq * (3L * _config.Dim + 3L * _config.FfnInner) * sizeof(float);
+        long tilePixels = (long)_config.OutChannels * tokens * _config.TemporalPatch * tileH * ratio * tileW * ratio * sizeof(float);
+        return output + (2 * canvas) + Math.Max(attention, feedForward) + (2 * tilePixels);
+    }
+
+    /// <summary>Latent cells along one axis of the largest tile the decode cuts.</summary>
+    private int TileLatents(int latents)
+    {
+        int pixels = latents * _config.VaeRatio;
+        return _config.DecoderTiling && _config.TileSize < pixels ? _config.TileSize / _config.VaeRatio : latents;
+    }
+
     // ── Latent normalization ────────────────────────────────────────────
 
     /// <summary>Undoes the encoder's per-channel latent normalization. Transposing to <c>[n, C]</c> puts the channel
