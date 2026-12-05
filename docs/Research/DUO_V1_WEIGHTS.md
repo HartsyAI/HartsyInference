@@ -246,6 +246,9 @@ two choices mean the decisions are not parity with upstream.
   - It writes `frame_NNNN.png`, `chunks.tsv` (per chunk: decision, texts, recognition, Intent, denoise, decode, wall and end-to-end times, and
     the real-time factor), `audio.wav` and `video.mp4`.
   - Nothing is downloaded: `--model-path` and a local `--speech-model` are required.
+  - Devices: `-b/--backend` and `--gpu <ordinal>` pick the engine's device, which runs the Realization and is the Intent's first stage.
+    `--intent-devices` lists the further stages, separated by `,` or `+` (`--gpu 1 --intent-devices cuda:0`). The engine's own device is not
+    listed again; a repeat or an unknown selector is refused before anything loads.
   - Exit codes: 0 written; 1 refused or failed, including when only the mux failed; 130 cancelled, with the chunks before it written.
 - **HTTP.** All routes are under `/v1/native/duo/sessions`.
   - `POST` opens a session through the long-running queue.

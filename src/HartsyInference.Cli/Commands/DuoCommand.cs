@@ -19,7 +19,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class DuoCommand : Command<DuoCommand.Settings>
 {
     /// <summary>Options for <c>hartsy duo</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : GpuCliSettings
     {
         /// <summary>The folder holding <c>script.json</c>.</summary>
         [CommandArgument(0, "<script>")]
@@ -37,7 +37,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         public string? ModelPath { get; init; }
 
         [CommandOption("-b|--backend")]
-        [Description("Backend: auto, cpu, cuda, or vulkan.")]
+        [Description("Backend: auto, cpu, cuda, or vulkan; 'cuda:1' also pins an ordinal. Runs the Realization, and is the Intent's first stage (--gpu picks the ordinal).")]
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--portrait")]
@@ -77,7 +77,8 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         public string? IntentQuantCache { get; init; }
 
         [CommandOption("--intent-devices")]
-        [Description("Devices the Intent's layers are split onto after the engine's own, comma-separated (e.g. cuda:1).")]
+        [Description("Devices the Intent's layers are split onto after the engine's own (-b/--gpu, its first stage), separated by ',' or '+' "
+            + "(e.g. cuda:1 or cuda:1+cuda:2). Do not list the engine's own device again.")]
         public string? IntentDevices { get; init; }
 
         [CommandOption("--intent-split")]
@@ -161,7 +162,8 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
 
         using CancellationTokenSource cancel = new();
         using IDisposable cancelBinding = CommandRunner.BindCancelKey(cancel);
-        using InferenceEngine engine = new(settings.Backend);
+        // The same construction CommandRunner gives the other commands: --gpu composes onto the backend, no --gpu keeps the backend as typed.
+        using InferenceEngine engine = settings.Gpu is { } gpu ? new(settings.Backend, gpu) : new(settings.Backend);
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Video);
         Stopwatch watch = Stopwatch.StartNew();
         using DuoConversationSession session = engine.DuoConversations.OpenAsync(new DuoConversationRequest
@@ -243,6 +245,10 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         {
             return "--intent-quant needs --intent-quant-cache, the file its converted weights are cached in.";
         }
+        if (DeviceRefusal(settings) is { } device)
+        {
+            return device;
+        }
         if (settings.IntentSplit is { } split && Split(split) is null)
         {
             return $"--intent-split: '{split}' is not a comma-separated list of layer counts.";
@@ -256,8 +262,72 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             : $"ffmpeg ('{settings.Ffmpeg}') does not run; the conversation is muxed with it. Install it or pass --ffmpeg.";
     }
 
-    private static IReadOnlyList<string> Devices(string? list) =>
-        list is null ? [] : [.. list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
+    /// <summary>Why the backend, <c>--gpu</c> or <c>--intent-devices</c> cannot be used, or null. Syntax only, so it is checked before anything loads
+    /// without touching the driver; the engine still range-checks an ordinal against the machine when it builds the backend. A bad selector gets
+    /// the message <see cref="BackendFactory.Validate"/> gives every other command.</summary>
+    internal static string? DeviceRefusal(Settings settings)
+    {
+        if (settings.Gpu < 0)
+        {
+            return "--gpu must be a non-negative CUDA ordinal.";
+        }
+        if (settings.Gpu is not null && BackendFactory.HasExplicitOrdinal(settings.Backend))
+        {
+            return $"-b '{settings.Backend}' already names a device; name it once, as -b cuda:1 or --gpu 1.";
+        }
+        string selector;
+        try
+        {
+            selector = settings.Gpu is { } gpu ? BackendFactory.WithOrdinal(settings.Backend, gpu) : settings.Backend;
+        }
+        catch (ArgumentException ex)
+        {
+            return $"-b/--gpu: {ex.Message}";
+        }
+        if (SelectorRefusal(selector) is { } bad)
+        {
+            return $"-b/--gpu: {bad}";
+        }
+        string[] extra = [.. Devices(settings.IntentDevices)];
+        foreach (string device in extra)
+        {
+            if (SelectorRefusal(device) is { } why)
+            {
+                return $"--intent-devices: {why}";
+            }
+        }
+        // 'auto' resolves against the driver, so only explicit devices are compared; the engine's own device is already the Intent's first stage,
+        // and a repeat would place two stages on one card.
+        string[] keys = [.. new[] { selector }.Concat(extra).Where(d => BackendFactory.Kind(d) != "auto").Select(BackendFactory.CanonicalDeviceKey)];
+        if (BackendFactory.Kind(selector) != "auto" && keys.Skip(1).Contains(keys[0], StringComparer.Ordinal))
+        {
+            return $"--intent-devices: {keys[0]} is the engine's own device (-b/--gpu), which already runs the Intent's first stage; list only the extra devices.";
+        }
+        return keys.Distinct(StringComparer.Ordinal).Count() == keys.Length
+            ? null
+            : $"--intent-devices: '{settings.IntentDevices}' names a device twice.";
+    }
+
+    private static string? SelectorRefusal(string selector)
+    {
+        if (BackendFactory.IsValidSelector(selector))
+        {
+            return null;
+        }
+        try
+        {
+            BackendFactory.Validate(selector);   // an invalid selector throws its message before any driver query
+        }
+        catch (ArgumentException ex)
+        {
+            return ex.Message;
+        }
+        return $"Unknown backend '{selector}'.";
+    }
+
+    /// <summary>The Intent's extra devices from <c>--intent-devices</c>: split on ',' or '+' (the form the layer-split key uses, <c>cuda:0+cuda:1</c>).</summary>
+    internal static IReadOnlyList<string> Devices(string? list) =>
+        list is null ? [] : [.. list.Split([',', '+'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
     private static IReadOnlyList<int>? Split(string? list)
     {
