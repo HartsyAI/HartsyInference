@@ -31,9 +31,11 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
         Hy4FlashConfig config = Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
+        // Only the embedding and Engram tables are mapped, and they are read by row; everything else is pread.
+        ShardSetOptions options = new() { AdviseRandom = true };
         ShardedSafeTensorSet set = File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
-            ? ShardedSafeTensorSet.OpenIndex(directory)
-            : ShardedSafeTensorSet.OpenFiles([.. Directory.GetFiles(directory, "*.safetensors").Order(StringComparer.Ordinal)]);
+            ? ShardedSafeTensorSet.OpenIndex(directory, options)
+            : ShardedSafeTensorSet.OpenFiles([.. Directory.GetFiles(directory, "*.safetensors").Order(StringComparer.Ordinal)], options);
         return new Hy4FlashCheckpoint(config, set);
     }
 

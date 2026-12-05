@@ -3,6 +3,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.ModelAssets.Checkpoints;
 
@@ -115,13 +116,21 @@ public static class QuantizedWeightPolicy
     /// dequantizer, which would report a missing codec for a format that has one.</remarks>
     private static Tensor Widen(Tensor weight, string key, DType wideDType)
     {
-        if (weight.QuantInfo is not QuantWeightInfo info)
+        // A weight borrowed from a mapped safetensors file is read once into owned memory in large sequential reads, so the decode below
+        // does not fault the mapping page by page (LongCat's INT8 release widened on a CPU or Vulkan shard).
+        using Tensor? staged = ShardedSafeTensorSet.ReadOwnedCopy(weight);
+        return Widen(staged ?? weight, weight.QuantInfo, weight.ForceF32Gemm, key, wideDType);
+    }
+
+    private static Tensor Widen(Tensor weight, QuantWeightInfo? quantInfo, bool forceF32Gemm, string key, DType wideDType)
+    {
+        if (quantInfo is not QuantWeightInfo info)
             return GgufDequantizer.Dequantize(weight, wideDType);
         if (weight.DType == DType.I8 && info.RowScale is not null)
         {
             // A reference-rounded weight (LongCat's INT8 release) widens as its reference layer runs: a float32-input layer (ForceF32Gemm) keeps the exact
             // float32 product, a BF16-input one the BF16 nearest-even product. The CUDA unpack computes the same two values.
-            if (info.ReferenceRounding && weight.ForceF32Gemm)
+            if (info.ReferenceRounding && forceF32Gemm)
                 return Int8ConvRotCodec.DequantToF32Exact(weight, info.RowScale);
             using Tensor bf16 = Int8ConvRotCodec.DequantToBf16(weight, info.RowScale, info.ConvRotGroupSize, info.ReferenceRounding);
             return wideDType == DType.BF16 ? bf16.To(bf16.Device) : bf16.CastTo(wideDType);

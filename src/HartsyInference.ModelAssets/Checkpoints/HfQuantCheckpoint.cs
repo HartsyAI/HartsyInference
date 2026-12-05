@@ -55,12 +55,19 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     }));
 
     /// <summary>Opens <paramref name="directory"/>'s <c>model.safetensors.index.json</c> shards, or its single <c>model.safetensors</c>.</summary>
-    public static HfQuantCheckpoint Open(string directory, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
+    public static HfQuantCheckpoint Open(string directory, int gptqGroupSize = 128, int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock) =>
+        Open(directory, new ShardSetOptions(), gptqGroupSize, fp8BlockSize);
+
+    /// <summary>As <see cref="Open(string, int, int)"/>, opening the shards with <paramref name="setOptions"/> (a sparse-expert reader sets
+    /// <see cref="ShardSetOptions.AdviseRandom"/>).</summary>
+    public static HfQuantCheckpoint Open(string directory, ShardSetOptions setOptions, int gptqGroupSize = 128,
+        int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
+        ArgumentNullException.ThrowIfNull(setOptions);
         ShardedSafeTensorSet set = File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
-            ? ShardedSafeTensorSet.OpenIndex(directory)
-            : ShardedSafeTensorSet.OpenFiles([Path.Combine(directory, "model.safetensors")]);
+            ? ShardedSafeTensorSet.OpenIndex(directory, setOptions)
+            : ShardedSafeTensorSet.OpenFiles([Path.Combine(directory, "model.safetensors")], setOptions);
         try
         {
             return new HfQuantCheckpoint(set, gptqGroupSize, fp8BlockSize);

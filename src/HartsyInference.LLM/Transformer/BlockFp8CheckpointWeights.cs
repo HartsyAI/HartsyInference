@@ -1,6 +1,7 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.BlockScale;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.LLM.Transformer;
 
@@ -26,7 +27,9 @@ public sealed class BlockFp8CheckpointWeights : IModelWeightSource, IDisposable
     public static BlockFp8CheckpointWeights Open(string directory, string model, int block = Fp8BlockF32Codec.DefaultBlock)
     {
         ArgumentException.ThrowIfNullOrEmpty(model);
-        return new BlockFp8CheckpointWeights(HfQuantCheckpoint.Open(directory, fp8BlockSize: block), model);
+        // ERNIE-5.5, Sage S2.1 Flash and Maxwell keep FP8 experts as views of the mapping and read them per routed token.
+        return new BlockFp8CheckpointWeights(HfQuantCheckpoint.Open(directory, new ShardSetOptions { AdviseRandom = true }, fp8BlockSize: block),
+            model);
     }
 
     /// <inheritdoc />
@@ -59,7 +62,7 @@ public sealed class BlockFp8CheckpointWeights : IModelWeightSource, IDisposable
         return weight;
     }
 
-    private HfQuantCheckpoint Checkpoint => _checkpoint ?? throw new ObjectDisposedException(nameof(BlockFp8CheckpointWeights));
+    internal HfQuantCheckpoint Checkpoint =>_checkpoint ?? throw new ObjectDisposedException(nameof(BlockFp8CheckpointWeights));
 
     /// <inheritdoc />
     public void Dispose()

@@ -84,6 +84,8 @@ public sealed class DeepSeekV41Checkpoint : IDisposable
         {
             PreadOnlyShards = EngramShardNames(info.IndexPath, mapper),
             RequireTotalSizeMatch = flavor == QuantFlavor.Official,
+            // 475 GiB of routed experts, mapped and touched a few rows at a time: readahead would drag neighbours into the page cache.
+            AdviseRandom = true,
         };
         ShardedSafeTensorSet shards = ShardedSafeTensorSet.OpenIndex(info.Root, options);
         try

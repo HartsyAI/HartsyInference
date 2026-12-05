@@ -44,6 +44,9 @@ public sealed class SafeTensorShard
         }
     }
 
+    /// <summary>Whether the mapping was requested with <c>MADV_RANDOM</c> when it was made (requested on every platform, applied on Linux).</summary>
+    internal bool AdvisedRandom { get; private set; }
+
     internal MmapHandle Map(bool adviseRandom)
     {
         lock (_gate)
@@ -61,6 +64,7 @@ public sealed class SafeTensorShard
             }
             if (adviseRandom)
                 handle.Advise(0, handle.ByteLength, MmapAdvice.Random);
+            AdvisedRandom = adviseRandom;
             _map = handle;
             return handle;
         }
