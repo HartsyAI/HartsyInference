@@ -86,14 +86,13 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
     /// <inheritdoc/>
     public bool RefusesUnhonouredPlacements => true;
 
-    /// <summary>The note on how the released DiT is held on a backend without streaming: FP32 off CUDA, since the F16 cast is CUDA only.</summary>
-    internal const string DitHoldDetail = " (held at its FP32 load dtype; the F16 cast is CUDA only)";
-
     /// <inheritdoc/>
+    /// <remarks>Judged on the card's size only: a model still cached when the request is planned may be evicted before the load, which then checks the
+    /// free memory too (<see cref="Construct"/>).</remarks>
     string? IVideoDeviceCheck.DeviceRefusal(IBackend backend, string checkpointPath)
     {
         if (!File.Exists(checkpointPath)) return null;
-        return VideoWeightFit.Refusal(backend, "MovieRoll", () => (new FileInfo(checkpointPath).Length, DitHoldDetail));
+        return MovieRollDitFit.Refusal(backend, () => CheckpointHeader.Read(checkpointPath).Descriptors.Values, checkFree: false);
     }
 
     /// <summary>Why the checkpoint's tensors cannot run: a quantized (FP8 or INT8) DiT has no load path here, so only FP32 and BF16 (and the F16 cast
@@ -209,8 +208,9 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
             CheckpointSource ditSource = CheckpointSource.Open(context.CheckpointPath);
             loaders.Add(ditSource);
             HunyuanVideo15Config config = HunyuanVideo15Config.Full;
-            // Refused before anything is converted or copied: a backend without streaming cannot hold this DiT, whatever it is cast to.
-            string? fit = VideoWeightFit.Refusal(context.Backend, "MovieRoll", () => (new FileInfo(context.CheckpointPath).Length, DitHoldDetail));
+            // Refused before anything is converted, copied or uploaded: a backend without streaming holds the whole DiT at its checkpoint dtype,
+            // sized from the header's inventory against the device's free memory and its size.
+            string? fit = MovieRollDitFit.Refusal(context.Backend, () => ditSource.Header.Descriptors.Values, checkFree: true);
             if (fit is not null) throw new NotSupportedException(fit);
             RecipeBackendFlags.DisableCacheWeightCasts(context, "MovieRollRecipe");
             dit = LoadDit(context.Backend, ditSource, config, loaders, out streamLoader, halfCast: !EngineKnobs.MovieRollF32Weights.Value);
