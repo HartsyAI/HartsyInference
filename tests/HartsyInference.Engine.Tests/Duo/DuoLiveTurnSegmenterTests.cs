@@ -67,6 +67,32 @@ public sealed class DuoLiveTurnSegmenterTests
         Assert.All(turns.Select((t, i) => t.StartSample - (i * (long)period)), offset => Assert.InRange(offset, -0.2 * Rate, 1.0 * Rate));
     }
 
+    /// <summary>Speech longer than the longest turn a conversation takes (600 s) is cut so that, onset padding included, no turn is longer, and
+    /// each piece is a turn the conversation accepts; the rest opens the next turn. Both modes.</summary>
+    [Theory]
+    [InlineData(DuoLiveTurnMode.Vad)]
+    [InlineData(DuoLiveTurnMode.Client)]
+    public void ALongTurn_IsCutAtTheLimitIncludingThePadding(DuoLiveTurnMode mode)
+    {
+        long limit = (long)(DuoUserTurn.MaxSeconds * Rate);
+        DuoLiveTurnSegmenter segmenter = new(mode);
+        List<DuoLiveSpeech> turns = [.. segmenter.Push(Silence(0.5))];
+        float[] second = Tone(1.0);
+        for (int s = 0; s < 601; s++)
+        {
+            turns.AddRange(segmenter.Push(second));
+        }
+        if (segmenter.EndTurn() is { } rest)
+        {
+            turns.Add(rest);
+        }
+
+        Assert.Equal(2, turns.Count);
+        Assert.InRange(turns[0].Pcm.Length, limit - 1024, limit);
+        Assert.NotNull(DuoUserTurn.FromSpeech(0, turns[0].Pcm));
+        Assert.InRange(turns[1].Pcm.Length, 0.5 * Rate, 1.6 * Rate);
+    }
+
     [Fact]
     public void Client_TakesEverythingBetweenMarks()
     {

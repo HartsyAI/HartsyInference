@@ -309,6 +309,90 @@ public sealed class DuoLiveSpeechRouteTests : IAsyncLifetime
         Assert.Equal(0, _service.Device.ResidentBytes);
     }
 
+    /// <summary>Other clients filling the long-running queue do not end a running conversation: its calls wait for a slot (the queue refuses new
+    /// work meanwhile), and once the queue drains the chunks arrive with no error.</summary>
+    [Fact]
+    public async Task AFullQueue_DelaysButDoesNotEndTheConversation()
+    {
+        using ClientWebSocket socket = await DuoLiveClient.ConnectAsync(_address);
+        await DuoLiveClient.SendAsync(socket, new { session = Session(), turns = "vad", vadSilenceMs = 400 });
+        Assert.Equal("ready", (await DuoLiveClient.ReceiveJsonAsync(socket)).GetProperty("type").GetString());
+
+        InferenceQueue queue = _app!.Services.GetRequiredKeyedService<InferenceQueue>(QueueKeys.LongRunning);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<Task<int>> blockers = [];
+        for (int i = 0; i < 32; i++)
+        {
+            Task<int> blocker = queue.EnqueueAsync(async () =>
+            {
+                await release.Task;
+                return 0;
+            }, CancellationToken.None);
+            if (blocker.IsFaulted)
+            {
+                _ = blocker.Exception;
+                break;
+            }
+            blockers.Add(blocker);
+        }
+        await Assert.ThrowsAsync<QueueFullException>(() => queue.EnqueueAsync(() => Task.FromResult(0), CancellationToken.None));
+
+        await socket.SendAsync(Pcm16(Speech()), WebSocketMessageType.Binary, true, CancellationToken.None);
+        await Task.Delay(1_000);
+        release.SetResult();
+        await Task.WhenAll(blockers);
+        List<DuoLiveClient.Chunk> chunks = await DuoLiveClient.ReceiveChunksAsync(socket, 2);
+        Assert.Contains("hello", chunks[0].Header.GetProperty("userText").GetString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>A message past the limit mid-conversation is refused with the HTTP error shape, the final statistics still go out, and the socket
+    /// closes as a policy violation.</summary>
+    [Fact]
+    public async Task AnOversizedMessage_IsRefusedWithTheFinalStats()
+    {
+        using ClientWebSocket socket = await DuoLiveClient.ConnectAsync(_address);
+        await DuoLiveClient.SendAsync(socket, new { session = Session() });
+        Assert.Equal("ready", (await DuoLiveClient.ReceiveJsonAsync(socket)).GetProperty("type").GetString());
+        await socket.SendAsync(new byte[9 << 20], WebSocketMessageType.Text, true, CancellationToken.None);
+        List<string> types = [];
+        while (true)
+        {
+            (WebSocketMessageType type, byte[] data) = await DuoLiveClient.ReceiveAsync(socket);
+            if (type == WebSocketMessageType.Close)
+            {
+                break;
+            }
+            JsonElement message = DuoLiveClient.Json(data);
+            types.Add(message.GetProperty("type").GetString()!);
+            if (types[^1] == "error")
+            {
+                Assert.Equal(400, message.GetProperty("status").GetInt32());
+                Assert.Contains("too large", message.GetRawText(), StringComparison.Ordinal);
+            }
+        }
+        Assert.Equal(["error", "stats"], types);
+        Assert.Equal(WebSocketCloseStatus.PolicyViolation, socket.CloseStatus);
+    }
+
+    private static object Session() => new
+    {
+        model = "duo-v1-causal", modelPath = "release", portrait = Convert.ToBase64String(PngEncoder.Encode(new byte[48 * 80 * 3], 48, 80)),
+        description = "A tiny test assistant.",
+    };
+
+    private static float[] Speech() =>
+        [.. new float[3_200], .. Enumerable.Range(0, 16_000).Select(i => 0.35f * MathF.Sin(2 * MathF.PI * 220 * i / 16_000)), .. new float[16_000]];
+
+    private static byte[] Pcm16(float[] samples)
+    {
+        byte[] pcm = new byte[samples.Length * 2];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            BinaryPrimitives.WriteInt16LittleEndian(pcm.AsSpan(i * 2), (short)(samples[i] * 32767));
+        }
+        return pcm;
+    }
+
     /// <summary>The soak client the box jobs run (<c>tools/DuoLiveClient</c>) against this server: it streams a spoken turn, stops after three
     /// chunks, finds no A/V clock problem, and writes its record (table, statistics, frames, soundtrack, summary).</summary>
     [Fact]

@@ -15,6 +15,9 @@ public interface IDuoConversation
     /// <summary>Turns skipped for carrying no usable word.</summary>
     int SkippedTurns { get; }
 
+    /// <summary>Turns pushed and not yet begun.</summary>
+    int QueuedTurns { get; }
+
     /// <summary>True when the conversation has a recogniser, so spoken turns can be pushed.</summary>
     bool CanHearSpeech { get; }
 

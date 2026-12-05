@@ -72,6 +72,9 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
     /// <summary>Turns that carried no word the Intent could use (silence, or words the alignment could not place), skipped with a log line.</summary>
     public int SkippedTurns { get; private set; }
 
+    /// <summary>Turns pushed and not yet begun. Read it between calls, from the thread that makes them.</summary>
+    public int QueuedTurns => _turns.Count;
+
     /// <summary>True when the session was opened with a recogniser, so spoken turns can be pushed.</summary>
     public bool CanHearSpeech => _transcriber is not null;
 

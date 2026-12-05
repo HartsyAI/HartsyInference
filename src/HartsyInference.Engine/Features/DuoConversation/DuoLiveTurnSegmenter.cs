@@ -18,8 +18,9 @@ public enum DuoLiveTurnMode
 public sealed record DuoLiveSpeech(long StartSample, float[] Pcm);
 
 /// <summary>Cuts a live 16 kHz mono microphone stream into spoken turns (<see cref="DuoLiveTurnMode"/>). It keeps only the audio a turn can still
-/// claim: an open turn up to <see cref="DuoUserTurn.MaxSeconds"/>, at which length it is cut, and outside speech a few windows for the onset
-/// padding. Not thread-safe: one thread pushes.</summary>
+/// claim: an open turn, and outside speech a few windows for the onset padding. A turn is cut so that, padding included, it is never longer than
+/// <see cref="DuoUserTurn.MaxSeconds"/> (the longest turn a conversation takes); speech that goes on opens the next turn. Not thread-safe: one
+/// thread pushes.</summary>
 public sealed class DuoLiveTurnSegmenter
 {
     private const int Rate = IDuoUserSpeechTranscriber.SampleRate;
@@ -92,8 +93,11 @@ public sealed class DuoLiveTurnSegmenter
             {
                 closed.Add(Take(segment.StartSample, segment.EndSample));
             }
-            else if (_vad.InSpeech && _vad.ConsumedSamples - _vad.SpeechStartSample >= MaxTurnSamples && _vad.Flush(out SileroVadSegment cut))
+            else if (_vad.InSpeech && _vad.ConsumedSamples - _vad.SpeechStartSample > MaxTurnSamples - _window.Length
+                && _vad.Flush(out SileroVadSegment cut))
             {
+                // Cut before the next window could take the turn past the limit: the padded start sits inside an earlier window, so the
+                // turn so far is measured from it, not from a window edge.
                 closed.Add(Take(cut.StartSample, cut.EndSample));
             }
             if (!_vad.InSpeech)
@@ -119,7 +123,7 @@ public sealed class DuoLiveTurnSegmenter
     /// before <paramref name="end"/>.</summary>
     private DuoLiveSpeech Take(long start, long end)
     {
-        long from = Math.Max(start, _audioStart), to = Math.Min(end, _audioStart + _audio.Count);
+        long from = Math.Max(start, _audioStart), to = Math.Min(Math.Min(end, _audioStart + _audio.Count), from + MaxTurnSamples);
         float[] pcm = to > from ? _audio.GetRange((int)(from - _audioStart), (int)(to - from)).ToArray() : [];
         Trim(Math.Max(to, _audioStart));
         return new DuoLiveSpeech(from, pcm);

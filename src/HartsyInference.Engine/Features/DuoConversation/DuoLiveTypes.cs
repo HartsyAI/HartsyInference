@@ -22,6 +22,31 @@ public sealed record DuoLiveOptions
     /// <summary>Chunks the real-time flag is measured over. 2 to 256.</summary>
     public int RealTimeWindowChunks { get; init; } = 8;
 
+    /// <summary>Default of <see cref="MaxPendingTurns"/>.</summary>
+    public const int DefaultMaxPendingTurns = 4;
+
+    /// <summary>Default of <see cref="MaxPendingSeconds"/>.</summary>
+    public const double DefaultMaxPendingSeconds = 120;
+
+    /// <summary>Default of <see cref="MicMarginSeconds"/>.</summary>
+    public const double DefaultMicMarginSeconds = 3;
+
+    /// <summary>Default of <see cref="DroppedTurnLimit"/>.</summary>
+    public const int DefaultDroppedTurnLimit = 16;
+
+    /// <summary>Closed turns (spoken or typed) that may wait for the conversation; a turn past this is dropped with a notice. 1 to 64.</summary>
+    public int MaxPendingTurns { get; init; } = DefaultMaxPendingTurns;
+
+    /// <summary>Seconds of spoken audio that may wait for the conversation; a turn past this is dropped with a notice. 1 to 3,600.</summary>
+    public double MaxPendingSeconds { get; init; } = DefaultMaxPendingSeconds;
+
+    /// <summary>How far ahead of real time the microphone may run (counted from its first sample); audio past it is dropped with a notice.
+    /// 0.5 to 60.</summary>
+    public double MicMarginSeconds { get; init; } = DefaultMicMarginSeconds;
+
+    /// <summary>Dropped turns after which the session ends with <c>input_flood</c>. 1 to 1,000.</summary>
+    public int DroppedTurnLimit { get; init; } = DefaultDroppedTurnLimit;
+
     /// <summary>Length of a chunk on the output clock; tests shorten it. Every other caller keeps the 0.708 s of the model.</summary>
     internal double ChunkMilliseconds { get; init; } = DuoChunkTimings.ChunkMilliseconds;
 
@@ -43,6 +68,22 @@ public sealed record DuoLiveOptions
         if (RealTimeWindowChunks is < 2 or > 256)
         {
             throw new ArgumentOutOfRangeException(nameof(RealTimeWindowChunks), RealTimeWindowChunks, "realTimeWindowChunks is 2 to 256.");
+        }
+        if (MaxPendingTurns is < 1 or > 64)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxPendingTurns), MaxPendingTurns, "maxPendingTurns is 1 to 64.");
+        }
+        if (!(MaxPendingSeconds is >= 1 and <= 3600))
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxPendingSeconds), MaxPendingSeconds, "maxPendingSeconds is 1 to 3600.");
+        }
+        if (!(MicMarginSeconds is >= 0.5 and <= 60))
+        {
+            throw new ArgumentOutOfRangeException(nameof(MicMarginSeconds), MicMarginSeconds, "micMarginSeconds is 0.5 to 60.");
+        }
+        if (DroppedTurnLimit is < 1 or > 1000)
+        {
+            throw new ArgumentOutOfRangeException(nameof(DroppedTurnLimit), DroppedTurnLimit, "droppedTurnLimit is 1 to 1000.");
         }
     }
 }
@@ -94,8 +135,9 @@ public sealed record DuoLiveStageStats(long Count, double MeanMs, double P50Ms, 
 /// <summary>A histogram bucket: the samples up to <paramref name="UpToMs"/> (null: everything slower) and above the previous bound.</summary>
 public readonly record struct DuoLiveBucket(double? UpToMs, long Count);
 
-/// <summary>Whether this hardware holds real time for this conversation. Off until measured: <see cref="Capable"/> is true only when the last
-/// <see cref="WindowChunks"/> chunks each took at most a chunk's length end to end (p90 in the window, as bucketed) and none was late.</summary>
+/// <summary>Whether this hardware holds real time for this conversation. Off until measured: <see cref="Capable"/> is true only when the 90th
+/// percentile of the last <see cref="WindowChunks"/> chunks' raw end-to-end times (with the default window of 8, their largest) is at most a
+/// chunk's length and none of them was late.</summary>
 public sealed record DuoLiveRealTime(bool Capable, string Basis, int WindowChunks, int Measured, double? WindowP90EndToEndMs, int WindowLate);
 
 /// <summary>What a live Duo conversation has done so far.</summary>
@@ -118,8 +160,12 @@ public sealed record DuoLiveRealTime(bool Capable, string Basis, int WindowChunk
 /// <param name="MicSamples">Microphone samples received.</param>
 /// <param name="MicSamplesIgnored">Microphone samples dropped because the conversation has no recogniser.</param>
 /// <param name="CameraFramesIgnored">Camera frames received and not used (the Intent sees the open request's still).</param>
-/// <param name="EndReason">Why the conversation ended (<c>context_limit</c>, <c>client</c>), or null while it runs.</param>
+/// <param name="EndReason">Why the conversation ended (<c>context_limit</c>, <c>client</c>, <c>input_flood</c>), or null while it runs.</param>
+/// <param name="DroppedTurns">Turns dropped because <see cref="DuoLiveOptions.MaxPendingTurns"/> or <see cref="DuoLiveOptions.MaxPendingSeconds"/>
+/// were already waiting.</param>
+/// <param name="PendingTurns">Closed turns waiting for the conversation now.</param>
+/// <param name="MicSamplesDropped">Microphone samples dropped for arriving faster than real time plus <see cref="DuoLiveOptions.MicMarginSeconds"/>.</param>
 public sealed record DuoLiveStats(long Chunks, long Sent, long Turns, int SkippedTurns, long RejectedTurns, double MediaSeconds, double BusySeconds,
     double IdleSeconds, double ChunksPerSecond, double RealTimeChunksPerSecond, double RealTimeFactor, long Late, long Rebases, int LeadChunks,
     int MaxAheadChunks, int Queued, DuoLiveRealTime RealTime, IReadOnlyDictionary<string, DuoLiveStageStats> Stages, long MicSamples,
-    long MicSamplesIgnored, long CameraFramesIgnored, string? EndReason);
+    long MicSamplesIgnored, long CameraFramesIgnored, string? EndReason, long DroppedTurns, int PendingTurns, long MicSamplesDropped);

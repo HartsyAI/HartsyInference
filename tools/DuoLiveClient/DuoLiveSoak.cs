@@ -110,8 +110,10 @@ public static class DuoLiveSoak
                 Task<(WebSocketMessageType, byte[])> receiving = ReceiveAsync(socket, ct);
                 while (!receiving.IsCompleted)
                 {
-                    // Stop rules run while waiting: enough chunks, or a quiet conversation after the microphone ended.
-                    bool idle = !double.IsNaN(micDoneMs) && clock.Elapsed.TotalMilliseconds - Math.Max(lastChunkMs, micDoneMs) > options.IdleSeconds * 1000;
+                    // Stop rules run while waiting: enough chunks, or a quiet conversation after the microphone ended. The idle timer starts
+                    // only once a chunk has arrived, so a slow first chunk (a cold load) is bounded by the run's timeout, not by it.
+                    bool idle = !double.IsNaN(micDoneMs) && chunks.Count > 0
+                        && clock.Elapsed.TotalMilliseconds - Math.Max(lastChunkMs, micDoneMs) > options.IdleSeconds * 1000;
                     if (!endSent && (chunks.Count >= options.MaxChunks || idle))
                     {
                         log.WriteLine($"{clock.Elapsed.TotalMilliseconds:F0} ms: sending end ({(idle ? "idle" : "chunk limit")})");
@@ -123,6 +125,15 @@ public static class DuoLiveSoak
                 (type, data) = await receiving;
                 if (type == WebSocketMessageType.Close)
                 {
+                    // Answer the server's close so it does not wait for one.
+                    try
+                    {
+                        using CancellationTokenSource closing = new(TimeSpan.FromSeconds(5));
+                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "done", closing.Token);
+                    }
+                    catch (Exception ex) when (ex is WebSocketException or OperationCanceledException)
+                    {
+                    }
                     break;
                 }
                 if (type == WebSocketMessageType.Binary)
@@ -258,14 +269,24 @@ public static class DuoLiveSoak
     private static async Task StreamMicrophoneAsync(ClientWebSocket socket, SemaphoreSlim sending, SoakOptions options, Stopwatch clock, CancellationToken ct)
     {
         int step = Rate * options.MessageMs / 1000;
-        byte[] message = new byte[step * 2];
+        // The open's format applies both ways: the microphone goes up in it too.
+        bool f32 = options.Open["format"]?.GetValue<string>() == "f32";
+        int width = f32 ? 4 : 2;
+        byte[] message = new byte[step * width];
         int turn = 0;
         for (int at = 0; at < options.Microphone.Length; at += step)
         {
             int n = Math.Min(step, options.Microphone.Length - at);
             for (int i = 0; i < n; i++)
             {
-                BinaryPrimitives.WriteInt16LittleEndian(message.AsSpan(i * 2), (short)Math.Clamp((int)MathF.Round(options.Microphone[at + i] * 32767f), -32768, 32767));
+                if (f32)
+                {
+                    BinaryPrimitives.WriteSingleLittleEndian(message.AsSpan(i * 4), options.Microphone[at + i]);
+                }
+                else
+                {
+                    BinaryPrimitives.WriteInt16LittleEndian(message.AsSpan(i * 2), (short)Math.Clamp((int)MathF.Round(options.Microphone[at + i] * 32767f), -32768, 32767));
+                }
             }
             if (options.Paced)
             {
@@ -277,7 +298,7 @@ public static class DuoLiveSoak
                     await Task.Delay(TimeSpan.FromMilliseconds(wait), ct);
                 }
             }
-            await SendLockedAsync(socket, sending, message.AsMemory(0, n * 2), WebSocketMessageType.Binary, ct);
+            await SendLockedAsync(socket, sending, message.AsMemory(0, n * width), WebSocketMessageType.Binary, ct);
             while (turn < options.TurnEnds.Count && options.TurnEnds[turn] <= at + n)
             {
                 object mark = options.TypedTurn is { } text ? new { type = "text", text } : new { type = "turn_end" };
@@ -355,13 +376,14 @@ public static class DuoLiveSoak
         await File.WriteAllTextAsync(Path.Combine(dir, "summary.txt"), summary);
         if (audio is not null)
         {
-            // 32 kHz stereo 16-bit (the route's pcm16): a WAV header around what was written, for an ffmpeg mux with the frames.
+            // 32 kHz stereo in the format the chunks declared: a WAV header around what was written, for an ffmpeg mux with the frames.
+            bool f32 = chunks.FirstOrDefault(c => c.Header.TryGetProperty("audioFormat", out _)) is { } first && first.Header.GetProperty("audioFormat").GetString() == "f32";
             long length = audio.Length;
             await audio.FlushAsync();
             byte[] pcm = new byte[length];
             audio.Position = 0;
             await audio.ReadExactlyAsync(pcm);
-            await File.WriteAllBytesAsync(Path.Combine(dir, "audio.wav"), [.. WavHeader((int)length, 32_000, 2), .. pcm]);
+            await File.WriteAllBytesAsync(Path.Combine(dir, "audio.wav"), [.. WavHeader((int)length, 32_000, 2, f32), .. pcm]);
         }
     }
 
@@ -405,19 +427,21 @@ public static class DuoLiveSoak
         return s.ToString();
     }
 
-    private static byte[] WavHeader(int dataBytes, int rate, int channels)
+    /// <summary>A 44-byte WAV header: 16-bit PCM, or 32-bit IEEE float (format 3) for the route's f32.</summary>
+    private static byte[] WavHeader(int dataBytes, int rate, int channels, bool f32)
     {
         byte[] h = new byte[44];
         Encoding.ASCII.GetBytes("RIFF").CopyTo(h, 0);
         BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(4), 36 + dataBytes);
         Encoding.ASCII.GetBytes("WAVEfmt ").CopyTo(h, 8);
         BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(16), 16);
-        BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(20), 1);
+        int width = f32 ? 4 : 2;
+        BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(20), (short)(f32 ? 3 : 1));
         BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(22), (short)channels);
         BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(24), rate);
-        BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(28), rate * channels * 2);
-        BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(32), (short)(channels * 2));
-        BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(34), 16);
+        BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(28), rate * channels * width);
+        BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(32), (short)(channels * width));
+        BinaryPrimitives.WriteInt16LittleEndian(h.AsSpan(34), (short)(width * 8));
         Encoding.ASCII.GetBytes("data").CopyTo(h, 36);
         BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(40), dataBytes);
         return h;

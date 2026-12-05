@@ -59,8 +59,15 @@ public sealed class DuoLiveSession : IAsyncDisposable
     private readonly long _startNs;
     private Task? _worker;
     private int _endRequested, _started, _disposed;
-    private long _chunks, _sent, _turnsPushed, _rejected, _micSamples, _micIgnored, _cameraIgnored;
-    private long _busyNs, _idleNs;
+    private readonly Channel<string> _notices = Channel.CreateBounded<string>(new BoundedChannelOptions(64)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest,
+        SingleReader = true,
+    });
+    private long _chunks, _sent, _turnsPushed, _rejected, _micSamples, _micIgnored, _cameraIgnored, _dropped, _micDropped, _micAccepted;
+    private long _busyNs, _idleNs, _micStartNs = -1, _lastMicNoticeNs = -1;
+    private int _pendingTurns;
+    private long _pendingSamples;
     private int _lastBlock = -1;
     private double _lastAt;
     private bool _idleBefore;
@@ -113,11 +120,37 @@ public sealed class DuoLiveSession : IAsyncDisposable
             Interlocked.Add(ref _micIgnored, pcm16k.Length);
             return;
         }
+        // A microphone runs at real time: audio further ahead than the margin is dropped, so a client cannot queue speech faster than it
+        // can be spoken.
+        long now = MonotonicClock.NowNs();
+        if (_micStartNs < 0)
+        {
+            _micStartNs = now;
+        }
+        double allowedSeconds = ((now - _micStartNs) / 1e9) + _options.MicMarginSeconds;
+        long allowed = Math.Max(0, (long)(allowedSeconds * MicRate) - _micAccepted);
+        if (pcm16k.Length > allowed)
+        {
+            Interlocked.Add(ref _micDropped, pcm16k.Length - allowed);
+            if (_lastMicNoticeNs < 0 || now - _lastMicNoticeNs > 5_000_000_000L)
+            {
+                _lastMicNoticeNs = now;
+                Notice($"Microphone audio is arriving faster than real time (more than {_options.MicMarginSeconds:F1} s ahead); the excess is dropped.");
+            }
+            pcm16k = pcm16k[..(int)allowed];
+        }
+        _micAccepted += pcm16k.Length;
         foreach (DuoLiveSpeech speech in _segmenter.Push(pcm16k))
         {
             Queue(new PendingTurn(null, speech.Pcm));
         }
     }
+
+    private const int MicRate = Services.IDuoUserSpeechTranscriber.SampleRate;
+
+    /// <summary>Things the client should hear about that are not chunks: dropped or refused turns, microphone audio dropped for running ahead.
+    /// Bounded; the oldest is dropped when nobody reads.</summary>
+    public ChannelReader<string> Notices => _notices.Reader;
 
     /// <summary>Ends the open spoken turn now (the client's mark); false when none was open.</summary>
     public bool EndTurn()
@@ -215,7 +248,8 @@ public sealed class DuoLiveSession : IAsyncDisposable
             Volatile.Read(ref _rejected), media, busy, Volatile.Read(ref _idleNs) / 1e9, busy > 0 ? chunks / busy : 0,
             1000 / _options.ChunkMilliseconds, media > 0 ? busy / media : 0, _clock.Late, _clock.Rebases, _options.LeadChunks,
             _options.MaxAheadChunks, _produced.Reader.Count, RealTime(), _stages.ToDictionary(p => p.Key, p => Describe(p.Value)),
-            Volatile.Read(ref _micSamples), Volatile.Read(ref _micIgnored), Volatile.Read(ref _cameraIgnored), Volatile.Read(ref _endReason));
+            Volatile.Read(ref _micSamples), Volatile.Read(ref _micIgnored), Volatile.Read(ref _cameraIgnored), Volatile.Read(ref _endReason),
+            Volatile.Read(ref _dropped), Volatile.Read(ref _pendingTurns), Volatile.Read(ref _micDropped));
     }
 
     /// <summary>The real-time flag: off until the window is full, then on only when every chunk in it held the chunk length.</summary>
@@ -254,15 +288,42 @@ public sealed class DuoLiveSession : IAsyncDisposable
         }
     }
 
+    /// <summary>Queues a closed turn for the worker unless <see cref="DuoLiveOptions.MaxPendingTurns"/> turns or
+    /// <see cref="DuoLiveOptions.MaxPendingSeconds"/> of speech already wait; a dropped turn is a notice, and
+    /// <see cref="DuoLiveOptions.DroppedTurnLimit"/> drops end the session (<c>input_flood</c>).</summary>
     private void Queue(PendingTurn turn)
     {
+        long samples = turn.Speech?.Length ?? 0;
+        int waiting = Volatile.Read(ref _pendingTurns);
+        double seconds = (Volatile.Read(ref _pendingSamples) + samples) / (double)MicRate;
+        if (waiting >= _options.MaxPendingTurns || seconds > _options.MaxPendingSeconds)
+        {
+            long dropped = Interlocked.Increment(ref _dropped);
+            Notice($"A {(turn.Text is null ? "spoken" : "typed")} turn was dropped: {waiting} turn(s) are already waiting for the conversation "
+                + $"(at most {_options.MaxPendingTurns} turns and {_options.MaxPendingSeconds:F0} s of speech).");
+            if (dropped >= _options.DroppedTurnLimit && Interlocked.CompareExchange(ref _endReason, "input_flood", null) is null)
+            {
+                Notice($"{dropped} turns were dropped; the conversation ends.");
+                RequestEnd();
+            }
+            return;
+        }
+        Interlocked.Increment(ref _pendingTurns);
+        Interlocked.Add(ref _pendingSamples, samples);
         _turns.Enqueue(turn);
         _wake.Release();
+    }
+
+    private void Notice(string message)
+    {
+        Logs.Warning($"[DuoLive] {message}");
+        _notices.Writer.TryWrite(message);
     }
 
     private async Task WorkAsync()
     {
         CancellationToken stop = _stop.Token;
+        bool pushedLast = false;
         try
         {
             while (true)
@@ -270,19 +331,25 @@ public sealed class DuoLiveSession : IAsyncDisposable
                 stop.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _endRequested) != 0)
                 {
-                    Volatile.Write(ref _endReason, "client");
+                    Interlocked.CompareExchange(ref _endReason, "client", null);
                     break;
                 }
-                if (_turns.TryDequeue(out PendingTurn? turn))
+                // Fair turns: a push is followed by a pull, and a turn waits here until the conversation has begun the one before it, so
+                // flooded turns neither starve the pulls nor pile up inside the conversation.
+                if (!pushedLast && _conversation.QueuedTurns == 0 && _turns.TryDequeue(out PendingTurn? turn))
                 {
                     // Each queued turn released the wake once; take that release so a later wait does not return for nothing.
                     _wake.Wait(0, CancellationToken.None);
+                    Interlocked.Decrement(ref _pendingTurns);
+                    Interlocked.Add(ref _pendingSamples, -(turn.Speech?.Length ?? 0));
+                    pushedLast = true;
                     if (!await PushAsync(turn, stop).ConfigureAwait(false))
                     {
                         break;
                     }
                     continue;
                 }
+                pushedLast = false;
                 DuoConversationChunk? chunk = null;
                 long started = MonotonicClock.NowNs();
                 await _run(() => chunk = _conversation.Next(cancel: stop), stop).ConfigureAwait(false);
@@ -290,8 +357,12 @@ public sealed class DuoLiveSession : IAsyncDisposable
                 {
                     if (_conversation.EndReason is { } reason)
                     {
-                        Volatile.Write(ref _endReason, reason);
+                        Interlocked.CompareExchange(ref _endReason, reason, null);
                         break;
+                    }
+                    if (!_turns.IsEmpty)
+                    {
+                        continue;
                     }
                     // Nothing to run: wait for a turn or the end without counting the wait as producing.
                     long idle = MonotonicClock.NowNs();
@@ -342,13 +413,13 @@ public sealed class DuoLiveSession : IAsyncDisposable
         catch (DuoConversationStateException ex) when (_conversation.EndReason is not null)
         {
             Logs.Warning($"[DuoLive] A turn came after the conversation ended: {ex.Message}");
-            Volatile.Write(ref _endReason, _conversation.EndReason);
+            Interlocked.CompareExchange(ref _endReason, _conversation.EndReason, null);
             return false;
         }
         catch (ArgumentException ex)
         {
             Interlocked.Increment(ref _rejected);
-            Logs.Warning($"[DuoLive] A turn was refused: {ex.Message}");
+            Notice($"A {(pending.Text is null ? "spoken" : "typed")} turn was refused: {ex.Message}");
             return true;
         }
         finally
@@ -389,7 +460,10 @@ public sealed class DuoLiveSession : IAsyncDisposable
     private DuoLiveChunk EndOutput(DuoStreamOutput end)
     {
         int block = end.Video.Count > 0 ? end.Video[0].Block : _lastBlock;
-        return Media(null, isEnd: true, block, end.Video, end.Audio, MonotonicClock.NowNs(), afterIdle: false);
+        // An end after a wait for a turn follows a pause, not a stall: the clock restarts from it as from any chunk after a wait.
+        bool afterIdle = _idleBefore;
+        _idleBefore = false;
+        return Media(null, isEnd: true, block, end.Video, end.Audio, MonotonicClock.NowNs(), afterIdle);
     }
 
     private DuoLiveChunk Media(DuoConversationChunk? chunk, bool isEnd, int block, IReadOnlyList<DuoDecodedBlock> video, float[] decoded, long readyNs,

@@ -215,6 +215,64 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         kept!.Dispose();
     }
 
+    /// <summary>A turn the conversation refuses is a notice for the client, not a silent drop.</summary>
+    [Fact]
+    public async Task ARefusedTurn_IsANotice()
+    {
+        FakeConversation fake = new() { RefuseTurns = true };
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick });
+        live.PushText("hi there");
+        string notice = await NextNotice(live);
+        Assert.Contains("typed turn was refused: injected refusal", notice, StringComparison.Ordinal);
+        Assert.Equal(1, live.Stats().RejectedTurns);
+    }
+
+    /// <summary>Typed turns flooded faster than the conversation can begin them: at most the pending cap waits, each push is followed by a pull
+    /// (the conversation keeps producing), every drop is a notice, and past the drop limit the session ends with <c>input_flood</c>.</summary>
+    [Fact]
+    public async Task AFloodOfTypedTurns_IsCappedFairAndEnds()
+    {
+        FakeConversation fake = new(chunksPerTurn: 1_000);
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions
+        {
+            ChunkMilliseconds = Tick, MaxAheadChunks = 16, MaxPendingTurns = 3, DroppedTurnLimit = 10,
+        });
+        Task<List<DuoLiveChunk>> reading = Read(live, 10_000);
+        for (int i = 0; i < 40; i++)
+        {
+            live.PushText($"turn {i}");
+            Assert.True(live.Stats().PendingTurns <= 3);
+            await Task.Delay(5);
+        }
+        List<DuoLiveChunk> outputs = await reading;
+        DuoLiveStats stats = live.Stats();
+        Assert.Equal("input_flood", stats.EndReason);
+        Assert.True(stats.DroppedTurns >= 10, $"{stats.DroppedTurns} dropped");
+        Assert.True(outputs[^1].IsEnd);
+        // Fair: never two pushes without a pull between them.
+        Assert.True(fake.NextCalls >= fake.Pushed.Count - 1, $"{fake.Pushed.Count} pushes, {fake.NextCalls} pulls");
+        Assert.Contains("dropped", await NextNotice(live), StringComparison.Ordinal);
+    }
+
+    /// <summary>A microphone far ahead of real time: audio past the margin is dropped and counted, with a notice.</summary>
+    [Fact]
+    public async Task AMicrophoneAheadOfRealTime_IsCut()
+    {
+        FakeConversation fake = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MicMarginSeconds = 2 });
+        live.PushUserAudio(Silence(20));
+        DuoLiveStats stats = live.Stats();
+        Assert.Equal(20 * 16_000, stats.MicSamples);
+        Assert.InRange(stats.MicSamplesDropped, 17 * 16_000, 18 * 16_000);
+        Assert.Contains("faster than real time", await NextNotice(live), StringComparison.Ordinal);
+    }
+
+    private static async Task<string> NextNotice(DuoLiveSession live)
+    {
+        using CancellationTokenSource cts = new(Timeout);
+        return await live.Notices.ReadAsync(cts.Token);
+    }
+
     private static DuoLiveSession Live(IDuoConversation conversation, DuoLiveOptions options)
     {
         DuoLiveSession live = new(conversation, options);
@@ -281,8 +339,17 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
         public bool CanHearSpeech => hears;
 
+        public int QueuedTurns => 0;
+
+        /// <summary>Push throws an <see cref="ArgumentException"/>, as the conversation does for a turn it cannot take.</summary>
+        public bool RefuseTurns { get; init; }
+
         public void Push(DuoUserTurn turn, CancellationToken cancel = default)
         {
+            if (RefuseTurns)
+            {
+                throw new ArgumentException("injected refusal");
+            }
             lock (_gate)
             {
                 Pushed.Add(turn);

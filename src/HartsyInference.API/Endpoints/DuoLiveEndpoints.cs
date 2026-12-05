@@ -27,7 +27,8 @@ namespace HartsyInference.API.Endpoints;
 /// <para><b>Server to client.</b> Per output, a text <c>{"type":"chunk",...}</c> (decision, texts, the A/V <c>clock</c>, <c>timings</c>,
 /// <c>pacing</c>, and the byte lengths of what follows) and then exactly one binary message: the frames (<c>frameBytes</c> each, PNG or raw RGB)
 /// followed by the audio (<c>audioBytes</c>, interleaved stereo at 32 kHz). <c>{"type":"stats",...}</c> every 8 chunks and at the end (cadence,
-/// real-time factor, per-stage latency histograms, the real-time flag), <c>{"type":"ended","reason":...}</c> when the conversation ends, and
+/// real-time factor, per-stage latency histograms, the real-time flag), <c>{"type":"warning","message":...}</c> for a dropped or refused turn or
+/// microphone audio dropped for running ahead of real time, <c>{"type":"ended","reason":...}</c> when the conversation ends, and
 /// <c>{"type":"error",...}</c>.</para>
 /// <para><b>Lifetime.</b> The conversation is held for the socket's life and counts against the Duo session cap; each push and pull takes a
 /// long-running slot, as the HTTP routes do. A client that disconnects cancels the pull in flight between denoise steps, and the conversation is
@@ -35,13 +36,17 @@ namespace HartsyInference.API.Endpoints;
 internal static class DuoLiveEndpoints
 {
     private const string Route = "/v1/native/duo/ws";
-    private const long MaxOpenBytes = 64L << 20;
+    /// <summary>The open message's limit when the server reports no request body limit: Kestrel's default, which the HTTP open is held to.</summary>
+    private const long DefaultOpenBytes = 30_000_000;
+
+    /// <summary>How long a client has to send the open message after the upgrade.</summary>
+    private static readonly TimeSpan OpenTimeout = TimeSpan.FromSeconds(30);
     private const long MaxMessageBytes = 8L << 20;
     private const int StatsEveryChunks = 8;
 
     public static void MapDuoLiveEndpoints(this WebApplication app)
     {
-        app.MapGet(Route, async (HttpContext ctx, IInferenceEngine engine, DuoSessionRegistry registry,
+        app.MapGet(Route, async (HttpContext ctx, IInferenceEngine engine, DuoSessionRegistry registry, HartsyInferenceServerOptions options,
             [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue queue) =>
         {
             if (!ctx.WebSockets.IsWebSocketRequest)
@@ -50,12 +55,16 @@ internal static class DuoLiveEndpoints
                     "This route is a WebSocket: connect with ws:// or wss:// and send the open message first.", "invalid_request_error");
                 return;
             }
+            // The open message carries the HTTP open's body, so it is held to the same limit.
+            long openBytes = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize
+                ?? DefaultOpenBytes;
             using WebSocket socket = await ctx.WebSockets.AcceptWebSocketAsync();
-            await ServeAsync(socket, ctx, engine, registry, queue);
+            await ServeAsync(socket, ctx, engine, registry, queue, options, openBytes);
         });
     }
 
-    private static async Task ServeAsync(WebSocket socket, HttpContext ctx, IInferenceEngine engine, DuoSessionRegistry registry, InferenceQueue queue)
+    private static async Task ServeAsync(WebSocket socket, HttpContext ctx, IInferenceEngine engine, DuoSessionRegistry registry, InferenceQueue queue,
+        HartsyInferenceServerOptions options, long openBytes)
     {
         CancellationToken aborted = ctx.RequestAborted;
         JsonSerializerOptions json = SseHelpers.ResolveJsonOptions(ctx);
@@ -65,8 +74,20 @@ internal static class DuoLiveEndpoints
         WebSocketCloseStatus status = WebSocketCloseStatus.NormalClosure;
         try
         {
-            if (await WebSocketMessaging.ReadMessageAsync(socket, MaxOpenBytes, "The open message (including the portrait)", aborted)
-                is not { } first)
+            (WebSocketMessageType Type, byte[] Data)? read;
+            using (CancellationTokenSource handshake = CancellationTokenSource.CreateLinkedTokenSource(aborted))
+            {
+                handshake.CancelAfter(OpenTimeout);
+                try
+                {
+                    read = await WebSocketMessaging.ReadMessageAsync(socket, openBytes, "The open message (including the portrait)", handshake.Token);
+                }
+                catch (OperationCanceledException) when (!aborted.IsCancellationRequested)
+                {
+                    throw new ArgumentException($"No open message arrived within {OpenTimeout.TotalSeconds:F0} s of the upgrade.");
+                }
+            }
+            if (read is not { } first)
             {
                 return;
             }
@@ -84,7 +105,7 @@ internal static class DuoLiveEndpoints
             {
                 throw new ArgumentException($"The open request is not valid JSON for this route: {ex.Message}", ex);
             }
-            Wire wire = Wire.From(open);
+            Wire wire = Wire.From(open, options);
             if (DuoConversationGate.Confine(open.Session) is { } refused)
             {
                 status = Refused(await WebSocketMessaging.SendResultAsync(socket, json, refused, ctx.RequestServices));
@@ -100,8 +121,10 @@ internal static class DuoLiveEndpoints
             reserved = true;
             DuoConversationRequest request = DuoEndpoints.ToRequest(open.Session);
             session = await queue.EnqueueAsync(() => engine.DuoConversations.OpenAsync(request, aborted), aborted);
+            // The conversation was admitted at the open (the cap and the queue's depth): its calls wait their turn for a slot rather than be
+            // refused by a queue other clients filled, which would end a running conversation.
             live = new DuoLiveSession(session, wire.Options,
-                (call, cancel) => queue.EnqueueAsync(() => Task.Run(() =>
+                (call, cancel) => queue.EnqueueAdmittedAsync(() => Task.Run(() =>
                 {
                     call();
                     return true;
@@ -131,25 +154,45 @@ internal static class DuoLiveEndpoints
             using SemaphoreSlim sending = new(1, 1);
             Task receive = ReceiveAsync(socket, live, wire, json, sending, done.Token);
             Task send = SendAsync(socket, live, wire, json, sending, done.Token);
+            using CancellationTokenSource noticing = CancellationTokenSource.CreateLinkedTokenSource(done.Token);
+            Task notices = NoticesAsync(socket, live, json, sending, noticing.Token);
             Task ended = await Task.WhenAny(receive, send);
             if (ended == receive)
             {
-                // The client went away or closed: stop the conversation now.
+                // The client went away, closed, or sent a message past the limit: stop the conversation now.
+                Exception? overLimit = receive.IsFaulted ? receive.Exception!.GetBaseException() : null;
                 await done.CancelAsync();
                 await live.DisposeAsync();
                 await WebSocketMessaging.Swallow(send);
-                await WebSocketMessaging.Swallow(receive);
+                await WebSocketMessaging.Swallow(notices);
+                if (overLimit is ArgumentException)
+                {
+                    Logs.Warning($"[DuoLive] A client message was refused: {overLimit.Message}");
+                    status = Refused(await Locked(sending, () => WebSocketMessaging.SendResultAsync(socket, json, DuoEndpoints.Map(overLimit),
+                        ctx.RequestServices)));
+                }
             }
             else
             {
+                await noticing.CancelAsync();
+                await WebSocketMessaging.Swallow(notices);
                 Exception? failure = send.IsFaulted ? send.Exception!.GetBaseException() : null;
                 if (failure is not null && failure is not (WebSocketException or OperationCanceledException or ObjectDisposedException))
                 {
                     Logs.Warning($"[DuoLive] A conversation ended with an error: {failure.Message}");
-                    status = Refused(await WebSocketMessaging.SendResultAsync(socket, json, DuoEndpoints.Map(failure), ctx.RequestServices));
+                    status = Refused(await Locked(sending, () => WebSocketMessaging.SendResultAsync(socket, json, DuoEndpoints.Map(failure),
+                        ctx.RequestServices)));
+                }
+                else if (live.Stats().EndReason == "input_flood")
+                {
+                    status = WebSocketCloseStatus.PolicyViolation;
                 }
             }
-            await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "stats", final = true, stats = live.Stats() }, CancellationToken.None);
+            await Locked(sending, async () =>
+            {
+                await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "stats", final = true, stats = live.Stats() }, CancellationToken.None);
+                return 0;
+            });
             if (ended != receive)
             {
                 await WebSocketMessaging.CloseOutputAsync(socket, status, "conversation ended");
@@ -190,6 +233,35 @@ internal static class DuoLiveEndpoints
                 registry.EndOpen();
             }
             await WebSocketMessaging.CloseAsync(socket, status, "conversation ended");
+        }
+    }
+
+    /// <summary>Runs one send (or a group that must not be split) while holding the socket's send lock.</summary>
+    private static async Task<T> Locked<T>(SemaphoreSlim sending, Func<Task<T>> send)
+    {
+        await sending.WaitAsync();
+        try
+        {
+            return await send();
+        }
+        finally
+        {
+            sending.Release();
+        }
+    }
+
+    /// <summary>The session's notices (dropped or refused turns, microphone audio dropped for running ahead) as
+    /// <c>{"type":"warning","message":...}</c>, whether or not chunks are flowing.</summary>
+    private static async Task NoticesAsync(WebSocket socket, DuoLiveSession live, JsonSerializerOptions json, SemaphoreSlim sending,
+        CancellationToken ct)
+    {
+        await foreach (string notice in live.Notices.ReadAllAsync(ct))
+        {
+            await Locked(sending, async () =>
+            {
+                await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "warning", message = notice }, ct);
+                return 0;
+            });
         }
     }
 
@@ -393,7 +465,7 @@ internal static class DuoLiveEndpoints
     private sealed record Wire(DuoLiveOptions Options, bool Pcm16, bool Png)
     {
         /// <exception cref="ArgumentException">An option is out of range or unknown.</exception>
-        public static Wire From(NativeDuoLiveOpenRequest open)
+        public static Wire From(NativeDuoLiveOpenRequest open, HartsyInferenceServerOptions server)
         {
             if (open.Session is null)
             {
@@ -424,6 +496,8 @@ internal static class DuoLiveEndpoints
             DuoLiveOptions options = new()
             {
                 LeadChunks = open.LeadChunks, MaxAheadChunks = open.MaxAheadChunks, Turns = turns, VadSilenceMs = open.VadSilenceMs,
+                MaxPendingTurns = server.DuoLiveMaxPendingTurns, MaxPendingSeconds = server.DuoLiveMaxPendingSeconds,
+                MicMarginSeconds = server.DuoLiveMicMarginSeconds, DroppedTurnLimit = server.DuoLiveDroppedTurnLimit,
             };
             options.Validate();
             return new Wire(options, pcm16, png);
