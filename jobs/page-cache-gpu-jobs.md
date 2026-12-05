@@ -6,31 +6,34 @@ Read with `git fetch origin page-cache-jobs && git show origin/page-cache-jobs:j
 
 The Duo conversation with the Q4_K Intent (40 + 24 layers, packed) and the int8 Realization DiT streaming from the host re-reads the DiT from
 `md0` on every forward (about 238 s per chunk). The Intent's GGUF cache (16.7 GB) stays 100% resident and mapped after its layers are on the
-cards. PR #1647 drops those pages once each stage is resident (`madvise(MADV_DONTNEED)` and then `posix_fadvise(POSIX_FADV_DONTNEED)`, Linux
-only), behind `vram.dropResidentFilePages` (unset = on for this route). Two arms of the same build and the same command:
+cards. PR #1647 advises those pages away once each stage is resident (`madvise(MADV_DONTNEED)` on the process's view, then
+`posix_fadvise(POSIX_FADV_DONTNEED)` on the file; Linux only; the mapping stays valid). It covers the resident weights, the split q/k/v and
+gate/up originals that fused copies replace, and the BF16 head that the Intent borrows from its safetensors shards. It is behind `vram.dropResidentFilePages` (unset = on for this route). Two arms of the same build and the same command:
 
 - **OFF**: `vram.dropResidentFilePages=false`, which is the old behaviour.
 - **ON**: the setting left unset, so the default applies (on).
 
 **Expectation, fixed before the run.** In ON, the Intent cache's mincore residency falls from about 100% toward 0 within a minute after the
-`[preload] stage N: dropped ...` lines. The int8 DiT shards' residency then rises toward 100% across chunks, `md0` reads during the denoise of
+`[preload] stage N: advised away ...` lines. The int8 DiT shards' residency then rises toward 100% across chunks, `md0` reads during the denoise of
 chunks 2 to 4 fall well below OFF's (about 22.8 GB per forward), and the per-chunk denoise time falls. OFF repeats the failing run: Intent
 residency stays near 100%, DiT residency stays near 40%, and `md0` reads stay about 22.8 GB per forward. Agreement on the chunks' decisions or
 pictures is **not** a criterion here. Report them if they differ; the change is not meant to move numerics.
 
 ## Build (once)
 
-- Engine: PR #1647 head `22a251f1366fa0d57461b82eded5b3e77cb4642f`.
+- Engine: PR #1647 head `a9138b786581d74e912e98c0f7020dd0eba5023a`.
 - Check it out by that SHA in the box's engine worktree: `git fetch origin fix/intent-resident-file-pages`, then
-  `git checkout --detach 22a251f1366fa0d57461b82eded5b3e77cb4642f`. Do not build any other head. Record `git rev-parse HEAD` in the results.
+  `git checkout --detach a9138b786581d74e912e98c0f7020dd0eba5023a`. Do not build any other head. Record `git rev-parse HEAD` in the results.
 - Build the CLI into `/mnt/model-storage/scratch/page-cache/cli`:
   `dotnet publish src/HartsyInference.Cli -c Release -f net10.0 -o /mnt/model-storage/scratch/page-cache/cli`. PTX is not touched by this PR.
 - No installs, no downloads. Every input below is already on the box.
-- **Step 0, CPU preflight on the box (the first Linux run of the new advice).** Run these with `CUDA_VISIBLE_DEVICES=-1`, in the checkout:
+- **Step 0, CPU preflight on the box (the first Linux run of the new advice).** Run these in the checkout with
+  `CUDA_VISIBLE_DEVICES=-1 TMPDIR=/mnt/model-storage/scratch/page-cache/tmp` (create the folder first). This keeps nothing on `/`. It also
+  matters because `/tmp` may be tmpfs, where fadvise does nothing and the tests would pass without a real drop.
   - `dotnet test tests/HartsyInference.Core.Tests --filter FullyQualifiedName~MappedFilePagesTests`
-  - `dotnet test tests/HartsyInference.LLM.Tests --filter "FullyQualifiedName~StagedPreload_GivesBack|FullyQualifiedName~Logits_AreUnchangedAfter"`
+  - `dotnet test tests/HartsyInference.LLM.Tests --filter "FullyQualifiedName~StagedPreload_|FullyQualifiedName~Logits_AreUnchangedAfter"`
 
-  All five tests must pass. On Linux, `Drop_KeepsTheMappingReadable` checks the real `madvise` and `posix_fadvise` and the re-fault. If any
+  All six tests must pass (3 + 3). Before running, confirm that `/mnt/model-storage/scratch/page-cache/tmp` is not tmpfs (`df -T`). On Linux, `Drop_KeepsTheMappingReadable` checks the real `madvise` and `posix_fadvise` and the re-fault. If any
   test fails, or a restore needs the network, stop and report; run no GPU arm.
 - Before the first run, confirm both of these exist and name their sizes: `/mnt/model-storage/scratch/quant-io/cache/intent-q4_k.gguf` and
   `whisper:base` under the models root (`audio/stt/openai--whisper-base`). If either is missing, stop and report it. The CLI fetches
@@ -73,11 +76,22 @@ Swarm are untouched:
 - **OFF:** add `"vram.dropResidentFilePages": false` to its `settings` object.
 - **ON:** leave the key out.
 - Check with `HOME=/mnt/model-storage/scratch/page-cache/home-<arm> /mnt/model-storage/scratch/page-cache/cli/HartsyInference.Cli settings get vram.dropResidentFilePages`.
-  OFF must print false and ON must print unset or empty.
+  OFF must print `false`. ON must print `-`, which is how an unset setting prints.
 - Set HOME only for the CLI, inside the scope (see Launch).
-- **The arm is valid only if the log agrees.** OFF has no `[preload] stage N: dropped` line. ON has one per stage (two), each with non-zero
-  MiB. If ON's lines are missing or read `dropped 0.0 MiB`, stop ON at once (`systemctl --user stop pc-on.scope`) and report the lines. The
-  kernel refused the advice, and the rest of the arm would not test the fix.
+- **The arm is valid only if the log agrees.**
+  - **Both arms:** the log shows `Mapped the quant cache` and **no** `Writing the quant cache` or `rebuilding it`. A rebuild leaves dirty pages
+    that cannot be advised away, while the log would still report the full MiB. If an arm rebuilt the cache, discard it, let the cache settle
+    (`sync`), and rerun the arm.
+  - **OFF:** no `[preload] stage N: advised away` line.
+  - **ON:** one `advised away` line for each stage whose `kept=` is above 0. A stage whose free memory is at or below its reserve prints
+    `kept=0` and no advice line. Each line must show non-zero MiB.
+  - **ON, the totals:** sum the `of Y MiB mapped` figures over the stages. With every layer resident, the sum should be about the cache file's
+    size (all projections: resident ones plus the split originals) plus the BF16 head from the safetensors shards (151,681 x 5,120 x 2 B =
+    1,481 MiB). That is 16,740 + 1,481 MiB, about 18,200 MiB, slightly less for the GGUF header. Report the sum, and the `advised away` sum
+    beside it. A sum well below that means some weights stayed mapped: name the stages and their `kept=` counts.
+  - **ON, abort rule:** if ON's lines are missing or read `advised away 0.0 MiB`, stop ON at once (`systemctl --user stop pc-on.scope`) and
+    report the lines, together with any `[mmap] madvise` or `[mmap] posix_fadvise` warning (it names the call and its errno). The kernel
+    refused the advice, and the rest of the arm would not test the fix.
 
 ## Box rules
 
@@ -97,9 +111,11 @@ Swarm are untouched:
 - **Between arms:** confirm the previous scope is gone (`systemctl --user is-active pc-<arm>.scope` prints inactive) and that no process
   still maps the Intent cache (`grep -l intent-q4_k /proc/[0-9]*/maps`). A leftover mapping keeps the pages resident.
 - **Order:** run OFF first, then ON. Then repeat both (OFF2, ON2) if the first pair finished within its time budget.
-- **Start each arm from the same cache state.** Before each arm, advise both files' pages away and record their residency (no root needed;
-  a page another process maps stays). Use the `fadvise` helper below on the Intent cache and on every int8 DiT shard under
-  `rel-int8/realization/merged/*.safetensors`.
+- **Start each arm from the same cache state.** Before each arm, advise every file's pages away and record its residency (no root needed;
+  a page another process maps stays). Use the `fadvise` helper below on three sets of files:
+  - the Intent cache;
+  - the Intent's safetensors shards, `rel-int8/intent/*.safetensors` (the BF16 head, the embedding source and the vision tower);
+  - every int8 DiT shard under `rel-int8/realization/merged/*.safetensors`.
 - **Watchdog:** if no new log line appears for 15 min, stop the scope and report.
 
 ## Sampling (every 5 s, from the launch until the scope exits)
@@ -113,6 +129,7 @@ Write one CSV per arm (`samples-<arm>.csv`):
 - `md0` sectors read, field 3 of `/sys/block/md0/stat`; report it as bytes ×512.
 - mincore residency, in percent and MiB:
   - of the Intent cache `intent-q4_k.gguf`;
+  - of the Intent's safetensors shards, summed;
   - of the int8 DiT shards, summed and per shard.
 
 For residency, use `fincore --bytes --noheadings <files>` if `command -v fincore` finds it. If not, use the python3 helper below (ctypes
@@ -158,14 +175,19 @@ for path in sys.argv[1:]:
 - The engine SHA, the `-m` id, the exact command and the HOME settings file.
 - From `/usr/bin/time -v`: wall time, max RSS and exit status.
 - **Log lines:**
-  - every `[preload] stage N ... kept=` and `[preload] stage N: dropped X MiB ...` line;
+  - every `[preload] stage N ... kept=` and `[preload] stage N: advised away X MiB ...` line;
+  - the `Mapped the quant cache` line, and any `[mmap]` warning;
   - the Intent open time;
   - the plan or memory lines;
   - the per-chunk lines, with each chunk's denoise time and its decision or text.
-- **Per chunk:** the denoise time, and the `md0` bytes read between the chunk's start and end lines.
+- **Per chunk:** the denoise time, the Intent's time (its decision step), and the `md0` bytes read between the chunk's start and end lines.
+  Compare the Intent's per-chunk time between ON and OFF. A slower Intent in ON is the sign of re-faults.
 - **Residency:**
   - The Intent cache residency (MiB and %) at four points: before launch, after the Intent open, after the first chunk, and at the end.
+  - The Intent shards' residency at the same points.
   - The DiT residency at each chunk boundary.
+  - **Re-fault check:** whether the Intent cache residency rises again during the denoise, in MiB per chunk. A rise means a host path still
+    reads weights advised away.
   - The minimum, median and maximum of each over the denoise.
 - **Memory:** `/proc/meminfo` `Mapped` and `Cached` at the same points, and the scope's `file`, `file_mapped`, `anon`,
   `workingset_refault_file` and `pgsteal_kswapd` deltas over the denoise.
