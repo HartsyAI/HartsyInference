@@ -22,6 +22,12 @@ public sealed class MingEndToEndTinyTests
     /// check and both streams are checked against it at this bound.</summary>
     private const float Bound = 1e-3f;
 
+    /// <summary>Prompt 1's connector bound: 1e-2, declared with the basis that the one measured difference of this prompt is 8.8e-3 (PR 1's known
+    /// row-134 difference, which reaches every connector output of prompt 1 through the bidirectional attention). The margin is about 14%. This is a
+    /// regression guard around a known difference, not a proof that the tie explains all of it, and it does not reach prompt 0's level (1.5e-4).
+    /// The bound was declared after the 8.8e-3 measurement, which is stated here rather than hidden.</summary>
+    private const float PromptOneConnectorBound = 1e-2f;
+
     /// <summary>The directvlm bound, tightened to the stage test's order: the end-to-end directvlm error is the decoder's, about 8e-5 measured.</summary>
     private const float DirectVlmBound = 1e-4f;
 
@@ -45,15 +51,15 @@ public sealed class MingEndToEndTinyTests
         Assert.Equal(new[] { 2, 256, 48 }, Shape(streams.Connector));
         Assert.Equal(new[] { 2, 12, 64 }, Shape(streams.DirectVlm));
 
-        // Prompt 0's connector is checked at the declared bound. Prompt 1's connector is not checked numerically: PR 1's known difference at
-        // prompt 1's row 134 (a query row, a MoE routing tie at tiny size) reaches every connector output of that prompt through the
-        // bidirectional attention, and the fixture's routing for that row is not reproduced. Its shape and finiteness are checked instead.
+        // Connector: prompt 0 at Bound. Prompt 1 at PromptOneConnectorBound, a regression bound on PR 1's known difference at row 134 (a MoE
+        // routing tie); it does NOT reach prompt 0's level (1.5e-4), and the gap is named here and in the PR body.
         float[] connector = streams.Connector.AsReadOnlySpan<float>().ToArray();
         const int rows = 256, width = 48;
         float connector0 = MaxDifference(connector.AsSpan(0, rows * width), connectorWant.AsSpan(0, rows * width));
-        Console.WriteLine($"[e2e-tiny] connector max diff: prompt 0 {connector0:E3}; prompt 1 not compared numerically (known row-134 difference)");
+        float connector1 = MaxDifference(connector.AsSpan(rows * width, rows * width), connectorWant.AsSpan(rows * width, rows * width));
+        Console.WriteLine($"[e2e-tiny] connector max diff: prompt 0 {connector0:E3}; prompt 1 {connector1:E3} (bound {PromptOneConnectorBound:E1})");
         Assert.True(connector0 <= Bound, $"connector stream of prompt 0 differs from the fixture reference by {connector0}");
-        Assert.All(connector.AsSpan(rows * width, rows * width).ToArray(), static v => Assert.True(float.IsFinite(v)));
+        Assert.True(connector1 <= PromptOneConnectorBound, $"connector stream of prompt 1 differs from the fixture reference by {connector1}");
 
         // Directvlm: prompt 1's real rows are before the query block, so the known difference does not reach them.
         float[] direct = streams.DirectVlm.AsReadOnlySpan<float>().ToArray();
