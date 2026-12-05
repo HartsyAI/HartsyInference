@@ -1,76 +1,79 @@
+using System.Text.Json;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Gguf;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
 
-/// <summary>The PLE layer's shape contract, checked against the real 35B-A3B text config (copied as a fixture, values only). The layer
-/// writes <c>ngram_heads × table width</c> values into one embedding of <c>ple_embed_dim</c>; the real qwen4exp GGUF stores the per-head
-/// width (128) under its embedding key, so the total must come from the table. No weights are read: the table is shapes and buffers only.</summary>
+/// <summary>The PLE width on the real 35B-A3B header, through the production path: metadata to <see cref="Qwen4GgufConfig.Read"/>, the table
+/// wiring in <see cref="Qwen4GgufWeights.PleRows"/>, and <see cref="Qwen4PleLayer.Create"/>. The fixture is the metadata keys the reader and the
+/// table wiring consume, copied from the real shard. The per-head key on disk is 128; the table rows are 128 wide and there are 16 heads.</summary>
 public sealed class Qwen4PleRealShapeTests
 {
     private static readonly string FixtureDir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4");
 
+    /// <summary>The real table has 160,003,584 rows; the shape test only needs a small table of the same width.</summary>
+    private const int TableRows = 4096;
+
     [Fact]
-    public void RealConfig_TableWidthTimesHeads_IsThePleEmbedDim()
+    public void PerHeadKeyAt128_WithTableWidth128_BuildsThe2048WidePleLayer()
     {
-        Qwen4Config cfg = RealConfig();
+        GgufMetadata meta = LoadMetadata();
+        Assert.Equal(128, meta.GetInteger("qwen4exp.embedding_length_per_layer_input"));
+
+        Qwen4Config cfg = Qwen4GgufConfig.Read(meta, vocabSize: 248320, pleTableWidth: 128);
+
+        Assert.Equal(16, cfg.PleHeads);
         Assert.Equal(2048, cfg.PleEmbedDim);
-        Assert.Equal(16, (cfg.NgramSize - 1) * cfg.HeadsPerNgram);
-        Assert.NotNull(BuildLayer(cfg, tableWidth: 128));
+        using Tensor table = new(new TensorShape(TableRows, 128), DType.F32);
+        Dictionary<string, IRowTable> rows = Qwen4GgufWeights.PleRows(meta, table, cfg);
+        Qwen4PleLayer layer = Qwen4PleLayer.Create(cfg, cfg.PleLayers[0], PleWeights(cfg), rows);
+        Assert.NotNull(layer);
     }
 
     [Fact]
-    public void GgufKeyWithThePerHeadWidth_IsCorrectedFromTheTable()
+    public void PleLayers_WithoutATableWidth_AreRefused()
     {
-        // The GGUF on disk declares embedding_length_per_layer_input = 128; the table rows are 128 wide.
-        Qwen4Config fromKey = RealConfig() with { PleEmbedDim = 128 };
-        Qwen4Config corrected = Qwen4GgufWeights.WithPleTotal(fromKey, tableWidth: 128);
-        Assert.Equal(2048, corrected.PleEmbedDim);
-        Assert.NotNull(BuildLayer(corrected, tableWidth: 128));
+        Assert.Throws<InvalidDataException>(() => Qwen4GgufConfig.Read(LoadMetadata(), vocabSize: 248320, pleTableWidth: 0));
     }
 
     [Fact]
-    public void WidthNotTimesHeadsIntoTheEmbedDim_IsStillRefused()
+    public void EmbedDimThatIsNotHeadsTimesWidth_IsStillRefusedByTheLayer()
     {
-        Qwen4Config mismatched = RealConfig() with { PleEmbedDim = 128 };
-        Assert.Throws<InvalidDataException>(() => BuildLayer(mismatched, tableWidth: 128));
+        GgufMetadata meta = LoadMetadata();
+        Qwen4Config cfg = Qwen4GgufConfig.Read(meta, vocabSize: 248320, pleTableWidth: 128);
+        using Tensor table = new(new TensorShape(TableRows, 128), DType.F32);
+        Dictionary<string, IRowTable> rows = Qwen4GgufWeights.PleRows(meta, table, cfg);
+        Qwen4Config mismatched = cfg with { PleEmbedDim = 128 };
+        Assert.Throws<InvalidDataException>(() => Qwen4PleLayer.Create(mismatched, mismatched.PleLayers[0], PleWeights(mismatched), rows));
     }
 
-    [Fact]
-    public void TinyFixtureLayout_IsUnchanged()
+    /// <summary>The GGUF metadata the fixture holds, read through the same accessors the loader uses.</summary>
+    private static GgufMetadata LoadMetadata()
     {
-        Qwen4Config tiny = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(FixtureDir, "tiny_ple", "model", "config.json")));
-        int heads = (tiny.NgramSize - 1) * tiny.HeadsPerNgram;
-        int width = tiny.PleEmbedDim / heads;
-        Assert.Equal(tiny.PleEmbedDim, Qwen4GgufWeights.WithPleTotal(tiny, width).PleEmbedDim);
-        Assert.NotNull(BuildLayer(tiny, width));
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(FixtureDir, "real_35b_a3b_ple_metadata.json")));
+        GgufMetadata meta = new();
+        foreach (JsonProperty p in doc.RootElement.EnumerateObject())
+            meta.Add("qwen4exp." + p.Name, ToValue(p.Name, p.Value));
+        return meta;
     }
 
-    private static Qwen4Config RealConfig() =>
-        Qwen4Config.FromJson(File.ReadAllText(Path.Combine(FixtureDir, "real_35b_a3b_text_config.json")));
-
-    /// <summary>Builds the PLE layer the config names, over a table of <paramref name="tableWidth"/> columns and shape-only buffers.</summary>
-    private static Qwen4PleLayer BuildLayer(Qwen4Config cfg, long tableWidth)
+    private static object ToValue(string name, JsonElement v) => v.ValueKind switch
     {
-        int layer = cfg.PleLayers.First();
-        string prefix = $"model.language_model.layers.{layer}.ple.";
-        string ek = prefix + "ple_embedding.";
-        string shard = ek + "ngram_embedding.shard_0.weight";
-        int heads = (cfg.NgramSize - 1) * cfg.HeadsPerNgram;
-        ShapeOnlyTable table = new(rows: 4096, width: (int)tableWidth, shardKey: shard, buffers: new Dictionary<string, long[]>(StringComparer.Ordinal)
-        {
-            [ek + "layer_multipliers"] = new long[cfg.NgramSize],
-            [ek + "ngram_heads_vocab_sizes"] = new long[heads],
-            [ek + "ngram_heads_offsets"] = new long[heads],
-        });
-        Dictionary<string, IRowTable> fileOf = new(StringComparer.Ordinal)
-        {
-            [ek + "layer_multipliers"] = table,
-            [ek + "ngram_heads_vocab_sizes"] = table,
-            [ek + "ngram_heads_offsets"] = table,
-            [shard] = table,
-        };
-        Dictionary<string, float[]> w = new(StringComparer.Ordinal)
+        JsonValueKind.Array when v.EnumerateArray().All(static e => e.ValueKind is JsonValueKind.True or JsonValueKind.False) =>
+            v.EnumerateArray().Select(static e => e.GetBoolean()).ToArray(),
+        JsonValueKind.Array when name is "ple.layer_multipliers" or "ple.head_offsets" or "ple.head_vocab_sizes" =>
+            v.EnumerateArray().Select(static e => e.GetInt64()).ToArray(),
+        JsonValueKind.Array => v.EnumerateArray().Select(static e => e.GetInt32()).ToArray(),
+        _ => v.TryGetInt32(out int i) ? (object)i : (object)v.GetSingle(),
+    };
+
+    /// <summary>The PLE layer's float weights. Create only stores them, so the test gives empty arrays: it checks shapes, not values.</summary>
+    private static Dictionary<string, float[]> PleWeights(Qwen4Config cfg)
+    {
+        string prefix = $"model.language_model.layers.{cfg.PleLayers[0]}.ple.";
+        return new Dictionary<string, float[]>(StringComparer.Ordinal)
         {
             [prefix + "key_proj.weight"] = [],
             [prefix + "value_proj.weight"] = [],
@@ -79,17 +82,5 @@ public sealed class Qwen4PleRealShapeTests
             [prefix + "norm_conv.weight"] = [],
             [prefix + "conv1d.weight"] = [],
         };
-        return Qwen4PleLayer.Create(cfg, layer, w, fileOf);
-    }
-
-    /// <summary>Shapes and integer buffers only; no row is ever read.</summary>
-    private sealed class ShapeOnlyTable(int rows, int width, string shardKey, Dictionary<string, long[]> buffers) : IRowTable
-    {
-        public int[] ShapeOf(string key) => key == shardKey ? [rows, width] : throw new KeyNotFoundException($"No shape for '{key}'.");
-
-        public long[] ReadI64(string key) => buffers.TryGetValue(key, out long[]? values) ? values : throw new KeyNotFoundException(key);
-
-        public float[] ReadRowsF32(string key, long firstRow, int rowCount, out int rowWidth) =>
-            throw new NotSupportedException("ShapeOnlyTable serves shapes and buffers, not rows.");
     }
 }

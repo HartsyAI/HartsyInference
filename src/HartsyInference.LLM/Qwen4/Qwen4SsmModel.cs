@@ -42,7 +42,7 @@ public sealed class Qwen4SsmModel : ISsmModel
             metadata = probe.Metadata;
             int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
                 ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
-            cfg = Qwen4GgufConfig.Read(metadata, vocab);
+            cfg = Qwen4GgufConfig.Read(metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
         }
         Qwen4Model model = Qwen4Model.FromWeights(backend, Qwen4GgufWeights.Load(path, cfg));
         return new Qwen4SsmModel(model, metadata);

@@ -28,7 +28,7 @@ internal sealed class Qwen4PleLayer
         _dil = cfg.NgramSize;
         _ngram = cfg.NgramSize;
         _headsPerNgram = cfg.HeadsPerNgram;
-        _heads = (_ngram - 1) * _headsPerNgram;
+        _heads = cfg.PleHeads;
         _eos = cfg.EosTokenId;
         _eps = cfg.RmsNormEps;
         _width = width;
@@ -56,7 +56,7 @@ internal sealed class Qwen4PleLayer
         long[] mult = fileOf[ek + "layer_multipliers"].ReadI64(ek + "layer_multipliers");
         long[] headSize = fileOf[ek + "ngram_heads_vocab_sizes"].ReadI64(ek + "ngram_heads_vocab_sizes");
         long[] headOffset = fileOf[ek + "ngram_heads_offsets"].ReadI64(ek + "ngram_heads_offsets");
-        int heads = (cfg.NgramSize - 1) * cfg.HeadsPerNgram;
+        int heads = cfg.PleHeads;
         if (mult.Length != cfg.NgramSize || headSize.Length != heads || headOffset.Length != heads)
             throw new InvalidDataException($"Layer {layer}: the n-gram buffers do not match ngram_size {cfg.NgramSize} and {heads} heads.");
 

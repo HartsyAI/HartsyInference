@@ -25,13 +25,11 @@ internal static class Qwen4GgufWeights
         try
         {
             Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
-            long pleTableWidth = cfg.PleLayers.Count() == 0 ? 0 : Raw(t, "per_layer_token_embd.weight").Shape[1];
-            cfg = WithPleTotal(cfg, pleTableWidth);
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             Dictionary<string, Tensor> m = new(StringComparer.Ordinal);
             int[] order = ValueHeadOrder(cfg);
             Convert(t, cfg, w, m, owned);
-            Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, t, cfg);
+            Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight"), cfg);
             return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned, order);
         }
         catch
@@ -41,17 +39,12 @@ internal static class Qwen4GgufWeights
         }
     }
 
-    /// <summary>The PLE layer's total embedding width is the table's row width times its heads: each head's block is written into one
-    /// embedding of that size. The qwen4exp GGUF stores the per-head row width under <c>embedding_length_per_layer_input</c> (128 for the
-    /// 35B-A3B, whose config says <c>ple_embed_dim</c> 2048 = 128 × 16 heads), so the total is taken from the table, not from that key.</summary>
-    /// <param name="cfg">The config read from the GGUF metadata.</param>
-    /// <param name="tableWidth">The row width of <c>per_layer_token_embd.weight</c>.</param>
-    internal static Qwen4Config WithPleTotal(Qwen4Config cfg, long tableWidth)
+    /// <summary>The row width of <c>per_layer_token_embd.weight</c>, the per-head PLE width, or 0 when the checkpoint has no per-layer table.
+    /// <see cref="Qwen4GgufConfig.Read"/> takes it as its <c>pleTableWidth</c>.</summary>
+    internal static long PleTableWidth(IReadOnlyDictionary<string, Tensor> ggufWeights)
     {
-        if (cfg.PleLayers.Count() == 0) return cfg;
-        int heads = (cfg.NgramSize - 1) * cfg.HeadsPerNgram;
-        int total = checked((int)(tableWidth * heads));
-        return total == cfg.PleEmbedDim ? cfg : cfg with { PleEmbedDim = total };
+        Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(ggufWeights);
+        return t.TryGetValue("per_layer_token_embd.weight", out Tensor? table) ? table.Shape[1] : 0;
     }
 
     /// <summary>The tiled value-head order: grouped head <c>g</c> is tiled index <c>(g % R) * K + g / R</c>, the inverse of the converter's tiling.</summary>
@@ -158,10 +151,12 @@ internal static class Qwen4GgufWeights
     }
 
     /// <summary>The n-gram table and its integer buffers, keyed as the PLE layer reads them. The GGUF stores one table, so one PLE layer is read.</summary>
-    private static Dictionary<string, IRowTable> PleRows(GgufMetadata m, Dictionary<string, Tensor> t, Qwen4Config cfg)
+    /// <param name="table">The per-layer token table, <c>[rows, per-head width]</c> in PyTorch order; null when the config has no PLE layers.</param>
+    internal static Dictionary<string, IRowTable> PleRows(GgufMetadata m, Tensor? table, Qwen4Config cfg)
     {
         Dictionary<string, IRowTable> rows = new(StringComparer.Ordinal);
         if (cfg.PleLayers.Count() == 0) return rows;
+        if (table is null) throw new InvalidDataException("The qwen4exp GGUF has PLE layers but no per_layer_token_embd.weight.");
         if (cfg.PleLayers.Count() != 1) throw new NotSupportedException("The qwen4exp GGUF stores one n-gram table; several PLE layers are not read yet.");
         string ek = Prefix + $"layers.{cfg.PleLayers.First()}.ple.ple_embedding.";
         Dictionary<string, long[]> i64 = new(StringComparer.Ordinal)
@@ -170,7 +165,6 @@ internal static class Qwen4GgufWeights
             [ek + "ngram_heads_offsets"] = I64(m, "qwen4exp.ple.head_offsets"),
             [ek + "ngram_heads_vocab_sizes"] = I64(m, "qwen4exp.ple.head_vocab_sizes"),
         };
-        Tensor table = Raw(t, "per_layer_token_embd.weight");
         // Rows are decoded from the mapping when the PLE layer reads them: the whole table is ~160M rows, never F32 in host memory.
         GgufRowTable source = new(table, (int)table.Shape[0], (int)table.Shape[1], i64);
         foreach (string key in i64.Keys) rows[key] = source;

@@ -36,7 +36,7 @@ public sealed class Qwen4GgufParityTests
         string dir = Path.Combine(Root, fixture);
         Qwen4Config hf = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "model", "config.json")));
         using GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(Path.Combine(Root, "tiny_gguf", gguf));
-        Qwen4Config fromGguf = Qwen4GgufConfig.Read(handle.Metadata, hf.VocabSize);
+        Qwen4Config fromGguf = Qwen4GgufConfig.Read(handle.Metadata, hf.VocabSize, Qwen4GgufWeights.PleTableWidth(handle.Weights));
 
         Assert.Equal(hf.HiddenSize, fromGguf.HiddenSize);
         Assert.Equal(hf.NumLayers, fromGguf.NumLayers);
