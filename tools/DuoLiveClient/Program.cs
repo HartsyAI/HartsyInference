@@ -7,9 +7,10 @@ using HartsyInference.Tools.DuoLive;
 //
 //   DuoLiveClient --url ws://127.0.0.1:5056/v1/native/duo/ws --open open.json --portrait portrait.png --wav user.wav
 //                 [--seconds 60] [--gap 6] [--turns vad|client] [--out dir] [--max-chunks 200] [--idle-seconds 120] [--timeout-seconds 3600]
-//                 [--no-media]
+//                 [--typed "the clip's words"] [--no-media]
 //
-// open.json is the open message (see DuoLiveEndpoints); --portrait replaces session.portrait and --turns sets turns. Exit 0 when the run ended
+// open.json is the open message (see DuoLiveEndpoints); --portrait replaces session.portrait and --turns sets turns. --typed sends that text as
+// a typed turn after each repetition of the clip, for a server with no recogniser. Exit 0 when the run ended
 // without an error, 1 otherwise, 2 for a usage error.
 Dictionary<string, string> args1 = [];
 HashSet<string> flags = [];
@@ -67,7 +68,8 @@ SoakResult result = await DuoLiveSoak.RunAsync(new SoakOptions
     Url = new Uri(args1["--url"]),
     Open = open,
     Microphone = stream,
-    TurnEnds = turns == "client" ? ends : [],
+    TurnEnds = turns == "client" || args1.ContainsKey("--typed") ? ends : [],
+    TypedTurn = args1.GetValueOrDefault("--typed"),
     OutDir = outDir,
     MaxChunks = (int)Number("--max-chunks", 200),
     IdleSeconds = Number("--idle-seconds", 120),
@@ -80,6 +82,6 @@ return result.Error is null ? 0 : 1;
 static int Usage(string problem)
 {
     Console.Error.WriteLine($"{problem}. Usage: DuoLiveClient --url ws://host:port/v1/native/duo/ws --open open.json --portrait portrait.png --wav clip.wav "
-        + "[--seconds 60] [--gap 6] [--turns vad|client] [--out dir] [--max-chunks 200] [--idle-seconds 120] [--timeout-seconds 3600] [--no-media]");
+        + "[--seconds 60] [--gap 6] [--turns vad|client] [--out dir] [--max-chunks 200] [--idle-seconds 120] [--timeout-seconds 3600] [--typed text] [--no-media]");
     return 2;
 }

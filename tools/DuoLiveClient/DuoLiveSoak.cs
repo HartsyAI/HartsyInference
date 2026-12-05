@@ -20,8 +20,12 @@ public sealed record SoakOptions
     /// <summary>The whole microphone stream, 16 kHz mono in [-1, 1].</summary>
     public required float[] Microphone { get; init; }
 
-    /// <summary>Samples after which a <c>turn_end</c> is sent (for <c>turns: client</c>).</summary>
+    /// <summary>Samples after which a <c>turn_end</c> is sent (for <c>turns: client</c>), or <see cref="TypedTurn"/>.</summary>
     public IReadOnlyList<long> TurnEnds { get; init; } = [];
+
+    /// <summary>When set, the text sent as a typed turn at each of <see cref="TurnEnds"/> instead of a <c>turn_end</c>: for a server with no
+    /// recogniser, the clip's transcript stands in for its speech.</summary>
+    public string? TypedTurn { get; init; }
 
     /// <summary>Where the record goes; null writes nothing.</summary>
     public string? OutDir { get; init; }
@@ -276,7 +280,8 @@ public static class DuoLiveSoak
             await SendLockedAsync(socket, sending, message.AsMemory(0, n * 2), WebSocketMessageType.Binary, ct);
             while (turn < options.TurnEnds.Count && options.TurnEnds[turn] <= at + n)
             {
-                await SendJsonAsync(socket, sending, new { type = "turn_end" }, ct);
+                object mark = options.TypedTurn is { } text ? new { type = "text", text } : new { type = "turn_end" };
+                await SendJsonAsync(socket, sending, mark, ct);
                 turn++;
             }
         }

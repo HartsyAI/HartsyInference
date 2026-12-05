@@ -127,8 +127,10 @@ internal static class DuoLiveEndpoints
             }, aborted);
 
             using CancellationTokenSource done = CancellationTokenSource.CreateLinkedTokenSource(aborted);
-            Task receive = ReceiveAsync(socket, live, wire, json, done.Token);
-            Task send = SendAsync(socket, live, wire, json, done.Token);
+            // A socket takes one send at a time, and a chunk's event and its payload must not be split.
+            using SemaphoreSlim sending = new(1, 1);
+            Task receive = ReceiveAsync(socket, live, wire, json, sending, done.Token);
+            Task send = SendAsync(socket, live, wire, json, sending, done.Token);
             Task ended = await Task.WhenAny(receive, send);
             if (ended == receive)
             {
@@ -196,7 +198,8 @@ internal static class DuoLiveEndpoints
         status >= 500 ? WebSocketCloseStatus.InternalServerError : WebSocketCloseStatus.PolicyViolation;
 
     /// <summary>Client messages to the conversation: microphone PCM (a partial sample carried across messages) and the text controls.</summary>
-    private static async Task ReceiveAsync(WebSocket socket, DuoLiveSession live, Wire wire, JsonSerializerOptions json, CancellationToken ct)
+    private static async Task ReceiveAsync(WebSocket socket, DuoLiveSession live, Wire wire, JsonSerializerOptions json, SemaphoreSlim sending,
+        CancellationToken ct)
     {
         byte[] buffer = [];
         float[] samples = [];
@@ -246,8 +249,16 @@ internal static class DuoLiveEndpoints
                         }
                         catch (ArgumentException ex)
                         {
-                            await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "warning", message = $"The typed turn was refused: {ex.Message}" },
-                                ct);
+                            await sending.WaitAsync(ct);
+                            try
+                            {
+                                await WebSocketMessaging.SendJsonAsync(socket, json,
+                                    new { type = "warning", message = $"The typed turn was refused: {ex.Message}" }, ct);
+                            }
+                            finally
+                            {
+                                sending.Release();
+                            }
                         }
                         break;
                     default:
@@ -259,22 +270,39 @@ internal static class DuoLiveEndpoints
     }
 
     /// <summary>The paced outputs to the client: a header event and one binary message each, the statistics now and then, and the end.</summary>
-    private static async Task SendAsync(WebSocket socket, DuoLiveSession live, Wire wire, JsonSerializerOptions json, CancellationToken ct)
+    private static async Task SendAsync(WebSocket socket, DuoLiveSession live, Wire wire, JsonSerializerOptions json, SemaphoreSlim sending,
+        CancellationToken ct)
     {
         long chunks = 0;
         await foreach (DuoLiveChunk item in live.ReadPacedAsync(ct))
         {
             (object header, byte[] payload) = Encode(item, wire);
-            long started = Stopwatch.GetTimestamp();
-            await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(header, json), WebSocketMessageType.Text, true, ct);
-            await socket.SendAsync(payload, WebSocketMessageType.Binary, true, ct);
-            live.RecordSend(Stopwatch.GetElapsedTime(started));
-            if (item.Chunk is not null && ++chunks % StatsEveryChunks == 0)
+            await sending.WaitAsync(ct);
+            try
             {
-                await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "stats", final = false, stats = live.Stats() }, ct);
+                long started = Stopwatch.GetTimestamp();
+                await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(header, json), WebSocketMessageType.Text, true, ct);
+                await socket.SendAsync(payload, WebSocketMessageType.Binary, true, ct);
+                live.RecordSend(Stopwatch.GetElapsedTime(started));
+                if (item.Chunk is not null && ++chunks % StatsEveryChunks == 0)
+                {
+                    await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "stats", final = false, stats = live.Stats() }, ct);
+                }
+            }
+            finally
+            {
+                sending.Release();
             }
         }
-        await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "ended", reason = live.Stats().EndReason }, ct);
+        await sending.WaitAsync(ct);
+        try
+        {
+            await WebSocketMessaging.SendJsonAsync(socket, json, new { type = "ended", reason = live.Stats().EndReason }, ct);
+        }
+        finally
+        {
+            sending.Release();
+        }
     }
 
     /// <summary>The header event and the binary payload (frames, then interleaved audio) of one output.</summary>
