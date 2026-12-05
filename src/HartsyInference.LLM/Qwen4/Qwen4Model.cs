@@ -58,12 +58,11 @@ public sealed partial class Qwen4Model : IDisposable
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
-    /// <param name="loraAdapters">LoRA adapters requested on top of the checkpoint; refused by name (the Qwen4 route has no adapter path).</param>
-    public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null, IReadOnlyCollection<string>? loraAdapters = null)
+    public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         RequireQwen4Backend(backend);
-        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust, loraAdapters));
+        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust));
     }
 
     /// <summary>Refuses a backend with no Qwen4 path by name. The CPU and CUDA backends have one; any other backend is refused before it runs an op.</summary>

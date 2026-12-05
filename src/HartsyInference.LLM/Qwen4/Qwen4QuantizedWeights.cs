@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Tensors.Quant;
+using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.ModelAssets.BlockScale;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -26,26 +27,29 @@ internal static class Qwen4QuantizedWeights
     /// <summary>Companion of an NVFP4 weight <c>X.weight</c>: <c>X.weight_scale_2</c>, the scalar F32 global scale.</summary>
     internal const string Nvfp4GlobalSuffix = "_scale_2";
 
-    /// <summary>Decodes block-FP8 <paramref name="key"/> (<c>[rows, cols]</c> F8_E4M3) with its <c>weight_scale_inv</c> grid from the
-    /// file set <paramref name="files"/> into F32 row-major values.</summary>
-    internal static float[] ReadFp8Block(IReadOnlyDictionary<string, SafeTensorFile> files, string key, int blockRows, int blockCols)
+    /// <summary>Decodes block-FP8 <paramref name="key"/> with its <c>_scale_inv</c> grid into F32 row-major values: a rank-2 matrix through
+    /// <see cref="Fp8BlockF32Codec"/>, a rank-3 expert stack through <see cref="Hy4FlashCheckpoint.DequantizeStack"/>. The codec checks the grid.</summary>
+    internal static float[] ReadFp8(IReadOnlyDictionary<string, SafeTensorFile> files, string key, int blockRows, int blockCols)
     {
         string scaleKey = key + Fp8ScaleSuffix;
         if (!files.TryGetValue(scaleKey, out SafeTensorFile? scaleFile))
             throw new InvalidDataException($"Block-FP8 weight '{key}' has no '{scaleKey}' grid; a quantized weight without its scale is refused.");
         int[] shape = files[key].ShapeOf(key);
-        if (shape.Length != 2)
-            throw new InvalidDataException(
-                $"Block-FP8 weight '{key}' has rank {shape.Length}; the Qwen4 reader decodes per-matrix rank-2 weights, not stacked tensors.");
-        byte[] packed = files[key].ReadRawBytes(key, out _);
-        float[] grid = scaleFile.ReadF32(scaleKey, out int[] gridShape);
-        int gridRows = (shape[0] + blockRows - 1) / blockRows, gridCols = (shape[1] + blockCols - 1) / blockCols;
-        if (gridShape.Length != 2 || gridShape[0] != gridRows || gridShape[1] != gridCols)
-            throw new InvalidDataException(
-                $"Block-FP8 weight '{key}' [{shape[0]}, {shape[1]}] with {blockRows}x{blockCols} blocks needs a '{scaleKey}' grid of "
-                + $"[{gridRows}, {gridCols}], not [{string.Join(", ", gridShape)}].");
-        float[] dest = new float[(long)shape[0] * shape[1]];
-        Fp8BlockF32Codec.Dequantize(packed, shape[0], shape[1], grid, blockRows, blockCols, dest);
+        byte[] codes = files[key].ReadRawBytes(key, out _);
+        float[] grid = scaleFile.ReadF32(scaleKey, out _);
+        float[] dest = new float[codes.Length];
+        switch (shape.Length)
+        {
+            case 2:
+                Fp8BlockF32Codec.Dequantize(codes, shape[0], shape[1], grid, blockRows, blockCols, dest);
+                break;
+            case 3:
+                long[] dims = [shape[0], shape[1], shape[2]];
+                Hy4FlashCheckpoint.DequantizeStack(codes, dims, grid, dest, blockRows, blockCols);
+                break;
+            default:
+                throw new InvalidDataException($"Block-FP8 tensor '{key}' has rank {shape.Length}; the reader decodes rank 2 and stacked rank 3.");
+        }
         return dest;
     }
 

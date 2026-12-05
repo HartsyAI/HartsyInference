@@ -6,7 +6,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 
 /// <summary>Every tensor key of a real Qwen4 checkpoint is either needed by the reference (or a quantized companion of one) or is a known skip
 /// (vision tower, MTP drafter, further PLE shards). Reads only config.json and the index; no tensor is loaded. Runs when QWEN4_CHECKPOINT_DIR
-/// names a checkpoint folder; the category filter keeps it out of the CPU lane. The classification rules themselves run on every lane in
+/// names a checkpoint folder; the category filter keeps it out of the CPU lane. The classification rules run on every lane in
 /// <see cref="Qwen4KeyClassificationTests"/>.</summary>
 [Trait("Category", "Integration")]
 public sealed class Qwen4RealCheckpointKeysTests
@@ -27,7 +27,7 @@ public sealed class Qwen4RealCheckpointKeysTests
         using JsonDocument index = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "model.safetensors.index.json")));
         List<string> present = index.RootElement.GetProperty("weight_map").EnumerateObject().Select(p => p.Name).ToList();
 
-        Qwen4ReferenceModel.KeyClassification c = Qwen4ReferenceModel.ClassifyKeys(cfg, present);
+        Qwen4KeyOracle.Classification c = Qwen4KeyOracle.Classify(cfg, present);
         HashSet<string> needed = c.Needed.ToHashSet(StringComparer.Ordinal);
         List<string> missing = Qwen4ReferenceModel.RequiredTensorKeys(cfg).Where(k => !needed.Contains(k)).ToList();
         Assert.True(missing.Count == 0, $"{missing.Count} required tensors are absent, first: {(missing.Count > 0 ? missing[0] : "")}");

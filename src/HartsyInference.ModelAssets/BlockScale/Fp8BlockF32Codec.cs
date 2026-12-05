@@ -25,8 +25,16 @@ public static unsafe class Fp8BlockF32Codec
         {
             throw new ArgumentException($"A block-FP8 weight is a rank-2 F8_E4M3 tensor, not {weight.Shape} {weight.DType.Name}.", nameof(weight));
         }
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockCols);
         long rows = weight.Shape[0], cols = weight.Shape[1];
-        CheckScaleGrid(rows, cols, scaleInv.Shape, blockRows, blockCols, nameof(scaleInv));
+        long gridRows = (rows + blockRows - 1) / blockRows, gridCols = (cols + blockCols - 1) / blockCols;
+        if (scaleInv.Shape.Rank != 2 || scaleInv.Shape[0] != gridRows || scaleInv.Shape[1] != gridCols)
+        {
+            throw new ArgumentException(
+                $"A [{rows}, {cols}] FP8 weight with {blockRows}x{blockCols} blocks needs a [{gridRows}, {gridCols}] scale, not {scaleInv.Shape}.",
+                nameof(scaleInv));
+        }
         Tensor scales = scaleInv.DType == DType.F32 ? scaleInv : scaleInv.CastTo(DType.F32);
         Tensor output = new(new TensorShape(rows, cols), DType.F32);
         try
@@ -47,7 +55,7 @@ public static unsafe class Fp8BlockF32Codec
 
     /// <summary>The span form of <see cref="Dequantize(Tensor, Tensor, int, int)"/>: <paramref name="packed"/> is the whole
     /// <c>[rows, cols]</c> E4M3 matrix, one byte per element, <paramref name="scaleGrid"/> the F32 row-major scale grid, and
-    /// <paramref name="dest"/> receives <c>rows * cols</c> floats. Host callers that hold bytes (the safetensors reader) use this form.</summary>
+    /// <paramref name="dest"/> receives <c>rows * cols</c> floats. This is the only length check on the grid.</summary>
     public static void Dequantize(ReadOnlySpan<byte> packed, long rows, long cols, ReadOnlySpan<float> scaleGrid, int blockRows, int blockCols, Span<float> dest)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
@@ -56,11 +64,9 @@ public static unsafe class Fp8BlockF32Codec
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockCols);
         if (packed.Length != rows * cols) throw new ArgumentException($"A [{rows}, {cols}] E4M3 matrix is {rows * cols} bytes, not {packed.Length}.", nameof(packed));
         if (dest.Length != rows * cols) throw new ArgumentException($"A [{rows}, {cols}] matrix needs {rows * cols} floats, not {dest.Length}.", nameof(dest));
-        long gridCols = (cols + blockCols - 1) / blockCols;
-        long gridRows = (rows + blockRows - 1) / blockRows;
+        long gridRows = (rows + blockRows - 1) / blockRows, gridCols = (cols + blockCols - 1) / blockCols;
         if (scaleGrid.Length != gridRows * gridCols)
             throw new ArgumentException($"A [{rows}, {cols}] FP8 weight with {blockRows}x{blockCols} blocks needs a [{gridRows}, {gridCols}] scale grid, not {scaleGrid.Length} values.", nameof(scaleGrid));
-        if (rows == 0) return;
 
         float[] e4m3 = CheckpointConvertUtils.E4M3Table;
         fixed (byte* src = packed)
@@ -80,18 +86,6 @@ public static unsafe class Fp8BlockF32Codec
                     for (long c = c0; c < end; c++) rowDst[c] = e4m3[rowSrc[c]] * s;
                 }
             });
-        }
-    }
-
-    /// <summary>Checks that a scale grid has the shape a <paramref name="rows"/> x <paramref name="cols"/> weight with these blocks needs.</summary>
-    public static void CheckScaleGrid(long rows, long cols, TensorShape scale, int blockRows, int blockCols, string paramName)
-    {
-        long gridRows = (rows + blockRows - 1) / blockRows, gridCols = (cols + blockCols - 1) / blockCols;
-        if (scale.Rank != 2 || scale[0] != gridRows || scale[1] != gridCols)
-        {
-            throw new ArgumentException(
-                $"A [{rows}, {cols}] FP8 weight with {blockRows}x{blockCols} blocks needs a [{gridRows}, {gridCols}] scale, not {scale}.",
-                paramName);
         }
     }
 }
