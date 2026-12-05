@@ -1547,6 +1547,14 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   commit, not the VAE decode. That commit held every transformer block's full keys and values and then sliced them all, beside about 10 GB of codec weights
   placed before the denoise (derived from the code and the log; after the fix 640x832, 640x1024 and 640x1280 completed on the 4090, JOB B1e). Slice each block as it finishes, place codecs only around their decodes, and plan
   both peaks before the load (`DuoMemoryPlan`).
+- **A Duo conversation that takes 200 to 500 s per 0.708 s chunk is reading its DiT from disk again every step, and the cgroup cap may not be why.** Check
+  it in this order on a Linux host (J6, the INT8 release under a 56 GiB cap on the GPU box, 2026-12-05, one run): `memory.max` against the user slice, then
+  `memory.events` and `/proc/vmstat` for `pgsteal_direct` (0 there) against `pgsteal_kswapd` (118 million): no direct reclaim means the cap is not squeezing
+  the process. Then `MemFree` and `Cached` (0.4 GiB and 40.8 GB: the host itself was full), the resident share of each DiT shard (8.0 to 8.3 GiB of
+  20.0 GiB, the latest-read shards whole and the others at 2 to 4 percent), and the disk's read rate against the refault rate (220 to 270 MB/s against
+  56,000 to 66,000 pages/s: every page read was read again). A GGUF cache the Intent already uploaded can stay mapped and resident (16.7 GB, `RssFile` 19.8 GiB),
+  taking page cache the DiT needs; a fix that gives those pages back is a draft (PR #1647), with no result for its on arm yet. This diagnosis is of that one run; JOB B1c's
+  40G against 54G question stays open ([run](../Research/DUO_V1_WEIGHTS.md#conversations-on-released-weights-gpu-box-report-of-2026-12-05)).
 - **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
   noise from one `torch.Generator`; seeding each draw with `seed + i` reproduces only the first. Keep the stream (`TorchCompatibleNoise.Stream`) and replay the
   reference's draws in call order when comparing.
