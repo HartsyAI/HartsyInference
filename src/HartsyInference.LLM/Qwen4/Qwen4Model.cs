@@ -24,6 +24,9 @@ public sealed partial class Qwen4Model : IDisposable
     /// <summary>The backend the final norm and lm_head run on: the last stage's.</summary>
     private readonly IBackend _outBackend;
 
+    /// <summary>True when experts are released after each use (single device); false when a split holds them resident.</summary>
+    private readonly bool _releaseExperts;
+
     private readonly Qwen4Config _cfg;
 
     /// <summary>The parsed checkpoint config.</summary>
@@ -53,6 +56,7 @@ public sealed partial class Qwen4Model : IDisposable
             for (int i = stage.StartLayer; i < stage.EndLayer; i++) _layerBackends[i] = stage.Backend;
         }
         _outBackend = placement.LastBackend;
+        _releaseExperts = placement.IsSingle;
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _valueOrder = loaded.ValueHeadOrder;
