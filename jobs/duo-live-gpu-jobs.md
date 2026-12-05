@@ -5,7 +5,7 @@ downloads, no installs, no Python, and nothing is deleted. Everything is written
 the B7 conversation jobs use. The only exception is the build: a worktree inside the box's existing checkout (`$REPO`). Nothing goes on `/`
 outside that worktree.
 
-**Code.** Build the B9 PR (branch `feat/duo-live-route`) (PR #1635) at head `dc5140dc20fed49cd4a2d2d5c22d7feec0fcdd9d`, or at a later head only if
+**Code.** Build the B9 PR (branch `feat/duo-live-route`) (PR #1635) at head `47edc3dfcdb5662289e5eefbdaa074037a794a73`, or at a later head only if
 the manager names one. Record `git rev-parse HEAD` in every report.
 
 **What it measures (an L7-style soak; not parity).** The API server runs `GET /v1/native/duo/ws`. A scripted client (`tools/DuoLiveClient`, C#,
@@ -95,7 +95,7 @@ df -h / /mnt/model-storage && free -g && nvidia-smi -L && nvidia-smi --query-gpu
 If any is missing, run those B7 jobs first (J0, J0b and J0c need no GPU) and report that. This job builds no release folder.
 
 ```
-cd $REPO && git fetch origin feat/duo-live-route && git worktree add $WT dc5140dc20fed49cd4a2d2d5c22d7feec0fcdd9d && cd $WT && git rev-parse HEAD | tee $W/logs/l0-sha.log
+cd $REPO && git fetch origin feat/duo-live-route && git worktree add $WT 47edc3dfcdb5662289e5eefbdaa074037a794a73 && cd $WT && git rev-parse HEAD | tee $W/logs/l0-sha.log
 timeout 1500 dotnet build src/HartsyInference.API/HartsyInference.API.csproj -c Release -f net10.0 > $W/logs/l0-build.log 2>&1; echo "api exit $?" >> $W/logs/l0-build.log
 timeout 600 dotnet build tools/DuoLiveClient/DuoLiveClient.csproj -c Release > $W/logs/l0-build-client.log 2>&1; echo "client exit $?" >> $W/logs/l0-build-client.log
 tail -3 $W/logs/l0-build.log $W/logs/l0-build-client.log

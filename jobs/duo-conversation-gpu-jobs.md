@@ -6,7 +6,7 @@ a worktree inside the box's existing checkout (`$REPO`), as the earlier Duo jobs
 deleted.
 
 **Code.** Build the API PR (branch `feat/duo-conversation-api`, stacked on #1628 and #1625, so it holds the CLI too) at head
-`27f0cb0e8c2d129ac2d438eeae346addb21aa6c0`, or at a later head only if the manager names one. Record `git rev-parse HEAD` in every report.
+`7be1389b12c1dc8cddcdaa253d5aba65c4df735d`, or at a later head only if the manager names one. Record `git rev-parse HEAD` in every report.
 
 **What it measures.** The jobs run a scripted conversation through `hartsy duo`:
 
@@ -89,7 +89,7 @@ The conversation reads one folder that holds `realization/`, `codec/`, `intent/`
 `realization/` is a real directory whose entries link to the 1.2 folder. That way the merged repack and the AdaLN tables can sit in it.
 
 ```
-cd $REPO && git fetch origin feat/duo-conversation-api && git worktree add $WT 27f0cb0e8c2d129ac2d438eeae346addb21aa6c0 && cd $WT && git rev-parse HEAD | tee $W/logs/j0-sha.log
+cd $REPO && git fetch origin feat/duo-conversation-api && git worktree add $WT 7be1389b12c1dc8cddcdaa253d5aba65c4df735d && cd $WT && git rev-parse HEAD | tee $W/logs/j0-sha.log
 timeout 1500 dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -c Release -f net10.0 > $W/logs/j0-build.log 2>&1; echo "cli exit $?" >> $W/logs/j0-build.log
 timeout 600 dotnet build tools/DuoRepack/DuoRepack.csproj -c Release -f net10.0 >> $W/logs/j0-build.log 2>&1; echo "repack exit $?" >> $W/logs/j0-build.log; tail -4 $W/logs/j0-build.log
 ls -la $R12 $R12/realization $B/intent $B/intent_adapter $B/codec > $W/logs/j0-ls.log 2>&1; cat $W/logs/j0-ls.log
