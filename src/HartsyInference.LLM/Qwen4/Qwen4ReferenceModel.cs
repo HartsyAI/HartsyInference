@@ -1,3 +1,5 @@
+using HartsyInference.LLM.Transformer;
+using HartsyInference.Core.Tensors;
 using System.Text.Json;
 using HartsyInference.LLM.Transformer.Mhc;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
@@ -92,12 +94,81 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         {
             FuseExperts(w, cfg, i);
         }
+        Dictionary<string, Tensor> matrices = new(StringComparer.Ordinal);
+        int vocab = cfg.VocabSize, d = cfg.HiddenSize;
+        matrices[Prefix + "embed_tokens.weight"] = Matrix(w[Prefix + "embed_tokens.weight"], vocab, d, owned);
+        matrices["lm_head.weight"] = Matrix(w["lm_head.weight"], vocab, d, owned);
+        for (int i = 0; i < cfg.NumLayers; i++)
+        {
+            MatricesFromFloats(w, cfg, i, matrices, owned);
+        }
+        return Assemble(cfg, w, matrices, fileOf, owned, null);
+    }
+
+    /// <summary>Builds the trunk's weights from the host floats and the matrices already prepared: the PLE layers, which read their
+    /// projections from <paramref name="w"/> and the n-gram table from <paramref name="fileOf"/>.</summary>
+    internal static Qwen4Weights Assemble(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, Tensor> matrices,
+        Dictionary<string, IRowTable> fileOf, List<IDisposable> owned, int[]? valueHeadOrder)
+    {
         Dictionary<int, Qwen4PleLayer> ple = [];
         foreach (int layer in cfg.PleLayers)
         {
             ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
         }
-        return new Qwen4Weights(cfg, w, ple, owned);
+        return new Qwen4Weights(cfg, w, matrices, ple, owned, valueHeadOrder);
+    }
+
+    /// <summary>An F32 matrix copied from <paramref name="values"/>, owned by <paramref name="owned"/>.</summary>
+    internal static Tensor Matrix(float[] values, int rows, int cols, List<IDisposable> owned)
+    {
+        Tensor t = HostMath.Tensor(values.AsSpan(0, rows * cols), rows, cols);
+        owned.Add(t);
+        return t;
+    }
+
+    /// <summary>The backend matrices of layer <paramref name="i"/>, copied from its host floats: the HF names the trunk multiplies,
+    /// with the input projection split into its q/k and value parts and the fused experts split per expert.</summary>
+    private static void MatricesFromFloats(Dictionary<string, float[]> w, Qwen4Config cfg, int i, Dictionary<string, Tensor> m, List<IDisposable> owned)
+    {
+        int d = cfg.HiddenSize, Hv = cfg.LinearNumValueHeads, dv = cfg.LinearValueHeadDim, Hk = cfg.LinearNumKeyHeads, dk = cfg.LinearKeyHeadDim;
+        string p = Prefix + $"layers.{i}.";
+        if (cfg.IsLinear(i))
+        {
+            string la = p + "linear_attn.";
+            int qkRows = 2 * Hk * dk, valueRows = Hv * dv;
+            float[] qkv = w[la + "in_proj_qkv.weight"];
+            m[la + "in_proj_qk.weight"] = Matrix(qkv, qkRows, d, owned);
+            m[la + "in_proj_v.weight"] = Matrix(qkv.AsSpan(qkRows * d).ToArray(), valueRows, d, owned);
+            m[la + "in_proj_z.weight"] = Matrix(w[la + "in_proj_z.weight"], valueRows, d, owned);
+            m[la + "in_proj_b.weight"] = Matrix(w[la + "in_proj_b.weight"], Hv, d, owned);
+            m[la + "in_proj_a.weight"] = Matrix(w[la + "in_proj_a.weight"], Hv, d, owned);
+            m[la + "out_proj.weight"] = Matrix(w[la + "out_proj.weight"], d, valueRows, owned);
+        }
+        else
+        {
+            string sa = p + "self_attn.";
+            m[sa + "q_proj.weight"] = Matrix(w[sa + "q_proj.weight"], cfg.NumHeads * 2 * cfg.HeadDim, d, owned);
+            m[sa + "k_proj.weight"] = Matrix(w[sa + "k_proj.weight"], cfg.NumKvHeads * cfg.HeadDim, d, owned);
+            m[sa + "v_proj.weight"] = Matrix(w[sa + "v_proj.weight"], cfg.NumKvHeads * cfg.HeadDim, d, owned);
+            m[sa + "o_proj.weight"] = Matrix(w[sa + "o_proj.weight"], d, cfg.NumHeads * cfg.HeadDim, owned);
+        }
+        string mp = p + "mlp.";
+        int E = cfg.NumExperts, I = cfg.MoeIntermediateSize, Is = cfg.SharedExpertIntermediateSize;
+        m[mp + "gate.weight"] = Matrix(w[mp + "gate.weight"], E, d, owned);
+        if (Is > 0)
+        {
+            m[mp + "shared_expert.gate_proj.weight"] = Matrix(w[mp + "shared_expert.gate_proj.weight"], Is, d, owned);
+            m[mp + "shared_expert.up_proj.weight"] = Matrix(w[mp + "shared_expert.up_proj.weight"], Is, d, owned);
+            m[mp + "shared_expert.down_proj.weight"] = Matrix(w[mp + "shared_expert.down_proj.weight"], d, Is, owned);
+            m[mp + "shared_expert_gate.weight"] = Matrix(w[mp + "shared_expert_gate.weight"], 1, d, owned);
+        }
+        float[] gateUp = w[mp + "experts.gate_up_proj"], down = w[mp + "experts.down_proj"];
+        for (int e = 0; e < E; e++)
+        {
+            m[mp + $"experts.{e}.gate_proj.weight"] = Matrix(gateUp.AsSpan(e * 2 * I * d, I * d).ToArray(), I, d, owned);
+            m[mp + $"experts.{e}.up_proj.weight"] = Matrix(gateUp.AsSpan(e * 2 * I * d + I * d, I * d).ToArray(), I, d, owned);
+            m[mp + $"experts.{e}.down_proj.weight"] = Matrix(down.AsSpan(e * d * I, d * I).ToArray(), d, I, owned);
+        }
     }
 
     /// <inheritdoc/>

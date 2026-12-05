@@ -12,9 +12,9 @@ public sealed partial class Qwen4Model
     {
         string sa = Prefix + $"layers.{layer}.self_attn.";
         int Hq = _cfg.NumHeads, Hkv = _cfg.NumKvHeads, hd = _cfg.HeadDim, R = _cfg.RotaryDim, d = _d;
-        float[] qFull = HostMath.Linear(h, _w[sa + "q_proj.weight"], T, d, Hq * 2 * hd);   // per head: query block, then gate block
-        float[] kFlat = HostMath.Linear(h, _w[sa + "k_proj.weight"], T, d, Hkv * hd);
-        float[] vFlat = HostMath.Linear(h, _w[sa + "v_proj.weight"], T, d, Hkv * hd);
+        float[] qFull = Lin(h, T, d, Hq * 2 * hd, sa + "q_proj.weight");   // per head: query block, then gate block
+        float[] kFlat = Lin(h, T, d, Hkv * hd, sa + "k_proj.weight");
+        float[] vFlat = Lin(h, T, d, Hkv * hd, sa + "v_proj.weight");
 
         float[] q = new float[T * Hq * hd], gate = new float[T * Hq * hd];
         for (int t = 0; t < T; t++)
@@ -68,7 +68,7 @@ public sealed partial class Qwen4Model
                     int dst = (t * Hq + hh) * hd + c;
                     ctx[dst] = ctxHead[(hh * T + t) * hd + c] * gateSig[dst];
                 }
-        return HostMath.Linear(ctx, _w[sa + "o_proj.weight"], T, Hq * hd, d);
+        return Lin(ctx, T, Hq * hd, d, sa + "o_proj.weight");
     }
 
     /// <summary>Gated DeltaNet: projections, the causal conv and SiLU and the L2 norms (backend conv op), the delta-rule scan with the
@@ -79,10 +79,26 @@ public sealed partial class Qwen4Model
         int Hk = _cfg.LinearNumKeyHeads, Hv = _cfg.LinearNumValueHeads, dk = _cfg.LinearKeyHeadDim, dv = _cfg.LinearValueHeadDim;
         int keyDim = Hk * dk, valueDim = Hv * dv, convDim = ConvDim(), K = _cfg.LinearConvKernel, d = _d;
 
-        float[] qkvMixed = HostMath.Linear(h, _w[la + "in_proj_qkv.weight"], T, d, convDim);
-        float[] z = HostMath.Linear(h, _w[la + "in_proj_z.weight"], T, d, valueDim);
-        float[] alphaRaw = HostMath.Linear(h, _w[la + "in_proj_a.weight"], T, d, Hv);
-        float[] betaRaw = HostMath.Linear(h, _w[la + "in_proj_b.weight"], T, d, Hv);
+        // The query/key rows are grouped as stored; the value rows (and the z, beta and alpha rows) are in the converter's tiled head
+        // order for a GGUF checkpoint, so they are permuted to grouped order here, before the conv and the delta scan read them.
+        float[] qk = Lin(h, T, d, 2 * keyDim, la + "in_proj_qk.weight");
+        float[] v = Lin(h, T, d, valueDim, la + "in_proj_v.weight");
+        float[] z = Lin(h, T, d, valueDim, la + "in_proj_z.weight");
+        float[] alphaRaw = Lin(h, T, d, Hv, la + "in_proj_a.weight");
+        float[] betaRaw = Lin(h, T, d, Hv, la + "in_proj_b.weight");
+        if (_valueOrder is not null)
+        {
+            v = GroupValues(v, T, Hv, dv);
+            z = GroupValues(z, T, Hv, dv);
+            alphaRaw = GroupValues(alphaRaw, T, Hv, 1);
+            betaRaw = GroupValues(betaRaw, T, Hv, 1);
+        }
+        float[] qkvMixed = new float[T * convDim];
+        for (int t = 0; t < T; t++)
+        {
+            Array.Copy(qk, t * 2 * keyDim, qkvMixed, t * convDim, 2 * keyDim);
+            Array.Copy(v, t * valueDim, qkvMixed, t * convDim + 2 * keyDim, valueDim);
+        }
 
         using Tensor mixedT = HostMath.Tensor(qkvMixed, T, convDim);
         using Tensor history = HostMath.Tensor(new float[(K - 1) * convDim], K - 1, convDim);
@@ -107,7 +123,30 @@ public sealed partial class Qwen4Model
             _backend.SsmDeltaPrefillSigmoidGate(outT, state, qT, kT, vT, zT, alphaT, betaT, _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], Hv, dv, dk, Hv / Hk, _cfg.RmsNormEps);
         }
-        return HostMath.Linear(outT.AsReadOnlySpan<float>(), _w[la + "out_proj.weight"], T, valueDim, d);
+        // ssm_out's input columns are in the tiled order: the grouped scan output is tiled back to match the stored columns.
+        float[] scan = outT.AsReadOnlySpan<float>().ToArray();
+        if (_valueOrder is not null) scan = TileValues(scan, T, Hv, dv);
+        return Lin(scan, T, valueDim, d, la + "out_proj.weight");
+    }
+
+    /// <summary>Tiled value rows to grouped: output head <c>g</c> reads tiled head <c>_valueOrder[g]</c>. <paramref name="hd"/> values per head.</summary>
+    private float[] GroupValues(float[] x, int T, int Hv, int hd)
+    {
+        float[] o = new float[x.Length];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < Hv; g++)
+                Array.Copy(x, t * Hv * hd + _valueOrder![g] * hd, o, t * Hv * hd + g * hd, hd);
+        return o;
+    }
+
+    /// <summary>Grouped value heads back to the tiled order the stored <c>ssm_out</c> columns expect (the inverse of <see cref="GroupValues"/>).</summary>
+    private float[] TileValues(float[] x, int T, int Hv, int hd)
+    {
+        float[] o = new float[x.Length];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < Hv; g++)
+                Array.Copy(x, t * Hv * hd + g * hd, o, t * Hv * hd + _valueOrder![g] * hd, hd);
+        return o;
     }
 
     /// <summary>Sparse MoE: a softmax router with top-k and renormalized weights, routed SwiGLU experts (gate rows first in the fused
@@ -116,7 +155,7 @@ public sealed partial class Qwen4Model
     {
         string mp = Prefix + $"layers.{layer}.mlp.";
         int E = _cfg.NumExperts, K = _cfg.NumExpertsPerTok, I = _cfg.MoeIntermediateSize, Is = _cfg.SharedExpertIntermediateSize, d = _d;
-        float[] logits = HostMath.Linear(h, _w[mp + "gate.weight"], T, d, E);
+        float[] logits = Lin(h, T, d, E, mp + "gate.weight");
         using Tensor logitsT = HostMath.Tensor(logits, T, E);
         using Tensor probsT = new(new TensorShape(T, E), DType.F32);
         _backend.SoftmaxRows(probsT, logitsT, T, E);
@@ -148,23 +187,19 @@ public sealed partial class Qwen4Model
         }
 
         float[] outp = new float[T * d];
-        float[] gateUp = _w[mp + "experts.gate_up_proj"], down = _w[mp + "experts.down_proj"];
         for (int e = 0; e < E; e++)
         {
             int n = tokensOf[e].Count;
             if (n == 0) continue;
             float[] x = new float[n * d];
             for (int r = 0; r < n; r++) Array.Copy(h, tokensOf[e][r] * d, x, r * d, d);
-            float[] gu = HostMath.Linear(x, gateUp.AsSpan(e * 2 * I * d, 2 * I * d), n, d, 2 * I);
-            float[] gate = new float[n * I], up = new float[n * I];
-            for (int r = 0; r < n; r++)
-                for (int j = 0; j < I; j++)
-                {
-                    gate[r * I + j] = gu[r * 2 * I + j];
-                    up[r * I + j] = gu[r * 2 * I + I + j];
-                }
+            float[] gate = Lin(x, n, d, I, mp + $"experts.{e}.gate_proj.weight");
+            float[] up = Lin(x, n, d, I, mp + $"experts.{e}.up_proj.weight");
             float[] act = SiluTimes(gate, up, n * I, I);
-            float[] expOut = HostMath.Linear(act, down.AsSpan(e * d * I, d * I), n, I, d);
+            float[] expOut = Lin(act, n, I, d, mp + $"experts.{e}.down_proj.weight");
+            // The routed experts are the bulk of the checkpoint and do not all fit the card: each expert's device copies are released
+            // after use (the backend keeps uploaded weights until freed), so the next token re-uploads only what it routes to.
+            _backend.FreeWeights([_m[mp + $"experts.{e}.gate_proj.weight"], _m[mp + $"experts.{e}.up_proj.weight"], _m[mp + $"experts.{e}.down_proj.weight"]]);
             for (int r = 0; r < n; r++)
             {
                 int t = tokensOf[e][r];
@@ -175,11 +210,11 @@ public sealed partial class Qwen4Model
 
         if (Is > 0)
         {
-            float[] sg = HostMath.Linear(h, _w[mp + "shared_expert.gate_proj.weight"], T, d, Is);
-            float[] su = HostMath.Linear(h, _w[mp + "shared_expert.up_proj.weight"], T, d, Is);
+            float[] sg = Lin(h, T, d, Is, mp + "shared_expert.gate_proj.weight");
+            float[] su = Lin(h, T, d, Is, mp + "shared_expert.up_proj.weight");
             float[] sAct = SiluTimes(sg, su, T * Is, Is);
-            float[] sOut = HostMath.Linear(sAct, _w[mp + "shared_expert.down_proj.weight"], T, Is, d);
-            float[] dots = HostMath.Linear(h, _w[mp + "shared_expert_gate.weight"], T, d, 1);
+            float[] sOut = Lin(sAct, T, Is, d, mp + "shared_expert.down_proj.weight");
+            float[] dots = Lin(h, T, d, 1, mp + "shared_expert_gate.weight");
             using Tensor dotT = HostMath.Tensor(dots, T, 1);
             using Tensor gateT = new(new TensorShape(T, 1), DType.F32);
             _backend.Sigmoid(gateT, dotT);
