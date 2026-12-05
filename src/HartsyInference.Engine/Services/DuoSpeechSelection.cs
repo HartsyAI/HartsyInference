@@ -119,7 +119,13 @@ public sealed record DuoSpeechSelection
         {
             ModelSelector selector = ModelSelector.Parse(reference);
             string repo = SttCatalog.Resolve(selector.Id).ResolveRepo(selector.Variant ?? reference.Trim());
-            string folder = Path.Combine(AudioModelRoot.Location(), "stt", repo.Replace("/", "--", StringComparison.Ordinal));
+            string stt = Path.GetFullPath(Path.Combine(AudioModelRoot.Location(), "stt"));
+            string folder = Path.GetFullPath(Path.Combine(stt, repo.Replace("/", "--", StringComparison.Ordinal)));
+            // A variant may carry a repo id; one that is not a single folder name (a '\' or '..') would leave the models root.
+            if (!string.Equals(Path.GetDirectoryName(folder), stt, StringComparison.Ordinal) || repo.Contains("..", StringComparison.Ordinal))
+            {
+                throw new ArgumentException($"Speech model '{reference}' does not name a Whisper repo folder (owner/name).", nameof(reference));
+            }
             if (MissingWhisperFiles(folder) is { } missing)
             {
                 string shown = Path.GetRelativePath(RepoPaths.ModelsRoot(), folder).Replace('\\', '/');

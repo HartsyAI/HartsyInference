@@ -97,6 +97,8 @@ public sealed class DuoSpeechSelectionTests : IDisposable
     [InlineData(null, "whispr:base", "Speech model 'whispr:base' is neither a Whisper id")]
     [InlineData(null, "moonshine:tiny", "Speech model 'moonshine:tiny' is neither a Whisper id")]
     [InlineData("deepspeech", "whisper:base", "Unknown speech engine 'deepspeech'; use whisper or qwen3-asr.")]
+    [InlineData(null, @"whisper:a/..\..\..\x", @"Speech model 'whisper:a/..\..\..\x' does not name a Whisper repo folder")]
+    [InlineData(null, "whisper:a/../../x", "Speech model 'whisper:a/../../x' does not name a Whisper repo folder")]
     public void UnknownReferencesAndEngines_AreRefused(string? engine, string reference, string expected) =>
         Assert.StartsWith(expected, DuoSpeechSelection.Refusal(engine, reference), StringComparison.Ordinal);
 

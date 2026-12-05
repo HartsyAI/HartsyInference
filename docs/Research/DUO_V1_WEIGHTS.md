@@ -254,8 +254,8 @@ two choices mean the decisions are not parity with upstream.
     it comes from `config.json`.
   - `qwen3-asr` takes a release's speech folder, the one holding `recognizer/` and `forced-aligner/` (`<release>/speech`). It opens
     through `Qwen3AsrDuoUserSpeechTranscriber.Open`, outside the engine's model cache; the conversation releases it inside its device slots.
-  - The memory plan does not count the recogniser: it places its weights at its first decode, on the Realization's device. That is about
-    0.3 GB for whisper-base, but about 6.8 GB for Qwen3-ASR.
+  - The memory plan does not count the recogniser. Its weights are expected on the Realization's device by its first decode (read from the
+    code, not measured): about 0.3 GB for whisper-base, but about 6.8 GB for Qwen3-ASR.
   - Refusals name no absolute path, so they can reach an HTTP client.
 - **CLI.** `hartsy duo <folder>` runs a scripted conversation offline.
   - `script.json` names the description, the portrait, an optional user still, and timestamped `text` or `wav` turns.

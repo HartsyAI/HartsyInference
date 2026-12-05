@@ -59,6 +59,7 @@ public sealed class DuoSpeechGateTests : IDisposable
     [Theory]
     [InlineData("whisper:base", null, 404, "speechModel: Whisper model 'whisper:base' is not on disk")]
     [InlineData("../outside", null, 400, "outside the models root")]
+    [InlineData(@"whisper:a/..\..\..\x", null, 400, "does not name a Whisper repo folder")]
     [InlineData("release", "qwen3-asr", 404, "speechModel: The speech folder has no recognizer/config.json")]
     [InlineData("release", null, 404, "speechModel: The Whisper model folder has no vocab.json")]
     [InlineData("whisper:base", "deepspeech", 400, "speechEngine: Unknown speech engine 'deepspeech'")]
