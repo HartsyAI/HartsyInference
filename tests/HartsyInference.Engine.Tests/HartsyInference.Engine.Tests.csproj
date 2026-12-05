@@ -81,4 +81,8 @@
     <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
     <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
+  </ItemGroup>
 </Project>
