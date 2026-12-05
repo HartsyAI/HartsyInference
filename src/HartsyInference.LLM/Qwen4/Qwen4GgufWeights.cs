@@ -25,6 +25,8 @@ internal static class Qwen4GgufWeights
         try
         {
             Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
+            long pleTableWidth = cfg.PleLayers.Count() == 0 ? 0 : Raw(t, "per_layer_token_embd.weight").Shape[1];
+            cfg = WithPleTotal(cfg, pleTableWidth);
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             Dictionary<string, Tensor> m = new(StringComparer.Ordinal);
             int[] order = ValueHeadOrder(cfg);
@@ -37,6 +39,19 @@ internal static class Qwen4GgufWeights
             foreach (IDisposable d in owned) d.Dispose();
             throw;
         }
+    }
+
+    /// <summary>The PLE layer's total embedding width is the table's row width times its heads: each head's block is written into one
+    /// embedding of that size. The qwen4exp GGUF stores the per-head row width under <c>embedding_length_per_layer_input</c> (128 for the
+    /// 35B-A3B, whose config says <c>ple_embed_dim</c> 2048 = 128 × 16 heads), so the total is taken from the table, not from that key.</summary>
+    /// <param name="cfg">The config read from the GGUF metadata.</param>
+    /// <param name="tableWidth">The row width of <c>per_layer_token_embd.weight</c>.</param>
+    internal static Qwen4Config WithPleTotal(Qwen4Config cfg, long tableWidth)
+    {
+        if (cfg.PleLayers.Count() == 0) return cfg;
+        int heads = (cfg.NgramSize - 1) * cfg.HeadsPerNgram;
+        int total = checked((int)(tableWidth * heads));
+        return total == cfg.PleEmbedDim ? cfg : cfg with { PleEmbedDim = total };
     }
 
     /// <summary>The tiled value-head order: grouped head <c>g</c> is tiled index <c>(g % R) * K + g / R</c>, the inverse of the converter's tiling.</summary>
