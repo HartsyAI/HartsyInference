@@ -32,6 +32,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     private readonly CheckpointSource _source;
     private readonly List<Tensor> _owned;
     private readonly EncodedPromptCache _cache = new(Streams.Length);
+    private int[]? _lastDirectVlmLengths;
     private int _disposed;
 
     private MingTextEncoder(MingConditioningEncoder encoder, ILlmTokenizer tokenizer, CheckpointSource source, List<Tensor> owned)
@@ -44,6 +45,15 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
 
     /// <inheritdoc/>
     public IReadOnlyList<string> StreamNames => Streams;
+
+    /// <summary>Rows per prompt in the connector stream: the query rows (256).</summary>
+    public int ConnectorStreamRows => MingPrompt.QueryRows;
+
+    /// <summary>Width of the connector stream (<c>proj_out</c>'s output, 2560 for Ming-Image).</summary>
+    public int ConnectorStreamWidth => _encoder.ConditioningWidth;
+
+    /// <summary>Width of the directvlm stream (<c>proj_directvlm</c>'s output, 3840 for Ming-Image).</summary>
+    public int DirectVlmStreamWidth => _encoder.DirectVlmWidth;
 
     /// <summary>Opens the Ming-Image text encoder file at <paramref name="path"/> (a Comfy-Org <c>text_encoders/ming_image_0.2_ling_mini_2.0_*.safetensors</c>).</summary>
     /// <exception cref="FileNotFoundException">The file is missing.</exception>
@@ -121,22 +131,26 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         }
         int discriminator = prompts.Count;
         int[] keyIds = [.. key];
-        // The lengths are a function of the ids, so they are computed once here for cached and fresh results alike: the connector's is the
-        // query rows, the directvlm's is each prompt's real length (the rows the kept-row rule keeps).
-        IReadOnlyList<int> directvlmLengths = ids.Select(i => MingPrompt.RealLength(i, MingTokens.Real)).ToArray();
-        IReadOnlyList<int> connectorLengths = Enumerable.Repeat(MingPrompt.QueryRows, prompts.Count).ToArray();
-        if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm))
-            return Result(connector!, directvlm!, connectorLengths, directvlmLengths);
+        // One source for the lengths: the encoder's DirectVlmLengths. A cache hit has the same ids, so the lengths of the last store are its lengths.
+        if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm)
+            && _lastDirectVlmLengths is not null)
+            return Result(connector!, directvlm!, _lastDirectVlmLengths);
 
         MingConditioningStreams streams = _encoder.Encode(backend, ids);
         _cache.Store(0, keyIds, discriminator, streams.Connector);
         _cache.Store(1, keyIds, discriminator, streams.DirectVlm);
-        return Result(streams.Connector, streams.DirectVlm, connectorLengths, directvlmLengths);
+        _lastDirectVlmLengths = streams.DirectVlmLengths;
+        return Result(streams.Connector, streams.DirectVlm, streams.DirectVlmLengths);
     }
 
-    private static NamedConditioning Result(Tensor connector, Tensor directvlm, IReadOnlyList<int> connectorLengths, IReadOnlyList<int> directvlmLengths) =>
+    /// <summary>The result of a batch: the connector's length is the query-row count for every prompt.</summary>
+    private static NamedConditioning Result(Tensor connector, Tensor directvlm, IReadOnlyList<int> directvlmLengths) =>
         new(new Dictionary<string, Tensor>(StringComparer.Ordinal) { [ConnectorStream] = connector, [DirectVlmStream] = directvlm },
-            new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal) { [ConnectorStream] = connectorLengths, [DirectVlmStream] = directvlmLengths });
+            new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal)
+            {
+                [ConnectorStream] = Enumerable.Repeat(MingPrompt.QueryRows, directvlmLengths.Count).ToArray(),
+                [DirectVlmStream] = directvlmLengths,
+            });
 
     /// <inheritdoc/>
     public IEnumerable<Tensor> EnumerateWeights() => _encoder.EnumerateWeights();

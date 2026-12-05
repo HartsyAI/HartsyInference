@@ -274,6 +274,13 @@ public static class MingDirectVlm
             throw new ArgumentException("The directvlm norm must span the three taps.", nameof(norm));
         if (batch == 0 || final.Count != batch || tap4.Count != batch || tap11.Count != batch)
             throw new ArgumentException("Every prompt needs its final state and both taps.", nameof(kept));
+        for (int b = 0; b < batch; b++)
+        {
+            long need = (long)kept[b].Length * hidden;
+            if (final[b].Length < need || tap4[b].Length < need || tap11[b].Length < need)
+                throw new ArgumentException($"Prompt {b} has {kept[b].Length} rows but its states hold fewer; every kept-mask row needs its three tap rows.", nameof(final));
+        }
+        // Rows at or past a prompt's own kept length are batch padding (the stream is padded to the longest prompt), so they stay zero here.
         int cut = CutLength(kept);
         float[] input = new float[(long)batch * cut * width];
         for (int b = 0; b < batch; b++)

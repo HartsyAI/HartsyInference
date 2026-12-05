@@ -36,6 +36,9 @@ public sealed class MingTextEncoderIntegrationTests
         using MingTextEncoder encoder = MingTextEncoder.Load(RequiresMingW4A8FileFactAttribute.DefaultPath);
 
         Assert.Equal(new[] { MingTextEncoder.ConnectorStream, MingTextEncoder.DirectVlmStream }, encoder.StreamNames);
+        Assert.Equal(256, encoder.ConnectorStreamRows);
+        Assert.Equal(2560, encoder.ConnectorStreamWidth);
+        Assert.Equal(3840, encoder.DirectVlmStreamWidth);
         Assert.NotEmpty(encoder.EnumerateWeights());
     }
 }

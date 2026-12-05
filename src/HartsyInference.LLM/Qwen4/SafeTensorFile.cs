@@ -84,8 +84,6 @@ public sealed class SafeTensorFile : IDisposable
         }
     }
 
-    /// <summary>Reads <paramref name="rowCount"/> rows of a 2-D F32 or BF16 tensor starting at <paramref name="firstRow"/>, as F32 with
-    /// the row width of the tensor. Positional reads only, so a table far larger than RAM can be gathered row by row.</summary>
     /// <summary>Reads one tensor's stored bytes unconverted (for example a <c>U8</c> embedded file such as a tokenizer's JSON).</summary>
     public byte[] ReadBytes(string key)
     {
@@ -96,6 +94,8 @@ public sealed class SafeTensorFile : IDisposable
         return raw;
     }
 
+    /// <summary>Reads <paramref name="rowCount"/> rows of a 2-D F32 or BF16 tensor starting at <paramref name="firstRow"/>, as F32 with
+    /// the row width of the tensor. Positional reads only, so a table far larger than RAM can be gathered row by row.</summary>
     public float[] ReadRowsF32(string key, long firstRow, int rowCount, out int width)
     {
         if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");

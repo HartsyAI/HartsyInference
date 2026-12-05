@@ -55,6 +55,12 @@ public static class MingPrompt
     public static int[] WithQueryBlock(ReadOnlySpan<int> realIds, MingTokens tokens)
     {
         ArgumentNullException.ThrowIfNull(tokens);
+        // A query-block id in the real ids (however the tokenizer produced it) would misplace the block: refused by id, not only by text.
+        foreach (int id in realIds)
+        {
+            if (id == tokens.ImageStart || id == tokens.ImagePatch || id == tokens.ImageEnd)
+                throw new NotSupportedException($"The real prompt ids contain query-block token {id}; the block is built by the engine only.");
+        }
         int[] ids = new int[realIds.Length + BlockRows];
         realIds.CopyTo(ids);
         ids[realIds.Length] = tokens.ImageStart;
