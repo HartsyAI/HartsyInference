@@ -3,6 +3,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Models.MossVl;
 
@@ -116,7 +117,7 @@ public sealed partial class TextService
     {
         if (availableKb < 0 || !Directory.Exists(folder))
             return;
-        long shardBytes = Directory.EnumerateFiles(folder, "*.safetensors").Sum(f => new FileInfo(f).Length);
+        long shardBytes = Directory.EnumerateFiles(folder, "*.safetensors").Sum(LinkedFileLength.Of);
         const long MarginBytes = 4L << 30;
         // BF16 shards widen 2x. A quantized folder widens 4x (FP8) to 8x (NF4) per quantized projection, but its shards also hold
         // BF16 layers (cross-attention, the first and last blocks, the vision tower) that widen only 2x, and the quantized

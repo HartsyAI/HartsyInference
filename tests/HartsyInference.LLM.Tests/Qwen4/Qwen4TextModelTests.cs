@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
@@ -31,6 +32,27 @@ public sealed class Qwen4TextModelTests
         HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => Qwen4TextModel.RequireLoadable(TinyModel, maxWeightBytes: 1));
         Assert.Contains("holds", ex.Message);
         Assert.Contains("F32", ex.Message);
+    }
+
+    [SymbolicLinkFact]
+    public void RequireLoadable_SizesLinkedShardsByTheirTargets()
+    {
+        // Each link reports its own length (a path's worth of bytes); the shards behind them are about 1.1 MB, over a 64 KiB cap.
+        string folder = Path.Combine(Path.GetTempPath(), "qwen4-linked-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.Copy(Path.Combine(TinyModel, "config.json"), Path.Combine(folder, "config.json"));
+            foreach (string shard in Directory.EnumerateFiles(TinyModel, "*.safetensors"))
+                File.CreateSymbolicLink(Path.Combine(folder, Path.GetFileName(shard)), shard);
+
+            HartsyInferenceException ex = Assert.Throws<HartsyInferenceException>(() => Qwen4TextModel.RequireLoadable(folder, maxWeightBytes: 64 * 1024));
+            Assert.Contains("holds", ex.Message);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
     [Fact]

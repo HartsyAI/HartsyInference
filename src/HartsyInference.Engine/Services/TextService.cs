@@ -1146,7 +1146,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private IReadOnlyList<LlmStagePlan> PlanErnie5Split(string deviceKey, string root, string[] shardDevices)
     {
         Ernie5Config config = Ernie5Config.Load(Path.Combine(root, "config.json"));
-        long checkpointBytes = Directory.EnumerateFiles(root, "*.safetensors").Sum(f => new FileInfo(f).Length);
+        long checkpointBytes = Directory.EnumerateFiles(root, "*.safetensors").Sum(LinkedFileLength.Of);
         // BF16 LM head; the MTP layer and the embedding stay in the average, which errs toward more room per stage.
         long headBytes = 2L * config.VocabSize * config.HiddenSize;
         long perLayer = Math.Max(1, (checkpointBytes - headBytes) / Math.Max(1, config.NumHiddenLayers));
@@ -2222,7 +2222,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (availableKb < 0)
             return;
         long fileBytes;
-        try { fileBytes = new FileInfo(path).Length; }
+        try { fileBytes = LinkedFileLength.Of(path); }
         catch (Exception ex) { Logs.Debug($"[TextService] Could not stat '{path}': {ex.Message}"); return; }
         double availableBytes = availableKb * 1024.0;
         double requiredBytes;

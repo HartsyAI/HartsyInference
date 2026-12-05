@@ -1,6 +1,7 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Runtime;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -138,5 +139,5 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
 
     // The bytes of every .safetensors file the directory holds (the shard index is not read; the sizes are the files' own).
     private static long WeightBytes(string directory) =>
-        Directory.GetFiles(directory, "*.safetensors").Sum(static f => new FileInfo(f).Length);
+        Directory.GetFiles(directory, "*.safetensors").Sum(LinkedFileLength.Of);
 }

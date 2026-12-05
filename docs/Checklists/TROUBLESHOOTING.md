@@ -770,6 +770,11 @@ run-by-run history is in git and in `ROADMAP.md` §3.
 - **Slab granularity matters more than allocation count near VRAM limit.** 256MB slabs OOM'd mid-load on a
   12GB 3060 (Flux ~12GB); 64MB/8MB slabs fit into post-deferred-free gaps. Add an `OnOutOfMemory`
   drain+retry.
+- **Vulkan streams no weights, whatever the recipe declares.** It has no `StreamingCache`, so
+  `BlockStreamingScope.Open` preloads every block; "model supports BlockStreaming" in the memory line is the
+  recipe's capability, not the backend's. A DiT bigger than the card fills it and fails on some later
+  `vkAllocateMemory` (MovieRoll's 33 GB F32 file on a 4090, 2026-12-05). Size fits from the header, and size
+  files with `LinkedFileLength`: a symbolic link's `FileInfo.Length` is its own (83 bytes on that box).
 - **Cache-miss upload buffers must be tracked and drained** or each step leaks one `VkBuffer` per miss
   (Mesa validation catches it, the NVIDIA blob doesn't).
 - **`VkAccessFlags2` sync2 constants are easy to get wrong** and NVIDIA over-flushes so tests pass anyway:
