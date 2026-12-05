@@ -225,6 +225,19 @@ public sealed class MingImageSamplerTests
     }
 
     [Fact]
+    public void ToRgbaBytes_InterleavesTheSameMappedChannelsAsToPixelBytes()
+    {
+        using Tensor decoded = new(new TensorShape(1, 4, 1, 2), DType.F32);
+        float[] values = [-1f, 1f, 0f, 3f, -3f, 0.5f, 2f, -1f];
+        values.CopyTo(decoded.AsSpan<float>());
+
+        byte[] rgba = MingImagePipeline.ToRgbaBytes(decoded);
+
+        Assert.Equal(new byte[] { 0, 128, 0, 255, 255, 255, 191, 0 }.Length, rgba.Length);
+        Assert.Equal(new byte[] { 0, 128, 0, 255, 255, 255, 191, 0 }, rgba);
+    }
+
+    [Fact]
     public void DenoisePrompt_CutsTheDirectvlmStreamToThePromptsOwnRows_AsTheTwelveRowStreamWouldBe()
     {
         using IBackend cpu = new CpuBackend();

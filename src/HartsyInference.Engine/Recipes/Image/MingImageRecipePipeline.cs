@@ -1,5 +1,6 @@
 using System.Globalization;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
@@ -18,17 +19,21 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>A Ming-Image pipeline built from a resolved package. The text encoder is loaded once and kept, so its files are read
-/// once. Device residency moves instead of being re-read: before the encoder stages, the DiT's and the VAE's device state is freed
-/// when the encoder shares their backend; the encoder's device weights are freed after encoding; the DiT is staged again before it
-/// denoises. A prompt the encoder already holds (<see cref="MingTextEncoder.IsCached"/>) skips all of that.</summary>
+/// <summary>A Ming-Image pipeline. Side models are fetched on the first generation that passes the request refusals, not at
+/// construction. The text encoder is loaded once and kept, so its files are read once. Device residency moves instead of being
+/// re-read: before the encoder stages, the DiT's and the VAE's device state is freed when the encoder shares their backend; the
+/// encoder's device weights are freed after encoding; the DiT is staged again before it denoises. A prompt the encoder already holds
+/// (<see cref="MingTextEncoder.IsCached"/>) skips all of that.</summary>
 public sealed class MingImageRecipePipeline : IRecipePipeline
 {
-    private readonly MingImagePackage _package;
+    private readonly string _ditPath;
+    private readonly string? _variantName;
+    private readonly string? _textEncoderOverride;
     private readonly IBackend _backend;
     private readonly IBackend _textBackend;
     private readonly IBackend[] _transformerBackends;
 
+    private MingImagePackage? _package;
     private MingTextEncoder? _encoder;
     private MingImagePipeline? _pipeline;
     private ZImageTransformer? _transformer;
@@ -38,10 +43,13 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private bool _denoiserResident;
     private int _disposed;
 
-    /// <summary>Holds the resolved package and the backends. Nothing heavy loads until the first <see cref="Generate"/>.</summary>
-    public MingImageRecipePipeline(MingImagePackage package, IBackend backend, IBackend textBackend, IBackend[] transformerBackends)
+    /// <summary>Holds the DiT path, the variant, the Ling override and the backends. Nothing is fetched or loaded here.</summary>
+    public MingImageRecipePipeline(string ditPath, string? variantName, string? textEncoderOverride, IBackend backend, IBackend textBackend,
+        IBackend[] transformerBackends)
     {
-        _package = package ?? throw new ArgumentNullException(nameof(package));
+        _ditPath = ditPath ?? throw new ArgumentNullException(nameof(ditPath));
+        _variantName = variantName;
+        _textEncoderOverride = textEncoderOverride;
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _textBackend = textBackend ?? throw new ArgumentNullException(nameof(textBackend));
         _transformerBackends = transformerBackends ?? throw new ArgumentNullException(nameof(transformerBackends));
@@ -54,14 +62,17 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(settings);
         cancel.ThrowIfCancellationRequested();
+
+        // Every refusal runs before anything is downloaded or loaded.
         MingImageRecipe.RefuseUnsupported(request, settings.Width, settings.Height);
         MingImageSizing.Plan plan = MingImageSizing.PlanFor(settings.Width, settings.Height);
+        MingImagePackage package = EnsurePackage(cancel);
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
-        (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt);
+        (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt, package);
         try
         {
-            EnsureDenoiserLoaded();
+            EnsureDenoiserLoaded(package);
             if (!_denoiserResident)
             {
                 _pipeline!.PreloadResidentWeights();
@@ -77,33 +88,28 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
                 });
 
             using Tensor decoded = _pipeline!.DecodeLatent(latent);
-            (byte[] rgb, byte[] alpha) = MingImagePipeline.ToPixelBytes(decoded);
             int generatedWidth = (int)decoded.Shape[3];
             int generatedHeight = (int)decoded.Shape[2];
+            byte[] rgba = MingImagePipeline.ToRgbaBytes(decoded);
 
-            // Upstream LANCZOS-resizes the generated image to the requested size. The RGB and the alpha planes are resized
-            // separately: Pillow's RGBA resize premultiplies first, so the two differ only at the edges of transparent areas.
+            // Upstream LANCZOS-resizes the generated RGBA image to the requested size, in one RGBA resize (premultiplied, as Pillow does).
             if (plan.NeedsResize)
-            {
-                rgb = MingImageSizing.ResizeLanczos(rgb, generatedWidth, generatedHeight, 3, plan.Width, plan.Height);
-                alpha = MingImageSizing.ResizeLanczos(alpha, generatedWidth, generatedHeight, 1, plan.Width, plan.Height);
-            }
-            int width = plan.Width;
-            int height = plan.Height;
+                rgba = PilRgba.ResizeLanczos(rgba, generatedWidth, generatedHeight, plan.Width, plan.Height);
+            (byte[] rgb, byte[] alpha) = SplitRgba(rgba);
 
-            // Upstream returns the model's own alpha; an all-opaque alpha is the same as no alpha.
+            // The model's own alpha; an all-opaque alpha is the same as no alpha.
             bool opaque = Array.TrueForAll(alpha, a => a == 255);
             return new ImageResult
             {
                 Rgb = rgb,
                 Alpha = opaque ? null : alpha,
-                Width = width,
-                Height = height,
+                Width = plan.Width,
+                Height = plan.Height,
                 Seed = seed,
                 Meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["arch"] = "ming-image",
-                    ["size"] = $"{width}x{height}",
+                    ["size"] = $"{plan.Width}x{plan.Height}",
                     ["generation"] = $"{generatedWidth}x{generatedHeight}",
                     ["bucket"] = plan.Bucket.ToString(CultureInfo.InvariantCulture),
                     ["seed"] = seed.ToString(CultureInfo.InvariantCulture),
@@ -120,31 +126,61 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         }
     }
 
+    /// <summary>Fetches the Ling encoder (or the caller's override) and the VAE, then resolves the package with them. Runs once, from the
+    /// first generation that passed every refusal.</summary>
+    private MingImagePackage EnsurePackage(CancellationToken cancel)
+    {
+        if (_package is not null) return _package;
+        string textEncoderPath = _textEncoderOverride
+            ?? ModelDownloader.EnsureSideModelAsync(SideModels.MingImageTextEncoder02Int8ConvRot, onProgress: null, cancel)
+                .GetAwaiter().GetResult();
+        string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.MingImageVae, onProgress: null, cancel)
+            .GetAwaiter().GetResult();
+        MingImagePackage package = MingImagePackageResolver.ResolveAsync(
+            new MingImageRequest(_ditPath, _variantName, textEncoderPath, vaePath), cancel).GetAwaiter().GetResult();
+        MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage);
+        Logs.Info($"[MingImageRecipe] {package.Release} {package.Capability} package; text encoder and VAE from the resolver.");
+        _package = package;
+        return package;
+    }
+
     /// <summary>The two conditioning streams of <paramref name="prompt"/>, owned by the caller. A cached prompt skips the encoder and
     /// the device hand-off; a new one stages the encoder, encodes, and frees its device weights again, whatever happens in between.</summary>
-    private (Tensor Connector, Tensor Directvlm) ConditioningFor(string prompt)
+    private (Tensor Connector, Tensor Directvlm) ConditioningFor(string prompt, MingImagePackage package)
     {
-        EnsureEncoderLoaded();
+        EnsureEncoderLoaded(package);
         MingTextEncoder encoder = _encoder!;
         if (encoder.IsCached(prompt))
             return MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
 
-        Exception? failure = null;
+        Tensor? connector = null;
+        Tensor? directvlm = null;
         try
         {
             StageEncoder();
             _textBackend.PreloadWeights(encoder.EnumerateWeights());
-            return MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
+            (connector, directvlm) = MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
         }
         catch (Exception error)
         {
-            failure = error;
+            connector?.Dispose();
+            directvlm?.Dispose();
+            ReleaseEncoder(error);
             throw;
         }
-        finally
+
+        try
         {
-            ReleaseEncoder(failure);
+            ReleaseEncoder(inFlight: null);
         }
+        catch
+        {
+            // The streams are returned to no one: release them before the failure surfaces.
+            connector!.Dispose();
+            directvlm!.Dispose();
+            throw;
+        }
+        return (connector!, directvlm!);
     }
 
     /// <summary>Makes room for the encoder on its device. Only when the encoder shares the DiT's backend does the DiT give up its device
@@ -201,21 +237,21 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         throw new InvalidOperationException("Ming-Image could not free its text encoder's device weights.", cleanupError);
     }
 
-    private void EnsureEncoderLoaded()
+    private void EnsureEncoderLoaded(MingImagePackage package)
     {
         if (_encoder is not null) return;
-        string encoderPath = _package.TextEncoder?.Path
+        string encoderPath = package.TextEncoder?.Path
             ?? throw new InvalidOperationException("The Ming-Image package has no text encoder.");
         _encoder = MingTextEncoder.Load(encoderPath);
         Logs.Info("[MingImageRecipe] Text encoder loaded; it stays resident on the host between requests.");
     }
 
-    private void EnsureDenoiserLoaded()
+    private void EnsureDenoiserLoaded(MingImagePackage package)
     {
         if (_pipeline is not null) return;
 
-        string ditPath = _package.Transformer.Path;
-        string vaePath = _package.Vae?.Path ?? throw new InvalidOperationException("The Ming-Image package has no VAE.");
+        string ditPath = package.Transformer.Path;
+        string vaePath = package.Vae?.Path ?? throw new InvalidOperationException("The Ming-Image package has no VAE.");
         CheckpointSource? source = null;
         ZImageTransformer? transformer = null;
         SafeTensorsLoader? vaeLoader = null;
@@ -260,6 +296,22 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
             else source?.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Splits an interleaved RGBA buffer into its RGB and alpha planes.</summary>
+    private static (byte[] Rgb, byte[] Alpha) SplitRgba(byte[] rgba)
+    {
+        int count = rgba.Length / 4;
+        byte[] rgb = new byte[count * 3];
+        byte[] alpha = new byte[count];
+        for (int i = 0; i < count; i++)
+        {
+            rgb[i * 3] = rgba[i * 4];
+            rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            rgb[i * 3 + 2] = rgba[i * 4 + 2];
+            alpha[i] = rgba[i * 4 + 3];
+        }
+        return (rgb, alpha);
     }
 
     /// <inheritdoc/>

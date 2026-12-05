@@ -6,14 +6,15 @@ using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>Seam weights of the tiled VAE decode against upstream's crossfade (<c>blend_h</c>, <c>autoencoder_kl_qwenimage.py:900-906</c>,
-/// pinned at inclusionAI/Ming-Image@041945f5), on upstream's own geometry: 256 px tiles, 192 px stride, 64 px overlap (32 and 24 and 8 latent).
-/// <para>Method: two tiles that disagree by exactly 1 (tile 0 decodes to 0, tile 1 to 1) on one seam. Upstream's blend then equals the
-/// crossfade weight <c>x/64</c> across the overlap. The engine's tent blend (<c>VaeTileAccumulator</c>) gives each tile a weight
-/// proportional to its ramp, so the output is the normalised weight <c>(x+1)/65</c>. The two differ by <c>1/(o+1)</c> at most, where
-/// <c>o</c> is the overlap in pixels. Against tiles that differ by <c>d</c>, the output error scales by <c>d</c>.</para>
-/// <para>Engine tiles are decoded tile by tile in row-major order, so call <c>k</c> is tile <c>k</c>; the seam is the first
-/// horizontal one, output columns 192 to 384, which both schemes cover with the same two tiles.</para></summary>
+/// <summary>The engine's tent blend across one tile seam, against a crossfade written by hand from upstream's <c>blend_h</c>
+/// (<c>autoencoder_kl_qwenimage.py:900-906</c>, pinned at 041945f5), on upstream's tile geometry: 256 px tiles, 192 px stride, 64 px
+/// overlap. Upstream never tiles the VAE (<c>use_tiling = False</c>, <c>autoencoder_kl_qwenimage.py:725</c>, and no caller enables it),
+/// so the crossfade is not upstream's output. The test compares two blends of the same two tiles.
+/// <para>Method: two tiles that disagree by exactly 1 (tile 0 decodes to 0, tile 1 to 1) on one seam. The crossfade gives <c>x/64</c>
+/// across the overlap. The engine's tent blend gives the normalised weight <c>(x+1)/65</c>. They differ by <c>1/(overlap+1)</c> at most;
+/// for tiles that differ by <c>d</c>, the difference scales by <c>d</c>.</para>
+/// <para>Engine tiles are decoded in row-major order, so call <c>k</c> is tile <c>k</c>. The seam is the first horizontal one, columns
+/// 192 to 384, which both schemes cover with the same two tiles.</para></summary>
 public sealed class MingImageTileSeamTests
 {
     private const int TileLatent = 32;
@@ -22,7 +23,7 @@ public sealed class MingImageTileSeamTests
     private const int OverlapPx = OverlapLatent * Scale; // 64
 
     [Fact]
-    public void TentBlend_AcrossTheUpstreamSeam_DiffersFromUpstreamCrossfadeByAtMostOneOverOverlapPlusOne()
+    public void TentBlend_OnASeam_DiffersFromAHandWrittenUpstreamStyleCrossfadeByAtMostOneOverOverlapPlusOne()
     {
         using IBackend cpu = new CpuBackend();
         // One tile row (height 8 latent), two tile columns at latent 0 and 24, covering 56 latent = 448 px.

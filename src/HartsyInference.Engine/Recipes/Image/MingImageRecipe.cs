@@ -44,28 +44,16 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         ResolvedModelVariant variant = context.ResolveVariant(MingImageVariants.Catalog);
         string? variantName = variant.Source == ModelVariantSource.Default ? null : variant.Variant.Id;
 
-        // Resolve and refuse before anything is downloaded: the DiT alone first, then the placements and the task.
+        // Refuse what the DiT alone can settle before the pipeline exists: its capability, the task, and the placements. The side models
+        // (the Ling encoder and the VAE) are fetched later, in Generate, after the request's own refusals and size check.
         MingImagePackageResolver.RequireSupported(
             MingImagePackageResolver.ResolveAsync(new MingImageRequest(context.CheckpointPath, variantName), context.Cancel)
                 .GetAwaiter().GetResult(),
             MingImageTask.TextToImage);
         UnhonouredBackends.Refuse(context with { TextEncoderBackend = null }, "Ming-Image");
 
-        // Side models resolve only after those refusals. The text encoder honours the caller's Ling override.
-        string textEncoderPath = context.Components?.Ling
-            ?? ModelDownloader.EnsureSideModelAsync(SideModels.MingImageTextEncoder02Int8ConvRot, onProgress: null, context.Cancel)
-                .GetAwaiter().GetResult();
-        string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.MingImageVae, onProgress: null, context.Cancel)
-            .GetAwaiter().GetResult();
-
-        MingImagePackage package = MingImagePackageResolver.ResolveAsync(
-            new MingImageRequest(context.CheckpointPath, variantName, textEncoderPath, vaePath), context.Cancel)
-            .GetAwaiter().GetResult();
-        MingImagePackageResolver.RequireSupported(package, MingImageTask.TextToImage);
-        Logs.Info($"[MingImageRecipe] {package.Release} {package.Capability} package; text encoder and VAE from the resolver.");
-
-        return new MingImageRecipePipeline(package, context.Backend, context.TextEncoderBackendOrDefault,
-            context.TransformerBackends.ToArray());
+        return new MingImageRecipePipeline(context.CheckpointPath, variantName, context.Components?.Ling, context.Backend,
+            context.TextEncoderBackendOrDefault, context.TransformerBackends.ToArray());
     }
 
     /// <summary>The upstream parameters the engine implements at their default values, by the key a caller sends in

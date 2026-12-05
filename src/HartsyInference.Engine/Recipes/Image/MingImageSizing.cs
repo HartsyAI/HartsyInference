@@ -1,5 +1,3 @@
-using HartsyInference.Core.Imaging;
-
 namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>Upstream's text-to-image size rules, ported as data, pinned at inclusionAI/Ming-Image@041945f5:
@@ -56,6 +54,8 @@ internal static class MingImageSizing
     public static (int Width, int Height) GenerationSize(int bucket, double? aspect)
     {
         double value = aspect ?? 1.0;
+        if (!(value > 0) || !double.IsFinite(value))
+            throw new ArgumentOutOfRangeException(nameof(aspect), aspect, "The aspect ratio must be a positive finite number.");
         int referenceWidth = (int)(512.0 * value);
         double target = 512.0 / referenceWidth;
         AspectEntry[] table = bucket switch
@@ -76,15 +76,6 @@ internal static class MingImageSizing
             }
         }
         return (best.Width, best.Height);
-    }
-
-    /// <summary>Resizes one generation-size 8-bit plane (<paramref name="channels"/> interleaved) to the requested size, with
-    /// PIL's LANCZOS as upstream does (<c>infer.py</c> <c>image.resize(requested_size, LANCZOS)</c>).</summary>
-    public static byte[] ResizeLanczos(byte[] source, int sourceWidth, int sourceHeight, int channels, int width, int height)
-    {
-        byte[] output = new byte[(long)width * height * channels];
-        Resample.LanczosPil8(source, sourceWidth, sourceHeight, channels, output, width, height);
-        return output;
     }
 
     // ASPECT_RATIO_1024 in bailingmm_utils.py process_ratio (ratio key, then [height, width]); 66 entries, in source order.
@@ -239,5 +230,4 @@ internal static class MingImageSizing
         new(3.2857, 3680, 1120),
         new(3.4, 3808, 1120),
     ];
-
 }
