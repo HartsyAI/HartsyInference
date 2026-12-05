@@ -17,9 +17,14 @@ namespace HartsyInference.Engine.Services;
 /// (quantized and split as asked) and its protocol stream, encodes the user's still clip once, opens the recogniser, checks the memory plan and
 /// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the device slots are held
 /// around the Intent's load, its prefix forward and the still encode, and the session holds them for each of its own device steps. The Intent
-/// runs on backends of its own on those devices, since its packed route changes settings on the backends it is given.</summary>
+/// runs on backends of its own on those devices, since its packed route changes settings on the backends it is given. The memory plan is checked
+/// twice: as soon as the Intent's weights are loaded (before its prefix forward, its context and the still encode), and again with all of it placed.</summary>
 public sealed class DuoConversationService(InferenceEngine engine) : IDuoConversationService
 {
+    /// <summary>Makes the backend the Intent runs on for the engine's device; null makes a fresh one of the device's kind. The seam the tests put a
+    /// memory-tracking device behind. The service owns what it returns.</summary>
+    internal Func<DeviceKind, IBackend>? IntentBackendFactory { get; init; }
+
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
     private const int StillWidth = 96, StillHeight = 72;
 
@@ -93,7 +98,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
 
             // The Intent's own backends: its packed route turns off cached weight casts on the backends it is given, which must not change the
             // engine's shared one.
-            IBackend primary = OwnBackend(engine.ComputeBackend.Device);
+            IBackend primary = (IntentBackendFactory ?? OwnBackend)(engine.ComputeBackend.Device);
             owned.Add(primary);
             slots.Add(primary);
             List<IBackend> extra = [];
@@ -121,6 +126,9 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 }), cancel).ConfigureAwait(false);
                 owned.Insert(0, intent);
                 Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
+                // The weights are placed; the prefix forward, the context's KV and the still are not. A plan the weights alone already sink is
+                // refused here, before any of them; Open checks again with their share added.
+                RequireRoomBeforeForward(realization, intent, request.Description, intentBackends, before);
                 // The whole context's KV is allocated now, so the Intent's measured share is its share for the conversation: a cache that grew
                 // later would double by copy beside the Realization's history.
                 (stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
@@ -130,7 +138,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 owned.Insert(0, encoded);
             }
 
-            IReadOnlyList<DuoDeviceNeed> intentDevices = [.. intentBackends.Select((b, i) => Share(b, before[i]))];
+            IReadOnlyList<DuoDeviceNeed> intentDevices = Shares(intentBackends, before);
             // The session owns these from here, whether it opens or refuses.
             List<IDisposable> handed = [.. owned];
             (IDuoRealization opened, IDuoUserSpeechTranscriber? hearing) = (realization, transcriber);
@@ -154,6 +162,23 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             throw;
         }
     }
+
+    /// <summary>Refuses a conversation the loaded Intent leaves no room for, before the Intent's first forward: with its weights placed, the
+    /// Realization device must hold the history (at the system prefix's row count, which the tokenizer gives without a forward) beside one Intent
+    /// forward, and the Realization's own peak. The Intent's KV and still are not placed yet, so this is a necessary condition; <see
+    /// cref="DuoConversationSession.Open"/> checks the whole. The caller holds the device slots.</summary>
+    /// <exception cref="DuoMemoryPlanException">The plan does not fit.</exception>
+    private static void RequireRoomBeforeForward(IDuoRealization realization, DuoIntentModel intent, string description, IBackend[] intentBackends,
+        long[] before)
+    {
+        int rows = DuoIntentPrefix.Build(intent.Tokens, intent.Manifest.ChunkToken, description).SelectedRows.Length;
+        DuoConversationMemoryPlan plan = DuoConversationMemoryPlan.Measure(realization, rows, Shares(intentBackends, before));
+        Logs.Info($"[DuoConversation] Memory plan with the Intent's weights loaded: {plan.Describe()}.");
+        plan.RequireFits();
+    }
+
+    /// <summary>The Intent's share on each of <paramref name="backends"/>: what each holds beyond its use in <paramref name="before"/>.</summary>
+    private static IReadOnlyList<DuoDeviceNeed> Shares(IBackend[] backends, long[] before) => [.. backends.Select((b, i) => Share(b, before[i]))];
 
     /// <summary>Bytes in use on <paramref name="backend"/>'s device, or 0 when it reports no figure.</summary>
     private static long Used(IBackend backend)

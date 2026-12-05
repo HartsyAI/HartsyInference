@@ -11,6 +11,21 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     /// estimated, not measured.</summary>
     public const long IntentActivationBytes = 1L << 30;
 
+    /// <summary>The plan for <paramref name="realization"/> with <paramref name="sharedRows"/> shared rows over what the Intent holds on each device
+    /// now: the Realization device's need, with the Intent's share on that device (matched by kind and ordinal) in its <c>IntentBytes</c>. Reads the
+    /// devices' memory, so the caller holds their slots. Called with the Intent's weights loaded and again once its context and still are placed.</summary>
+    public static DuoConversationMemoryPlan Measure(IDuoRealization realization, int sharedRows, IReadOnlyList<DuoDeviceNeed> intentDevices)
+    {
+        ArgumentNullException.ThrowIfNull(realization);
+        ArgumentNullException.ThrowIfNull(intentDevices);
+        DuoDeviceNeed need = realization.MemoryNeed(sharedRows);
+        if (intentDevices.FirstOrDefault(d => d.Kind == need.Kind) is { } shared)
+        {
+            need = need with { IntentBytes = shared.IntentBytes };
+        }
+        return new DuoConversationMemoryPlan(need, intentDevices);
+    }
+
     /// <summary>Why the conversation cannot run, or null when it fits (or the devices report nothing). The Realization device must hold the
     /// Realization's peak, and the history beside one Intent forward; every other Intent device must keep room for its forward.</summary>
     public string? Refusal()

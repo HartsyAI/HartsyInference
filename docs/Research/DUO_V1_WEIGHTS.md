@@ -220,9 +220,10 @@ two choices mean the decisions are not parity with upstream.
   1. Plans the release through the video planner and leases its Duo pipeline.
   2. Opens the Realization (`DuoRecipePipeline.OpenConversation`) and refuses an off-grid step count or window before anything loads.
   3. Opens the recogniser.
-  4. Opens the Intent on backends of its own, quantized and split as asked, with its whole KV context allocated.
-  5. Encodes the user still.
-  6. Checks the memory plan.
+  4. Opens the Intent on backends of its own, quantized and split as asked.
+  5. Checks the memory plan with the Intent's weights placed, before anything else runs on the Intent (see Memory plan).
+  6. Forwards the Intent's system prefix, which allocates the whole KV context, and encodes the user still.
+  7. Checks the memory plan again with those placed, and prefills the Realization.
 
   Device work runs inside the engine's device slots. One call runs at a time.
 - **Memory plan.**
@@ -230,6 +231,8 @@ two choices mean the decisions are not parity with upstream.
     decode with its decoder placed when that fits with the 1.5 GiB placement margin). It must also hold the history beside one Intent forward.
   - Every other Intent device must keep 1 GiB past the Intent's weights and KV. This figure is estimated.
   - A plan that does not fit is refused at open with its figures (`DuoMemoryPlanException`).
+  - The first check is at step 5, right after the Intent loads and its share is measured: it uses the system prefix's row count (from the tokenizer, no forward) for the history, so a plan the weights alone sink is refused before the prefix forward, the KV and the still (about 18 s of the first real-weight refusal's 143 s; the rest was the Intent's 125 s load). The KV is allocated lazily at the first forward, so that check is a necessary condition and step 7 keeps the whole one. Both print the plan line and refuse with the same text.
+  - No check runs before the Intent loads. Its share on the Realization device is not computable from the split and the quant type alone: layers the preload cannot fit are uploaded per use, so the share is capped by the device, and the available figure after the first real-weight load (2.10 GB) sat at the 2 GiB per-device reserve the split leaves, which suggests the preload fills a card to its reserve (not verified). Predicting it needs the preload's fit logic as well as `Qwen3VlChatModel.Split`'s per-layer bytes, which that method keeps private; an uncapped estimate would refuse plans the post-load check passes. The plan line after the load is the earliest measured figure.
 - **Defaults and limits.**
 
   | Setting | Default | Limit |
