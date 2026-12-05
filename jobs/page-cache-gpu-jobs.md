@@ -26,6 +26,12 @@ pictures is **not** a criterion here. Report them if they differ; the change is 
 - Build the CLI into `/mnt/model-storage/scratch/page-cache/cli`:
   `dotnet publish src/HartsyInference.Cli -c Release -f net10.0 -o /mnt/model-storage/scratch/page-cache/cli`. PTX is not touched by this PR.
 - No installs, no downloads. Every input below is already on the box.
+- **Step 0, CPU preflight on the box (the first Linux run of the new advice).** Run these with `CUDA_VISIBLE_DEVICES=-1`, in the checkout:
+  - `dotnet test tests/HartsyInference.Core.Tests --filter FullyQualifiedName~MappedFilePagesTests`
+  - `dotnet test tests/HartsyInference.LLM.Tests --filter "FullyQualifiedName~StagedPreload_GivesBack|FullyQualifiedName~Logits_AreUnchangedAfter"`
+
+  All five tests must pass. On Linux, `Drop_KeepsTheMappingReadable` checks the real `madvise` and `posix_fadvise` and the re-fault. If any
+  test fails, or a restore needs the network, stop and report; run no GPU arm.
 - Before the first run, confirm both of these exist and name their sizes: `/mnt/model-storage/scratch/quant-io/cache/intent-q4_k.gguf` and
   `whisper:base` under the models root (`audio/stt/openai--whisper-base`). If either is missing, stop and report it. The CLI fetches
   missing weights, so it must not run without them.
@@ -34,13 +40,16 @@ pictures is **not** a criterion here. Report them if they differ; the change is 
 
 - **Release:** `/mnt/model-storage/scratch/duo-live/rel-int8`. `-m` must be the same release id the failing run used (`duo-v1-2-causal`
   if that run used the default). Record it.
-- **Script folder:** `/mnt/model-storage/scratch/page-cache/script/`.
+- **Script folder and command: default to the failing run's own.** Use the script folder and exact command line of the failing int8 run (j6).
+  Change only `-o` and add `--max-chunks 4` if it differs. Record both.
+- **Fallback, only if that run's folder is gone:** build `/mnt/model-storage/scratch/page-cache/script/`.
   - Copy `tests/HartsyInference.Engine.Tests/Fixtures/Duo/user_speech_16k.wav` from the checkout into it.
-  - Write `script.json` as `{"description": "A friendly assistant.", "turns": [{"at": 0.5, "wav": "user_speech_16k.wav"}]}`.
-  - If the failing run used its own script folder with this WAV, use that folder instead and record which.
+  - Copy into it the portrait PNG or JPEG the failing run used. The CLI refuses a run without a portrait.
+  - Write `script.json` as `{"description": "A friendly assistant.", "portrait": "<portrait file name>", "turns": [{"at": 0.5, "wav": "user_speech_16k.wav"}]}`.
 - **Devices:** `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0`. As the failing run had it, that makes ordinal 0 the 4090 and
   ordinal 1 the 3060. Confirm the order with `nvidia-smi -L` and the CLI's device lines.
-- **Command (one arm):**
+- **Command (one arm), the fallback form.** `--gpu 0`, `--intent-devices cuda:1` and `-m` are this file's reading of the failing run.
+  That run's own values win.
 
 ```
 /mnt/model-storage/scratch/page-cache/cli/HartsyInference.Cli duo /mnt/model-storage/scratch/page-cache/script \
@@ -59,12 +68,16 @@ The engine reads settings only from `$HOME/.config/hartsyinference/settings.json
 Swarm are untouched:
 
 - `mkdir -p /mnt/model-storage/scratch/page-cache/home-<arm>/.config/hartsyinference`
-- Copy the real `~/.config/hartsyinference/settings.json` into it. It carries `paths.modelsRoot`, which `whisper:base` needs.
+- Copy the real `~/.config/hartsyinference/settings.json` into it. It carries `paths.modelsRoot`, which `whisper:base` needs. If there is
+  no such file, write `{"settings": {"paths.modelsRoot": "<the models root the failing run used>"}}`.
 - **OFF:** add `"vram.dropResidentFilePages": false` to its `settings` object.
 - **ON:** leave the key out.
 - Check with `HOME=/mnt/model-storage/scratch/page-cache/home-<arm> /mnt/model-storage/scratch/page-cache/cli/HartsyInference.Cli settings get vram.dropResidentFilePages`.
   OFF must print false and ON must print unset or empty.
-- Launch the arm with `HOME=<that folder> DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1`.
+- Set HOME only for the CLI, inside the scope (see Launch).
+- **The arm is valid only if the log agrees.** OFF has no `[preload] stage N: dropped` line. ON has one per stage (two), each with non-zero
+  MiB. If ON's lines are missing or read `dropped 0.0 MiB`, stop ON at once (`systemctl --user stop pc-on.scope`) and report the lines. The
+  kernel refused the advice, and the rest of the arm would not test the fix.
 
 ## Box rules
 
@@ -77,10 +90,12 @@ Swarm are untouched:
 - **Disk:** `df -h /` in the same command as the launch. Every output, log and sample goes under `/mnt/model-storage/scratch/page-cache`,
   and nothing goes on `/`.
 - **Launch:**
-  `systemd-run --user --scope --unit=pc-<arm> -p MemoryMax=60G timeout 2700 /usr/bin/time -v <command> > <log> 2>&1`.
+  `systemd-run --user --scope --unit=pc-<arm> -p MemoryMax=60G timeout 2700 /usr/bin/time -v env HOME=/mnt/model-storage/scratch/page-cache/home-<arm> DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 <command> > <log> 2>&1`.
   - MemoryMax is 60G for both arms. The cap is not the variable here: the failing run's reclaim was global (kswapd) with the host full.
   - The hard timeout is 45 min per arm.
 - **Stop:** `systemctl --user stop pc-<arm>.scope`. Never kill the shell.
+- **Between arms:** confirm the previous scope is gone (`systemctl --user is-active pc-<arm>.scope` prints inactive) and that no process
+  still maps the Intent cache (`grep -l intent-q4_k /proc/[0-9]*/maps`). A leftover mapping keeps the pages resident.
 - **Order:** run OFF first, then ON. Then repeat both (OFF2, ON2) if the first pair finished within its time budget.
 - **Start each arm from the same cache state.** Before each arm, advise both files' pages away and record their residency (no root needed;
   a page another process maps stays). Use the `fadvise` helper below on the Intent cache and on every int8 DiT shard under
