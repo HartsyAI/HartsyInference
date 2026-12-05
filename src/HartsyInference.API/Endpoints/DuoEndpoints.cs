@@ -163,7 +163,8 @@ internal static class DuoEndpoints
         {
             Model = spec, Portrait = ImageDataCodec.DecodeBase64(req.Portrait), Description = req.Description, Width = req.Width, Height = req.Height,
             Steps = req.Steps, Seed = req.Seed, IntentQuantCache = req.IntentQuantCache, IntentExtraDevices = req.IntentDevices ?? [],
-            IntentStageLayers = req.IntentStageLayers, SpeechModel = req.SpeechModel, SpeechEngine = req.SpeechEngine, Voice = req.Voice,
+            IntentStageLayers = req.IntentStageLayers, SpeechModel = req.SpeechModel, SpeechEngine = req.SpeechEngine,
+            SpeechDevice = req.SpeechDevice, Voice = req.Voice,
             UserImage = req.UserImage is { } user ? ImageDataCodec.DecodeBase64(user) : null,
             IntentQuant = req.IntentQuant is { } q
                 ? GgufQuantCache.ResolveQuant(q) ?? throw new ArgumentException($"Unknown block type '{q}'.")

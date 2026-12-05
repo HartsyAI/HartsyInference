@@ -83,11 +83,36 @@ public sealed class DuoSpeechGateTests : IDisposable
         Assert.DoesNotContain(_root, text, StringComparison.Ordinal);
     }
 
-    private static NativeDuoOpenRequest Request(string? speech, string? engine) => new()
+    private static NativeDuoOpenRequest Request(string? speech, string? engine, string? device = null) => new()
     {
         Model = DuoConversationRelease.Family, ModelPath = "release", Description = "d",
         Portrait = Convert.ToBase64String(PngEncoder.Encode(DuoConversationRelease.Portrait().Rgb, 48, 80)), SpeechModel = speech, SpeechEngine = engine,
+        SpeechDevice = device,
     };
+
+    /// <summary><c>speechDevice</c> reaches the engine request when the resolver takes it; one that is not a device, one for Whisper and one without
+    /// a model are 400s carrying the resolver's (and the CLI's) message.</summary>
+    [Fact]
+    public async Task ASpeechDevice_ReachesTheRequest_OrIsRefusedWithTheResolversMessage()
+    {
+        string speech = DuoSpeechFolders.Speech(Path.Combine(_root, "Duo", "speech"));
+        NativeDuoOpenRequest placed = Request(speech, "qwen3-asr", "1,cpu");
+        Assert.Null(DuoConversationGate.Confine(placed));
+        Assert.Equal("1,cpu", DuoEndpoints.ToRequest(placed).SpeechDevice);
+
+        DuoSpeechFolders.Whisper(Path.Combine(_root, "stt", "mine"));
+        foreach ((string? model, string? engine, string device, string expected) in new (string?, string?, string, string)[]
+        {
+            (speech, "qwen3-asr", "gpu1", $"speechDevice: {DuoSpeechSelection.Refusal("qwen3-asr", speech, "gpu1")}"),
+            ("stt/mine", null, "1", $"speechDevice: {DuoSpeechSelection.Refusal(null, Path.Combine(_root, "stt", "mine"), "1")}"),
+            (null, null, "1", "speechDevice needs speechModel, the recogniser it places."),
+        })
+        {
+            (int status, string text) = await Answer(DuoConversationGate.Confine(Request(model, engine, device))!);
+            Assert.Equal(400, status);
+            Assert.Contains(expected, Strings(JsonDocument.Parse(text).RootElement));
+        }
+    }
 
     /// <summary>A blank engine is the default, so it needs no model.</summary>
     [Fact]

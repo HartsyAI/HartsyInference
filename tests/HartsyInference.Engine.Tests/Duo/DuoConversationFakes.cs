@@ -131,15 +131,19 @@ internal static class DuoConversationFakes
 }
 
 /// <summary>A device whose memory books the test keeps over the CPU backend's compute: placed weights count against the capacity, and a free sends
-/// their bytes to the pool until it is trimmed.</summary>
+/// their bytes to the pool until it is trimmed. With a <see cref="Kind"/> its backends report that device (a second card) instead of the CPU.</summary>
 internal sealed class DuoTrackingDevice
 {
     private readonly Dictionary<Tensor, long> _placed = new(ReferenceEqualityComparer.Instance);
 
-    public DuoTrackingDevice(CpuBackend inner)
+    public DuoTrackingDevice(CpuBackend inner, DeviceKind? kind = null)
     {
+        Kind = kind;
         Backend = Attach(inner);
     }
+
+    /// <summary>The device its backends report; null keeps the CPU's.</summary>
+    public DeviceKind? Kind { get; }
 
     /// <summary>Another backend over <paramref name="inner"/> that books its placed weights on this same device, as a second model sharing one
     /// card would; disposing it disposes only <paramref name="inner"/>. <paramref name="onLinear"/>, when given, is called before each Linear (every
@@ -151,8 +155,16 @@ internal sealed class DuoTrackingDevice
         proxy.Device = this;
         proxy.Inner = inner;
         proxy.OnLinear = onLinear;
-        return ForwardingBackend.Create(inner, intercept: books,
-            intercepted: onLinear is null ? Proxy.Members : new HashSet<string>(Proxy.Members, StringComparer.Ordinal) { "Linear" });
+        HashSet<string> intercepted = new(Proxy.Members, StringComparer.Ordinal);
+        if (onLinear is not null)
+        {
+            intercepted.Add("Linear");
+        }
+        if (Kind is not null)
+        {
+            intercepted.Add("get_Device");
+        }
+        return ForwardingBackend.Create(inner, intercept: books, intercepted: intercepted);
     }
 
     public IBackend Backend { get; }
@@ -233,6 +245,8 @@ internal sealed class DuoTrackingDevice
                 case "Linear":
                     OnLinear!();
                     return targetMethod.Invoke(Inner, args);
+                case "get_Device":
+                    return device.Kind!.Value;
                 default:
                     throw new NotSupportedException($"{targetMethod.Name} is forwarded to the CPU backend.");
             }

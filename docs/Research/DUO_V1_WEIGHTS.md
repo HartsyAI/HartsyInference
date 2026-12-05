@@ -179,10 +179,22 @@ There is no `tokenizer.json`.
   - `Qwen3AsrTokenizer` and `Qwen3AsrText`.
 - `Engine/Services/Qwen3AsrDuoUserSpeechTranscriber` steps the 0.708 s chunk clock over `DuoUserSpeechWindow`, which it shares with the
   Whisper stand-in. Duo `main` recognises a whole recording once; the per-chunk window is an engine choice for the live route.
-- Weights are F32 on the towers and as stored (BF16) on the decoders. The embedding table is an F32 host gather.
-- **Device memory and residency:** about 6.8 GB on the device (towers 2.5 GB F32, decoders 3.4 + 0.9 GB BF16). The transcriber opens the
-  checkpoints from their folders, outside the engine's model cache and placement. On a 24 GB card that does not fit beside the Duo DiT at
-  448x640 (20.5 GB peak, JOB B1d). The conversation service (B7) has to sequence the two or put the recogniser on the second card.
+- Weights: the decoders as stored (BF16); the towers' matrices F32 by default and BF16 (the checkpoint's own) in Duo
+  (`Qwen3AsrDuoUserSpeechTranscriber.TowerMatrixDType`), their convolutions, norms and biases F32. The embedding table is an F32 host gather.
+- **Device memory and residency** (computed from the configs by the rule `Qwen3AsrTowerPrecisionTests` checks on the tiny models): the
+  recogniser 4.09 GB (tower 0.64, decoder 2.82, head 0.62) and the aligner 1.53 GB (tower 0.64, decoder 0.88), 5.62 GB together, on
+  CUDA. Vulkan keeps a cached F16 or F32 copy of each preloaded BF16 weight, so it holds more. A model placed on the CPU is held wholly in F32
+  on the host (the aligner about 5 GB with the decoder's fused copies; computed), because the CPU's Linear would otherwise widen each BF16 weight at every call. Placed
+  at open before 2026-12-05 it was 9.33 GB, measured on the box: the towers in F32 (2.53 GB) and the decoders' split q/k/v and gate/up
+  originals placed beside their fused copies (2.47 GB). The earlier 6.8 GB estimate already counted the F32 towers, so the gap to 9.33 GB was
+  the split originals alone; holding the towers in BF16 saves a further 1.27 GB. The same rule gives 9.335 GB for that placement. The
+  thinker now places only the fused copies and frees both. The transcriber opens the checkpoints from their folders, outside the engine's model cache and placement.
+  A conversation can place the recogniser and the aligner on devices of their own (see Recogniser below).
+- **Not done:** weight-only quantization of the decoders (Q8_0 would save about 1.9 GB). The CPU backend cannot multiply quantized weights, so
+  no CPU parity is possible, and CUDA caches a dequantized 16-bit copy of a preloaded quantized weight when free memory allows, unless the
+  backend turns those casts off as the Intent's own backends do. The embeddings are not shared: the two tables differ in width (2,048
+  against 1,024) and stay on the host. The aligner is not freed between steps: every live step aligns, so it would be uploaded at every
+  step.
 - **Live route:**
   - Each step re-recognises the window of at most `ContextChunks` chunks (5.7 s by default) and caps decoding at
     `16 + ceil(20 · window seconds)` tokens: 130 by default, against Duo's offline 1,024. The cap also sizes the KV cache.
@@ -269,11 +281,23 @@ two choices mean the decisions are not parity with upstream.
       slots.
   - A folder of the other engine is refused, naming the right engine: a Qwen3-ASR checkpoint under `whisper`, or `recognizer/` or
     `forced-aligner/` given instead of the speech folder.
-  - **Memory.** The recogniser's weights are placed on the engine's (the Realization's) device right after it opens. That happens inside the
-    device slots and before the Intent's share is measured. Their measured size is the plan's `recogniser` figure, and both plan checks count it.
-    So a recogniser that does not fit is a memory-plan refusal at open (422 over HTTP), not an out-of-memory error at the first spoken turn. The
-    sizes are about 0.3 GB for whisper-base and about 6.8 GB for Qwen3-ASR (JOB A1). The plan is checked right after the recogniser is placed,
-    before the Intent loads. Putting the recogniser on the Intent's second card is not done yet.
+  - **Placement.** A speech device (`--speech-device`, `speechDevice`) places `qwen3-asr`: one device for both models, or the recogniser's
+    and the aligner's separated by a comma (`0,cpu`). Each is an ordinal of the engine's GPU kind (`1`), `cuda:N`, `vulkan:N` or `cpu`.
+    The default is the engine's device. Whisper always runs on the engine's device, and a speech device given with it is refused. The
+    resolver checks the syntax for the CLI, the HTTP open and the live open alike. The service builds a backend for each device other than
+    the engine's before anything loads, after checking the device against the machine (`BackendFactory.Validate`). A device the machine
+    lacks, a Vulkan device that fails to open, or an ordinal on an engine that runs on the CPU is refused there (400 over HTTP). With the two
+    models on different devices, a decode holds each stage's device only around that stage, so the recogniser's card is free while the
+    aligner runs. A device too full to take its share while the weights are placed is a memory-plan refusal (422).
+  - **CPU aligner cost (not measured):** the reviewer estimated 1 to 3 s per live step when the BF16 weights were widened at each Linear.
+    Holding the CPU-placed model in F32 removes that widening, but the aligner's arithmetic still runs on the CPU. The aligner on the CPU suits
+    scripted CLI runs; it is not expected to keep the 0.708 s clock.
+  - **Memory.** The recogniser's weights are placed on their devices right after it opens. That happens inside the device slots and before the
+    Intent's share is measured. What each device took is the plan's recogniser figure for that device: on the Realization's device the plan
+    line's `recogniser N GB`, on an Intent device that device's figure (its refusal names it), and on a device of its own `recogniser N GB
+    on <device>`. Every plan check counts it on the device where it sits. So a recogniser that does not fit is a memory-plan refusal at open
+    (422 over HTTP), not an out-of-memory error at the first spoken turn. The sizes are about 0.3 GB for whisper-base and 4.09 + 1.53 GB for
+    Qwen3-ASR (see Device memory above). The plan is checked right after the recogniser is placed, before the Intent loads.
   - Refusals name no absolute path, so they can reach an HTTP client.
     - Over HTTP, missing files are a 404.
     - Files that are there but do not open are a 422 (`DuoSpeechModelException`); the server log has the cause.
@@ -288,7 +312,8 @@ two choices mean the decisions are not parity with upstream.
     turn and no `--speech-model` is refused before anything loads, and so is a reference the engine would refuse, with the engine's message.
   - Devices: `-b/--backend` and `--gpu <ordinal>` pick the engine's device, which runs the Realization and is the Intent's first stage.
     `--intent-devices` lists the further stages, separated by `,` or `+` (`--gpu 1 --intent-devices cuda:0`). The engine's own device is not
-    listed again; a repeat or an unknown selector is refused before anything loads.
+    listed again; a repeat or an unknown selector is refused before anything loads. `--speech-device` places `qwen3-asr` (see Placement
+    above) and needs `--speech-model`.
   - Exit codes: 0 written; 1 refused or failed, including when only the mux failed; 130 cancelled, with the chunks before it written.
 - **HTTP.** All routes are under `/v1/native/duo/sessions`.
   - `POST` opens a session through the long-running queue.
@@ -302,7 +327,8 @@ two choices mean the decisions are not parity with upstream.
   - The recogniser is `speechModel` with `speechEngine` (`whisper`, the default, or `qwen3-asr`), as on the CLI. A Whisper id stays an id,
     looked up under the models root. A folder is a path under the root, relative to it or absolute. An unknown engine, an engine without a
     model, a path outside the root, or a reference that is neither an id nor a folder is a 400; missing files are a 404, and files that do not
-    open are a 422.
+    open are a 422. `speechDevice` places `qwen3-asr` as `--speech-device` does; one that is not a device, one given for Whisper or one
+    without `speechModel` is a 400, and so is a device the server lacks, at open.
   - One conversation is open at a time by default (`MaxDuoSessions`). A second gets a 429.
   - Status codes:
 
@@ -338,6 +364,31 @@ two choices mean the decisions are not parity with upstream.
 
   Qwen3-ASR opened through the selection on real or tiny weights has not run. The tiny fixture has no tokenizer, and the released weights are
   not on this PC.
+- **Recogniser fit (CPU, Windows PC, 2026-12-05, tiny random checkpoints against the F32 oracle; bounds set before the first run):**
+  - Tower output, relative error (max abs over max ref) at 250 and 1,737 frames:
+
+    | Tower matrices | Bound | Measured |
+    |---|---|---|
+    | F32 | 2e-5 | 3.8e-7, 4.8e-7 |
+    | BF16, F32 activations (the CPU path) | 2e-5 | 3.8e-7, 4.8e-7 |
+    | F16, F32 activations | 1e-4 | 3.8e-7, 4.8e-7 |
+    | BF16, each Linear's input rounded to BF16 (an emulation of a CUDA BF16 GEMM) | 2e-2 | 7.3e-3, 7.8e-3 |
+
+    The tiny weights are BF16 values, so the weight-only rows differ from F32 only in how the CPU sums.
+  - The aligner under the emulated BF16 GEMM: logits 5.3e-3 from the oracle, and every timestamp class within one class of it (bound one
+    class; moved 0). The tiny aligner picks the same class at every slot, so this check has little power.
+  - The whole tokenizer-free path (tiny recogniser and aligner) with BF16 towers under the emulated GEMM against F32 towers: the same
+    words and times (bound one 80 ms class). The tiny models give one repeated class, so this check has little power.
+  - The placed set leaves out the decoders' split originals and the release frees them. The footprint rule equals the bytes the tiny models
+    place, with and without the splits, and gives 9.335 GB for the old placement of the released models (bound 9.31 to 9.35 GB, against the
+    box's 9.33).
+  - The recogniser counted on the device it sits on, with two memory-tracking devices: refused on the Realization's device, opened with it
+    on `cuda:1` (the plan reports it there and nothing on the Realization's), and the aligner measured on a device of its own.
+  - Device refusals (syntax, Whisper, no model, a device the factory cannot build, an ordinal on a CPU engine) on the resolver, the CLI,
+    the HTTP gate and the service.
+- **Not verified (2026-12-05):** BF16 towers on CUDA with the released weights (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass` is written for
+  the box: F32 against BF16 towers and a CPU aligner on the saved clip, the same words and each time within 80 ms); the new footprint
+  measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner (now held in F32).
 
 ## Live route (B9, built 2026-12-04; CPU tiny models only)
 

@@ -57,6 +57,11 @@ public sealed class NativeDuoOpenRequest
     /// <summary>The recogniser: <c>whisper</c> (default) or <c>qwen3-asr</c>, Duo's own. Needs <see cref="SpeechModel"/>.</summary>
     public string? SpeechEngine { get; set; }
 
+    /// <summary>Where <c>qwen3-asr</c> runs (default: the server's device): an ordinal of the server's GPU kind (<c>1</c>), <c>cuda:N</c>,
+    /// <c>vulkan:N</c> or <c>cpu</c>; a second device after a comma places the forced aligner apart (<c>0,cpu</c>). Needs
+    /// <see cref="SpeechModel"/>; Whisper runs on the server's device.</summary>
+    public string? SpeechDevice { get; set; }
+
     /// <summary>A voice clip for the assistant. Duo v1 has no voice input, so a request that sets it is refused with a 400.</summary>
     public AudioClip? Voice { get; set; }
 }

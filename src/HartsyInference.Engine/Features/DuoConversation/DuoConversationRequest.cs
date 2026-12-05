@@ -70,6 +70,11 @@ public sealed record DuoConversationRequest
     /// <summary>The recogniser: <c>whisper</c> (null, the default) or <c>qwen3-asr</c>. It needs <see cref="SpeechModel"/>.</summary>
     public string? SpeechEngine { get; init; }
 
+    /// <summary>Where <c>qwen3-asr</c> runs: one device, or the recogniser's and the forced aligner's separated by a comma (<c>0,cpu</c>). Each is
+    /// an ordinal of the engine's GPU kind (<c>1</c>), <c>cuda:N</c>, <c>vulkan:N</c> or <c>cpu</c>. Null runs it on the engine's device, as
+    /// Whisper always runs. The memory plan counts it on the device it sits on.</summary>
+    public string? SpeechDevice { get; init; }
+
     /// <summary>A voice clip for the assistant. Duo v1 has no voice input, so a request that sets it is refused.</summary>
     public AudioClip? Voice { get; init; }
 

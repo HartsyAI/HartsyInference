@@ -78,6 +78,13 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
     /// <summary>True when the session was opened with a recogniser, so spoken turns can be pushed.</summary>
     public bool CanHearSpeech => _transcriber is not null;
 
+    /// <summary>The open below with the recogniser wholly on the Realization's device, holding <paramref name="recognizerBytes"/> there.</summary>
+    public static DuoConversationSession Open(DuoIntentStream intent, DuoIntentTokens tokens, DuoIntentVisual userVisual, IDuoRealization realization,
+        IDuoUserSpeechTranscriber? transcriber, IReadOnlyList<DuoDeviceNeed>? intentDevices, DuoConversationOptions? options,
+        IReadOnlyList<IDisposable>? owned, Func<CancellationToken, IDisposable>? acquireDevices, long recognizerBytes) =>
+        Open(intent, tokens, userVisual, realization, transcriber, intentDevices, options, owned, acquireDevices,
+            realization is null ? null : DuoConversationMemoryPlan.OnRealization(realization, recognizerBytes));
+
     /// <summary>Opens a conversation over an Intent stream (its system prefix already forwarded) and a Realization: checks the row widths and the
     /// memory plan, then encodes the portrait and commits the shared rows. Takes ownership of <paramref name="realization"/>,
     /// <paramref name="transcriber"/> and <paramref name="owned"/> (disposed in reverse order after the realization); on a refusal they are disposed
@@ -86,12 +93,13 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
     /// <param name="intentDevices">What the Intent holds on each device, for the plan's report; the available figures already exclude it.</param>
     /// <param name="acquireDevices">Takes the devices (the engine's device slots) around the prefill, each pull, the end and the release; not held
     /// while a turn is transcribed, since the recogniser takes its own.</param>
-    /// <param name="recognizerBytes">What the recogniser placed on the Realization device at open, for the plan's report.</param>
+    /// <param name="recognizer">What the recogniser placed on each device at open, for the plan's report.</param>
     /// <exception cref="DuoMemoryPlanException">The memory plan does not fit.</exception>
     /// <exception cref="ArgumentException">The Intent's rows are not the width the DiT reads.</exception>
     public static DuoConversationSession Open(DuoIntentStream intent, DuoIntentTokens tokens, DuoIntentVisual userVisual, IDuoRealization realization,
         IDuoUserSpeechTranscriber? transcriber, IReadOnlyList<DuoDeviceNeed>? intentDevices = null, DuoConversationOptions? options = null,
-        IReadOnlyList<IDisposable>? owned = null, Func<CancellationToken, IDisposable>? acquireDevices = null, long recognizerBytes = 0)
+        IReadOnlyList<IDisposable>? owned = null, Func<CancellationToken, IDisposable>? acquireDevices = null,
+        IReadOnlyList<DuoRecognizerShare>? recognizer = null)
     {
         ArgumentNullException.ThrowIfNull(realization);
         List<IDisposable> all = [realization];
@@ -120,7 +128,7 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
             DuoConversationMemoryPlan plan;
             using (acquireDevices?.Invoke(CancellationToken.None))
             {
-                plan = DuoConversationMemoryPlan.Measure(realization, rows, intentDevices ?? [], recognizerBytes);
+                plan = DuoConversationMemoryPlan.Measure(realization, rows, intentDevices ?? [], recognizer);
                 Logs.Info($"[DuoConversation] Memory plan: {plan.Describe()}.");
                 plan.RequireFits();
                 realization.Prefill(intent.SharedRows, rows);

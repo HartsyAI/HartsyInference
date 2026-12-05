@@ -51,9 +51,9 @@ internal static partial class DuoConversationGate
         return null;
     }
 
-    /// <summary>The recogniser: the engine's name checked, a folder confined under the models root and resolved in place, then both checked by the
-    /// engine's own resolver (<see cref="DuoSpeechSelection"/>), which a Whisper id resolves only under the models root. The resolver's messages
-    /// name no absolute path.</summary>
+    /// <summary>The recogniser: the engine's name checked, a folder confined under the models root and resolved in place, then both checked with the
+    /// speech device by the engine's own resolver (<see cref="DuoSpeechSelection"/>), which a Whisper id resolves only under the models root. The
+    /// resolver's messages name no absolute path.</summary>
     private static IResult? ConfineSpeech(NativeDuoOpenRequest request, string modelsRoot)
     {
         string engine;
@@ -67,8 +67,11 @@ internal static partial class DuoConversationGate
         }
         if (request.SpeechModel is not { } speech)
         {
-            return string.IsNullOrWhiteSpace(request.SpeechEngine) ? null
-                : Refuse("speechEngine", "needs speechModel, the files the recogniser opens from.");
+            if (!string.IsNullOrWhiteSpace(request.SpeechEngine))
+            {
+                return Refuse("speechEngine", "needs speechModel, the files the recogniser opens from.");
+            }
+            return request.SpeechDevice is null ? null : Refuse("speechDevice", "needs speechModel, the recogniser it places.");
         }
         if (engine == DuoSpeechSelection.Qwen3Asr || !DuoSpeechSelection.IsWhisperId(speech))
         {
@@ -83,9 +86,10 @@ internal static partial class DuoConversationGate
             }
             request.SpeechModel = folder;
         }
+        // The device's syntax is the resolver's to refuse, with the message the CLI gives; whether the machine has it is checked at open.
         try
         {
-            DuoSpeechSelection.Resolve(engine, request.SpeechModel!);
+            DuoSpeechSelection.Resolve(engine, request.SpeechModel!, request.SpeechDevice);
             return null;
         }
         catch (FileNotFoundException ex)
@@ -94,7 +98,7 @@ internal static partial class DuoConversationGate
         }
         catch (ArgumentException ex)
         {
-            return Refuse("speechModel:", ex.Message);
+            return Refuse(ex.ParamName == "device" ? "speechDevice:" : "speechModel:", ex.Message);
         }
     }
 

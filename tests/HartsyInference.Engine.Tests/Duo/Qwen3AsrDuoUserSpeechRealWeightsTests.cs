@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using HartsyInference.Audio.Models.Qwen3Asr;
+using HartsyInference.Audio.Tests.Qwen3Asr;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -75,6 +78,64 @@ public sealed class Qwen3AsrDuoUserSpeechRealWeightsTests(ITestOutputHelper outp
     [Qwen3AsrWeightsFact(cuda: true)]
     [Trait("Category", "GpuIntegration")]
     public void Cuda_WholeClip_AndStream() => Run("cuda");
+
+    /// <summary>The towers' matrices in the checkpoint's BF16 against F32 towers, both on CUDA, over the saved clip: the same words, each start and
+    /// end within one 80 ms timestamp class (the bound set before the first run), then the BF16 recogniser with the aligner on the CPU, held to the
+    /// same bound. Prints what each placement put on the device and the decode times.</summary>
+    [Qwen3AsrWeightsFact(cuda: true)]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass()
+    {
+        (string recognizer, string aligner) = Qwen3AsrDuoUserSpeechTranscriber.BundleFolders(Environment.GetEnvironmentVariable(RootVariable)!);
+        using InferenceEngine engine = new("cuda");
+        using CpuBackend cpu = new();
+        float[] clip = DuoUserSpeechFixture.Clip();
+        Qwen3AsrTranscription f32 = Heard(engine.ComputeBackend, engine.ComputeBackend, recognizer, aligner, DType.F32, clip, "F32 towers");
+        Qwen3AsrTranscription bf16 = Heard(engine.ComputeBackend, engine.ComputeBackend, recognizer, aligner, DType.BF16, clip, "BF16 towers");
+        Qwen3AsrTranscription cpuAligner = Heard(engine.ComputeBackend, cpu, recognizer, aligner, DType.BF16, clip, "BF16 towers, aligner on the CPU");
+        foreach (Qwen3AsrTranscription reduced in (Qwen3AsrTranscription[])[bf16, cpuAligner])
+        {
+            Assert.Equal(f32.Text, reduced.Text);
+            Assert.Equal(f32.Words.Select(w => w.Text), reduced.Words.Select(w => w.Text));
+            for (int i = 0; i < f32.Words.Count; i++)
+            {
+                Assert.True(WordTimeBound.WithinOneClass(reduced.Words[i].StartSeconds, f32.Words[i].StartSeconds), $"word {i} start");
+                Assert.True(WordTimeBound.WithinOneClass(reduced.Words[i].EndSeconds, f32.Words[i].EndSeconds), $"word {i} end");
+            }
+        }
+    }
+
+    private Qwen3AsrTranscription Heard(IBackend backend, IBackend alignerBackend, string recognizer, string aligner, DType tower, float[] clip,
+        string label)
+    {
+        // The previous placement's freed bytes go back to the pool; trimmed, the device's use is what this one adds.
+        backend.TrimMemoryPool();
+        long before = Used(backend);
+        using Qwen3AsrDuoUserSpeechTranscriber transcriber = Qwen3AsrDuoUserSpeechTranscriber.Open(backend, alignerBackend, recognizer, aligner, tower);
+        using (DeviceGate.AcquireAll([backend, alignerBackend]))
+        {
+            transcriber.PlaceWeights();
+        }
+        long placed = Used(backend) - before;
+        Qwen3AsrTranscription heard = default!;
+        for (int run = 0; run < 2; run++)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            using (DeviceGate.AcquireAll([backend, alignerBackend]))
+            {
+                heard = transcriber.Recognizer.Transcribe(backend, alignerBackend, clip);
+            }
+            output.WriteLine($"{label}: placed {placed / 1e9:F3} GB on {backend.Device}; run {run} {watch.Elapsed.TotalMilliseconds:0} ms");
+        }
+        output.WriteLine($"{label}: '{heard.Text}' " + string.Join(' ', heard.Words.Select(w => $"{w.Text} {w.StartSeconds:0.000}-{w.EndSeconds:0.000}")));
+        return heard;
+    }
+
+    private static long Used(IBackend backend)
+    {
+        DeviceMemoryUsage memory = backend.GetDeviceMemoryUsage();
+        return memory.TotalBytes <= 0 ? 0 : memory.TotalBytes - memory.FreeBytes;
+    }
 
     private void Run(string device)
     {

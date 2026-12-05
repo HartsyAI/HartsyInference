@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
@@ -18,29 +19,39 @@ namespace HartsyInference.Engine.Services;
 /// returns the session. The phases run one after the other on the engine's device (and the Intent's extra devices); the device slots are held
 /// around the Intent's load, its prefix forward and the still encode, and the session holds them for each of its own device steps. The Intent
 /// runs on backends of its own on those devices, since its packed route changes settings on the backends it is given. The recogniser's weights are
-/// placed on the engine's device right after it opens, so the memory plan counts them. The plan is checked once the recogniser is placed, as soon
-/// as the Intent's weights are loaded (before its prefix forward, its context and the still encode), and again with all of it placed.</summary>
+/// placed on their devices (the engine's unless the request's speech device names others) right after it opens, so the memory plan counts them
+/// where they sit. The plan is checked once the recogniser is placed, as soon as the Intent's weights are loaded (before its prefix forward, its
+/// context and the still encode), and again with all of it placed.</summary>
 public sealed class DuoConversationService(InferenceEngine engine) : IDuoConversationService
 {
     /// <summary>Makes the backend the Intent runs on for the engine's device; null makes a fresh one of the device's kind. The seam the tests put a
     /// memory-tracking device behind. The service owns what it returns.</summary>
     internal Func<DeviceKind, IBackend>? IntentBackendFactory { get; init; }
 
-    /// <summary>Opens the resolved recogniser; null opens it on the engine (<see cref="DuoSpeechSelection"/>). The seam the tests put a scripted
-    /// recogniser behind to see which selection the service opens. The session owns what it returns.</summary>
-    internal Func<DuoSpeechSelection, CancellationToken, Task<IDuoUserSpeechTranscriber>>? TranscriberFactory { get; init; }
+    /// <summary>Opens the resolved recogniser on its placement; null opens it on the engine (<see cref="DuoSpeechSelection"/>). The seam the tests
+    /// put a scripted recogniser behind to see which selection the service opens. The session owns what it returns.</summary>
+    internal Func<DuoSpeechSelection, DuoSpeechPlacement, CancellationToken, Task<IDuoUserSpeechTranscriber>>? TranscriberFactory { get; init; }
+
+    /// <summary>Makes the backend for a speech device other than the engine's, from its selector (<c>cuda:1</c>, <c>cpu</c>); null checks the
+    /// device against the machine, then builds it. The seam the tests put a second memory-tracking device behind. The service owns what it returns.</summary>
+    internal Func<string, IBackend>? SpeechBackendFactory { get; init; }
 
     /// <summary>The request's recogniser, resolved, or null for typed turns only.</summary>
-    /// <exception cref="ArgumentException">An engine without a model, an unknown engine, or a reference that is not one.</exception>
+    /// <exception cref="ArgumentException">An engine or a device without a model, an unknown engine, a reference that is not one, or a device that is
+    /// not one.</exception>
     /// <exception cref="FileNotFoundException">The recogniser's files are not on disk; nothing is downloaded.</exception>
     internal static DuoSpeechSelection? SpeechSelection(DuoConversationRequest request)
     {
         if (request.SpeechModel is null)
         {
-            return string.IsNullOrWhiteSpace(request.SpeechEngine) ? null
-                : throw new ArgumentException("A speech engine needs a speech model: the files it opens from.", nameof(request));
+            if (!string.IsNullOrWhiteSpace(request.SpeechEngine))
+            {
+                throw new ArgumentException("A speech engine needs a speech model: the files it opens from.", nameof(request));
+            }
+            return request.SpeechDevice is null ? null
+                : throw new ArgumentException("A speech device needs a speech model: the recogniser it places.", nameof(request));
         }
-        return DuoSpeechSelection.Resolve(request.SpeechEngine, request.SpeechModel);
+        return DuoSpeechSelection.Resolve(request.SpeechEngine, request.SpeechModel, request.SpeechDevice);
     }
 
     /// <summary>The grey still the Intent sees when no user image is given.</summary>
@@ -98,6 +109,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         List<IBackend> slots = [engine.ComputeBackend];
         try
         {
+            // Built first, so a device the machine lacks is refused before anything loads.
+            DuoSpeechPlacement? placement = speech is null ? null : PlaceSpeech(speech, owned, slots);
             LeasedVideoRecipe leased = await Task.Run(() => engine.GetOrConstructVideoRecipeLeased(plan.Model,
                 settings.Apply(VideoRequestExecutionBinding.RequireUnchanged(plan, video)), plan, cancel), cancel).ConfigureAwait(false);
             owned.Add(leased.Lease);
@@ -115,18 +128,19 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
             }
             transcriber = speech is null ? null
-                : await (TranscriberFactory ?? ((selection, token) => selection.OpenAsync(engine, token)))(speech, cancel).ConfigureAwait(false);
-            long recognizerBytes = 0;
+                : await (TranscriberFactory ?? ((selection, place, token) => selection.OpenAsync(engine, place, token)))(speech, placement!, cancel)
+                    .ConfigureAwait(false);
+            IReadOnlyList<DuoRecognizerShare> recognizer = [];
             if (transcriber is not null)
             {
-                // Placed now, before the Intent's share is measured, so both plan checks count it; at its first decode it would land after them.
+                // Placed now, before the Intent's share is measured, so every plan check counts it on its device; at its first decode it would
+                // land after them.
                 using (await DeviceGate.AcquireAllAsync(slots, cancel).ConfigureAwait(false))
                 {
-                    long used = Used(engine.ComputeBackend);
-                    transcriber.PlaceWeights();
-                    recognizerBytes = Math.Max(0, Used(engine.ComputeBackend) - used);
-                    Logs.Info($"[DuoConversation] Recogniser ({speech!.Engine}) placed: {recognizerBytes / 1e9:F2} GB on the Realization's device.");
-                    new DuoConversationMemoryPlan(realization.MemoryNeed(0) with { RecognizerBytes = recognizerBytes }, []).RequireFits();
+                    recognizer = PlaceRecognizer(transcriber, placement!, speech!.Engine, engine.ComputeBackend.Device);
+                    DuoDeviceNeed need = realization.MemoryNeed(0);
+                    new DuoConversationMemoryPlan(need with { RecognizerBytes = DuoConversationMemoryPlan.RecognizerOn(recognizer, need) }, [])
+                        .RequireFits();
                 }
             }
 
@@ -143,7 +157,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 owned.Add(backend);
                 slots.Add(backend);
             }
-            IBackend[] gated = [engine.ComputeBackend, primary, .. extra];
+            // Every device the conversation touches, the recogniser's included: the session releases its parts inside these slots.
+            IBackend[] gated = [.. slots];
             IBackend[] intentBackends = [primary, .. extra];
             long[] before = [.. intentBackends.Select(Used)];
             Stopwatch watch = Stopwatch.StartNew();
@@ -162,7 +177,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                 Logs.Info($"[DuoConversation] Intent open in {watch.Elapsed.TotalSeconds:F1} s.");
                 // The weights are placed; the prefix forward, the context's KV and the still are not. A plan the weights alone already sink is
                 // refused here, before any of them; Open checks again with their share added.
-                RequireRoomBeforeForward(realization, intent, request.Description, intentBackends, before, recognizerBytes);
+                RequireRoomBeforeForward(realization, intent, request.Description, intentBackends, before, recognizer);
                 // The whole context's KV is allocated now, so the Intent's measured share is its share for the conversation: a cache that grew
                 // later would double by copy beside the Realization's history.
                 (stream, Qwen3VlDuoIntentForward forward) = intent.OpenStream(request.Description,
@@ -179,7 +194,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             owned.Clear();
             (realization, transcriber) = (null, null);
             return DuoConversationSession.Open(stream, intent.Tokens, visual, opened, hearing, intentDevices, request.Options, handed,
-                token => DeviceGate.AcquireAll(gated, token), recognizerBytes);
+                token => DeviceGate.AcquireAll(gated, token), recognizer);
         }
         catch
         {
@@ -203,12 +218,119 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
     /// cref="DuoConversationSession.Open"/> checks the whole. The caller holds the device slots.</summary>
     /// <exception cref="DuoMemoryPlanException">The plan does not fit.</exception>
     private static void RequireRoomBeforeForward(IDuoRealization realization, DuoIntentModel intent, string description, IBackend[] intentBackends,
-        long[] before, long recognizerBytes)
+        long[] before, IReadOnlyList<DuoRecognizerShare> recognizer)
     {
         int rows = DuoIntentPrefix.Build(intent.Tokens, intent.Manifest.ChunkToken, description).SelectedRows.Length;
-        DuoConversationMemoryPlan plan = DuoConversationMemoryPlan.Measure(realization, rows, Shares(intentBackends, before), recognizerBytes);
+        DuoConversationMemoryPlan plan = DuoConversationMemoryPlan.Measure(realization, rows, Shares(intentBackends, before), recognizer);
         Logs.Info($"[DuoConversation] Memory plan with the Intent's weights loaded: {plan.Describe()}.");
         plan.RequireFits();
+    }
+
+    /// <summary>The backends <paramref name="speech"/> runs on: the engine's own for its device (and for Whisper, always), else one built for each
+    /// other device it names, which <paramref name="owned"/> then holds and <paramref name="slots"/> gates.</summary>
+    /// <exception cref="ArgumentException">A device that is not one, or that the machine does not have.</exception>
+    private DuoSpeechPlacement PlaceSpeech(DuoSpeechSelection speech, List<IDisposable> owned, List<IBackend> slots)
+    {
+        IBackend own = engine.ComputeBackend;
+        if (speech.RecognizerDevice is not { } recognizerDevice)
+        {
+            return DuoSpeechPlacement.On(own);
+        }
+        Dictionary<string, IBackend> built = new(StringComparer.Ordinal);
+        IBackend Backend(string device)
+        {
+            string selector;
+            try
+            {
+                selector = DuoSpeechSelection.DeviceSelector(device, own.Device);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new ArgumentException(Unsuffixed(ex), ex);
+            }
+            if (Names(selector, own.Device))
+            {
+                return own;
+            }
+            if (built.TryGetValue(selector, out IBackend? existing))
+            {
+                return existing;
+            }
+            IBackend backend;
+            try
+            {
+                backend = (SpeechBackendFactory ?? MachineBackend)(selector);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new ArgumentException($"Speech device '{device}': {Unsuffixed(ex)}", ex);
+            }
+            built[selector] = backend;
+            owned.Add(backend);
+            slots.Add(backend);
+            return backend;
+        }
+        IBackend recognizerBackend = Backend(recognizerDevice);
+        return new DuoSpeechPlacement(recognizerBackend, speech.AlignerDevice is { } aligner ? Backend(aligner) : recognizerBackend);
+    }
+
+    /// <summary>Whether <paramref name="selector"/> names <paramref name="device"/>, the engine's own.</summary>
+    private static bool Names(string selector, DeviceKind device) => BackendFactory.Kind(selector) switch
+    {
+        "cpu" => device.IsCpu,
+        "cuda" => device.IsCuda && BackendFactory.ParseOrdinal(selector) == device.Ordinal,
+        "vulkan" => device.IsVulkan && BackendFactory.HasExplicitOrdinal(selector) && BackendFactory.ParseOrdinal(selector) == device.Ordinal,
+        _ => false,
+    };
+
+    /// <summary>The exception's own text, without the parameter suffix <see cref="ArgumentException"/> appends to it.</summary>
+    private static string Unsuffixed(ArgumentException ex) =>
+        ex.ParamName is { } name ? ex.Message.Replace($" (Parameter '{name}')", "", StringComparison.Ordinal) : ex.Message;
+
+    /// <summary>A backend for <paramref name="selector"/>, checked against the machine first so a missing device is a clear refusal. A device the
+    /// check cannot bound (a Vulkan ordinal indexes the loader's raw list) and that then fails to open is refused the same way.</summary>
+    private static IBackend MachineBackend(string selector)
+    {
+        BackendFactory.Validate(selector);
+        try
+        {
+            return BackendFactory.Create(selector);
+        }
+        catch (Exception ex) when (ex is not ArgumentException and not OperationCanceledException and not OutOfMemoryException)
+        {
+            Logs.Error($"[DuoConversation] The speech device '{selector}' did not open: {ex}");
+            throw new ArgumentException($"it did not open ({ex.GetType().Name}: {ex.Message}).", ex);
+        }
+    }
+
+    /// <summary>Places <paramref name="transcriber"/>'s weights and returns what each of <paramref name="placement"/>'s devices took. The caller
+    /// holds their slots.</summary>
+    /// <exception cref="DuoMemoryPlanException">A device cannot hold its share (on a device holding only the recogniser, no plan check would
+    /// otherwise catch it).</exception>
+    private static IReadOnlyList<DuoRecognizerShare> PlaceRecognizer(IDuoUserSpeechTranscriber transcriber, DuoSpeechPlacement placement,
+        string speechEngine, DeviceKind realizationDevice)
+    {
+        IReadOnlyList<IBackend> devices = placement.Devices;
+        long[] before = [.. devices.Select(Used)];
+        try
+        {
+            transcriber.PlaceWeights();
+        }
+        catch (OutOfVramException ex)
+        {
+            throw new DuoMemoryPlanException($"The speech recogniser ({speechEngine}) does not fit "
+                + $"{string.Join(" and ", devices.Select(d => $"{d.Capabilities.Name} ({d.Device})"))}: placing its weights ran out of device memory "
+                + $"({ex.Message}). Put it, or its aligner, on another device with the speech device, or free that device.");
+        }
+        List<DuoRecognizerShare> shares = [];
+        for (int i = 0; i < devices.Count; i++)
+        {
+            DuoRecognizerShare share = new(devices[i].Device, devices[i].Capabilities.Name, Math.Max(0, Used(devices[i]) - before[i]));
+            shares.Add(share);
+            string where = share.Kind == realizationDevice ? ", the Realization's device" : "";
+            Logs.Info($"[DuoConversation] Recogniser ({speechEngine}) placed: {share.Bytes / 1e9:F2} GB on {share.Device} ({share.Kind}{where}).");
+        }
+        return shares;
     }
 
     /// <summary>The Intent's share on each of <paramref name="backends"/>: what each holds beyond its use in <paramref name="before"/>.</summary>

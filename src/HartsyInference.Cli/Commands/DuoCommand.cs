@@ -99,6 +99,12 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         [Description("The recogniser for spoken turns: whisper (default) or qwen3-asr, Duo's own. Needs --speech-model.")]
         public string? SpeechEngine { get; init; }
 
+        [CommandOption("--speech-device")]
+        [Description("Where qwen3-asr runs (default: the engine's device): an ordinal of the engine's GPU kind (1), cuda:N, vulkan:N or cpu; a "
+            + "second device after a comma places the forced aligner apart (0,cpu). The memory plan counts it where it sits. Whisper runs on "
+            + "the engine's device.")]
+        public string? SpeechDevice { get; init; }
+
         [CommandOption("--max-new-tokens")]
         [Description("Most tokens the Intent decodes per chunk (default 128).")]
         public int MaxNewTokens { get; init; } = 128;
@@ -179,7 +185,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             MaxIntentTokens = settings.MaxIntentTokens,
             IntentQuant = quant, IntentQuantCache = settings.IntentQuantCache, IntentExtraDevices = Devices(settings.IntentDevices),
             IntentStageLayers = Split(settings.IntentSplit), UserImage = user, SpeechModel = settings.SpeechModel,
-            SpeechEngine = settings.SpeechEngine,
+            SpeechEngine = settings.SpeechEngine, SpeechDevice = settings.SpeechDevice,
         }, cancel.Token).GetAwaiter().GetResult();
         double openSeconds = watch.Elapsed.TotalSeconds;
         AnsiConsole.MarkupLine(Markup.Escape(string.Create(CultureInfo.InvariantCulture,
@@ -241,8 +247,13 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         {
             return "--speech-engine needs --speech-model, the files the recogniser opens from.";
         }
-        // The engine resolves the same way when it opens, so a reference refused here would be refused there with this message.
-        if (settings.SpeechModel is { } speech && DuoSpeechSelection.Refusal(settings.SpeechEngine, speech) is { } heard)
+        if (settings.SpeechModel is null && settings.SpeechDevice is not null)
+        {
+            return "--speech-device needs --speech-model, the recogniser it places.";
+        }
+        // The engine resolves the same way when it opens, so a reference or a device refused here would be refused there with this message; the
+        // device itself is checked against the machine when the engine opens it.
+        if (settings.SpeechModel is { } speech && DuoSpeechSelection.Refusal(settings.SpeechEngine, speech, settings.SpeechDevice) is { } heard)
         {
             return heard;
         }
