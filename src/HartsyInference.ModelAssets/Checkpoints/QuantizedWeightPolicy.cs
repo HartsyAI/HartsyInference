@@ -116,8 +116,8 @@ public static class QuantizedWeightPolicy
     /// dequantizer, which would report a missing codec for a format that has one.</remarks>
     private static Tensor Widen(Tensor weight, string key, DType wideDType)
     {
-        // A weight borrowed from a mapped safetensors file is read once into owned memory in large sequential reads, so the decode below
-        // does not fault the mapping page by page (LongCat's INT8 release widened on a CPU or Vulkan shard).
+        // A weight borrowed from a mapped safetensors file (a shard set or SafeTensorsLoader) is read once into owned memory in large
+        // sequential reads, so the decode below does not fault the mapping page by page.
         using Tensor? staged = ShardedSafeTensorSet.ReadOwnedCopy(weight);
         return Widen(staged ?? weight, weight.QuantInfo, weight.ForceF32Gemm, key, wideDType);
     }

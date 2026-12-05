@@ -1233,24 +1233,26 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   `GgufRealFileCorrelationTests` dequantizes every tensor of a lower-bit file and correlates it with the Q8_0
   copy of the same model. Near 0.2 is a layout bug (a permuted scale read, a wrong sign table); 0.95–0.99 is
   the quantization's own loss. A model that loads and generates fluent garbage in one quant only is this.
-- **CPU code that walks a whole mapped safetensors tensor at a few MB/s on spinning disks is faulting it page by page.** A shard mapped with
-  `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux only), which turns off readahead: the GPU box's RAID0 of two disks served the
-  Qwen3-VL-32B Q6_K cache conversion at 4.8 MB/s against 288 MB/s for `dd bs=16M`. NVMe serves the same faults fast, so PCs never show it.
-  `AdviseRandom` is now opt-in, for checkpoints too large to page in whose mapped tensors are touched sparsely. Code that converts a whole
-  weight reads it into owned memory with 16 MiB positional reads in file order instead of touching the mapping:
+- **CPU code that walks a whole mapped safetensors tensor at a few MB/s on spinning disks is likely faulting it page by page** (the cause is
+  read from the code; no Linux run has isolated the advice). A shard mapped with `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux
+  only), which turns off readahead. The GPU box's RAID0 of two disks served the old Qwen3-VL-32B Q6_K cache conversion (name order, four
+  conversions at once, all through the mapping) at 4.8 MB/s against 288 MB/s for `dd bs=16M`. NVMe serves the same faults fast, so PCs never
+  show it. `AdviseRandom` is now opt-in, for checkpoints too large to page in whose mapped tensors are touched sparsely. Code that converts a
+  whole weight reads it into owned memory with 16 MiB positional reads in file order instead of touching the mapping:
   `HfQuantCheckpoint.ReadSource` (`ShardedSafeTensorSet.ReadCopy`) for the quant cache and the MiniMax-M3 loader, and
-  `ShardedSafeTensorSet.ReadOwnedCopy` for `QuantizedWeightPolicy` widening (LongCat's INT8 release on a CPU shard). Per caller:
+  `ShardedSafeTensorSet.ReadOwnedCopy` for every `QuantizedWeightPolicy` widening of a weight borrowed from a mapped safetensors file (a
+  shard set or `SafeTensorsLoader`; LongCat's INT8 release on a CPU shard among them). Per caller:
 
   | Caller | What touches the mapping | `AdviseRandom` |
   |---|---|---|
-  | `HfQuantCheckpoint.cs:69`, `:86`: Qwen3-VL `Qwen3VlTextDecoder.cs:154`, MOSS-VL `MossVlTextDecoder.cs:135`, Haru `HaruPipeline.cs:66`, Drama 3 `FishAudioDrama3Model.cs:84` | quant cache converts through `ReadSource`; borrowed weights are uploaded or walked by the forward | off |
+  | `HfQuantCheckpoint.cs:69`, `:86`: Qwen3-VL `Qwen3VlTextDecoder.cs:154`, MOSS-VL `MossVlTextDecoder.cs:135`, Haru `HaruPipeline.cs:66`, Drama 3 `FishAudioDrama3Model.cs:84` | quant cache converts through `ReadSource`; weights kept as stored stay views (Drama 3's expert offload reads a whole expert per miss); uses of the other views not traced | off |
   | `MossVlVisionTower.cs:87`, `CheckpointRepacker/Program.cs:919` | every tower weight borrowed or decoded; whole-file NF4 conversion | off |
   | `MiniMaxM3HfLoader.cs:41` | every text weight produced; converted ones through `ReadSource` in file order, stored-as-is ones stay views | off |
   | `LongCatCheckpoint.cs:89` | every tensor mapped; F32 to BF16 hold, FP8 FFN conversion, INT8 widening (`QuantizedWeightPolicy.cs:121`) | off |
   | `LongCatWeightFit.cs:37`, `KimiVisionInput.cs:81`, `ErgoLayerBytes.cs:21` | headers only | off |
-  | `DeepSeekV41Checkpoint.cs:90` | routed experts mapped, a few rows per token, 475 GiB | on |
+  | `DeepSeekV41Checkpoint.cs:90` | routed experts mapped and touched sparsely, 475 GiB (the reason the advice was added) | on |
   | `KimiK31CheckpointWeights.cs:21` | packed routed experts stay views; dense weights widened once at load | on |
-  | `BlockFp8CheckpointWeights.cs:31` (ERNIE-5.5, Sage S2.1 Flash, Maxwell) | FP8 weights stay views; Maxwell streams experts per forward | on |
+  | `BlockFp8CheckpointWeights.cs:31` (ERNIE-5.5, Sage S2.1 Flash, Maxwell) | FP8 weights stay views; Maxwell streams experts per forward; ERNIE and Sage not traced | on |
   | `ErgoHfLoader.cs:70`, `:109` | MXFP4 experts stay views of a 1.1T mapping; shared projections transposed once at load | on |
   | `Hy4FlashCheckpoint.cs:37` | only the embedding and Engram tables are mapped, read by row; the rest is pread | on |
 
