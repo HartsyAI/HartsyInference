@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.LLM.Ssm;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -31,21 +32,43 @@ public sealed class Qwen4SsmModel : ISsmModel
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (CPU and CUDA have one), or a packed matrix reaches the CPU backend.</exception>
     internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null)
     {
-        ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(backend);
         // Refuse a backend with no Qwen4 path before the weights are read.
         Qwen4Model.RequireQwen4Backend(backend);
-        GgufMetadata metadata;
-        Qwen4Config cfg;
-        using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
-        {
-            metadata = probe.Metadata;
-            int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
-                ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
-            cfg = Qwen4GgufConfig.Read(metadata, vocab);
-        }
+        Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
         Qwen4Model model = Qwen4Model.FromWeights(backend, Qwen4GgufWeights.Load(path, cfg));
         return new Qwen4SsmModel(model, metadata);
+    }
+
+    /// <summary>Loads the trunk from the <c>qwen4exp</c> GGUF at <paramref name="path"/> across the stages of <paramref name="placement"/>: each
+    /// stage's decoder layers run on its backend, and the last stage runs the final norm and lm_head.</summary>
+    /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
+    /// <exception cref="NotSupportedException">A stage's backend has no Qwen4 path, or a CPU stage would multiply a packed quantized weight.</exception>
+    internal static Qwen4SsmModel Load(string path, LlmPlacement placement, int? vocabSize = null)
+    {
+        ArgumentNullException.ThrowIfNull(placement);
+        foreach (LlmStage stage in placement.Stages) Qwen4Model.RequireQwen4Backend(stage.Backend);
+        Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
+        Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
+        try
+        {
+            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded), metadata);
+        }
+        catch
+        {
+            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            throw;
+        }
+    }
+
+    private static Qwen4Config ReadConfig(string path, int? vocabSize, out GgufMetadata metadata)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        using GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path);
+        metadata = probe.Metadata;
+        int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
+            ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
+        return Qwen4GgufConfig.Read(metadata, vocab);
     }
 
     /// <inheritdoc />
