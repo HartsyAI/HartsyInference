@@ -79,6 +79,13 @@ public sealed class WhisperDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         _window.Reset();
     }
 
+    /// <inheritdoc/>
+    public void PlaceWeights()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        _lease.PlaceWeights();
+    }
+
     /// <summary>Closes the lease.</summary>
     public void Dispose()
     {

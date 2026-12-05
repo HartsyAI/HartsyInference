@@ -67,13 +67,19 @@ internal static partial class DuoConversationGate
         }
         if (request.SpeechModel is not { } speech)
         {
-            return request.SpeechEngine is null ? null : Refuse("speechEngine", "needs speechModel, the files the recogniser opens from.");
+            return string.IsNullOrWhiteSpace(request.SpeechEngine) ? null
+                : Refuse("speechEngine", "needs speechModel, the files the recogniser opens from.");
         }
         if (engine == DuoSpeechSelection.Qwen3Asr || !DuoSpeechSelection.IsWhisperId(speech))
         {
-            if (Resolve(speech, modelsRoot, "speechModel", requiredKind: Kind.Folder, out string? folder) is { } refused)
+            if (Resolve(speech, modelsRoot, "speechModel", requiredKind: Kind.Any, out string? folder) is { } refused)
             {
                 return refused;
+            }
+            // Not found under the models root: the message the CLI and the engine give for a reference that is no folder.
+            if (!Directory.Exists(folder))
+            {
+                return Refuse("speechModel:", DuoSpeechSelection.NotFoundRefusal(engine, speech));
             }
             request.SpeechModel = folder;
         }

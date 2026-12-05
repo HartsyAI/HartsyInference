@@ -237,7 +237,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             return "The script has spoken turns; name a recogniser with --speech-model (a Whisper id or folder, or with --speech-engine qwen3-asr "
                 + "the release's speech folder).";
         }
-        if (settings.SpeechModel is null && settings.SpeechEngine is not null)
+        if (settings.SpeechModel is null && !string.IsNullOrWhiteSpace(settings.SpeechEngine))
         {
             return "--speech-engine needs --speech-model, the files the recogniser opens from.";
         }

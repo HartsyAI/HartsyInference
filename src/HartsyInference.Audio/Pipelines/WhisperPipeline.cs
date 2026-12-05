@@ -151,13 +151,20 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
 
         WhisperTokenizer tokenizer = new(repoDir);
         RequireSameLayout(resolvedCfg, tokenizer, repoDir);
-        fetched.TryGetValue("generation_config.json", out string? generationConfig);
+        if (!fetched.TryGetValue("generation_config.json", out string? generationConfig))
+        {
+            Logs.Warning($"[Whisper] '{modelName}' has no generation_config.json: word times use the default alignment heads and no decode "
+                + "suppression applies, which costs word-timing quality.");
+        }
         WhisperDecodeSuppression suppression = generationConfig is not null
             ? WhisperDecodeSuppression.Load(generationConfig)
             : WhisperDecodeSuppression.None;
         IReadOnlyList<WhisperAlignmentHead> alignmentHeads = WhisperAlignmentHeads.Resolve(generationConfig, resolvedCfg);
         return new WhisperPipeline(modelName, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
     }
+
+    /// <summary>Every weight the encoder and decoder place on a device, for a caller that places them before the first decode.</summary>
+    public IEnumerable<Tensor> EnumerateWeights() => _encoder.EnumerateWeights().Concat(_decoder.EnumerateWeights());
 
     /// <summary>Convenience: transcribe a WAV file. Auto-resamples to 16 kHz and
     /// downmixes to mono.</summary>

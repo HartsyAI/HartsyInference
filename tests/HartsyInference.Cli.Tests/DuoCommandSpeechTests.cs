@@ -2,6 +2,7 @@ using HartsyInference.Cli.Commands;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Features.DuoConversation;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.Duo;
 using Xunit;
 
 namespace HartsyInference.Cli.Tests;
@@ -53,12 +54,7 @@ public sealed class DuoCommandSpeechTests : IDisposable
     {
         Assert.StartsWith("ffmpeg (", Refusal(Whisper(Path.Combine(_dir, "my-whisper"))), StringComparison.Ordinal);
 
-        string speech = Path.Combine(_dir, "speech");
-        foreach (string part in (string[])["recognizer", "forced-aligner"])
-        {
-            Directory.CreateDirectory(Path.Combine(speech, part));
-            File.WriteAllText(Path.Combine(speech, part, "config.json"), "{}");
-        }
+        string speech = DuoSpeechFolders.Speech(Path.Combine(_dir, "speech"));
         Assert.StartsWith("ffmpeg (", Refusal(speech, "qwen3-asr"), StringComparison.Ordinal);
         Assert.Contains("set the speech engine to qwen3-asr", Refusal(speech), StringComparison.Ordinal);
     }
@@ -67,6 +63,7 @@ public sealed class DuoCommandSpeechTests : IDisposable
     [InlineData("whispr:base", null)]
     [InlineData("whisper:base", "deepspeech")]
     [InlineData("whisper:base", "qwen3-asr")]
+    [InlineData("whisper:junk", null)]
     public void AnUnknownReferenceOrEngine_IsRefusedWithTheEnginesMessage(string speech, string? engine)
     {
         string? expected = DuoSpeechSelection.Refusal(engine, speech);
@@ -79,13 +76,5 @@ public sealed class DuoCommandSpeechTests : IDisposable
         Script = _dir, ModelPath = _dir, Ffmpeg = "no-such-ffmpeg-here", SpeechModel = speech, SpeechEngine = engine,
     }, _spoken)!;
 
-    private static string Whisper(string folder)
-    {
-        Directory.CreateDirectory(folder);
-        foreach (string name in (string[])["vocab.json", "merges.txt", "config.json", "model.safetensors"])
-        {
-            File.WriteAllText(Path.Combine(folder, name), "");
-        }
-        return folder;
-    }
+    private static string Whisper(string folder) => DuoSpeechFolders.Whisper(folder);
 }

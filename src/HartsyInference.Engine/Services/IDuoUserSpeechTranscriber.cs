@@ -27,4 +27,10 @@ public interface IDuoUserSpeechTranscriber : IDisposable
 
     /// <summary>Forgets the session: the audio kept as context, the timeline and the committed words.</summary>
     void Reset();
+
+    /// <summary>Places the recogniser's weights on its device now rather than at its first decode, so a memory plan can count them. The caller holds
+    /// the device slot. The default places nothing.</summary>
+    void PlaceWeights()
+    {
+    }
 }

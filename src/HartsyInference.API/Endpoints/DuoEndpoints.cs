@@ -143,13 +143,16 @@ internal static class DuoEndpoints
     }
 
     /// <summary>The HTTP answer for a conversation failure: a memory plan that does not fit is a 422 whose message starts with
-    /// <see cref="MemoryRefusalCode"/> and gives the figures; a call refused for the session's state (busy, ended, failed, context full) is a 409;
+    /// <see cref="MemoryRefusalCode"/> and gives the figures; a recogniser whose files do not open is a 422 and one whose files are missing a 404;
+    /// a call refused for the session's state (busy, ended, failed, context full) is a 409;
     /// the rest as every generation route maps them, so an internal fault is a 500.</summary>
     internal static IResult Map(Exception ex) => ex switch
     {
         DuoMemoryPlanException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status422UnprocessableEntity,
             $"{MemoryRefusalCode}: {ex.Message}", "invalid_request_error"),
         DuoConversationStateException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status409Conflict, ex.Message, "invalid_request_error"),
+        DuoSpeechModelException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status422UnprocessableEntity, ex.Message, "invalid_request_error"),
+        FileNotFoundException => HartsyInferenceServiceExtensions.Problem(StatusCodes.Status404NotFound, ex.Message, "invalid_request_error"),
         _ => GenerationErrors.Map(ex),
     };
 

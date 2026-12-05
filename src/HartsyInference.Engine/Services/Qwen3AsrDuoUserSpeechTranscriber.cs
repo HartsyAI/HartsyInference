@@ -138,6 +138,13 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         _window.Reset();
     }
 
+    /// <summary>Uploads both checkpoints' weights to the backend's device; the caller holds the device slot.</summary>
+    public void PlaceWeights()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        _backend.PreloadWeights(_recognizer.EnumerateWeights());
+    }
+
     /// <summary>Frees the recogniser's device copies on the backend, then releases it.</summary>
     public void Dispose()
     {

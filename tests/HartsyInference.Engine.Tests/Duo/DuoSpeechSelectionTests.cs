@@ -28,13 +28,21 @@ public sealed class DuoSpeechSelectionTests : IDisposable
     public void Dispose()
     {
         KnobStore.Clear(EngineKnobs.ModelsRoot);
-        Directory.Delete(_root, recursive: true);
+        try
+        {
+            Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // A loaded checkpoint's weights stay mapped until the process collects them; the temp folder outlives the test then.
+        }
     }
 
     [Theory]
     [InlineData("whisper:base", "openai/whisper-base")]
     [InlineData("whisper", "openai/whisper-base")]
     [InlineData("Whisper:small.en", "openai/whisper-small.en")]
+    [InlineData("whisper:large-v3-turbo", "openai/whisper-large-v3-turbo")]
     [InlineData("distilwhisper:large-v3", "distil-whisper/distil-large-v3")]
     public void AWhisperId_ResolvesToItsFolderUnderTheModelsRoot(string id, string repo)
     {
@@ -91,6 +99,105 @@ public sealed class DuoSpeechSelectionTests : IDisposable
         string? missing = DuoSpeechSelection.Refusal("qwen3-asr", speech);
         Assert.StartsWith("The speech folder has no forced-aligner/config.json", missing, StringComparison.Ordinal);
         Assert.DoesNotContain(_root, missing, StringComparison.Ordinal);
+    }
+
+    /// <summary>Every file the loaders read is checked, so a folder missing its shards or its tokenizer is a refusal naming the file relative to the
+    /// folder, not a loader error naming a server path.</summary>
+    [Theory]
+    [InlineData("recognizer", "model.safetensors", "The speech folder has no recognizer/*.safetensors")]
+    [InlineData("forced-aligner", "model-00001-of-00001.safetensors", "The speech folder has no forced-aligner/*.safetensors")]
+    [InlineData("recognizer", "vocab.json", "The speech folder has no recognizer/vocab.json")]
+    [InlineData("recognizer", "tokenizer_config.json", "The speech folder has no recognizer/tokenizer_config.json")]
+    [InlineData("forced-aligner", "tokenizer_config.json", "The speech folder has no forced-aligner/tokenizer_config.json")]
+    public void ASpeechFolderMissingAFileTheLoaderReads_IsRefusedByName(string part, string file, string expected)
+    {
+        string speech = SpeechFolder();
+        File.Delete(Path.Combine(speech, part, file));
+        FileNotFoundException refused = Assert.Throws<FileNotFoundException>(() => DuoSpeechSelection.Resolve("qwen3-asr", speech));
+        Assert.StartsWith(expected, refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_root, refused.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The configs' model types tell the engines apart: Qwen3-ASR's checkpoint is no Whisper folder even with Whisper's file names, one of
+    /// its two checkpoints is no speech folder, and each refusal names the engine or folder to use.</summary>
+    [Fact]
+    public void ModelTypes_KeepEachEngineToItsOwnFolders()
+    {
+        string speech = SpeechFolder();
+        string recognizer = Path.Combine(speech, "recognizer");
+
+        string? asWhisper = DuoSpeechSelection.Refusal(null, recognizer);
+        Assert.StartsWith("The folder holds Qwen3-ASR, not Whisper: it is the release's recognizer/. Set the speech engine to qwen3-asr and give its "
+            + "parent, the speech folder.", asWhisper, StringComparison.Ordinal);
+        Assert.StartsWith("The folder holds Qwen3-ASR, not Whisper: it holds recognizer/.", DuoSpeechSelection.Refusal(null, speech),
+            StringComparison.Ordinal);
+        Assert.StartsWith("The folder is the release's forced-aligner/ itself; give its parent", DuoSpeechSelection.Refusal("qwen3-asr",
+            Path.Combine(speech, "forced-aligner")), StringComparison.Ordinal);
+
+        string whisper = WhisperFolder(Path.Combine(_root, "not-whisper"));
+        File.WriteAllText(Path.Combine(whisper, "config.json"), """{"model_type":"wav2vec2"}""");
+        Assert.Equal("the folder's config.json is wav2vec2, not whisper.", DuoSpeechSelection.Refusal(null, whisper));
+
+        File.WriteAllText(Path.Combine(speech, "forced-aligner", "config.json"), """{"model_type":"qwen3_asr","thinker_config":{"model_type":"qwen3_asr"}}""");
+        Assert.Equal("forced-aligner/config.json is qwen3_asr (qwen3_asr), not qwen3_asr (qwen3_forced_aligner).",
+            DuoSpeechSelection.Refusal("qwen3-asr", speech));
+    }
+
+    /// <summary>A Whisper id names a known size or a repo; an unknown size is refused rather than read as the family's default.</summary>
+    [Theory]
+    [InlineData("whisper:junk", "Speech model 'whisper:junk' names no whisper size; use one of tiny, tiny.en, base")]
+    [InlineData("distilwhisper:base", "Speech model 'distilwhisper:base' names no distilwhisper size; use one of large-v2")]
+    public void AnUnknownWhisperSize_IsRefused(string reference, string expected) =>
+        Assert.StartsWith(expected, DuoSpeechSelection.Refusal(null, reference), StringComparison.Ordinal);
+
+    /// <summary>The tiny random Whisper loads from its folder with the geometry its config.json gives (no release's name), opens as a Duo conversation
+    /// selects it, places its weights and decodes a chunk of speech-loud noise; files that are there but do not load are refused without a path.</summary>
+    [Fact]
+    public async Task ATinyWhisperFolder_LoadsFromItsConfig_OpensAndDecodes_AndAFolderThatDoesNotLoadIsRefusedWithoutAPath()
+    {
+        string folder = DuoSpeechFolders.TinyWhisper(Path.Combine(_root, "tiny-whisper"));
+        using (WhisperPipeline pipeline = WhisperPipeline.LoadFromDirectory(folder))
+        {
+            Assert.True(pipeline.IsMultilingual);
+            Assert.Equal("tiny-whisper", pipeline.ModelName);
+            Assert.NotEmpty(pipeline.EnumerateWeights());
+        }
+
+        using InferenceEngine engine = new("cpu");
+        DuoSpeechSelection selection = DuoSpeechSelection.Resolve(null, folder);
+        using (IDuoUserSpeechTranscriber transcriber = await selection.OpenAsync(engine, CancellationToken.None))
+        {
+            transcriber.PlaceWeights();
+            Random random = new(5);
+            float[] loud = [.. Enumerable.Range(0, IDuoUserSpeechTranscriber.MinChunkSamples).Select(_ => (float)(random.NextDouble() - 0.5))];
+            DuoUserSpeechChunk chunk = transcriber.Step(loud);
+            Assert.Equal("tiny-whisper", chunk.Model);
+            Assert.False(chunk.DecodeSkipped);
+        }
+
+        // Another folder: the engine keeps the loaded runner under the first folder's path.
+        string broken = Path.Combine(_root, "broken-whisper");
+        Directory.CreateDirectory(broken);
+        foreach (string file in Directory.GetFiles(folder))
+        {
+            File.Copy(file, Path.Combine(broken, Path.GetFileName(file)));
+        }
+        File.WriteAllBytes(Path.Combine(broken, "model.safetensors"), [1, 2, 3]);
+        DuoSpeechModelException refused = await Assert.ThrowsAsync<DuoSpeechModelException>(() =>
+            DuoSpeechSelection.Resolve(null, broken).OpenAsync(engine, CancellationToken.None));
+        Assert.StartsWith("The whisper speech model 'broken-whisper' did not open", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_root, refused.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Qwen3-ASR's files present but not loadable (empty shards) are refused at open without a path.</summary>
+    [Fact]
+    public async Task AQwen3AsrFolderThatDoesNotLoad_IsRefusedWithoutAPath()
+    {
+        using InferenceEngine engine = new("cpu");
+        DuoSpeechModelException refused = await Assert.ThrowsAsync<DuoSpeechModelException>(() =>
+            DuoSpeechSelection.Resolve("qwen3-asr", SpeechFolder()).OpenAsync(engine, CancellationToken.None));
+        Assert.StartsWith("The qwen3-asr speech model 'speech' did not open", refused.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_root, refused.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -192,28 +299,9 @@ public sealed class DuoSpeechSelectionTests : IDisposable
         MaxNewTokens = 3, MaxIntentTokens = 4096,
     };
 
-    /// <summary>A folder holding the required Whisper files (empty: only their presence is checked).</summary>
-    private static string WhisperFolder(string folder)
-    {
-        Directory.CreateDirectory(folder);
-        foreach (AudioModelFile file in WhisperPipeline.ModelFiles.Where(f => f.Required))
-        {
-            File.WriteAllText(Path.Combine(folder, file.Name), "");
-        }
-        return folder;
-    }
+    private static string WhisperFolder(string folder) => DuoSpeechFolders.Whisper(folder);
 
-    /// <summary>A speech folder laid out as a Duo release's: recognizer/ and forced-aligner/, each with a config.json.</summary>
-    private string SpeechFolder()
-    {
-        string speech = Path.Combine(_root, "Duo", "speech");
-        foreach (string part in (string[])["recognizer", "forced-aligner"])
-        {
-            Directory.CreateDirectory(Path.Combine(speech, part));
-            File.WriteAllText(Path.Combine(speech, part, "config.json"), "{}");
-        }
-        return speech;
-    }
+    private string SpeechFolder() => DuoSpeechFolders.Speech(Path.Combine(_root, "Duo", "speech"));
 }
 
 /// <summary>Skips unless whisper-base is in the audio cache and that cache is the <c>audio</c> folder of a models root, so the id can be resolved

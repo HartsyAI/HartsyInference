@@ -231,6 +231,7 @@ internal static class SttCatalog
     {
         MaxInputSeconds = WhisperPipeline.WindowSeconds,
         Timed = (backend, audio, request) => TimedWhisper(pipeline, backend, audio, request),
+        WeightSource = pipeline.EnumerateWeights,
     };
 
     /// <summary>Whether <paramref name="id"/> is a catalog family that times words (Whisper and distil-whisper), so it can hear a Duo

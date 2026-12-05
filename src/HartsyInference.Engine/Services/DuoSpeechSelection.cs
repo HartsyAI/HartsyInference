@@ -1,6 +1,9 @@
+using System.Text.Json;
 using HartsyInference.Audio.Pipelines;
+using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Features.DuoConversation;
 
 namespace HartsyInference.Engine.Services;
 
@@ -26,6 +29,21 @@ public sealed record DuoSpeechSelection
     public const string Qwen3Asr = "qwen3-asr";
 
     private static readonly string[] Engines = [Whisper, Qwen3Asr];
+
+    /// <summary>The Whisper sizes an id may name (the releases <c>whisper:&lt;size&gt;</c> resolves to).</summary>
+    private static readonly string[] WhisperSizes =
+        ["tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en", "large", "large-v2", "large-v3", "large-v3-turbo", "turbo"];
+
+    /// <summary>The distil-whisper sizes an id may name.</summary>
+    private static readonly string[] DistilSizes = ["large-v2", "large-v3", "large-v3.5", "medium.en", "small.en"];
+
+    private static readonly string[] WhisperFileNames = [.. WhisperPipeline.ModelFiles.Where(f => f.Required).Select(f => f.Name)];
+
+    /// <summary>What <c>Qwen3AsrRecognizer.Open</c> reads from the recogniser's folder besides its shards: the tokenizer comes from it.</summary>
+    private static readonly string[] RecognizerFiles = ["config.json", "tokenizer_config.json", "vocab.json", "merges.txt"];
+
+    /// <summary>What it reads from the aligner's folder besides its shards: the aligner adds its timestamp token through its tokenizer config.</summary>
+    private static readonly string[] AlignerFiles = ["config.json", "tokenizer_config.json"];
 
     /// <summary>The engine: <see cref="Whisper"/> or <see cref="Qwen3Asr"/>.</summary>
     public required string Engine { get; init; }
@@ -85,31 +103,49 @@ public sealed record DuoSpeechSelection
         }
     }
 
+    /// <summary>The refusal for a reference that is neither an id (for Whisper) nor an existing folder: the message <see cref="Resolve"/> gives,
+    /// for a caller (the HTTP open) that has already looked for the folder somewhere else.</summary>
+    public static string NotFoundRefusal(string? engine, string reference) => EngineName(engine) == Qwen3Asr
+        ? $"The {Qwen3Asr} speech model must be an existing folder: a Duo release's speech folder, holding recognizer/ and forced-aligner/. "
+            + "Nothing is downloaded."
+        : $"Speech model '{reference}' is neither a Whisper id (whisper:<size> or distilwhisper:<size>) nor an existing folder. Nothing is "
+            + "downloaded.";
+
     /// <summary>Opens the recogniser on <paramref name="engine"/>'s device. The caller disposes it inside the engine's device slot, as a
     /// conversation releases its parts.</summary>
+    /// <exception cref="DuoSpeechModelException">The files are there but do not open; the message names no path, the log has the cause.</exception>
     internal async Task<IDuoUserSpeechTranscriber> OpenAsync(InferenceEngine engine, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(engine);
-        if (Engine == Qwen3Asr)
-        {
-            (string recognizer, string aligner) = Qwen3AsrDuoUserSpeechTranscriber.SpeechFolders(Folder);
-            // The session's cancellation is not the open's: a decode stops when its own call is cancelled.
-            return await Task.Run(() => Qwen3AsrDuoUserSpeechTranscriber.Open(engine, recognizer, aligner, disposedInsideDeviceSlot: true), cancel)
-                .ConfigureAwait(false);
-        }
         string folder = Path.GetFullPath(Folder);
-        // A folder is labelled by its own name only, so a result never carries a server path.
+        // A folder is labelled by its own name only, so a result or a refusal never carries a server path.
         string label = WhisperRepo ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
-        ITranscriberLease lease = await engine.TranscribeInternal.OpenWhisperFolderAsync(folder, WhisperRepo ?? folder, WhisperRepo, cancel)
-            .ConfigureAwait(false);
         try
         {
-            return new WhisperDuoUserSpeechTranscriber(lease, label, acquireDevice: () => DeviceGate.Acquire(engine.ComputeBackend));
+            if (Engine == Qwen3Asr)
+            {
+                (string recognizer, string aligner) = Qwen3AsrDuoUserSpeechTranscriber.SpeechFolders(folder);
+                // The session's cancellation is not the open's: a decode stops when its own call is cancelled.
+                return await Task.Run(() => Qwen3AsrDuoUserSpeechTranscriber.Open(engine, recognizer, aligner, disposedInsideDeviceSlot: true), cancel)
+                    .ConfigureAwait(false);
+            }
+            ITranscriberLease lease = await engine.TranscribeInternal.OpenWhisperFolderAsync(folder, WhisperRepo ?? folder, WhisperRepo, cancel)
+                .ConfigureAwait(false);
+            try
+            {
+                return new WhisperDuoUserSpeechTranscriber(lease, label, acquireDevice: () => DeviceGate.Acquire(engine.ComputeBackend));
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
         {
-            lease.Dispose();
-            throw;
+            Logs.Error($"[DuoSpeech] The {Engine} speech model at '{folder}' did not open: {ex}");
+            throw new DuoSpeechModelException($"The {Engine} speech model '{label}' did not open ({ex.GetType().Name}); its files are there but "
+                + "could not be read as that model. The server log has the cause.", ex);
         }
     }
 
@@ -117,8 +153,7 @@ public sealed record DuoSpeechSelection
     {
         if (IsWhisperId(reference))
         {
-            ModelSelector selector = ModelSelector.Parse(reference);
-            string repo = SttCatalog.Resolve(selector.Id).ResolveRepo(selector.Variant ?? reference.Trim());
+            string repo = WhisperRepoOf(reference);
             string stt = Path.GetFullPath(Path.Combine(AudioModelRoot.Location(), "stt"));
             string folder = Path.GetFullPath(Path.Combine(stt, repo.Replace("/", "--", StringComparison.Ordinal)));
             // A variant may carry a repo id; one that is not a single folder name (a '\' or '..') would leave the models root.
@@ -126,51 +161,136 @@ public sealed record DuoSpeechSelection
             {
                 throw new ArgumentException($"Speech model '{reference}' does not name a Whisper repo folder (owner/name).", nameof(reference));
             }
-            if (MissingWhisperFiles(folder) is { } missing)
+            string shown = Path.GetRelativePath(RepoPaths.ModelsRoot(), folder).Replace('\\', '/');
+            if (Missing(folder, WhisperFileNames) is { } missing)
             {
-                string shown = Path.GetRelativePath(RepoPaths.ModelsRoot(), folder).Replace('\\', '/');
                 throw new FileNotFoundException($"Whisper model '{reference}' is not on disk: {missing} expected in {shown} under the models "
                     + "root. Nothing is downloaded; place the files there, or give the model's folder.");
             }
+            RequireModelType(folder, "whisper", $"{shown}/config.json under the models root");
             return new DuoSpeechSelection { Engine = Whisper, Reference = reference, Folder = folder, WhisperRepo = repo };
         }
         if (!Directory.Exists(reference))
         {
-            throw new ArgumentException($"Speech model '{reference}' is neither a Whisper id (whisper:<size> or distilwhisper:<size>) nor an existing "
-                + "folder. Nothing is downloaded.", nameof(reference));
+            throw new ArgumentException(NotFoundRefusal(Whisper, reference), nameof(reference));
         }
-        if (MissingWhisperFiles(reference) is { } absent)
+        if (Qwen3AsrHint(reference) is { } hint)
         {
-            string hint = Directory.Exists(Qwen3AsrDuoUserSpeechTranscriber.SpeechFolders(reference).Recognizer)
-                ? $" It holds recognizer/: for Duo's own recogniser, set the speech engine to {Qwen3Asr}." : "";
-            throw new FileNotFoundException($"The Whisper model folder has no {absent}.{hint}");
+            throw new ArgumentException($"The folder holds Qwen3-ASR, not Whisper: {hint}", nameof(reference));
         }
+        if (Missing(reference, WhisperFileNames) is { } absent)
+        {
+            throw new FileNotFoundException($"The Whisper model folder has no {absent}.");
+        }
+        RequireModelType(reference, "whisper", "the folder's config.json");
         return new DuoSpeechSelection { Engine = Whisper, Reference = reference, Folder = reference };
+    }
+
+    /// <summary>The repo a Whisper id names. A bare family or a known size resolves; an unknown size is refused rather than read as the
+    /// family's default, and a full repo id (<c>whisper:owner/name</c>) passes through.</summary>
+    private static string WhisperRepoOf(string reference)
+    {
+        ModelSelector selector = ModelSelector.Parse(reference);
+        string? variant = selector.Variant;
+        string[] sizes = selector.Id == "distilwhisper" ? DistilSizes : WhisperSizes;
+        if (variant is not null && !variant.Contains('/', StringComparison.Ordinal) && !sizes.Contains(variant.ToLowerInvariant(), StringComparer.Ordinal))
+        {
+            throw new ArgumentException($"Speech model '{reference}' names no {selector.Id} size; use one of {string.Join(", ", sizes)}, or "
+                + "give the model's folder.", nameof(reference));
+        }
+        return SttCatalog.Resolve(selector.Id).ResolveRepo(variant ?? reference.Trim());
     }
 
     private static DuoSpeechSelection ResolveQwen3Asr(string reference)
     {
         if (!Directory.Exists(reference))
         {
-            throw new ArgumentException($"The {Qwen3Asr} speech model must be an existing folder: a Duo release's speech folder, holding recognizer/ and "
-                + "forced-aligner/. Nothing is downloaded.", nameof(reference));
+            throw new ArgumentException(NotFoundRefusal(Qwen3Asr, reference), nameof(reference));
         }
         (string recognizer, string aligner) = Qwen3AsrDuoUserSpeechTranscriber.SpeechFolders(reference);
-        foreach ((string folder, string shown) in new[] { (recognizer, "recognizer"), (aligner, "forced-aligner") })
+        if (!Directory.Exists(recognizer) && !Directory.Exists(aligner) && ModelTypes(Path.Combine(reference, "config.json")) is { Root: "qwen3_asr" } own)
         {
-            if (!File.Exists(Path.Combine(folder, "config.json")))
+            string which = own.Thinker == "qwen3_forced_aligner" ? "forced-aligner/" : "recognizer/";
+            throw new ArgumentException($"The folder is the release's {which} itself; give its parent, the speech folder holding recognizer/ and "
+                + "forced-aligner/.", nameof(reference));
+        }
+        foreach ((string folder, string shown, string[] files) in new[] { (recognizer, "recognizer", RecognizerFiles), (aligner, "forced-aligner", AlignerFiles) })
+        {
+            string? missing = Missing(folder, files);
+            if (missing is null && Directory.Exists(folder) && Directory.GetFiles(folder, "*.safetensors").Length == 0)
             {
-                throw new FileNotFoundException($"The speech folder has no {shown}/config.json; {Qwen3Asr} takes a Duo release's speech folder, "
-                    + "holding recognizer/ and forced-aligner/.");
+                missing = "*.safetensors";
+            }
+            if (missing is not null)
+            {
+                string named = string.Join(", ", missing.Split(", ").Select(name => $"{shown}/{name}"));
+                throw new FileNotFoundException($"The speech folder has no {named}; {Qwen3Asr} takes a Duo release's speech folder, holding "
+                    + "recognizer/ and forced-aligner/. Nothing is downloaded.");
             }
         }
+        RequireModelType(recognizer, "qwen3_asr", "recognizer/config.json", thinker: "qwen3_asr");
+        RequireModelType(aligner, "qwen3_asr", "forced-aligner/config.json", thinker: "qwen3_forced_aligner");
         return new DuoSpeechSelection { Engine = Qwen3Asr, Reference = reference, Folder = reference };
     }
 
-    /// <summary>The required Whisper files missing from <paramref name="folder"/>, joined, or null when it holds them all.</summary>
-    private static string? MissingWhisperFiles(string folder)
+    /// <summary>Why <paramref name="folder"/> looks like Qwen3-ASR (a speech folder, or one of its two checkpoints), or null.</summary>
+    private static string? Qwen3AsrHint(string folder)
     {
-        string[] missing = [.. WhisperPipeline.ModelFiles.Where(f => f.Required && !File.Exists(Path.Combine(folder, f.Name))).Select(f => f.Name)];
+        if (Directory.Exists(Qwen3AsrDuoUserSpeechTranscriber.SpeechFolders(folder).Recognizer))
+        {
+            return $"it holds recognizer/. For Duo's own recogniser, set the speech engine to {Qwen3Asr}.";
+        }
+        return ModelTypes(Path.Combine(folder, "config.json")) is { Root: "qwen3_asr" } types
+            ? $"it is the release's {(types.Thinker == "qwen3_forced_aligner" ? "forced-aligner/" : "recognizer/")}. Set the speech engine to "
+                + $"{Qwen3Asr} and give its parent, the speech folder."
+            : null;
+    }
+
+    /// <summary>Refuses a folder whose <c>config.json</c> is another model's, naming the engine that takes it.</summary>
+    private static void RequireModelType(string folder, string expected, string shown, string? thinker = null)
+    {
+        (string? root, string? inner) = ModelTypes(Path.Combine(folder, "config.json"))
+            ?? throw new ArgumentException($"{shown} is not a readable model config.");
+        if (root == expected && (thinker is null || inner == thinker))
+        {
+            return;
+        }
+        string found = root == "qwen3_asr" && inner is not null ? $"{root} ({inner})" : root ?? "no model_type";
+        string engine = root == expected ? "" : root switch
+        {
+            "whisper" => $" That is a {Whisper} model.",
+            "qwen3_asr" => $" That is Qwen3-ASR: set the speech engine to {Qwen3Asr} and give the speech folder.",
+            _ => "",
+        };
+        throw new ArgumentException($"{shown} is {found}, not {expected}{(thinker is null ? "" : $" ({thinker})")}.{engine}");
+    }
+
+    /// <summary>A config's <c>model_type</c> and its <c>thinker_config.model_type</c>, or null when it is missing or not JSON.</summary>
+    private static (string? Root, string? Thinker)? ModelTypes(string configPath)
+    {
+        if (!File.Exists(configPath))
+        {
+            return null;
+        }
+        try
+        {
+            using FileStream stream = File.OpenRead(configPath);
+            using JsonDocument document = JsonDocument.Parse(stream);
+            JsonElement root = document.RootElement;
+            string? Type(JsonElement e) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty("model_type", out JsonElement t)
+                && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+            return (Type(root), root.ValueKind == JsonValueKind.Object && root.TryGetProperty("thinker_config", out JsonElement inner) ? Type(inner) : null);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The files of <paramref name="names"/> missing from <paramref name="folder"/>, joined, or null when it holds them all.</summary>
+    private static string? Missing(string folder, string[] names)
+    {
+        string[] missing = [.. names.Where(name => !File.Exists(Path.Combine(folder, name)))];
         return missing.Length == 0 ? null : string.Join(", ", missing);
     }
 }
