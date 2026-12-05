@@ -188,7 +188,8 @@ There is no `tokenizer.json`.
   at open before 2026-12-05 it was 9.33 GB, measured on the box: the towers in F32 (2.53 GB) and the decoders' split q/k/v and gate/up
   originals placed beside their fused copies (2.47 GB). The earlier 6.8 GB estimate already counted the F32 towers, so the gap to 9.33 GB was
   the split originals alone; holding the towers in BF16 saves a further 1.27 GB. The same rule gives 9.335 GB for that placement. The
-  thinker now places only the fused copies and frees both. The transcriber opens the checkpoints from their folders, outside the engine's model cache and placement.
+  thinker now places only the fused copies and frees both. Measured on the 4090 after that change (S1b): 5.618 GB with BF16 towers and
+  6.868 GB with F32 towers. The transcriber opens the checkpoints from their folders, outside the engine's model cache and placement.
   A conversation can place the recogniser and the aligner on devices of their own (see Recogniser below).
 - **Not done:** weight-only quantization of the decoders (Q8_0 would save about 1.9 GB). The CPU backend cannot multiply quantized weights, so
   no CPU parity is possible, and CUDA caches a dequantized 16-bit copy of a preloaded quantized weight when free memory allows, unless the
@@ -213,6 +214,8 @@ runs upstream's modeling file with only its transformers imports replaced by shi
 **Not verified (as of the CPU work above; superseded in part).** The engine ran on the released weights on CUDA on 2026-12-04: text, word times, speed and memory are in [JOB A1](#job-a1-qwen3-asr-and-the-forced-aligner-on-the-released-weights-2026-12-04), for one 4.31 s English clip. Upstream on the released weights has still not run.
 
 ## Conversation service (B7, built 2026-12-04; CPU tiny models only)
+
+*Released-weight conversations have run since, on the 4090 + 3060: [run section](#conversations-on-released-weights-gpu-box-report-of-2026-12-05). The bullets below that say none has run are as of the CPU work.*
 
 The conversation loop replaces the run folder with live inputs. `DuoConversationSession` (`Engine/Features/DuoConversation`) takes pushed user
 turns and produces chunks:
@@ -243,7 +246,7 @@ two choices mean the decisions are not parity with upstream.
     decode with its decoder placed when that fits with the 1.5 GiB placement margin). It must also hold the history beside one Intent forward.
   - Every other Intent device must keep 1 GiB past the Intent's weights and KV. This figure is estimated.
   - A plan that does not fit is refused at open with its figures (`DuoMemoryPlanException`).
-  - The first check is at step 5, right after the Intent loads and its share is measured: it uses the system prefix's row count (from the tokenizer, no forward) for the history, so a plan the weights alone sink is refused before the prefix forward, the KV and the still (about 18 s of the first real-weight refusal's 143 s; the rest was the Intent's 125 s load). The KV is allocated lazily at the first forward, so that check is a necessary condition and step 7 keeps the whole one. Both print the plan line and refuse with the same text.
+  - The first check is at step 5, right after the Intent loads and its share is measured: it uses the system prefix's row count (from the tokenizer, no forward) for the history, so a plan the weights alone sink is refused before the prefix forward, the KV and the still (about 18 s of the first real-weight refusal's 143 s; the rest was the Intent's 125 s load). On the box since: a Q6_K 45,19 split was refused that way after 130 s with the Intent open at 115.3 s, and a 448x640 conversation was refused at open after 116 s (figures in the [run section](#conversations-on-released-weights-gpu-box-report-of-2026-12-05)). The KV is allocated lazily at the first forward, so that check is a necessary condition and step 7 keeps the whole one. Both print the plan line and refuse with the same text.
   - No check runs before the Intent loads. Its share on the Realization device is not computable from the split and the quant type alone: layers the preload cannot fit are uploaded per use, so the share is capped by the device, and the available figure after the first real-weight load (2.10 GB) sat at the 2 GiB per-device reserve the split leaves, which suggests the preload fills a card to its reserve (not verified). Predicting it needs the preload's fit logic as well as `Qwen3VlChatModel.Split`'s per-layer bytes, which that method keeps private; an uncapped estimate would refuse plans the post-load check passes. The plan line after the load is the earliest measured figure.
 - **Defaults and limits.**
 
@@ -289,9 +292,10 @@ two choices mean the decisions are not parity with upstream.
     lacks, a Vulkan device that fails to open, or an ordinal on an engine that runs on the CPU is refused there (400 over HTTP). With the two
     models on different devices, a decode holds each stage's device only around that stage, so the recogniser's card is free while the
     aligner runs. A device too full to take its share while the weights are placed is a memory-plan refusal (422).
-  - **CPU aligner cost (not measured):** the reviewer estimated 1 to 3 s per live step when the BF16 weights were widened at each Linear.
+  - **CPU aligner cost:** the reviewer estimated 1 to 3 s per live step when the BF16 weights were widened at each Linear.
     Holding the CPU-placed model in F32 removes that widening, but the aligner's arithmetic still runs on the CPU. The aligner on the CPU suits
-    scripted CLI runs; it is not expected to keep the 0.708 s clock.
+    scripted CLI runs; it is not expected to keep the 0.708 s clock. The box measured 3,262 and 3,011 ms for the aligner-on-the-CPU arm
+    (S1b; the pair is not labelled in the report), not a live step.
   - **Memory.** The recogniser's weights are placed on their devices right after it opens. That happens inside the device slots and before the
     Intent's share is measured. What each device took is the plan's recogniser figure for that device: on the Realization's device the plan
     line's `recogniser N GB`, on an Intent device that device's figure (its refusal names it), and on a device of its own `recogniser N GB
@@ -350,8 +354,11 @@ two choices mean the decisions are not parity with upstream.
   - Decoder weights placed only around their decodes.
   - Refusals of concurrent and re-entrant calls.
   - Every HTTP refusal and race listed above, except a client disconnect mid-pull, which is not tested.
-- **Not run:** any released-weight conversation, CUDA or the 4090 + 3060 split (the box jobs are written), the spoken path with a real
-  recogniser over HTTP, and Qwen3-ASR in the loop.
+- **Not run (as of the CPU work; superseded in part, see the run section):** any released-weight conversation, CUDA or the 4090 + 3060 split,
+  the spoken path with a real recogniser over HTTP, and Qwen3-ASR in the loop. Since then conversations with typed turns and Whisper-heard
+  turns have run on released weights on the 4090 + 3060 (J2, S1, J3, J6). Not in the box report: a conversation with Qwen3-ASR (its one
+  attempt, S2, was refused at open before #1645), and which route J2, J3 and J6 took (S1 names the CLI's `--speech-model`; L1 was the live
+  route), so the spoken path over the HTTP session routes is not shown either.
 - **Recogniser selection (CPU, Windows PC, 2026-12-04):**
   - the resolver's ids, folders, model-type checks, refusals and messages;
   - the CLI, the HTTP open and the live open refusing alike;
@@ -386,11 +393,17 @@ two choices mean the decisions are not parity with upstream.
     on `cuda:1` (the plan reports it there and nothing on the Realization's), and the aligner measured on a device of its own.
   - Device refusals (syntax, Whisper, no model, a device the factory cannot build, an ordinal on a CPU engine) on the resolver, the CLI,
     the HTTP gate and the service.
-- **Not verified (2026-12-05):** BF16 towers on CUDA with the released weights (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass` is written for
+- **Not verified (2026-12-05, written before the box ran it):** BF16 towers on CUDA with the released weights (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass` is written for
   the box: F32 against BF16 towers and a CPU aligner on the saved clip, the same words and each time within 80 ms); the new footprint
   measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner (now held in F32).
+  **S1b on the 4090 since closed the first two** (identical words and word times, largest difference 0 ms; towers in BF16 placed 5.618 GB
+  against F32's 6.868 GB, with the aligner on the CPU 4.085 GB; the CPU aligner took 3,262 and 3,011 ms; [figures](#conversations-on-released-weights-gpu-box-report-of-2026-12-05)).
+  The last two stay open: the box report has no conversation with the recogniser off the engine's device, and the CPU aligner's 3,262 and
+  3,011 ms (the pair is unlabelled) were measured in that test, not in a live step.
 
 ## Live route (B9, built 2026-12-04; CPU tiny models only)
+
+*A live dry run on released weights has run since (L1, 4090 + 3060): [run section](#conversations-on-released-weights-gpu-box-report-of-2026-12-05). The route's real-time flag stayed false; the bullets below that say no hardware holds real time still hold.*
 
 `GET /v1/native/duo/ws` runs a conversation continuously over a WebSocket. `DuoLiveSession` (`Engine/Features/DuoConversation`) drives a
 `DuoConversationSession`; the route only reads, encodes and sends.
@@ -458,6 +471,7 @@ two choices mean the decisions are not parity with upstream.
   - `realTime.capable` is false until a window of 8 chunks has been measured. It turns true only when the 90th percentile of the window's raw
     end-to-end times (with 8 chunks, their largest) is at most 708 ms and no output in it was late.
   - No hardware the project has measured holds it: JOB B1e measured a denoise step on the 4090 at 4.6 to 6.9 s (merge-at-load route, 320x384 to 640x1024, 2 steps per block).
+    The live dry run L1 on released weights (distilled INT8, 4 steps) measured a cadence of 0.002 chunks/s against the 1.412 needed (inter-arrival mean 406 s against 708 ms) and left the flag false.
 - **Lifetime.** A client that closes or drops cancels the pull in flight between denoise steps. On every way out the worker stops, the
   conversation is disposed (inside the device slots) and the cap slot is released.
 - **Soak client.** `tools/DuoLiveClient` streams a WAV, looped with gaps, as a real-time microphone. It records each chunk's arrival, pacing, clock
@@ -477,8 +491,9 @@ two choices mean the decisions are not parity with upstream.
   - the 600 s cut in both turn modes, refused turns reported, a typed-turn flood capped, fair and ended as `input_flood`, a microphone far
     ahead of real time cut;
   - a full long-running queue delaying a conversation without ending it, and an oversized message refused with the final statistics.
-- **Not run:** any released-weight live conversation, CUDA, the 4090 + 3060 soak (the box jobs are written), Whisper or Qwen3-ASR behind the VAD,
-  and a browser client. There is no viewer page: the API serves no static assets.
+- **Not run (as of the CPU work; superseded in part):** any released-weight live conversation, CUDA, the 4090 + 3060 soak, Whisper or Qwen3-ASR behind the VAD,
+  and a browser client. Since then one released-weight dry run ran (L1: 4 chunks delivered, a recogniser heard 10 words, 4 late chunks, flag false);
+  it is a dry run, not the soak, and the report does not restate its recogniser or the VAD's part in it. Not shown: Qwen3-ASR behind the route (its recogniser is unstated), a long soak, a browser client. There is no viewer page: the API serves no static assets.
 
 ## First run on released weights (2026-11-27)
 
@@ -773,6 +788,83 @@ Q8_0's error is 1.5 to 2.3 times below ConvRot int8's, under the 3 times gate fi
 
 **Not verified:** any quality; parity with upstream (the comparator is the engine's own BF16 merge-at-load, so these figures say how far int8 moves from the BF16 run, not how far either is from upstream); a conditioned run; the distilled release with the Q7 repack (the 21.34-level pair in Q5 is the all-ConvRot repack); Q9 beyond 6 blocks; Q10 or any run on a second seed or input folder, and any repeat other than Q7b; a Q8_0 DiT (not built); the unexplained block 5 difference between Q7 and Q8; the 3060 and Vulkan for these runs.
 
+## Conversations on released weights, GPU box (report of 2026-12-05)
+
+The first conversations through the engine on the released weights, on the box that holds both cards. Nothing here is parity, nothing has an
+upstream reference, and no picture or audio is quality evidence: the inputs are synthetic.
+
+- **Box and inputs.** GPU box (Linux): RTX 4090 24 GB and RTX 3060 12 GB, 62 GiB host RAM, i7-6900K, the models on a RAID0 of two spinning disks
+  (`md0`, about 290 MB/s). The test portrait is a 101x113 rainbow test pattern, not a face; the Intent chat is scripted; the causal release ran
+  at 2 denoise steps (the release's own setting is 50; the distilled one's is 4). Engine `1f6324d23` / `47edc3dfc` unless stated: the box
+  report does not say which run used which commit (`1f6324d23`, #1641, contains #1640; `47edc3dfc`, #1635, does not). Which causal release
+  (1.0 or 1.2) J2, S1 and J3 loaded, the dates of the individual runs and the commit of S1b are not recorded; S1b needs #1645
+  (`277b66a77`, 2026-12-05).
+- **J2: a typed three-turn conversation (turns at 0 s, 9 s and 15 s), 320x384, history window 51, 30 chunks.** Intent at Q4_K split 40,24
+  (4090 layers [0,40), 3060 [40,64)); Realization the BF16 merge-at-load release. Memory plan at open: the Realization needs 6.47 GB
+  (history 4.21 GB) against 9.34 GB available; the Intent holds 14.89 GB on the 4090 and 9.93 GB on the 3060. Exit 0 after 1 h 51 min wall,
+  510 frames (21.25 s of video). Real-time factor mean 304 and worst 345 (a factor of 1 is real time); about 215 s end to end per 0.708 s
+  chunk (denoise 190 to 215 s, decode about 24 s, Intent 0.8 s). The assistant spoke at chunks 8 to 11; the second turn
+  interrupted it at chunk 12; it spoke again at chunks 18 to 20 and was interrupted at 21; "Okay." and " Bye." came at chunks 25 and 26 (the
+  turns are scripted, the replies are the model's). The video's frames show clean rainbow bands up to about 10 s, and hatching, colour smear and streaks by 20 s. **The cause is
+  unknown:** the portrait is not a person, sampling was 2 steps, and whether the slow path changes pixels was not tested.
+- **S1: a WAV turn and typed turns, recogniser `--speech-model whisper:base` (the CLI flag).** Whisper placed 0.31 GB on the 4090 and
+  heard 10 words over 7 chunks ('Hello there. Please turn the lights on in the kitchen.'), recognition 184.6, 39.9, 174.6, 82.8, 72.3, 67.8
+  and 61.9 ms. The run hit its 2 h 15 min budget after 17 chunks, at 416 to 473 s per chunk with a cold DiT.
+- **S2: `qwen3-asr` as the recogniser, before #1645.** It placed 9.33 GB on the 4090 (the estimate was 6.8 GB), and the memory plan refused
+  at open: 'The Duo Intent's forward does not fit CUDA ... 1.79 GB is available with the speech recogniser holding 9.33 GB'. Exit 1 after
+  2 min 21 s. The refusal worked as designed; no conversation ran. #1645 cut the footprint to 5.62 GB (computed); the box report has no
+  conversation with Qwen3-ASR since.
+- **S1b: Qwen3-ASR towers in BF16 against F32 on the 4090, after #1645.** The report does not say how it was run; its three arms match the
+  three settings of the test written for the box (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass`: F32 towers, BF16 towers, a CPU aligner),
+  so it is read here as that recogniser-level check and not as a conversation. The words
+  and the word times are identical (largest difference 0 ms). Placements: F32 towers 6.868 GB, BF16 towers 5.618 GB (against the computed
+  5.62), BF16 towers with the aligner on the CPU 4.085 GB. Run times, two figures per setting as the report gives them without saying what
+  the pair is: F32 towers 1,966 and 205 ms, BF16 towers 301 and 132 ms, CPU aligner 3,262 and 3,011 ms. Which clip it ran on is not
+  restated. This closes the 'BF16 towers on CUDA with the released weights' and 'footprint measured on a device' items under the recogniser
+  fit above; it has no upstream reference.
+- **Q6_K, split 45,19: refused.** The 4090 holds 19.75 GB of Intent, the Realization needs 6.47 GB and 3.69 GB is available. Exit 1 after
+  130 s, with the Intent open at 115.3 s: the plan refused before the prefix forward, as #1640 does.
+- **J3: 448x640 refused at open; 320x384 stopped at its time budget.** At 448x640 the Realization needs 11.99 GB (history 9.26 GB) and 10.46 GB is
+  available: exit 1 after 116 s. At 320x384, with a WAV turn and typed turns heard by Whisper, the run hit its 9,900 s budget at 20 of 30
+  chunks: denoise 428 to 537 s per chunk, decode 18 to 74 s, and `md0` read 2,420,080 MiB over the run, which the report calls disk-bound.
+- **J6: the causal INT8 release (the Q7 repack, fc2 unrotated; [JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04)), 12
+  chunks.** Whisper heard 10 words over 7 chunks. Denoise 238.2 to 238.9 s per chunk, decode mean 21.2 s, end to end mean 260.6 s,
+  real-time factor mean 368; `md0` read 695,377 MiB, about 61 GB per chunk, which the report reads as three passes over the 20 GB DiT; the
+  process's mapped file pages (`RssFile`) averaged 19.8 GiB, the mapped Intent cache. Exit 0 after 3,264 s. The report reuses the label J6:
+  this run is not JOB J6 of [JOB B1e](#job-b1e-the-decode-fit-fix-at-five-sizes-2026-12-04), which did not run, and it shows nothing about two
+  blocks at 640x832.
+- **L1: the live route dry run (`GET /v1/native/duo/ws`; distilled INT8, 4 steps, a cap of 3 chunks).** The report gives 4 chunks delivered and
+  10 s of audio; exit 0 after 32 min 29 s; the server's maximum RSS 37.6 GB; Intent open 18.7 s; the plan line 'denoise peak 6.47 GB, decode
+  peak 15.03 GB'. The recogniser heard 10 words over 6 chunks (its model is not restated). Denoise mean 385.2 s, decode mean 15.0 s, Intent
+  769 ms, recognition 99 ms. The first chunk arrived 391.7 s after the microphone started; the inter-arrival mean was 406 s against 708 ms of
+  real time; cadence 0.002 chunks/s against the 1.412 needed; real-time factor 566.4; 4 late chunks, 4 rebases, 0 A/V clock problems; the
+  real-time flag false, as the route reports it.
+- **Page-cache diagnosis, taken during J6.** The cgroup cap was not the
+  limiter: `memory.max` 56 GiB, `memory.high` max, no pressure, no direct reclaim (`pgsteal_kswapd` 118 million, `pgsteal_direct` 0). The
+  host was full instead: `MemFree` 0.4 GiB, `Cached` 40.8 GB, the user slice 63.7 of 65.7 GB. Only 8.0 to 8.3 GiB (40 to 42 percent) of the
+  20.0 GiB int8 DiT stayed resident, the shards cycling (the most recently read at 100 percent, the earlier ones at 2 to 4 percent), and
+  `md0` read at 220 to 270 MB/s, equal to the refaults of 56,000 to 66,000 pages/s: global reclaim, with every page read from disk refaulted. The Intent's GGUF cache (16.7 GB) stayed 100 percent resident and mapped although its weights are on the cards. This is the
+  diagnosis of J6 only: J3 and S1 are slow in the same way (a cold DiT, disk reads) but were not diagnosed like this. It does not close
+  JOB B1c's open question (40G against 54G from the same cold state): J6 ran under 56 GiB.
+- **The fix under test is not on main.** PR #1647, a draft (head `a9138b786`), gives the Intent cache's host file pages back after the
+  upload (switch `vram.dropResidentFilePages`). The box's OFF arm ran on that head with more free host memory (`MemFree` 32.1 then
+  16.6 GB): denoise 243.4, 240.9, 334.7 and 118.1 s (the DiT 100 percent resident by chunk 3), decode 0.02, 44.0, 57.6 and 283.5 s, exit 0
+  after 32:57. That arm is confounded by the free memory, and the ON arms are pending (the SwarmUI instance holds the 3060). No effect of
+  the fix is shown.
+- **Symbolic-link tests on the box (main `e7b273b14`, #1646).** With a real symbolic link: Core 7 of 7, ModelAssets 2 of 2, LLM 1 of 1,
+  Engine 1 of 1 pass (the report gives project counts and not test names).
+- **Plain conclusions.**
+  - The pipeline works end to end on the released weights: recognition, the Intent's decision, the Realization, the decode, and the audio
+    and video output, with interruption.
+  - The conversation is disk-bound: the DiT streams against a full host, and reads from disk set the time per chunk.
+  - Live real time is not achieved on this hardware: the lowest mean real-time factor measured is 304 (J2; a factor of 1 is real time) and the live dry run's is 566.4.
+- **Not verified.**
+  - Output quality: the pictures degrade over J2's 21 s and the cause is unknown; no real face, no 50-step run, no upstream comparison.
+  - A conversation with Qwen3-ASR (after #1645), and any conversation with the recogniser placed off the engine's device.
+  - Whether the fix in PR #1647 helps (the ON arms); the diagnosis rests on J6 under a 56 GiB cap.
+  - Which causal release J2, S1 and J3 loaded, and which commit each run used.
+  - A box with a solid-state disk or enough host memory to hold the DiT; Vulkan.
+
 ## Quant cache converter read order (PR #1634, 2026-12-04)
 
 The Q6_K conversion of the released Intent on the GPU box first ran at 7.2 GB/h with the old converter (2.36 GB of the cache in 20 minutes; test host at 10% of one core; `md0` reads mean 4.8 MB/s, while raw sequential `dd` on the same RAID0 gave 288 MB/s and two parallel streams 129 and 133 MB/s). The code reading names two causes: `ShardSetOptions.AdviseRandom` (default on) advises every mapped shard `MADV_RANDOM`, which turns off readahead, and the conversion ran in name order with 4 parallel conversions. PR #1634 reads each tensor sequentially through owned 16 MiB reads in file order. Cold sequential read of intent shard 2 (4,875,990,528 B): 16.74 s, 291 MB/s (page-cache residency 0 before, 4,650 of 4,650 MiB after). The new converter's conversions are in JOB I1 (reported 220 and 162 GB/h). The repack tool, which reads differently (sequentially), read its source at 256 to 276 MB/s in JOB Q. The mechanism and the fix are in [troubleshooting](../Checklists/TROUBLESHOOTING.md#llm--gguf-loading-gotchas) (the bullet "A load-time quant cache that converts from spinning disks at a few MB/s").
@@ -800,3 +892,4 @@ All four upstream repos ship the MiniMax H3 Community License (`license_name: mi
 - The distilled and 1.2 releases ran on released weights from random inputs on 2026-12-04 (rerun above). Neither has an upstream comparison, a conditioned run or a quality check.
 - The int8 repack ([above](#int8-repack-of-the-realization-dit-b8-2026-12-04)) ran on the Duo weights on the 4090 ([JOB Q](#job-q-the-int8-repack-of-the-realization-dit-on-the-4090-2026-12-04)): it works end to end and holds host RSS near 3.5 GB, but fails the pre-set drift bound over 6 blocks (block 5 at 2.35 times block 0, limit 2) and is not accepted for the causal release by that bound. Q7 to Q10 (same section) then ran: fc2 unrotated passed it at 6 blocks and failed it at 12, and a BF16 run with TF32 off, with no quantization, fails it too (block 11 at 5.30 times block 0), so the criterion is not a valid acceptance test. The repack stays an opt-in lower-memory mode, not the default. Open: a new acceptance criterion, fixed before any run (for example int8-against-BF16 drift relative to a benign perturbation's drift, per block); the distilled pair's 21.34-level mean difference (no bound set); and any upstream comparison.
 - The Intent ran on released weights at Q6_K and Q4_K on the 4090 + 3060 ([JOB I1](#job-i1-the-intent-on-released-weights-2026-12-04)) and Qwen3-ASR with the forced aligner ran on one clip ([JOB A1](#job-a1-qwen3-asr-and-the-forced-aligner-on-the-released-weights-2026-12-04)); neither has an upstream or BF16 comparison, and no released-weight conversation (Intent, recogniser and Realization together) has run.
+- Released-weight conversations (Intent, recogniser and Realization together) have run on the 4090 + 3060 with synthetic inputs ([run section](#conversations-on-released-weights-gpu-box-report-of-2026-12-05)): they work end to end, take from about 215 s to over 500 s per 0.708 s chunk, and are disk-bound on that box. Open: picture quality (J2's frames degrade by 20 s, cause unknown), a Qwen3-ASR conversation after #1645, the ON arms of PR #1647's test, real time on any hardware, and any upstream or BF16 comparison.
