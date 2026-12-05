@@ -84,15 +84,19 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
                         pieces.Add(new Qwen4ChatEncoder.Piece(text.Text));
                         break;
                     case ImageBlock image:
-                        if (vision is null) throw new NotSupportedException("Qwen4 image input needs a vision tower; this encoder was built without a vision layout.");
+                        if (m.Role != "user")
+                            throw new NotSupportedException("Qwen4 image input is built in user turns only; an assistant image block is refused by name.");
+                        if (vision is null)
+                            throw new NotSupportedException("Qwen4 image input is not wired into the engine's text path: this encoder has no vision layout, so an image block is refused by name.");
                         if (options.Images is null || image.ImageIndex < 0 || image.ImageIndex >= options.Images.Count)
                             throw new ArgumentException($"Image {image.ImageIndex} has no grid in the encode options.", nameof(options));
-                        ImageGrid grid = options.Images[image.ImageIndex];
                         imageOrder.Add(image.ImageIndex);
-                        pieces.Add(new Qwen4ChatEncoder.Piece(null, grid.Width * grid.Height));
+                        pieces.Add(new Qwen4ChatEncoder.Piece(null, MergedTokens(options.Images[image.ImageIndex])));
                         break;
+                    case VideoBlock:
+                        throw new NotSupportedException("Qwen4 video input is not built: the chat encoder refuses VideoBlock by name.");
                     default:
-                        throw new NotSupportedException($"Qwen4 does not take {block.GetType().Name} input; video input is not built.");
+                        throw new NotSupportedException($"Qwen4 does not take {block.GetType().Name} input.");
                 }
             }
             turns.Add(new Qwen4ChatEncoder.Message(m.Role, null, null, pieces));
@@ -120,6 +124,10 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
         if (next != imageOrder.Count) throw new InvalidOperationException("An image was rendered without a placeholder run.");
         return spans;
     }
+
+    /// <summary>The placeholder count of one image: its merged grid's <c>Width · Height</c> (columns times rows), one per merged token.
+    /// Qwen4 emits no row separators, so <see cref="ImageGrid.TokenCount"/> (the row-newline convention of another family) does not apply here.</summary>
+    public static int MergedTokens(ImageGrid grid) => grid.Width * grid.Height;
 
     private static bool ReasoningIsOpen(IReadOnlyList<Qwen4ChatEncoder.Segment> segments) =>
         Qwen4ChatEncoder.RenderText(segments).TrimEnd().EndsWith(ReasoningOpen, StringComparison.Ordinal);

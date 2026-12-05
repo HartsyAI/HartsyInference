@@ -87,6 +87,9 @@ public static class Qwen4ChatEncoder
                     Sp(segs, $"{ImEnd}\n");
                     break;
                 case "assistant":
+                    // An assistant turn renders its Content only, so pieces (images) would be dropped silently: refuse them by name.
+                    if (m.Pieces is not null && m.Pieces.Any(p => p.Text is null))
+                        throw new NotSupportedException("Qwen4 image input is built in user turns only; an assistant image piece is refused by name.");
                     RenderAssistant(segs, m);
                     break;
                 case "tool":

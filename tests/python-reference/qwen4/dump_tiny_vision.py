@@ -6,9 +6,10 @@ randomize from dump_tiny.py, so the text trunk is the one the PLE fixture uses, 
 
 Outputs, under the directory given as argv[1]:
   model/                save_pretrained output (BF16, several shards) the engine loads
-  expected.safetensors  F32 reference tensors: rgb (the image in [0, 1]), patches (the processor's flattened patch rows),
+  expected.safetensors  rgb (the image in [0, 1], F32), patches (the processor's flattened patch rows, F32),
                         vision_features (the merged tower output, the rows spliced in), prefill_logits (the full prompt's
-                        logits), and generated (the greedy continuation ids, I64)
+                        logits), generated (the greedy continuation ids, I64), and rope_positions (the reference's
+                        get_rope_index for the prompt, axis-major [3, L], I64)
   meta.json             the ids, the image grid and the seed, for the tests to read
 
 The processor's patch layout is reproduced here (Qwen2-VL's reshape and transpose, one still frame repeated over the two
@@ -88,6 +89,13 @@ def main(out_dir):
         return ref(input_ids=torch.tensor([ids], dtype=torch.long), pixel_values=patches,
                    image_grid_thw=grid_thw, mm_token_type_ids=mm, use_cache=False)
 
+    # The reference's own M-RoPE positions for the prompt, [3, L] axis-major: the width and height axes the C# side must match.
+    mm_prompt = torch.zeros(1, len(prompt), dtype=torch.long)
+    mm_prompt[0, [i for i, t in enumerate(prompt) if t == IMAGE_TOKEN]] = 1
+    with torch.no_grad():
+        rope_positions, _ = ref.model.get_rope_index(torch.tensor([prompt], dtype=torch.long), mm_prompt, image_grid_thw=grid_thw)
+    rope_positions = rope_positions[:, 0, :].contiguous().to(torch.int64)
+
     with torch.no_grad():
         prefill = forward(prompt).logits[0].detach().clone()
         ids = list(prompt)
@@ -103,6 +111,7 @@ def main(out_dir):
         "vision_features": vision_features,
         "prefill_logits": prefill,
         "generated": torch.tensor(generated, dtype=torch.int64),
+        "rope_positions": rope_positions.reshape(-1).contiguous(),
     }
     save_file(tensors, os.path.join(out_dir, "expected.safetensors"))
 

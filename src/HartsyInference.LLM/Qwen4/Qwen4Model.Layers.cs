@@ -31,10 +31,11 @@ public sealed partial class Qwen4Model
         int half = R / 2;
         float[] invFreq = new float[half];
         for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
+        byte[] axes = Qwen4Rope.Axes(_cfg.MropeSection, half);
         for (int t = 0; t < T; t++)
             for (int j = 0; j < half; j++)
             {
-                float ang = Qwen4Rope.Phase(positions, T, _cfg.MropeSection, t, j) * invFreq[j];
+                float ang = Qwen4Rope.Phase(positions, T, axes, t, j) * invFreq[j];
                 float cs = MathF.Cos(ang), sn = MathF.Sin(ang);
                 for (int hh = 0; hh < Hq; hh++) RotatePair(q, (t * Hq + hh) * hd, j, half, cs, sn);
                 for (int hh = 0; hh < Hkv; hh++) RotatePair(k, (t * Hkv + hh) * hd, j, half, cs, sn);

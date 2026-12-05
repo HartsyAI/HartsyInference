@@ -1,15 +1,17 @@
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Models.TextEncoders;
-using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Multimodal;
 
 namespace HartsyInference.Engine.Features;
 
-/// <summary>The Qwen4 vision source on the safetensors tower: <see cref="Qwen35VisionTower"/> (the Qwen3.5 ViT, found in the checkpoint's
-/// <c>model.visual.*</c> or in a separate file), with its processor. It reuses the tower and its preprocessing; nothing is copied here.</summary>
-public sealed class Qwen4VisionTower : IQwen4VisionEncoder
+/// <summary>The Qwen4 vision tower on the safetensors checkpoint: <see cref="Qwen35VisionTower"/> (the Qwen3.5 ViT, found in the checkpoint's
+/// <c>model.visual.*</c> or in a separate file) behind <see cref="IVlmImageEncoder"/>. The per-image encode is <see cref="Qwen35VisionTower.EncodeImage"/>,
+/// the same one <c>Qwen35TextEncoder</c> runs; nothing is copied here.</summary>
+/// <remarks>The input is F32 RGB <c>[1, 3, H, W]</c> in <c>[0, 1]</c> whose size the caller has already brought to the tower's grid (a multiple of
+/// <c>patch · merge</c> inside the processor's bounds), so the processor's resize is a no-op and the grid is the input's.</remarks>
+public sealed class Qwen4VisionTower : IVlmImageEncoder
 {
+    private static readonly float[] HalfMeanStd = [0.5f, 0.5f, 0.5f];
     private readonly Qwen35VisionTower _tower;
     private int _disposed;
 
@@ -24,28 +26,42 @@ public sealed class Qwen4VisionTower : IQwen4VisionEncoder
     }
 
     /// <inheritdoc />
-    public Qwen4ImageFeatures Encode(IBackend backend, Tensor rgb)
+    public int TokensPerImage { get; private set; }
+
+    /// <inheritdoc />
+    public int ImageSize => 256;
+
+    /// <inheritdoc />
+    public float[] ImageMean => HalfMeanStd;
+
+    /// <inheritdoc />
+    public float[] ImageStd => HalfMeanStd;
+
+    /// <inheritdoc />
+    public string Family => "qwen4";
+
+    /// <inheritdoc />
+    public Tensor Encode(IBackend backend, Tensor pixelValues)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        ArgumentNullException.ThrowIfNull(rgb);
-        // The processor resizes to the tower's grid and normalizes the [0, 1] RGB, then lays out the patch rows the tower reads.
-        (Tensor pixels, int gridT, int gridH, int gridW) = _tower.Processor.Preprocess(rgb);
-        Qwen3VlVisionEncoder.VisionOutput output;
+        ArgumentNullException.ThrowIfNull(pixelValues);
+        if (pixelValues.Shape.Rank != 4 || pixelValues.Shape[0] != 1 || pixelValues.Shape[1] != 3)
+            throw new ArgumentException($"Expected RGB [1, 3, H, W], got {pixelValues.Shape}.", nameof(pixelValues));
+        int h = (int)pixelValues.Shape[2], w = (int)pixelValues.Shape[3];
+        (int sh, int sw) = _tower.Processor.SmartResize(h, w);
+        if (sh != h || sw != w)
+            throw new ArgumentException($"Image {h}x{w} is not on the tower's grid (it would resize to {sh}x{sw}); the caller resizes first.", nameof(pixelValues));
+
+        Tensor rgb = pixelValues.Reshape(new TensorShape(3, h, w));
         backend.PreloadWeights(_tower.Encoder.EnumerateWeights());
         try
         {
-            using (pixels)
-            {
-                output = _tower.Encoder.Forward(backend, pixels, gridT, gridH, gridW);
-            }
-            foreach (Tensor tap in output.DeepstackFeatures) tap?.Dispose();
-            using Tensor merged = output.MergedTokens;
+            (Tensor tokens, _) = _tower.EncodeImage(backend, rgb);
             backend.Sync();
-            int tokens = output.NumMergedTokens;
-            int hidden = (int)(merged.ElementCount / tokens);
-            float[] rows = merged.AsReadOnlySpan<float>().ToArray();
-            int merge = _tower.Config.SpatialMergeSize;
-            return new Qwen4ImageFeatures(rows, tokens, hidden, new MRopeImageGrid(gridT, gridH / merge, gridW / merge));
+            int hidden = (int)tokens.Shape[tokens.Shape.Rank - 1];
+            int count = (int)(tokens.ElementCount / hidden);
+            TokensPerImage = count;
+            return tokens.Reshape(new TensorShape(1, count, hidden));
         }
         finally
         {

@@ -84,6 +84,8 @@ Desktop.ini
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/sciperception/*/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny_vision/*.safetensors
+!/tests/HartsyInference.Engine.Tests/Fixtures/Qwen4/tiny_vision/**/*.safetensors
+!/tests/HartsyInference.Engine.Tests/Fixtures/Qwen4/tiny_vision/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Maxwell/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/LlamaPadding/*.safetensors

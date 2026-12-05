@@ -4,6 +4,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
 using HartsyInference.ModelAssets.Gguf.Codecs;
+using HartsyInference.ModelAssets.Tokenizers;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -217,27 +218,30 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
-    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened.</summary>
-    /// <summary>The stream-expanded embeddings of <paramref name="ids"/>. A placeholder id (<paramref name="imageTokenId"/>) takes the next
-    /// row of <paramref name="imageRows"/> instead of its table row, before the streams are copied, as the reference's masked scatter does.</summary>
+    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened. Image rows, when given, are written
+    /// over the placeholders by <see cref="VisionTokenSplice.Apply"/> (the reference's masked scatter) before the replication.</summary>
     private float[] Embed(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
     {
         Tensor table = _m[Prefix + "embed_tokens.weight"];
-        float[] x = new float[T * _D];
+        float[] rows = new float[T * _d];
         float[] row = new float[_d];
-        int imageRow = 0;
         for (int t = 0; t < T; t++)
         {
             int id = ids[t];
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
-            if (imageRows is not null && id == imageTokenId)
-            {
-                Array.Copy(imageRows, imageRow * _d, row, 0, _d);
-                imageRow++;
-            }
-            else EmbedRow(table, id, row);
-            for (int g = 0; g < _n; g++) Array.Copy(row, 0, x, t * _D + g * _d, _d);
+            EmbedRow(table, id, row);
+            Array.Copy(row, 0, rows, t * _d, _d);
         }
+        if (imageRows is not null)
+        {
+            using Tensor embeds = HostMath.Tensor(rows, T, _d);
+            using Tensor features = HostMath.Tensor(imageRows, imageRows.Length / _d, _d);
+            VisionTokenSplice.Apply(embeds, ids, imageTokenId, [features]);
+            rows = embeds.AsReadOnlySpan<float>().ToArray();
+        }
+        float[] x = new float[T * _D];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
         return x;
     }
 

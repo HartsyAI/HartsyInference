@@ -1,4 +1,5 @@
 using HartsyInference.Core.Rope;
+using HartsyInference.LLM.Sampling;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -28,6 +29,8 @@ public static class Qwen4VisionDecode
         for (int a = 0; a < 3; a++)
             for (int i = 0; i < n; i++) axes[a].Add(start[a * n + i]);
 
+        // The greedy preset of the shared sampler chain (the same chain the text path draws from), not a private argmax.
+        SamplerChain sampler = SamplerChain.FromOptions(SamplingOptions.GreedyPreset, null, model.Config.VocabSize);
         int[] generated = new int[maxNewTokens];
         for (int step = 0; step < maxNewTokens; step++)
         {
@@ -37,10 +40,9 @@ public static class Qwen4VisionDecode
             float[] rows = model.HiddenWithImages([.. ids], imageTokenId, imageRows, positions);
             float[] last = rows.AsSpan((T - 1) * hidden, hidden).ToArray();
             float[] logits = model.Project(last, 1);
-            int best = 0;
-            for (int v = 1; v < logits.Length; v++) if (logits[v] > logits[best]) best = v;
-            generated[step] = best;
-            ids.Add(best);
+            int next = sampler.Next(logits, ids);
+            generated[step] = next;
+            ids.Add(next);
             for (int a = 0; a < 3; a++) axes[a].Add(nextPosition);
             nextPosition++;
         }
