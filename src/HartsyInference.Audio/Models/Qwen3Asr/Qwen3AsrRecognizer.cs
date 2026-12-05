@@ -66,8 +66,11 @@ public sealed class Qwen3AsrRecognizer : IDisposable
 
     /// <summary>Loads the recogniser from <paramref name="recognizerDirectory"/> and, when given, the aligner from
     /// <paramref name="alignerDirectory"/> (each a Hugging Face folder: <c>config.json</c>, tokenizer files, safetensors). Both audio
-    /// towers hold their matrices in <paramref name="towerMatrixDType"/> (F32, BF16 or F16; null: F32).</summary>
-    public static Qwen3AsrRecognizer Open(string recognizerDirectory, string? alignerDirectory, DType? towerMatrixDType = null)
+    /// towers hold their matrices in <paramref name="towerMatrixDType"/> (F32, BF16 or F16; null: F32). A model marked in
+    /// <paramref name="widenRecognizer"/> or <paramref name="widenAligner"/> is held wholly in F32 instead, for a CPU backend, which would
+    /// otherwise widen each 16-bit weight at every Linear.</summary>
+    public static Qwen3AsrRecognizer Open(string recognizerDirectory, string? alignerDirectory, DType? towerMatrixDType = null,
+        bool widenRecognizer = false, bool widenAligner = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(recognizerDirectory);
         DType tower = towerMatrixDType ?? DType.F32;
@@ -79,8 +82,8 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         List<IDisposable> models = [];
         try
         {
-            Qwen3AsrThinker recognizer = OpenThinker(recognizerDirectory, tower, sources, models);
-            Qwen3AsrThinker? aligner = alignerDirectory is null ? null : OpenThinker(alignerDirectory, tower, sources, models);
+            Qwen3AsrThinker recognizer = OpenThinker(recognizerDirectory, tower, widenRecognizer, sources, models);
+            Qwen3AsrThinker? aligner = alignerDirectory is null ? null : OpenThinker(alignerDirectory, tower, widenAligner, sources, models);
             Qwen3AsrTokenizer tokenizer = alignerDirectory is null
                 ? Qwen3AsrTokenizer.FromDirectories(recognizerDirectory)
                 : Qwen3AsrTokenizer.FromDirectories(recognizerDirectory, alignerDirectory);
@@ -116,7 +119,12 @@ public sealed class Qwen3AsrRecognizer : IDisposable
     /// <summary><see cref="Transcribe(IBackend, ReadOnlySpan{float}, Qwen3AsrOptions?, CancellationToken)"/> with the recogniser on
     /// <paramref name="backend"/> and the aligner on <paramref name="alignerBackend"/>; the caller holds both devices.</summary>
     public Qwen3AsrTranscription Transcribe(IBackend backend, IBackend alignerBackend, ReadOnlySpan<float> pcm16k, Qwen3AsrOptions? options = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default) => Transcribe(backend, alignerBackend, null, pcm16k, options, cancel);
+
+    /// <summary>The two-backend transcription with each stage's device taken by <paramref name="hold"/> (the backend of the stage in, its slot
+    /// out) only around that stage, so a recogniser's card is not held while the aligner runs elsewhere; null: the caller holds both.</summary>
+    public Qwen3AsrTranscription Transcribe(IBackend backend, IBackend alignerBackend, Func<IBackend, IDisposable>? hold, ReadOnlySpan<float> pcm16k,
+        Qwen3AsrOptions? options = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(alignerBackend);
@@ -142,7 +150,12 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         {
             cancel.ThrowIfCancellationRequested();
             using Tensor mel = Mel(samples, out int frames);
-            (string language, string text, int count, bool hitLimit) = Recognize(backend, mel, frames, forced, opts, cancel);
+            (string language, string text, int count, bool hitLimit) recognized;
+            using (hold?.Invoke(backend))
+            {
+                recognized = Recognize(backend, mel, frames, forced, opts, cancel);
+            }
+            (string language, string text, int count, bool hitLimit) = recognized;
             generated += count;
             truncated |= hitLimit;
             languages.Add(language);
@@ -153,7 +166,12 @@ public sealed class Qwen3AsrRecognizer : IDisposable
             }
             else if (timed && text.Trim().Length > 0)
             {
-                foreach (Qwen3AsrWord word in Align(alignerBackend, mel, frames, text, language, opts, cancel))
+                List<Qwen3AsrWord> aligned;
+                using (hold?.Invoke(alignerBackend))
+                {
+                    aligned = Align(alignerBackend, mel, frames, text, language, opts, cancel);
+                }
+                foreach (Qwen3AsrWord word in aligned)
                 {
                     words.Add(word with
                     {
@@ -249,7 +267,8 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         return words;
     }
 
-    private static Qwen3AsrThinker OpenThinker(string directory, DType towerMatrixDType, List<IDisposable> sources, List<IDisposable> models)
+    private static Qwen3AsrThinker OpenThinker(string directory, DType towerMatrixDType, bool widen, List<IDisposable> sources,
+        List<IDisposable> models)
     {
         Qwen3AsrConfig config = Qwen3AsrConfig.FromJson(File.ReadAllText(Path.Combine(directory, "config.json")));
         string[] shards = Directory.GetFiles(directory, "*.safetensors");
@@ -257,10 +276,38 @@ public sealed class Qwen3AsrRecognizer : IDisposable
         Array.Sort(shards, StringComparer.Ordinal);
         CheckpointSource source = CheckpointSource.OpenShards(shards);
         sources.Add(source);
+        IReadOnlyDictionary<string, Tensor> weights = source.Weights;
+        if (widen)
+        {
+            // Released after the model, like the source: the decoder keeps the tensors it is given.
+            List<IDisposable> widened = [];
+            sources.Add(new DisposeAll(widened));
+            weights = Widen(weights, widened);
+        }
         Qwen3AsrThinker thinker = new(config);
         models.Add(thinker);
-        thinker.LoadWeights(source.Weights, towerMatrixDType: towerMatrixDType);
+        thinker.LoadWeights(weights, towerMatrixDType: widen ? DType.F32 : towerMatrixDType);
         return thinker;
+    }
+
+    /// <summary><paramref name="weights"/> with every 16-bit float tensor as an F32 copy, each added to <paramref name="owned"/>.</summary>
+    private static Dictionary<string, Tensor> Widen(IReadOnlyDictionary<string, Tensor> weights, List<IDisposable> owned)
+    {
+        Dictionary<string, Tensor> wide = new(StringComparer.Ordinal);
+        foreach ((string key, Tensor t) in weights)
+        {
+            if (t.DType == DType.BF16 || t.DType == DType.F16)
+            {
+                Tensor cast = t.CastTo(DType.F32);
+                owned.Add(cast);
+                wide[key] = cast;
+            }
+            else
+            {
+                wide[key] = t;
+            }
+        }
+        return wide;
     }
 
     /// <summary>Releases both models and the tokenizer, then the weight sources.</summary>

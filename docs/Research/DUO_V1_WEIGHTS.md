@@ -182,10 +182,13 @@ There is no `tokenizer.json`.
 - Weights: the decoders as stored (BF16); the towers' matrices F32 by default and BF16 (the checkpoint's own) in Duo
   (`Qwen3AsrDuoUserSpeechTranscriber.TowerMatrixDType`), their convolutions, norms and biases F32. The embedding table is an F32 host gather.
 - **Device memory and residency** (computed from the configs by the rule `Qwen3AsrTowerPrecisionTests` checks on the tiny models): the
-  recogniser 4.09 GB (tower 0.64, decoder 2.82, head 0.62) and the aligner 1.53 GB (tower 0.64, decoder 0.88), 5.62 GB together. Placed
+  recogniser 4.09 GB (tower 0.64, decoder 2.82, head 0.62) and the aligner 1.53 GB (tower 0.64, decoder 0.88), 5.62 GB together, on
+  CUDA. Vulkan keeps a cached F16 or F32 copy of each preloaded BF16 weight, so it holds more. A model placed on the CPU is held wholly in F32
+  on the host (the aligner about 5 GB with the decoder's fused copies; computed), because the CPU's Linear would otherwise widen each BF16 weight at every call. Placed
   at open before 2026-12-05 it was 9.33 GB, measured on the box: the towers in F32 (2.53 GB) and the decoders' split q/k/v and gate/up
-  originals placed beside their fused copies (2.47 GB). The same rule gives 9.335 GB for that placement. The thinker now places only the
-  fused copies and frees both. The transcriber opens the checkpoints from their folders, outside the engine's model cache and placement.
+  originals placed beside their fused copies (2.47 GB). The earlier 6.8 GB estimate already counted the F32 towers, so the gap to 9.33 GB was
+  the split originals alone; holding the towers in BF16 saves a further 1.27 GB. The same rule gives 9.335 GB for that placement. The
+  thinker now places only the fused copies and frees both. The transcriber opens the checkpoints from their folders, outside the engine's model cache and placement.
   A conversation can place the recogniser and the aligner on devices of their own (see Recogniser below).
 - **Not done:** weight-only quantization of the decoders (Q8_0 would save about 1.9 GB). The CPU backend cannot multiply quantized weights, so
   no CPU parity is possible, and CUDA caches a dequantized 16-bit copy of a preloaded quantized weight when free memory allows, unless the
@@ -283,7 +286,12 @@ two choices mean the decisions are not parity with upstream.
     The default is the engine's device. Whisper always runs on the engine's device, and a speech device given with it is refused. The
     resolver checks the syntax for the CLI, the HTTP open and the live open alike. The service builds a backend for each device other than
     the engine's before anything loads, after checking the device against the machine (`BackendFactory.Validate`). A device the machine
-    lacks, or an ordinal on an engine that runs on the CPU, is refused there.
+    lacks, a Vulkan device that fails to open, or an ordinal on an engine that runs on the CPU is refused there (400 over HTTP). With the two
+    models on different devices, a decode holds each stage's device only around that stage, so the recogniser's card is free while the
+    aligner runs. A device too full to take its share while the weights are placed is a memory-plan refusal (422).
+  - **CPU aligner cost (not measured):** the reviewer estimated 1 to 3 s per live step when the BF16 weights were widened at each Linear.
+    Holding the CPU-placed model in F32 removes that widening, but the aligner's arithmetic still runs on the CPU. The aligner on the CPU suits
+    scripted CLI runs; it is not expected to keep the 0.708 s clock.
   - **Memory.** The recogniser's weights are placed on their devices right after it opens. That happens inside the device slots and before the
     Intent's share is measured. What each device took is the plan's recogniser figure for that device: on the Realization's device the plan
     line's `recogniser N GB`, on an Intent device that device's figure (its refusal names it), and on a device of its own `recogniser N GB
@@ -380,8 +388,7 @@ two choices mean the decisions are not parity with upstream.
     the HTTP gate and the service.
 - **Not verified (2026-12-05):** BF16 towers on CUDA with the released weights (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass` is written for
   the box: F32 against BF16 towers and a CPU aligner on the saved clip, the same words and each time within 80 ms); the new footprint
-  measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner (the CPU widens each BF16
-  weight to F32 at every Linear, so it may be slow; holding a CPU-placed model in F32 would avoid that).
+  measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner (now held in F32).
 
 ## Live route (B9, built 2026-12-04; CPU tiny models only)
 

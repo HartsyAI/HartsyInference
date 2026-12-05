@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Audio.Models.Qwen3Asr;
+using HartsyInference.Audio.Tests.Qwen3Asr;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
@@ -98,8 +99,8 @@ public sealed class Qwen3AsrDuoUserSpeechRealWeightsTests(ITestOutputHelper outp
             Assert.Equal(f32.Words.Select(w => w.Text), reduced.Words.Select(w => w.Text));
             for (int i = 0; i < f32.Words.Count; i++)
             {
-                Assert.InRange(reduced.Words[i].StartSeconds - f32.Words[i].StartSeconds, -0.080, 0.080);
-                Assert.InRange(reduced.Words[i].EndSeconds - f32.Words[i].EndSeconds, -0.080, 0.080);
+                Assert.True(WordTimeBound.WithinOneClass(reduced.Words[i].StartSeconds, f32.Words[i].StartSeconds), $"word {i} start");
+                Assert.True(WordTimeBound.WithinOneClass(reduced.Words[i].EndSeconds, f32.Words[i].EndSeconds), $"word {i} end");
             }
         }
     }

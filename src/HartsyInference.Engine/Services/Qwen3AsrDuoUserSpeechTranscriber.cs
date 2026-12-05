@@ -42,6 +42,7 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     private readonly IBackend _backend;
     private readonly IBackend _alignerBackend;
     private readonly Func<IDisposable>? _acquireDevice;
+    private readonly Func<IBackend, IDisposable>? _acquireStage;
     private readonly CancellationToken _cancel;
     private readonly Qwen3AsrOptions _asrOptions;
     private readonly DuoUserSpeechWindow _window;
@@ -52,10 +53,11 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     /// on <paramref name="backend"/>, with the aligner on <paramref name="alignerBackend"/> (null: the same backend). <paramref name="sessionCancel"/>
     /// stops a decode in progress (the step then throws <see cref="OperationCanceledException"/> and the session does not advance). With
     /// <paramref name="disposedInsideDeviceSlot"/> the owner disposes it while holding the slots <paramref name="acquireDevice"/> takes, so the release
-    /// does not take them again: a slot is not re-entrant.</summary>
+    /// does not take them again: a slot is not re-entrant. With the aligner on another device and <paramref name="acquireStage"/> given, a decode
+    /// takes each stage's device only around that stage (the backend in, its slot out) instead of both for the whole decode.</summary>
     public Qwen3AsrDuoUserSpeechTranscriber(Qwen3AsrRecognizer recognizer, IBackend backend, DuoUserSpeechOptions? options = null,
         Func<IDisposable>? acquireDevice = null, CancellationToken sessionCancel = default, bool disposedInsideDeviceSlot = false,
-        IBackend? alignerBackend = null)
+        IBackend? alignerBackend = null, Func<IBackend, IDisposable>? acquireStage = null)
     {
         ArgumentNullException.ThrowIfNull(recognizer);
         ArgumentNullException.ThrowIfNull(backend);
@@ -66,6 +68,7 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
         _backend = backend;
         _alignerBackend = alignerBackend ?? backend;
         _acquireDevice = acquireDevice;
+        _acquireStage = _alignerBackend.Device == backend.Device ? null : acquireStage;
         _cancel = sessionCancel;
         _disposedInsideDeviceSlot = disposedInsideDeviceSlot;
         LiveTokenLimit = TokenLimit(resolved.ContextChunks);
@@ -116,19 +119,21 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     }
 
     /// <summary>Loads both checkpoints, the towers' matrices in <paramref name="towerMatrixDType"/>, and opens the transcriber with the
-    /// recogniser on <paramref name="backend"/> and the aligner on <paramref name="alignerBackend"/> (they may be one), taking both devices'
-    /// slots around each decode and, unless <paramref name="disposedInsideDeviceSlot"/>, around the release.</summary>
+    /// recogniser on <paramref name="backend"/> and the aligner on <paramref name="alignerBackend"/> (they may be one). A decode takes each
+    /// stage's device slot around that stage; the release takes both, unless <paramref name="disposedInsideDeviceSlot"/>. A model whose backend is
+    /// the CPU is held in F32, so its Linears do not widen 16-bit weights at every call.</summary>
     public static Qwen3AsrDuoUserSpeechTranscriber Open(IBackend backend, IBackend alignerBackend, string recognizerDirectory,
         string alignerDirectory, DType towerMatrixDType, DuoUserSpeechOptions? options = null, CancellationToken sessionCancel = default,
         bool disposedInsideDeviceSlot = false)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(alignerBackend);
-        Qwen3AsrRecognizer recognizer = Qwen3AsrRecognizer.Open(recognizerDirectory, alignerDirectory, towerMatrixDType);
+        Qwen3AsrRecognizer recognizer = Qwen3AsrRecognizer.Open(recognizerDirectory, alignerDirectory, towerMatrixDType, backend.Device.IsCpu,
+            alignerBackend.Device.IsCpu);
         try
         {
             return new Qwen3AsrDuoUserSpeechTranscriber(recognizer, backend, options, () => DeviceGate.AcquireAll([backend, alignerBackend]),
-                sessionCancel, disposedInsideDeviceSlot, alignerBackend);
+                sessionCancel, disposedInsideDeviceSlot, alignerBackend, stage => DeviceGate.Acquire(stage));
         }
         catch
         {
@@ -188,9 +193,17 @@ public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber
     private IReadOnlyList<WordSegment> Decode(float[] audio)
     {
         Qwen3AsrTranscription heard;
-        using (_acquireDevice?.Invoke())
+        if (_acquireStage is not null)
         {
-            heard = _recognizer.Transcribe(_backend, _alignerBackend, audio, _asrOptions, _cancel);
+            // The models sit on two devices: each stage holds only its own, so the recogniser's card is free while the aligner runs.
+            heard = _recognizer.Transcribe(_backend, _alignerBackend, _acquireStage, audio, _asrOptions, _cancel);
+        }
+        else
+        {
+            using (_acquireDevice?.Invoke())
+            {
+                heard = _recognizer.Transcribe(_backend, _alignerBackend, audio, _asrOptions, _cancel);
+            }
         }
         List<WordSegment> words = new(heard.Words.Count);
         foreach (Qwen3AsrWord word in heard.Words)

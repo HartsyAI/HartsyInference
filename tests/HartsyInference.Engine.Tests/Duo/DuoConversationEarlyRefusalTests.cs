@@ -160,9 +160,18 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             Assert.Null(missing.Recogniser);
             Assert.Equal(0, missing.IntentLinears);
         }
-        using Attempt ordinal = await Attempt.OpenAsync(_release, 1L << 40, 1, speechDevice: "1", qwen3Asr: true, expectArgument: true);
-        Assert.StartsWith("Speech device '1' is an ordinal, but the engine runs on cpu; name the device (cuda:N or vulkan:N) or cpu.",
-            ordinal.Refusal!.Message, StringComparison.Ordinal);
+        using (Attempt ordinal = await Attempt.OpenAsync(_release, 1L << 40, 1, speechDevice: "1", qwen3Asr: true, expectArgument: true))
+        {
+            Assert.Equal("Speech device '1' is an ordinal, but the engine runs on cpu; name the device (cuda:N or vulkan:N) or cpu.",
+                ordinal.Refusal!.Message);
+        }
+
+        // A device that holds only the recogniser has no plan check of its own: running out of memory placing it is a plan refusal (a 422).
+        using Attempt full = await Attempt.OpenAsync(_release, 1L << 40, 1, speechDevice: "cuda:1", qwen3Asr: true, outOfVram: true);
+        DuoMemoryPlanException refused = Assert.IsType<DuoMemoryPlanException>(full.Refusal);
+        Assert.StartsWith("The speech recogniser (qwen3-asr) does not fit ", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("(cuda:1): placing its weights ran out of device memory", refused.Message, StringComparison.Ordinal);
+        Assert.True(full.Recogniser!.Disposed);
     }
 
     /// <summary>An Intent device that also holds the recogniser names it in its refusal and offers to move it.</summary>
@@ -223,7 +232,7 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         /// <summary>Opens with a recogniser when <paramref name="recognizerBytes"/> is positive: a Whisper stand-in, or Qwen3-ASR when
         /// <paramref name="qwen3Asr"/> (which takes <paramref name="speechDevice"/>). <paramref name="expectArgument"/> keeps an argument refusal.</summary>
         public static async Task<Attempt> OpenAsync(DuoConversationRelease release, long capacity, long recognizerBytes = 0, string? speechDevice = null,
-            bool qwen3Asr = false, long alignerBytes = 0, bool expectArgument = false)
+            bool qwen3Asr = false, long alignerBytes = 0, bool expectArgument = false, bool outOfVram = false)
         {
             CpuBackend engineCpu = new(), intentCpu = new();
             DuoTrackingDevice device = new(engineCpu) { Capacity = capacity };
@@ -232,7 +241,7 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             {
                 IntentBackendFactory = _ => device.Attach(intentCpu, () => Interlocked.Increment(ref attempt._linears)),
                 TranscriberFactory = (_, placement, _) => Task.FromResult<IDuoUserSpeechTranscriber>(
-                    attempt.Recogniser = new PlacingTranscriber(placement, recognizerBytes, alignerBytes)),
+                    attempt.Recogniser = new PlacingTranscriber(placement, recognizerBytes, alignerBytes) { OutOfVram = outOfVram }),
                 SpeechBackendFactory = selector =>
                 {
                     if (selector == "cuda:7")
@@ -326,8 +335,15 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
 
         public bool Disposed { get; private set; }
 
+        /// <summary>Placing runs out of device memory, as a card too full for the weights would.</summary>
+        public bool OutOfVram { get; init; }
+
         public void PlaceWeights()
         {
+            if (OutOfVram)
+            {
+                throw new HartsyInference.Core.Exceptions.OutOfVramException(Weight.ElementCount * sizeof(float), 0);
+            }
             placement.Recognizer.PreloadWeights([Weight]);
             if (AlignerWeight is not null)
             {

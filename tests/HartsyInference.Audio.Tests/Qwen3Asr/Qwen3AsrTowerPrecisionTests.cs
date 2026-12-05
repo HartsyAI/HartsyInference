@@ -34,9 +34,6 @@ public sealed unsafe class Qwen3AsrTowerPrecisionTests(ITestOutputHelper output)
     /// two layers and the head.</summary>
     private const float Bf16GemmBound = 2e-2f;
 
-    /// <summary>A word time may move by at most one timestamp class (80 ms).</summary>
-    private const double WordTimeBound = 0.080;
-
     private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen3Asr");
 
     [Theory]
@@ -111,9 +108,28 @@ public sealed unsafe class Qwen3AsrTowerPrecisionTests(ITestOutputHelper output)
         Assert.Equal(reference.Words.Select(w => w.Text), reduced.Words.Select(w => w.Text));
         for (int i = 0; i < reference.Words.Count; i++)
         {
-            Assert.InRange(reduced.Words[i].StartSeconds - reference.Words[i].StartSeconds, -WordTimeBound, WordTimeBound);
-            Assert.InRange(reduced.Words[i].EndSeconds - reference.Words[i].EndSeconds, -WordTimeBound, WordTimeBound);
+            Assert.True(WordTimeBound.WithinOneClass(reduced.Words[i].StartSeconds, reference.Words[i].StartSeconds), $"word {i} start");
+            Assert.True(WordTimeBound.WithinOneClass(reduced.Words[i].EndSeconds, reference.Words[i].EndSeconds), $"word {i} end");
         }
+    }
+
+    /// <summary>The bound takes every pair of times exactly one class apart, as the recogniser rounds them (which a bound of 0.080 s on the
+    /// double difference refuses for most pairs), and refuses two classes.</summary>
+    [Fact]
+    public void TheOneClassBound_TakesEveryAdjacentClassPair_AndRefusesTwo()
+    {
+        Assert.True(2.4 - 2.32 > 0.080, "the double difference of one class can exceed 0.080");
+        Assert.True(WordTimeBound.WithinOneClass(2.4, 2.32));
+        for (int k = 0; k < 2_250; k++)
+        {
+            double at = Time(k), next = Time(k + 1), after = Time(k + 2);
+            Assert.True(WordTimeBound.WithinOneClass(next, at) && WordTimeBound.WithinOneClass(at, next) && WordTimeBound.WithinOneClass(at, at),
+                $"class {k}");
+            Assert.False(WordTimeBound.WithinOneClass(after, at) || WordTimeBound.WithinOneClass(at, after), $"classes {k} and {k + 2}");
+        }
+
+        // As Qwen3AsrRecognizer turns a class into seconds.
+        static double Time(int k) => Math.Round(k * 80 / 1000.0, 3, MidpointRounding.ToEven);
     }
 
     /// <summary>What a thinker places on its device: the decoder's fused q|k|v and gate|up copies serve every forward, so the split originals they

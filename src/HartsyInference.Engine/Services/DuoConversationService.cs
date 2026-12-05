@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
@@ -238,7 +239,15 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         Dictionary<string, IBackend> built = new(StringComparer.Ordinal);
         IBackend Backend(string device)
         {
-            string selector = DuoSpeechSelection.DeviceSelector(device, own.Device);
+            string selector;
+            try
+            {
+                selector = DuoSpeechSelection.DeviceSelector(device, own.Device);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new ArgumentException(Unsuffixed(ex), ex);
+            }
             if (Names(selector, own.Device))
             {
                 return own;
@@ -254,9 +263,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             }
             catch (ArgumentException ex)
             {
-                // The factory's own text, without the parameter suffix ArgumentException appends to it.
-                string why = ex.ParamName is { } name ? ex.Message.Replace($" (Parameter '{name}')", "", StringComparison.Ordinal) : ex.Message;
-                throw new ArgumentException($"Speech device '{device}': {why}", ex);
+                throw new ArgumentException($"Speech device '{device}': {Unsuffixed(ex)}", ex);
             }
             built[selector] = backend;
             owned.Add(backend);
@@ -276,21 +283,45 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         _ => false,
     };
 
-    /// <summary>A backend for <paramref name="selector"/>, checked against the machine first so a missing device is a clear refusal.</summary>
+    /// <summary>The exception's own text, without the parameter suffix <see cref="ArgumentException"/> appends to it.</summary>
+    private static string Unsuffixed(ArgumentException ex) =>
+        ex.ParamName is { } name ? ex.Message.Replace($" (Parameter '{name}')", "", StringComparison.Ordinal) : ex.Message;
+
+    /// <summary>A backend for <paramref name="selector"/>, checked against the machine first so a missing device is a clear refusal. A device the
+    /// check cannot bound (a Vulkan ordinal indexes the loader's raw list) and that then fails to open is refused the same way.</summary>
     private static IBackend MachineBackend(string selector)
     {
         BackendFactory.Validate(selector);
-        return BackendFactory.Create(selector);
+        try
+        {
+            return BackendFactory.Create(selector);
+        }
+        catch (Exception ex) when (ex is not ArgumentException and not OperationCanceledException and not OutOfMemoryException)
+        {
+            Logs.Error($"[DuoConversation] The speech device '{selector}' did not open: {ex}");
+            throw new ArgumentException($"it did not open ({ex.GetType().Name}: {ex.Message}).", ex);
+        }
     }
 
     /// <summary>Places <paramref name="transcriber"/>'s weights and returns what each of <paramref name="placement"/>'s devices took. The caller
     /// holds their slots.</summary>
+    /// <exception cref="DuoMemoryPlanException">A device cannot hold its share (on a device holding only the recogniser, no plan check would
+    /// otherwise catch it).</exception>
     private static IReadOnlyList<DuoRecognizerShare> PlaceRecognizer(IDuoUserSpeechTranscriber transcriber, DuoSpeechPlacement placement,
         string speechEngine, DeviceKind realizationDevice)
     {
         IReadOnlyList<IBackend> devices = placement.Devices;
         long[] before = [.. devices.Select(Used)];
-        transcriber.PlaceWeights();
+        try
+        {
+            transcriber.PlaceWeights();
+        }
+        catch (OutOfVramException ex)
+        {
+            throw new DuoMemoryPlanException($"The speech recogniser ({speechEngine}) does not fit "
+                + $"{string.Join(" and ", devices.Select(d => $"{d.Capabilities.Name} ({d.Device})"))}: placing its weights ran out of device memory "
+                + $"({ex.Message}). Put it, or its aligner, on another device with the speech device, or free that device.");
+        }
         List<DuoRecognizerShare> shares = [];
         for (int i = 0; i < devices.Count; i++)
         {
