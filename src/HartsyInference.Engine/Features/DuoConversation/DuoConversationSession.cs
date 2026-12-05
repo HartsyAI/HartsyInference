@@ -78,6 +78,13 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
     /// <summary>True when the session was opened with a recogniser, so spoken turns can be pushed.</summary>
     public bool CanHearSpeech => _transcriber is not null;
 
+    /// <summary>The open below with the recogniser wholly on the Realization's device, holding <paramref name="recognizerBytes"/> there.</summary>
+    public static DuoConversationSession Open(DuoIntentStream intent, DuoIntentTokens tokens, DuoIntentVisual userVisual, IDuoRealization realization,
+        IDuoUserSpeechTranscriber? transcriber, IReadOnlyList<DuoDeviceNeed>? intentDevices, DuoConversationOptions? options,
+        IReadOnlyList<IDisposable>? owned, Func<CancellationToken, IDisposable>? acquireDevices, long recognizerBytes) =>
+        Open(intent, tokens, userVisual, realization, transcriber, intentDevices, options, owned, acquireDevices,
+            realization is null ? null : DuoConversationMemoryPlan.OnRealization(realization, recognizerBytes));
+
     /// <summary>Opens a conversation over an Intent stream (its system prefix already forwarded) and a Realization: checks the row widths and the
     /// memory plan, then encodes the portrait and commits the shared rows. Takes ownership of <paramref name="realization"/>,
     /// <paramref name="transcriber"/> and <paramref name="owned"/> (disposed in reverse order after the realization); on a refusal they are disposed

@@ -37,6 +37,27 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
         return new DuoConversationMemoryPlan(need, intents) { RecognizerDevices = recognizer };
     }
 
+    /// <summary><see cref="Measure(IDuoRealization, int, IReadOnlyList{DuoDeviceNeed}, IReadOnlyList{DuoRecognizerShare}?)"/> with the recogniser
+    /// wholly on the Realization's device, holding <paramref name="recognizerBytes"/> there.</summary>
+    public static DuoConversationMemoryPlan Measure(IDuoRealization realization, int sharedRows, IReadOnlyList<DuoDeviceNeed> intentDevices,
+        long recognizerBytes)
+    {
+        ArgumentNullException.ThrowIfNull(realization);
+        return Measure(realization, sharedRows, intentDevices, OnRealization(realization, recognizerBytes));
+    }
+
+    /// <summary><paramref name="recognizerBytes"/> as a share of the Realization's device, or none when it is not positive.</summary>
+    internal static IReadOnlyList<DuoRecognizerShare> OnRealization(IDuoRealization realization, long recognizerBytes)
+    {
+        ArgumentNullException.ThrowIfNull(realization);
+        if (recognizerBytes <= 0)
+        {
+            return [];
+        }
+        DuoDeviceNeed need = realization.MemoryNeed(0);
+        return [new DuoRecognizerShare(need.Kind, need.Device, recognizerBytes)];
+    }
+
     /// <summary>What <paramref name="recognizer"/> placed on <paramref name="device"/>'s device.</summary>
     public static long RecognizerOn(IReadOnlyList<DuoRecognizerShare> recognizer, DuoDeviceNeed device)
     {

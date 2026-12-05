@@ -368,18 +368,20 @@ two choices mean the decisions are not parity with upstream.
 
     The tiny weights are BF16 values, so the weight-only rows differ from F32 only in how the CPU sums.
   - The aligner under the emulated BF16 GEMM: logits 5.3e-3 from the oracle, and every timestamp class within one class of it (bound one
-    class; moved 0).
+    class; moved 0). The tiny aligner picks the same class at every slot, so this check has little power.
   - The whole tokenizer-free path (tiny recogniser and aligner) with BF16 towers under the emulated GEMM against F32 towers: the same
     words and times (bound one 80 ms class). The tiny models give one repeated class, so this check has little power.
-  - The placed set leaves out the decoders' split originals and the release frees them. The footprint rule reproduces the box's 9.33 GB for the
-    old placement (bound 9.31 to 9.35 GB).
+  - The placed set leaves out the decoders' split originals and the release frees them. The footprint rule equals the bytes the tiny models
+    place, with and without the splits, and gives 9.335 GB for the old placement of the released models (bound 9.31 to 9.35 GB, against the
+    box's 9.33).
   - The recogniser counted on the device it sits on, with two memory-tracking devices: refused on the Realization's device, opened with it
     on `cuda:1` (the plan reports it there and nothing on the Realization's), and the aligner measured on a device of its own.
   - Device refusals (syntax, Whisper, no model, a device the factory cannot build, an ordinal on a CPU engine) on the resolver, the CLI,
     the HTTP gate and the service.
 - **Not verified (2026-12-05):** BF16 towers on CUDA with the released weights (`Cuda_Bf16Towers_KeepTheF32WordsWithinOneClass` is written for
   the box: F32 against BF16 towers and a CPU aligner on the saved clip, the same words and each time within 80 ms); the new footprint
-  measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner.
+  measured on a device; any conversation with the recogniser off the engine's device; the speed of a CPU aligner (the CPU widens each BF16
+  weight to F32 at every Linear, so it may be slow; holding a CPU-placed model in F32 would avoid that).
 
 ## Live route (B9, built 2026-12-04; CPU tiny models only)
 

@@ -14,11 +14,11 @@ namespace HartsyInference.Engine.Services;
 /// A window detected as Japanese or Korean yields no words (the aligner cannot split them), and the session moves on.</para>
 /// <para>Each step's decoding is capped by <see cref="LiveTokenLimit"/>, which also sizes the KV cache, and stops when
 /// <c>sessionCancel</c> fires.</para>
-/// <para>The checkpoints are opened from their folders outside the engine's model cache and placement. With the towers' matrices
-/// in the checkpoint's BF16 (<see cref="TowerMatrixDType"/>) and the decoders' split originals left unplaced, the recogniser holds
-/// about 4.1 GB on its device and the aligner about 1.5 GB on its own, which may be another device or the CPU. The engine never
-/// releases them, so the <see cref="ObjectDisposedException"/> on engine release that <see cref="IDuoUserSpeechTranscriber"/>
-/// describes does not apply; the owner disposes this transcriber.</para>
+/// <para>The checkpoints are opened from their folders outside the engine's model cache and placement, the towers' matrices in the
+/// checkpoint's BF16 (<see cref="TowerMatrixDType"/>). The recogniser places on its device and the aligner on its own, which may be another
+/// device or the CPU (sizes in <c>docs/Research/DUO_V1_WEIGHTS.md</c>). The engine never releases them, so the
+/// <see cref="ObjectDisposedException"/> on engine release that <see cref="IDuoUserSpeechTranscriber"/> describes does not apply; the owner
+/// disposes this transcriber.</para>
 /// <para>The caller owns the devices: <c>acquireDevice</c> returns the slots taken around each decode.</para>
 /// </remarks>
 public sealed class Qwen3AsrDuoUserSpeechTranscriber : IDuoUserSpeechTranscriber

@@ -133,13 +133,19 @@ public sealed unsafe class Qwen3AsrTowerPrecisionTests(ITestOutputHelper output)
         Assert.All(splits, s => Assert.Contains(s, freed));
         Assert.Equal(placed.Count + splits.Length, freed.Count);
         Assert.All(model.Thinker.Tower.EnumerateWeights(), w => Assert.Equal(w.Shape.Rank == 2 ? DType.BF16 : DType.F32, w.DType));
+        // The footprint rule the released figures below come from, held to the code on the tiny model (an F32 decoder).
+        foreach (bool withSplits in (bool[])[false, true])
+        {
+            long held = model.Thinker.EnumerateWeights(withSplits).Sum(w => w.DType.ComputeByteCount(w.ElementCount));
+            Assert.Equal(Bytes(model.Thinker.Config, DType.BF16, withSplits, decoderBytes: 4), held);
+        }
     }
 
-    /// <summary>The released recogniser's and aligner's device bytes from their configs, by the rule the test above checks on the tiny models: the
-    /// old placement (F32 tower matrices, split originals placed beside the fused copies) reproduces the 9.33 GB the GPU box measured on 2026-12-05,
-    /// and the new one is what remains.</summary>
+    /// <summary>The released recogniser's and aligner's device bytes from their configs, by the rule the test above holds to the code on the tiny
+    /// models: the old placement (F32 tower matrices, split originals placed beside the fused copies) gives the figure the GPU box measured (see
+    /// DUO_V1_WEIGHTS.md), and the new one is what remains.</summary>
     [Fact]
-    public void TheReleasedFootprint_BeforeMatchesTheBoxsMeasurement_AndShrinks()
+    public void TheReleasedFootprint_OfTheOldPlacementIsTheMeasuredOne_AndShrinks()
     {
         Qwen3AsrConfig recognizer = Qwen3AsrConfig.FromJson(File.ReadAllText(Path.Combine(Dir, "released_recognizer_config.json")));
         Qwen3AsrConfig aligner = Qwen3AsrConfig.FromJson(File.ReadAllText(Path.Combine(Dir, "released_aligner_config.json")));
@@ -153,9 +159,9 @@ public sealed unsafe class Qwen3AsrTowerPrecisionTests(ITestOutputHelper output)
     }
 
     /// <summary>Device bytes of a thinker on <paramref name="config"/>: the tower's tensors (matrices in <paramref name="tower"/>), the decoder's
-    /// BF16 projections with their fused copies (and, with <paramref name="splits"/>, the split originals), F32 norms, and the BF16 head; the
-    /// embedding is a host table.</summary>
-    private static long Bytes(Qwen3AsrConfig config, DType tower, bool splits)
+    /// projections at <paramref name="decoderBytes"/> per element with their fused copies (and, with <paramref name="splits"/>, the split
+    /// originals), F32 norms, and the head at <paramref name="decoderBytes"/>; the embedding is a host table.</summary>
+    private static long Bytes(Qwen3AsrConfig config, DType tower, bool splits, int decoderBytes = 2)
     {
         long total = 0;
         using (Qwen3AsrAudioEncoder encoder = new(config.Audio))
@@ -168,8 +174,8 @@ public sealed unsafe class Qwen3AsrTowerPrecisionTests(ITestOutputHelper output)
         TransformerConfig text = config.Text;
         long h = text.HiddenSize, qkv = (long)text.QDim + 2L * text.KvDim, ffn = text.IntermediateSize;
         long projections = (qkv * h) + ((long)text.QDim * h) + (2 * ffn * h) + (ffn * h);
-        long perLayer = (projections + (splits ? (qkv * h) + (2 * ffn * h) : 0)) * 2 + ((2 * h) + (2L * text.HeadDim)) * 4;
-        return total + (text.NumLayers * perLayer) + (h * 4) + ((long)text.VocabSize * h * 2);
+        long perLayer = (projections + (splits ? (qkv * h) + (2 * ffn * h) : 0)) * decoderBytes + ((2 * h) + (2L * text.HeadDim)) * 4;
+        return total + (text.NumLayers * perLayer) + (h * 4) + ((long)text.VocabSize * h * decoderBytes);
     }
 
     private static bool IsSplitOriginal(string key) => key.StartsWith("thinker.model.layers.", StringComparison.Ordinal)
