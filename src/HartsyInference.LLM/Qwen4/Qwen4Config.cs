@@ -6,6 +6,15 @@ namespace HartsyInference.LLM.Qwen4;
 /// Values the reference does not build are refused here by name, not ignored.</summary>
 public sealed record Qwen4Config
 {
+    /// <summary>The indexer pooling group size when a checkpoint names none (<c>indexer_compress_ratio</c>, and the GGUF's per-layer <c>compress_ratios</c>).</summary>
+    public const int DefaultIndexerCompressRatio = 4;
+
+    /// <summary>The PLE head count for an n-gram order and heads per order: <c>(ngram_size - 1) * heads_per_ngram</c>.</summary>
+    public static int PleHeadsOf(int ngramSize, int headsPerNgram) => (ngramSize - 1) * headsPerNgram;
+
+    /// <summary>The PLE layer's heads. Each writes one table row of <c>PleEmbedDim / PleHeads</c> values into the embedding.</summary>
+    public int PleHeads => PleHeadsOf(NgramSize, HeadsPerNgram);
+
     public required int HiddenSize { get; init; }
     public required int NumLayers { get; init; }
     public required int VocabSize { get; init; }
@@ -99,7 +108,7 @@ public sealed record Qwen4Config
         int indexerKvHeads = t.TryGetProperty("indexer_kv_heads", out JsonElement ikv) ? ikv.GetInt32() : 1;
         if (indexerKvHeads != 1)
             throw new InvalidDataException($"indexer_kv_heads {indexerKvHeads} is not built (the reference indexer has one shared key head).");
-        int compress = t.TryGetProperty("indexer_compress_ratio", out JsonElement icr) ? icr.GetInt32() : 4;
+        int compress = t.TryGetProperty("indexer_compress_ratio", out JsonElement icr) ? icr.GetInt32() : DefaultIndexerCompressRatio;
         int budget = t.GetProperty("indexer_budget").GetInt32();
         if (compress < 1 || budget < compress || budget % compress != 0)
             throw new InvalidDataException($"indexer_budget {budget} must be a positive multiple of indexer_compress_ratio {compress}.");
