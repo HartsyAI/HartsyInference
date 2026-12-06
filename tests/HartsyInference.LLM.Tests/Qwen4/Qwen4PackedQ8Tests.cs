@@ -74,7 +74,7 @@ public sealed class Qwen4PackedQ8Tests
     }
 
     /// <summary>Replaces each F32 matrix whose input width is whole Q8_0 blocks with its Q8_0 blocks, owned by the weights. Returns the count.</summary>
-    private static int PackMatrices(Qwen4Weights loaded)
+    internal static int PackMatrices(Qwen4Weights loaded)
     {
         IGgufCodec codec = GgufCodecRegistry.Get(DType.Q8_0);
         int count = 0;
