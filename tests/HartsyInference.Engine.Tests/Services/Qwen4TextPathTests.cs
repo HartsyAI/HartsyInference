@@ -101,6 +101,28 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(3 * layers * 128 * 16 * 4, Prefill(256) - Prefill(128));
     }
 
+    [Fact]
+    public void HostRam_PerLayerTableStaysPacked_AndEveryShardCounts()
+    {
+        // The 35B's PLE table is 128 x 160M quantized: counted as F32 it would be ~82 GB, the refusal seen on the 3060 box.
+        GgufTensorDescriptor embedding = Descriptor("token_embd.weight", DType.Q8_0, 2048, 248_320);
+        GgufTensorDescriptor ple = Descriptor("per_layer_token_embd.weight", DType.Q8_0, 128, 160_003_584);
+        GgufTensorDescriptor shardTwo = Descriptor("blk.0.ffn_down_exps.weight", DType.Q8_0, 2048, 4096);
+
+        double required = TextService.Qwen4HostRamBytes([embedding, ple, shardTwo], out double packed, out double expanded);
+
+        Assert.Equal(Tensor.ComputeByteSize(embedding.Shape, embedding.DType) + Tensor.ComputeByteSize(ple.Shape, ple.DType)
+            + Tensor.ComputeByteSize(shardTwo.Shape, shardTwo.DType), (long)packed);
+        Assert.Equal(2048L * 248_320 * 4, (long)expanded);
+        Assert.True(required > packed, "the headroom multiplier applies to the packed size");
+        Assert.True(required < 2 * packed + expanded, "the PLE table is not counted as F32");
+    }
+
+    private static GgufTensorDescriptor Descriptor(string name, DType dtype, long rows, long cols) => new()
+    {
+        Name = name, DType = dtype, Shape = new TensorShape(rows, cols), GgufTypeId = 0, RelativeOffset = 0,
+    };
+
     /// <summary>Reads the header keys the demand reader asks for, without the qwen4exp prefix (the reader strips it).</summary>
     private static long? PleKeys(string key) => key switch
     {

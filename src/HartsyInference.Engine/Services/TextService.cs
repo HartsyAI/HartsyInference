@@ -1220,7 +1220,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices)
     {
         DisposeStageBackends(slot);
-        EnsureRamHeadroomFor(path, dequantizesEverything: false);
+        EnsureRamHeadroomForQwen4(path);
         using GgufLoader header = new();
         header.Load(path);
         int layers = header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.block_count");
@@ -1676,7 +1676,8 @@ public sealed partial class TextService : ITextService, IDisposable
         // The Qwen4 trunk keeps its quantized matrices packed on a CUDA device and its PLE table packed on the host, so it is not dequantized
         // on the way in: only the CPU route expands it, and that expansion is what the guard reads.
         bool qwen4 = string.Equals(architecture, Qwen4GgufArchitecture, StringComparison.Ordinal);
-        EnsureRamHeadroomFor(path, dequantizesEverything: (dequantize && keepQuantized is null) || (ssm && !ssmCpuExpansion && !qwen4), keepQuantized, expandQuantizedToF32: ssmCpuExpansion);
+        if (qwen4 && !ssmCpuExpansion) EnsureRamHeadroomForQwen4(path);
+        else EnsureRamHeadroomFor(path, dequantizesEverything: (dequantize && keepQuantized is null) || (ssm && !ssmCpuExpansion), keepQuantized, expandQuantizedToF32: ssmCpuExpansion);
         if (LoopedLanguageModel.IsLoopedArchitecture(architecture))
         {
             LoadLooped(slot, deviceKey, path, request, backend, dequantize, keepQuantized);
@@ -2370,6 +2371,32 @@ public sealed partial class TextService : ITextService, IDisposable
             requiredBytes = RequiredHostRamBytes(path, fileBytes, dequantizesEverything, out expandedBytes, keepQuantized);
         }
         RequireHostRam(availableBytes, requiredBytes, fileBytes, expandedBytes, path, dequantizesEverything, expandQuantizedToF32);
+    }
+
+    /// <summary>The host RAM a qwen4exp load on a CUDA device needs, over every shard of the checkpoint: the packed tensors at the resident headroom, plus
+    /// the F32 copy of the token embedding, which the trunk widens. The per-layer PLE table stays packed on the host, so it is not counted as expanded.</summary>
+    internal static double Qwen4HostRamBytes(IEnumerable<GgufTensorDescriptor> tensors, out double packedBytes, out double expandedBytes)
+    {
+        packedBytes = 0;
+        expandedBytes = 0;
+        foreach (GgufTensorDescriptor tensor in tensors)
+        {
+            packedBytes += Tensor.ComputeByteSize(tensor.Shape, tensor.DType);
+            if (tensor.Name == "token_embd.weight" && tensor.DType != DType.F32) expandedBytes += tensor.Shape.ElementCount * 4.0;
+        }
+        return packedBytes * QuantizedResidentHeadroomMultiplier + expandedBytes;
+    }
+
+    /// <summary>Refuses a qwen4exp CUDA load that would not fit the host's free RAM (<see cref="Qwen4HostRamBytes"/>). The packed size is summed across
+    /// every shard, so the message reports the whole checkpoint rather than the first shard alone.</summary>
+    private static void EnsureRamHeadroomForQwen4(string path)
+    {
+        long availableKb = ReadAvailableMemoryKb();
+        if (availableKb < 0) return;
+        using GgufLoader header = new();
+        header.Load(path);
+        double required = Qwen4HostRamBytes(header.Descriptors.Values, out double packed, out double expanded);
+        RequireHostRam(availableKb * 1024.0, required, (long)packed, expanded, path, dequantizesEverything: false, expandQuantizedToF32: false);
     }
 
     /// <summary>The host bytes of an SSM load that expands every quantized weight to F32 on the CPU: the packed file, which stays mapped, plus each
