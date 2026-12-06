@@ -12,6 +12,15 @@ internal static class DeviceProbe
     public static string? CudaFailure => Cached.CudaFailure;
     public static string? VulkanFailure => Cached.VulkanFailure;
 
+    /// <summary>Why a CUDA test needing <paramref name="devices"/> devices cannot run here, or null when it can. The device count is probed only
+    /// when more than one device is needed.</summary>
+    public static string? CudaSkipReason(int devices)
+    {
+        if (!CudaReady) return $"SKIPPED: no usable CUDA device or block-op PTX ({CudaFailure}); GPU check did not run.";
+        if (devices > 1 && CudaTopology.Probe().Count < devices) return $"SKIPPED: fewer than {devices} CUDA devices; the multi-device check did not run.";
+        return null;
+    }
+
     private static class Cached
     {
         public static readonly string? CudaFailure = ProbeCuda();

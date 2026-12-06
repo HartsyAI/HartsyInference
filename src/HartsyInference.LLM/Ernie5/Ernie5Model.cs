@@ -89,8 +89,7 @@ public sealed class Ernie5Model : IDisposable, IExpertOffloadTarget
         ArgumentNullException.ThrowIfNull(options);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxSequenceTokens, 1);
         LlmPlacement placement = options.Placement ?? LlmPlacement.Single(backend, config.NumHiddenLayers);
-        if (placement.LayerCount != config.NumHiddenLayers)
-            throw new ArgumentException($"The placement covers {placement.LayerCount} layers; the checkpoint has {config.NumHiddenLayers}.", nameof(options));
+        placement.RequireCovers(config.NumHiddenLayers, nameof(options));
         if (!ReferenceEquals(placement.LastBackend, backend))
             throw new ArgumentException("The model's backend must be the placement's last stage backend: the head read-out, the LM head and the MTP layer run on it.",
                 nameof(backend));
@@ -111,9 +110,7 @@ public sealed class Ernie5Model : IDisposable, IExpertOffloadTarget
 
         _backend = backend;
         _placement = placement;
-        _layerBackends = new IBackend[config.NumHiddenLayers];
-        foreach (LlmStage stage in placement.Stages)
-            for (int i = stage.StartLayer; i < stage.EndLayer; i++) _layerBackends[i] = stage.Backend;
+        _layerBackends = placement.BackendPerLayer();
         Config = config;
         _source = source;
         _ownedSource = ownedSource;
@@ -373,12 +370,7 @@ public sealed class Ernie5Model : IDisposable, IExpertOffloadTarget
     /// uploaded during a forward) the headroom is 5%, at least 4 GiB: the residual stream and the attention caches are host arrays, so the
     /// device holds only each op's transient buffers. That lets four 80 GB cards hold the real checkpoint's 280 GB of layer weights. Zero
     /// when the backend does not report its memory.</summary>
-    internal static long PreloadBudget(long free, long total, bool allWeights = false)
-    {
-        if (free <= 0 || total <= 0) return 0;
-        long headroom = allWeights ? Math.Max(4L << 30, total * 5 / 100) : Math.Max(3L << 30, total * 15 / 100);
-        return Math.Max(free - headroom, 0);
-    }
+    internal static long PreloadBudget(long free, long total, bool allWeights = false) => LlmPlacement.DeviceBudget(free, total, allWeights);
 
     /// <summary>Device bytes a cache of the routed experts may take after the preload: the free memory less the same headroom the preload kept
     /// (<see cref="PreloadBudget"/>). Zero when that cannot hold one expert, block-scale grids included, or there is no MoE layer.</summary>
