@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.ModelAssets.BlockScale;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -72,6 +73,23 @@ public sealed record Qwen4Config
         }
         if (hasPle) throw new InvalidDataException("The n-gram hashing needs eos_token_id, and the config does not give one.");
         return -1;
+    }
+
+    /// <summary>The block of a block-FP8 checkpoint, <c>quantization_config.weight_block_size</c> as <c>(rows, cols)</c>; 128 by 128 when the config names none
+    /// (the DeepSeek and Qwen FP8 layout). Read from the root or the <c>text_config</c>.</summary>
+    /// <exception cref="InvalidDataException">The block is not two positive integers.</exception>
+    public static (int Rows, int Cols) Fp8WeightBlock(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
+        JsonElement q = default;
+        bool found = root.TryGetProperty("quantization_config", out q)
+            || (root.TryGetProperty("text_config", out JsonElement nested) && nested.TryGetProperty("quantization_config", out q));
+        if (!found || !q.TryGetProperty("weight_block_size", out JsonElement block))
+            return (Fp8BlockF32Codec.DefaultBlock, Fp8BlockF32Codec.DefaultBlock);
+        int[] v = block.EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        if (v.Length != 2 || v[0] <= 0 || v[1] <= 0) throw new InvalidDataException("quantization_config.weight_block_size must be two positive integers.");
+        return (v[0], v[1]);
     }
 
     /// <summary>True for a Gated DeltaNet layer, false for full attention.</summary>

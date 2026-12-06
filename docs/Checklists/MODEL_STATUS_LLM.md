@@ -79,7 +79,27 @@ Qwen-MoE shared-expert path is unit-test-verified against an HF reference (no 14
 | CPU reference and engine trunk (tiny fixtures) | Matches transformers within 1e-3 (`Qwen4ReferenceParityTests`, `Qwen4EngineParityTests`, 41 Qwen4 CPU tests pass with the GPU hidden). |
 | CUDA trunk (tiny fixtures) | Passes within 1e-3 on the RTX 3060 (`Qwen4CudaParityTests`, 4 tests, GPU lane). Projections run on `IBackend.Linear`; the sigmoid-gate delta scan is the host reference; gated residual read, PLE, indexer and router top-k run on the host. Stacked on #1619; see [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). |
 | Real weights (ggml-org Q4_K_M, 3 shards) | Loads and runs on the 3060 (2026-12-04): 31,002 matrices packed, load 13.5 s, an 8-token full-recompute forward 91.2 s with finite logits, sampled VRAM peak 2,052 MiB (3 s sampling). Not verified: logits against a reference, tokens/s, prefill vs decode, the 4090 run. Packed routed experts are released after each use; the PLE table is read by row. |
-| Vulkan, vision, tool calling, FP8/NVFP4, LoRA, MTP | Not built. Vulkan and other backends are refused by name at load. |
+| Block-FP8 checkpoint (`F8_E4M3` + `weight_scale_inv`, the official layout) on the host reference | Decoded to F32 on the CPU with the existing `Fp8BlockF32Codec`; the trunk reads F32 only, so the released 58 GB checkpoint is refused by the 1 GiB host limit before it loads. Tests (`Qwen4QuantizedCheckpointTests`, tiny 16x16-block checkpoint written from the tiny fixture): every decoded weight equals its code times its scale exactly; logits differ from F32 by 0.0602 at most on the tiny fixture (bound 0.12). Not verified: the released layout (the reader decodes both stacked and per-expert routed experts; the fixture writes stacked FP8 and per-expert NVFP4) and the CUDA packed path for FP8. |
+| ModelOpt NVFP4 checkpoint (`U8` + `weight_scale` F8_E4M3 + `weight_scale_2`) on the host reference | Decoded to F32 with `ModelOptNvfp4Codec`, the codec that covers this layout. Elements within the codec's round-trip bound; logits differ by 0.1426 at most on the tiny fixture (bound 0.30). A ComfyUI group (`.comfy_quant`) and a packed weight without both companions are refused by name. |
+| MTP drafter (`mtp.*`) | Skipped by name, recorded per key in `Qwen4ReferenceModel.ClassifyKeys` (`Qwen4KeyClassificationTests`). Speculative decoding is not built. |
+| LoRA | Refused by name in every Qwen4 loader (`Qwen4ReferenceModel.RefuseLora`). Scope decision below. |
+| Vulkan, vision, tool calling | Not built. Vulkan and other backends are refused by name at load. |
+
+### Qwen4 LoRA scope (decision, Phase 10)
+
+**Decision: refuse by name; do not build.** The LLM route has no adapter input at all: `TextService` and `HfTextDirectoryLoader` pass no LoRA to any text loader, and `LoraResolver` serves the diffusion side. A Qwen4 LoRA is therefore a new feature, not a fix.
+
+What it would need:
+
+- **Adapter read.** PEFT `adapter_config.json` plus `adapter_model.safetensors` (`lora_A`, `lora_B` per module). The reusable part is `ModelAssets/Lora/LoraStack`; the key mapping from PEFT names to the trunk's keys is new.
+- **Key mapping that follows the trunk's splits.** The trunk splits `in_proj_qkv` into `in_proj_qk` and `in_proj_v`, and on GGUF it permutes value heads (`ValueHeadOrder`). An adapter on `in_proj_qkv` must be split and permuted the same way. Routed experts are fused in HF (`experts.gate_up_proj`, 3-D), so a per-expert adapter needs a per-expert delta slice.
+- **Application on the host reference.** `W' = W + (alpha / r) * B A` on the decoded F32 matrices. This is simple and exact, but the released 35B model cannot be expanded to F32 on this PC (the host path is capped at 1 GiB).
+- **Application on CUDA.** Packed quantized matrices cannot take an add. The adapter must run as an extra `IBackend.Linear` term per projection (`y += (x Aᵀ) Bᵀ * scale`), which touches every projection call site in `Qwen4Model`, or be merged into a requantized copy (lossy; not recommended).
+- **Tests.** A tiny PEFT fixture generated in the Docker reference against `peft` and `transformers`, parity on logits within the same 1e-3 as the trunk, and a negative control per formula (scale, transpose, value-head order).
+
+**Size:** about 1,000 to 1,500 lines across the adapter reader, the key mapping, the host merge, the CUDA extra term and the tests. That is two or three serial PRs after the adapter route is wired into the text loaders, which is itself a change to `TextService`.
+
+**Recommendation:** keep the refusal. Build it only when a user needs a Qwen4 adapter. When it is built, start with the host merge and the tiny parity fixture, then the CUDA extra term; do not requantize the packed weights.
 
 ## VLMs (vision-language) — mixed verification
 
