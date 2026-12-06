@@ -78,7 +78,7 @@ public sealed class Qwen4GgufCudaProbeTests
         int[] input = prompt;
         for (int step = 0; step < newTokens; step++)
         {
-            // ForwardLastLogits appends the new ids to the held sequence and reruns the trunk over all of it: the full recompute per step.
+            // ForwardLastLogits runs the new ids against the carried state: the prefill once, then one token per step.
             long started = Stopwatch.GetTimestamp();
             float[] last = model.ForwardLastLogits(backend, input);
             double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -99,11 +99,12 @@ public sealed class Qwen4GgufCudaProbeTests
         }
 
         double prefillMs = steps[0].Ms;
-        // Each step after the prefill recomputes the whole sequence; only that mean is a per-token cost.
+        // Each step after the prefill runs one new token against the carried per-layer state; only that mean is a per-token cost.
         double? msPerToken = newTokens > 1 ? steps.Skip(1).Average(s => s.Ms) : null;
         double? tokensPerSecond = msPerToken is double m ? 1000.0 / m : null;
+        Qwen4ExpertResidency.Counters expertStats = model.ExpertCounters;
         string note = newTokens > 1
-            ? "per-token figures are the mean over the steps after the prefill, each a full recompute"
+            ? $"per-token figures are the mean over the steps after the prefill, each one cached step; expert residency {expertStats.Hits} hits, {expertStats.Misses} uploads, {expertStats.Evictions} releases"
             : "one token: only the prefill is timed; no per-token or tokens/s figure is reported";
 
         Qwen4ProbeRecord record = new(

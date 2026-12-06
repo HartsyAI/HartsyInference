@@ -62,6 +62,19 @@ public sealed class Qwen4PackedQ8Tests
         }
     }
 
+    /// <summary>Cached decode over the packed Q8_0 matrices: the same chunked runs as the F32 lane must match this model's own full recompute
+    /// within 1e-3 per row, hidden states and logits, so the carried state adds no error of its own on top of the quantized weights.</summary>
+    [CudaFact]
+    public void Cuda_PackedQ8_0Matrices_CachedDecode_MatchesFullRecompute()
+    {
+        int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny")));
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(Dir, null);
+        Assert.True(PackMatrices(loaded) > 0, "no matrix was packed");
+        using IBackend cuda = new CudaBackend(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model q8 = Qwen4Model.FromWeights(cuda, loaded);
+        Qwen4CachedDecodeTests.AssertCachedMatchesFull(q8, ids, Qwen4CachedDecodeTests.ChunksFor("uneven-chunks", ids.Length));
+    }
+
     [Fact]
     public void Cpu_RefusesPackedMatrices()
     {
