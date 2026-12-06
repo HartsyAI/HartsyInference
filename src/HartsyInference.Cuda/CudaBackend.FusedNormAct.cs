@@ -59,14 +59,27 @@ public sealed partial class CudaBackend
     /// <inheritdoc />
     public void SsmDeltaPrefill(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
         Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps)
+        => SsmDeltaPrefillCore(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps,
+            sigmoidGate: false);
+
+    /// <summary>True when the delta-rule prefill runs on the device (ssm_prefill_f32.ptx loaded). Tests use it to confirm
+    /// the device path ran rather than the host fallback.</summary>
+    internal bool HasSsmDevicePrefill => _kernels?.HasSsmPrefillKernels == true;
+
+    /// <summary>The delta-rule prefill with either output gate: silu(z) for <see cref="SsmDeltaPrefill"/>, sigmoid(z) for the
+    /// Qwen4 op. Runs on the device when ssm_prefill_f32.ptx loaded; otherwise the host reference.</summary>
+    private void SsmDeltaPrefillCore(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
+        Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps, bool sigmoidGate)
     {
-        using NvtxRange _nvtx = NvtxRange.Push("SsmDeltaPrefill");
+        using NvtxRange _nvtx = NvtxRange.Push(sigmoidGate ? "SsmDeltaPrefillSigmoidGate" : "SsmDeltaPrefill");
         int seq = GatedDeltaNetReference.ValidateDeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat);
         using OpScope _op = EnterOp();
         EnsureKernels();
-        if (!_kernels!.HasSsmPrefillKernels || sk > CudaKernels.SsmPrefillMaxKeyDim)
+        bool onDevice = _kernels!.HasSsmPrefillKernels && sk <= CudaKernels.SsmPrefillMaxKeyDim;
+        if (!onDevice)
         {
-            GatedDeltaNetReference.DeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps);
+            GatedDeltaNetReference.DeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps,
+                sigmoidGate: sigmoidGate);
             return;
         }
         ulong pO = 0, pSt = 0, pQ = 0, pK = 0, pV = 0, pZ = 0, pAl = 0, pBe = 0, pDt = 0, pSa = 0, pNw = 0;
@@ -85,7 +98,8 @@ public sealed partial class CudaBackend
             pNw = GpuTransferHelper.CopyToDevice(normW);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pO = GpuTransferHelper.AllocateDevice(outBytes);
-            _kernels.LaunchSsmDeltaPrefill(pO, pSt, pQ, pK, pV, pZ, pAl, pBe, pDt, pSa, pNw, seq, hv, sv, sk, repeat, eps, _stream.Handle);
+            _kernels.LaunchSsmDeltaPrefill(pO, pSt, pQ, pK, pV, pZ, pAl, pBe, pDt, pSa, pNw, seq, hv, sv, sk, repeat, eps,
+                sigmoidGate, _stream.Handle);
             GpuTransferHelper.CacheActivation(output, pO, outBytes);
             // The recurrent state was advanced in place: keep it resident.
             GpuTransferHelper.CacheActivation(state, pSt, GpuTransferHelper.ByteSize(state));

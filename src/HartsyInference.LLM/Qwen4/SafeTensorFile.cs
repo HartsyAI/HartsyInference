@@ -113,6 +113,21 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
         return f;
     }
 
+    /// <summary>The safetensors dtype string of a tensor (<c>F32</c>, <c>BF16</c>, <c>F8_E4M3</c>, <c>U8</c>, ...).</summary>
+    public string DtypeOf(string key) =>
+        _entries.TryGetValue(key, out Entry e) ? e.Dtype : throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+
+    /// <summary>Reads one tensor's raw bytes in its stored layout, for the quantized formats the codecs decode (F8_E4M3, U8).</summary>
+    public byte[] ReadRawBytes(string key, out int[] shape)
+    {
+        if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+        shape = e.Shape;
+        byte[] raw = new byte[e.End - e.Begin];
+        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
+        _stream.ReadExactly(raw);
+        return raw;
+    }
+
     /// <summary>Reads an I64 tensor (the n-gram hash buffers are stored this way).</summary>
     public long[] ReadI64(string key)
     {

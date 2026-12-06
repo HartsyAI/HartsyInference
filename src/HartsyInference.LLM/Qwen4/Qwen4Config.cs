@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.ModelAssets.BlockScale;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -6,6 +7,15 @@ namespace HartsyInference.LLM.Qwen4;
 /// Values the reference does not build are refused here by name, not ignored.</summary>
 public sealed record Qwen4Config
 {
+    /// <summary>The indexer pooling group size when a checkpoint names none (<c>indexer_compress_ratio</c>, and the GGUF's per-layer <c>compress_ratios</c>).</summary>
+    public const int DefaultIndexerCompressRatio = 4;
+
+    /// <summary>The PLE head count for an n-gram order and heads per order: <c>(ngram_size - 1) * heads_per_ngram</c>.</summary>
+    public static int PleHeadsOf(int ngramSize, int headsPerNgram) => (ngramSize - 1) * headsPerNgram;
+
+    /// <summary>The PLE layer's heads. Each writes one table row of <c>PleEmbedDim / PleHeads</c> values into the embedding.</summary>
+    public int PleHeads => PleHeadsOf(NgramSize, HeadsPerNgram);
+
     public required int HiddenSize { get; init; }
     public required int NumLayers { get; init; }
     public required int VocabSize { get; init; }
@@ -69,6 +79,23 @@ public sealed record Qwen4Config
         return -1;
     }
 
+    /// <summary>The block of a block-FP8 checkpoint, <c>quantization_config.weight_block_size</c> as <c>(rows, cols)</c>; 128 by 128 when the config names none
+    /// (the DeepSeek and Qwen FP8 layout). Read from the root or the <c>text_config</c>.</summary>
+    /// <exception cref="InvalidDataException">The block is not two positive integers.</exception>
+    public static (int Rows, int Cols) Fp8WeightBlock(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
+        JsonElement q = default;
+        bool found = root.TryGetProperty("quantization_config", out q)
+            || (root.TryGetProperty("text_config", out JsonElement nested) && nested.TryGetProperty("quantization_config", out q));
+        if (!found || !q.TryGetProperty("weight_block_size", out JsonElement block))
+            return (Fp8BlockF32Codec.DefaultBlock, Fp8BlockF32Codec.DefaultBlock);
+        int[] v = block.EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        if (v.Length != 2 || v[0] <= 0 || v[1] <= 0) throw new InvalidDataException("quantization_config.weight_block_size must be two positive integers.");
+        return (v[0], v[1]);
+    }
+
     /// <summary>True for a Gated DeltaNet layer, false for full attention.</summary>
     public bool IsLinear(int layer) => LinearLayers[layer];
 
@@ -103,7 +130,7 @@ public sealed record Qwen4Config
         int indexerKvHeads = t.TryGetProperty("indexer_kv_heads", out JsonElement ikv) ? ikv.GetInt32() : 1;
         if (indexerKvHeads != 1)
             throw new InvalidDataException($"indexer_kv_heads {indexerKvHeads} is not built (the reference indexer has one shared key head).");
-        int compress = t.TryGetProperty("indexer_compress_ratio", out JsonElement icr) ? icr.GetInt32() : 4;
+        int compress = t.TryGetProperty("indexer_compress_ratio", out JsonElement icr) ? icr.GetInt32() : DefaultIndexerCompressRatio;
         int budget = t.GetProperty("indexer_budget").GetInt32();
         if (compress < 1 || budget < compress || budget % compress != 0)
             throw new InvalidDataException($"indexer_budget {budget} must be a positive multiple of indexer_compress_ratio {compress}.");
