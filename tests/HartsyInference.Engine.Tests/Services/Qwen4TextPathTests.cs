@@ -1,0 +1,270 @@
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Tokenizers;
+using Xunit;
+
+namespace HartsyInference.Engine.Tests.Services;
+
+/// <summary>The qwen4exp (Qwen4-35B-A3B) GGUF on the Text path: the layer split the engine plans from the header and each device's budget, the refusals
+/// by name, the PLE width in the memory estimate, and a chat reply through <see cref="TextService"/> on the CPU.</summary>
+public sealed class Qwen4TextPathTests : IDisposable
+{
+    private const long Gib = 1L << 30;
+    private const long Mib = 1L << 20;
+
+    /// <summary>Vocabulary of the test GGUF. The chat encoder's control tokens sit at 248,044 to 248,069, so the table must reach past them; the real
+    /// checkpoint has 248,320 entries.</summary>
+    private const int Vocab = 248_070;
+
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "hartsy-qwen4-text-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Fact]
+    public void Split_TwoDevices_TilesTheLayersInPipelineOrderByBudget()
+    {
+        long[] perLayer = [.. Enumerable.Repeat(300 * Mib, 40)];
+
+        IReadOnlyList<LlmStagePlan> plan = TextService.PlanQwen4Split(["cuda:0", "cuda:1"], [24 * Gib, 12 * Gib], perLayer, headBytes: Gib);
+
+        Assert.Equal(2, plan.Count);
+        Assert.Equal("cuda:0", plan[0].Device);
+        Assert.Equal("cuda:1", plan[1].Device);
+        Assert.Equal(0, plan[0].StartLayer);
+        Assert.Equal(plan[0].EndLayer, plan[1].StartLayer);
+        Assert.Equal(40, plan[1].EndLayer);
+        Assert.True(plan[0].EndLayer - plan[0].StartLayer > plan[1].EndLayer - plan[1].StartLayer, "the bigger budget takes more layers");
+    }
+
+    [Fact]
+    public void Split_AStageThatDoesNotFitItsBudget_IsRefusedNamingTheStageAndLmHead()
+    {
+        // 40 layers of 300 MB split evenly: 6000 MB each, and the last stage also holds the 1 GB lm_head, so cuda:1 needs 7024 MB against 6 GB.
+        long[] perLayer = [.. Enumerable.Repeat(300 * Mib, 40)];
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() =>
+            TextService.PlanQwen4Split(["cuda:0", "cuda:1"], [6 * Gib, 6 * Gib], perLayer, headBytes: Gib));
+
+        Assert.Contains("cuda:1", ex.Message);
+        Assert.Contains("and lm_head", ex.Message);
+    }
+
+    [Fact]
+    public void Split_ADeviceThatReportsNoFreeMemory_IsRefused()
+    {
+        long[] perLayer = [.. Enumerable.Repeat(300 * Mib, 40)];
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() =>
+            TextService.PlanQwen4Split(["cuda:0", "cuda:1"], [24 * Gib, 0], perLayer, headBytes: Gib));
+
+        Assert.Contains("no memory budget on cuda:1", ex.Message);
+    }
+
+    [Fact]
+    public void Placement_TensorParallelOffloadAndANonCudaSplit_AreRefusedByName()
+    {
+        NotSupportedException tp = Assert.Throws<NotSupportedException>(() =>
+            TextService.RequireQwen4Placement("cuda:0", ["cuda:0"], tensorParallelDegree: 2, TextPlacementMode.Split));
+        Assert.Contains("tensor-parallel", tp.Message);
+
+        NotSupportedException offload = Assert.Throws<NotSupportedException>(() =>
+            TextService.RequireQwen4Placement("cuda:0", ["cuda:0"], tensorParallelDegree: 1, TextPlacementMode.Offload));
+        Assert.Contains("expert-offload", offload.Message);
+
+        NotSupportedException cpu = Assert.Throws<NotSupportedException>(() =>
+            TextService.RequireQwen4Placement("cpu", ["cpu", "cuda:0"], tensorParallelDegree: 1, TextPlacementMode.Split));
+        Assert.Contains("CUDA devices only", cpu.Message);
+
+        TextService.RequireQwen4Placement("cuda:0", ["cuda:0"], tensorParallelDegree: 1, TextPlacementMode.Split);
+        TextService.RequireQwen4Placement("cuda:0", ["cuda:0", "cuda:1"], tensorParallelDegree: 1, TextPlacementMode.Split);
+    }
+
+    [Fact]
+    public void MemoryEstimate_PrefillScalesWithThePleTableWidthTimesTheHeads()
+    {
+        // ngram_size 3 and 8 heads per ngram give 16 heads, so one row of table width costs 16 total PLE columns per layer, held
+        // three times over during prefill, at 4 bytes each.
+        const long layers = 4;
+        long Prefill(long width) => TextPlacementDemandReader.FromHeader(
+            [new TextTensorInfo("per_layer_token_embd.weight", DType.F32, width * 1000, Width: width)], PleKeys, contextTokens: 64,
+            includeRedundantSplits: false, kvF16: false).PrefillBytesPerToken;
+
+        Assert.Equal(3 * layers * 128 * 16 * 4, Prefill(256) - Prefill(128));
+    }
+
+    /// <summary>Reads the header keys the demand reader asks for, without the qwen4exp prefix (the reader strips it).</summary>
+    private static long? PleKeys(string key) => key switch
+    {
+        "block_count" => 4,
+        "embedding_length" => 64,
+        "attention.head_count" => 4,
+        "attention.head_count_kv" => 2,
+        "attention.key_length" => 16,
+        "attention.value_length" => 16,
+        "feed_forward_length" => 32,
+        "ple.ngram_size" => 3,
+        "ple.heads_per_ngram" => 8,
+        _ => null,
+    };
+
+    [Qwen4TinyFact]
+    public async Task ChatReply_RunsThroughTextServiceOnTheCpu()
+    {
+        string path = WriteTokenizedTiny();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 2,
+        };
+
+        TextResult result = await engine.Text.GenerateAsync(spec, request);
+
+        Assert.True(result.PromptTokens > 0, "the chat template produced no prompt tokens");
+        Assert.True(result.CompletionTokens >= 1, "the trunk produced no reply token");
+    }
+
+    [Qwen4TinyFact]
+    public async Task ImageInput_IsRefusedByNameOnTheTextPath()
+    {
+        string path = WriteTokenizedTiny();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [new ImageData { Rgb = new byte[8 * 8 * 3], Width = 8, Height = 8 }] }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 2,
+        };
+
+        Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => engine.Text.GenerateAsync(spec, request));
+
+        Assert.Contains("Qwen4 (qwen4exp) image input is not built yet", ex.Message);
+    }
+
+    /// <summary>Runs only when the tiny qwen4exp fixture is in the repository; otherwise the test reports a skip with the reason.</summary>
+    private sealed class Qwen4TinyFactAttribute : FactAttribute
+    {
+        public Qwen4TinyFactAttribute()
+        {
+            if (!File.Exists(TinyGgufPath()))
+                Skip = "SKIPPED: tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is not in the repository.";
+        }
+    }
+
+    /// <summary>The tiny F32 qwen4exp GGUF the LLM tests use. It has no tokenizer, so the test writes a copy with one (<see cref="WriteTokenizedTiny"/>).</summary>
+    private static string TinyGgufPath()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir is not null)
+        {
+            string candidate = Path.Combine(dir, "tests", "HartsyInference.LLM.Tests", "Fixtures", "Qwen4", "tiny_gguf", "tiny_qwen4exp_f32.gguf");
+            if (File.Exists(candidate)) return candidate;
+            dir = Path.GetDirectoryName(dir);
+        }
+        return Path.Combine(AppContext.BaseDirectory, "missing", "tiny_qwen4exp_f32.gguf");
+    }
+
+    /// <summary>Writes a copy of the tiny fixture with an embedded byte-level tokenizer: every byte is a token, "hi" merges, and the chat encoder's control ids
+    /// are the real Qwen4 ones. The token embedding and lm_head are widened to <see cref="Vocab"/> rows with small deterministic values, so the chat
+    /// template's ids index real rows. The reply is not checked for content, only that the path runs.</summary>
+    private string WriteTokenizedTiny()
+    {
+        Directory.CreateDirectory(_root);
+        string path = Path.Combine(_root, "tiny_qwen4exp_tokenized_f32.gguf");
+        // The raw loader, not GgufModelLoader: that one relabels every matrix's shape to [out, in], and writing the relabelled shape back would
+        // break the file's own layout.
+        using GgufLoader source = new();
+        source.Load(TinyGgufPath());
+        List<Tensor> widened = [];
+        using (GgufWriter writer = new(path))
+        {
+            CopyMetadata(writer, source.Metadata);
+            writer.SetMetadata("tokenizer.ggml.model", "gpt2");
+            writer.SetMetadata("tokenizer.ggml.tokens", Vocabulary());
+            writer.SetMetadata("tokenizer.ggml.merges", new[] { "h i" });
+            foreach (GgufTensorDescriptor desc in source.Descriptors.Values)
+            {
+                // Each tensor goes back in the header's own (ggml) order: GetTensor hands out row-major [out, in], which would swap the file's shape.
+                if (desc.Name is "token_embd.weight" or "output.weight")
+                {
+                    Tensor wide = Widen(desc.Shape, Vocab);
+                    widened.Add(wide);
+                    writer.AddTensor(desc.Name, wide);
+                }
+                else
+                {
+                    writer.AddTensor(desc.Name, source.GetTensor(desc.Name).Reshape(Reversed(desc.Shape)));
+                }
+            }
+            writer.Flush();
+        }
+        foreach (Tensor t in widened) t.Dispose();
+        VerifyHeader(path, source);
+        return path;
+    }
+
+    /// <summary>Reads the written header back and fails by tensor name when a shape or dtype differs from the source, except the two widened vocabulary tensors.</summary>
+    private static void VerifyHeader(string written, GgufLoader source)
+    {
+        using GgufLoader check = new();
+        check.Load(written);
+        foreach (GgufTensorDescriptor want in source.Descriptors.Values)
+        {
+            GgufTensorDescriptor got = check.Descriptors[want.Name];
+            bool widened = want.Name is "token_embd.weight" or "output.weight";
+            if (got.DType != want.DType || (!widened && !got.Shape.Equals(want.Shape)))
+                throw new InvalidOperationException($"Header round trip changed '{want.Name}': source {Dims(want.Shape)} {want.DType.Name}, written {Dims(got.Shape)} {got.DType.Name}.");
+        }
+    }
+
+    private static string Dims(TensorShape shape) => string.Join("x", Enumerable.Range(0, shape.Rank).Select(i => shape[i]));
+
+    /// <summary>The same dims in the opposite order: <see cref="GgufWriter"/> writes a tensor's shape reversed, so a header shape goes through this first.</summary>
+    private static TensorShape Reversed(TensorShape shape) => new(Enumerable.Range(0, shape.Rank).Reverse().Select(i => shape[i]).ToArray());
+
+    /// <summary>Copies the source's metadata as it is stored, so every value keeps its GGUF type. <see cref="GgufMetadata"/> keeps its values privately.</summary>
+    private static void CopyMetadata(GgufWriter writer, GgufMetadata metadata)
+    {
+        System.Reflection.FieldInfo field = typeof(GgufMetadata).GetField("_values", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("GgufMetadata no longer keeps its values in _values.");
+        Dictionary<string, object> values = (Dictionary<string, object>)field.GetValue(metadata)!;
+        foreach (KeyValuePair<string, object> kv in values) writer.SetMetadata(kv.Key, kv.Value);
+    }
+
+    /// <summary>The vocabulary: the 256 byte-level tokens, "hi" for the merge, the chat control tokens at their Qwen4 ids, and filler above them.</summary>
+    private static string[] Vocabulary()
+    {
+        string[] tokens = new string[Vocab];
+        for (int b = 0; b < 256; b++) tokens[b] = ByteLevelCodec.EncodeBytes([(byte)b]);
+        tokens[256] = "hi";
+        for (int i = 257; i < Vocab; i++) tokens[i] = $"<unused{i}>";
+        foreach ((string token, int id) in Qwen4ChatEncoder.Specials) tokens[id] = token;
+        return tokens;
+    }
+
+    /// <summary>A new F32 tensor of the header shape <paramref name="headerShape"/>, with its vocabulary dimension (the largest) set to <paramref name="vocab"/> rows and small values.</summary>
+    private static Tensor Widen(TensorShape headerShape, long vocab)
+    {
+        long[] dims = [.. Enumerable.Range(0, headerShape.Rank).Select(i => headerShape[i])];
+        dims[Array.IndexOf(dims, dims.Max())] = vocab;
+        Tensor wide = new(Reversed(new TensorShape(dims)), DType.F32);
+        Span<float> values = wide.AsSpan<float>();
+        Random rng = new(7);
+        for (int i = 0; i < values.Length; i++) values[i] = (float)(rng.NextDouble() * 0.04 - 0.02);
+        return wide;
+    }
+}

@@ -4,6 +4,7 @@ using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Models.Lfm3;
 using HartsyInference.LLM.Models.Spark;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -55,10 +56,20 @@ public sealed class SsmLanguageModel : IDisposable
         }
     }
 
-    /// <summary>The Qwen4 trunk from a <c>qwen4exp</c> GGUF. Its tokenizer is the GGUF's embedded BPE and its template the Qwen4 chat encoder, as the Hugging Face route uses.</summary>
-    private static SsmLanguageModel LoadQwen4Gguf(string path, IBackend backend)
+    /// <summary>The Qwen4 trunk from a <c>qwen4exp</c> GGUF on one backend. Its tokenizer is the GGUF's embedded BPE and its template the Qwen4 chat encoder, as the Hugging Face route uses.</summary>
+    private static SsmLanguageModel LoadQwen4Gguf(string path, IBackend backend) =>
+        FinishQwen4(Qwen4SsmModel.Load(path, backend));
+
+    /// <summary>The Qwen4 trunk from a <c>qwen4exp</c> GGUF across the stages of <paramref name="placement"/>: each stage's decoder layers run on its backend and the
+    /// last stage runs lm_head. The engine plans the split (layer ranges, backends) and passes it here; a split needs <see cref="Qwen4LoadOptions.ResidentWeights"/>.
+    /// The chat pipeline drives the last stage's backend.</summary>
+    /// <exception cref="ArgumentException">The placement does not tile the checkpoint's layers.</exception>
+    /// <exception cref="NotSupportedException">A stage has no Qwen4 path, a split is not resident, or a stage's weights exceed its device budget.</exception>
+    public static SsmLanguageModel LoadQwen4Gguf(string path, LlmPlacement placement, Qwen4LoadOptions options) =>
+        FinishQwen4(Qwen4SsmModel.Load(path, placement, options));
+
+    private static SsmLanguageModel FinishQwen4(Qwen4SsmModel model)
     {
-        Qwen4SsmModel model = Qwen4SsmModel.Load(path, backend);
         try
         {
             ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(model.Metadata);
