@@ -62,8 +62,12 @@ public sealed partial class CudaBackend
         => SsmDeltaPrefillCore(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps,
             sigmoidGate: false);
 
+    /// <summary>True when the delta-rule prefill runs on the device (ssm_prefill_f32.ptx loaded). Tests use it to confirm
+    /// the device path ran rather than the host fallback.</summary>
+    internal bool HasSsmDevicePrefill => _kernels?.HasSsmPrefillKernels == true;
+
     /// <summary>The delta-rule prefill with either output gate: silu(z) for <see cref="SsmDeltaPrefill"/>, sigmoid(z) for the
-    /// Qwen4 op. Runs on the device when ssm_prefill_f32.ptx has the gate's norm entry; otherwise the host reference.</summary>
+    /// Qwen4 op. Runs on the device when ssm_prefill_f32.ptx loaded; otherwise the host reference.</summary>
     private void SsmDeltaPrefillCore(Tensor output, Tensor state, Tensor q, Tensor k, Tensor v, Tensor z, Tensor alphaRaw,
         Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps, bool sigmoidGate)
     {
@@ -71,8 +75,7 @@ public sealed partial class CudaBackend
         int seq = GatedDeltaNetReference.ValidateDeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat);
         using OpScope _op = EnterOp();
         EnsureKernels();
-        bool onDevice = _kernels!.HasSsmPrefillKernels && sk <= CudaKernels.SsmPrefillMaxKeyDim
-            && (!sigmoidGate || _kernels.HasSsmSigmoidGateKernel);
+        bool onDevice = _kernels!.HasSsmPrefillKernels && sk <= CudaKernels.SsmPrefillMaxKeyDim;
         if (!onDevice)
         {
             GatedDeltaNetReference.DeltaScan(output, state, q, k, v, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, repeat, eps,

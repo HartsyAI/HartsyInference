@@ -6,6 +6,7 @@ using HartsyInference.Cuda;
 using HartsyInference.Vulkan;
 using Xunit;
 using Xunit.Abstractions;
+using static HartsyInference.LLM.Tests.Ssm.SsmTestSupport;
 
 namespace HartsyInference.LLM.Tests.Ssm;
 
@@ -14,8 +15,6 @@ namespace HartsyInference.LLM.Tests.Ssm;
 [Trait("Category", "GpuIntegration")]
 public sealed class SsmChannelDecayPrefillGpuTests
 {
-    private const float Tol = 1e-4f;
-
     private readonly ITestOutputHelper _output;
     public SsmChannelDecayPrefillGpuTests(ITestOutputHelper output) => _output = output;
 
@@ -65,29 +64,6 @@ public sealed class SsmChannelDecayPrefillGpuTests
 
         AssertClose(expectedOut.AsReadOnlySpan<float>(), actualOut.AsReadOnlySpan<float>(), "output");
         AssertClose(expectedState.AsReadOnlySpan<float>(), actualState.AsReadOnlySpan<float>(), "state");
-    }
-
-    private static void AssertClose(ReadOnlySpan<float> want, ReadOnlySpan<float> got, string what)
-    {
-        for (int i = 0; i < want.Length; i++)
-            Assert.True(MathF.Abs(want[i] - got[i]) <= Tol, $"{what}[{i}] want {want[i]} got {got[i]}");
-    }
-
-    private static Tensor Make(Random rng, int n, float lo, float hi, params long[] shape)
-        => Make(Floats(rng, n, lo, hi), shape);
-
-    private static Tensor Make(float[] values, params long[] shape)
-    {
-        Tensor t = new(new TensorShape(shape), DType.F32);
-        values.CopyTo(t.AsSpan<float>());
-        return t;
-    }
-
-    private static float[] Floats(Random rng, int n, float lo, float hi)
-    {
-        float[] values = new float[n];
-        for (int i = 0; i < n; i++) values[i] = lo + (float)rng.NextDouble() * (hi - lo);
-        return values;
     }
 
     private static string PtxDir()
