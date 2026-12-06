@@ -37,9 +37,10 @@ public sealed partial class Qwen4Model : IDisposable
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
     private readonly int _d, _n, _D, _r, _V;
+    private readonly Qwen4ExpertResidency _experts;
     private bool _disposed;
 
-    private Qwen4Model(IBackend backend, Qwen4Weights loaded)
+    private Qwen4Model(IBackend backend, Qwen4Weights loaded, long expertBudgetBytes)
     {
         _backend = backend;
         _cfg = loaded.Config;
@@ -53,16 +54,30 @@ public sealed partial class Qwen4Model : IDisposable
         _D = _n * _d;
         _r = _cfg.HcLowRank;
         _V = _cfg.VocabSize;
+        _experts = new Qwen4ExpertResidency(backend, expertBudgetBytes);
     }
+
+    /// <summary>Routed-expert residency counters: lookups that found the expert resident, lookups that uploaded it, and releases.</summary>
+    internal Qwen4ExpertResidency.Counters ExpertCounters => _experts.Stats;
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
-    public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    /// <param name="expertBudgetBytes">Device bytes the routed experts may keep resident between uses; null takes <see cref="DefaultExpertBudget"/>.</param>
+    public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null, long? expertBudgetBytes = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         RequireQwen4Backend(backend);
-        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust));
+        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust), expertBudgetBytes);
+    }
+
+    /// <summary>The expert budget when none is given: half the device's free memory at load on a CUDA backend, and none on the CPU, where
+    /// an expert's weights are read in place and nothing is uploaded to release.</summary>
+    internal static long DefaultExpertBudget(IBackend backend)
+    {
+        if (!backend.Device.IsCuda) return 0;
+        (long FreeBytes, long TotalBytes) info = backend.GetVramInfo();
+        return info.FreeBytes / 2;
     }
 
     /// <summary>Refuses a backend with no Qwen4 path by name. The CPU and CUDA backends have one; any other backend is refused before it runs an op.</summary>
@@ -74,7 +89,7 @@ public sealed partial class Qwen4Model : IDisposable
 
     /// <summary>Builds the trunk from already-read weights (the safetensors reader or <see cref="Qwen4GgufWeights"/>), taking ownership of them.</summary>
     /// <exception cref="NotSupportedException">The CPU backend was asked to multiply a quantized matrix: only the CUDA backend keeps quantized weights packed.</exception>
-    internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded)
+    internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded, long? expertBudgetBytes = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         RequireQwen4Backend(backend);
@@ -86,7 +101,7 @@ public sealed partial class Qwen4Model : IDisposable
                     throw new NotSupportedException($"Qwen4Model on the CPU backend reads F32 matrices; '{kv.Key}' is {kv.Value.DType}, a packed quantized weight, which only the CUDA backend multiplies.");
             }
         }
-        Qwen4Model model = new(backend, loaded);
+        Qwen4Model model = new(backend, loaded, expertBudgetBytes ?? DefaultExpertBudget(backend));
         try
         {
             model.BuildBackendParameters();
@@ -115,6 +130,7 @@ public sealed partial class Qwen4Model : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _experts.Clear();
         foreach (Tensor t in _tensors.Values) t.Dispose();
         _tensors.Clear();
         foreach (IDisposable d in _owned) d.Dispose();
@@ -159,8 +175,100 @@ public sealed partial class Qwen4Model : IDisposable
 
     private float[] Run(int[] ids, List<float[]>? streams) => Project(Hidden(ids, streams), ids.Length);
 
-    /// <summary>The final hidden rows after the output mixer, <c>[seq, hidden]</c> row-major, before <c>lm_head</c>. Full recompute over <paramref name="ids"/>.</summary>
+    /// <summary>The final hidden rows after the output mixer, <c>[seq, hidden]</c> row-major, before <c>lm_head</c>. Full recompute over
+    /// <paramref name="ids"/>: a fresh state, so every row is computed from the whole sequence.</summary>
     public float[] Hidden(int[] ids) => Hidden(ids, null);
+
+    /// <summary>Bytes the carried state of a <paramref name="tokens"/>-long sequence holds: per token, the attention keys and values, the
+    /// indexer's raw and pooled keys and the PLE gated values; and for each Gated DeltaNet layer its fixed conv history and recurrent state.</summary>
+    internal long EstimateStateBytes(int tokens)
+    {
+        long perToken = 4;   // the id
+        long fixedBytes = 0;
+        int kvWidth = _cfg.NumKvHeads * _cfg.HeadDim, Di = _cfg.IndexerHeadDim, G = Math.Max(1, _cfg.IndexerCompressRatio);
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            if (_cfg.IsLinear(i))
+                fixedBytes += ((long)(_cfg.LinearConvKernel - 1) * ConvDim() + (long)_cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim * _cfg.LinearKeyHeadDim) * sizeof(float);
+            else
+                perToken += (2L * kvWidth + Di + Di / G) * sizeof(float);
+            if (_ple.ContainsKey(i)) perToken += (long)_D * sizeof(float);
+        }
+        return fixedBytes + tokens * perToken;
+    }
+
+    /// <summary>A sequence's carried state, empty: nothing processed, every layer's history at its initial value.</summary>
+    internal Qwen4DecodeState NewState()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Qwen4DecodeState st = new(_cfg.NumLayers);
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            Qwen4LayerState ls = st.Layers[i];
+            if (_cfg.IsLinear(i))
+            {
+                ls.ConvHistory = HostMath.Tensor(new float[(_cfg.LinearConvKernel - 1) * ConvDim()], _cfg.LinearConvKernel - 1, ConvDim());
+                ls.Recurrent = HostMath.Tensor(new float[_cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim * _cfg.LinearKeyHeadDim],
+                    _cfg.LinearNumValueHeads, _cfg.LinearValueHeadDim, _cfg.LinearKeyHeadDim);
+            }
+            else
+            {
+                int kvWidth = _cfg.NumKvHeads * _cfg.HeadDim;
+                ls.Keys = new Qwen4Rows(kvWidth);
+                ls.Values = new Qwen4Rows(kvWidth);
+                ls.Indexer = new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer.");
+            }
+            if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
+        }
+        return st;
+    }
+
+    /// <summary>Runs the new <paramref name="ids"/> on top of the sequence <paramref name="st"/> holds and returns their final hidden rows,
+    /// <c>[new, hidden]</c>. Each layer reads its carried past, so a decode step costs its own rows, not the sequence. The first call on
+    /// an empty state is the prefill; the result is the same as <see cref="Hidden(int[])"/> over the whole sequence.</summary>
+    /// <param name="streams">When given, the residual stream after each layer for the new rows, appended in layer order.</param>
+    internal float[] Advance(Qwen4DecodeState st, int[] ids, List<float[]>? streams)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(st);
+        ArgumentNullException.ThrowIfNull(ids);
+        if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
+        foreach (int id in ids)
+        {
+            if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
+        }
+        int T = ids.Length, start = st.Length;
+        st.Ids.AddRange(ids);
+        int[] all = st.Ids.ToArray();
+        float[] x = Embed(ids, T);
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
+            {
+                float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!);
+                for (int e = 0; e < x.Length; e++) x[e] += delta[e];
+            }
+            string p = Prefix + $"layers.{i}.";
+
+            // Attention (or Gated DeltaNet) behind the attention gated residual.
+            float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
+            ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
+            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st);
+            x = Mix(x, attnInject, sub, T);
+
+            // MoE behind the MLP gated residual.
+            float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
+            ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
+            float[] ffn = MoeLayer(mlpIn, T, i);
+            x = Mix(x, mlpInject, ffn, T);
+
+            streams?.Add((float[])x.Clone());
+        }
+
+        float[] final = new float[T * _d];
+        ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
+        return final;
+    }
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
     public float[] Project(float[] hidden, int rows)
@@ -185,35 +293,8 @@ public sealed partial class Qwen4Model : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
-        int T = ids.Length;
-        float[] x = Embed(ids, T);
-        for (int i = 0; i < _cfg.NumLayers; i++)
-        {
-            if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
-            {
-                float[] delta = ple.Forward(x, ids);
-                for (int e = 0; e < x.Length; e++) x[e] += delta[e];
-            }
-            string p = Prefix + $"layers.{i}.";
-
-            // Attention (or Gated DeltaNet) behind the attention gated residual.
-            float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
-            ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
-            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i) : AttentionLayer(attnIn, T, i);
-            x = Mix(x, attnInject, sub, T);
-
-            // MoE behind the MLP gated residual.
-            float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
-            ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
-            float[] ffn = MoeLayer(mlpIn, T, i);
-            x = Mix(x, mlpInject, ffn, T);
-
-            streams?.Add((float[])x.Clone());
-        }
-
-        float[] final = new float[T * _d];
-        ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
-        return final;
+        using Qwen4DecodeState fresh = NewState();
+        return Advance(fresh, ids, streams);
     }
 
     /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
