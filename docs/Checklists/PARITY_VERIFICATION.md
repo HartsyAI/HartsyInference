@@ -683,9 +683,20 @@ Records: 35B Q4_K_M GGUF, 5 prompt ids, 32 greedy steps, from the GPU box (`/mnt
 - Same-card split vs single differs by 0.15 at step 0 and by 0.03 at step 8.
 - **Not yet decided.** No reference exists for the 35B, so none of the three records is shown to be correct. The step-8 flip is not shown to be a near-tie: the margin is smaller than the device delta, which is not the same as being within 1e-3.
 
-Next (requested, not yet run): `Qwen4NumericsProbeTests` (tiny fixture, CPU reference, CPU on dequantized Q8, CUDA F32, CUDA packed Q8, per position) on the 3060 and on the 4090. The 4090 run waits for the user's per-job approval. Then a per-layer residual checksum at step 0 on the real 35B, to locate the layer where the 3060 departs (the split result points at layers 0-25).
+**Controlled tiny-fixture run** (`Qwen4NumericsProbeTests`, commit `d17438058`, tiny checkpoint, 8 positions, CPU reference; both cards 1 passed, 0 skipped, under 5 s each):
 
-Caveat for the packed Q8 test: its top-1 tie-band rule (flip margin below 1e-3) was added after a run showed a flip at a 3.4e-4 margin. It is a post-hoc criterion.
+| Card | CUDA F32 max abs vs CPU (bound 1e-3) | CUDA packed Q8 relRMS vs CPU (bound 0.03) | Q8 vs CPU-dequant relRMS | Top-1 flips |
+|---|---|---|---|---|
+| RTX 3060 (PCI 03:00.0) | 2.38e-7 | 0.01345 | 0.00452 | 1, position 7, CPU margin 3.44e-4 (inside 1e-3 band) |
+| RTX 4090 (PCI 04:00.0) | 3.79e-4 | 0.01338 | 0.00450 | 1, position 7, same |
+
+CPU-dequantized weights vs CPU reference: relRMS 0.01246, so the Q8 quantization itself is the largest error source at this size, and the device kernels add 0.0045.
+
+Reading: at tiny scale both cards are within the stated tolerances, and both flip the same near-tie position. The 4090 F32 error is about 1,600 times the 3060's (3.8e-4 against 2.4e-7); it is inside the bound but its cause is not yet identified. The tiny fixture does not use the real 35B shapes or Q4_K experts, so this does not show the 35B step-8 flip is numerical.
+
+**Still open:** the device-level comparison on the real 35B GGUF (a per-layer residual checksum at step 0 to find where the 3060 departs; the split result points at layers 0-25). Both real-model runs need the user's yes in their own session.
+
+Caveat for the packed Q8 test: its top-1 tie-band rule (flip margin below 1e-3) was added after a run showed a flip at a 3.4e-4 margin. It is a post-hoc criterion; it is called out here, not changed.
 
 ## Engine checks (not model parity)
 
