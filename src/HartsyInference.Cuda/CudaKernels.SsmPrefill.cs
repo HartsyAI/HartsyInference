@@ -56,9 +56,11 @@ public sealed partial class CudaKernels
     }
 
     /// <summary>The delta-rule scan over <paramref name="seq"/> tokens into <paramref name="output"/>, then the gated norm
-    /// in place.</summary>
+    /// in place: silu(z) by default, sigmoid(z) (the Qwen4 gate) when <paramref name="sigmoidGate"/> is set. The scan is the
+    /// same for both gates; only the final norm's gate differs.</summary>
     public unsafe void LaunchSsmDeltaPrefill(ulong output, ulong state, ulong q, ulong k, ulong v, ulong z, ulong alphaRaw,
-        ulong betaRaw, ulong dtBias, ulong ssmA, ulong normW, int seq, int hv, int sv, int sk, int repeat, float eps, nint stream)
+        ulong betaRaw, ulong dtBias, ulong ssmA, ulong normW, int seq, int hv, int sv, int sk, int repeat, float eps,
+        bool sigmoidGate, nint stream)
     {
         if (_ssmDeltaPrefill == 0) throw new InvalidOperationException("ssm_prefill_f32.ptx not present in the Ptx folder.");
         if (sk > SsmPrefillMaxKeyDim) throw new NotSupportedException($"The CUDA delta-rule scan holds key heads up to {SsmPrefillMaxKeyDim} wide; got {sk}.");
@@ -73,8 +75,9 @@ public sealed partial class CudaKernels
         ulong zA = z, nwA = normW;
         uint rowsA = (uint)(seq * hv);
         float epsA = eps;
-        void** norm = stackalloc void*[6];
-        norm[0] = &oA; norm[1] = &zA; norm[2] = &nwA; norm[3] = &rowsA; norm[4] = &svA; norm[5] = &epsA;
+        uint sigmoidA = sigmoidGate ? 1u : 0u;
+        void** norm = stackalloc void*[7];
+        norm[0] = &oA; norm[1] = &zA; norm[2] = &nwA; norm[3] = &rowsA; norm[4] = &svA; norm[5] = &epsA; norm[6] = &sigmoidA;
         CudaDriverApi.cuLaunchKernel(_ssmGatedNormPrefill, (rowsA + SsmRowsPerBlock - 1) / SsmRowsPerBlock, 1, 1, 32 * SsmRowsPerBlock,
             1, 1, 0, stream, (nint)norm, 0).ThrowOnError();
     }
