@@ -40,6 +40,32 @@ public sealed class Qwen4CachedDecodeQ8DiagnosticTests
         Qwen4CachedDecodeTests.AssertCachedMatchesFull(q8, ids, Qwen4CachedDecodeTests.ChunksFor("one-token-at-a-time", ids.Length));
     }
 
+    /// <summary>Decisive for the route hypothesis: the full recompute over 8 rows takes the fused GEMV (m <= 8), the same kernel family as the
+    /// one-token decode step. Cached steps must match it at 1e-3 with dp4a on and off. If they do, the 40-row full recompute's gap is the
+    /// m &gt; 8 route (dequant to F16, then cuBLAS), not the cache.</summary>
+    [CudaFact]
+    public void Cuda_PackedQ8_0_CachedDecode_MatchesEightRowFullRecompute_Dp4aOn()
+    {
+        Run8Row(true);
+    }
+
+    [CudaFact]
+    public void Cuda_PackedQ8_0_CachedDecode_MatchesEightRowFullRecompute_Dp4aOff()
+    {
+        Run8Row(false);
+    }
+
+    private static void Run8Row(bool dp4a)
+    {
+        int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny")))[..8];
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(Qwen4PackedQ8Tests.Dir, null);
+        Assert.True(Qwen4PackedQ8Tests.PackMatrices(loaded) > 0, "no matrix was packed");
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        cuda.EnableDp4aGemv = dp4a;
+        using Qwen4Model q8 = Qwen4Model.FromWeights(cuda, loaded);
+        Qwen4CachedDecodeTests.AssertCachedMatchesFull(q8, ids, Qwen4CachedDecodeTests.ChunksFor("one-token-at-a-time", ids.Length));
+    }
+
     private void Report(bool dp4a)
     {
         int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny")));
