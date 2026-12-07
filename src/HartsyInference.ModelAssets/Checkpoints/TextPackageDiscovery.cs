@@ -85,6 +85,13 @@ public static class TextPackageDiscovery
         return new TextPackageScan([.. found.OrderBy(p => p.Id, StringComparer.Ordinal)], problems);
     }
 
+    /// <summary>The GGUF packages directly in <paramref name="directory"/>: no recursion and no Hugging Face checkpoint probe. A missing directory yields none.</summary>
+    public static IReadOnlyList<TextModelPackage> DiscoverGgufPackages(string directory)
+    {
+        string root = Path.GetFullPath(directory);
+        return Directory.Exists(root) ? GgufPackages(root, root) : [];
+    }
+
     private static void Visit(string scanRoot, string directory, int depth, List<TextModelPackage> found, List<string> problems)
     {
         IReadOnlyList<TextModelPackage> packages;
