@@ -35,13 +35,28 @@ public sealed class Qwen4SsmModel : ISsmModel
     internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null, long? expertBudgetBytes = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        return Open(path, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), vocabSize, expertBudgetBytes);
+    }
+
+    /// <summary>Loads the GGUF across the stages of <paramref name="placement"/>: each stage's layers run on its backend, and the last stage runs
+    /// lm_head. A split needs <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
+    internal static Qwen4SsmModel Load(string path, LlmPlacement placement, Qwen4LoadOptions options, int? vocabSize = null)
+    {
+        ArgumentNullException.ThrowIfNull(placement);
+        return Open(path, _ => placement, options, vocabSize, expertBudgetBytes: null);
+    }
+
+    /// <summary>Reads the config from the GGUF header and refuses an unrunnable placement before the weights are read.</summary>
+    private static Qwen4SsmModel Open(string path, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options, int? vocabSize, long? expertBudgetBytes)
+    {
+        ArgumentNullException.ThrowIfNull(options);
         Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
-        LlmPlacement placement = LlmPlacement.Single(backend, cfg.NumLayers);
-        Qwen4Model.RequirePlacement(placement, new Qwen4LoadOptions(), cfg.NumLayers);
+        LlmPlacement placement = placementFor(cfg.NumLayers);
+        Qwen4Model.RequirePlacement(placement, options, cfg.NumLayers);
         Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
         try
         {
-            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, new Qwen4LoadOptions(), expertBudgetBytes), metadata);
+            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, options, expertBudgetBytes), metadata);
         }
         catch
         {
