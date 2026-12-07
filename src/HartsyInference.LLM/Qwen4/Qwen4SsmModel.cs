@@ -63,7 +63,8 @@ public sealed class Qwen4SsmModel : ISsmModel
         }
         catch
         {
-            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
+            for (int i = loaded.Owned.Count - 1; i >= 0; i--) loaded.Owned[i].Dispose();
             throw;
         }
     }

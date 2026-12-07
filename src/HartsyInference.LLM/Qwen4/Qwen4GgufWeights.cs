@@ -34,7 +34,8 @@ internal static class Qwen4GgufWeights
         }
         catch
         {
-            foreach (IDisposable d in owned) d.Dispose();
+            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
             throw;
         }
     }

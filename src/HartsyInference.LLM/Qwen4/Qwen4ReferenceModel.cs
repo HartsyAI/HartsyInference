@@ -119,7 +119,8 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         }
         catch
         {
-            foreach (IDisposable d in owned) d.Dispose();
+            // LIFO: tensors built from the safetensors files must die before the files they read.
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
             throw;
         }
     }

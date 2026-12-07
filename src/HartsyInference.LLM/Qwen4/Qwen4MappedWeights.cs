@@ -8,8 +8,9 @@ namespace HartsyInference.LLM.Qwen4;
 /// expert runner hold versus the F32 decode <see cref="Qwen4ReferenceModel.LoadWeights"/> does. The small tensors the host code
 /// reads (norms, gated-residual parameters, the indexer, the PLE projections) still decode to F32, and the PLE n-gram tables stay
 /// lazy row reads, exactly as the reference load arranges them.</summary>
-/// <remarks>Only plain float storage is read: a block-FP8, GPTQ, NF4 or block-recipe tensor is refused by name rather than silently
-/// widened, so the dtype the device sees is the dtype the checkpoint shipped.</remarks>
+/// <remarks>Only the backend matrices refuse quantized storage: a block-FP8, GPTQ, NF4 or block-recipe matrix is refused by name rather
+/// than silently widened, so the dtype the device sees is the dtype the checkpoint shipped. The small host tensors still dequantize
+/// to F32 — they are cheap, and the host code reads F32.</remarks>
 internal static class Qwen4MappedWeights
 {
     /// <summary>Loads <paramref name="dir"/> across the mapped shard set. The returned <see cref="Qwen4Weights.Owned"/> holds the
@@ -34,7 +35,8 @@ internal static class Qwen4MappedWeights
             {
                 if (!Qwen4ReferenceModel.IsUsed(key, cfg) || Qwen4ReferenceModel.IsLazy(key) || matrixSources.Contains(key)) continue;
                 if (key.Contains(".mlp.experts.", StringComparison.Ordinal)) continue;
-                if (!checkpoint.Weights.TryGetValue(key, out HfQuantWeight? weight)) continue;
+                if (!checkpoint.Weights.TryGetValue(key, out HfQuantWeight? weight))
+                    throw new InvalidDataException($"The Qwen4 checkpoint's weight map names '{key}', which no safetensors file holds.");
                 using Tensor f32 = checkpoint.DequantizeF32(key);
                 w[key] = f32.AsReadOnlySpan<float>().ToArray();
             }
@@ -61,7 +63,8 @@ internal static class Qwen4MappedWeights
         }
         catch
         {
-            foreach (IDisposable d in owned) d.Dispose();
+            // LIFO: the borrowed matrix views must die before the checkpoint mapping they view.
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
             throw;
         }
     }

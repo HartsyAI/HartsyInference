@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Moe;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
@@ -11,7 +12,8 @@ namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>
 /// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/>. Every projection and expert multiply runs through
-/// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, or a quantized GGUF block format kept packed (CUDA only).
+/// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, a plain-float safetensors view in its stored dtype
+/// (BF16, F16 or F32, on the mapped route), or a quantized GGUF block format kept packed (CUDA only).
 /// The gated residual read is host code over the host floats; its write, attention, the Gated DeltaNet conv and delta scan, and the norms
 /// and activations go through the backend. The router's softmax and top-k are host code. Each layer's MoE is a
 /// <see cref="MoeFeedForward"/>, so a stage's routed experts can be governed by a <see cref="MoeExpertOffload"/> that keeps what fits
@@ -94,7 +96,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
     /// device's live free memory: free VRAM less a reserve for activations, state and fragmentation, less the packed device bytes the
     /// non-expert weights still have to upload. The engine sizes the cache with it; zero on the CPU, where the experts are already host
-    /// tensors and nothing uploads.</summary>
+    /// tensors and nothing uploads. Single-device loads only: it reads the first stage's backend and sums every layer's non-expert
+    /// bytes, so a layer split must size each stage's cache from that stage's own accounting instead.</summary>
     public long ExpertOffloadBudgetBytes()
     {
         IBackend be = _layerBackends[0];
@@ -160,7 +163,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         catch
         {
-            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
+            for (int i = loaded.Owned.Count - 1; i >= 0; i--) loaded.Owned[i].Dispose();
             throw;
         }
     }
@@ -182,8 +186,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {stage.Backend.Device} has no Qwen4 path yet.");
         }
         if (placement.Stages.Count > 1 && !options.ResidentWeights)
-            throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: a released expert is re-uploaded on every token, so the "
-                + "split would keep nothing on its devices.");
+            throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: each stage's dense weights must stay on its "
+                + "device; without it every weight uploads lazily on first use and is never released.");
         if (options.OffloadedStages is { } offloaded && offloaded.Count != placement.Stages.Count)
             throw new ArgumentException($"{offloaded.Count} offloaded-stage flags for {placement.Stages.Count} stages.", nameof(options));
     }
@@ -434,7 +438,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             foreach (Tensor t in _tensors.Values) t.Dispose();
             _tensors.Clear();
-            foreach (IDisposable d in _owned) d.Dispose();
+            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
+            for (int i = _owned.Count - 1; i >= 0; i--) _owned[i].Dispose();
             _owned.Clear();
         }
     }
@@ -662,7 +667,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             if (table.DType == DType.BF16)
             {
                 for (int e = 0; e < count; e++)
-                    dst[e] = BitConverter.Int32BitsToSingle((int)(*(ushort*)(src + e * 2) << 16));
+                    dst[e] = BFloat16Bits.ToFloat(*(ushort*)(src + e * 2));
             }
             else
             {
