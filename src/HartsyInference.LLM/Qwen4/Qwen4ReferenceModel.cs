@@ -16,7 +16,7 @@ namespace HartsyInference.LLM.Qwen4;
 /// </summary>
 public sealed partial class Qwen4ReferenceModel : IDisposable
 {
-    private const string Prefix = "model.language_model.";
+    internal const string Prefix = "model.language_model.";
 
     private readonly Qwen4Config _cfg;
     private readonly Dictionary<string, float[]> _w;
@@ -221,7 +221,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     }
 
     /// <summary>The n-gram table shards and the I64 hash buffers: read by <see cref="Qwen4PleLayer"/> on demand, never eagerly as F32.</summary>
-    private static bool IsLazy(string key) => key.Contains(".ple.ple_embedding.", StringComparison.Ordinal);
+    internal static bool IsLazy(string key) => key.Contains(".ple.ple_embedding.", StringComparison.Ordinal);
 
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>
     public float[] Logits(int[] ids) => Run(ids, null);
@@ -562,7 +562,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
 
     private void RmsNormHeads(float[] x, int rows, int hd, float[] weight) => Qwen4Host.RmsNormHeads(x, rows, hd, weight, _cfg.RmsNormEps);
 
-    private static bool IsUsed(string key, Qwen4Config cfg)
+    internal static bool IsUsed(string key, Qwen4Config cfg)
     {
         if (!key.StartsWith(Prefix, StringComparison.Ordinal) && !key.StartsWith("lm_head", StringComparison.Ordinal)) return false;
         return true;
@@ -675,7 +675,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         w[mp + "down_proj"] = down;
     }
 
-    private static Dictionary<string, string> ReadWeightMap(string dir)
+    internal static Dictionary<string, string> ReadWeightMap(string dir)
     {
         string indexPath = Path.Combine(dir, "model.safetensors.index.json");
         Dictionary<string, string> map = new(StringComparer.Ordinal);

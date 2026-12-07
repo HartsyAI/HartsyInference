@@ -80,7 +80,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust);
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, Qwen4ReferenceModel.LoadWeights);
+    }
+
+    /// <summary>As <see cref="Load(string, IBackend, Func{Qwen4Config, Qwen4Config}?)"/>, but the projection matrices stay mapped
+    /// safetensors views in their stored dtype — see <see cref="LoadMapped(string, LlmPlacement, Qwen4LoadOptions, Func{Qwen4Config, Qwen4Config}?)"/>.</summary>
+    public static Qwen4Model LoadMapped(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, Qwen4MappedWeights.Load);
     }
 
     /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
@@ -128,21 +136,24 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
     /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
     /// <exception cref="NotSupportedException">A stage has no Qwen4 path, a split is not resident, or a stage's weights exceed its device budget.</exception>
-    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null)
-    {
-        ArgumentNullException.ThrowIfNull(placement);
-        return LoadOn(dir, _ => placement, options, adjust);
-    }
+    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null) =>
+        LoadOn(dir, _ => placement, options, adjust, Qwen4ReferenceModel.LoadWeights);
+
+    /// <summary>As <see cref="Load(string, LlmPlacement, Qwen4LoadOptions, Func{Qwen4Config, Qwen4Config}?)"/>, but the projection matrices
+    /// stay mapped safetensors views in their stored dtype (a BF16 checkpoint keeps BF16) instead of the F32 decode
+    /// <see cref="Qwen4ReferenceModel.LoadWeights"/> performs — the device path for a checkpoint too large to widen.</summary>
+    public static Qwen4Model LoadMapped(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null) =>
+        LoadOn(dir, _ => placement, options, adjust, Qwen4MappedWeights.Load);
 
     /// <summary>Reads the config and refuses an unrunnable placement before any weight file is read.</summary>
     private static Qwen4Model LoadOn(string dir, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options,
-        Func<Qwen4Config, Qwen4Config>? adjust)
+        Func<Qwen4Config, Qwen4Config>? adjust, Func<string, Func<Qwen4Config, Qwen4Config>?, Qwen4Weights> readWeights)
     {
         ArgumentNullException.ThrowIfNull(options);
         Qwen4Config cfg = ReadConfig(dir, adjust);
         LlmPlacement placement = placementFor(cfg.NumLayers);
         RequirePlacement(placement, options, cfg.NumLayers);
-        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
+        Qwen4Weights loaded = readWeights(dir, adjust);
         try
         {
             return FromWeights(placement, loaded, options);
@@ -635,12 +646,29 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return x;
     }
 
-    /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, or the codec's decode of its block bytes.</summary>
+    /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, the half-precision decode of a BF16 or F16
+    /// row (a mapped safetensors view keeps its stored dtype), or the codec's decode of a packed block row.</summary>
     private static unsafe void EmbedRow(Tensor table, int id, float[] dst)
     {
         if (table.DType == DType.F32)
         {
             table.AsReadOnlySpan<float>().Slice(id * dst.Length, dst.Length).CopyTo(dst);
+            return;
+        }
+        if (table.DType == DType.BF16 || table.DType == DType.F16)
+        {
+            int count = dst.Length;
+            byte* src = (byte*)table.DataPointer + (nint)id * count * 2;
+            if (table.DType == DType.BF16)
+            {
+                for (int e = 0; e < count; e++)
+                    dst[e] = BitConverter.Int32BitsToSingle((int)(*(ushort*)(src + e * 2) << 16));
+            }
+            else
+            {
+                for (int e = 0; e < count; e++)
+                    dst[e] = (float)BitConverter.Int16BitsToHalf(*(short*)(src + e * 2));
+            }
             return;
         }
         if (!table.DType.IsQuantized || !GgufCodecRegistry.Supports(table.DType))
