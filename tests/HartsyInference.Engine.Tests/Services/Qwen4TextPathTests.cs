@@ -87,6 +87,22 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
+    public void Split_UnevenLayers_AFeasibleBoundaryIsNotRefusedForAProunderOne()
+    {
+        // Layers of 279/21/80 MiB on budgets of 300/110 MiB with a 10 MiB head: boundary 1 (279 MiB) sits closer to the
+        // proportional target but strands the 21 MiB layer on the small card (101 MiB of layers + head > 110 MiB budget).
+        // Boundary 2 fits — the search must take it.
+        IReadOnlyList<LlmStagePlan> plan = TextService.PlanQwen4Split(["cuda:0", "cuda:1"], [300 * Mib, 110 * Mib],
+            [279 * Mib, 21 * Mib, 80 * Mib], headBytes: 10 * Mib);
+
+        Assert.Equal(2, plan.Count);
+        Assert.Equal(0, plan[0].StartLayer);
+        Assert.Equal(2, plan[0].EndLayer);
+        Assert.Equal(2, plan[1].StartLayer);
+        Assert.Equal(3, plan[1].EndLayer);
+    }
+
+    [Fact]
     public void Placement_AnExplicitOffload_IsRefusedByName_AndOtherPlacementsPass()
     {
         // Tensor parallelism needs no refusal: qwen4exp is single-device-only, so the engine's TP degree never applies.

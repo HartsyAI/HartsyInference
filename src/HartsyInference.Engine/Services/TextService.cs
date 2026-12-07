@@ -624,8 +624,9 @@ public sealed partial class TextService : ITextService, IDisposable
     private const string Qwen4GgufArchitecture = "qwen4exp";
 
     /// <summary>Refuses, by name, a qwen4exp request the trunk cannot run: an explicit expert-offload placement. Tensor parallelism needs no
-    /// refusal — qwen4exp is single-device-only, so the engine's TP degree never applies to it — and a non-CUDA shard is already refused by
-    /// <see cref="ValidateShardDevices"/> before this runs.</summary>
+    /// refusal — qwen4exp is single-device-only, so the engine's TP degree never applies to it; on a TP engine its rank list still reaches
+    /// the layer split as ordinary shard devices, which is a pipeline split across the ranks, not tensor parallelism. A non-CUDA shard is
+    /// already refused by <see cref="ValidateShardDevices"/> before this runs.</summary>
     internal static void RequireQwen4Placement(string? requestedPlacement)
     {
         if (TextPlacementModes.Parse(requestedPlacement) == TextPlacementMode.Offload)
@@ -665,6 +666,8 @@ public sealed partial class TextService : ITextService, IDisposable
             capacity[i] = Math.Max(0, budgetBytes[i] - (i == devices.Count - 1 ? headBytes : 0));
             totalCapacity += capacity[i];
         }
+        long[] suffixCapacity = new long[devices.Count + 1];
+        for (int i = devices.Count - 1; i >= 0; i--) suffixCapacity[i] = suffixCapacity[i + 1] + capacity[i];
         List<LlmStagePlan> plan = new(devices.Count);
         int start = 0;
         double cumCapacity = 0;
@@ -686,9 +689,11 @@ public sealed partial class TextService : ITextService, IDisposable
                 double bestDistance = double.MaxValue;
                 for (int e = minEnd; e <= maxEnd; e++)
                 {
-                    // A boundary that would put more layer bytes on this stage than its budget holds is not a candidate;
-                    // when none qualifies the stage keeps one layer and the fit check refuses it by name.
-                    if (prefix[e] - prefix[start] > capacity[s]) continue;
+                    // A boundary that would put more layer bytes on this stage than its budget holds — or leave the
+                    // stages after it more than their summed capacity — is not a candidate; when none qualifies the
+                    // stage keeps one layer and the fit check refuses it by name.
+                    if (prefix[e] - prefix[start] > capacity[s]
+                        || totalLayerBytes - prefix[e] > suffixCapacity[s + 1]) continue;
                     double distance = Math.Abs(prefix[e] - target);
                     if (distance < bestDistance)
                     {
