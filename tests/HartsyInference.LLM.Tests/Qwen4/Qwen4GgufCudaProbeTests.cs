@@ -140,9 +140,50 @@ public sealed class Qwen4GgufCudaProbeTests
         }
     }
 
-    /// <summary>The number of distinct CUDA devices a placement names (one per stage); one for an unset placement.</summary>
-    private static int DevicesNeeded(string? placement) =>
-        string.IsNullOrWhiteSpace(placement) ? 1 : placement.Split(',', StringSplitOptions.RemoveEmptyEntries).Length;
+    /// <summary>One past the highest CUDA ordinal a placement names — the device count the skip check needs; one for an unset
+    /// placement. A malformed placement counts as one so the run fails with the parser's message instead of the discovery.</summary>
+    private static int DevicesNeeded(string? placement)
+    {
+        try
+        {
+            return ParsePlacement(placement) is { } stages ? stages.Max(s => s.Ordinal) + 1 : 1;
+        }
+        catch (InvalidOperationException)
+        {
+            return 1;
+        }
+    }
+
+    /// <summary>The stages of a <c>QWEN4_PLACEMENT</c> value, or null when unset. Each stage is <c>cuda:N=start-end</c> with
+    /// non-negative N and layer ranges contiguous from 0.</summary>
+    private static (int Ordinal, int Start, int End)[]? ParsePlacement(string? placementRaw)
+    {
+        if (string.IsNullOrWhiteSpace(placementRaw)) return null;
+        List<(int Ordinal, int Start, int End)> stages = [];
+        int expected = 0;
+        foreach (string part in placementRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] pair = part.Split('=');
+            string[] range = pair.Length == 2 ? pair[1].Split('-') : [];
+            int ordinal = -1, start = -1, end = -1;
+            bool valid = pair.Length == 2
+                && pair[0].StartsWith("cuda:", StringComparison.Ordinal)
+                && int.TryParse(pair[0].AsSpan(5), NumberStyles.Integer, CultureInfo.InvariantCulture, out ordinal)
+                && ordinal >= 0
+                && range.Length == 2
+                && int.TryParse(range[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out start)
+                && int.TryParse(range[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out end)
+                && start == expected
+                && end > start;
+            if (!valid)
+            {
+                throw new InvalidOperationException($"{PlacementVariable} stage '{part}' must be cuda:N=start-end, with ranges contiguous from layer {expected}.");
+            }
+            stages.Add((ordinal, start, end));
+            expected = end;
+        }
+        return [.. stages];
+    }
 
     /// <summary>Total device memory across the run's devices, sampled at the same points: the sum of each device's used MiB per sample.</summary>
     private static VramReport VramReportOf(List<double>[] samples)
@@ -163,35 +204,37 @@ public sealed class Qwen4GgufCudaProbeTests
     {
         private readonly string _ptx;
         private readonly List<IBackend> _opened = [];
-        private readonly List<(string Device, IBackend Backend, string Layers)> _devices = [];
+        private readonly List<(string Device, string Name, IBackend Backend, string Layers)> _devices = [];
 
         public ProbeDevices(string ptx, string? placementRaw)
         {
             _ptx = ptx;
             if (string.IsNullOrWhiteSpace(placementRaw))
             {
-                Last = Open("cuda:0", "all layers");
+                Last = Open(0, "all layers");
                 Description = "cuda:0 (single device, all layers)";
                 return;
             }
+            (int Ordinal, int Start, int End)[] parsed = ParsePlacement(placementRaw)!;
+            if (parsed.Select(s => s.Ordinal).Distinct().Count() != parsed.Length)
+            {
+                throw new InvalidOperationException($"{PlacementVariable} names a device twice; each stage needs its own device.");
+            }
             List<LlmStage> stages = [];
             List<string> parts = [];
-            int expected = 0;
-            foreach (string part in placementRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            try
             {
-                string[] pair = part.Split('=');
-                string[] range = pair.Length == 2 ? pair[1].Split('-') : [];
-                if (pair.Length != 2 || !pair[0].StartsWith("cuda:", StringComparison.Ordinal) || range.Length != 2
-                    || !int.TryParse(range[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int start)
-                    || !int.TryParse(range[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int end)
-                    || start != expected || end <= start)
+                foreach ((int ordinal, int start, int end) in parsed)
                 {
-                    throw new InvalidOperationException($"{PlacementVariable} stage '{part}' must be cuda:N=start-end, with ranges contiguous from layer {expected}.");
+                    IBackend backend = Open(ordinal, $"layers [{start},{end})");
+                    stages.Add(new LlmStage(backend, start, end));
+                    parts.Add($"cuda:{ordinal}[{start},{end})");
                 }
-                IBackend backend = Open(pair[0], $"layers [{start},{end})");
-                stages.Add(new LlmStage(backend, start, end));
-                parts.Add($"{pair[0]}[{start},{end})");
-                expected = end;
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
             Placement = new LlmPlacement(stages);
             Last = Placement.LastBackend;
@@ -220,15 +263,18 @@ public sealed class Qwen4GgufCudaProbeTests
         }
 
         public IReadOnlyList<DeviceVramReport> Reports(List<double>[] samples) =>
-            [.. _devices.Select((d, i) => new DeviceVramReport(d.Device, d.Layers, samples[i][0], samples[i].Max(), samples[i].Count))];
+            [.. _devices.Select((d, i) => new DeviceVramReport(d.Device, d.Name, d.Layers, samples[i][0], samples[i].Max(), samples[i].Count))];
 
-        private IBackend Open(string device, string layers)
+        private IBackend Open(int ordinal, string layers)
         {
+            string device = $"cuda:{ordinal}";
             if (_devices.Any(d => d.Device == device))
+            {
                 throw new InvalidOperationException($"{PlacementVariable} names {device} twice; each stage needs its own device.");
-            IBackend backend = new CudaBackend(int.Parse(device.AsSpan(5), NumberStyles.Integer, CultureInfo.InvariantCulture), _ptx);
+            }
+            IBackend backend = new CudaBackend(ordinal, _ptx);
             _opened.Add(backend);
-            _devices.Add((device, backend, layers));
+            _devices.Add((device, backend.Capabilities.DeviceName, backend, layers));
             return backend;
         }
 
@@ -289,8 +335,8 @@ internal sealed record Qwen4ProbeStep(int Step, int SeqLen, double Ms, int Token
 /// <summary>Device memory in MiB from <c>GetVramInfo</c>. <c>BaselineMiB</c> is the first sample (after the context opens); <c>PeakMiB</c> the highest.</summary>
 internal sealed record VramReport(string Source, double BaselineMiB, double PeakMiB, int Samples);
 
-/// <summary>One device's memory in MiB, with the layers it holds (<c>all layers</c> on a single device).</summary>
-internal sealed record DeviceVramReport(string Device, string Layers, double BaselineMiB, double PeakMiB, int Samples);
+/// <summary>One device's memory in MiB, with the driver-reported card name and the layers it holds (<c>all layers</c> on a single device).</summary>
+internal sealed record DeviceVramReport(string Device, string Name, string Layers, double BaselineMiB, double PeakMiB, int Samples);
 
 /// <summary>The JSON record of one probe run. Nothing in it is an absolute path: the checkpoint is named by its file name.</summary>
 internal sealed record Qwen4ProbeRecord(
