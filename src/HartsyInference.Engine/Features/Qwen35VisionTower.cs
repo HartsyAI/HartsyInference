@@ -1,5 +1,7 @@
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -105,6 +107,22 @@ public sealed class Qwen35VisionTower : IDisposable
         Qwen3VlVisionEncoder encoder = new(config);
         encoder.LoadWeights(bare);
         return new Qwen35VisionTower(encoder, config, owner);
+    }
+
+    /// <summary>The merged tokens and merged grid of one image given as F32 RGB <c>[3, H, W]</c> in <c>[0, 1]</c>: the processor resizes
+    /// and normalizes, then the tower runs. The grid is read from the processed size. The caller preloads and frees the weights.</summary>
+    public (Tensor Tokens, MRopeImageGrid Grid) EncodeImage(IBackend backend, Tensor rgb)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        (Tensor pixels, int gridT, int gridH, int gridW) = Processor.Preprocess(rgb);
+        Qwen3VlVisionEncoder.VisionOutput output;
+        using (pixels)
+        {
+            output = Encoder.Forward(backend, pixels, gridT, gridH, gridW);
+        }
+        foreach (Tensor tap in output.DeepstackFeatures) tap?.Dispose();
+        int merge = Config.SpatialMergeSize;
+        return (output.MergedTokens, new MRopeImageGrid(gridT, gridH / merge, gridW / merge));
     }
 
     /// <inheritdoc/>

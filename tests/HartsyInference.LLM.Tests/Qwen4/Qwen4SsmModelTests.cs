@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Gguf;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
@@ -28,6 +29,25 @@ public sealed class Qwen4SsmModelTests
     }
 
     [Fact]
+    public void ForwardLastLogits_EqualsTheLastRowOfTheFullProjection()
+    {
+        string dir = Path.Combine(Root, "tiny");
+        string gguf = Path.Combine(Root, "tiny_gguf", "tiny_qwen4exp_f32.gguf");
+        int[] ids = Qwen4EngineParityTests.ReadIds(dir);
+        int vocab = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "model", "config.json"))).VocabSize;
+        using IBackend backend = new CpuBackend();
+        using Qwen4SsmModel ssm = Load(backend, dir);
+        using Qwen4Model trunk = LoadTrunk(backend, gguf, vocab);
+
+        float[] logits = ssm.ForwardLastLogits(backend, ids);
+        float[] hidden = trunk.Hidden(ids);
+        float[] projected = trunk.Project(hidden, ids.Length);
+        float[] lastRow = projected.AsSpan((ids.Length - 1) * vocab, vocab).ToArray();
+
+        Assert.Equal(lastRow, logits);
+    }
+
+    [Fact]
     public void ResetState_StartsANewSequence()
     {
         string dir = Path.Combine(Root, "tiny");
@@ -47,6 +67,13 @@ public sealed class Qwen4SsmModelTests
     {
         int vocab = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(fixtureDir, "model", "config.json"))).VocabSize;
         return Qwen4SsmModel.Load(Path.Combine(Root, "tiny_gguf", "tiny_qwen4exp_f32.gguf"), backend, vocab);
+    }
+
+    private static Qwen4Model LoadTrunk(IBackend backend, string gguf, int vocab)
+    {
+        using GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(gguf);
+        Qwen4Config cfg = Qwen4GgufConfig.Read(probe.Metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
+        return Qwen4Model.FromWeights(backend, Qwen4GgufWeights.Load(gguf, cfg));
     }
 
     private static float[] LastRow(int vocab, float[] logits, int rows) => logits.AsSpan((rows - 1) * vocab, vocab).ToArray();
