@@ -29,7 +29,7 @@ public sealed class Qwen4SsmModelTests
     }
 
     [Fact]
-    public void ForwardLastLogits_EqualsTheLastRowOfProjectHidden()
+    public void ForwardLastLogits_EqualsTheLastRowOfTheFullProjection()
     {
         string dir = Path.Combine(Root, "tiny");
         string gguf = Path.Combine(Root, "tiny_gguf", "tiny_qwen4exp_f32.gguf");
@@ -41,10 +41,10 @@ public sealed class Qwen4SsmModelTests
 
         float[] logits = ssm.ForwardLastLogits(backend, ids);
         float[] hidden = trunk.Hidden(ids);
-        int rows = ids.Length, width = trunk.Config.HiddenSize;
-        float[] projected = trunk.Project(hidden.AsSpan((rows - 1) * width, width).ToArray(), 1);
+        float[] projected = trunk.Project(hidden, ids.Length);
+        float[] lastRow = projected.AsSpan((ids.Length - 1) * vocab, vocab).ToArray();
 
-        Assert.Equal(projected, logits);
+        Assert.Equal(lastRow, logits);
     }
 
     [Fact]

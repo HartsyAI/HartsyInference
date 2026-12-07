@@ -297,13 +297,20 @@ public sealed partial class Qwen4Model : IDisposable
         if (_disposed) return;
         _disposed = true;
         // A resident weight's device copy is released by name, on the backend that holds it, not by disposing the tensor.
-        foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
-        _deviceWeights.Clear();
-        foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
-        foreach (Tensor t in _tensors.Values) t.Dispose();
-        _tensors.Clear();
-        foreach (IDisposable d in _owned) d.Dispose();
-        _owned.Clear();
+        // The host tensors and owned files are released even when a backend is already gone.
+        try
+        {
+            foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
+            _deviceWeights.Clear();
+            foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
+        }
+        finally
+        {
+            foreach (Tensor t in _tensors.Values) t.Dispose();
+            _tensors.Clear();
+            foreach (IDisposable d in _owned) d.Dispose();
+            _owned.Clear();
+        }
     }
 
     /// <summary>Parameters the backend reads as tensors. The Qwen4 norms apply <c>1 + w</c>, folded here once so
