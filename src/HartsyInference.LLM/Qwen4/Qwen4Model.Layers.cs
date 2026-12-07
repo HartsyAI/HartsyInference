@@ -9,7 +9,7 @@ public sealed partial class Qwen4Model
 {
     /// <summary>Dense causal attention with the query gate and partial rotary (text positions), where the sparse indexer's selection
     /// is an additive mask of <c>-∞</c> on every key a query does not see (docs/ATTENTION_CONTRACT.md §4).</summary>
-    private float[] AttentionLayer(float[] h, int T, int layer)
+    private float[] AttentionLayer(float[] h, int T, int layer, int[]? positions = null)
     {
         IBackend be = _layerBackends[layer];
         string sa = Prefix + $"layers.{layer}.self_attn.";
@@ -33,16 +33,17 @@ public sealed partial class Qwen4Model
         int half = R / 2;
         float[] invFreq = new float[half];
         for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
+        byte[] axes = Qwen4Rope.Axes(_cfg.MropeSection, half);
         for (int t = 0; t < T; t++)
             for (int j = 0; j < half; j++)
             {
-                float ang = t * invFreq[j];
+                float ang = Qwen4Rope.Phase(positions, T, axes, t, j) * invFreq[j];
                 float cs = MathF.Cos(ang), sn = MathF.Sin(ang);
                 for (int hh = 0; hh < Hq; hh++) RotatePair(q, (t * Hq + hh) * hd, j, half, cs, sn);
                 for (int hh = 0; hh < Hkv; hh++) RotatePair(k, (t * Hkv + hh) * hd, j, half, cs, sn);
             }
 
-        bool[,] visible = Qwen4Indexer.Visibility(_cfg, _w, h, T, Prefix + $"layers.{layer}.self_attn.indexer.");
+        bool[,] visible = Qwen4Indexer.Visibility(_cfg, _w, h, T, Prefix + $"layers.{layer}.self_attn.indexer.", positions);
         float[] bias = new float[T * T];
         for (int t = 0; t < T; t++)
             for (int j = 0; j < T; j++)

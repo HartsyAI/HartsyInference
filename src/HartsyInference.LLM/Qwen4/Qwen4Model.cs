@@ -3,6 +3,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
 using HartsyInference.ModelAssets.Gguf.Codecs;
+using HartsyInference.ModelAssets.Tokenizers;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -332,13 +333,13 @@ public sealed partial class Qwen4Model : IDisposable
         return yT.AsReadOnlySpan<float>().ToArray();
     }
 
-    private float[] Hidden(int[] ids, List<float[]>? streams)
+    private float[] Hidden(int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null, int[]? positions = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         int T = ids.Length;
-        float[] x = Embed(ids, T);
+        float[] x = Embed(ids, T, imageTokenId, imageRows);
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             IBackend be = _layerBackends[i];
@@ -352,7 +353,7 @@ public sealed partial class Qwen4Model : IDisposable
             // Attention (or Gated DeltaNet) behind the attention gated residual.
             float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
             ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
-            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i) : AttentionLayer(attnIn, T, i);
+            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i) : AttentionLayer(attnIn, T, i, positions);
             x = Mix(be, x, attnInject, sub, T);
 
             // MoE behind the MLP gated residual.
@@ -370,19 +371,30 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
-    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened.</summary>
-    private float[] Embed(int[] ids, int T)
+    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened. Image rows, when given, are written
+    /// over the placeholders by <see cref="VisionTokenSplice.Apply"/> (the reference's masked scatter) before the replication.</summary>
+    private float[] Embed(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
     {
         Tensor table = _m[Prefix + "embed_tokens.weight"];
-        float[] x = new float[T * _D];
+        float[] rows = new float[T * _d];
         float[] row = new float[_d];
         for (int t = 0; t < T; t++)
         {
             int id = ids[t];
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
             EmbedRow(table, id, row);
-            for (int g = 0; g < _n; g++) Array.Copy(row, 0, x, t * _D + g * _d, _d);
+            Array.Copy(row, 0, rows, t * _d, _d);
         }
+        if (imageRows is not null)
+        {
+            using Tensor embeds = HostMath.Tensor(rows, T, _d);
+            using Tensor features = HostMath.Tensor(imageRows, imageRows.Length / _d, _d);
+            VisionTokenSplice.Apply(embeds, ids, imageTokenId, [features]);
+            rows = embeds.AsReadOnlySpan<float>().ToArray();
+        }
+        float[] x = new float[T * _D];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
         return x;
     }
 
