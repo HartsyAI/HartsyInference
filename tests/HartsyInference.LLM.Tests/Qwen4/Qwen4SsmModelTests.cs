@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using Xunit;
 
@@ -45,6 +46,37 @@ public sealed class Qwen4SsmModelTests
         float[] lastRow = projected.AsSpan((ids.Length - 1) * vocab, vocab).ToArray();
 
         Assert.Equal(lastRow, logits);
+    }
+
+    [Fact]
+    public void Load_ACrossCpuStages_MatchesTheSingleBackendLoad()
+    {
+        string dir = Path.Combine(Root, "tiny");
+        string gguf = Path.Combine(Root, "tiny_gguf", "tiny_qwen4exp_f32.gguf");
+        int[] ids = Qwen4EngineParityTests.ReadIds(dir);
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "model", "config.json")));
+        int split = cfg.NumLayers / 2;
+        using IBackend first = new CpuBackend();
+        using IBackend second = new CpuBackend();
+        using Qwen4SsmModel single = Qwen4SsmModel.Load(gguf, first, cfg.VocabSize);
+        using Qwen4SsmModel sharded = Qwen4SsmModel.Load(gguf,
+            new LlmPlacement([new LlmStage(first, 0, split), new LlmStage(second, split, cfg.NumLayers)]),
+            new Qwen4LoadOptions { ResidentWeights = true }, cfg.VocabSize);
+
+        Qwen4EngineParityTests.AssertClose("split GGUF logits", single.ForwardLastLogits(first, ids), sharded.ForwardLastLogits(second, ids));
+    }
+
+    [Fact]
+    public void Load_ACrossCpuStages_RefusesASplitWithoutResidentWeights()
+    {
+        string gguf = Path.Combine(Root, "tiny_gguf", "tiny_qwen4exp_f32.gguf");
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(Root, "tiny", "model", "config.json")));
+        int split = cfg.NumLayers / 2;
+        using IBackend first = new CpuBackend();
+        using IBackend second = new CpuBackend();
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => Qwen4SsmModel.Load(gguf,
+            new LlmPlacement([new LlmStage(first, 0, split), new LlmStage(second, split, cfg.NumLayers)]), new Qwen4LoadOptions(), cfg.VocabSize));
+        Assert.Contains("needs ResidentWeights", ex.Message);
     }
 
     [Fact]

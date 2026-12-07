@@ -5,6 +5,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Tests.Parity;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Dsa;
 using Xunit;
 
@@ -18,6 +19,9 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// <item><c>QWEN4_GGUF_PATH</c>: shard 1 of the split GGUF (<c>*-00001-of-00003.gguf</c>); the other shards are found beside it.</item>
 /// <item><c>QWEN4_IDS</c> or <c>QWEN4_IDS_FILE</c>: the prompt as raw token ids, comma or space separated.</item>
 /// <item><c>QWEN4_TOKENS</c>: tokens to generate, default 32. With 1, only the prefill is timed and no per-token or tokens/s figure is reported.</item>
+/// <item><c>QWEN4_PLACEMENT</c>: optional layer split, e.g. <c>cuda:0=0-26,cuda:1=26-40</c>: contiguous ranges from layer 0, each a CUDA
+/// ordinal, the last stage also running lm_head. Unset: every layer on CUDA ordinal 0. A placement of two or more stages loads with
+/// resident weights and needs one device per stage; a one-stage placement loads like the unset path.</item>
 /// <item><c>QWEN4_PROBE_OUT</c>: JSON record path. A relative path is resolved against the repository root; missing folders are created. Optional.</item>
 /// </list>
 /// The test is skipped, with the reason, unless the shard path exists, the prompt is set and a CUDA device opens.</remarks>
@@ -29,6 +33,7 @@ public sealed class Qwen4GgufCudaProbeTests
     private const string IdsFileVariable = "QWEN4_IDS_FILE";
     private const string TokensVariable = "QWEN4_TOKENS";
     private const string OutVariable = "QWEN4_PROBE_OUT";
+    private const string PlacementVariable = "QWEN4_PLACEMENT";
     private const string RepoMarker = "HartsyInference.sln";
     private const int DefaultTokens = 32;
     private const int TopCount = 5;
@@ -44,8 +49,12 @@ public sealed class Qwen4GgufCudaProbeTests
                 Skip = $"SKIPPED: {GgufVariable} is unset or not an existing file; real-weight check did not run.";
             else if (RawPromptIds() is null)
                 Skip = $"SKIPPED: set {IdsVariable} or {IdsFileVariable} (raw token ids) to run the Qwen4 probe; real-weight check did not run.";
-            else if (!DeviceProbe.CudaReady)
-                Skip = $"SKIPPED: no usable CUDA device or block-op PTX ({DeviceProbe.CudaFailure}); Qwen4 probe did not run.";
+            else
+            {
+                // -1: a malformed placement is not skipped — the run fails with the parser's message.
+                int needed = DevicesNeeded(Environment.GetEnvironmentVariable(PlacementVariable));
+                if (needed >= 0 && DeviceProbe.CudaSkipReason(needed) is string reason) Skip = reason;
+            }
         }
     }
 
@@ -59,14 +68,17 @@ public sealed class Qwen4GgufCudaProbeTests
         int newTokens = ReadTokenCount();
         string? outPath = ResolveOutputPath();
 
-        using IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
-        List<double> vramSamples = [];
-        SampleVram(backend, vramSamples);
+        using ProbeDevices devices = new(Environment.GetEnvironmentVariable(PlacementVariable));
+        IBackend lastBackend = devices.Last;
+        List<double>[] vramSamples = devices.NewSamples();
+        devices.Sample(vramSamples);
 
         Stopwatch load = Stopwatch.StartNew();
-        using Qwen4SsmModel model = Qwen4SsmModel.Load(ggufPath, backend);
+        using Qwen4SsmModel model = devices.Placement is null
+            ? Qwen4SsmModel.Load(ggufPath, lastBackend)
+            : Qwen4SsmModel.Load(ggufPath, devices.Placement, new Qwen4LoadOptions { ResidentWeights = devices.Placement.Stages.Count > 1 });
         double loadMs = load.Elapsed.TotalMilliseconds;
-        SampleVram(backend, vramSamples);
+        devices.Sample(vramSamples);
 
         int vocab = model.VocabSize;
         if (prompt.Any(id => id < 0 || id >= vocab))
@@ -79,9 +91,9 @@ public sealed class Qwen4GgufCudaProbeTests
         {
             // ForwardLastLogits appends the new ids to the held sequence and reruns the trunk over all of it: the full recompute per step.
             long started = Stopwatch.GetTimestamp();
-            float[] last = model.ForwardLastLogits(backend, input);
+            float[] last = model.ForwardLastLogits(lastBackend, input);
             double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            SampleVram(backend, vramSamples);
+            devices.Sample(vramSamples);
 
             for (int i = 0; i < last.Length; i++)
             {
@@ -108,7 +120,8 @@ public sealed class Qwen4GgufCudaProbeTests
         Qwen4ProbeRecord record = new(
             Checkpoint: Path.GetFileName(ggufPath),
             Architecture: "qwen4exp",
-            Backend: "CUDA ordinal 0 (CudaBackend)",
+            Backend: "CudaBackend",
+            Placement: devices.Description,
             PromptTokens: prompt.Length,
             NewTokens: newTokens,
             LoadMs: loadMs,
@@ -120,6 +133,7 @@ public sealed class Qwen4GgufCudaProbeTests
             DecodedIds: [.. decoded],
             Steps: steps,
             Vram: VramReportOf(vramSamples),
+            Devices: devices.Reports(vramSamples),
             TimestampUtc: DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
 
         if (outPath is not null)
@@ -130,16 +144,155 @@ public sealed class Qwen4GgufCudaProbeTests
         }
     }
 
-    /// <summary>Records the device's used memory in MiB as the backend reports it (total minus free). Called after each checkpoint of the run.</summary>
-    private static void SampleVram(IBackend backend, List<double> samples)
+    /// <summary>One past the highest CUDA ordinal a placement names — the device count the skip check needs; one for an unset
+    /// placement, -1 for a malformed one (the run then reports the parser's message instead of being skipped).</summary>
+    private static int DevicesNeeded(string? placement)
     {
-        (long free, long total) = backend.GetVramInfo();
-        samples.Add((total - free) / (double)BytesPerMiB);
+        try
+        {
+            return ParsePlacement(placement) is { } stages ? stages.Max(s => s.Ordinal) + 1 : 1;
+        }
+        catch (InvalidOperationException)
+        {
+            return -1;
+        }
     }
 
-    private static VramReport VramReportOf(List<double> samples) =>
-        new("CudaBackend.GetVramInfo (total minus free, sampled after context open, load and each step)",
-            BaselineMiB: samples[0], PeakMiB: samples.Max(), Samples: samples.Count);
+    /// <summary>The stages of a <c>QWEN4_PLACEMENT</c> value, or null when unset. Each stage is <c>cuda:N=start-end</c> with
+    /// non-negative N and layer ranges contiguous from 0.</summary>
+    internal static (int Ordinal, int Start, int End)[]? ParsePlacement(string? placementRaw)
+    {
+        if (string.IsNullOrWhiteSpace(placementRaw)) return null;
+        List<(int Ordinal, int Start, int End)> stages = [];
+        int expected = 0;
+        foreach (string part in placementRaw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] pair = part.Split('=');
+            string[] range = pair.Length == 2 ? pair[1].Split('-') : [];
+            int ordinal = -1, start = -1, end = -1;
+            bool valid = pair.Length == 2
+                && pair[0].StartsWith("cuda:", StringComparison.Ordinal)
+                && int.TryParse(pair[0].AsSpan(5), NumberStyles.None, CultureInfo.InvariantCulture, out ordinal)
+                && ordinal >= 0
+                && range.Length == 2
+                && int.TryParse(range[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out start)
+                && int.TryParse(range[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out end)
+                && start == expected
+                && end > start;
+            if (!valid)
+            {
+                throw new InvalidOperationException($"{PlacementVariable} stage '{part}' must be cuda:N=start-end, with ranges contiguous from layer {expected}.");
+            }
+            stages.Add((ordinal, start, end));
+            expected = end;
+        }
+        if (stages.Count == 0)
+        {
+            throw new InvalidOperationException($"{PlacementVariable} names no stages.");
+        }
+        return [.. stages];
+    }
+
+    /// <summary>Total device memory across the run's devices, sampled at the same points: the sum of each device's used MiB per sample.</summary>
+    private static VramReport VramReportOf(List<double>[] samples)
+    {
+        int count = samples[0].Count;
+        double[] total = new double[count];
+        for (int s = 0; s < samples.Length; s++)
+        {
+            for (int i = 0; i < count; i++) total[i] += samples[s][i];
+        }
+        return new VramReport("CudaBackend.GetVramInfo (total minus free, summed over devices, sampled after context open, load and each step)",
+            BaselineMiB: total[0], PeakMiB: total.Max(), Samples: count);
+    }
+
+    /// <summary>The CUDA backends one run uses, with their layer ranges. Unset placement: one card (ordinal 0) holds every layer. Set: each
+    /// <c>cuda:N=start-end</c> stage gets its own device and backend.</summary>
+    private sealed class ProbeDevices : IDisposable
+    {
+        private readonly string _ptx;
+        private readonly List<IBackend> _opened = [];
+        private readonly List<(string Device, string Name, IBackend Backend, string Layers)> _devices = [];
+
+        public ProbeDevices(string? placementRaw)
+        {
+            (int Ordinal, int Start, int End)[]? parsed = ParsePlacement(placementRaw);
+            _ptx = CudaPtxDirectory.Resolve();
+            if (parsed is null)
+            {
+                Last = Open(0, "all layers");
+                Description = "cuda:0 (single device, all layers)";
+                return;
+            }
+            if (parsed.Select(s => s.Ordinal).Distinct().Count() != parsed.Length)
+            {
+                throw new InvalidOperationException($"{PlacementVariable} names a device twice; each stage needs its own device.");
+            }
+            List<LlmStage> stages = [];
+            List<string> parts = [];
+            try
+            {
+                foreach ((int ordinal, int start, int end) in parsed)
+                {
+                    IBackend backend = Open(ordinal, $"layers [{start},{end})");
+                    stages.Add(new LlmStage(backend, start, end));
+                    parts.Add($"cuda:{ordinal}[{start},{end})");
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+            Placement = new LlmPlacement(stages);
+            Last = Placement.LastBackend;
+            Description = parsed.Length == 1
+                ? $"cuda:{parsed[0].Ordinal} (single device, all layers)"
+                : "CUDA split: " + string.Join(" + ", parts) + ", lm_head on the last stage";
+        }
+
+        /// <summary>The placement to load, or null for a single device.</summary>
+        public LlmPlacement? Placement { get; }
+
+        /// <summary>The backend the final norm and lm_head run on: the only backend of a single device, the last stage's of a split.</summary>
+        public IBackend Last { get; }
+
+        /// <summary>The run's device layout, recorded in the JSON.</summary>
+        public string Description { get; }
+
+        public List<double>[] NewSamples() => [.. _devices.Select(_ => new List<double>())];
+
+        /// <summary>Records each device's used memory in MiB as its backend reports it (total minus free).</summary>
+        public void Sample(List<double>[] samples)
+        {
+            for (int i = 0; i < _devices.Count; i++)
+            {
+                (long free, long total) = _devices[i].Backend.GetVramInfo();
+                samples[i].Add((total - free) / (double)BytesPerMiB);
+            }
+        }
+
+        public IReadOnlyList<DeviceVramReport> Reports(List<double>[] samples) =>
+            [.. _devices.Select((d, i) => new DeviceVramReport(d.Device, d.Name, d.Layers, samples[i][0], samples[i].Max(), samples[i].Count))];
+
+        private IBackend Open(int ordinal, string layers)
+        {
+            string device = $"cuda:{ordinal}";
+            if (_devices.Any(d => d.Device == device))
+            {
+                throw new InvalidOperationException($"{PlacementVariable} names {device} twice; each stage needs its own device.");
+            }
+            IBackend backend = new CudaBackend(ordinal, _ptx);
+            _opened.Add(backend);
+            _devices.Add((device, backend.Capabilities.DeviceName, backend, layers));
+            return backend;
+        }
+
+        public void Dispose()
+        {
+            foreach (IBackend backend in _opened) backend.Dispose();
+        }
+    }
 
     private static string? RawPromptIds()
     {
@@ -192,11 +345,15 @@ internal sealed record Qwen4ProbeStep(int Step, int SeqLen, double Ms, int Token
 /// <summary>Device memory in MiB from <c>GetVramInfo</c>. <c>BaselineMiB</c> is the first sample (after the context opens); <c>PeakMiB</c> the highest.</summary>
 internal sealed record VramReport(string Source, double BaselineMiB, double PeakMiB, int Samples);
 
+/// <summary>One device's memory in MiB, with the driver-reported card name and the layers it holds (<c>all layers</c> on a single device).</summary>
+internal sealed record DeviceVramReport(string Device, string Name, string Layers, double BaselineMiB, double PeakMiB, int Samples);
+
 /// <summary>The JSON record of one probe run. Nothing in it is an absolute path: the checkpoint is named by its file name.</summary>
 internal sealed record Qwen4ProbeRecord(
     string Checkpoint,
     string Architecture,
     string Backend,
+    string Placement,
     int PromptTokens,
     int NewTokens,
     double LoadMs,
@@ -208,4 +365,5 @@ internal sealed record Qwen4ProbeRecord(
     int[] DecodedIds,
     IReadOnlyList<Qwen4ProbeStep> Steps,
     VramReport Vram,
+    IReadOnlyList<DeviceVramReport> Devices,
     string TimestampUtc);
