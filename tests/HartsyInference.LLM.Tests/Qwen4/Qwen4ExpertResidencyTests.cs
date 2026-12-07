@@ -127,6 +127,29 @@ public sealed class Qwen4ExpertResidencyTests
         Assert.Equal(0, cache.Stats.ResidentBytes);
     }
 
+    [Fact]
+    public void DeviceBytes_ResidentBytesFollowsWhatTheBackendReports()
+    {
+        List<int> released = [];
+        Dictionary<Tensor, long> reported = [];
+        IReadOnlyList<Tensor> weights = Weights(1);
+        foreach (Tensor t in weights) reported[t] = 16;    // 48 real bytes per expert against the 192-byte estimate
+        Qwen4ExpertResidency cache = new(long.MaxValue, ws => released.Add(ExpertOf(ws)),
+            t => reported.TryGetValue(t, out long b) ? b : -1);
+
+        cache.BeginLayer();
+        cache.Use(0, 1, weights);
+        cache.EndLayer();
+        Assert.Equal(48, cache.Stats.ResidentBytes);
+
+        // A cast the next call's GEMMs build shows up in the end-of-call refresh, on a hit as on a miss.
+        foreach (Tensor t in weights) reported[t] = 32;
+        cache.BeginLayer();
+        cache.Use(0, 1, weights);
+        cache.EndLayer();
+        Assert.Equal(96, cache.Stats.ResidentBytes);
+    }
+
     /// <summary>The three projections of expert <paramref name="e"/>. Each tensor's first value carries the expert index, so a release can be traced.</summary>
     private static IReadOnlyList<Tensor> Weights(int e)
     {

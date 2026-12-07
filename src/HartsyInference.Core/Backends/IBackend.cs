@@ -55,6 +55,11 @@ public partial interface IBackend : IDisposable
     /// flag the GEMM actually reads.</remarks>
     bool NativeFp8Gemm => false;
 
+    /// <summary>Device bytes the backend holds for <paramref name="weight"/> — its buffer plus every cached dtype cast — or -1
+    /// when it cannot say (the weight is not cached, or the backend does not track per-weight residency). A residency cache
+    /// that sizes itself in device bytes uses it to replace packed-size estimates with what the device actually holds.</summary>
+    long WeightDeviceBytes(Tensor weight) => -1;
+
     /// <summary>When true, <see cref="Conv2D"/> pads the width axis with wrapped edge pixels instead of zeros, so
     /// the model sees a horizontally-continuous canvas — the standard "seamless tiling" trick for textures/
     /// patterns. Independent of <see cref="SeamlessTilingY"/> (SwarmUI core's "X-Only"/"Y-Only"/"true" modes).

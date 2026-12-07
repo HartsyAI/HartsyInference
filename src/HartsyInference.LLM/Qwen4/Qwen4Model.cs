@@ -82,8 +82,10 @@ public sealed partial class Qwen4Model : IDisposable
         // The residency cache runs only when weights are not resident, which RequirePlacement restricts to a single stage, so
         // every layer's experts live on stage zero's backend.
         _experts = expertBudgetBytes is { } budget
-            ? new Qwen4ExpertResidency(budget, weights => placement.Stages[0].Backend.FreeWeights(weights))
-            : new Qwen4ExpertResidency(ExpertDeviceBudget, weights => placement.Stages[0].Backend.FreeWeights(weights));
+            ? new Qwen4ExpertResidency(budget, weights => placement.Stages[0].Backend.FreeWeights(weights),
+                t => placement.Stages[0].Backend.WeightDeviceBytes(t))
+            : new Qwen4ExpertResidency(ExpertDeviceBudget, weights => placement.Stages[0].Backend.FreeWeights(weights),
+                t => placement.Stages[0].Backend.WeightDeviceBytes(t));
     }
 
     /// <summary>Routed-expert residency counters: lookups that found the expert resident, lookups that uploaded it, and evictions.</summary>
@@ -115,6 +117,10 @@ public sealed partial class Qwen4Model : IDisposable
         // WeightBytes is the backend's own count of resident weights with their casts; when it cannot report, assume nothing has
         // uploaded yet, which only shrinks the budget.
         long weightBytes = usage.WeightBytes >= 0 ? usage.WeightBytes : nonExpert;
+        // ResidentBytes is real device bytes (weight plus whatever casts exist), so weightBytes − resident is the real
+        // footprint of everything that is not a routed expert. nonExpert is packed-only on purpose: once every non-expert
+        // weight is up, that difference already covers the packed total and remainingDense is zero. Adding a cast estimate
+        // here would leave a permanent phantom term on a decode-only run, where no cast is ever built.
         long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes - resident));
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
         // FreeBytes already excludes the cache's own bytes, so they are added back: the budget is the room for experts, not
@@ -126,8 +132,10 @@ public sealed partial class Qwen4Model : IDisposable
         return Math.Max(0, available - reserve - remainingDense);
     }
 
-    /// <summary>Device-byte estimate of every matrix outside the routed experts (embeddings, lm_head, dense projections, the shared
-    /// expert, routers): what the device still has to find room for while the expert cache grows.</summary>
+    /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
+    /// shared expert, routers): the floor of what the device still has to find room for while the expert cache grows. Casts are
+    /// not counted — they are created inside the ops that need them, and a decode-only run never builds them, so counting them
+    /// would shrink the budget forever.</summary>
     private long NonExpertDeviceBytes()
     {
         if (_nonExpertDeviceBytes < 0)
@@ -135,7 +143,8 @@ public sealed partial class Qwen4Model : IDisposable
             long bytes = 0;
             foreach (KeyValuePair<string, Tensor> kv in _m)
             {
-                if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0) bytes += Qwen4ExpertResidency.DeviceBytes(kv.Value);
+                if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0)
+                    bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             }
             _nonExpertDeviceBytes = bytes;
         }

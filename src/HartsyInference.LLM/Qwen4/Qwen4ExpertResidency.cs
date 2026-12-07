@@ -14,8 +14,10 @@ internal sealed class Qwen4ExpertResidency
 {
     private readonly Func<long> _budgetBytes;
     private readonly Action<IReadOnlyList<Tensor>> _release;
+    private readonly Func<Tensor, long>? _deviceBytes;
     private readonly Dictionary<(int Layer, int Expert), LinkedListNode<Entry>> _index = new();
     private readonly LinkedList<Entry> _lru = new();   // most recently used first
+    private readonly List<Entry> _scopeEntries = new(); // entries used by the call in progress, for the end-of-call byte refresh
     private long _scope, _hits, _misses, _evictions, _residentBytes;
     private long _scopeBudget = -1;                    // the provider's reading for the call in progress
 
@@ -23,7 +25,8 @@ internal sealed class Qwen4ExpertResidency
     /// <param name="Hits">Lookups of an expert already resident.</param>
     /// <param name="Misses">Lookups that brought an expert in (its first op uploads it).</param>
     /// <param name="Evictions">Experts released to hold the budget.</param>
-    /// <param name="ResidentBytes">Bytes of the weights the cache holds.</param>
+    /// <param name="ResidentBytes">Bytes of the weights the cache holds: the backend's real device bytes when it reports them
+    /// (<see cref="IBackend.WeightDeviceBytes"/>), else the <see cref="DeviceBytes"/> estimate.</param>
     /// <param name="ResidentExperts">Experts the cache holds.</param>
     internal readonly record struct Counters(long Hits, long Misses, long Evictions, long ResidentBytes, int ResidentExperts);
 
@@ -39,7 +42,7 @@ internal sealed class Qwen4ExpertResidency
 
         internal (int Layer, int Expert) Key { get; }
         internal Tensor[] Weights { get; }
-        internal long Bytes { get; }
+        internal long Bytes { get; set; }
 
         /// <summary>The MoE call that last used this expert.</summary>
         internal long Scope { get; set; }
@@ -52,30 +55,36 @@ internal sealed class Qwen4ExpertResidency
     {
     }
 
-    /// <param name="backend">The backend whose <see cref="IBackend.FreeWeights"/> releases an expert.</param>
+    /// <param name="backend">The backend whose <see cref="IBackend.FreeWeights"/> releases an expert and whose
+    /// <see cref="IBackend.WeightDeviceBytes"/> reports what each expert really holds on the device.</param>
     /// <param name="budgetBytes">Resolves the device bytes the resident experts may hold; read at the start and end of every MoE call,
     /// so a budget that follows free VRAM sees the weights uploaded since the last call.</param>
     internal Qwen4ExpertResidency(IBackend backend, Func<long> budgetBytes)
-        : this(budgetBytes, weights => backend.FreeWeights(weights))
+        : this(budgetBytes, weights => backend.FreeWeights(weights), t => backend.WeightDeviceBytes(t))
     {
     }
 
     /// <param name="budgetBytes">Bytes the resident experts may hold between calls.</param>
     /// <param name="release">Releases the given weights from the device.</param>
-    internal Qwen4ExpertResidency(long budgetBytes, Action<IReadOnlyList<Tensor>> release)
-        : this(() => budgetBytes, release)
+    /// <param name="deviceBytes">Reports the device bytes one weight really holds, or a negative value when it cannot say;
+    /// null keeps the <see cref="DeviceBytes"/> estimate.</param>
+    internal Qwen4ExpertResidency(long budgetBytes, Action<IReadOnlyList<Tensor>> release, Func<Tensor, long>? deviceBytes = null)
+        : this(() => budgetBytes, release, deviceBytes)
     {
     }
 
     /// <param name="budgetBytes">Resolves the bytes the resident experts may hold between calls; read at the start and end of every
     /// MoE call, so a budget that follows free VRAM sees the weights uploaded since the last call.</param>
     /// <param name="release">Releases the given weights from the device.</param>
-    internal Qwen4ExpertResidency(Func<long> budgetBytes, Action<IReadOnlyList<Tensor>> release)
+    /// <param name="deviceBytes">Reports the device bytes one weight really holds (weight plus cached casts), or a negative value when
+    /// it cannot say; null keeps the <see cref="DeviceBytes"/> estimate. Consulted once per expert per call, after its GEMMs ran.</param>
+    internal Qwen4ExpertResidency(Func<long> budgetBytes, Action<IReadOnlyList<Tensor>> release, Func<Tensor, long>? deviceBytes = null)
     {
         ArgumentNullException.ThrowIfNull(budgetBytes);
         ArgumentNullException.ThrowIfNull(release);
         _budgetBytes = budgetBytes;
         _release = release;
+        _deviceBytes = deviceBytes;
     }
 
     /// <summary>The counters so far.</summary>
@@ -101,7 +110,12 @@ internal sealed class Qwen4ExpertResidency
         if (_index.TryGetValue(key, out LinkedListNode<Entry>? node))
         {
             _hits++;
-            node.Value.Scope = _scope;
+            Entry hit = node.Value;
+            if (hit.Scope != _scope)
+            {
+                hit.Scope = _scope;
+                _scopeEntries.Add(hit);
+            }
             _lru.Remove(node);
             _lru.AddFirst(node);
             return;
@@ -116,17 +130,49 @@ internal sealed class Qwen4ExpertResidency
         }
         Entry entry = new(key, owned, bytes, _scope);
         _index[key] = _lru.AddFirst(entry);
+        _scopeEntries.Add(entry);
         _residentBytes += bytes;
         if (_scopeBudget < 0) _scopeBudget = Math.Max(0, _budgetBytes());
         Trim(keepCurrentScope: true, _scopeBudget);
     }
 
-    /// <summary>Ends the MoE call: experts it used are no longer pinned, and the budget — read again, since the call uploaded weights —
-    /// is enforced.</summary>
+    /// <summary>Ends the MoE call: the experts it used have their device bytes re-read (a cast the call's GEMMs built is now
+    /// counted), the budget is read again since the call uploaded weights, and it is enforced.</summary>
     internal void EndLayer()
     {
+        RefreshScopeBytes();
         _scopeBudget = Math.Max(0, _budgetBytes());
         Trim(keepCurrentScope: false, _scopeBudget);
+    }
+
+    /// <summary>Re-reads the real device bytes of every expert the call in progress used and folds the difference into
+    /// <see cref="Counters.ResidentBytes"/>. Entries the backend cannot report on keep their estimate.</summary>
+    private void RefreshScopeBytes()
+    {
+        if (_deviceBytes is not null)
+        {
+            foreach (Entry entry in _scopeEntries)
+            {
+                long bytes = 0;
+                bool real = true;
+                foreach (Tensor weight in entry.Weights)
+                {
+                    long b = _deviceBytes(weight);
+                    if (b < 0)
+                    {
+                        real = false;
+                        break;
+                    }
+                    bytes += b;
+                }
+                if (real)
+                {
+                    _residentBytes += bytes - entry.Bytes;
+                    entry.Bytes = bytes;
+                }
+            }
+        }
+        _scopeEntries.Clear();
     }
 
     /// <summary>Releases every resident expert.</summary>
@@ -135,6 +181,7 @@ internal sealed class Qwen4ExpertResidency
         foreach (Entry entry in _lru) _release(entry.Weights);
         _lru.Clear();
         _index.Clear();
+        _scopeEntries.Clear();
         _residentBytes = 0;
     }
 
