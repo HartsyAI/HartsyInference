@@ -8,6 +8,7 @@ public sealed record Qwen4LoadOptions
     public bool ResidentWeights { get; init; }
 
     /// <summary>With <see cref="ResidentWeights"/>, upload every resident weight (routed experts included) during the load instead of on
-    /// first use. The device budget is checked either way.</summary>
+    /// first use. Without it the other weights still upload on first use, and each layer's routed experts are placed as grouped allocations
+    /// on that layer's first MoE. The device budget is checked either way.</summary>
     public bool PreloadExperts { get; init; }
 }

@@ -158,6 +158,58 @@ public sealed class Qwen4ShardedTrunkTests
         Assert.Same(device, model.LayerBackend(3));
     }
 
+    [Fact]
+    public void Dispose_FreesResidentDeviceWeights()
+    {
+        int layers = Layers(TinyModel);
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(TinyModel, null);
+        using IBackend target = new CpuBackend();
+        IBackend device = StageGuard.Create(target, loaded.Matrices, DeviceKind.Cuda(0),
+            new DeviceMemoryUsage(8L << 30, 16L << 30, -1, -1, -1, -1));
+        StageGuard guard = (StageGuard)(object)device;
+        Tensor lmHead = loaded.Matrices["lm_head.weight"];
+        Tensor layerWeight = loaded.Matrices.First(kv => kv.Key.Contains("layers.0.", StringComparison.Ordinal)).Value;
+        Qwen4Model model = Qwen4Model.FromWeights(new LlmPlacement([new LlmStage(device, 0, layers)]), loaded,
+            new Qwen4LoadOptions { ResidentWeights = true });
+        model.Dispose();
+        Assert.Contains(lmHead, guard.FreedWeights);
+        Assert.Contains(layerWeight, guard.FreedWeights);
+    }
+
+    [Fact]
+    public void LazyResident_GroupsEachLayersExpertsOnFirstUse()
+    {
+        int layers = Layers(TinyModel);
+        int experts = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(TinyModel, "config.json"))).NumExperts;
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(TinyModel, null);
+        using IBackend target = new CpuBackend();
+        IBackend device = StageGuard.Create(target, loaded.Matrices, DeviceKind.Cuda(0),
+            new DeviceMemoryUsage(8L << 30, 16L << 30, -1, -1, -1, -1));
+        StageGuard guard = (StageGuard)(object)device;
+        using Qwen4Model model = Qwen4Model.FromWeights(new LlmPlacement([new LlmStage(device, 0, layers)]), loaded,
+            new Qwen4LoadOptions { ResidentWeights = true });
+        model.Logits(Qwen4EngineParityTests.ReadIds(Tiny));
+        model.Logits(Qwen4EngineParityTests.ReadIds(Tiny));
+        Assert.Equal(layers * 3, guard.PreloadedGroups.Count);
+        Assert.All(guard.PreloadedGroups, group => Assert.Equal(experts, group.Count));
+    }
+
+    [Fact]
+    public void RequireF32ForCpu_ReportsPackedLmHeadUnderTheLastStageOnly()
+    {
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(TinyModel, null);
+        Qwen4PackedQ8Tests.PackMatrices(loaded, key => key == "lm_head.weight");
+        using IBackend cpu = new CpuBackend();
+        using IBackend target = new CpuBackend();
+        IBackend device = StageGuard.Create(target, StageWeights(loaded, 1, 3, last: false), DeviceKind.Cuda(0));
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() =>
+            Qwen4Model.FromWeights(new LlmPlacement([new LlmStage(cpu, 0, 1), new LlmStage(device, 1, 3), new LlmStage(cpu, 3, 4)]), loaded,
+                new Qwen4LoadOptions()));
+        Assert.Contains("'lm_head.weight'", ex.Message);
+        Assert.Contains("layers [3,4)", ex.Message);
+        foreach (IDisposable d in loaded.Owned) d.Dispose();
+    }
+
     private static int Layers(string model) => Qwen4Config.FromJson(File.ReadAllText(Path.Combine(model, "config.json"))).NumLayers;
 
     private static LlmPlacement Split(IBackend first, IBackend second, int split, int layers) =>
@@ -178,6 +230,9 @@ public sealed class Qwen4ShardedTrunkTests
         private DeviceKind? _device;
         private DeviceMemoryUsage? _memory;
 
+        public List<Tensor> FreedWeights { get; } = [];
+        public List<IReadOnlyList<Tensor>> PreloadedGroups { get; } = [];
+
         public static IBackend Create(IBackend target, IEnumerable<KeyValuePair<string, Tensor>> allowed, DeviceKind? device = null,
             DeviceMemoryUsage? memory = null)
         {
@@ -197,6 +252,12 @@ public sealed class Qwen4ShardedTrunkTests
             if (name == "GetDeviceMemoryUsage" && _memory is DeviceMemoryUsage memory) return memory;
             if (name == "Linear" && !_allowed.Contains((Tensor)args![2]!))
                 throw new InvalidOperationException("A layer's weight ran on a stage that does not hold it.");
+            if (args is { Length: > 0 } callArgs)
+            {
+                if (name == "FreeWeights" && callArgs[0] is IEnumerable<Tensor> freed) FreedWeights.AddRange(freed);
+                if (name == "PreloadWeightGroups" && callArgs[0] is IEnumerable<IReadOnlyList<Tensor>> groups)
+                    PreloadedGroups.AddRange(groups.Select(group => (IReadOnlyList<Tensor>)group.ToList()));
+            }
             try
             {
                 return targetMethod!.Invoke(_target, args);

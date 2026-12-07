@@ -192,6 +192,7 @@ public sealed partial class Qwen4Model
         }
 
         float[] outp = new float[T * d];
+        EnsureExpertGroupsResident(be, layer);
         for (int e = 0; e < E; e++)
         {
             int n = tokensOf[e].Count;

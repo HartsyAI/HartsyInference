@@ -27,6 +27,15 @@ public sealed partial class Qwen4Model : IDisposable
     /// <summary>True when routed experts are released after each use; false when they stay resident on their layer's device.</summary>
     private readonly bool _releaseExperts;
 
+    /// <summary>True when the load uploaded every resident weight up front; false when lazy resident mode places each layer's expert groups on first use.</summary>
+    private readonly bool _preloadExperts;
+
+    /// <summary>Layers whose routed-expert groups are already placed on their device in lazy resident mode.</summary>
+    private readonly HashSet<int> _expertGroupsPlaced = [];
+
+    /// <summary>Device copies of resident stage weights, with the backend that holds each, so <see cref="Dispose"/> frees them by name.</summary>
+    private readonly List<(IBackend Backend, List<Tensor> Weights)> _deviceWeights = [];
+
     private readonly Qwen4Config _cfg;
 
     /// <summary>The parsed checkpoint config.</summary>
@@ -53,6 +62,7 @@ public sealed partial class Qwen4Model : IDisposable
         _layerBackends = placement.BackendPerLayer();
         _outBackend = placement.LastBackend;
         _releaseExperts = !options.ResidentWeights;
+        _preloadExperts = options.PreloadExperts;
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _valueOrder = loaded.ValueHeadOrder;
@@ -128,9 +138,8 @@ public sealed partial class Qwen4Model : IDisposable
 
     /// <summary>The CPU engine multiplies F32 matrices only: a packed matrix that this stage's layers, or lm_head on the last stage, would
     /// multiply is refused by name.</summary>
-    private static void RequireF32ForCpu(LlmStage stage, IBackend lastBackend, Qwen4Weights loaded)
+    private static void RequireF32ForCpu(LlmStage stage, bool last, Qwen4Weights loaded)
     {
-        bool last = ReferenceEquals(stage.Backend, lastBackend);
         foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
         {
             if (!kv.Value.DType.IsQuantized) continue;
@@ -167,7 +176,8 @@ public sealed partial class Qwen4Model : IDisposable
 
     /// <summary>Builds the trunk across the stages of <paramref name="placement"/>, taking ownership of <paramref name="loaded"/>. Callers run
     /// <see cref="RequirePlacement"/> first; this checks what needs the weights: a packed matrix on a CPU stage, and each device stage's budget.
-    /// A refusal before the trunk exists leaves the weights with the caller to dispose.</summary>
+    /// A refusal before the trunk exists leaves the weights with the caller; a refusal while placing resident stages disposes them through
+    /// <see cref="Dispose"/>, which frees whatever reached a device first.</summary>
     /// <exception cref="NotSupportedException">A CPU stage would multiply a packed quantized weight, or a device stage does not fit its budget.</exception>
     internal static Qwen4Model FromWeights(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
@@ -176,7 +186,7 @@ public sealed partial class Qwen4Model : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         foreach (LlmStage stage in placement.Stages)
         {
-            if (stage.Backend.Device.IsCpu) RequireF32ForCpu(stage, placement.LastBackend, loaded);
+            if (stage.Backend.Device.IsCpu) RequireF32ForCpu(stage, ReferenceEquals(stage, placement.Stages[^1]), loaded);
         }
         Qwen4Model model = new(placement, loaded, options);
         try
@@ -193,7 +203,9 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>Keeps each device stage's weights resident. Every stage's bytes must fit its device budget; all stages are checked before any
-    /// upload, so a refusal names the stage and uploads nothing. With <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now.</summary>
+    /// upload, so a refusal names the stage and uploads nothing. The stage's matrices are recorded for <see cref="Dispose"/> before any upload,
+    /// so a partial preload is still freed. With <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now; otherwise each layer's
+    /// routed experts are grouped on first use.</summary>
     private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
     {
         List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];
@@ -213,6 +225,7 @@ public sealed partial class Qwen4Model : IDisposable
                     + $"({usage.FreeBytes >> 20} MB free less headroom). Spread the layers over more devices, or load without ResidentWeights.");
             }
             plans.Add((stage.Backend, matrices));
+            _deviceWeights.Add((stage.Backend, matrices.Select(kv => kv.Value).ToList()));
         }
         foreach ((IBackend backend, List<KeyValuePair<string, Tensor>> matrices) in plans)
         {
@@ -252,6 +265,21 @@ public sealed partial class Qwen4Model : IDisposable
         return [.. groups.Values.Cast<IReadOnlyList<Tensor>>()];
     }
 
+    /// <summary>Places one layer's routed experts as grouped allocations on first use in lazy resident mode, so the device allocates the
+    /// same grouped slabs the budget was checked against instead of one allocation per expert.</summary>
+    private void EnsureExpertGroupsResident(IBackend backend, int layer)
+    {
+        if (_releaseExperts || _preloadExperts || backend.Device.IsCpu || _expertGroupsPlaced.Contains(layer)) return;
+        List<KeyValuePair<string, Tensor>> experts = [];
+        string head = Prefix + $"layers.{layer}.mlp.experts.";
+        foreach (KeyValuePair<string, Tensor> kv in _m)
+        {
+            if (kv.Key.StartsWith(head, StringComparison.Ordinal)) experts.Add(kv);
+        }
+        if (experts.Count > 0) backend.PreloadWeightGroups(PreloadGroups(experts));
+        _expertGroupsPlaced.Add(layer);
+    }
+
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>
     public float[] Logits(int[] ids) => Run(ids, null);
 
@@ -268,6 +296,10 @@ public sealed partial class Qwen4Model : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        // A resident weight's device copy is released by name, on the backend that holds it, not by disposing the tensor.
+        foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
+        _deviceWeights.Clear();
+        foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
         foreach (Tensor t in _tensors.Values) t.Dispose();
         _tensors.Clear();
         foreach (IDisposable d in _owned) d.Dispose();
