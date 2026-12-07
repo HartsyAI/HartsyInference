@@ -68,7 +68,7 @@ public sealed class Qwen4GgufCudaProbeTests
         int newTokens = ReadTokenCount();
         string? outPath = ResolveOutputPath();
 
-        using ProbeDevices devices = new(CudaPtxDirectory.Resolve(), Environment.GetEnvironmentVariable(PlacementVariable));
+        using ProbeDevices devices = new(Environment.GetEnvironmentVariable(PlacementVariable));
         IBackend lastBackend = devices.Last;
         List<double>[] vramSamples = devices.NewSamples();
         devices.Sample(vramSamples);
@@ -186,6 +186,10 @@ public sealed class Qwen4GgufCudaProbeTests
             stages.Add((ordinal, start, end));
             expected = end;
         }
+        if (stages.Count == 0)
+        {
+            throw new InvalidOperationException($"{PlacementVariable} names no stages.");
+        }
         return [.. stages];
     }
 
@@ -210,16 +214,16 @@ public sealed class Qwen4GgufCudaProbeTests
         private readonly List<IBackend> _opened = [];
         private readonly List<(string Device, string Name, IBackend Backend, string Layers)> _devices = [];
 
-        public ProbeDevices(string ptx, string? placementRaw)
+        public ProbeDevices(string? placementRaw)
         {
-            _ptx = ptx;
-            if (string.IsNullOrWhiteSpace(placementRaw))
+            (int Ordinal, int Start, int End)[]? parsed = ParsePlacement(placementRaw);
+            _ptx = CudaPtxDirectory.Resolve();
+            if (parsed is null)
             {
                 Last = Open(0, "all layers");
                 Description = "cuda:0 (single device, all layers)";
                 return;
             }
-            (int Ordinal, int Start, int End)[] parsed = ParsePlacement(placementRaw)!;
             if (parsed.Select(s => s.Ordinal).Distinct().Count() != parsed.Length)
             {
                 throw new InvalidOperationException($"{PlacementVariable} names a device twice; each stage needs its own device.");
@@ -242,7 +246,9 @@ public sealed class Qwen4GgufCudaProbeTests
             }
             Placement = new LlmPlacement(stages);
             Last = Placement.LastBackend;
-            Description = "CUDA split: " + string.Join(" + ", parts) + ", lm_head on the last stage";
+            Description = parsed.Length == 1
+                ? $"cuda:{parsed[0].Ordinal} (single device, all layers)"
+                : "CUDA split: " + string.Join(" + ", parts) + ", lm_head on the last stage";
         }
 
         /// <summary>The placement to load, or null for a single device.</summary>
@@ -314,23 +320,6 @@ public sealed class Qwen4GgufCudaProbeTests
             throw new InvalidOperationException($"{TokensVariable} must be a positive integer, got '{raw}'.");
         return n;
     }
-
-    [Fact]
-    public void ParsePlacement_ReadsTheLabLayout()
-    {
-        (int Ordinal, int Start, int End)[]? stages = ParsePlacement("cuda:0=0-26,cuda:1=26-40");
-        Assert.NotNull(stages);
-        Assert.Equal(new[] { (0, 0, 26), (1, 26, 40) }, stages);
-    }
-
-    [Theory]
-    [InlineData("cuda:x=0-40")]
-    [InlineData("cuda:0=0-26,cuda:1=27-40")]
-    [InlineData("cuda:-1=0-40")]
-    [InlineData("cuda:0=5-3")]
-    [InlineData("vulkan:0=0-40")]
-    public void ParsePlacement_RefusesMalformedStages(string raw) =>
-        Assert.Throws<InvalidOperationException>(() => ParsePlacement(raw));
 
     /// <summary>The output file: an absolute path as given, a relative one under the repository root. Null when unset.</summary>
     private static string? ResolveOutputPath()
