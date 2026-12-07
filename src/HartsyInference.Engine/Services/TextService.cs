@@ -1352,6 +1352,12 @@ public sealed partial class TextService : ITextService, IDisposable
                 header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.expert_feed_forward_length"));
             if (hostReason is not null)
                 throw new NotSupportedException($"Qwen4 expert offload on '{path}': {hostReason}");
+            for (int s = 0; s < plan.Count; s++)
+            {
+                if (offloaded[s] && !string.Equals(BackendFactory.Kind(plan[s].Device), "cuda", StringComparison.Ordinal))
+                    throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {plan[s].Device} is "
+                        + $"{BackendFactory.Kind(plan[s].Device)}. The offload caches experts on the device and runs misses on the host.");
+            }
         }
 
         List<LlmStage> stages = new(plan.Count);
