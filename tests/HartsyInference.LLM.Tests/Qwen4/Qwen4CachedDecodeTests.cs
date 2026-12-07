@@ -62,6 +62,11 @@ public sealed class Qwen4CachedDecodeTests
 
         InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => model.Advance(st, ids[8..9], null));
         Assert.Contains("faulted", ex.Message);
+
+        // A new state continues normally: the fault is per-state, not per-model.
+        using Qwen4DecodeState fresh = model.NewState();
+        model.Advance(fresh, ids[..9], null);
+        Assert.Equal(9, fresh.Length);
     }
 
     [Fact]

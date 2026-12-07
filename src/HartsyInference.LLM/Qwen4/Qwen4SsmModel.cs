@@ -85,8 +85,10 @@ public sealed class Qwen4SsmModel : ISsmModel
         catch
         {
             // A failed forward leaves the carried state half-advanced; the next call starts clean instead of failing on the fault.
+            // The new state is made before the old one is disposed, so a failure here cannot leave _state disposed.
+            Qwen4DecodeState fresh = _model.NewState();
             _state.Dispose();
-            _state = _model.NewState();
+            _state = fresh;
             throw;
         }
         int d = _model.Config.HiddenSize;

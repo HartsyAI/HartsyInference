@@ -111,12 +111,19 @@ public sealed partial class Qwen4Model : IDisposable
         DeviceMemoryUsage usage = be.GetDeviceMemoryUsage();
         if (usage.FreeBytes <= 0 || usage.TotalBytes <= 0) return 0;
         long nonExpert = NonExpertDeviceBytes();
+        long resident = _experts.Stats.ResidentBytes;
         // WeightBytes is the backend's own count of resident weights with their casts; when it cannot report, assume nothing has
         // uploaded yet, which only shrinks the budget.
         long weightBytes = usage.WeightBytes >= 0 ? usage.WeightBytes : nonExpert;
-        long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes - _experts.Stats.ResidentBytes));
+        long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes - resident));
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
-        return Math.Max(0, usage.FreeBytes - reserve - remainingDense);
+        // FreeBytes already excludes the cache's own bytes, so they are added back: the budget is the room for experts, not
+        // room-minus-what-the-cache-holds (which would settle near half of it). The same counted figure Trim enforces is added
+        // back, so an over-counted cast estimate cancels instead of shrinking the cache. Pool slack is not spendable here:
+        // resident weights allocate outside the stream-ordered pool and FreeWeights frees them synchronously, so an eviction
+        // already shows up in FreeBytes.
+        long available = usage.FreeBytes + resident;
+        return Math.Max(0, available - reserve - remainingDense);
     }
 
     /// <summary>Device-byte estimate of every matrix outside the routed experts (embeddings, lm_head, dense projections, the shared

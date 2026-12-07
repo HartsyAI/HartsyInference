@@ -61,7 +61,8 @@ public sealed class Qwen4PackedQ8Tests
         string flips = string.Join(", ", Enumerable.Range(0, rows).Where(r => ArgMax(want, r * vocab, vocab) != ArgMax(got, r * vocab, vocab))
             .Select(r => $"row {r}: F32 top {ArgMax(want, r * vocab, vocab)} (margin {Margin(want, r * vocab, vocab):G4}), Q8 top {ArgMax(got, r * vocab, vocab)}"));
         // Post-run criterion (added after the first run, which showed one flip at a 3.4e-4 F32 margin): every top-1 flip must sit in a
-        // tie band. A flip outside it still fails. Flagged for review in the PR body.
+        // tie band — 1e-3 for the one-shot recompute, 2e-2 where the decode GEMV's Q8_1 activation rounding applies (a review decision,
+        // recorded in the PR body). A flip outside it still fails.
         for (int r = 0; r < rows; r++)
         {
             if (ArgMax(want, r * vocab, vocab) != ArgMax(got, r * vocab, vocab))

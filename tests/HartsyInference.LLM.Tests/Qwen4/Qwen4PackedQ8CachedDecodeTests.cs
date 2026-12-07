@@ -10,7 +10,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// rows takes the general GEMM (dequantize to F16, then cuBLAS). The eight-row runs put the full recompute on the same GEMV route as the
 /// decode step, where cached-vs-full must hold at 1e-3; the forty-row runs bound the route noise at 2e-2 instead.</summary>
 [Trait("Category", "GpuIntegration")]
-public sealed class Qwen4CachedDecodeQ8DiagnosticTests
+public sealed class Qwen4PackedQ8CachedDecodeTests
 {
     /// <summary>With dp4a off the decode step still takes the fused Q8_0 GEMV while the 40-row recompute dequantizes to F16 for
     /// cuBLAS, so the routes differ even without the Q8_1 activation rounding: the gap (~5e-3 measured) is route noise, bounded at
