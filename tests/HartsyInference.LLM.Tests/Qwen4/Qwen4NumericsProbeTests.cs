@@ -25,7 +25,15 @@ public sealed class Qwen4NumericsProbeTests
     [CudaFact]
     public void Probe_TinyLogits_PerPosition_CpuRef_CpuDequant_CudaF32_CudaPackedQ8()
     {
-        if (!int.TryParse(Environment.GetEnvironmentVariable("QWEN4_CUDA_ORDINAL"), out int ordinal)) ordinal = 0;
+        // An unset ordinal means device 0; a set-but-unparseable one fails loudly — a silent fallback would file one
+        // card's numbers under the other's name on the two-GPU box this probe exists to tell apart.
+        string? ordinalText = Environment.GetEnvironmentVariable("QWEN4_CUDA_ORDINAL");
+        int ordinal = 0;
+        if (!string.IsNullOrWhiteSpace(ordinalText))
+        {
+            Assert.True(int.TryParse(ordinalText, out ordinal) && ordinal >= 0,
+                $"QWEN4_CUDA_ORDINAL='{ordinalText}' is not a non-negative device ordinal");
+        }
         string outPath = Environment.GetEnvironmentVariable("QWEN4_NUMERICS_OUT")
             ?? Path.Combine(Path.GetTempPath(), $"qwen4-numerics-cuda{ordinal}.json");
         int[] ids = Qwen4EngineParityTests.ReadIds(FixtureRoot);
@@ -124,7 +132,8 @@ public sealed class Qwen4NumericsProbeTests
 
         var summary = new
         {
-            cuda_ordinal = ordinal,
+            cuda_ordinal_env = ordinalText,
+            cuda_device = $"cuda:{ordinal}",
             vocab,
             positions = rows,
             maxabs_cudaF32_vs_cpuRef = f32MaxAbs,

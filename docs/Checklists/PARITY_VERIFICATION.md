@@ -683,11 +683,11 @@ Records: 35B Q4_K_M GGUF, 5 prompt ids, 32 greedy steps, from the GPU box (`/mnt
 - Same-card split vs single differs by 0.15 at step 0 and by 0.03 at step 8.
 - **Not yet decided.** No reference exists for the 35B, so none of the three records is shown to be correct. The step-8 flip is not shown to be a near-tie: the margin is smaller than the device delta, which is not the same as being within 1e-3.
 
-**Controlled tiny-fixture run** (`Qwen4NumericsProbeTests`, commit `d17438058`, tiny checkpoint, 8 positions, CPU reference; both cards 1 passed, 0 skipped, under 5 s each):
+**Controlled tiny-fixture run** (`Qwen4NumericsProbeTests`, commit `d17438058` — the tie-band gates were widened to all arms in `1ac50c39d`; the 3060 has run the gated version, the 4090 has not — tiny checkpoint, 8 positions, CPU reference; both cards 1 passed, 0 skipped, under 5 s each):
 
 | Card | CUDA F32 max abs vs CPU (bound 1e-3) | CUDA packed Q8 relRMS vs CPU (bound 0.03) | Q8 vs CPU-dequant relRMS | Top-1 flips |
 |---|---|---|---|---|
-| RTX 3060 (PCI 03:00.0) | 2.38e-7 | 0.01345 | 0.00452 | 1, position 7, CPU margin 3.44e-4 (inside 1e-3 band) |
+| RTX 3060 (PCI 03:00.0) | 2.38e-7 | 0.01345 | 0.00452 | 1, position 7, CPU margin 3.44e-4 (inside 1e-3 band); the flip is in the quantized arms — cpu_dequant and cuda_q8 pick 325 while cuda_f32 keeps the reference's 115 |
 | RTX 4090 (PCI 04:00.0) | 3.79e-4 | 0.01338 | 0.00450 | 1, position 7, same |
 
 CPU-dequantized weights vs CPU reference: relRMS 0.01246, so the Q8 quantization itself is the largest error source at this size, and the device kernels contribute relRMS 0.0045 against the dequantized reference (the two combine roughly in quadrature to the 0.0134 total).
