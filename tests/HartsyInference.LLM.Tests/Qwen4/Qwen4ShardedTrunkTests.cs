@@ -76,6 +76,25 @@ public sealed class Qwen4ShardedTrunkTests
         Assert.Throws<InvalidOperationException>(() => model.Logits(Qwen4EngineParityTests.ReadIds(Tiny)));
     }
 
+    [Theory]
+    [InlineData("tiny", "prefill-then-decode")]
+    [InlineData("tiny", "one-token-at-a-time")]
+    [InlineData("tiny_sparse", "uneven-chunks")]
+    public void TwoStages_CachedDecode_MatchesFullRecompute(string fixture, string plan)
+    {
+        // The carried state is host-side and indexed by global layer, so a stage boundary changes nothing: each chunk must still
+        // reproduce the full recompute's hidden rows and logits within 1e-3.
+        string dir = Path.Combine(Root, fixture);
+        string model = Path.Combine(dir, "model");
+        int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        int layers = Layers(model);
+        int split = layers / 2;
+        using IBackend first = new CpuBackend();
+        using IBackend second = new CpuBackend();
+        using Qwen4Model sharded = Qwen4Model.Load(model, Split(first, second, split, layers), Resident);
+        Qwen4CachedDecodeTests.AssertCachedMatchesFull(sharded, ids, Qwen4CachedDecodeTests.ChunksFor(plan, ids.Length));
+    }
+
     [Fact]
     public void StageOffload_RegistersOnlyItsOwnLayers_AndMatchesResidentLogits()
     {
