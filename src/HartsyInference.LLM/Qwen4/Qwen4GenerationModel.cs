@@ -50,6 +50,11 @@ public sealed class Qwen4GenerationModel : HostReplayGenerationModel
     protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits) =>
         _model.Project(hidden.ToArray(), rows).AsSpan().CopyTo(logits);
 
+    /// <summary>Greedy continuation of an image prompt: the placeholder rows take <paramref name="imageRows"/> and the M-RoPE positions of
+    /// <paramref name="grids"/> (see <see cref="Qwen4VisionDecode"/>). The shared pipeline's prefill still refuses embeddings, so this is the image path's entry point.</summary>
+    public int[] GreedyWithImages(int[] prompt, int imageTokenId, float[] imageRows, Core.Rope.MRopeImageGrid[] grids, int maxNewTokens) =>
+        Qwen4VisionDecode.Greedy(_model, prompt, imageTokenId, imageRows, grids, maxNewTokens);
+
     /// <inheritdoc />
     protected override void DisposeModel() => _model.Dispose();
 }

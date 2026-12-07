@@ -60,7 +60,6 @@ public sealed class Qwen4GgufCudaProbeTests
         string? outPath = ResolveOutputPath();
 
         using IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
-        Qwen4Model.RequireQwen4Backend(backend);
         List<double> vramSamples = [];
         SampleVram(backend, vramSamples);
 

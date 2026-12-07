@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.LLM.Ssm;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -28,26 +29,35 @@ public sealed class Qwen4SsmModel : ISsmModel
 
     /// <summary>Loads the trunk from the <c>qwen4exp</c> GGUF at <paramref name="path"/> onto <paramref name="backend"/>. The config comes from the file's metadata;
     /// <paramref name="vocabSize"/> defaults to the embedded tokenizer's token count. <paramref name="expertBudgetBytes"/> bounds the routed experts kept resident
-    /// on the device; null takes <see cref="Qwen4Model.DefaultExpertBudget"/>.</summary>
+    /// on the device when the load is not resident; null takes <see cref="Qwen4Model.DefaultExpertBudget"/>.</summary>
     /// <exception cref="InvalidDataException">The file has no embedded tokenizer and no <paramref name="vocabSize"/> is given, or a key the reader needs is missing.</exception>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (CPU and CUDA have one), or a packed matrix reaches the CPU backend.</exception>
     internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null, long? expertBudgetBytes = null)
     {
-        ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(backend);
-        // Refuse a backend with no Qwen4 path before the weights are read.
-        Qwen4Model.RequireQwen4Backend(backend);
-        GgufMetadata metadata;
-        Qwen4Config cfg;
-        using (GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path))
+        Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
+        LlmPlacement placement = LlmPlacement.Single(backend, cfg.NumLayers);
+        Qwen4Model.RequirePlacement(placement, new Qwen4LoadOptions(), cfg.NumLayers);
+        Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
+        try
         {
-            metadata = probe.Metadata;
-            int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
-                ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
-            cfg = Qwen4GgufConfig.Read(metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
+            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, new Qwen4LoadOptions(), expertBudgetBytes), metadata);
         }
-        Qwen4Model model = Qwen4Model.FromWeights(backend, Qwen4GgufWeights.Load(path, cfg), expertBudgetBytes);
-        return new Qwen4SsmModel(model, metadata);
+        catch
+        {
+            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            throw;
+        }
+    }
+
+    private static Qwen4Config ReadConfig(string path, int? vocabSize, out GgufMetadata metadata)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        using GgufModelLoader.LoadedGgufModel probe = GgufModelLoader.Load(path);
+        metadata = probe.Metadata;
+        int vocab = vocabSize ?? metadata.GetStringArray("tokenizer.ggml.tokens")?.Length
+            ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
+        return Qwen4GgufConfig.Read(metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
     }
 
     /// <summary>The routed-expert residency counters of the trunk.</summary>

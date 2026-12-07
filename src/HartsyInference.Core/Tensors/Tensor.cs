@@ -305,6 +305,9 @@ public sealed unsafe class Tensor : IDisposable
     /// <summary>The owner object (if any) kept alive for this tensor's lifetime. See <see cref="SetKeepAlive"/>.</summary>
     internal object? KeepAliveOwner => _keepAlive;
 
+    /// <summary>The address a borrowed tensor views, read without the host sync <see cref="DataPointer"/> runs; 0 for owned storage not yet allocated.</summary>
+    internal nint BorrowedAddress => _ownsLazy ? 0 : _dataPointer;
+
     /// <summary>The device write of a view that this tensor's host bytes do not show yet, 0 when none. An id, not the view: a reference would keep
     /// an abandoned view, and its device buffer, alive as long as its owner. See <see cref="MarkViewedOwnersStale"/>.</summary>
     private long _staleBehindWrite;
