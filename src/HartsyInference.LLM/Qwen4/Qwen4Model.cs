@@ -103,9 +103,9 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>The expert budget when none is given, resolved at each MoE call from the device's live free memory: free VRAM less a
-    /// reserve for activations, state and fragmentation, less the device bytes the non-expert weights still have to upload. Counting
-    /// happens in device bytes (packed weight plus its cached cast), so a Q8 expert costs about three times its host size. Zero on
-    /// the CPU, where an expert's weights are read in place and nothing is uploaded to release.</summary>
+    /// reserve for activations, state and fragmentation, less the packed device bytes the non-expert weights still have to upload.
+    /// Expert sizes are the backend's real device bytes (weight plus whatever casts exist), falling back to a packed+cast estimate.
+    /// Zero on the CPU, where an expert's weights are read in place and nothing is uploaded to release.</summary>
     private long ExpertDeviceBudget()
     {
         IBackend be = _layerBackends[0];
@@ -124,8 +124,8 @@ public sealed partial class Qwen4Model : IDisposable
         long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes - resident));
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
         // FreeBytes already excludes the cache's own bytes, so they are added back: the budget is the room for experts, not
-        // room-minus-what-the-cache-holds (which would settle near half of it). The same counted figure Trim enforces is added
-        // back, so an over-counted cast estimate cancels instead of shrinking the cache. Pool slack is not spendable here:
+        // room-minus-what-the-cache-holds (which would make it self-referential). The same figure Trim enforces is added
+        // back, so the count and the enforcement can never disagree. Pool slack is not spendable here:
         // resident weights allocate outside the stream-ordered pool and FreeWeights frees them synchronously, so an eviction
         // already shows up in FreeBytes.
         long available = usage.FreeBytes + resident;
