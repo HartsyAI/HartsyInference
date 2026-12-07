@@ -3,13 +3,13 @@ using System.Reflection.Emit;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
-namespace HartsyInference.Diffusion.Tests;
+namespace HartsyInference.Tests.Shared;
 
 /// <summary>An <see cref="IBackend"/> emitted at run time that forwards every public member to a target, offers each Linear to a hook first, and
 /// sends the members named in an intercepted set to a second backend instead. <see cref="DispatchProxy"/> cannot stand in for the whole interface:
 /// it has span parameters, which a proxy cannot box; a proxy can serve as the interceptor for members without them. The members are read by
 /// reflection, so a new backend op needs no change here.</summary>
-internal static class ForwardingBackend
+public static class ForwardingBackend
 {
     /// <summary>Offered each Linear before the target backend; true means it was handled.</summary>
     public delegate bool LinearHook(Tensor output, Tensor input, Tensor weight, Tensor? bias);

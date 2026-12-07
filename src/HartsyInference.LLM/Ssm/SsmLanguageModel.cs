@@ -28,9 +28,12 @@ public sealed class SsmLanguageModel : IDisposable
     /// <summary>True for the <c>general.architecture</c> values this loader (not <see cref="GgufLanguageModel"/>) handles.</summary>
     public static bool IsSsmArchitecture(string architecture) => GgufLanguageModel.SsmArchitectures.Contains(architecture);
 
+    /// <summary>True for the SSM architectures whose trunk splits its layers across devices (<c>qwen4exp</c>); the others stay single-device.</summary>
+    public static bool SupportsLayerSplit(string architecture) => architecture == "qwen4exp";
+
     /// <summary>Loads the GGUF at <paramref name="path"/>, whose <c>general.architecture</c> is <paramref name="architecture"/> (caller already knows this from a cheap metadata peek — see <see cref="IsSsmArchitecture"/>).</summary>
     /// <param name="dequantizeToF32">For the Qwen3.5 family: expand the quantized weights to F32 at load (a backend without a quantized multiply).</param>
-    /// <param name="backend">The backend a <c>qwen4exp</c> trunk runs on (the CPU only); the other architectures ignore it.</param>
+    /// <param name="backend">The backend a <c>qwen4exp</c> trunk runs on (CPU or CUDA); the other architectures ignore it.</param>
     public static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32 = false, IBackend? backend = null)
     {
         if (architecture == "qwen4exp") return LoadQwen4Gguf(path, backend ?? throw new ArgumentNullException(nameof(backend), "The qwen4exp route needs a backend."));

@@ -69,67 +69,6 @@ public sealed class Qwen4CachedDecodeTests
         Assert.Equal(9, fresh.Length);
     }
 
-    [Fact]
-    public void Cpu_ExpertResidency_SmallBudget_EvictsDuringAChunkedRun_AndStillMatches()
-    {
-        using IBackend cpu = new CpuBackend();
-        string dir = Path.Combine(FixtureRoot, "tiny_sparse");
-        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
-
-        // Learn the experts' total device bytes, then keep only half of them resident: every chunked step must evict and re-upload.
-        long total;
-        using (Qwen4Model probe = Qwen4Model.Load(Path.Combine(dir, "model"), cpu, expertBudgetBytes: long.MaxValue))
-        {
-            probe.Hidden(ids);
-            total = probe.ExpertCounters.ResidentBytes;
-        }
-        Assert.True(total > 0, "the probe pass kept no expert resident");
-
-        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu, expertBudgetBytes: total / 2);
-        AssertCachedMatchesFull(model, ids, ChunksFor("one-token-at-a-time", ids.Length));
-
-        Qwen4ExpertResidency.Counters stats = model.ExpertCounters;
-        Assert.True(stats.Evictions > 0, "the half budget evicted nothing");
-        Assert.True(stats.Hits > 0, "no expert was ever re-used while resident");
-    }
-
-    [Fact]
-    public void Cpu_ExpertResidency_SecondPassHitsEveryExpertTheFirstUploaded()
-    {
-        using IBackend cpu = new CpuBackend();
-        string dir = Path.Combine(FixtureRoot, "tiny_sparse");
-        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
-        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu, expertBudgetBytes: 1L << 30);
-
-        float[] first = model.Hidden(ids);
-        Qwen4ExpertResidency.Counters afterFirst = model.ExpertCounters;
-        float[] second = model.Hidden(ids);
-        Qwen4ExpertResidency.Counters afterSecond = model.ExpertCounters;
-
-        Assert.True(afterFirst.Misses > 0, "the first pass routed no expert");
-        Assert.Equal(afterFirst.Misses, afterSecond.Misses);
-        Assert.True(afterSecond.Hits - afterFirst.Hits > 0, "the second pass hit no resident expert");
-        Assert.Equal(0, afterSecond.Evictions);
-        Assert.Equal(first, second);
-    }
-
-    [Fact]
-    public void Cpu_ExpertResidency_ZeroBudget_ReleasesEveryExpertAfterItsLayer()
-    {
-        using IBackend cpu = new CpuBackend();
-        string dir = Path.Combine(FixtureRoot, "tiny_sparse");
-        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
-        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu, expertBudgetBytes: 0);
-
-        model.Hidden(ids);
-        Qwen4ExpertResidency.Counters stats = model.ExpertCounters;
-
-        Assert.Equal(0, stats.Hits);
-        Assert.Equal(stats.Misses, stats.Evictions);
-        Assert.Equal(0, stats.ResidentExperts);
-        Assert.Equal(0, stats.ResidentBytes);
-    }
-
     /// <summary>Runs <paramref name="ids"/> in the given chunks through one carried state, and checks each row's hidden state and logits
     /// against the one-shot full recompute, within <paramref name="tolerance"/> (1e-3 unless the quantized kernel routes differ by row count).</summary>
     internal static void AssertCachedMatchesFull(Qwen4Model model, int[] ids, int[] chunks, float tolerance = Tolerance)

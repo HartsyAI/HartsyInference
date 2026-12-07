@@ -2,7 +2,7 @@ using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Tests;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Engine.Features.DuoConversation;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Registry;

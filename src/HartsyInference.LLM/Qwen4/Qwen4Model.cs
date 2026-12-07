@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
@@ -12,9 +13,11 @@ namespace HartsyInference.LLM.Qwen4;
 /// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/>. Every projection and expert multiply runs through
 /// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, or a quantized GGUF block format kept packed (CUDA only).
 /// The gated residual read is host code over the host floats; its write, attention, the Gated DeltaNet conv and delta scan, and the norms
-/// and activations go through the backend. The router's softmax and top-k are host code.
+/// and activations go through the backend. The router's softmax and top-k are host code. Each layer's MoE is a
+/// <see cref="MoeFeedForward"/>, so a stage's routed experts can be governed by a <see cref="MoeExpertOffload"/> that keeps what fits
+/// on the device and runs the rest on the host.
 /// </summary>
-public sealed partial class Qwen4Model : IDisposable
+public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 {
     private const string Prefix = "model.language_model.";
 
@@ -23,15 +26,6 @@ public sealed partial class Qwen4Model : IDisposable
 
     /// <summary>The backend lm_head runs on: the last stage's. The final gated read is host code.</summary>
     private readonly IBackend _outBackend;
-
-    /// <summary>True when routed experts are released after each use; false when they stay resident on their layer's device.</summary>
-    private readonly bool _releaseExperts;
-
-    /// <summary>True when the load uploaded every resident weight up front; false when lazy resident mode places each layer's expert groups on first use.</summary>
-    private readonly bool _preloadExperts;
-
-    /// <summary>Layers whose routed-expert groups are already placed on their device in lazy resident mode.</summary>
-    private readonly HashSet<int> _expertGroupsPlaced = [];
 
     /// <summary>Device copies of resident stage weights, with the backend that holds each, so <see cref="Dispose"/> frees them by name.</summary>
     private readonly List<(IBackend Backend, List<Tensor> Weights)> _deviceWeights = [];
@@ -54,20 +48,19 @@ public sealed partial class Qwen4Model : IDisposable
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
     private readonly int _d, _n, _D, _r, _V;
-    private readonly Qwen4ExpertResidency _experts;
-    private readonly long? _expertBudgetBytes;
+
+    /// <summary>Each decoder layer's MoE block, built from the checkpoint's <c>mlp.*</c> matrices at load; filled by <see cref="BuildMoeLayers"/>.</summary>
+    private readonly MoeFeedForward?[] _moe;
 
     /// <summary>Device-byte estimate of every non-expert matrix, computed once; -1 until first needed.</summary>
     private long _nonExpertDeviceBytes = -1;
     private bool _disposed;
 
-    private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options, long? expertBudgetBytes)
+    private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
         _cfg = loaded.Config;
         _layerBackends = placement.BackendPerLayer();
         _outBackend = placement.LastBackend;
-        _releaseExperts = !options.ResidentWeights;
-        _preloadExperts = options.PreloadExperts;
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _valueOrder = loaded.ValueHeadOrder;
@@ -78,58 +71,35 @@ public sealed partial class Qwen4Model : IDisposable
         _D = _n * _d;
         _r = _cfg.HcLowRank;
         _V = _cfg.VocabSize;
-        _expertBudgetBytes = expertBudgetBytes;
-        // The residency cache runs only when weights are not resident, which RequirePlacement restricts to a single stage, so
-        // every layer's experts live on stage zero's backend.
-        _experts = expertBudgetBytes is { } budget
-            ? new Qwen4ExpertResidency(budget, weights => placement.Stages[0].Backend.FreeWeights(weights),
-                t => placement.Stages[0].Backend.WeightDeviceBytes(t))
-            : new Qwen4ExpertResidency(ExpertDeviceBudget, weights => placement.Stages[0].Backend.FreeWeights(weights),
-                t => placement.Stages[0].Backend.WeightDeviceBytes(t));
+        _moe = new MoeFeedForward?[loaded.Config.NumLayers];
     }
-
-    /// <summary>Routed-expert residency counters: lookups that found the expert resident, lookups that uploaded it, and evictions.</summary>
-    internal Qwen4ExpertResidency.Counters ExpertCounters => _experts.Stats;
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
-    /// <param name="expertBudgetBytes">Device bytes the routed experts may keep resident between uses when the load is not
-    /// <see cref="Qwen4LoadOptions.ResidentWeights"/>; null resolves it from free VRAM at each MoE call.</param>
-    public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null, long? expertBudgetBytes = null)
+    public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, expertBudgetBytes);
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust);
     }
 
-    /// <summary>The expert budget when none is given, resolved at each MoE call from the device's live free memory: free VRAM less a
-    /// reserve for activations, state and fragmentation, less the packed device bytes the non-expert weights still have to upload.
-    /// Expert sizes are the backend's real device bytes (weight plus whatever casts exist), falling back to a packed+cast estimate.
-    /// Zero on the CPU, where an expert's weights are read in place and nothing is uploaded to release.</summary>
-    private long ExpertDeviceBudget()
+    /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
+    /// device's live free memory: free VRAM less a reserve for activations, state and fragmentation, less the packed device bytes the
+    /// non-expert weights still have to upload. The engine sizes the cache with it; zero on the CPU, where the experts are already host
+    /// tensors and nothing uploads.</summary>
+    public long ExpertOffloadBudgetBytes()
     {
         IBackend be = _layerBackends[0];
         if (!be.Device.IsCuda) return 0;
         DeviceMemoryUsage usage = be.GetDeviceMemoryUsage();
         if (usage.FreeBytes <= 0 || usage.TotalBytes <= 0) return 0;
         long nonExpert = NonExpertDeviceBytes();
-        long resident = _experts.Stats.ResidentBytes;
         // WeightBytes is the backend's own count of resident weights with their casts; when it cannot report, assume nothing has
         // uploaded yet, which only shrinks the budget.
         long weightBytes = usage.WeightBytes >= 0 ? usage.WeightBytes : nonExpert;
-        // ResidentBytes is real device bytes (weight plus whatever casts exist), so weightBytes − resident is the real
-        // footprint of everything that is not a routed expert. nonExpert is packed-only on purpose: once every non-expert
-        // weight is up, that difference already covers the packed total and remainingDense is zero. Adding a cast estimate
-        // here would leave a permanent phantom term on a decode-only run, where no cast is ever built.
-        long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes - resident));
+        long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes));
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
-        // FreeBytes already excludes the cache's own bytes, so they are added back: the budget is the room for experts, not
-        // room-minus-what-the-cache-holds (which would make it self-referential). The same figure Trim enforces is added
-        // back, so the count and the enforcement can never disagree. Pool slack is not spendable here:
-        // resident weights allocate outside the stream-ordered pool and FreeWeights frees them synchronously, so an eviction
-        // already shows up in FreeBytes.
-        long available = usage.FreeBytes + resident;
-        return Math.Max(0, available - reserve - remainingDense);
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense);
     }
 
     /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
@@ -143,6 +113,8 @@ public sealed partial class Qwen4Model : IDisposable
             long bytes = 0;
             foreach (KeyValuePair<string, Tensor> kv in _m)
             {
+                // The token embedding is read by row on the host and the per-layer table never enters _m; neither takes device bytes.
+                if (kv.Key == Prefix + "embed_tokens.weight") continue;
                 if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0)
                     bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             }
@@ -156,16 +128,15 @@ public sealed partial class Qwen4Model : IDisposable
     /// <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
     /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
     /// <exception cref="NotSupportedException">A stage has no Qwen4 path, a split is not resident, or a stage's weights exceed its device budget.</exception>
-    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null,
-        long? expertBudgetBytes = null)
+    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(placement);
-        return LoadOn(dir, _ => placement, options, adjust, expertBudgetBytes);
+        return LoadOn(dir, _ => placement, options, adjust);
     }
 
     /// <summary>Reads the config and refuses an unrunnable placement before any weight file is read.</summary>
     private static Qwen4Model LoadOn(string dir, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options,
-        Func<Qwen4Config, Qwen4Config>? adjust, long? expertBudgetBytes)
+        Func<Qwen4Config, Qwen4Config>? adjust)
     {
         ArgumentNullException.ThrowIfNull(options);
         Qwen4Config cfg = ReadConfig(dir, adjust);
@@ -174,7 +145,7 @@ public sealed partial class Qwen4Model : IDisposable
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
         try
         {
-            return FromWeights(placement, loaded, options, expertBudgetBytes);
+            return FromWeights(placement, loaded, options);
         }
         catch
         {
@@ -202,6 +173,8 @@ public sealed partial class Qwen4Model : IDisposable
         if (placement.Stages.Count > 1 && !options.ResidentWeights)
             throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: a released expert is re-uploaded on every token, so the "
                 + "split would keep nothing on its devices.");
+        if (options.OffloadedStages is { } offloaded && offloaded.Count != placement.Stages.Count)
+            throw new ArgumentException($"{offloaded.Count} offloaded-stage flags for {placement.Stages.Count} stages.", nameof(options));
     }
 
     /// <summary>The CPU engine multiplies F32 matrices only: a packed matrix that this stage's layers, or lm_head on the last stage, would
@@ -233,13 +206,92 @@ public sealed partial class Qwen4Model : IDisposable
     /// <summary>The backend decoder layer <paramref name="layer"/> runs on.</summary>
     internal IBackend LayerBackend(int layer) => _layerBackends[layer];
 
+    /// <summary>Builds one <see cref="MoeFeedForward"/> per decoder layer from the checkpoint's <c>mlp.*</c> matrices: softmax router with
+    /// top-k and renormalized weights, gated SwiGLU experts, and the sigmoid-gated shared expert — the same math the trunk's MoE always
+    /// ran, now on the shared block the expert-offload path drives.</summary>
+    private void BuildMoeLayers()
+    {
+        MoeConfig moe = new()
+        {
+            NumExperts = _cfg.NumExperts,
+            NumExpertsPerTok = _cfg.NumExpertsPerTok,
+            MoeIntermediateSize = _cfg.MoeIntermediateSize,
+            SharedExpertIntermediateSize = _cfg.SharedExpertIntermediateSize,
+            Scoring = MoeScoring.Softmax,
+            NormTopKProb = true,
+            GatedRoutedExperts = true,
+            GatedSharedExpert = true,
+            Activation = ActivationKind.Silu,
+        };
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            MoeFeedForward ff = new(moe, _d, lowVram: false);
+            ff.LoadWeights(_m, Prefix + $"layers.{i}");
+            _moe[i] = ff;
+        }
+    }
+
+    /// <inheritdoc/>
+    public int ExpertHiddenSize => _d;
+
+    /// <inheritdoc/>
+    public int ExpertIntermediateSize => _cfg.MoeIntermediateSize;
+
+    /// <summary>Every routed expert projection of every layer.</summary>
+    public IEnumerable<Tensor> EnumerateExpertWeights()
+    {
+        for (int i = 0; i < _moe.Length; i++)
+        {
+            if (_moe[i] is not { } ff) continue;
+            foreach (Tensor t in ff.EnumerateExpertWeights()) yield return t;
+        }
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<(int Layer, int ExpertCount)> AttachExpertOffload(MoeExpertOffload offload) =>
+        AttachStageExpertOffload(offload, 0, _cfg.NumLayers);
+
+    /// <summary>Routes the routed experts of layers [<paramref name="startLayer"/>, <paramref name="endLayer"/>) through
+    /// <paramref name="offload"/> — the range one split stage owns, so each stage's offload registers only its own layers — and returns
+    /// those layers with their expert counts, for seeding the cache. Attach before the first forward.</summary>
+    public IReadOnlyList<(int Layer, int ExpertCount)> AttachStageExpertOffload(MoeExpertOffload offload, int startLayer, int endLayer)
+    {
+        ArgumentNullException.ThrowIfNull(offload);
+        ArgumentOutOfRangeException.ThrowIfNegative(startLayer);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(endLayer, _cfg.NumLayers);
+        List<(int, int)> layers = [];
+        for (int i = startLayer; i < endLayer; i++)
+        {
+            if (_moe[i] is not { } ff) continue;
+            ff.AttachOffload(offload, i);
+            layers.Add((i, ff.NumExperts));
+        }
+        return layers;
+    }
+
+    /// <summary>The routed-expert tensors of layers [<paramref name="startLayer"/>, <paramref name="endLayer"/>), for a stage's expert-cache
+    /// creation (they are kept out of the backend's auto-promotion).</summary>
+    public IEnumerable<Tensor> EnumerateStageExpertWeights(int startLayer, int endLayer)
+    {
+        for (int i = startLayer; i < endLayer; i++)
+        {
+            if (_moe[i] is not { } ff) continue;
+            foreach (Tensor t in ff.EnumerateExpertWeights()) yield return t;
+        }
+    }
+
+    /// <summary>The non-expert weight groups of layers [<paramref name="startLayer"/>, <paramref name="endLayer"/>), plus lm_head when
+    /// <paramref name="last"/>, for the dense preload an offloaded stage runs before its experts attach.</summary>
+    public IEnumerable<IReadOnlyList<Tensor>> EnumerateStageDenseGroups(int startLayer, int endLayer, bool last) =>
+        PreloadGroups(StageMatrices(startLayer, endLayer, last, includeExperts: false));
+
     /// <summary>Builds the trunk from already-read weights (the safetensors reader or <see cref="Qwen4GgufWeights"/>), taking ownership of them.</summary>
     /// <exception cref="NotSupportedException">The CPU backend was asked to multiply a quantized matrix: only the CUDA backend keeps quantized weights packed.</exception>
-    internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded, long? expertBudgetBytes = null)
+    internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(loaded);
-        return FromWeights(LlmPlacement.Single(backend, loaded.Config.NumLayers), loaded, new Qwen4LoadOptions(), expertBudgetBytes);
+        return FromWeights(LlmPlacement.Single(backend, loaded.Config.NumLayers), loaded, new Qwen4LoadOptions());
     }
 
     /// <summary>Builds the trunk across the stages of <paramref name="placement"/>, taking ownership of <paramref name="loaded"/>. Callers run
@@ -247,7 +299,7 @@ public sealed partial class Qwen4Model : IDisposable
     /// A refusal before the trunk exists leaves the weights with the caller; a refusal while placing resident stages disposes them through
     /// <see cref="Dispose"/>, which frees whatever reached a device first.</summary>
     /// <exception cref="NotSupportedException">A CPU stage would multiply a packed quantized weight, or a device stage does not fit its budget.</exception>
-    internal static Qwen4Model FromWeights(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options, long? expertBudgetBytes = null)
+    internal static Qwen4Model FromWeights(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
         ArgumentNullException.ThrowIfNull(placement);
         ArgumentNullException.ThrowIfNull(loaded);
@@ -256,10 +308,11 @@ public sealed partial class Qwen4Model : IDisposable
         {
             if (stage.Backend.Device.IsCpu) RequireF32ForCpu(stage, ReferenceEquals(stage, placement.Stages[^1]), loaded);
         }
-        Qwen4Model model = new(placement, loaded, options, expertBudgetBytes);
+        Qwen4Model model = new(placement, loaded, options);
         try
         {
             model.BuildBackendParameters();
+            model.BuildMoeLayers();
             if (options.ResidentWeights) model.PlaceResidentStages(placement, options);
             return model;
         }
@@ -272,16 +325,19 @@ public sealed partial class Qwen4Model : IDisposable
 
     /// <summary>Keeps each device stage's weights resident. Every stage's bytes must fit its device budget; all stages are checked before any
     /// upload, so a refusal names the stage and uploads nothing. The stage's matrices are recorded for <see cref="Dispose"/> before any upload,
-    /// so a partial preload is still freed. With <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now; otherwise each layer's
-    /// routed experts are grouped on first use.</summary>
+    /// so a partial preload is still freed. A stage flagged in <see cref="Qwen4LoadOptions.OffloadedStages"/> keeps only its non-expert weights
+    /// resident — its routed experts are governed by the <see cref="MoeExpertOffload"/> attached after the load. With
+    /// <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now; otherwise each layer's routed experts are grouped on first use.</summary>
     private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
     {
         List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];
-        foreach (LlmStage stage in placement.Stages)
+        for (int s = 0; s < placement.Stages.Count; s++)
         {
+            LlmStage stage = placement.Stages[s];
             if (stage.Backend.Device.IsCpu) continue;
             bool last = ReferenceEquals(stage, placement.Stages[^1]);
-            List<KeyValuePair<string, Tensor>> matrices = StageMatrices(stage.StartLayer, stage.EndLayer, last);
+            bool expertsOffloaded = options.OffloadedStages is { } offloaded && offloaded[s];
+            List<KeyValuePair<string, Tensor>> matrices = StageMatrices(stage.StartLayer, stage.EndLayer, last, includeExperts: !expertsOffloaded);
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
@@ -301,18 +357,24 @@ public sealed partial class Qwen4Model : IDisposable
         }
     }
 
-    /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.</summary>
-    private List<KeyValuePair<string, Tensor>> StageMatrices(int start, int end, bool last)
+    /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.
+    /// With <paramref name="includeExperts"/> false the routed-expert projections are left out — an offloaded stage's experts never
+    /// reach the device budget.</summary>
+    private List<KeyValuePair<string, Tensor>> StageMatrices(int start, int end, bool last, bool includeExperts = true)
     {
         List<KeyValuePair<string, Tensor>> matrices = [];
         foreach (KeyValuePair<string, Tensor> kv in _m)
         {
             int layer = LayerOf(kv.Key);
             bool mine = kv.Key == "lm_head.weight" ? last : layer >= start && layer < end;
-            if (mine) matrices.Add(kv);
+            if (!mine || (!includeExperts && IsExpertWeight(kv.Key))) continue;
+            matrices.Add(kv);
         }
         return matrices;
     }
+
+    /// <summary>Whether a trunk key is a routed-expert projection (<c>mlp.experts.N.*_proj.weight</c>).</summary>
+    private static bool IsExpertWeight(string key) => key.IndexOf(".experts.", StringComparison.Ordinal) >= 0;
 
     /// <summary>Groups routed experts by projection (one device allocation per projection, one member per expert); other weights stand alone.</summary>
     private static List<IReadOnlyList<Tensor>> PreloadGroups(List<KeyValuePair<string, Tensor>> matrices)
@@ -331,21 +393,6 @@ public sealed partial class Qwen4Model : IDisposable
             members.Add(kv.Value);
         }
         return [.. groups.Values.Cast<IReadOnlyList<Tensor>>()];
-    }
-
-    /// <summary>Places one layer's routed experts as grouped allocations on first use in lazy resident mode, so the device allocates the
-    /// same grouped slabs the budget was checked against instead of one allocation per expert.</summary>
-    private void EnsureExpertGroupsResident(IBackend backend, int layer)
-    {
-        if (_releaseExperts || _preloadExperts || backend.Device.IsCpu || _expertGroupsPlaced.Contains(layer)) return;
-        List<KeyValuePair<string, Tensor>> experts = [];
-        string head = Prefix + $"layers.{layer}.mlp.experts.";
-        foreach (KeyValuePair<string, Tensor> kv in _m)
-        {
-            if (kv.Key.StartsWith(head, StringComparison.Ordinal)) experts.Add(kv);
-        }
-        if (experts.Count > 0) backend.PreloadWeightGroups(PreloadGroups(experts));
-        _expertGroupsPlaced.Add(layer);
     }
 
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>
@@ -368,7 +415,6 @@ public sealed partial class Qwen4Model : IDisposable
         // The host tensors and owned files are released even when a backend is already gone.
         try
         {
-            _experts.Clear();
             foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
             _deviceWeights.Clear();
             foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);

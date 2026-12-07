@@ -69,7 +69,7 @@
 
   <ItemGroup>
     <!-- The emitted forwarder that lets a CPU backend stand in for a device whose memory books a test keeps (the Duo decode memory tests). -->
-    <Compile Include="..\HartsyInference.Diffusion.Tests\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <!-- The one-class word-time bound the Qwen3-ASR real-weight check shares with the Audio tests. -->
     <Compile Include="..\HartsyInference.Audio.Tests\Qwen3Asr\WordTimeBound.cs" Link="Shared\WordTimeBound.cs" />
   </ItemGroup>

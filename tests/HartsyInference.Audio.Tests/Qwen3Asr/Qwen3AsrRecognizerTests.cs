@@ -154,7 +154,7 @@ public sealed unsafe class Qwen3AsrRecognizerTests
         using CpuBackend alignerCpu = new();
         IBackend card = DispatchProxy.Create<IBackend, OnDevice>();
         ((OnDevice)(object)card).Kind = DeviceKind.Cuda(1);
-        IBackend aligner = HartsyInference.Diffusion.Tests.ForwardingBackend.Create(alignerCpu, intercept: card,
+        IBackend aligner = HartsyInference.Tests.Shared.ForwardingBackend.Create(alignerCpu, intercept: card,
             intercepted: new HashSet<string>(StringComparer.Ordinal) { "get_Device" });
         List<DeviceKind> stages = [];
         int whole = 0;

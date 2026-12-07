@@ -167,91 +167,14 @@ public sealed partial class Qwen4Model
         return o;
     }
 
-    /// <summary>Sparse MoE: a softmax router with top-k and renormalized weights, routed SwiGLU experts (gate rows first in the fused
-    /// <c>gate_up_proj</c>), and the shared expert scaled by its sigmoid gate. Routed experts go through the residency cache: a
-    /// resident expert is reused, and the least recently used ones are released when the budget is exceeded.</summary>
+    /// <summary>Sparse MoE through the layer's <see cref="MoeFeedForward"/>: softmax router with top-k and renormalized weights, gated
+    /// SwiGLU experts, and the shared expert scaled by its sigmoid gate. When a <see cref="MoeExpertOffload"/> is attached to the layer
+    /// the routed experts it does not hold run on the host or stream to the device; otherwise they run resident.</summary>
     private float[] MoeLayer(float[] h, int T, int layer)
     {
-        IBackend be = _layerBackends[layer];
-        string mp = Prefix + $"layers.{layer}.mlp.";
-        int E = _cfg.NumExperts, K = _cfg.NumExpertsPerTok, I = _cfg.MoeIntermediateSize, Is = _cfg.SharedExpertIntermediateSize, d = _d;
-        float[] logits = Lin(be, h, T, d, E, mp + "gate.weight");
-        using Tensor logitsT = HostMath.Tensor(logits, T, E);
-        using Tensor probsT = new(new TensorShape(T, E), DType.F32);
-        be.SoftmaxRows(probsT, logitsT, T, E);
-        float[] probs = probsT.AsReadOnlySpan<float>().ToArray();
-
-        // Route: per token the K largest probabilities (ties to the lower expert index), renormalized.
-        List<int>[] tokensOf = new List<int>[E];
-        List<float>[] weightOf = new List<float>[E];
-        for (int e = 0; e < E; e++) { tokensOf[e] = []; weightOf[e] = []; }
-        for (int t = 0; t < T; t++)
-        {
-            int[] order = new int[K];
-            bool[] taken = new bool[E];
-            for (int k = 0; k < K; k++)
-            {
-                int best = -1;
-                for (int e = 0; e < E; e++)
-                    if (!taken[e] && (best < 0 || probs[t * E + e] > probs[t * E + best])) best = e;
-                taken[best] = true;
-                order[k] = best;
-            }
-            float topSum = 0;
-            foreach (int e in order) topSum += probs[t * E + e];
-            foreach (int e in order)
-            {
-                tokensOf[e].Add(t);
-                weightOf[e].Add(probs[t * E + e] / topSum);
-            }
-        }
-
-        float[] outp = new float[T * d];
-        EnsureExpertGroupsResident(be, layer);
-        // Non-resident mode caches routed experts in the LRU; resident mode keeps every placed expert, so the cache stays out of it.
-        if (_releaseExperts) _experts.BeginLayer();
-        try
-        {
-            for (int e = 0; e < E; e++)
-            {
-                int n = tokensOf[e].Count;
-                if (n == 0) continue;
-                float[] x = new float[n * d];
-                for (int r = 0; r < n; r++) Array.Copy(h, tokensOf[e][r] * d, x, r * d, d);
-                Tensor gateW = _m[mp + $"experts.{e}.gate_proj.weight"], upW = _m[mp + $"experts.{e}.up_proj.weight"], downW = _m[mp + $"experts.{e}.down_proj.weight"];
-                if (_releaseExperts) _experts.Use(layer, e, [gateW, upW, downW]);
-                float[] gate = Lin(be, x, n, d, I, mp + $"experts.{e}.gate_proj.weight");
-                float[] up = Lin(be, x, n, d, I, mp + $"experts.{e}.up_proj.weight");
-                float[] act = SiluTimes(be, gate, up, n * I, I);
-                float[] expOut = Lin(be, act, n, I, d, mp + $"experts.{e}.down_proj.weight");
-                for (int r = 0; r < n; r++)
-                {
-                    int t = tokensOf[e][r];
-                    float weight = weightOf[e][r];
-                    for (int c = 0; c < d; c++) outp[t * d + c] += weight * expOut[r * d + c];
-                }
-            }
-        }
-        finally
-        {
-            if (_releaseExperts) _experts.EndLayer();
-        }
-
-        if (Is > 0)
-        {
-            float[] sg = Lin(be, h, T, d, Is, mp + "shared_expert.gate_proj.weight");
-            float[] su = Lin(be, h, T, d, Is, mp + "shared_expert.up_proj.weight");
-            float[] sAct = SiluTimes(be, sg, su, T * Is, Is);
-            float[] sOut = Lin(be, sAct, T, Is, d, mp + "shared_expert.down_proj.weight");
-            float[] dots = Lin(be, h, T, d, 1, mp + "shared_expert_gate.weight");
-            using Tensor dotT = HostMath.Tensor(dots, T, 1);
-            using Tensor gateT = new(new TensorShape(T, 1), DType.F32);
-            be.Sigmoid(gateT, dotT);
-            float[] gateScalar = gateT.AsReadOnlySpan<float>().ToArray();
-            for (int t = 0; t < T; t++)
-                for (int c = 0; c < d; c++) outp[t * d + c] += gateScalar[t] * sOut[t * d + c];
-        }
-        return outp;
+        using Tensor x = HostMath.Tensor(h, 1, T, _d);
+        using Tensor y = _moe[layer]!.Forward(_layerBackends[layer], x, T);
+        return y.AsReadOnlySpan<float>().ToArray();
     }
 
     /// <summary>Per-head RMSNorm through <see cref="HartsyInference.Core.Backends.IBackend.RmsNorm"/> with the folded <c>1 + w</c> weight.</summary>
@@ -273,14 +196,4 @@ public sealed partial class Qwen4Model
         return y;
     }
 
-    /// <summary><c>silu(gate) * up</c> over <paramref name="count"/> values, the SiLU through the backend.</summary>
-    private float[] SiluTimes(IBackend be, float[] gate, float[] up, int count, int width)
-    {
-        using Tensor gateT = HostMath.Tensor(gate, count / width, width);
-        using Tensor siluT = new(new TensorShape(count / width, width), DType.F32);
-        be.Silu(siluT, gateT);
-        float[] s = siluT.AsReadOnlySpan<float>().ToArray();
-        for (int i = 0; i < count; i++) s[i] *= up[i];
-        return s;
-    }
 }

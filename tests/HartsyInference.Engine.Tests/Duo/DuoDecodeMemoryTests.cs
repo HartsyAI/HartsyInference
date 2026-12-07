@@ -8,7 +8,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
 using HartsyInference.Diffusion.Models.Vae;
-using HartsyInference.Diffusion.Tests;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes;
