@@ -192,8 +192,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         {
             ArgumentNullException.ThrowIfNull(config);
             LlmPlacement? placement = options?.Placement;
-            if (placement is not null && placement.LayerCount != config.Text.NumLayers)
-                throw new ArgumentException($"The split covers {placement.LayerCount} layers; the model has {config.Text.NumLayers}.", nameof(options));
+            placement?.RequireCovers(config.Text.NumLayers, nameof(options));
             if (placement is { IsSingle: true } && backend is not null && !ReferenceEquals(placement.Stages[0].Backend, backend))
                 throw new ArgumentException("A one-stage placement must name the decoder's own backend; leave the placement unset instead.", nameof(options));
             IReadOnlyList<IBackend> stages = StageBackends(backend, placement);
