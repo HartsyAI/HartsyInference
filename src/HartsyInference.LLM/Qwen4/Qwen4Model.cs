@@ -86,7 +86,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>As <see cref="Load(string, IBackend, Func{Qwen4Config, Qwen4Config}?)"/>, but the projection matrices stay mapped
-    /// safetensors views in their stored dtype — see <see cref="LoadMapped(string, LlmPlacement, Qwen4LoadOptions, Func{Qwen4Config, Qwen4Config}?)"/>.</summary>
+    /// safetensors views in their stored dtype — see <see cref="LoadMapped(string, LlmPlacement, Qwen4LoadOptions, Func{Qwen4Config, Qwen4Config}?)"/>.
+    /// On CUDA, attach a <see cref="MoeExpertOffload"/> (<see cref="Transformer.IExpertOffloadTarget.AttachExpertOffload"/>) before the
+    /// first forward unless the whole checkpoint fits the device.</summary>
     public static Qwen4Model LoadMapped(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
