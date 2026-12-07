@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -10,7 +11,8 @@ namespace HartsyInference.Engine.Placement;
 /// <param name="Name">GGUF tensor name (<c>blk.3.ffn_gate_exps.weight</c>).</param>
 /// <param name="DType">Stored type.</param>
 /// <param name="Elements">Element count.</param>
-public readonly record struct TextTensorInfo(string Name, DType DType, long Elements);
+/// <param name="Width">The first dimension of the tensor as the header lists it (the row width of the per-layer PLE table, 128 for the 35B-A3B); 0 when not known.</param>
+public readonly record struct TextTensorInfo(string Name, DType DType, long Elements, long Width = 0);
 
 /// <summary>Reads a <see cref="TextPlacementDemand"/> from a GGUF header, following what the CUDA load path keeps on the device.</summary>
 /// <remarks>
@@ -35,7 +37,7 @@ public static class TextPlacementDemandReader
         probe.Load(path);
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
-        TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount))];
+        TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
         TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16);
         ActivationKind activation = GgufConfigFactory.MoeExpertActivation(arch);
         if (demand.ExpertBytes == 0 || !demand.ExpertsHostRunnable || MoeFeedForward.HostRunsExpertActivation(activation)) return demand;
@@ -113,8 +115,19 @@ public static class TextPlacementDemandReader
                     ffnWidth = Math.Max(ffnWidth, t.Elements / hidden);
             }
         }
-        long pleWidth = archValue("embedding_length_per_layer_input") ?? 0;
+        long pleWidth = PleEmbedDim(tensors, archValue);
         return (hidden * 4 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
+    }
+
+    /// <summary>The PLE layer's total embedding width. A qwen4exp file stores the per-head row width under <c>embedding_length_per_layer_input</c>,
+    /// so its total is the table's row width times the heads (the rule <c>Qwen4GgufConfig.PleEmbedDimOf</c> applies). Other PLE models keep their key.</summary>
+    private static long PleEmbedDim(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue)
+    {
+        long? ngramSize = archValue("ple.ngram_size");
+        long? headsPerNgram = archValue("ple.heads_per_ngram");
+        if (ngramSize is null || headsPerNgram is null) return archValue("embedding_length_per_layer_input") ?? 0;
+        long width = tensors.FirstOrDefault(static t => t.Name == "per_layer_token_embd.weight").Width;
+        return width * Qwen4Config.PleHeadsOf((int)ngramSize.Value, (int)headsPerNgram.Value);
     }
 
     /// <summary>Why the packed CPU kernels cannot run this model's experts in place, or null when they can: every <c>*_exps</c>

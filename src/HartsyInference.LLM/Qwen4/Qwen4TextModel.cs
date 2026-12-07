@@ -47,10 +47,10 @@ public sealed class Qwen4TextModel : IHostReferenceTextModel
     public static void RequireLoadable(string directory, long maxWeightBytes = MaxHostWeightBytes)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
-        Qwen4Config.FromJson(File.ReadAllText(Path.Combine(directory, "config.json")));
-        long bytes = Directory.EnumerateFiles(directory, "*.safetensors").Sum(LinkedFileLength.Of);
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(directory, "config.json")));
+        long bytes = Qwen4ReferenceModel.DecodedHostBytes(directory, cfg);
         if (bytes > maxWeightBytes)
-            throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of weights. The Qwen4 host reference loads every weight as F32 in host "
+            throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of F32 weights in host memory. The Qwen4 host reference loads every weight as F32 in host "
                 + $"memory and runs only checkpoints up to {maxWeightBytes / (1 << 20)} MiB; the released 35B-A3B checkpoint needs the device path, which is not built.");
         if (!File.Exists(Path.Combine(directory, TokenizerFile)))
             throw new HartsyInferenceException($"'{directory}' has no {TokenizerFile}, which the Qwen4 Text path needs to build its prompt.");
@@ -61,7 +61,7 @@ public sealed class Qwen4TextModel : IHostReferenceTextModel
     public static Qwen4TextModel Load(IBackend backend, string directory, int maxSequenceTokens) =>
         Load(backend, directory, maxSequenceTokens, MaxHostWeightBytes);
 
-    /// <summary>As <see cref="Load(IBackend, string, int)"/> with an explicit limit on the weight bytes the host reference accepts.</summary>
+    /// <summary>As <see cref="Load(IBackend, string, int)"/> with an explicit limit on the decoded F32 bytes the host reference accepts.</summary>
     internal static Qwen4TextModel Load(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes)
     {
         ArgumentNullException.ThrowIfNull(backend);

@@ -41,26 +41,41 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     /// <summary>Loads a Qwen4 checkpoint directory (<c>config.json</c> plus shards and an index), converting every tensor to F32.</summary>
     /// <exception cref="InvalidDataException">The config asks for a feature this reference does not build, or a needed tensor is missing.</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
-    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    /// <param name="loraAdapters">LoRA adapters requested on top of the checkpoint. Refused by name: the Qwen4 route has no adapter path.</param>
+    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null, IReadOnlyCollection<string>? loraAdapters = null)
     {
+        RefuseLora(loraAdapters);
         Qwen4Weights loaded = LoadWeights(dir, adjust);
         return new Qwen4ReferenceModel(loaded.Config, loaded.Weights, loaded.Ple, loaded.Owned);
     }
 
+    /// <summary>Refuses a LoRA request by name. The Qwen4 trunk has no PEFT application (see docs/Checklists/MODEL_STATUS_LLM.md, Qwen4 LoRA scope).</summary>
+    /// <exception cref="NotSupportedException">One or more adapters were requested.</exception>
+    internal static void RefuseLora(IReadOnlyCollection<string>? loraAdapters)
+    {
+        if (loraAdapters is { Count: > 0 })
+            throw new NotSupportedException($"LoRA is not built for Qwen4 (qwen4_moe): the trunk has no adapter path. Requested: {string.Join(", ", loraAdapters)}. "
+                + "Load the base checkpoint without adapters.");
+    }
+
     /// <summary>Reads a checkpoint into F32 tensors and the PLE layers, shared by the reference and the engine model. The returned
-    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller.</summary>
+    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller. A block-FP8 or ModelOpt NVFP4 weight is decoded to F32 here
+    /// (see <see cref="Qwen4QuantizedWeights"/>); the trunk reads F32 only.</summary>
     internal static Qwen4Weights LoadWeights(string dir, Func<Qwen4Config, Qwen4Config>? adjust)
     {
         ArgumentException.ThrowIfNullOrEmpty(dir);
-        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        string json = File.ReadAllText(Path.Combine(dir, "config.json"));
+        Qwen4Config cfg = Qwen4Config.FromJson(json);
         if (adjust is not null) cfg = adjust(cfg);
+        (int blockRows, int blockCols) = Qwen4Config.Fp8WeightBlock(json);
         Dictionary<string, string> weightMap = ReadWeightMap(dir);
         List<IDisposable> owned = [];
         try
         {
             // Files stay open: the n-gram table is read by row on demand, so its shards must outlive Load.
             Dictionary<string, IRowTable> fileOf = new(StringComparer.Ordinal);
-            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            Dictionary<string, SafeTensorFile> tensorFile = new(StringComparer.Ordinal);
+            List<(string Key, string Dtype)> plain = [];
             foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
             {
                 SafeTensorFile file = SafeTensorFile.Open(Path.Combine(dir, byFile.Key));
@@ -69,9 +84,36 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
                 {
                     if (!IsUsed(kv.Key, cfg)) continue;
                     fileOf[kv.Key] = file;
+                    tensorFile[kv.Key] = file;
                     if (IsLazy(kv.Key)) continue;
-                    w[kv.Key] = file.ReadF32(kv.Key, out _);
+                    plain.Add((kv.Key, file.DtypeOf(kv.Key)));
                 }
+            }
+
+            // A quantized weight reads its companions with it, so they are not tensors of their own: the ModelOpt NVFP4 scales of a packed
+            // weight, then the FP8 scale grid of every F8 tensor that is not one of those.
+            HashSet<string> companions = new(StringComparer.Ordinal);
+            foreach ((string key, string dtype) in plain)
+            {
+                if (dtype != Qwen4QuantizedWeights.Nvfp4PackedDtype || !key.EndsWith(".weight", StringComparison.Ordinal)) continue;
+                companions.Add(key + Qwen4QuantizedWeights.Nvfp4ScaleSuffix);
+                companions.Add(key + Qwen4QuantizedWeights.Nvfp4GlobalSuffix);
+            }
+            foreach ((string key, string dtype) in plain)
+            {
+                if (dtype == Qwen4QuantizedWeights.Fp8Dtype && !companions.Contains(key)) companions.Add(key + Qwen4QuantizedWeights.Fp8ScaleSuffix);
+            }
+
+            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            foreach ((string key, string dtype) in plain)
+            {
+                if (companions.Contains(key)) continue;
+                if (dtype == Qwen4QuantizedWeights.Fp8Dtype)
+                    w[key] = Qwen4QuantizedWeights.ReadFp8(tensorFile, key, blockRows, blockCols);
+                else if (dtype == Qwen4QuantizedWeights.Nvfp4PackedDtype && key.EndsWith(".weight", StringComparison.Ordinal))
+                    w[key] = Qwen4QuantizedWeights.ReadNvfp4(tensorFile, key);
+                else
+                    w[key] = tensorFile[key].ReadF32(key, out _);
             }
             return Finish(cfg, w, fileOf, owned);
         }
@@ -524,6 +566,25 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     {
         if (!key.StartsWith(Prefix, StringComparison.Ordinal) && !key.StartsWith("lm_head", StringComparison.Ordinal)) return false;
         return true;
+    }
+
+    /// <summary>The host bytes <see cref="LoadWeights"/> would hold for a checkpoint: every trunk tensor as F32 (the PLE tables stay on disk).
+    /// Quantized weights and their scales are counted at F32 too, which is the size the host reference allocates.</summary>
+    internal static long DecodedHostBytes(string dir, Qwen4Config cfg)
+    {
+        long total = 0;
+        foreach (string file in Directory.GetFiles(dir, "*.safetensors"))
+        {
+            using SafeTensorFile f = SafeTensorFile.Open(file);
+            foreach (string key in f.Keys)
+            {
+                if (!IsUsed(key, cfg) || IsLazy(key)) continue;
+                long elements = 1;
+                foreach (int d in f.ShapeOf(key)) elements *= d;
+                total += elements * sizeof(float);
+            }
+        }
+        return total;
     }
 
     /// <summary>The tensor keys a checkpoint needs in its shipped layout for this config: the loader's keys, the routed experts

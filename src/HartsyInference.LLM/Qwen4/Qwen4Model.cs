@@ -1,9 +1,9 @@
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
 using HartsyInference.ModelAssets.Gguf.Codecs;
+using HartsyInference.ModelAssets.Tokenizers;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -18,7 +18,24 @@ public sealed partial class Qwen4Model : IDisposable
 {
     private const string Prefix = "model.language_model.";
 
-    private readonly IBackend _backend;
+    /// <summary>The backend each decoder layer runs on: its stage's backend, one entry per layer.</summary>
+    private readonly IBackend[] _layerBackends;
+
+    /// <summary>The backend lm_head runs on: the last stage's. The final gated read is host code.</summary>
+    private readonly IBackend _outBackend;
+
+    /// <summary>True when routed experts are released after each use; false when they stay resident on their layer's device.</summary>
+    private readonly bool _releaseExperts;
+
+    /// <summary>True when the load uploaded every resident weight up front; false when lazy resident mode places each layer's expert groups on first use.</summary>
+    private readonly bool _preloadExperts;
+
+    /// <summary>Layers whose routed-expert groups are already placed on their device in lazy resident mode.</summary>
+    private readonly HashSet<int> _expertGroupsPlaced = [];
+
+    /// <summary>Device copies of resident stage weights, with the backend that holds each, so <see cref="Dispose"/> frees them by name.</summary>
+    private readonly List<(IBackend Backend, List<Tensor> Weights)> _deviceWeights = [];
+
     private readonly Qwen4Config _cfg;
 
     /// <summary>The parsed checkpoint config.</summary>
@@ -39,10 +56,13 @@ public sealed partial class Qwen4Model : IDisposable
     private readonly int _d, _n, _D, _r, _V;
     private bool _disposed;
 
-    private Qwen4Model(IBackend backend, Qwen4Weights loaded)
+    private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
-        _backend = backend;
         _cfg = loaded.Config;
+        _layerBackends = placement.BackendPerLayer();
+        _outBackend = placement.LastBackend;
+        _releaseExperts = !options.ResidentWeights;
+        _preloadExperts = options.PreloadExperts;
         _w = loaded.Weights;
         _m = loaded.Matrices;
         _valueOrder = loaded.ValueHeadOrder;
@@ -61,35 +81,118 @@ public sealed partial class Qwen4Model : IDisposable
     public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        RequireQwen4Backend(backend);
-        return FromWeights(backend, Qwen4ReferenceModel.LoadWeights(dir, adjust));
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust);
     }
 
-    /// <summary>Refuses a backend with no Qwen4 path by name. The CPU and CUDA backends have one; any other backend is refused before it runs an op.</summary>
-    internal static void RequireQwen4Backend(IBackend backend)
+    /// <summary>Loads a Qwen4 checkpoint directory across the stages of <paramref name="placement"/>: each stage's decoder layers run on its
+    /// backend, and lm_head runs on the last stage's. Every stage must be a CPU or CUDA backend; a split needs
+    /// <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
+    /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
+    /// <exception cref="NotSupportedException">A stage has no Qwen4 path, a split is not resident, or a stage's weights exceed its device budget.</exception>
+    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
-        if (backend is CpuBackend || backend.Device.IsCuda) return;
-        throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {backend.GetType().Name} has no Qwen4 path yet.");
+        ArgumentNullException.ThrowIfNull(placement);
+        return LoadOn(dir, _ => placement, options, adjust);
     }
+
+    /// <summary>Reads the config and refuses an unrunnable placement before any weight file is read.</summary>
+    private static Qwen4Model LoadOn(string dir, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options,
+        Func<Qwen4Config, Qwen4Config>? adjust)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        Qwen4Config cfg = ReadConfig(dir, adjust);
+        LlmPlacement placement = placementFor(cfg.NumLayers);
+        RequirePlacement(placement, options, cfg.NumLayers);
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
+        try
+        {
+            return FromWeights(placement, loaded, options);
+        }
+        catch
+        {
+            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            throw;
+        }
+    }
+
+    private static Qwen4Config ReadConfig(string dir, Func<Qwen4Config, Qwen4Config>? adjust)
+    {
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        return adjust is null ? cfg : adjust(cfg);
+    }
+
+    /// <summary>The one check a load runs before it reads weights: the placement tiles the layers, every stage is a CPU or CUDA backend, and a
+    /// split keeps its weights resident. Any other backend is refused before it runs an op.</summary>
+    internal static void RequirePlacement(LlmPlacement placement, Qwen4LoadOptions options, int numLayers)
+    {
+        placement.RequireCovers(numLayers, nameof(placement));
+        foreach (LlmStage stage in placement.Stages)
+        {
+            if (!stage.Backend.Device.IsCpu && !stage.Backend.Device.IsCuda)
+                throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {stage.Backend.Device} has no Qwen4 path yet.");
+        }
+        if (placement.Stages.Count > 1 && !options.ResidentWeights)
+            throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: a released expert is re-uploaded on every token, so the "
+                + "split would keep nothing on its devices.");
+    }
+
+    /// <summary>The CPU engine multiplies F32 matrices only: a packed matrix that this stage's layers, or lm_head on the last stage, would
+    /// multiply is refused by name.</summary>
+    private static void RequireF32ForCpu(LlmStage stage, bool last, Qwen4Weights loaded)
+    {
+        foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
+        {
+            if (!kv.Value.DType.IsQuantized) continue;
+            int layer = LayerOf(kv.Key);
+            bool mine = kv.Key == "lm_head.weight" ? last : layer >= stage.StartLayer && layer < stage.EndLayer;
+            if (mine)
+            {
+                throw new NotSupportedException($"Qwen4Model on the CPU backend (layers [{stage.StartLayer},{stage.EndLayer})) reads F32 "
+                    + $"matrices; '{kv.Key}' is {kv.Value.DType}, a packed quantized weight, which only the CUDA backend multiplies.");
+            }
+        }
+    }
+
+    /// <summary>The decoder layer a trunk key belongs to, or -1 for a key outside the layer stack.</summary>
+    private static int LayerOf(string key)
+    {
+        string head = Prefix + "layers.";
+        if (!key.StartsWith(head, StringComparison.Ordinal)) return -1;
+        int end = key.IndexOf('.', head.Length);
+        return end > head.Length && int.TryParse(key.AsSpan(head.Length, end - head.Length), out int layer) ? layer : -1;
+    }
+
+    /// <summary>The backend decoder layer <paramref name="layer"/> runs on.</summary>
+    internal IBackend LayerBackend(int layer) => _layerBackends[layer];
 
     /// <summary>Builds the trunk from already-read weights (the safetensors reader or <see cref="Qwen4GgufWeights"/>), taking ownership of them.</summary>
     /// <exception cref="NotSupportedException">The CPU backend was asked to multiply a quantized matrix: only the CUDA backend keeps quantized weights packed.</exception>
     internal static Qwen4Model FromWeights(IBackend backend, Qwen4Weights loaded)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        RequireQwen4Backend(backend);
-        if (backend is CpuBackend)
+        ArgumentNullException.ThrowIfNull(loaded);
+        return FromWeights(LlmPlacement.Single(backend, loaded.Config.NumLayers), loaded, new Qwen4LoadOptions());
+    }
+
+    /// <summary>Builds the trunk across the stages of <paramref name="placement"/>, taking ownership of <paramref name="loaded"/>. Callers run
+    /// <see cref="RequirePlacement"/> first; this checks what needs the weights: a packed matrix on a CPU stage, and each device stage's budget.
+    /// A refusal before the trunk exists leaves the weights with the caller; a refusal while placing resident stages disposes them through
+    /// <see cref="Dispose"/>, which frees whatever reached a device first.</summary>
+    /// <exception cref="NotSupportedException">A CPU stage would multiply a packed quantized weight, or a device stage does not fit its budget.</exception>
+    internal static Qwen4Model FromWeights(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(placement);
+        ArgumentNullException.ThrowIfNull(loaded);
+        ArgumentNullException.ThrowIfNull(options);
+        foreach (LlmStage stage in placement.Stages)
         {
-            foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
-            {
-                if (kv.Value.DType.IsQuantized)
-                    throw new NotSupportedException($"Qwen4Model on the CPU backend reads F32 matrices; '{kv.Key}' is {kv.Value.DType}, a packed quantized weight, which only the CUDA backend multiplies.");
-            }
+            if (stage.Backend.Device.IsCpu) RequireF32ForCpu(stage, ReferenceEquals(stage, placement.Stages[^1]), loaded);
         }
-        Qwen4Model model = new(backend, loaded);
+        Qwen4Model model = new(placement, loaded, options);
         try
         {
             model.BuildBackendParameters();
+            if (options.ResidentWeights) model.PlaceResidentStages(placement, options);
             return model;
         }
         catch
@@ -97,6 +200,84 @@ public sealed partial class Qwen4Model : IDisposable
             model.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Keeps each device stage's weights resident. Every stage's bytes must fit its device budget; all stages are checked before any
+    /// upload, so a refusal names the stage and uploads nothing. The stage's matrices are recorded for <see cref="Dispose"/> before any upload,
+    /// so a partial preload is still freed. With <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now; otherwise each layer's
+    /// routed experts are grouped on first use.</summary>
+    private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
+    {
+        List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];
+        foreach (LlmStage stage in placement.Stages)
+        {
+            if (stage.Backend.Device.IsCpu) continue;
+            bool last = ReferenceEquals(stage, placement.Stages[^1]);
+            List<KeyValuePair<string, Tensor>> matrices = StageMatrices(stage.StartLayer, stage.EndLayer, last);
+            long need = 0;
+            foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
+            long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
+            if (need > budget)
+            {
+                throw new NotSupportedException($"Qwen4 layers [{stage.StartLayer},{stage.EndLayer}){(last ? " and lm_head" : "")} need "
+                    + $"{need >> 20} MB on {stage.Backend.Device}, but its budget is {Math.Max(budget, 0) >> 20} MB "
+                    + $"({usage.FreeBytes >> 20} MB free less headroom). Spread the layers over more devices, or load without ResidentWeights.");
+            }
+            plans.Add((stage.Backend, matrices));
+            _deviceWeights.Add((stage.Backend, matrices.Select(kv => kv.Value).ToList()));
+        }
+        foreach ((IBackend backend, List<KeyValuePair<string, Tensor>> matrices) in plans)
+        {
+            if (options.PreloadExperts) backend.PreloadWeightGroups(PreloadGroups(matrices));
+        }
+    }
+
+    /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.</summary>
+    private List<KeyValuePair<string, Tensor>> StageMatrices(int start, int end, bool last)
+    {
+        List<KeyValuePair<string, Tensor>> matrices = [];
+        foreach (KeyValuePair<string, Tensor> kv in _m)
+        {
+            int layer = LayerOf(kv.Key);
+            bool mine = kv.Key == "lm_head.weight" ? last : layer >= start && layer < end;
+            if (mine) matrices.Add(kv);
+        }
+        return matrices;
+    }
+
+    /// <summary>Groups routed experts by projection (one device allocation per projection, one member per expert); other weights stand alone.</summary>
+    private static List<IReadOnlyList<Tensor>> PreloadGroups(List<KeyValuePair<string, Tensor>> matrices)
+    {
+        Dictionary<string, List<Tensor>> groups = new(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, Tensor> kv in matrices)
+        {
+            string group = kv.Key;
+            int experts = group.IndexOf(".experts.", StringComparison.Ordinal);
+            if (experts >= 0)
+            {
+                int index = experts + ".experts.".Length;
+                group = group[..index] + group[(group.IndexOf('.', index) + 1)..];
+            }
+            if (!groups.TryGetValue(group, out List<Tensor>? members)) groups[group] = members = [];
+            members.Add(kv.Value);
+        }
+        return [.. groups.Values.Cast<IReadOnlyList<Tensor>>()];
+    }
+
+    /// <summary>Places one layer's routed experts as grouped allocations on first use in lazy resident mode, so the device allocates the
+    /// same grouped slabs the budget was checked against instead of one allocation per expert.</summary>
+    private void EnsureExpertGroupsResident(IBackend backend, int layer)
+    {
+        if (_releaseExperts || _preloadExperts || backend.Device.IsCpu || _expertGroupsPlaced.Contains(layer)) return;
+        List<KeyValuePair<string, Tensor>> experts = [];
+        string head = Prefix + $"layers.{layer}.mlp.experts.";
+        foreach (KeyValuePair<string, Tensor> kv in _m)
+        {
+            if (kv.Key.StartsWith(head, StringComparison.Ordinal)) experts.Add(kv);
+        }
+        if (experts.Count > 0) backend.PreloadWeightGroups(PreloadGroups(experts));
+        _expertGroupsPlaced.Add(layer);
     }
 
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>
@@ -115,10 +296,21 @@ public sealed partial class Qwen4Model : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        foreach (Tensor t in _tensors.Values) t.Dispose();
-        _tensors.Clear();
-        foreach (IDisposable d in _owned) d.Dispose();
-        _owned.Clear();
+        // A resident weight's device copy is released by name, on the backend that holds it, not by disposing the tensor.
+        // The host tensors and owned files are released even when a backend is already gone.
+        try
+        {
+            foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
+            _deviceWeights.Clear();
+            foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
+        }
+        finally
+        {
+            foreach (Tensor t in _tensors.Values) t.Dispose();
+            _tensors.Clear();
+            foreach (IDisposable d in _owned) d.Dispose();
+            _owned.Clear();
+        }
     }
 
     /// <summary>Parameters the backend reads as tensors. The Qwen4 norms apply <c>1 + w</c>, folded here once so
@@ -166,29 +358,30 @@ public sealed partial class Qwen4Model : IDisposable
     public float[] Project(float[] hidden, int rows)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return Lin(hidden, rows, _d, _V, "lm_head.weight");
+        return Lin(_outBackend, hidden, rows, _d, _V, "lm_head.weight");
     }
 
-    /// <summary>A projection <c>y = x Wᵀ</c> on the backend: <paramref name="x"/> is <c>[rows, inDim]</c> host F32, the result
+    /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="backend"/>: <paramref name="x"/> is <c>[rows, inDim]</c> host F32, the result
     /// <c>[rows, outDim]</c>. The weight is the matrix <paramref name="key"/> of the checkpoint, as held (packed or F32).</summary>
-    private float[] Lin(ReadOnlySpan<float> x, int rows, int inDim, int outDim, string key)
+    private float[] Lin(IBackend backend, ReadOnlySpan<float> x, int rows, int inDim, int outDim, string key)
     {
         Tensor weight = _m[key];
         using Tensor xT = HostMath.Tensor(x, rows, inDim);
         using Tensor yT = new(new TensorShape(rows, outDim), DType.F32);
-        _backend.Linear(yT, xT, weight, null);
+        backend.Linear(yT, xT, weight, null);
         return yT.AsReadOnlySpan<float>().ToArray();
     }
 
-    private float[] Hidden(int[] ids, List<float[]>? streams)
+    private float[] Hidden(int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null, int[]? positions = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         int T = ids.Length;
-        float[] x = Embed(ids, T);
+        float[] x = Embed(ids, T, imageTokenId, imageRows);
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
+            IBackend be = _layerBackends[i];
             if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
             {
                 float[] delta = ple.Forward(x, ids);
@@ -199,14 +392,14 @@ public sealed partial class Qwen4Model : IDisposable
             // Attention (or Gated DeltaNet) behind the attention gated residual.
             float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
             ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
-            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i) : AttentionLayer(attnIn, T, i);
-            x = Mix(x, attnInject, sub, T);
+            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i) : AttentionLayer(attnIn, T, i, positions);
+            x = Mix(be, x, attnInject, sub, T);
 
             // MoE behind the MLP gated residual.
             float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
             ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
             float[] ffn = MoeLayer(mlpIn, T, i);
-            x = Mix(x, mlpInject, ffn, T);
+            x = Mix(be, x, mlpInject, ffn, T);
 
             streams?.Add((float[])x.Clone());
         }
@@ -217,19 +410,30 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>The residual stream of every token: the embedding row, replicated into each of the <c>n</c> groups. A quantized table is
-    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened.</summary>
-    private float[] Embed(int[] ids, int T)
+    /// decoded one row at a time by its codec (rows are whole blocks), so the table is never widened. Image rows, when given, are written
+    /// over the placeholders by <see cref="VisionTokenSplice.Apply"/> (the reference's masked scatter) before the replication.</summary>
+    private float[] Embed(int[] ids, int T, int imageTokenId = -1, float[]? imageRows = null)
     {
         Tensor table = _m[Prefix + "embed_tokens.weight"];
-        float[] x = new float[T * _D];
+        float[] rows = new float[T * _d];
         float[] row = new float[_d];
         for (int t = 0; t < T; t++)
         {
             int id = ids[t];
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
             EmbedRow(table, id, row);
-            for (int g = 0; g < _n; g++) Array.Copy(row, 0, x, t * _D + g * _d, _d);
+            Array.Copy(row, 0, rows, t * _d, _d);
         }
+        if (imageRows is not null)
+        {
+            using Tensor embeds = HostMath.Tensor(rows, T, _d);
+            using Tensor features = HostMath.Tensor(imageRows, imageRows.Length / _d, _d);
+            VisionTokenSplice.Apply(embeds, ids, imageTokenId, [features]);
+            rows = embeds.AsReadOnlySpan<float>().ToArray();
+        }
+        float[] x = new float[T * _D];
+        for (int t = 0; t < T; t++)
+            for (int g = 0; g < _n; g++) Array.Copy(rows, t * _d, x, t * _D + g * _d, _d);
         return x;
     }
 
@@ -261,7 +465,7 @@ public sealed partial class Qwen4Model : IDisposable
     }
 
     /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.</summary>
-    private float[] Mix(float[] residual, float[] inject, float[] sub, int T)
+    private float[] Mix(IBackend backend, float[] residual, float[] inject, float[] sub, int T)
     {
         float[] identity = new float[T * _n * _n];
         for (int t = 0; t < T; t++)
@@ -271,7 +475,7 @@ public sealed partial class Qwen4Model : IDisposable
         using Tensor postT = HostMath.Tensor(inject, T, _n);
         using Tensor combT = HostMath.Tensor(identity, T, _n, _n);
         using Tensor outT = new(new TensorShape(T, _n, _d), DType.F32);
-        _backend.HcPostMix(outT, subT, resT, postT, combT);
+        backend.HcPostMix(outT, subT, resT, postT, combT);
         return outT.AsReadOnlySpan<float>().ToArray();
     }
 }
