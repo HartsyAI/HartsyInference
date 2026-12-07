@@ -14,7 +14,8 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// CPU F32 (reference), CPU on the Q8_0 weights dequantized back to F32 (quantization error only), CUDA F32 and CUDA packed Q8_0 on
 /// the device named by QWEN4_CUDA_ORDINAL. It writes every position's top-5 (id, logit) per arm to QWEN4_NUMERICS_OUT as JSON.
 /// Stated before the run: CUDA F32 within 1e-3 absolute of the CPU reference (the parity tests' bound); CUDA packed Q8_0 within relative
-/// RMS 0.03 of the CPU reference (the packed test's bound); every top-1 flip inside a 1e-3 tie band of the reference.</summary>
+/// RMS 0.03 of the CPU reference (the packed test's bound). Post-hoc, inherited from Qwen4PackedQ8Tests after a flip at a 3.4e-4 margin:
+/// every top-1 flip sits inside a 1e-3 tie band of the reference.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class Qwen4NumericsProbeTests
 {
@@ -24,7 +25,7 @@ public sealed class Qwen4NumericsProbeTests
     [CudaFact]
     public void Probe_TinyLogits_PerPosition_CpuRef_CpuDequant_CudaF32_CudaPackedQ8()
     {
-        int ordinal = int.Parse(Environment.GetEnvironmentVariable("QWEN4_CUDA_ORDINAL") ?? "0");
+        if (!int.TryParse(Environment.GetEnvironmentVariable("QWEN4_CUDA_ORDINAL"), out int ordinal)) ordinal = 0;
         string outPath = Environment.GetEnvironmentVariable("QWEN4_NUMERICS_OUT")
             ?? Path.Combine(Path.GetTempPath(), $"qwen4-numerics-cuda{ordinal}.json");
         int[] ids = Qwen4EngineParityTests.ReadIds(FixtureRoot);
@@ -40,14 +41,20 @@ public sealed class Qwen4NumericsProbeTests
 
         float[] cpuDeq;
         Qwen4Weights deq = Qwen4ReferenceModel.LoadWeights(Dir, null);
-        Qwen4PackedQ8Tests.PackMatrices(deq);
-        DequantizeMatrices(deq);
-        using (IBackend cpu = new CpuBackend())
-        using (Qwen4Model m = Qwen4Model.FromWeights(cpu, deq))
+        try
         {
-            cpuDeq = m.Logits(ids);
+            Qwen4PackedQ8Tests.PackMatrices(deq);
+            DequantizeMatrices(deq);
+            using (IBackend cpu = new CpuBackend())
+            using (Qwen4Model m = Qwen4Model.FromWeights(cpu, deq))
+            {
+                cpuDeq = m.Logits(ids);
+            }
         }
-        foreach (IDisposable d in deq.Owned) d.Dispose();
+        finally
+        {
+            foreach (IDisposable d in deq.Owned) d.Dispose();
+        }
 
         float[] cudaF32;
         using (IBackend cuda = new CudaBackend(ordinal, CudaPtxDirectory.Resolve()))
@@ -58,13 +65,19 @@ public sealed class Qwen4NumericsProbeTests
 
         float[] cudaQ8;
         Qwen4Weights q = Qwen4ReferenceModel.LoadWeights(Dir, null);
-        Assert.True(Qwen4PackedQ8Tests.PackMatrices(q) > 0, "no matrix was packed");
-        using (IBackend cuda = new CudaBackend(ordinal, CudaPtxDirectory.Resolve()))
-        using (Qwen4Model m = Qwen4Model.FromWeights(cuda, q))
+        try
         {
-            cudaQ8 = m.Logits(ids);
+            Assert.True(Qwen4PackedQ8Tests.PackMatrices(q) > 0, "no matrix was packed");
+            using (IBackend cuda = new CudaBackend(ordinal, CudaPtxDirectory.Resolve()))
+            using (Qwen4Model m = Qwen4Model.FromWeights(cuda, q))
+            {
+                cudaQ8 = m.Logits(ids);
+            }
         }
-        foreach (IDisposable d in q.Owned) d.Dispose();
+        finally
+        {
+            foreach (IDisposable d in q.Owned) d.Dispose();
+        }
 
         int rows = cpuRef.Length / vocab;
         List<object> positions = new(rows);
@@ -126,11 +139,14 @@ public sealed class Qwen4NumericsProbeTests
 
         Assert.True(f32MaxAbs <= 1e-3, $"CUDA F32 logits max abs diff {f32MaxAbs:G6} vs CPU (bound 1e-3); written to {outPath}");
         Assert.True(q8RelRms <= 0.03, $"CUDA packed Q8_0 logits relRMS {q8RelRms:G6} vs CPU (bound 0.03); written to {outPath}");
-        for (int r = 0; r < rows; r++)
+        foreach ((string arm, float[] logits) in new[] { ("cpu_dequant", cpuDeq), ("cuda_f32", cudaF32), ("cuda_q8", cudaQ8) })
         {
-            int off = r * vocab;
-            if (ArgMax(cpuRef, off, vocab) != ArgMax(cudaQ8, off, vocab))
-                Assert.True(Margin(cpuRef, off, vocab) < 1e-3f, $"top-1 flip outside the tie band at position {r}; written to {outPath}");
+            for (int r = 0; r < rows; r++)
+            {
+                int off = r * vocab;
+                if (ArgMax(cpuRef, off, vocab) != ArgMax(logits, off, vocab))
+                    Assert.True(Margin(cpuRef, off, vocab) < 1e-3f, $"top-1 flip outside the tie band at position {r} ({arm}); written to {outPath}");
+            }
         }
     }
 

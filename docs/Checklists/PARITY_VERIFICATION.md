@@ -690,9 +690,9 @@ Records: 35B Q4_K_M GGUF, 5 prompt ids, 32 greedy steps, from the GPU box (`/mnt
 | RTX 3060 (PCI 03:00.0) | 2.38e-7 | 0.01345 | 0.00452 | 1, position 7, CPU margin 3.44e-4 (inside 1e-3 band) |
 | RTX 4090 (PCI 04:00.0) | 3.79e-4 | 0.01338 | 0.00450 | 1, position 7, same |
 
-CPU-dequantized weights vs CPU reference: relRMS 0.01246, so the Q8 quantization itself is the largest error source at this size, and the device kernels add 0.0045.
+CPU-dequantized weights vs CPU reference: relRMS 0.01246, so the Q8 quantization itself is the largest error source at this size, and the device kernels contribute relRMS 0.0045 against the dequantized reference (the two combine roughly in quadrature to the 0.0134 total).
 
-Reading: at tiny scale both cards are within the stated tolerances, and both flip the same near-tie position. The 4090 F32 error is about 1,600 times the 3060's (3.8e-4 against 2.4e-7); it is inside the bound but its cause is not yet identified. The tiny fixture does not use the real 35B shapes or Q4_K experts, so this does not show the 35B step-8 flip is numerical.
+Reading: at tiny scale both cards are within the stated tolerances, and both flip the same near-tie position. The 4090 F32 error is about 1,600 times the 3060's (3.8e-4 against 2.4e-7); it is inside the bound but its cause is not yet identified. The leading suspect is TF32: the probe has not yet been rerun on the 4090 with TF32 off for GEMM and SDPA (the `Tf32Gemm=… Tf32Sdpa=…` startup line names the knobs); a drop to about 1e-7 would identify it, and TF32 would then be a direct candidate for the step-0 0.117 delta on the 35B. The tiny fixture does not use the real 35B shapes or Q4_K experts, so this does not show the 35B step-8 flip is numerical.
 
 **Still open:** the device-level comparison on the real 35B GGUF (a per-layer residual checksum at step 0 to find where the 3060 departs; the split result points at layers 0-25). Both real-model runs need the user's yes in their own session.
 
