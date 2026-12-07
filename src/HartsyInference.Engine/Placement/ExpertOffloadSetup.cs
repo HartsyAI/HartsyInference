@@ -65,12 +65,14 @@ public static class ExpertOffloadSetup
         {
             throw new HartsyInferenceException($"Expert offload needs a CUDA backend; this model runs on {backend.Capabilities.Name}.");
         }
-        MoeExpertOffload offload = CudaMoeOffload.Create(cuda, budgetBytes, model.ExpertHiddenSize, model.ExpertIntermediateSize, experts);
+        // Materialize once: Create, the byte sum and a re-run-safe attach all read the same tensors.
+        List<Tensor> expertList = [.. experts];
+        MoeExpertOffload offload = CudaMoeOffload.Create(cuda, budgetBytes, model.ExpertHiddenSize, model.ExpertIntermediateSize, expertList);
         try
         {
             IReadOnlyList<(int Layer, int ExpertCount)> layers = attach(offload);
             int numExperts = layers.Count == 0 ? 0 : layers.Max(static l => l.ExpertCount);
-            long expertBytes = experts.Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
+            long expertBytes = expertList.Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
             int totalExperts = layers.Sum(static l => l.ExpertCount);
             long perExpert = Math.Max(1, expertBytes / Math.Max(1, totalExperts));
             int perLayer = (int)Math.Min(numExperts, budgetBytes / perExpert / Math.Max(1, layers.Count));

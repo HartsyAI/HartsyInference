@@ -103,6 +103,36 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
+    public void ExpertOffload_OnlyTheStageWhoseExpertsExceedItsRoom_IsFlagged_WithThatRoomAsBudget()
+    {
+        // Two stages of two layers: 100 MiB dense and 500 MiB of experts per layer, 1 GiB lm_head on the last stage.
+        // cuda:0's 2 GiB leaves 1848 MiB after its dense share — the 1000 MiB of experts fit, no offload. cuda:1's 2 GiB
+        // leaves 824 MiB after lm_head and its dense share — the experts do not, so it offloads with that room as budget.
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(500 * Mib, 4)];
+
+        (bool[] offloaded, long[] budgets) = TextService.PlanQwen4ExpertOffload(plan, [2 * Gib, 2 * Gib], dense, expert, Gib);
+
+        Assert.Equal([false, true], offloaded);
+        Assert.Equal(0, budgets[0]);
+        Assert.Equal(Gib - 200 * Mib, budgets[1]);
+    }
+
+    [Fact]
+    public void ExpertOffload_NoStageOffloads_WhenEveryExpertFitsItsRoom()
+    {
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(100 * Mib, 4)];
+
+        (bool[] offloaded, long[] budgets) = TextService.PlanQwen4ExpertOffload(plan, [Gib, 2 * Gib], dense, expert, Gib);
+
+        Assert.Equal([false, false], offloaded);
+        Assert.Equal([0L, 0L], budgets);
+    }
+
+    [Fact]
     public void Placement_SplitOffload_AllResident_WhenTheWeightsFit()
     {
         // 40 GB of weights on two 24 GB cards: every expert stays resident, so the plain split is the plan.

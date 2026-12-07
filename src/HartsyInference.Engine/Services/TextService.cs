@@ -623,6 +623,10 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The GGUF architecture of the Qwen4 trunk. One device loads through the SSM branch; two or more devices load through <see cref="LoadQwen4Split"/>.</summary>
     private const string Qwen4GgufArchitecture = SsmLanguageModel.Qwen4GgufArchitecture;
 
+    /// <summary>Expert-cache budget when the device leaves no room: the smallest positive budget <see cref="CudaExpertCache"/> accepts,
+    /// so the offload still attaches and every routed expert runs on the host rather than lazy-uploading until out of memory.</summary>
+    private const long HostOnlyExpertCacheBytes = 1;
+
     /// <summary>Plans the Qwen4 layer split over <paramref name="devices"/> in pipeline order: each stage's share of the layers follows its
     /// budget — its device budget less lm_head on the last stage — walked over the checkpoint's real per-layer bytes, so uneven layers (the
     /// linear-attention blocks are smaller than the full-attention ones) land where the bytes say. Refuses a plan whose stage would not fit its
@@ -710,6 +714,30 @@ public sealed partial class TextService : ITextService, IDisposable
             }
         }
         return plan;
+    }
+
+    /// <summary>Which stages of a dense-planned Qwen4 split must offload their routed experts, and each stage's expert-cache
+    /// budget: a stage offloads when its expert bytes exceed the room its device budget leaves after its dense share (and lm_head
+    /// on the last stage); the budget is that room, clamped at zero. Pure: the plan, budgets and per-layer byte split are the
+    /// inputs.</summary>
+    internal static (bool[] Offloaded, long[] ExpertBudgets) PlanQwen4ExpertOffload(IReadOnlyList<LlmStagePlan> plan,
+        IReadOnlyList<long> deviceBudgets, IReadOnlyList<long> perLayerDense, IReadOnlyList<long> perLayerExpert, long headBytes)
+    {
+        bool[] offloaded = new bool[plan.Count];
+        long[] expertBudgets = new long[plan.Count];
+        for (int s = 0; s < plan.Count; s++)
+        {
+            LlmStagePlan stage = plan[s];
+            long denseNeed = s == plan.Count - 1 ? headBytes : 0, expertNeed = 0;
+            for (int l = stage.StartLayer; l < stage.EndLayer; l++) { denseNeed += perLayerDense[l]; expertNeed += perLayerExpert[l]; }
+            long room = deviceBudgets[s] - denseNeed;
+            if (expertNeed > Math.Max(0, room))
+            {
+                offloaded[s] = true;
+                expertBudgets[s] = Math.Max(0, room);
+            }
+        }
+        return (offloaded, expertBudgets);
     }
 
     /// <summary>Architectures that load on one device only: the state-space models without a layer split and the looped decoders,
@@ -1309,24 +1337,21 @@ public sealed partial class TextService : ITextService, IDisposable
         }
 
         // A stage offloads when its routed experts exceed the room its budget leaves after the dense weights and lm_head.
-        bool[] offloaded = new bool[plan.Count];
-        long[] expertBudgets = new long[plan.Count];
+        (bool[] offloaded, long[] expertBudgets) = expertsOffloaded
+            ? PlanQwen4ExpertOffload(plan, budgets, perLayerDense, perLayerExpert, headBytes)
+            : (new bool[plan.Count], new long[plan.Count]);
+        expertsOffloaded = expertsOffloaded && offloaded.Any(static b => b);
+
         if (expertsOffloaded)
         {
-            for (int s = 0; s < plan.Count; s++)
-            {
-                LlmStagePlan stage = plan[s];
-                bool last = s == plan.Count - 1;
-                long denseNeed = last ? headBytes : 0, expertNeed = 0;
-                for (int l = stage.StartLayer; l < stage.EndLayer; l++) { denseNeed += perLayerDense[l]; expertNeed += perLayerExpert[l]; }
-                long room = budgets[s] - denseNeed;
-                if (expertNeed > Math.Max(0, room))
-                {
-                    offloaded[s] = true;
-                    expertBudgets[s] = Math.Max(0, room);
-                }
-            }
-            expertsOffloaded = offloaded.Any(static b => b);
+            // Fail before any backend exists: the planner's route refuses this combination, and an explicit device
+            // list must not discover it at the first host miss, after a multi-GB load across every card.
+            string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
+                header.Descriptors.Values.Where(static d => d.Name.Contains("_exps.", StringComparison.Ordinal)).Select(static d => d.DType),
+                header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length"),
+                header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.expert_feed_forward_length"));
+            if (hostReason is not null)
+                throw new NotSupportedException($"Qwen4 expert offload on '{path}': {hostReason}");
         }
 
         List<LlmStage> stages = new(plan.Count);
@@ -1361,21 +1386,10 @@ public sealed partial class TextService : ITextService, IDisposable
                         + $"{denseGb} GB dense resident.");
                     slot.ExpertOffloads.Add(ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
                         trunk.EnumerateStageDenseGroups(stagePlan.StartLayer, stagePlan.EndLayer, s == plan.Count - 1),
-                        Math.Max(1, expertBudgets[s]), stagePlan.StartLayer, stagePlan.EndLayer,
+                        Math.Max(HostOnlyExpertCacheBytes, expertBudgets[s]), stagePlan.StartLayer, stagePlan.EndLayer,
                         $"[TextService] Qwen4 stage {stagePlan.Device}"));
                 }
                 slot.CacheWeightCastsApplied = false;
-            }
-
-            if (expertsOffloaded)
-            {
-                // The planner checks this on its route; an explicit device list bypasses it, so warn here instead of
-                // discovering at the first host miss that the CPU kernels cannot run these experts.
-                Qwen4Model trunk = ((Qwen4SsmModel)ssm.Model).Trunk;
-                string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
-                    trunk.EnumerateExpertWeights().Select(static t => t.DType), trunk.Config.HiddenSize, trunk.Config.MoeIntermediateSize);
-                if (hostReason is not null)
-                    Logs.Warning($"[TextService] Qwen4 expert offload on '{path}': {hostReason}");
             }
 
             slot.PreloadRedundantWeightSplitsApplied = null;
@@ -1384,8 +1398,8 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         catch
         {
-            // A half-attached trunk must not stay in the slot: the stage backends are the slot's now, so UnloadSlot
-            // disposes them with everything else, as the single-device loader does.
+            // A half-attached trunk must not stay in the slot. UnloadSlot frees what was attached; when the load itself
+            // threw, the stage backends stay parked on the slot and the next load's DisposeStageBackends releases them.
             UnloadSlot(slot);
             throw;
         }
@@ -2042,7 +2056,7 @@ public sealed partial class TextService : ITextService, IDisposable
             // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an
             // out-of-memory mid-generation. A one-byte cache holds nothing and runs every expert on the host instead.
             Logs.Warning("[TextService] Qwen4 expert offload has no device memory for a cache; every routed expert runs on the host.");
-            budget = 1;
+            budget = HostOnlyExpertCacheBytes;
         }
         try
         {
