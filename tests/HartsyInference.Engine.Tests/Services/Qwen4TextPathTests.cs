@@ -70,22 +70,35 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
-    public void Placement_TensorParallelOffloadAndANonCudaSplit_AreRefusedByName()
+    public void Split_TheLastStageBudgetIsChargedForLmHead_BeforeLayersAreDivided()
     {
-        NotSupportedException tp = Assert.Throws<NotSupportedException>(() =>
-            TextService.RequireQwen4Placement("cuda:0", ["cuda:0"], tensorParallelDegree: 2, TextPlacementMode.Split));
-        Assert.Contains("tensor-parallel", tp.Message);
+        // 20 GiB and 4 GiB with 20000 MB of layers and a 1 GiB head: the whole model fits only because the last stage's
+        // layer share is computed after lm_head comes out of its 4 GiB. A split that ignored the head would refuse it.
+        long[] perLayer = [.. Enumerable.Repeat(500 * Mib, 40)];
 
+        IReadOnlyList<LlmStagePlan> plan = TextService.PlanQwen4Split(["cuda:0", "cuda:1"], [20 * Gib, 4 * Gib], perLayer, headBytes: Gib);
+
+        Assert.Equal(2, plan.Count);
+        Assert.Equal(0, plan[0].StartLayer);
+        Assert.Equal(40, plan[1].EndLayer);
+        long lastNeed = Gib;
+        for (int l = plan[1].StartLayer; l < plan[1].EndLayer; l++) lastNeed += perLayer[l];
+        Assert.True(lastNeed <= 4 * Gib, $"last stage needs {lastNeed >> 20} MB against its 4 GiB budget");
+    }
+
+    [Fact]
+    public void Placement_AnExplicitOffload_IsRefusedByName_AndOtherPlacementsPass()
+    {
+        // Tensor parallelism needs no refusal: qwen4exp is single-device-only, so the engine's TP degree never applies.
+        // Only a request that itself asks for offload is refused; an engine-wide Offload default does not reach here.
         NotSupportedException offload = Assert.Throws<NotSupportedException>(() =>
-            TextService.RequireQwen4Placement("cuda:0", ["cuda:0"], tensorParallelDegree: 1, TextPlacementMode.Offload));
+            TextService.RequireQwen4Placement("offload"));
         Assert.Contains("expert-offload", offload.Message);
 
-        NotSupportedException cpu = Assert.Throws<NotSupportedException>(() =>
-            TextService.RequireQwen4Placement("cpu", ["cpu", "cuda:0"], tensorParallelDegree: 1, TextPlacementMode.Split));
-        Assert.Contains("CUDA devices only", cpu.Message);
-
-        TextService.RequireQwen4Placement("cuda:0", ["cuda:0"], tensorParallelDegree: 1, TextPlacementMode.Split);
-        TextService.RequireQwen4Placement("cuda:0", ["cuda:0", "cuda:1"], tensorParallelDegree: 1, TextPlacementMode.Split);
+        TextService.RequireQwen4Placement(null);
+        TextService.RequireQwen4Placement("auto");
+        TextService.RequireQwen4Placement("gpu");
+        TextService.RequireQwen4Placement("split");
     }
 
     [Fact]

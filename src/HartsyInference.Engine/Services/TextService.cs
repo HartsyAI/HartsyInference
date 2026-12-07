@@ -623,26 +623,20 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The GGUF architecture of the Qwen4 trunk. One device loads through the SSM branch; two or more devices load through <see cref="LoadQwen4Split"/>.</summary>
     private const string Qwen4GgufArchitecture = "qwen4exp";
 
-    /// <summary>Refuses, by name, a qwen4exp placement the trunk cannot run: tensor parallelism, expert offload, and a layer split over anything but CUDA devices.</summary>
-    internal static void RequireQwen4Placement(string deviceKey, IReadOnlyList<string> shardDevices, int tensorParallelDegree, TextPlacementMode mode)
+    /// <summary>Refuses, by name, a qwen4exp request the trunk cannot run: an explicit expert-offload placement. Tensor parallelism needs no
+    /// refusal — qwen4exp is single-device-only, so the engine's TP degree never applies to it — and a non-CUDA shard is already refused by
+    /// <see cref="ValidateShardDevices"/> before this runs.</summary>
+    internal static void RequireQwen4Placement(string? requestedPlacement)
     {
-        if (tensorParallelDegree > 1)
-            throw new NotSupportedException($"Qwen4 (qwen4exp) has no tensor-parallel path; the engine's tensor-parallel degree is {tensorParallelDegree}.");
-        if (mode == TextPlacementMode.Offload)
+        if (TextPlacementModes.Parse(requestedPlacement) == TextPlacementMode.Offload)
             throw new NotSupportedException("Qwen4 (qwen4exp) has no expert-offload path yet; load it with the default placement.");
-        if (shardDevices.Count >= 2)
-        {
-            foreach (string device in shardDevices)
-            {
-                if (BackendFactory.Kind(device) != "cuda")
-                    throw new NotSupportedException($"A Qwen4 (qwen4exp) layer split runs on CUDA devices only; '{device}' is not one (device '{deviceKey}').");
-            }
-        }
     }
 
-    /// <summary>Plans the Qwen4 layer split over <paramref name="devices"/> in pipeline order: layer ranges proportional to each device's budget
-    /// (<see cref="LlmPlacement.DeviceBudget"/>), with lm_head charged to the last stage. Refuses a plan whose stage would not fit its budget, naming the
-    /// stage and both sizes, so the engine never hands the trunk a split it would then refuse. Pure: the budgets and the checkpoint's bytes are the inputs.</summary>
+    /// <summary>Plans the Qwen4 layer split over <paramref name="devices"/> in pipeline order: each stage's share of the layers follows its
+    /// budget — its device budget less lm_head on the last stage — walked over the checkpoint's real per-layer bytes, so uneven layers (the
+    /// linear-attention blocks are smaller than the full-attention ones) land where the bytes say. Refuses a plan whose stage would not fit its
+    /// budget, naming the stage and both sizes, so the engine never hands the trunk a split it would then refuse. Pure: the budgets and the
+    /// checkpoint's bytes are the inputs.</summary>
     internal static IReadOnlyList<LlmStagePlan> PlanQwen4Split(IReadOnlyList<string> devices, IReadOnlyList<long> budgetBytes,
         IReadOnlyList<long> perLayerBytes, long headBytes)
     {
@@ -657,9 +651,56 @@ public sealed partial class TextService : ITextService, IDisposable
                 throw new NotSupportedException($"Qwen4 (qwen4exp) has no memory budget on {devices[i]}: the device reports no free memory.");
         }
         int layers = perLayerBytes.Count;
-        float[] ratios = [.. budgetBytes.Select(static b => (float)b)];
-        long averageLayerBytes = perLayerBytes.Sum() / Math.Max(1, layers);
-        IReadOnlyList<LlmStagePlan> plan = PlacementPlanner.LlmSplitPlan(devices, ratios, layers, averageLayerBytes, headBytes);
+        long[] prefix = new long[layers + 1];
+        for (int i = 0; i < layers; i++) prefix[i + 1] = prefix[i] + perLayerBytes[i];
+        long totalLayerBytes = prefix[layers];
+
+        // Each interior boundary goes where the cumulative layer bytes come closest to that stage-prefix's share of the
+        // total layer capacity. Every stage keeps at least one layer; the last stage takes whatever remains and the fit
+        // check below refuses it when lm_head plus those layers exceed its budget.
+        long[] capacity = new long[devices.Count];
+        long totalCapacity = 0;
+        for (int i = 0; i < devices.Count; i++)
+        {
+            capacity[i] = Math.Max(0, budgetBytes[i] - (i == devices.Count - 1 ? headBytes : 0));
+            totalCapacity += capacity[i];
+        }
+        List<LlmStagePlan> plan = new(devices.Count);
+        int start = 0;
+        double cumCapacity = 0;
+        for (int s = 0; s < devices.Count; s++)
+        {
+            cumCapacity += capacity[s];
+            int end;
+            if (s == devices.Count - 1)
+            {
+                end = layers;
+            }
+            else
+            {
+                int minEnd = start + 1, maxEnd = layers - (devices.Count - s - 1);
+                double target = totalCapacity > 0
+                    ? totalLayerBytes * (cumCapacity / totalCapacity)
+                    : totalLayerBytes * (s + 1) / (double)devices.Count;
+                int best = minEnd;
+                double bestDistance = double.MaxValue;
+                for (int e = minEnd; e <= maxEnd; e++)
+                {
+                    // A boundary that would put more layer bytes on this stage than its budget holds is not a candidate;
+                    // when none qualifies the stage keeps one layer and the fit check refuses it by name.
+                    if (prefix[e] - prefix[start] > capacity[s]) continue;
+                    double distance = Math.Abs(prefix[e] - target);
+                    if (distance < bestDistance)
+                    {
+                        bestDistance = distance;
+                        best = e;
+                    }
+                }
+                end = best;
+            }
+            plan.Add(new LlmStagePlan(devices[s], start, end));
+            start = end;
+        }
         for (int s = 0; s < plan.Count; s++)
         {
             LlmStagePlan stage = plan[s];
@@ -1220,9 +1261,9 @@ public sealed partial class TextService : ITextService, IDisposable
     private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices)
     {
         DisposeStageBackends(slot);
-        EnsureRamHeadroomForQwen4(path);
         using GgufLoader header = new();
         header.Load(path);
+        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
         int layers = header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.block_count");
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
@@ -1230,7 +1271,9 @@ public sealed partial class TextService : ITextService, IDisposable
         long headBytes = 0;
         foreach (GgufTensorDescriptor d in header.Descriptors.Values)
         {
-            // The token embedding and the per-layer table are host-side; lm_head is charged to the last stage.
+            // Host-side tensors take no device budget: the token embedding and the per-layer table stay packed on the host,
+            // and the output_hc_* mixer weights widen to small F32 host arrays. lm_head (output.weight) is the only
+            // non-layer device weight; it is charged to the last stage.
             if (d.Name is "token_embd.weight" or "per_layer_token_embd.weight") continue;
             long bytes = Tensor.ComputeByteSize(d.Shape, d.DType);
             if (d.Name == "output.weight")
@@ -1257,13 +1300,14 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
         slot.PreloadRedundantWeightSplitsApplied = null;
         slot.LoadedPath = path;
-        LoadVisionInto(slot, path, ssmBackbone: true);
+        // No LoadVisionInto: the text route refuses qwen4exp images by name, so an mmproj sidecar would only sit resident.
         string ranges = string.Join(", ", plan.Select(s => $"{s.Device} [{s.StartLayer},{s.EndLayer})"));
         Logs.Info($"[TextService] Loaded GGUF Qwen4 '{Path.GetFileName(path)}' split across {ranges}, weights resident.");
     }
 
     /// <summary>Each device's budget for resident weights, from its free and total memory (<see cref="LlmPlacement.DeviceBudget"/>). A device the probe
-    /// does not report gets zero, which the planner refuses by name.</summary>
+    /// does not report gets zero, which the planner refuses by name. <see cref="GpuTopologyInfo"/> is a struct, so <c>FirstOrDefault</c> yields a
+    /// zeroed record rather than null for an ordinal the probe did not see.</summary>
     private static long[] BudgetsFor(string[] devices)
     {
         IReadOnlyList<GpuTopologyInfo> topology = CudaTopology.Probe();
@@ -1597,7 +1641,7 @@ public sealed partial class TextService : ITextService, IDisposable
         int tpDegree = _engine.Placement.TensorParallelDegree;
         bool singleDeviceOnly = SingleDeviceOnly(architecture0);
         if (string.Equals(architecture0, Qwen4GgufArchitecture, StringComparison.Ordinal))
-            RequireQwen4Placement(deviceKey, shardDevices, tpDegree, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value));
+            RequireQwen4Placement(request.Placement);
         if (tpDegree > 1 && !deviceKey.Contains('+') && shardDevices.Length == tpDegree && !singleDeviceOnly)
         {
             EnsureRamHeadroomFor(path, dequantizesEverything: true);
@@ -1691,7 +1735,8 @@ public sealed partial class TextService : ITextService, IDisposable
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            LoadVisionInto(slot, path, ssmBackbone: true);   // qwen35 ships a Qwen3.5-VL mmproj sidecar; other SSM archs have none.
+            // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
+            if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
             Logs.Info($"[TextService] Loaded GGUF SSM model '{Path.GetFileName(path)}' ({architecture}) on {deviceKey}."
                 + (slot.VisionPath is not null ? $" + vision '{Path.GetFileName(slot.VisionPath)}'." : "."));
             return;
@@ -2391,11 +2436,17 @@ public sealed partial class TextService : ITextService, IDisposable
     /// every shard, so the message reports the whole checkpoint rather than the first shard alone.</summary>
     private static void EnsureRamHeadroomForQwen4(string path)
     {
-        long availableKb = ReadAvailableMemoryKb();
-        if (availableKb < 0) return;
         using GgufLoader header = new();
         header.Load(path);
-        double required = Qwen4HostRamBytes(header.Descriptors.Values, out double packed, out double expanded);
+        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
+    }
+
+    /// <summary><see cref="EnsureRamHeadroomForQwen4(string)"/> over an already-read header, so a caller that parsed one does not read it twice.</summary>
+    private static void EnsureRamHeadroomForQwen4(IEnumerable<GgufTensorDescriptor> tensors, string path)
+    {
+        long availableKb = ReadAvailableMemoryKb();
+        if (availableKb < 0) return;
+        double required = Qwen4HostRamBytes(tensors, out double packed, out double expanded);
         RequireHostRam(availableKb * 1024.0, required, (long)packed, expanded, path, dequantizesEverything: false, expandQuantizedToF32: false);
     }
 
