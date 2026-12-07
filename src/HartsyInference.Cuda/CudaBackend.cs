@@ -9607,6 +9607,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <inheritdoc/>
+    /// <remarks>Bytes are the weight buffer plus its cached dtype casts, read against this backend's own transfer state.</remarks>
+    public long WeightDeviceBytes(Tensor weight)
+    {
+        using OpScope _op = EnterOp();
+        return GpuTransferHelper.WeightDeviceBytes(weight);
+    }
+
+    /// <inheritdoc/>
     public void ResetOpProfile() => NvtxRange.ResetProfile();
 
     /// <inheritdoc/>

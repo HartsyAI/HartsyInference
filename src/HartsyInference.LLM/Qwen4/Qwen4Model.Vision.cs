@@ -25,6 +25,7 @@ public sealed partial class Qwen4Model
             throw new ArgumentException($"The prompt holds {placeholders} image placeholders; {imageRows.Length} feature values is not {placeholders} rows of {_d}.", nameof(imageRows));
         if (placeholders > 0 && _cfg.MropeSection.Length != 3)
             throw new NotSupportedException("This checkpoint has no mrope_section, so an image's height and width positions are not defined.");
-        return Hidden(ids, null, imageTokenId, imageRows, positions);
+        using Qwen4DecodeState fresh = NewState();
+        return Advance(fresh, ids, null, imageTokenId, imageRows, positions);
     }
 }
