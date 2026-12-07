@@ -77,7 +77,18 @@ public sealed class Qwen4SsmModel : ISsmModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Count == 0) throw new ArgumentException("At least one token is needed to produce logits.", nameof(ids));
-        float[] hidden = _model.Advance(_state, ids.ToArray(), null);
+        float[] hidden;
+        try
+        {
+            hidden = _model.Advance(_state, ids.ToArray(), null);
+        }
+        catch
+        {
+            // A failed forward leaves the carried state half-advanced; the next call starts clean instead of failing on the fault.
+            _state.Dispose();
+            _state = _model.NewState();
+            throw;
+        }
         int d = _model.Config.HiddenSize;
         return _model.Project(hidden.AsSpan((ids.Count - 1) * d, d).ToArray(), 1);
     }

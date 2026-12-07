@@ -34,7 +34,7 @@ public sealed class Qwen4CachedDecodeTests
     }
 
     [Fact]
-    public void Cpu_CachedDecode_AfterReset_StartsFromTheFirstPosition()
+    public void Cpu_CachedDecode_FreshState_ReproducesThePrefix()
     {
         using IBackend cpu = new CpuBackend();
         string dir = Path.Combine(FixtureRoot, "tiny_sparse");
@@ -46,7 +46,46 @@ public sealed class Qwen4CachedDecodeTests
         // A fresh state given the same prefix reproduces the first pass: nothing from the old state leaks into the new one.
         using Qwen4DecodeState fresh = model.NewState();
         float[] again = model.Advance(fresh, ids[..20], null);
-        AssertClose(model.Hidden(ids[..20]), again, 20);
+        AssertClose(model.Hidden(ids[..20]), again, 20, Tolerance);
+    }
+
+    [Fact]
+    public void Cpu_Advance_OnAFaultedState_ThrowsUntilANewState()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        using Qwen4DecodeState st = model.NewState();
+        model.Advance(st, ids[..8], null);
+        st.Faulted = true;
+
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => model.Advance(st, ids[8..9], null));
+        Assert.Contains("faulted", ex.Message);
+    }
+
+    [Fact]
+    public void Cpu_ExpertResidency_SmallBudget_EvictsDuringAChunkedRun_AndStillMatches()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny_sparse");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+
+        // Learn the experts' total device bytes, then keep only half of them resident: every chunked step must evict and re-upload.
+        long total;
+        using (Qwen4Model probe = Qwen4Model.Load(Path.Combine(dir, "model"), cpu, expertBudgetBytes: long.MaxValue))
+        {
+            probe.Hidden(ids);
+            total = probe.ExpertCounters.ResidentBytes;
+        }
+        Assert.True(total > 0, "the probe pass kept no expert resident");
+
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu, expertBudgetBytes: total / 2);
+        AssertCachedMatchesFull(model, ids, ChunksFor("one-token-at-a-time", ids.Length));
+
+        Qwen4ExpertResidency.Counters stats = model.ExpertCounters;
+        Assert.True(stats.Evictions > 0, "the half budget evicted nothing");
+        Assert.True(stats.Hits > 0, "no expert was ever re-used while resident");
     }
 
     [Fact]
@@ -87,8 +126,8 @@ public sealed class Qwen4CachedDecodeTests
     }
 
     /// <summary>Runs <paramref name="ids"/> in the given chunks through one carried state, and checks each row's hidden state and logits
-    /// against the one-shot full recompute.</summary>
-    internal static void AssertCachedMatchesFull(Qwen4Model model, int[] ids, int[] chunks)
+    /// against the one-shot full recompute, within <paramref name="tolerance"/> (1e-3 unless the quantized kernel routes differ by row count).</summary>
+    internal static void AssertCachedMatchesFull(Qwen4Model model, int[] ids, int[] chunks, float tolerance = Tolerance)
     {
         Assert.Equal(ids.Length, chunks.Sum());
         float[] fullHidden = model.Hidden(ids);
@@ -100,17 +139,17 @@ public sealed class Qwen4CachedDecodeTests
         {
             int[] chunk = ids[at..(at + size)];
             float[] rows = model.Advance(st, chunk, null);
-            AssertClose(fullHidden[(at * d)..((at + size) * d)], rows, size);
+            AssertClose(fullHidden[(at * d)..((at + size) * d)], rows, size, tolerance);
             float[] logits = model.Project(rows, size);
-            AssertFiniteClose(fullLogits[(at * vocab)..((at + size) * vocab)], logits, $"logits at {at}..{at + size - 1}");
+            AssertFiniteClose(fullLogits[(at * vocab)..((at + size) * vocab)], logits, $"logits at {at}..{at + size - 1}", tolerance);
             at += size;
         }
         Assert.Equal(ids.Length, st.Length);
     }
 
-    private static void AssertClose(float[] want, float[] got, int rows) => AssertFiniteClose(want, got, $"hidden rows (of {rows})");
+    private static void AssertClose(float[] want, float[] got, int rows, float tolerance) => AssertFiniteClose(want, got, $"hidden rows (of {rows})", tolerance);
 
-    private static void AssertFiniteClose(float[] want, float[] got, string what)
+    private static void AssertFiniteClose(float[] want, float[] got, string what, float tolerance)
     {
         Assert.Equal(want.Length, got.Length);
         float worst = 0;
@@ -119,7 +158,7 @@ public sealed class Qwen4CachedDecodeTests
             Assert.True(float.IsFinite(got[i]), $"{what}: value {i} is {got[i]}");
             worst = MathF.Max(worst, MathF.Abs(want[i] - got[i]));
         }
-        Assert.True(worst <= Tolerance, $"{what}: max |cached - full| = {worst} exceeds {Tolerance}");
+        Assert.True(worst <= tolerance, $"{what}: max |cached - full| = {worst} exceeds {tolerance}");
     }
 
     internal static int[] SequenceOf(int[] fixtureIds) =>

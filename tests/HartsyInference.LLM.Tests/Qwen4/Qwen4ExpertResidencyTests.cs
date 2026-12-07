@@ -92,6 +92,25 @@ public sealed class Qwen4ExpertResidencyTests
     }
 
     [Fact]
+    public void Budget_ExpertUsedThisCallAtTheLruTail_IsPinnedUntilTheCallEnds()
+    {
+        List<int> released = [];
+        Qwen4ExpertResidency cache = new(2 * BytesPerExpert, weights => released.Add(ExpertOf(weights)));
+
+        // One call uses four experts against a two-expert budget. After the last miss the least-recently-used order is
+        // [4, 3, 2, 1]: expert 1 sits at the tail, but every resident belongs to the call in progress, so nothing may be released yet.
+        cache.BeginLayer();
+        foreach (int e in new[] { 1, 2, 3, 4 }) cache.Use(0, e, Weights(e));
+        Assert.Empty(released);
+
+        // At the call's end the budget holds again: the two least recently used experts go, the two most recent stay.
+        cache.EndLayer();
+        Assert.Equal(new[] { 1, 2 }, released);
+        Assert.Equal(2, cache.Stats.ResidentExperts);
+        Assert.Equal(2 * BytesPerExpert, cache.Stats.ResidentBytes);
+    }
+
+    [Fact]
     public void Clear_ReleasesEveryResidentExpert()
     {
         List<int> released = [];

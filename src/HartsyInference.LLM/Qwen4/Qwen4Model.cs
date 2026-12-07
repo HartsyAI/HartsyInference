@@ -55,6 +55,10 @@ public sealed partial class Qwen4Model : IDisposable
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
     private readonly int _d, _n, _D, _r, _V;
     private readonly Qwen4ExpertResidency _experts;
+    private readonly long? _expertBudgetBytes;
+
+    /// <summary>Device-byte estimate of every non-expert matrix, computed once; -1 until first needed.</summary>
+    private long _nonExpertDeviceBytes = -1;
     private bool _disposed;
 
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options, long? expertBudgetBytes)
@@ -74,30 +78,61 @@ public sealed partial class Qwen4Model : IDisposable
         _D = _n * _d;
         _r = _cfg.HcLowRank;
         _V = _cfg.VocabSize;
-        _experts = new Qwen4ExpertResidency(placement.Stages[0].Backend, expertBudgetBytes ?? DefaultExpertBudget(placement.Stages[0].Backend));
+        _expertBudgetBytes = expertBudgetBytes;
+        // The residency cache runs only when weights are not resident, which RequirePlacement restricts to a single stage, so
+        // every layer's experts live on stage zero's backend.
+        _experts = expertBudgetBytes is { } budget
+            ? new Qwen4ExpertResidency(budget, weights => placement.Stages[0].Backend.FreeWeights(weights))
+            : new Qwen4ExpertResidency(ExpertDeviceBudget, weights => placement.Stages[0].Backend.FreeWeights(weights));
     }
 
-    /// <summary>Routed-expert residency counters: lookups that found the expert resident, lookups that uploaded it, and releases.</summary>
+    /// <summary>Routed-expert residency counters: lookups that found the expert resident, lookups that uploaded it, and evictions.</summary>
     internal Qwen4ExpertResidency.Counters ExpertCounters => _experts.Stats;
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (only the CPU and CUDA backends do; Vulkan is not built).</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
     /// <param name="expertBudgetBytes">Device bytes the routed experts may keep resident between uses when the load is not
-    /// <see cref="Qwen4LoadOptions.ResidentWeights"/>; null takes <see cref="DefaultExpertBudget"/>.</param>
+    /// <see cref="Qwen4LoadOptions.ResidentWeights"/>; null resolves it from free VRAM at each MoE call.</param>
     public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null, long? expertBudgetBytes = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, expertBudgetBytes);
     }
 
-    /// <summary>The expert budget when none is given: half the device's free memory at load on a CUDA backend, and none on the CPU, where
-    /// an expert's weights are read in place and nothing is uploaded to release.</summary>
-    internal static long DefaultExpertBudget(IBackend backend)
+    /// <summary>The expert budget when none is given, resolved at each MoE call from the device's live free memory: free VRAM less a
+    /// reserve for activations, state and fragmentation, less the device bytes the non-expert weights still have to upload. Counting
+    /// happens in device bytes (packed weight plus its cached cast), so a Q8 expert costs about three times its host size. Zero on
+    /// the CPU, where an expert's weights are read in place and nothing is uploaded to release.</summary>
+    private long ExpertDeviceBudget()
     {
-        if (!backend.Device.IsCuda) return 0;
-        (long FreeBytes, long TotalBytes) info = backend.GetVramInfo();
-        return info.FreeBytes / 2;
+        IBackend be = _layerBackends[0];
+        if (!be.Device.IsCuda) return 0;
+        DeviceMemoryUsage usage = be.GetDeviceMemoryUsage();
+        if (usage.FreeBytes <= 0 || usage.TotalBytes <= 0) return 0;
+        long nonExpert = NonExpertDeviceBytes();
+        // WeightBytes is the backend's own count of resident weights with their casts; when it cannot report, assume nothing has
+        // uploaded yet, which only shrinks the budget.
+        long weightBytes = usage.WeightBytes >= 0 ? usage.WeightBytes : nonExpert;
+        long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes - _experts.Stats.ResidentBytes));
+        long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense);
+    }
+
+    /// <summary>Device-byte estimate of every matrix outside the routed experts (embeddings, lm_head, dense projections, the shared
+    /// expert, routers): what the device still has to find room for while the expert cache grows.</summary>
+    private long NonExpertDeviceBytes()
+    {
+        if (_nonExpertDeviceBytes < 0)
+        {
+            long bytes = 0;
+            foreach (KeyValuePair<string, Tensor> kv in _m)
+            {
+                if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0) bytes += Qwen4ExpertResidency.DeviceBytes(kv.Value);
+            }
+            _nonExpertDeviceBytes = bytes;
+        }
+        return _nonExpertDeviceBytes;
     }
 
     /// <summary>Loads a Qwen4 checkpoint directory across the stages of <paramref name="placement"/>: each stage's decoder layers run on its
@@ -430,6 +465,9 @@ public sealed partial class Qwen4Model : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(st);
         ArgumentNullException.ThrowIfNull(ids);
+        st.ThrowIfDisposed();
+        if (st.Faulted)
+            throw new InvalidOperationException("The decode state is faulted: a previous call failed partway through. Start a new state.");
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
         if (positions is not null && positions.Length != 3 * ids.Length)
             throw new ArgumentException($"Expected {3 * ids.Length} axis-major positions, got {positions.Length}.", nameof(positions));
@@ -438,37 +476,46 @@ public sealed partial class Qwen4Model : IDisposable
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
         }
         int T = ids.Length, start = st.Length;
-        st.Ids.AddRange(ids);
-        int[] all = st.Ids.ToArray();
-        float[] x = Embed(ids, T, imageTokenId, imageRows);
-        for (int i = 0; i < _cfg.NumLayers; i++)
+        try
         {
-            IBackend be = _layerBackends[i];
-            if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
+            st.Ids.AddRange(ids);
+            int[] all = st.Ids.ToArray();
+            float[] x = Embed(ids, T, imageTokenId, imageRows);
+            for (int i = 0; i < _cfg.NumLayers; i++)
             {
-                float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!);
-                for (int e = 0; e < x.Length; e++) x[e] += delta[e];
+                IBackend be = _layerBackends[i];
+                if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                {
+                    float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!);
+                    for (int e = 0; e < x.Length; e++) x[e] += delta[e];
+                }
+                string p = Prefix + $"layers.{i}.";
+
+                // Attention (or Gated DeltaNet) behind the attention gated residual.
+                float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
+                ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
+                float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
+                x = Mix(be, x, attnInject, sub, T);
+
+                // MoE behind the MLP gated residual.
+                float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
+                ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
+                float[] ffn = MoeLayer(mlpIn, T, i);
+                x = Mix(be, x, mlpInject, ffn, T);
+
+                streams?.Add((float[])x.Clone());
             }
-            string p = Prefix + $"layers.{i}.";
 
-            // Attention (or Gated DeltaNet) behind the attention gated residual.
-            float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
-            ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
-            float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
-            x = Mix(be, x, attnInject, sub, T);
-
-            // MoE behind the MLP gated residual.
-            float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
-            ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
-            float[] ffn = MoeLayer(mlpIn, T, i);
-            x = Mix(be, x, mlpInject, ffn, T);
-
-            streams?.Add((float[])x.Clone());
+            float[] final = new float[T * _d];
+            ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
+            return final;
         }
-
-        float[] final = new float[T * _d];
-        ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
-        return final;
+        catch
+        {
+            // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
+            st.Faulted = true;
+            throw;
+        }
     }
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>

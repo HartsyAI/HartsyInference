@@ -106,6 +106,7 @@ internal sealed class Qwen4PleLayer
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
+        if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
         int ctx = _ngram - 1;
         long[] history = new long[ctx + ids.Length];
         for (int i = 0; i < ctx; i++) history[i] = _eos;

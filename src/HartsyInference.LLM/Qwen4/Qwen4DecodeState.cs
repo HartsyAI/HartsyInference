@@ -25,6 +25,13 @@ internal sealed class Qwen4DecodeState : IDisposable
     /// <summary>Per-layer state, indexed by decoder layer.</summary>
     internal Qwen4LayerState[] Layers { get; }
 
+    /// <summary>Set when a forward failed partway: the ids advanced but only some layers' state did, so the sequence can no
+    /// longer be trusted. The caller must start a new state.</summary>
+    internal bool Faulted { get; set; }
+
+    /// <summary>Throws when the state was disposed.</summary>
+    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -82,8 +89,12 @@ internal sealed class Qwen4Rows
     /// <summary>Rows appended so far.</summary>
     internal int Count { get; private set; }
 
-    /// <summary>Row <paramref name="r"/>.</summary>
-    internal ReadOnlySpan<float> Row(int r) => _data.AsSpan(r * Width, Width);
+    /// <summary>Row <paramref name="r"/>; only rows already appended may be read.</summary>
+    internal ReadOnlySpan<float> Row(int r)
+    {
+        if (r < 0 || r >= Count) throw new ArgumentOutOfRangeException(nameof(r), $"Row {r} of {Count} appended rows.");
+        return _data.AsSpan(checked(r * Width), Width);
+    }
 
     /// <summary>The first <paramref name="rows"/> rows, contiguous.</summary>
     internal ReadOnlySpan<float> Data(int rows) => _data.AsSpan(0, checked(rows * Width));
@@ -106,7 +117,7 @@ internal sealed class Qwen4Rows
             Array.Copy(_data, grown, (long)Count * Width);
             _data = grown;
         }
-        rows.CopyTo(_data.AsSpan(Count * Width));
+        rows.CopyTo(_data.AsSpan(checked(Count * Width)));
         Count += rows.Length / Width;
     }
 }
