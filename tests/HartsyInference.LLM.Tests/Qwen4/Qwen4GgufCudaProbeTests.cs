@@ -20,8 +20,8 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// <item><c>QWEN4_IDS</c> or <c>QWEN4_IDS_FILE</c>: the prompt as raw token ids, comma or space separated.</item>
 /// <item><c>QWEN4_TOKENS</c>: tokens to generate, default 32. With 1, only the prefill is timed and no per-token or tokens/s figure is reported.</item>
 /// <item><c>QWEN4_PLACEMENT</c>: optional layer split, e.g. <c>cuda:0=0-26,cuda:1=26-40</c>: contiguous ranges from layer 0, each a CUDA
-/// ordinal, the last stage also running lm_head. Unset: every layer on CUDA ordinal 0. A split loads with resident weights and needs one
-/// device per stage.</item>
+/// ordinal, the last stage also running lm_head. Unset: every layer on CUDA ordinal 0. A placement of two or more stages loads with
+/// resident weights and needs one device per stage; a one-stage placement loads like the unset path.</item>
 /// <item><c>QWEN4_PROBE_OUT</c>: JSON record path. A relative path is resolved against the repository root; missing folders are created. Optional.</item>
 /// </list>
 /// The test is skipped, with the reason, unless the shard path exists, the prompt is set and a CUDA device opens.</remarks>
@@ -49,8 +49,12 @@ public sealed class Qwen4GgufCudaProbeTests
                 Skip = $"SKIPPED: {GgufVariable} is unset or not an existing file; real-weight check did not run.";
             else if (RawPromptIds() is null)
                 Skip = $"SKIPPED: set {IdsVariable} or {IdsFileVariable} (raw token ids) to run the Qwen4 probe; real-weight check did not run.";
-            else if (DeviceProbe.CudaSkipReason(DevicesNeeded(Environment.GetEnvironmentVariable(PlacementVariable))) is string reason)
-                Skip = reason;
+            else
+            {
+                // -1: a malformed placement is not skipped — the run fails with the parser's message.
+                int needed = DevicesNeeded(Environment.GetEnvironmentVariable(PlacementVariable));
+                if (needed >= 0 && DeviceProbe.CudaSkipReason(needed) is string reason) Skip = reason;
+            }
         }
     }
 
@@ -72,7 +76,7 @@ public sealed class Qwen4GgufCudaProbeTests
         Stopwatch load = Stopwatch.StartNew();
         using Qwen4SsmModel model = devices.Placement is null
             ? Qwen4SsmModel.Load(ggufPath, lastBackend)
-            : Qwen4SsmModel.Load(ggufPath, devices.Placement, new Qwen4LoadOptions { ResidentWeights = true });
+            : Qwen4SsmModel.Load(ggufPath, devices.Placement, new Qwen4LoadOptions { ResidentWeights = devices.Placement.Stages.Count > 1 });
         double loadMs = load.Elapsed.TotalMilliseconds;
         devices.Sample(vramSamples);
 
@@ -141,7 +145,7 @@ public sealed class Qwen4GgufCudaProbeTests
     }
 
     /// <summary>One past the highest CUDA ordinal a placement names — the device count the skip check needs; one for an unset
-    /// placement. A malformed placement counts as one so the run fails with the parser's message instead of the discovery.</summary>
+    /// placement, -1 for a malformed one (the run then reports the parser's message instead of being skipped).</summary>
     private static int DevicesNeeded(string? placement)
     {
         try
@@ -150,13 +154,13 @@ public sealed class Qwen4GgufCudaProbeTests
         }
         catch (InvalidOperationException)
         {
-            return 1;
+            return -1;
         }
     }
 
     /// <summary>The stages of a <c>QWEN4_PLACEMENT</c> value, or null when unset. Each stage is <c>cuda:N=start-end</c> with
     /// non-negative N and layer ranges contiguous from 0.</summary>
-    private static (int Ordinal, int Start, int End)[]? ParsePlacement(string? placementRaw)
+    internal static (int Ordinal, int Start, int End)[]? ParsePlacement(string? placementRaw)
     {
         if (string.IsNullOrWhiteSpace(placementRaw)) return null;
         List<(int Ordinal, int Start, int End)> stages = [];
@@ -168,7 +172,7 @@ public sealed class Qwen4GgufCudaProbeTests
             int ordinal = -1, start = -1, end = -1;
             bool valid = pair.Length == 2
                 && pair[0].StartsWith("cuda:", StringComparison.Ordinal)
-                && int.TryParse(pair[0].AsSpan(5), NumberStyles.Integer, CultureInfo.InvariantCulture, out ordinal)
+                && int.TryParse(pair[0].AsSpan(5), NumberStyles.None, CultureInfo.InvariantCulture, out ordinal)
                 && ordinal >= 0
                 && range.Length == 2
                 && int.TryParse(range[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out start)
@@ -310,6 +314,23 @@ public sealed class Qwen4GgufCudaProbeTests
             throw new InvalidOperationException($"{TokensVariable} must be a positive integer, got '{raw}'.");
         return n;
     }
+
+    [Fact]
+    public void ParsePlacement_ReadsTheLabLayout()
+    {
+        (int Ordinal, int Start, int End)[]? stages = ParsePlacement("cuda:0=0-26,cuda:1=26-40");
+        Assert.NotNull(stages);
+        Assert.Equal(new[] { (0, 0, 26), (1, 26, 40) }, stages);
+    }
+
+    [Theory]
+    [InlineData("cuda:x=0-40")]
+    [InlineData("cuda:0=0-26,cuda:1=27-40")]
+    [InlineData("cuda:-1=0-40")]
+    [InlineData("cuda:0=5-3")]
+    [InlineData("vulkan:0=0-40")]
+    public void ParsePlacement_RefusesMalformedStages(string raw) =>
+        Assert.Throws<InvalidOperationException>(() => ParsePlacement(raw));
 
     /// <summary>The output file: an absolute path as given, a relative one under the repository root. Null when unset.</summary>
     private static string? ResolveOutputPath()
