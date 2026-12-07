@@ -74,12 +74,13 @@ public sealed class Qwen4PackedQ8Tests
     }
 
     /// <summary>Replaces each F32 matrix whose input width is whole Q8_0 blocks with its Q8_0 blocks, owned by the weights. Returns the count.</summary>
-    internal static int PackMatrices(Qwen4Weights loaded)
+    internal static int PackMatrices(Qwen4Weights loaded, Func<string, bool>? only = null)
     {
         IGgufCodec codec = GgufCodecRegistry.Get(DType.Q8_0);
         int count = 0;
         foreach (string key in loaded.Matrices.Keys.ToList())
         {
+            if (only is not null && !only(key)) continue;
             if (key.Contains("mlp.gate.weight", StringComparison.Ordinal) || key.Contains("shared_expert_gate", StringComparison.Ordinal)) continue;
             Tensor f32 = loaded.Matrices[key];
             if (f32.DType != DType.F32 || f32.Shape[1] % DType.Q8_0.BlockElementCount != 0) continue;
