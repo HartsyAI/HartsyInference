@@ -7,13 +7,20 @@ namespace HartsyInference.LLM.Qwen4;
 
 public sealed partial class Qwen4Model
 {
-    /// <summary>Dense causal attention with the query gate and partial rotary (text positions), where the sparse indexer's selection
-    /// is an additive mask of <c>-∞</c> on every key a query does not see (docs/ATTENTION_CONTRACT.md §4).</summary>
-    private float[] AttentionLayer(float[] h, int T, int layer, int[]? positions = null)
+    /// <summary>Dense causal attention with the query gate and partial rotary, where the sparse indexer's selection is an additive mask of
+    /// <c>-∞</c> on every key a query does not see (docs/ATTENTION_CONTRACT.md §4). The <paramref name="T"/> rows are the new positions;
+    /// the keys and values of the earlier positions come from the layer's cache, and the new ones are appended to it.
+    /// <paramref name="positions"/> is the new rows' axis-major M-RoPE positions (<c>[3 · T]</c>), or null for text positions.</summary>
+    private float[] AttentionLayer(float[] h, int T, int layer, Qwen4DecodeState st, int[]? positions = null)
     {
         IBackend be = _layerBackends[layer];
         string sa = Prefix + $"layers.{layer}.self_attn.";
         int Hq = _cfg.NumHeads, Hkv = _cfg.NumKvHeads, hd = _cfg.HeadDim, R = _cfg.RotaryDim, d = _d;
+        Qwen4LayerState ls = st.Layers[layer];
+        Qwen4Rows keys = ls.Keys!, values = ls.Values!;
+        Qwen4IndexerCache indexer = ls.Indexer!;
+        int P = keys.Count, total = P + T;
+
         float[] qFull = Lin(be, h, T, d, Hq * 2 * hd, sa + "q_proj.weight");   // per head: query block, then gate block
         float[] kFlat = Lin(be, h, T, d, Hkv * hd, sa + "k_proj.weight");
         float[] vFlat = Lin(be, h, T, d, Hkv * hd, sa + "v_proj.weight");
@@ -30,6 +37,7 @@ public sealed partial class Qwen4Model
         q = RmsNormRows(be, q, T * Hq, hd, sa + "q_norm.weight");
         k = RmsNormRows(be, k, T * Hkv, hd, sa + "k_norm.weight");
 
+        // Rotary at the absolute positions P..P+T-1.
         int half = R / 2;
         float[] invFreq = new float[half];
         for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
@@ -37,23 +45,29 @@ public sealed partial class Qwen4Model
         for (int t = 0; t < T; t++)
             for (int j = 0; j < half; j++)
             {
-                float ang = Qwen4Rope.Phase(positions, T, axes, t, j) * invFreq[j];
+                float ang = (positions is null ? P + t : Qwen4Rope.Phase(positions, T, axes, t, j)) * invFreq[j];
                 float cs = MathF.Cos(ang), sn = MathF.Sin(ang);
                 for (int hh = 0; hh < Hq; hh++) RotatePair(q, (t * Hq + hh) * hd, j, half, cs, sn);
                 for (int hh = 0; hh < Hkv; hh++) RotatePair(k, (t * Hkv + hh) * hd, j, half, cs, sn);
             }
+        keys.AddRows(k);
+        values.AddRows(vFlat);
 
-        bool[,] visible = Qwen4Indexer.Visibility(_cfg, _w, h, T, Prefix + $"layers.{layer}.self_attn.indexer.", positions);
-        float[] bias = new float[T * T];
+        // The additive mask: query t (absolute P + t) sees the keys the indexer selects among 0..P+t, and no later key.
+        float[] bias = new float[T * total];
+        bool[] visible = new bool[total];
         for (int t = 0; t < T; t++)
-            for (int j = 0; j < T; j++)
-                bias[t * T + j] = visible[t, j] ? 0f : float.NegativeInfinity;
+        {
+            int[]? pos = positions is null ? null : [positions[t], positions[T + t], positions[2 * T + t]];
+            indexer.Append(h.AsSpan(t * d, d), visible.AsSpan(0, P + t + 1), pos);
+            for (int j = 0; j < total; j++) bias[t * total + j] = j <= P + t && visible[j] ? 0f : float.NegativeInfinity;
+        }
 
-        float[] qHead = ToHeadMajor(q, T, Hq, hd), kHead = ToHeadMajor(k, T, Hkv, hd), vHead = ToHeadMajor(vFlat, T, Hkv, hd);
+        float[] qHead = ToHeadMajor(q, T, Hq, hd), kHead = ToHeadMajor(keys.Data(total), total, Hkv, hd), vHead = ToHeadMajor(values.Data(total), total, Hkv, hd);
         using Tensor qT = HostMath.Tensor(qHead, 1, Hq, T, hd);
-        using Tensor kT = HostMath.Tensor(kHead, 1, Hkv, T, hd);
-        using Tensor vT = HostMath.Tensor(vHead, 1, Hkv, T, hd);
-        using Tensor maskT = HostMath.Tensor(bias, 1, 1, T, T);
+        using Tensor kT = HostMath.Tensor(kHead, 1, Hkv, total, hd);
+        using Tensor vT = HostMath.Tensor(vHead, 1, Hkv, total, hd);
+        using Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total);
         using Tensor ctxT = new(new TensorShape(1, Hq, T, hd), DType.F32);
         be.ScaledDotProductAttention(ctxT, qT, kT, vT, maskT, 1f / MathF.Sqrt(hd));
         float[] ctxHead = ctxT.AsReadOnlySpan<float>().ToArray();
@@ -74,14 +88,16 @@ public sealed partial class Qwen4Model
         return Lin(be, ctx, T, Hq * hd, d, sa + "o_proj.weight");
     }
 
-    /// <summary>Gated DeltaNet: projections, the causal conv and SiLU and the L2 norms (backend conv op), the delta-rule scan with the
-    /// sigmoid output gate (backend op), then the output projection.</summary>
-    private float[] DeltaNetLayer(float[] h, int T, int layer)
+    /// <summary>Gated DeltaNet over the <paramref name="T"/> new rows: projections, the causal conv and SiLU and the L2 norms (backend conv op),
+    /// the delta-rule scan with the sigmoid output gate (backend op), then the output projection. The conv history and the recurrent state
+    /// are the layer's carried tensors, advanced in place, so a call continues the sequence.</summary>
+    private float[] DeltaNetLayer(float[] h, int T, int layer, Qwen4DecodeState st)
     {
         IBackend be = _layerBackends[layer];
         string la = Prefix + $"layers.{layer}.linear_attn.";
         int Hk = _cfg.LinearNumKeyHeads, Hv = _cfg.LinearNumValueHeads, dk = _cfg.LinearKeyHeadDim, dv = _cfg.LinearValueHeadDim;
         int keyDim = Hk * dk, valueDim = Hv * dv, convDim = ConvDim(), K = _cfg.LinearConvKernel, d = _d;
+        Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
         // The query/key rows are grouped as stored; the value rows (and the z, beta and alpha rows) are in the converter's tiled head
         // order for a GGUF checkpoint, so they are permuted to grouped order here, before the conv and the delta scan read them.
@@ -105,7 +121,6 @@ public sealed partial class Qwen4Model
         }
 
         using Tensor mixedT = HostMath.Tensor(qkvMixed, T, convDim);
-        using Tensor history = HostMath.Tensor(new float[(K - 1) * convDim], K - 1, convDim);
         using Tensor qT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor kT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor vT = new(new TensorShape(T, valueDim), DType.F32);
@@ -115,7 +130,6 @@ public sealed partial class Qwen4Model
         using Tensor zT = HostMath.Tensor(z, T, valueDim);
         using Tensor alphaT = HostMath.Tensor(alphaRaw, T, Hv);
         using Tensor betaT = HostMath.Tensor(betaRaw, T, Hv);
-        using Tensor state = HostMath.Tensor(new float[Hv * dv * dk], Hv, dv, dk);
         using Tensor outT = new(new TensorShape(T, valueDim), DType.F32);
         if (_cfg.OutputGateSilu)
         {
@@ -154,7 +168,8 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>Sparse MoE: a softmax router with top-k and renormalized weights, routed SwiGLU experts (gate rows first in the fused
-    /// <c>gate_up_proj</c>), and the shared expert scaled by its sigmoid gate.</summary>
+    /// <c>gate_up_proj</c>), and the shared expert scaled by its sigmoid gate. Routed experts go through the residency cache: a
+    /// resident expert is reused, and the least recently used ones are released when the budget is exceeded.</summary>
     private float[] MoeLayer(float[] h, int T, int layer)
     {
         IBackend be = _layerBackends[layer];
@@ -193,25 +208,33 @@ public sealed partial class Qwen4Model
 
         float[] outp = new float[T * d];
         EnsureExpertGroupsResident(be, layer);
-        for (int e = 0; e < E; e++)
+        // Non-resident mode caches routed experts in the LRU; resident mode keeps every placed expert, so the cache stays out of it.
+        if (_releaseExperts) _experts.BeginLayer();
+        try
         {
-            int n = tokensOf[e].Count;
-            if (n == 0) continue;
-            float[] x = new float[n * d];
-            for (int r = 0; r < n; r++) Array.Copy(h, tokensOf[e][r] * d, x, r * d, d);
-            float[] gate = Lin(be, x, n, d, I, mp + $"experts.{e}.gate_proj.weight");
-            float[] up = Lin(be, x, n, d, I, mp + $"experts.{e}.up_proj.weight");
-            float[] act = SiluTimes(be, gate, up, n * I, I);
-            float[] expOut = Lin(be, act, n, I, d, mp + $"experts.{e}.down_proj.weight");
-            // A single-device trunk cannot hold every expert, so each expert's device copies are released after use. A split placement
-            // keeps its layers' experts resident: the split is what makes them fit.
-            if (_releaseExperts) be.FreeWeights([_m[mp + $"experts.{e}.gate_proj.weight"], _m[mp + $"experts.{e}.up_proj.weight"], _m[mp + $"experts.{e}.down_proj.weight"]]);
-            for (int r = 0; r < n; r++)
+            for (int e = 0; e < E; e++)
             {
-                int t = tokensOf[e][r];
-                float weight = weightOf[e][r];
-                for (int c = 0; c < d; c++) outp[t * d + c] += weight * expOut[r * d + c];
+                int n = tokensOf[e].Count;
+                if (n == 0) continue;
+                float[] x = new float[n * d];
+                for (int r = 0; r < n; r++) Array.Copy(h, tokensOf[e][r] * d, x, r * d, d);
+                Tensor gateW = _m[mp + $"experts.{e}.gate_proj.weight"], upW = _m[mp + $"experts.{e}.up_proj.weight"], downW = _m[mp + $"experts.{e}.down_proj.weight"];
+                if (_releaseExperts) _experts.Use(layer, e, [gateW, upW, downW]);
+                float[] gate = Lin(be, x, n, d, I, mp + $"experts.{e}.gate_proj.weight");
+                float[] up = Lin(be, x, n, d, I, mp + $"experts.{e}.up_proj.weight");
+                float[] act = SiluTimes(be, gate, up, n * I, I);
+                float[] expOut = Lin(be, act, n, I, d, mp + $"experts.{e}.down_proj.weight");
+                for (int r = 0; r < n; r++)
+                {
+                    int t = tokensOf[e][r];
+                    float weight = weightOf[e][r];
+                    for (int c = 0; c < d; c++) outp[t * d + c] += weight * expOut[r * d + c];
+                }
             }
+        }
+        finally
+        {
+            if (_releaseExperts) _experts.EndLayer();
         }
 
         if (Is > 0)
@@ -241,12 +264,12 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>Token-major <c>[T, H, hd]</c> to head-major <c>[H, T, hd]</c>.</summary>
-    private static float[] ToHeadMajor(float[] x, int T, int H, int hd)
+    private static float[] ToHeadMajor(ReadOnlySpan<float> x, int T, int H, int hd)
     {
         float[] y = new float[x.Length];
         for (int t = 0; t < T; t++)
             for (int hh = 0; hh < H; hh++)
-                Array.Copy(x, (t * H + hh) * hd, y, (hh * T + t) * hd, hd);
+                x.Slice((t * H + hh) * hd, hd).CopyTo(y.AsSpan((hh * T + t) * hd, hd));
         return y;
     }
 

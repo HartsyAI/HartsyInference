@@ -1,0 +1,123 @@
+using HartsyInference.Core.Tensors;
+
+namespace HartsyInference.LLM.Qwen4;
+
+/// <summary>
+/// The per-sequence state a cached Qwen4 forward carries between calls: the ids held so far, and for each decoder layer whatever
+/// that layer reads from its past rows. A new call processes only its new tokens against this state. Not thread-safe.
+/// </summary>
+internal sealed class Qwen4DecodeState : IDisposable
+{
+    private bool _disposed;
+
+    internal Qwen4DecodeState(int layers)
+    {
+        Layers = new Qwen4LayerState[layers];
+        for (int i = 0; i < layers; i++) Layers[i] = new Qwen4LayerState();
+    }
+
+    /// <summary>Every id processed so far, in order. The PLE n-gram hash reads back over it.</summary>
+    internal List<int> Ids { get; } = [];
+
+    /// <summary>The number of positions processed; the next token is at this absolute position.</summary>
+    internal int Length => Ids.Count;
+
+    /// <summary>Per-layer state, indexed by decoder layer.</summary>
+    internal Qwen4LayerState[] Layers { get; }
+
+    /// <summary>Set when a forward failed partway: the ids advanced but only some layers' state did, so the sequence can no
+    /// longer be trusted. The caller must start a new state.</summary>
+    internal bool Faulted { get; set; }
+
+    /// <summary>Throws when the state was disposed.</summary>
+    internal void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (Qwen4LayerState layer in Layers) layer.Dispose();
+    }
+}
+
+/// <summary>One decoder layer's carried state. Each member is set only for the layer kinds that read it.</summary>
+internal sealed class Qwen4LayerState : IDisposable
+{
+    /// <summary>Gated DeltaNet: the last <c>kernel - 1</c> conv inputs, <c>[kernel - 1, conv dim]</c>, advanced in place by the conv op.</summary>
+    internal Tensor? ConvHistory { get; set; }
+
+    /// <summary>Gated DeltaNet: the recurrent state <c>[heads, value dim, key dim]</c>, advanced in place by the delta scan.</summary>
+    internal Tensor? Recurrent { get; set; }
+
+    /// <summary>Full attention: the rotated keys, token-major <c>[tokens, kv heads * head dim]</c>.</summary>
+    internal Qwen4Rows? Keys { get; set; }
+
+    /// <summary>Full attention: the values, token-major <c>[tokens, kv heads * head dim]</c>.</summary>
+    internal Qwen4Rows? Values { get; set; }
+
+    /// <summary>Full attention: the sparse indexer's raw keys and pooled keys.</summary>
+    internal Qwen4IndexerCache? Indexer { get; set; }
+
+    /// <summary>PLE: the normalized, gated values of every position, <c>[tokens, hidden * hc]</c>, read back by the dilated conv.</summary>
+    internal Qwen4Rows? PleGated { get; set; }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        ConvHistory?.Dispose();
+        Recurrent?.Dispose();
+        ConvHistory = null;
+        Recurrent = null;
+    }
+}
+
+/// <summary>A growable table of fixed-width F32 rows, appended in order and read back by row.</summary>
+internal sealed class Qwen4Rows
+{
+    private float[] _data;
+
+    internal Qwen4Rows(int width, int capacityRows = 16)
+    {
+        Width = width;
+        _data = new float[(long)width * Math.Max(1, capacityRows)];
+    }
+
+    /// <summary>Values per row.</summary>
+    internal int Width { get; }
+
+    /// <summary>Rows appended so far.</summary>
+    internal int Count { get; private set; }
+
+    /// <summary>Row <paramref name="r"/>; only rows already appended may be read.</summary>
+    internal ReadOnlySpan<float> Row(int r)
+    {
+        if (r < 0 || r >= Count) throw new ArgumentOutOfRangeException(nameof(r), $"Row {r} of {Count} appended rows.");
+        return _data.AsSpan(checked(r * Width), Width);
+    }
+
+    /// <summary>The first <paramref name="rows"/> rows, contiguous.</summary>
+    internal ReadOnlySpan<float> Data(int rows) => _data.AsSpan(0, checked(rows * Width));
+
+    /// <summary>Appends one row of <see cref="Width"/> values.</summary>
+    internal void Add(ReadOnlySpan<float> row)
+    {
+        if (row.Length != Width) throw new ArgumentException($"A row has {Width} values, got {row.Length}.", nameof(row));
+        AddRows(row);
+    }
+
+    /// <summary>Appends whole rows: <paramref name="rows"/> holds a multiple of <see cref="Width"/> values.</summary>
+    internal void AddRows(ReadOnlySpan<float> rows)
+    {
+        if (rows.Length % Width != 0) throw new ArgumentException($"The rows hold {rows.Length} values, not a multiple of {Width}.", nameof(rows));
+        long need = (long)(Count + rows.Length / Width) * Width;
+        if (need > _data.Length)
+        {
+            float[] grown = new float[Math.Max(need, _data.Length * 2L)];
+            Array.Copy(_data, grown, (long)Count * Width);
+            _data = grown;
+        }
+        rows.CopyTo(_data.AsSpan(checked(Count * Width)));
+        Count += rows.Length / Width;
+    }
+}

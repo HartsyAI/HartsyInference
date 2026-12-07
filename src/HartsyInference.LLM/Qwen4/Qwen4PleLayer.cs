@@ -96,31 +96,37 @@ internal sealed class Qwen4PleLayer
         return new Qwen4PleLayer(cfg, w, mult, headSize, headOffset, files, keys.ToArray(), starts, rows, width, prefix);
     }
 
-    /// <summary>The PLE output for the stream <paramref name="x"/> <c>[T, D]</c>: a delta added to every stream.</summary>
-    public float[] Forward(float[] x, int[] ids)
-    {
-        int T = ids.Length;
-        int ctx = _ngram - 1;
-        long[] history = new long[ctx + T];
-        for (int i = 0; i < ctx; i++) history[i] = _eos;
-        for (int t = 0; t < T; t++) history[ctx + t] = ids[t];
+    /// <summary>The PLE output for a whole sequence: <c>x</c> is <c>[ids.Length, D]</c> and nothing is carried in.</summary>
+    public float[] Forward(float[] x, int[] ids) => Forward(x, ids, 0, new Qwen4Rows(_D));
 
-        // Per-token n-gram embedding, [T, E]: the head blocks of every n-gram order, looked up in the flat table.
+    /// <summary>The PLE output for the <paramref name="x"/> rows <c>[n, D]</c> of the new positions <paramref name="start"/>..<c>start + n - 1</c>:
+    /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
+    /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
+    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated)
+    {
+        int T = x.Length / _D;
+        if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
+        if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
+        int ctx = _ngram - 1;
+        long[] history = new long[ctx + ids.Length];
+        for (int i = 0; i < ctx; i++) history[i] = _eos;
+        for (int t = 0; t < ids.Length; t++) history[ctx + t] = ids[t];
+
+        // Per new position, the n-gram embedding [n, E]: the head blocks of every n-gram order, looked up in the flat table.
         float[] emb = new float[T * _E];
-        int L = history.Length;
         long[][] shifted = new long[_ngram][];
         for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
         for (int order = 2; order <= _ngram; order++)
         {
-            int start = (order - 2) * _headsPerNgram;
+            int headStart = (order - 2) * _headsPerNgram;
             for (int t = 0; t < T; t++)
             {
-                int p = L - T + t;
+                int p = ctx + start + t;
                 long mixed = shifted[0][p] * _mult[0];
                 for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
                 for (int h = 0; h < _headsPerNgram; h++)
                 {
-                    int j = start + h;
+                    int j = headStart + h;
                     // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
                     long flat = mixed % _headSize[j] + _headOffset[j];
                     ReadRow(flat, emb.AsSpan(t * _E + j * _width, _width));
@@ -152,22 +158,26 @@ internal sealed class Qwen4PleLayer
             }
         }
 
-        // Dilated causal depthwise conv over time on the normalized gated values, SiLU, added to the gated values.
+        // The normalized gated values join the history; the dilated causal conv reads back over it, SiLU, added to the gated values.
         float[] gvn = new float[T * _D];
         for (int t = 0; t < T; t++) RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv);
+        gated.AddRows(gvn);
         float[] output = new float[T * _D];
         for (int t = 0; t < T; t++)
+        {
+            int position = start + t;
             for (int c = 0; c < _D; c++)
             {
                 float s = 0;
                 for (int j = 0; j < _K; j++)
                 {
-                    int src = t - (_K - 1 - j) * _dil;
-                    if (src >= 0) s += _conv[c * _K + j] * gvn[src * _D + c];
+                    int src = position - (_K - 1 - j) * _dil;
+                    if (src >= 0) s += _conv[c * _K + j] * gated.Row(src)[c];
                 }
                 float silu = s / (1f + MathF.Exp(-s));
                 output[t * _D + c] = gv[t * _D + c] + silu;
             }
+        }
         return output;
     }
 
