@@ -338,7 +338,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// upload, so a refusal names the stage and uploads nothing. The stage's matrices are recorded for <see cref="Dispose"/> before any upload,
     /// so a partial preload is still freed. A stage flagged in <see cref="Qwen4LoadOptions.OffloadedStages"/> keeps only its non-expert weights
     /// resident — its routed experts are governed by the <see cref="MoeExpertOffload"/> attached after the load. With
-    /// <see cref="Qwen4LoadOptions.PreloadExperts"/> they are uploaded now; otherwise each layer's routed experts are grouped on first use.</summary>
+    /// <see cref="Qwen4LoadOptions.PreloadExperts"/> the dense weights are uploaded now; otherwise each layer's weights upload on first use.</summary>
     private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
     {
         List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];

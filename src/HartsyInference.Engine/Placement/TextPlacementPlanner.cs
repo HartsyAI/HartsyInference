@@ -1,3 +1,5 @@
+using HartsyInference.Core.Logging;
+
 namespace HartsyInference.Engine.Placement;
 
 /// <summary>How a text model's weights are placed on the devices it runs on.</summary>
@@ -258,6 +260,11 @@ public static class TextPlacementPlanner
                 + $"{Gb(MinExpertBudgetBytes)} minimum; the routed experts would all run on the CPU.");
         }
         long hostExperts = demand.ExpertBytes - totalBudget;
+        if (hostExperts > 0 && hostFreeBytes is long hostFreeKnown && hostExperts > hostFreeKnown)
+        {
+            Logs.Warning($"[TextPlacement] Split offload: {Gb(hostExperts)} of routed experts stay on the host, past the "
+                + $"{Gb(hostFreeKnown)} of free RAM — the overflow streams from the memory-mapped checkpoint (storage).");
+        }
         string host = hostExperts <= 0
             ? "every expert cached on the GPUs"
             : hostFreeBytes is long hostFree && hostExperts > hostFree
