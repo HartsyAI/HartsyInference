@@ -11,6 +11,7 @@ internal static class StagedWeightPreload
     private const long BaseHeadroomBytes = 2L << 30;
 
     /// <summary>Sees the file ranges each <see cref="ReleaseResidentFilePages"/> call gives back, on every platform (the drop itself is Linux only).</summary>
+    // Test seam: the staged tests subscribe to verify which file ranges a preload advised away.
     internal static Action<IReadOnlyList<MappedFileRange>>? ReleaseObserver;
 
     /// <summary>Uploads each stage's weight slice up to its own free-VRAM headroom (base 2 GB per stage, plus <paramref name="lastStageExtraHeadroom"/> reserved on the LAST stage only — e.g. the F32 embed table graph decode later materializes there; 0 for drivers that never enter graph decode). The lazy per-op upload path covers anything skipped, landing on the right device by construction since each layer's ops run on its own stage backend.</summary>

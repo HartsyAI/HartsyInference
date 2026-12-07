@@ -119,7 +119,7 @@ public sealed class Qwen3VlTextDecoder : IDisposable
         if (backend is CpuBackend) return;
         backend.PreloadWeightGroups(model.EnumerateWeightGroups(includeRedundantSplits: false));
         if (EngineKnobs.DropResidentFilePages.Value ?? _fromQuantCache)
-            StagedWeightPreload.TryReleaseResidentFilePages(model, backend, 0, Config.Text.NumLayers, true, true, "decoder");
+            StagedWeightPreload.TryReleaseResidentFilePages(model, backend, 0, model.LayerCount, true, true, "decoder");
     }
 
     /// <inheritdoc/>

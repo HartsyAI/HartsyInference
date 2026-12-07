@@ -9,6 +9,7 @@ namespace HartsyInference.Core.Memory.Host;
 /// <summary>Manages the lifetime of a memory-mapped file for zero-copy model weight loading.</summary>
 public sealed unsafe partial class MmapHandle : IDisposable
 {
+    // 4 on the x86_64 and arm64 ABIs this targets (glibc and musl); s390x uses 6.
     private const int PosixFadvDontNeed = 4;
 
     private nint _basePointer;
@@ -123,29 +124,33 @@ public sealed unsafe partial class MmapHandle : IDisposable
     /// <summary>Hints the kernel about access to a byte range; false where madvise is unavailable or refuses, and never load-bearing.</summary>
     public bool Advise(long offset, long length, MmapAdvice advice)
     {
-        nint ptr = _basePointer;
-        if (ptr == 0)
-            throw new ObjectDisposedException(nameof(MmapHandle));
-        if (offset < 0 || length < 0 || offset > ByteLength - length)
+        if (offset < 0 || length < 0)
             throw new ArgumentOutOfRangeException(nameof(length), $"Range [{offset}, {offset + length}) is outside the {ByteLength}-byte mapping.");
         if (length == 0 || !OperatingSystem.IsLinux())
             return false;
 
-        // madvise wants a page-aligned start; widening downward keeps the requested range covered.
-        long page = Environment.SystemPageSize;
-        long start = offset / page * page;
-        long span = offset + length - start;
-        try
+        // Under the same gate Dispose takes, so the view cannot be unmapped between the check and the hint.
+        lock (_gate)
         {
-            return Madvise(ptr + (nint)start, (nuint)span, (int)advice) == 0;
-        }
-        catch (EntryPointNotFoundException) { return false; }
-        catch (DllNotFoundException) { return false; }
-        catch (BadImageFormatException) { return false; }
-    }
+            nint ptr = _basePointer;
+            if (ptr == 0)
+                throw new ObjectDisposedException(nameof(MmapHandle));
+            if (offset > ByteLength - length)
+                throw new ArgumentOutOfRangeException(nameof(length), $"Range [{offset}, {offset + length}) is outside the {ByteLength}-byte mapping.");
 
-    [DllImport("libc", EntryPoint = "madvise")]
-    private static extern int Madvise(nint address, nuint length, int advice);
+            // madvise wants a page-aligned start; widening downward keeps the requested range covered.
+            long page = Environment.SystemPageSize;
+            long start = offset / page * page;
+            long span = offset + length - start;
+            try
+            {
+                return MadviseChecked(ptr + (nint)start, (nuint)span, (int)advice) == 0;
+            }
+            catch (EntryPointNotFoundException) { return false; }
+            catch (DllNotFoundException) { return false; }
+            catch (BadImageFormatException) { return false; }
+        }
+    }
 
     /// <summary>Advises the kernel that nothing on the host will read a byte range again (Linux only): <c>MADV_DONTNEED</c> on this process's
     /// view of the range, so its page-table entries no longer hold the pages, then <c>POSIX_FADV_DONTNEED</c> on the file, so the clean pages no
@@ -178,7 +183,8 @@ public sealed unsafe partial class MmapHandle : IDisposable
                     return 0;
                 }
                 _fileHandle.DangerousAddRef(ref referenced);
-                // posix_fadvise returns the error number itself rather than -1.
+                // posix_fadvise returns the error number itself rather than -1. OpenRead maps from file offset 0, so the
+                // mapping offset is also the file offset it wants; a view mapped at another offset would advise the wrong range.
                 int error = PosixFadvise((int)_fileHandle.DangerousGetHandle(), start, end - start, PosixFadvDontNeed);
                 if (error == 0)
                     return end - start;
@@ -206,8 +212,8 @@ public sealed unsafe partial class MmapHandle : IDisposable
     /// <summary>Releases the memory-mapped view and file via atomic pointer exchange.</summary>
     public void Dispose()
     {
-        // In-flight ReadAt calls hold a reference on the file handle, so its close here takes effect when the last of them releases it; the
-        // gate only orders concurrent Dispose calls.
+        // In-flight ReadAt calls hold a reference on the file handle, so its close here takes effect when the last of them releases it.
+        // The gate also orders concurrent Dispose calls and keeps the view mapped while DropPages or Advise use it.
         lock (_gate)
         {
             nint ptr = Interlocked.Exchange(ref _basePointer, 0);
