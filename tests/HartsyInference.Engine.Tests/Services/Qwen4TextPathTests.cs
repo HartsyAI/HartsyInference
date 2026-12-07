@@ -133,6 +133,21 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
+    public void ExpertOffload_AStageWithNoRoomLeft_OffloadsWithAZeroBudget()
+    {
+        // cuda:1's dense share plus lm_head exceeds its budget (room < 0): it still offloads — the clamp keeps the
+        // budget at zero and the loader's host-only floor applies — rather than crashing the arithmetic.
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(100 * Mib, 4)];
+
+        (bool[] offloaded, long[] budgets) = TextService.PlanQwen4ExpertOffload(plan, [Gib, Gib], dense, expert, 2 * Gib);
+
+        Assert.Equal([false, true], offloaded);
+        Assert.Equal(0, budgets[1]);
+    }
+
+    [Fact]
     public void Placement_SplitOffload_AllResident_WhenTheWeightsFit()
     {
         // 40 GB of weights on two 24 GB cards: every expert stays resident, so the plain split is the plan.
