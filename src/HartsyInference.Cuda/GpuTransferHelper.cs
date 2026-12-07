@@ -709,6 +709,25 @@ internal static unsafe class GpuTransferHelper
             }
         }
 
+        /// <summary>Device bytes held for one cached weight — its buffer plus every cached dtype cast — or -1 when the
+        /// weight is not resident. Lets a caller replace a packed-size estimate with what the device actually holds.</summary>
+        internal long WeightDeviceBytes(Tensor weight)
+        {
+            if (!Weights.ContainsKey(weight))
+            {
+                return -1;
+            }
+            long bytes = (long)GpuTransferHelper.ByteSize(weight);
+            if (WeightCasts.TryGetValue(weight, out Dictionary<DType, (ulong Buffer, long Bytes)>? casts))
+            {
+                foreach ((ulong _, long castBytes) in casts.Values)
+                {
+                    bytes += castBytes;
+                }
+            }
+            return bytes;
+        }
+
         /// <summary>Step-graph capture-window alloc/free tracker. Per-State: this used to be process-wide statics on <see cref="CudaMemory"/>, so a second backend beginning its own capture cleared the first backend's in-flight window and folded its own non-capturing allocations into the wrong backend's report. <para>Not diagnostic-only any more: the recorded stream is what lets <see cref="GpuTransferHelper"/> tell a GRAPH-PRIVATE allocation (made on the capturing stream — a virtual address the driver releases the instant an aborted capture is discarded) apart from an ordinary allocation that merely happened while capture was active (the streaming weight cache's uploads run on a separate, non-capturing upload stream and are real regardless of the compute stream's capture outcome). See <see cref="PurgeAbortedCaptureAllocs"/>.</para></summary>
         public bool TrackCaptureWindow;
         public readonly Dictionary<ulong, (nuint bytes, nint stream)> CaptureAllocs = new();
@@ -1418,6 +1437,10 @@ internal static unsafe class GpuTransferHelper
 
     /// <summary>True if the weight is currently cached on the device. Streaming uploads check this to skip already-resident tensors.</summary>
     internal static bool IsWeightCached(Tensor weight) => Resolve().WeightCache.ContainsKey(weight);
+
+    /// <summary>Device bytes held for <paramref name="weight"/> on the calling thread's backend — its buffer plus every
+    /// cached dtype cast — or -1 when the weight is not resident there.</summary>
+    internal static long WeightDeviceBytes(Tensor weight) => Resolve().WeightDeviceBytes(weight);
 
     internal static bool IsActivationCached(Tensor tensor) => Resolve().ActivationCache.ContainsKey(tensor);
 
