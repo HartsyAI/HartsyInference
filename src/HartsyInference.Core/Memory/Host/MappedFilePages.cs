@@ -15,6 +15,8 @@ public static unsafe class MappedFilePages
         {
             if (tensor.OwnsMemory || MappedTensorReads.FindMapping(tensor) is not { IsDisposed: false } mapping)
                 continue;
+            // ComputeByteCount assumes the borrowed view is contiguous; every GGUF and safetensors weight view is.
+            // A strided view would overstate its extent — the bounds check below keeps that inside the mapping, never outside it.
             long length = tensor.DType.ComputeByteCount(tensor.ElementCount);
             long offset = tensor.BorrowedAddress - (nint)mapping.BasePointer;
             if (length <= 0 || offset < 0 || offset > mapping.ByteLength - length)

@@ -124,7 +124,9 @@ public sealed unsafe partial class MmapHandle : IDisposable
     /// <summary>Hints the kernel about access to a byte range; false where madvise is unavailable or refuses, and never load-bearing.</summary>
     public bool Advise(long offset, long length, MmapAdvice advice)
     {
-        if (offset < 0 || length < 0)
+        if (Volatile.Read(ref _basePointer) == 0)
+            throw new ObjectDisposedException(nameof(MmapHandle));
+        if (offset < 0 || length < 0 || offset > ByteLength - length)
             throw new ArgumentOutOfRangeException(nameof(length), $"Range [{offset}, {offset + length}) is outside the {ByteLength}-byte mapping.");
         if (length == 0 || !OperatingSystem.IsLinux())
             return false;
@@ -135,8 +137,6 @@ public sealed unsafe partial class MmapHandle : IDisposable
             nint ptr = _basePointer;
             if (ptr == 0)
                 throw new ObjectDisposedException(nameof(MmapHandle));
-            if (offset > ByteLength - length)
-                throw new ArgumentOutOfRangeException(nameof(length), $"Range [{offset}, {offset + length}) is outside the {ByteLength}-byte mapping.");
 
             // madvise wants a page-aligned start; widening downward keeps the requested range covered.
             long page = Environment.SystemPageSize;
@@ -168,13 +168,14 @@ public sealed unsafe partial class MmapHandle : IDisposable
         long end = (offset + length) / page * page;
         if (end <= start || !OperatingSystem.IsLinux())
             return 0;
-        // Under the gate Dispose takes, so the view cannot be unmapped (and its address reused) between the check and the advice.
+        // Under the gate Dispose takes, so the view cannot be unmapped (and its address reused) between the check and madvise.
+        // posix_fadvise runs outside it: it needs only the file handle (kept open by the reference below), and over a large range
+        // it can take long enough that holding the gate would stall readers of the same mapping.
         lock (_gate)
         {
             nint ptr = _basePointer;
             if (ptr == 0)
                 return 0;
-            bool referenced = false;
             try
             {
                 if (MadviseChecked(ptr + (nint)start, (nuint)(end - start), (int)MmapAdvice.DontNeed) != 0)
@@ -182,24 +183,34 @@ public sealed unsafe partial class MmapHandle : IDisposable
                     Logs.Warning($"[mmap] madvise(MADV_DONTNEED) on '{FilePath}' [{start}, {end}) failed: errno {Marshal.GetLastPInvokeError()}.");
                     return 0;
                 }
-                _fileHandle.DangerousAddRef(ref referenced);
-                // posix_fadvise returns the error number itself rather than -1. OpenRead maps from file offset 0, so the
-                // mapping offset is also the file offset it wants; a view mapped at another offset would advise the wrong range.
-                int error = PosixFadvise((int)_fileHandle.DangerousGetHandle(), start, end - start, PosixFadvDontNeed);
-                if (error == 0)
-                    return end - start;
-                Logs.Warning($"[mmap] posix_fadvise(POSIX_FADV_DONTNEED) on '{FilePath}' [{start}, {end}) failed: errno {error}.");
-                return 0;
             }
-            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException or ObjectDisposedException)
+            catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
             {
                 Logs.Warning($"[mmap] Advising the pages of '{FilePath}' away failed: {ex.Message}");
                 return 0;
             }
-            finally
-            {
-                if (referenced) _fileHandle.DangerousRelease();
-            }
+        }
+
+        bool referenced = false;
+        try
+        {
+            _fileHandle.DangerousAddRef(ref referenced);
+            // posix_fadvise returns the error number itself rather than -1. OpenRead maps from file offset 0, so the
+            // mapping offset is also the file offset it wants; a view mapped at another offset would advise the wrong range.
+            int error = PosixFadvise((int)_fileHandle.DangerousGetHandle(), start, end - start, PosixFadvDontNeed);
+            if (error == 0)
+                return end - start;
+            Logs.Warning($"[mmap] posix_fadvise(POSIX_FADV_DONTNEED) on '{FilePath}' [{start}, {end}) failed: errno {error}.");
+            return 0;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException or ObjectDisposedException)
+        {
+            Logs.Warning($"[mmap] Advising the pages of '{FilePath}' away failed: {ex.Message}");
+            return 0;
+        }
+        finally
+        {
+            if (referenced) _fileHandle.DangerousRelease();
         }
     }
 
