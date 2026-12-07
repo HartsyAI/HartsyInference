@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Text.RegularExpressions;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
@@ -12,10 +10,6 @@ namespace HartsyInference.Engine.Registry;
 /// <summary>Turns a user's <c>--model</c> / <c>--model-path</c> selection into a <see cref="ModelSpec"/> by matching the catalog and locating a local checkpoint (explicit path, raw path, or under the models root).</summary>
 public static class ModelResolver
 {
-    private static readonly Regex SplitGgufPart = new(
-        @"^(?<stem>.+)-(?<index>\d{5})-of-(?<total>\d{5})\.gguf$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
     private static readonly Dictionary<Modality, string> ModalitySubdir = new()
     {
         [Modality.Text] = "LLM",
@@ -175,35 +169,9 @@ public static class ModelResolver
         return hf is not null ? Path.GetFullPath(directory) : null;
     }
 
-    /// <summary>Top-level GGUF model entry points: loose files and llama.cpp split sets, without mmproj sidecars.</summary>
-    private static List<string> GgufModelEntries(string directory)
-    {
-        string[] ggufs = Directory.GetFiles(directory, "*.gguf");
-        Array.Sort(ggufs, StringComparer.Ordinal);
-        List<string> entries = [];
-        SortedDictionary<(string Stem, int Total), SortedList<int, string>> splits = new();
-        foreach (string file in ggufs)
-        {
-            if (IsMmproj(file))
-                continue;
-            Match part = SplitGgufPart.Match(Path.GetFileName(file));
-            if (!part.Success)
-            {
-                entries.Add(file);
-                continue;
-            }
-
-            (string Stem, int Total) key = (part.Groups["stem"].Value,
-                int.Parse(part.Groups["total"].Value, CultureInfo.InvariantCulture));
-            if (!splits.TryGetValue(key, out SortedList<int, string>? parts))
-                splits[key] = parts = new SortedList<int, string>();
-            parts[int.Parse(part.Groups["index"].Value, CultureInfo.InvariantCulture)] = file;
-        }
-        foreach (SortedList<int, string> parts in splits.Values)
-            entries.Add(parts.Values[0]);
-        entries.Sort(StringComparer.Ordinal);
-        return entries;
-    }
-
-    private static bool IsMmproj(string path) => Path.GetFileName(path).Contains("mmproj", StringComparison.OrdinalIgnoreCase);
+    /// <summary>Top-level GGUF model entry points from the same discovery that lists text packages: loose files and llama.cpp split sets, without mmproj sidecars.</summary>
+    private static List<string> GgufModelEntries(string directory) =>
+        [.. TextPackageDiscovery.DiscoverGgufPackages(directory)
+            .Select(package => package.EntryPath)
+            .OrderBy(path => path, StringComparer.Ordinal)];
 }
