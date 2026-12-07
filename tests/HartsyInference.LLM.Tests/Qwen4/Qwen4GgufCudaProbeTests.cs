@@ -101,9 +101,8 @@ public sealed class Qwen4GgufCudaProbeTests
         // Each step after the prefill runs one new token against the carried per-layer state; only that mean is a per-token cost.
         double? msPerToken = newTokens > 1 ? steps.Skip(1).Average(s => s.Ms) : null;
         double? tokensPerSecond = msPerToken is double m ? 1000.0 / m : null;
-        Qwen4ExpertResidency.Counters expertStats = model.ExpertCounters;
         string note = newTokens > 1
-            ? $"per-token figures are the mean over the steps after the prefill, each one cached step; expert residency {expertStats.Hits} hits, {expertStats.Misses} uploads, {expertStats.Evictions} releases"
+            ? "per-token figures are the mean over the steps after the prefill, each one cached step"
             : "one token: only the prefill is timed; no per-token or tokens/s figure is reported";
 
         Qwen4ProbeRecord record = new(

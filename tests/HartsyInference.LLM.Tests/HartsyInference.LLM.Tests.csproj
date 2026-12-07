@@ -33,6 +33,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
     <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />

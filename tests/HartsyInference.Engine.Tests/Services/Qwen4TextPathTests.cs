@@ -103,19 +103,143 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
-    public void Placement_AnExplicitOffload_IsRefusedByName_AndOtherPlacementsPass()
+    public void ExpertOffload_OnlyTheStageWhoseExpertsExceedItsRoom_IsFlagged_WithThatRoomAsBudget()
     {
-        // Tensor parallelism needs no refusal: qwen4exp is single-device-only, so the engine's TP degree never applies.
-        // Only a request that itself asks for offload is refused; an engine-wide Offload default does not reach here.
-        NotSupportedException offload = Assert.Throws<NotSupportedException>(() =>
-            TextService.RequireQwen4Placement("offload"));
-        Assert.Contains("expert-offload", offload.Message);
+        // Two stages of two layers: 100 MiB dense and 500 MiB of experts per layer, 1 GiB lm_head on the last stage.
+        // cuda:0's 2 GiB leaves 1848 MiB after its dense share — the 1000 MiB of experts fit, no offload. cuda:1's 2 GiB
+        // leaves 824 MiB after lm_head and its dense share — the experts do not, so it offloads with that room as budget.
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(500 * Mib, 4)];
 
-        TextService.RequireQwen4Placement(null);
-        TextService.RequireQwen4Placement("auto");
-        TextService.RequireQwen4Placement("gpu");
-        TextService.RequireQwen4Placement("split");
+        (bool[] offloaded, long[] budgets) = TextService.PlanQwen4ExpertOffload(plan, [2 * Gib, 2 * Gib], dense, expert, Gib);
+
+        Assert.Equal([false, true], offloaded);
+        Assert.Equal(0, budgets[0]);
+        Assert.Equal(Gib - 200 * Mib, budgets[1]);
     }
+
+    [Fact]
+    public void ExpertOffload_NoStageOffloads_WhenEveryExpertFitsItsRoom()
+    {
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(100 * Mib, 4)];
+
+        (bool[] offloaded, long[] budgets) = TextService.PlanQwen4ExpertOffload(plan, [Gib, 2 * Gib], dense, expert, Gib);
+
+        Assert.Equal([false, false], offloaded);
+        Assert.Equal([0L, 0L], budgets);
+    }
+
+    [Fact]
+    public void ExpertOffload_AStageWithNoRoomLeft_OffloadsWithAZeroBudget()
+    {
+        // cuda:1's dense share plus lm_head exceeds its budget (room < 0): it still offloads — the clamp keeps the
+        // budget at zero and the loader's host-only floor applies — rather than crashing the arithmetic.
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(100 * Mib, 4)];
+
+        (bool[] offloaded, long[] budgets) = TextService.PlanQwen4ExpertOffload(plan, [Gib, Gib], dense, expert, 2 * Gib);
+
+        Assert.Equal([false, true], offloaded);
+        Assert.Equal(0, budgets[1]);
+    }
+
+    [Fact]
+    public void Placement_SplitOffload_AllResident_WhenTheWeightsFit()
+    {
+        // 40 GB of weights on two 24 GB cards: every expert stays resident, so the plain split is the plan.
+        TextPlacement placement = TextPlacementPlanner.Plan(Qwen4Demand(denseGb: 10, expertGb: 30),
+            [new TextPlacementDevice("cuda:0", 24 * Gib), new TextPlacementDevice("cuda:1", 24 * Gib)], hostFreeBytes: 64 * Gib,
+            TextPlacementMode.Auto);
+
+        Assert.Equal(TextPlacementMode.Split, placement.Mode);
+        Assert.True(placement.Feasible);
+        Assert.DoesNotContain("offload", placement.Reason);
+    }
+
+    [Fact]
+    public void Placement_SplitOffload_UnevenCards_CacheWhatFitsAndNameTheRest()
+    {
+        // 60 GB of weights (20 dense + 40 expert) on 24 + 12 GB cards: the dense split leaves each card room for part of
+        // the experts; the reason names every device's cache and the host share.
+        TextPlacement placement = TextPlacementPlanner.Plan(Qwen4Demand(denseGb: 20, expertGb: 40),
+            [new TextPlacementDevice("cuda:0", 24 * Gib), new TextPlacementDevice("cuda:1", 12 * Gib)], hostFreeBytes: 64 * Gib,
+            TextPlacementMode.Auto);
+
+        Assert.Equal(TextPlacementMode.Split, placement.Mode);
+        Assert.True(placement.Feasible, placement.Reason);
+        Assert.Contains("expert offload", placement.Reason);
+        Assert.Contains("cuda:0", placement.Reason);
+        Assert.Contains("cuda:1", placement.Reason);
+        Assert.Contains("host", placement.Reason);
+    }
+
+    [Fact]
+    public void Placement_SplitOffload_HostRamShort_StillPlans_AndSaysItStreams()
+    {
+        // The experts past every cache exceed free RAM: the plan does not refuse — the memory map streams them from storage.
+        TextPlacement placement = TextPlacementPlanner.Plan(Qwen4Demand(denseGb: 20, expertGb: 40),
+            [new TextPlacementDevice("cuda:0", 24 * Gib), new TextPlacementDevice("cuda:1", 12 * Gib)], hostFreeBytes: 1 * Gib,
+            TextPlacementMode.Auto);
+
+        Assert.Equal(TextPlacementMode.Split, placement.Mode);
+        Assert.True(placement.Feasible, placement.Reason);
+        Assert.Contains("streamed from storage", placement.Reason);
+    }
+
+    [Fact]
+    public void Placement_SplitOffload_BelowTheCacheFloor_IsRefusedByName()
+    {
+        // Two cards whose dense split leaves under 512 MiB of expert cache between them: the offload would route
+        // nearly every expert to the CPU, so the plan refuses by name.
+        TextPlacement placement = TextPlacementPlanner.Plan(Qwen4Demand(denseGb: 26.5, expertGb: 40),
+            [new TextPlacementDevice("cuda:0", 15 * Gib), new TextPlacementDevice("cuda:1", 15 * Gib)], hostFreeBytes: 64 * Gib,
+            TextPlacementMode.Split);
+
+        Assert.False(placement.Feasible);
+        Assert.Contains("expert cache", placement.Reason);
+    }
+
+    [Fact]
+    public void DemandReader_Qwen4_KeepsStateOnTheHost_AndOffersSplitOffload()
+    {
+        // The qwen4exp header keys: hyper_connection.count marks the gated residual, whose width the prefill charge must see.
+        long? Qwen4Keys(string key) => key switch
+        {
+            "block_count" => 4,
+            "embedding_length" => 256,
+            "attention.head_count" => 8,
+            "attention.head_count_kv" => 2,
+            "attention.key_length" => 32,
+            "attention.value_length" => 32,
+            "feed_forward_length" => 0,
+            "expert_count" => 8,
+            "expert_used_count" => 2,
+            "expert_feed_forward_length" => 64,
+            "expert_shared_feed_forward_length" => 32,
+            "hyper_connection.count" => 4,
+            _ => null,
+        };
+        TextTensorInfo expert = new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256);
+        TextTensorInfo dense = new("blk.0.attn_q.weight", DType.F32, 256 * 256);
+
+        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader([expert, dense], Qwen4Keys,
+            contextTokens: 1024, includeRedundantSplits: false, kvF16: false);
+
+        Assert.True(demand.SplitExpertOffload);
+        Assert.Equal(0, demand.KvBytesPerToken);
+        Assert.True(demand.PrefillBytesPerToken > 0);
+    }
+
+    /// <summary>A qwen4exp-shaped demand: dense and routed-expert bytes, a layer count, and the split-offload capability the reader sets.</summary>
+    private static TextPlacementDemand Qwen4Demand(double denseGb = 20, double expertGb = 40) => new(
+        (long)(denseGb * Gib), (long)(expertGb * Gib), LayerCount: 40, KvBytesPerToken: 0, ContextTokens: 1024, PrefillBytesPerToken: 1 << 16)
+    {
+        SplitExpertOffload = true,
+    };
 
     [Fact]
     public void MemoryEstimate_PrefillScalesWithThePleTableWidthTimesTheHeads()

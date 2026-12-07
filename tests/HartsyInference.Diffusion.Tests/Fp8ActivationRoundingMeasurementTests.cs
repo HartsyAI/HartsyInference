@@ -8,6 +8,7 @@ using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
 

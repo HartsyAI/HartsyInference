@@ -27,27 +27,30 @@ public sealed class Qwen4SsmModel : ISsmModel
     /// <inheritdoc />
     public GgufMetadata Metadata { get; }
 
+    /// <summary>The trunk, for the engine's expert-offload attach (<see cref="Qwen4Model.AttachExpertOffload"/>).</summary>
+    public Qwen4Model Trunk => _model;
+
     /// <summary>Loads the trunk from the <c>qwen4exp</c> GGUF at <paramref name="path"/> onto <paramref name="backend"/>. The config comes from the file's metadata;
-    /// <paramref name="vocabSize"/> defaults to the embedded tokenizer's token count. <paramref name="expertBudgetBytes"/> bounds the routed experts kept resident
-    /// on the device when the load is not resident; null takes <see cref="Qwen4Model.DefaultExpertBudget"/>.</summary>
+    /// <paramref name="vocabSize"/> defaults to the embedded tokenizer's token count.</summary>
     /// <exception cref="InvalidDataException">The file has no embedded tokenizer and no <paramref name="vocabSize"/> is given, or a key the reader needs is missing.</exception>
     /// <exception cref="NotSupportedException">The backend has no Qwen4 path (CPU and CUDA have one), or a packed matrix reaches the CPU backend.</exception>
-    internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null, long? expertBudgetBytes = null)
+    internal static Qwen4SsmModel Load(string path, IBackend backend, int? vocabSize = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        return Open(path, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), vocabSize, expertBudgetBytes);
+        return Open(path, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), vocabSize);
     }
 
     /// <summary>Loads the GGUF across the stages of <paramref name="placement"/>: each stage's layers run on its backend, and the last stage runs
-    /// lm_head. A split needs <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
+    /// lm_head. A split needs <see cref="Qwen4LoadOptions.ResidentWeights"/>; a stage flagged in
+    /// <see cref="Qwen4LoadOptions.OffloadedStages"/> keeps only its non-expert weights resident.</summary>
     internal static Qwen4SsmModel Load(string path, LlmPlacement placement, Qwen4LoadOptions options, int? vocabSize = null)
     {
         ArgumentNullException.ThrowIfNull(placement);
-        return Open(path, _ => placement, options, vocabSize, expertBudgetBytes: null);
+        return Open(path, _ => placement, options, vocabSize);
     }
 
     /// <summary>Reads the config from the GGUF header and refuses an unrunnable placement before the weights are read.</summary>
-    private static Qwen4SsmModel Open(string path, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options, int? vocabSize, long? expertBudgetBytes)
+    private static Qwen4SsmModel Open(string path, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options, int? vocabSize)
     {
         ArgumentNullException.ThrowIfNull(options);
         Qwen4Config cfg = ReadConfig(path, vocabSize, out GgufMetadata metadata);
@@ -56,7 +59,7 @@ public sealed class Qwen4SsmModel : ISsmModel
         Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
         try
         {
-            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, options, expertBudgetBytes), metadata);
+            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, options), metadata);
         }
         catch
         {
@@ -74,9 +77,6 @@ public sealed class Qwen4SsmModel : ISsmModel
             ?? throw new InvalidDataException("The qwen4exp GGUF has no embedded tokenizer (tokenizer.ggml.tokens) and no vocabulary size was given.");
         return Qwen4GgufConfig.Read(metadata, vocab, Qwen4GgufWeights.PleTableWidth(probe.Weights));
     }
-
-    /// <summary>The routed-expert residency counters of the trunk.</summary>
-    internal Qwen4ExpertResidency.Counters ExpertCounters => _model.ExpertCounters;
 
     /// <inheritdoc />
     public void ResetState()

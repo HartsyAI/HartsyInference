@@ -77,12 +77,18 @@ public static class TextPlacementDemandReader
         long hidden = archValue("embedding_length") ?? 0;
         long keyLength = archValue("attention.key_length") ?? (heads > 0 ? hidden / heads : 0);
         long valueLength = archValue("attention.value_length") ?? keyLength;
-        long kvPerToken = layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
-        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength);
+        // qwen4exp keeps every layer's carried state — attention K/V rows, indexer keys, PLE gated values, the Gated DeltaNet
+        // conv and recurrent state — in host arrays, so a token adds no device KV; its prefill instead holds the gated
+        // residual stream, hyper_connection.count times wider than hidden.
+        bool qwen4 = archValue("hyper_connection.count") is not null;
+        long hcCount = archValue("hyper_connection.count") ?? 1;
+        long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
         {
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
+            SplitExpertOffload = qwen4 && experts > 0,
         };
     }
 
@@ -94,7 +100,7 @@ public static class TextPlacementDemandReader
     /// per-layer embeddings are built for the whole prompt before the first layer and held across the layers: the direct gather,
     /// the projection and the per-layer results, each a token by per-layer-width by layer count, so three of them at the peak.</summary>
     private static long PrefillBytesPerToken(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength)
+        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength, long residualGroups = 1)
     {
         bool mla = archValue("attention.key_length_mla") is not null;
         long keyWidth = archValue("attention.key_length_mla") ?? keyLength;
@@ -116,7 +122,8 @@ public static class TextPlacementDemandReader
             }
         }
         long pleWidth = PleEmbedDim(tensors, archValue);
-        return (hidden * 4 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
+        // The residual stream is one hidden-wide buffer per hyper-connection group (qwen4exp); other models keep one.
+        return (residualGroups * hidden + hidden * 3 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
     }
 
     /// <summary>The PLE layer's total embedding width. A qwen4exp file stores the per-head row width under <c>embedding_length_per_layer_input</c>,

@@ -222,8 +222,9 @@ public sealed class Ernie5TextPathTests : IDisposable
         TextResult result = await engine.Text.GenerateAsync(spec, request);
         TextDeviceSlot slot = ((TextService)engine.Text).SlotFor(device) ?? throw new InvalidOperationException($"No slot ran on '{device}'.");
         // Read here: disposing the engine unloads the slot, which drops the offload.
-        return new ServiceRun(result, slot.Scheduler is not null, slot.Backend!.Device, slot.ExpertOffload?.Stats,
-            slot.ExpertOffload?.CacheBase.Stats);
+        return new ServiceRun(result, slot.Scheduler is not null, slot.Backend!.Device,
+            slot.ExpertOffloads.Count == 0 ? null : slot.ExpertOffloads[0].Stats,
+            slot.ExpertOffloads.Count == 0 ? null : slot.ExpertOffloads[0].CacheBase.Stats);
     }
 
     [Fact]

@@ -141,8 +141,9 @@ internal sealed class TextDeviceSlot
     /// mismatch log when a later request asks for another.</summary>
     public string? PlacementRequested { get; set; }
 
-    /// <summary>The expert offload serving the loaded model; null unless the planner chose offload. Disposed on unload.</summary>
-    public HartsyInference.Core.Moe.MoeExpertOffload? ExpertOffload { get; set; }
+    /// <summary>The expert offloads serving the loaded model — one per offloaded stage of a layer split, or a single entry for a
+    /// single-device offload; empty unless the planner chose offload. Disposed on unload, before the model they serve.</summary>
+    public List<HartsyInference.Core.Moe.MoeExpertOffload> ExpertOffloads { get; } = [];
 
     /// <summary>Which load-time settings <see cref="TextService.LoadInto"/> has already logged a mismatch for on
     /// this slot (by setting name) — a request's own value keeps being ignored every subsequent call on an

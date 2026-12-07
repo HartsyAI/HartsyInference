@@ -3,7 +3,7 @@ using HartsyInference.Audio.Models.Qwen3Asr;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Tests;
+using HartsyInference.Tests.Shared;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;

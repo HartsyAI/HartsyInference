@@ -2,7 +2,7 @@ using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Tests;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Engine.Features.DuoIntent;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Models.Qwen3Vl;

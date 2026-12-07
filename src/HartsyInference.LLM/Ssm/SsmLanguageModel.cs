@@ -28,12 +28,18 @@ public sealed class SsmLanguageModel : IDisposable
     /// <summary>True for the <c>general.architecture</c> values this loader (not <see cref="GgufLanguageModel"/>) handles.</summary>
     public static bool IsSsmArchitecture(string architecture) => GgufLanguageModel.SsmArchitectures.Contains(architecture);
 
+    /// <summary>The <c>general.architecture</c> value of the Qwen4 trunk; the one SSM architecture that layer-splits.</summary>
+    public const string Qwen4GgufArchitecture = "qwen4exp";
+
+    /// <summary>True for the SSM architectures whose trunk splits its layers across devices (<see cref="Qwen4GgufArchitecture"/>); the others stay single-device.</summary>
+    public static bool SupportsLayerSplit(string architecture) => architecture == Qwen4GgufArchitecture;
+
     /// <summary>Loads the GGUF at <paramref name="path"/>, whose <c>general.architecture</c> is <paramref name="architecture"/> (caller already knows this from a cheap metadata peek — see <see cref="IsSsmArchitecture"/>).</summary>
     /// <param name="dequantizeToF32">For the Qwen3.5 family: expand the quantized weights to F32 at load (a backend without a quantized multiply).</param>
-    /// <param name="backend">The backend a <c>qwen4exp</c> trunk runs on (the CPU only); the other architectures ignore it.</param>
+    /// <param name="backend">The backend a <c>qwen4exp</c> trunk runs on (CPU or CUDA); the other architectures ignore it.</param>
     public static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32 = false, IBackend? backend = null)
     {
-        if (architecture == "qwen4exp") return LoadQwen4Gguf(path, backend ?? throw new ArgumentNullException(nameof(backend), "The qwen4exp route needs a backend."));
+        if (architecture == Qwen4GgufArchitecture) return LoadQwen4Gguf(path, backend ?? throw new ArgumentNullException(nameof(backend), "The qwen4exp route needs a backend."));
         ISsmModel model = architecture switch
         {
             "mamba2" => Mamba2Model.Load(path),
@@ -74,7 +80,7 @@ public sealed class SsmLanguageModel : IDisposable
         {
             ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(model.Metadata);
             IChatTemplate template = new ChatTemplateEncoderAdapter(new Qwen4ConversationEncoder());
-            return new SsmLanguageModel(model, "qwen4exp", tokenizer, template);
+            return new SsmLanguageModel(model, Qwen4GgufArchitecture, tokenizer, template);
         }
         catch
         {
