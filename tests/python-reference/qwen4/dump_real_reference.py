@@ -5,7 +5,7 @@ Qwen4RealWeightsGpuTests probe writes, so compare_probe.py reads both.
                                   [--device-map auto] [--attn sdpa] --out ref.json [--logits-out ref.f32]
 
 <model_dir> is the BF16 release (Qwen/Qwen4-35B-A3B, about 114 GB: two 80 GB GPUs, or GPU plus host RAM through
---device-map auto) or the official block-FP8 build (Qwen/Qwen4-35B-A3B-FP8, about 58 GB, which transformers runs on a GPU of
+--device-map auto) or the official block-FP8 build (Qwen/Qwen4-35B-A3B-FP8, about 60 GB, which transformers runs on a GPU of
 compute capability 8.9 or newer). With --force-from it scores another run's continuation teacher-forced, in one forward over
 the prompt and that continuation; without it, it decodes --tokens greedily (EOS ignored). Every step's top-20 ids, logits and
 log-probabilities go to --out, and with --logits-out every logit as little-endian F32 [steps, vocab].

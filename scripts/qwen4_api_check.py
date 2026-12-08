@@ -12,10 +12,11 @@ code is 1 when any check failed. Checks:
   effort         reasoning_effort "low" is accepted
   stream         stream true: at least two content deltas, a final [DONE], the deltas join to a non-empty reply
   concurrent     two requests at once both answer 200 (the server queues them; the default concurrency is 1)
-  image          an image part on this text route is refused with a 4xx naming the reason, not a 5xx
+  image          an image part on this text route is refused with a 4xx, or the 501 the API gives a feature not built yet, and a
+                 message that names images; a 500 or any other answer fails
   long-<n>       a prompt of about n tokens with a code word at its start: the reply holds the code word; prefill rate recorded
   soak           --soak short requests one after another: device memory after the last stays within --max-growth-mib of
-                 the reading after the second (nvidia-smi, the GPU of --gpu)
+                 the reading after the second (nvidia-smi: every GPU together, or the one --gpu names)
 
 Stdlib only.
 """
@@ -76,11 +77,13 @@ def message(reply):
 
 
 def vram_mib(gpu):
+    """Used device memory in MiB: of every GPU together for "all" (a split model spans them), else of the GPU at that index."""
+    select = [] if gpu == "all" else ["-i", str(gpu)]
     try:
-        out = subprocess.run(["nvidia-smi", "-i", str(gpu), "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        out = subprocess.run(["nvidia-smi", *select, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=30).stdout.strip()
-        return int(out.splitlines()[0])
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return sum(int(line) for line in out.splitlines()) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
@@ -184,7 +187,8 @@ def check_image(c, server, model):
         {"type": "text", "text": "What is in this image?"},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + pixel_png()}}]}]}
     status, reply, secs = request(server, "/v1/chat/completions", body)
-    c.record("image", 400 <= status < 500, status=status, seconds=round(secs, 2), reply=str(reply)[:400])
+    refused = 400 <= status < 500 or status == 501   # the engine's NotSupportedException maps to 501
+    c.record("image", refused and "image" in str(reply).lower(), status=status, seconds=round(secs, 2), reply=str(reply)[:400])
 
 
 def check_long(c, server, model, tokens):
@@ -204,8 +208,8 @@ def check_long(c, server, model, tokens):
 def check_soak(c, server, model, count, max_growth, gpu):
     readings, failures = [], 0
     for i in range(count):
-        status, reply, _ = request(server, "/v1/chat/completions",
-                                   chat_body(model, f"Write one short sentence about the number {i + 1}.", 48, False))
+        status, _, _ = request(server, "/v1/chat/completions",
+                               chat_body(model, f"Write one short sentence about the number {i + 1}.", 48, False))
         failures += status != 200
         readings.append(vram_mib(gpu))
     base = readings[1] if len(readings) > 1 else readings[0]
@@ -223,7 +227,7 @@ def main():
     parser.add_argument("--soak", type=int, default=20)
     parser.add_argument("--max-growth-mib", type=int, default=512)
     parser.add_argument("--long", default="8000", help="comma-separated prompt sizes in tokens; empty skips")
-    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--gpu", default="all", help="GPU index whose memory the soak reads, or all (default)")
     args = parser.parse_args()
 
     c = Checks()

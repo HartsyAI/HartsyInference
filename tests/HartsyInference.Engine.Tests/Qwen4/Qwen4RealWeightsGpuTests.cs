@@ -82,7 +82,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         List<int> decoded = new(steps);
         List<int> fed = new(steps);
         List<int> context = [.. input.Prompt];
-        using FileStream? logitsFile = logitsPath is null ? null : CreateFile(logitsPath);
+        using FileStream? logitsFile = logitsPath is null ? null : new FileStream(logitsPath, FileMode.Create, FileAccess.Write, FileShare.Read);
         try
         {
             model.ResetState();
@@ -211,7 +211,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
     /// <summary>The loaded model's tokenizer against reference ids for the same texts: llama.cpp's <c>/tokenize</c> on the same GGUF, written by
     /// <c>llamacpp_reference.py --tokenize tokenizer_cases.json</c>. Every case must give the same ids, with control-token literals parsed or
-    /// not as the case says; a case without control tokens must also decode back to its text.</summary>
+    /// not as the case says; a case with <c>parse_special</c> false must also decode back to its text.</summary>
     [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_TOKENIZE_REF")]
     public async Task Tokenizer_MatchesReferenceIds()
     {
@@ -239,7 +239,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 while (at < Math.Min(expected.Length, actual.Length) && expected[at] == actual[at]) at++;
                 differences.Add($"{label}: first difference at {at} of {expected.Length}; reference [{Window(expected, at)}], engine [{Window(actual, at)}]");
             }
-            // Only text without control tokens must survive the round trip: Decode skips control tokens by contract.
+            // A case with parse_special true need not round-trip: Decode skips the control tokens its literals parse to.
             bool roundTrips = special || tokenizer.Decode(actual) == text;
             if (!roundTrips) differences.Add($"{label}: the engine's ids do not decode back to the text");
             if (same && roundTrips) agreeing++;
@@ -361,12 +361,6 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         return n;
     }
 
-    private static FileStream CreateFile(string path)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        return new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
-    }
-
     /// <summary>An output path from <paramref name="variable"/>: absolute as given, relative under the repository root; null when unset.
     /// Its folder is created.</summary>
     private static string? ResolveOutput(string variable)
@@ -450,11 +444,12 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         }
     }
 
-    /// <summary>What the class load recorded. <c>LoadMs</c> includes the one-token request that triggered it.</summary>
+    /// <summary>What the class load recorded. <c>LoadMs</c> includes the one-token request that triggered it. <c>Placement</c> is null when
+    /// the load did not go through the planner: a composite device key, or a CPU device.</summary>
     public sealed record LoadInfo(string Path, string Device, string? PlacementRequested, ModelSpec Spec, double LoadMs, PlacementReport? Placement,
         IReadOnlyList<StageReport> Stages, IReadOnlyList<string> GpusBeforeLoad, IReadOnlyList<string> GpusAfterLoad);
 
-    /// <summary>The planner's decision; null when the device key was a composite split, which the engine loads without the planner.</summary>
+    /// <summary>The planner's decision.</summary>
     public sealed record PlacementReport(TextPlacementMode Mode, IReadOnlyList<string> Devices, long ExpertBudgetBytes, long RequiredBytes,
         long AvailableBytes, string Reason);
 
@@ -549,7 +544,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
 /// <summary>Skipped (never passed) unless QWEN4_GGUF_PATH names an existing file and, for the probe, a prompt is set, and for a fact that names
 /// one, its input variable. With <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> a missing input fails the fact instead. It does not check for a CUDA
-/// device: the load fails without one.</summary>
+/// device: on the default device, <c>cuda:0</c>, the load fails without one.</summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
 internal sealed class Qwen4RealWeightsFactAttribute : FactAttribute
 {

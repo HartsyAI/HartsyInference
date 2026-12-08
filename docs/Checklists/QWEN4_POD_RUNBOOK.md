@@ -28,7 +28,7 @@ and `collect` summarizes them. **No pod run has been made yet.** Where the model
 | Layer split over two GPUs: placement `split` (the planner) and the composite key `cuda:0+cuda:1` (no planner) | `split` | Gated against the baseline logits (one GPU on 80 GB cards; on 24 GB cards the baseline is itself a split, so this checks the explicit placement and the composite key against it); the planner records `Split`; both run on two stages; the chat fact on the planned split |
 | Expert offload (one GPU, and split + offload) under a VRAM ballast | `offload` | Gated against resident logits; with only GPU 0 visible, the default placement must choose `Offload` by itself (with a free second GPU it rightly prefers a split); the split under ballast must attach expert offloads |
 | CLI `text`: catalog id, model path, thinking with low effort, system prompt, seeded sampling twice, a long prompt file, the image refusal, the split | `cli` | Each case passes (table in `cli/results.tsv`) |
-| API `/v1/chat/completions`: non-streamed, streamed, thinking, `reasoning_effort`, two requests at once, image refusal, 8k and 32k needle prompts, a 20-request soak, `/admin/memory/free` | `api` | Each check passes (`scripts/qwen4_api_check.py`); soak growth at most 512 MiB; memory free gives back at least 20,000 MiB |
+| API `/v1/chat/completions`: non-streamed, streamed, thinking, `reasoning_effort`, two requests at once, image refusal, 8k and 32k needle prompts, a 20-request soak, `/admin/memory/free` | `api` | Each check passes (`scripts/qwen4_api_check.py`); soak growth, every GPU together, at most 512 MiB; memory free gives back at least 20,000 MiB |
 | CUDA kernels on tiny fixtures (parity, cached decode, packed Q8_0, numerics probe, the two-device split) | `gpu-lane` | No failure; no fact skipped for want of CUDA or of a second GPU |
 | TF32 off against on | `probe`, `compare` | Reported only |
 | Speed: engine prefill and decode against `llama-bench` on the same card | `probe`, `llama`, `api` | Reported only |
@@ -125,11 +125,11 @@ default). In `all` each stage is killed, with everything it started, after `QWEN
 | `verify` | Size and sha256 of the three shards and the mmproj against the pins; each pin must be in `ModelCatalog.cs` | stdout |
 | `ptx-check` | `check_ptx_isa.sh` | `ptx/check.log` |
 | `gpu-lane` | The tiny-model Qwen4 tests of LLM.Tests and Engine.Tests (TRX parsed for CUDA skips) | `gpu-lane/*.trx`, `*.summary` |
-| `llama` | Builds llama.cpp at `QWEN4_LLAMA_REF` (commit recorded); on GPU 0: greedy top-20 references for the four prompts, a teacher-forced rescoring of one of them (the reference's own floor), the tokenizer ids; `llama-bench` pp512/tg128 | `llama/llama_q4_*.json`, `llama_bench_q4.md` |
+| `llama` | Builds llama.cpp at `QWEN4_LLAMA_REF` (commit recorded); on GPU 0 when the model fits it, else on every GPU: greedy top-20 references for the four prompts, a teacher-forced rescoring of one of them (the reference's own floor), the tokenizer ids; `llama-bench` pp512/tg128 | `llama/llama_q4_*.json`, `llama_bench_q4.md` |
 | `probe` | Per prompt: the engine teacher-forced on llama.cpp's continuation, cached and recompute, every logit kept; the engine's own greedy run; one TF32-off run | `probe/engine_*.json`, `*.f32`, `peak.txt` |
 | `compare` | The gates of section 5 | `compare/results.tsv` |
 | `tokenizer` | The engine's tokenizer against llama.cpp's ids | `tokenizer/tokenizer.json` |
-| `chat` | The chat fact on GPU 0 | `chat/chat.txt` |
+| `chat` | The chat fact with the default placement | `chat/chat.txt` |
 | `split` | Probe (prose, chat) and the chat fact on `cuda:0` with placement `split`, so the planner chooses the split and records it; one probe (prose) on the composite key `cuda:0+cuda:1`, which loads the split without the planner and is checked by its stages | `split/` |
 | `offload` | A PyTorch process holds all but `QWEN4_BALLAST_FREE_MIB` (20,480) of GPU 0; probe with placement `offload`; the chat fact with the default placement and `CUDA_VISIBLE_DEVICES=0`; then all but `QWEN4_BALLAST_SPLIT_FREE_MIB` (12,288) of each GPU, less than the model across both, for split + offload on `cuda:0+cuda:1` | `offload/`, offload statistics in the probe JSON |
 | `cli` | The CLI cases of section 1 | `cli/results.tsv`, one log per case |

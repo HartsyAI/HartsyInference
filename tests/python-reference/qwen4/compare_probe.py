@@ -75,7 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reference")
     parser.add_argument("candidate")
-    parser.add_argument("--ref-logits")
+    parser.add_argument("--ref-logits", help="the reference's logits file; with --cand-logits, the KL is over the full vocabulary")
     parser.add_argument("--cand-logits")
     parser.add_argument("--tie-band", type=float, default=0.1, help="reference top-1 margin (nats) under which a flip is a near-tie")
     parser.add_argument("--min-top1", type=float, help="gate: top-1 agreement over compared steps, ties excluded")
@@ -87,7 +87,9 @@ def main():
     ref, cand = load(args.reference), load(args.candidate)
     if ref["prompt_ids"] != cand["prompt_ids"]:
         sys.exit("the two records have different prompt_ids; nothing is comparable")
-    if (args.cand_logits or args.ref_logits) and np is None:
+    if args.ref_logits and not args.cand_logits:
+        sys.exit("--ref-logits is used only with --cand-logits (the full KL needs both)")
+    if args.cand_logits and np is None:
         sys.exit("a logits file needs numpy")
     # Each file is read at its own record's vocab. Two runtimes can pad the output rows differently (the GGUF and the Hugging Face
     # release need not agree), so every logits row is cut to the shorter of the two records' vocabs before the softmax, also when
@@ -122,8 +124,7 @@ def main():
             "top5_overlap": len(set(r_top[:5]) & set(c["top_ids"][:5])),
         }
         if cand_lp is not None:
-            p = [math.exp(v) for v in r_lp]
-            row["top20_mass"] = round(sum(p), 4)
+            row["top20_mass"] = round(sum(math.exp(v) for v in r_lp), 4)
             row["kl_top20"] = coarse_kl(r_top, r_lp, cand_lp[k])
         if ref_lp is not None and cand_lp is not None:
             row["kl_full"] = float((np.exp(ref_lp[k]) * (ref_lp[k] - cand_lp[k])).sum())

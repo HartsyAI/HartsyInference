@@ -72,7 +72,16 @@ def tokenize_cases(server, cases_path):
 def read_ids(path, key):
     with open(path, encoding="utf-8") as f:
         record = json.load(f)
-    return record[key] if key in record else None, record
+    return record.get(key), record
+
+
+def server_props(server, keys):
+    """The given keys of llama-server's /props, or the error that kept them."""
+    try:
+        props = get(server, "/props")
+    except OSError as ex:
+        return {"error": str(ex)}
+    return {k: props.get(k) for k in keys if k in props}
 
 
 def main():
@@ -90,13 +99,9 @@ def main():
 
     if args.tokenize:
         cases = tokenize_cases(args.server, args.tokenize)
-        try:
-            props = get(args.server, "/props")
-        except OSError as ex:
-            props = {"error": str(ex)}
         with open(args.out, "w", encoding="utf-8") as f:
-            json.dump({"source": "llama.cpp", "server": {k: props.get(k) for k in ("build_info", "model_path") if k in props},
-                       "cases": cases}, f, ensure_ascii=False, indent=2)
+            json.dump({"source": "llama.cpp", "server": server_props(args.server, ("build_info", "model_path")), "cases": cases},
+                      f, ensure_ascii=False, indent=2)
         print(f"wrote {args.out}: {len(cases)} tokenized cases")
         return
 
@@ -117,11 +122,7 @@ def main():
     if not prompt:
         sys.exit("the prompt holds no ids")
 
-    try:
-        props = get(args.server, "/props")
-    except OSError as ex:
-        props = {"error": str(ex)}
-    server_info = {k: props.get(k) for k in ("build_info", "model_path", "total_slots") if k in props}
+    server_info = server_props(args.server, ("build_info", "model_path", "total_slots"))
 
     if forced is None:
         steps = complete(args.server, prompt, args.tokens)

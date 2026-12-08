@@ -9,7 +9,7 @@
 #   localize      with QWEN4_MODELS_SOURCE (a volume filled by `fetch`): copies the model to the models root on local disk; else nothing
 #   build         Release net10.0 build of the CLI, the API and both test projects
 #   download      the catalog's Q4_K_M shards and mmproj through the CLI's `pull qwen4exp`, then verify (nothing moves when verify passes)
-#   verify        every file's size and sha256 against the pins below, which must also appear in ModelCatalog.cs
+#   verify        (run by download) every file's size and sha256 against the pins below, which must also appear in ModelCatalog.cs
 #   ptx-check     the shipped PTX is ISA 9.0
 #   gpu-lane      the tiny-model Qwen4 tests on CUDA; none may fail or skip for want of CUDA (or of a second GPU, when two are visible)
 #   llama         builds llama.cpp (CUDA) at QWEN4_LLAMA_REF; per prompt a greedy top-20 reference from llama-server, its own
@@ -27,7 +27,7 @@
 #                 split on cuda:0+cuda:1 with QWEN4_BALLAST_SPLIT_FREE_MIB free on each, which must offload experts
 #   cli           the CLI text command: catalog id, model path, thinking with low effort, seeded sampling twice, a long prompt file,
 #                 the image refusal; the split on two GPUs
-#   api           the API server: tests/../qwen4_api_check.py (non-streamed, streamed, thinking, effort, concurrency, image refusal,
+#   api           the API server: scripts/qwen4_api_check.py (non-streamed, streamed, thinking, effort, concurrency, image refusal,
 #                 long context, soak), then /admin/memory/free must give the model's memory back
 #   collect       summary.txt (every stage, gate and speed line) and a tarball of the run folder without the logits files
 # Optional, not in `all`:
@@ -259,7 +259,7 @@ compare() {   # compare <output base> <reference> <candidate> [compare_probe.py 
     return "$status"
 }
 
-placement_of() { json_get "$1" '(d.get("placement") or {}).get("mode")'; }   # the planner's mode; None when it was not asked
+placement_of() { json_get "$1" '(d.get("placement") or {}).get("mode")'; }   # the planner's mode; None when the load bypassed it (composite key)
 stages_of() { json_get "$1" 'len(d.get("stages") or [])'; }                      # devices the trunk runs on
 offload_rows_of() { json_get "$1" 'len(d.get("offload") or [])'; }               # expert offloads attached
 
@@ -382,7 +382,7 @@ verify_files() {   # verify_files <folder> <manifest variable contents> [sha256|
             actual="$(sha256sum "${folder}/${name}" | cut -d' ' -f1)"
             if [[ "$actual" != "$sha" ]]; then echo "sha256: ${name} is ${actual}"; bad=$((bad + 1)); continue; fi
         fi
-        echo "ok: ${name} (${size} bytes${mode:+, ${mode}})"
+        echo "ok: ${name} (${size} bytes, ${mode})"
     done <<< "$manifest"
     return "$bad"
 }
@@ -535,8 +535,8 @@ stage_llama() {
         || fail "llama.cpp build failed; see ${dir}/build.log"
     llama_placement "$(manifest_bytes "$Q4_FILES")"
     llama_references "$GGUF" "$dir" "q4"
-    echo "llama-bench (${LLAMA_WHERE}, every layer on a GPU):"
-    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-bench" -m "$GGUF" -ngl 99 "${LLAMA_ARGS[@]}" -p 512 -n 128 -o md 2>&1 \
+    echo "llama-bench (${LLAMA_WHERE}):"
+    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-bench" -m "$GGUF" -ngl 999 "${LLAMA_ARGS[@]}" -p 512 -n 128 -o md 2>&1 \
         | tee "${dir}/llama_bench_q4.md"
 }
 
@@ -757,7 +757,7 @@ PY
     cli_case image_refused refuse "image|vision" -m qwen4exp --device cuda:0 --image "${CLI_DIR}/pixel.png" --max-tokens 16 \
         "What is in this image?" || failed=$((failed + 1))
     if [[ "$(gpu_count)" -ge 2 ]]; then
-        cli_case split ok "canberra" -m qwen4exp --device "cuda:0+cuda:1" --placement split --no-thinking --max-tokens 48 \
+        cli_case split ok "canberra" -m qwen4exp --device "cuda:0+cuda:1" --no-thinking --max-tokens 48 \
             "What is the capital city of Australia? Answer in one word." || failed=$((failed + 1))
     fi
     [[ "$failed" -eq 0 ]] || fail "${failed} CLI case(s) failed; see ${CLI_DIR}/results.tsv"
@@ -860,7 +860,7 @@ stage_q8() {
     [[ -x "${LLAMA_DIR}/build/bin/llama-server" ]] || fail "run the llama stage first"
     llama_placement "$(manifest_bytes "$Q8_FILES")"
     llama_references "$q8" "$dir" "q8"
-    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-bench" -m "$q8" -ngl 99 "${LLAMA_ARGS[@]}" -p 512 -n 128 -o md \
+    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-bench" -m "$q8" -ngl 999 "${LLAMA_ARGS[@]}" -p 512 -n 128 -o md \
         > "${dir}/llama_bench_q8.md" 2>&1 || true
     : > "${dir}/results.tsv"
     for name in prose chat; do
