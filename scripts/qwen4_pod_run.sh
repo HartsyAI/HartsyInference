@@ -2,22 +2,26 @@
 # Qwen4-35B-A3B (qwen4exp) real-weight campaign on one rented CUDA pod. Plan, gates and pod spec: docs/Checklists/QWEN4_POD_RUNBOOK.md.
 #
 #   scripts/qwen4_pod_run.sh <stage>
+#   scripts/qwen4_pod_run.sh unattended [stage ...]     # a pod's start command: deadline, results to a volume, then the pod is deleted
 #
 # Stages, in the order `all` runs them:
-#   preflight     tools, .NET 10, driver >= 580, GPUs, host RAM, disk; writes environment.txt
+#   preflight     tools, .NET 10, driver >= 580, GPUs, host RAM, disk, where the model should fit; writes environment.txt
+#   localize      with QWEN4_MODELS_SOURCE (a volume filled by `fetch`): copies the model to the models root on local disk; else nothing
 #   build         Release net10.0 build of the CLI, the API and both test projects
 #   download      the catalog's Q4_K_M shards and mmproj through the CLI's `pull qwen4exp`, then verify (nothing moves when verify passes)
 #   verify        every file's size and sha256 against the pins below, which must also appear in ModelCatalog.cs
 #   ptx-check     the shipped PTX is ISA 9.0
 #   gpu-lane      the tiny-model Qwen4 tests on CUDA; none may fail or skip for want of CUDA (or of a second GPU, when two are visible)
 #   llama         builds llama.cpp (CUDA) at QWEN4_LLAMA_REF; per prompt a greedy top-20 reference from llama-server, its own
-#                 teacher-forced rescoring (the reference's noise floor), the tokenizer cases; llama-bench as the speed baseline
+#                 teacher-forced rescoring (the reference's noise floor), the tokenizer cases; llama-bench as the speed baseline.
+#                 llama.cpp runs on GPU 0 when the model fits it, else on every visible GPU (its layer split)
 #   probe         the engine probe teacher-forced on each reference, cached and recompute; TF32 off once; the engine's own greedy run
 #   compare       the gates: engine vs llama.cpp per prompt, cached vs recompute; TF32 and free-greedy rows are reported only
 #   tokenizer     the engine's tokenizer against llama.cpp's ids for tokenizer_cases.json
-#   chat          the chat fact on one GPU: thinking off (must name Canberra), thinking on, multi-turn with a system prompt, streamed
+#   chat          the chat fact with the default placement: thinking off (must name Canberra), thinking on, multi-turn with a
+#                 system prompt, streamed
 #   split         two GPUs: the probe and the chat fact with placement split (the planner must choose Split), and the probe on the
-#                 composite key cuda:0+cuda:1 (no planner), gated against the single-GPU probe (skipped on one GPU)
+#                 composite key cuda:0+cuda:1 (no planner), gated against the baseline probe (skipped on one GPU)
 #   offload       a VRAM ballast leaves QWEN4_BALLAST_FREE_MIB free on GPU 0: the probe with placement offload gated against
 #                 resident, the chat fact with the default placement and only GPU 0 visible (must plan Offload); with two GPUs, the
 #                 split on cuda:0+cuda:1 with QWEN4_BALLAST_SPLIT_FREE_MIB free on each, which must offload experts
@@ -27,15 +31,31 @@
 #                 long context, soak), then /admin/memory/free must give the model's memory back
 #   collect       summary.txt (every stage, gate and speed line) and a tarball of the run folder without the logits files
 # Optional, not in `all`:
+#   fetch         CPU only (curl, sha256sum): the Q4_K_M files at the pinned revision straight into the models root, then sha256; with
+#                 QWEN4_FETCH_Q8=1 the Q8_0 shards too. Run it on a cheap pod with QWEN4_MODELS_DIR on the volume
 #   hf-reference  QWEN4_HF=bf16|fp8: the Hugging Face release through the pinned transformers, teacher-forced on the same contexts;
 #                 the engine's distance to it is gated against llama.cpp's own distance to it
 #   q8            the Q8_0 GGUF: llama.cpp reference and engine probe on it, gated like Q4_K_M, to separate quantization from engine error
-# `all` stops at a failed foundation stage (preflight, build, download, ptx-check, gpu-lane, llama); after that it runs every stage,
-# records each result in stages.tsv, and exits 1 at the end if any failed.
+# `all` stops at a failed foundation stage (preflight, localize, build, download, ptx-check, gpu-lane, llama); after that it runs every
+# stage, records each result in stages.tsv, and exits 1 at the end if any failed. Each stage of `all` is killed, with everything it
+# started, after QWEN4_STAGE_TIMEOUT_MIN (120) minutes; status.txt has one line per stage start and result.
 #
-# Environment: QWEN4_RUN_DIR (default /workspace/qwen4-run, or ./qwen4-run without /workspace), QWEN4_MODELS_DIR (default
-# /workspace/Models, the models root the CLI pulls into), QWEN4_GGUF_PATH (default: shard 1 found under the models root),
-# QWEN4_LLAMA_DIR (default /workspace/llama.cpp), QWEN4_LLAMA_REF (git ref, default master; the commit is recorded), QWEN4_TOKENS (32),
+# `unattended [stage ...]` (default: all) is for a pod's start command. It serves the run folder read-only on QWEN4_STATUS_PORT when
+# set, runs the stages, copies the results to QWEN4_RESULTS_DIR/<run id> when set, then deletes the pod through the pod's own key
+# (Runpod: RUNPOD_POD_ID, runpodctl). After QWEN4_DEADLINE_MIN (360) minutes it does the same whatever is still running. On a Runpod pod
+# it never returns, because a container whose command exits is restarted and would run everything again; it keeps retrying the
+# delete instead. QWEN4_DELETE_POD=0 keeps the pod.
+#
+# Work stays on local disk: the work root QWEN4_WORK_DIR (default ~/qwen4-work) holds the run folder, the models root, llama.cpp and
+# the virtual environment. A Runpod global volume is object storage (no permission bits, no atomic rename, a charge per request), so
+# only the model files (`fetch`) and the copied results go there.
+#
+# Environment: QWEN4_WORK_DIR, QWEN4_RUN_DIR (default <work root>/qwen4-run), QWEN4_MODELS_DIR (default <work root>/Models, the models
+# root the CLI pulls into), QWEN4_MODELS_SOURCE, QWEN4_RESULTS_DIR, QWEN4_STATUS_PORT, QWEN4_DEADLINE_MIN (360),
+# QWEN4_STAGE_TIMEOUT_MIN (120), QWEN4_DELETE_POD (1), QWEN4_FETCH_Q8, QWEN4_GGUF_PATH (default: shard 1 found under the models root),
+# QWEN4_LLAMA_DIR (default <work root>/llama.cpp), QWEN4_LLAMA_REF (git ref, default master; the commit is recorded),
+# QWEN4_LLAMA_N_CPU_MOE (layers whose experts llama.cpp keeps on the CPU, needed only when a model is larger than every GPU together),
+# QWEN4_TOKENS (32),
 # QWEN4_BALLAST_FREE_MIB (20480), QWEN4_BALLAST_SPLIT_FREE_MIB (12288), QWEN4_SOAK (20), QWEN4_SOAK_MAX_GROWTH_MIB (512),
 # QWEN4_LONG (8000,32000), QWEN4_VERIFY (sha256 or size; default sha256), QWEN4_HF, QWEN4_HF_DIR, QWEN4_Q8_DIR, QWEN4_API_PORT (5077),
 # QWEN4_LLAMA_PORT (8080), and the gates
@@ -72,10 +92,18 @@ declare -A PROMPTS=(
     [multilingual]="東京は日本の首都であり、"
 )
 
-if [[ -d /workspace ]]; then DEFAULT_ROOT=/workspace; else DEFAULT_ROOT="$PWD"; fi
+DEFAULT_ROOT="$(realpath -m "${QWEN4_WORK_DIR:-${HOME:-$PWD}/qwen4-work}")"   # local disk; see the header for why not a volume
 RUN_DIR="$(realpath -m "${QWEN4_RUN_DIR:-${DEFAULT_ROOT}/qwen4-run}")"
 MODELS_DIR="$(realpath -m "${QWEN4_MODELS_DIR:-${DEFAULT_ROOT}/Models}")"
+MODELS_SOURCE="${QWEN4_MODELS_SOURCE:+$(realpath -m "$QWEN4_MODELS_SOURCE")}"
+RESULTS_DIR="${QWEN4_RESULTS_DIR:+$(realpath -m "$QWEN4_RESULTS_DIR")}"
+QWEN4_SUBDIR="LLM/qwen4exp"   # the catalog's TargetSubdir under the models root
 LLAMA_DIR="$(realpath -m "${QWEN4_LLAMA_DIR:-${DEFAULT_ROOT}/llama.cpp}")"
+LLAMA_N_CPU_MOE="${QWEN4_LLAMA_N_CPU_MOE:-}"
+LLAMA_HEADROOM_MIB=6144   # llama.cpp's KV cache (8192 tokens) and compute buffers beside the weights
+STATUS_PORT="${QWEN4_STATUS_PORT:-}"
+DEADLINE_MIN="${QWEN4_DEADLINE_MIN:-360}"
+STAGE_TIMEOUT_MIN="${QWEN4_STAGE_TIMEOUT_MIN:-120}"
 LLAMA_REF="${QWEN4_LLAMA_REF:-master}"
 TOKENS="${QWEN4_TOKENS:-32}"
 BALLAST_FREE_MIB="${QWEN4_BALLAST_FREE_MIB:-20480}"
@@ -111,6 +139,38 @@ cleanup() {
 trap cleanup EXIT
 
 gpu_count() { nvidia-smi --query-gpu=index --format=csv,noheader | grep -c .; }
+
+gpu_mib() {   # gpu_mib <index|all>: memory of one GPU, or of every visible GPU together, in MiB
+    if [[ "$1" == all ]]; then
+        nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | awk '{ s += $1 } END { print s + 0 }'
+    else
+        nvidia-smi -i "$1" --query-gpu=memory.total --format=csv,noheader,nounits
+    fi
+}
+
+gpu_used_mib() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '{ s += $1 } END { print s + 0 }'; }
+
+manifest_bytes() {   # manifest_bytes <manifest>: the model shards' total size, the mmproj left out
+    awk '$1 !~ /^mmproj/ { s += $2 } END { printf "%d\n", s }' <<< "$1"
+}
+
+# Where llama.cpp runs a model of <bytes>: GPU 0 alone when it fits there, else every visible GPU (llama.cpp's layer split), else every
+# GPU with the experts of QWEN4_LLAMA_N_CPU_MOE layers on the CPU. Sets LLAMA_ENV (environment prefix), LLAMA_ARGS and LLAMA_WHERE.
+llama_placement() {   # llama_placement <bytes>
+    local need=$(( $1 / 1048576 + LLAMA_HEADROOM_MIB ))
+    LLAMA_ENV=() LLAMA_ARGS=()
+    if [[ "$(gpu_mib 0)" -ge "$need" ]]; then
+        LLAMA_ENV=(CUDA_VISIBLE_DEVICES=0)
+        LLAMA_WHERE="GPU 0"
+        return 0
+    fi
+    LLAMA_WHERE="all $(gpu_count) GPUs (layer split)"
+    if [[ "$(gpu_mib all)" -ge "$need" ]]; then return 0; fi
+    [[ -n "$LLAMA_N_CPU_MOE" ]] || fail "llama.cpp needs about ${need} MiB for this model and the GPUs have $(gpu_mib all) MiB together; \
+set QWEN4_LLAMA_N_CPU_MOE to the number of layers whose experts stay on the CPU"
+    LLAMA_ARGS=(--n-cpu-moe "$LLAMA_N_CPU_MOE")
+    LLAMA_WHERE="${LLAMA_WHERE}, the experts of ${LLAMA_N_CPU_MOE} layers on the CPU"
+}
 
 json_get() {   # json_get <file> <python expression over d>
     python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(eval(sys.argv[2]))' "$1" "$2"
@@ -280,7 +340,13 @@ stage_preflight() {
         free -g
         echo "disk:"
         df -h "$DEFAULT_ROOT" "$RUN_DIR" 2>/dev/null | sort -u
-        echo "run folder: ${RUN_DIR}; models root: ${MODELS_DIR}; llama.cpp: ${LLAMA_DIR} @ ${LLAMA_REF}"
+        echo "run folder: ${RUN_DIR}; models root: ${MODELS_DIR}${MODELS_SOURCE:+ (copied from ${MODELS_SOURCE})}; llama.cpp: ${LLAMA_DIR} @ ${LLAMA_REF}"
+        echo "results copied to: ${RESULTS_DIR:-nowhere (QWEN4_RESULTS_DIR unset)}"
+        local model_mib=$(( $(manifest_bytes "$Q4_FILES") / 1048576 )) expect
+        if [[ "$(gpu_mib 0)" -ge $(( model_mib + 4096 )) ]]; then expect="Gpu (one card)"
+        elif [[ "$count" -ge 2 && "$(gpu_mib all)" -ge $(( model_mib + 4096 * count )) ]]; then expect="Split (no card holds it alone)"
+        else expect="Offload"; fi
+        echo "Q4_K_M weights ${model_mib} MiB; GPU 0 has $(gpu_mib 0) MiB, all GPUs $(gpu_mib all) MiB: the default placement should be ${expect}"
         echo "gates: top1>=${GATE_TOP1} kl<=${GATE_KL} self_kl<=${GATE_SELF_KL} offload_kl<=${GATE_OFFLOAD_KL} hf: <=${GATE_HF_RATIO}x llama+${GATE_HF_SLACK}"
     } | tee "${RUN_DIR}/environment.txt"
     local ram_gb
@@ -339,6 +405,68 @@ stage_download() {
     df -h "$MODELS_DIR"
     cli pull qwen4exp 2>&1 | tee "${RUN_DIR}/download.log" || fail "pull qwen4exp failed; see ${RUN_DIR}/download.log"
     stage_verify
+}
+
+# Writes straight to the final name (no temporary file and rename: a Runpod global volume does not rename atomically). A file of the
+# wrong size is downloaded again from the start.
+fetch_files() {   # fetch_files <folder> <manifest>
+    local folder="$1" manifest="$2" name size sha have
+    mkdir -p "$folder"
+    while read -r name size sha; do
+        [[ -n "$name" ]] || continue
+        have="$(stat -c %s "${folder}/${name}" 2>/dev/null || echo 0)"
+        if [[ "$have" == "$size" ]]; then echo "present: ${name}"; continue; fi
+        if [[ "$have" != 0 ]]; then echo "removing ${name}: ${have} of ${size} bytes"; rm -f "${folder}/${name}"; fi
+        echo "downloading ${name} (${size} bytes) from ${GGUF_REPO} @ ${GGUF_REVISION}"
+        curl -fL --retry 5 --retry-delay 15 --retry-all-errors --silent --show-error -o "${folder}/${name}" \
+            "https://huggingface.co/${GGUF_REPO}/resolve/${GGUF_REVISION}/${name}" || fail "the download of ${name} failed"
+    done <<< "$manifest"
+}
+
+stage_fetch() {
+    require_cmd curl sha256sum stat
+    local started
+    started="$(date +%s)"
+    fetch_files "${MODELS_DIR}/${QWEN4_SUBDIR}" "$Q4_FILES"
+    verify_files "${MODELS_DIR}/${QWEN4_SUBDIR}" "$Q4_FILES" sha256 || fail "the Q4_K_M files do not match their pins"
+    if [[ "${QWEN4_FETCH_Q8:-0}" == 1 ]]; then
+        fetch_files "${MODELS_DIR}/qwen4exp-q8" "$Q8_FILES"
+        verify_files "${MODELS_DIR}/qwen4exp-q8" "$Q8_FILES" sha256 || fail "the Q8_0 files do not match their pins"
+    fi
+    echo "fetch ok in $(( $(date +%s) - started )) s: ${MODELS_DIR}/${QWEN4_SUBDIR}"
+}
+
+# Copies the model folders from QWEN4_MODELS_SOURCE to the models root on local disk, so the twenty-odd model loads read local disk and
+# not object storage. Sizes are checked here; download's verify checks sha256 next.
+stage_localize() {
+    if [[ -z "$MODELS_SOURCE" ]]; then echo "localize: QWEN4_MODELS_SOURCE is unset; the models root ${MODELS_DIR} is used as it is"; return 0; fi
+    [[ -d "${MODELS_SOURCE}/${QWEN4_SUBDIR}" ]] || fail "no ${QWEN4_SUBDIR} under ${MODELS_SOURCE}; run the fetch stage on the volume first"
+    local sub manifest name size sha need=0 avail started
+    local -a subs=("$QWEN4_SUBDIR")
+    if [[ -d "${MODELS_SOURCE}/qwen4exp-q8" ]]; then subs+=(qwen4exp-q8); fi
+    started="$(date +%s)"
+    for sub in "${subs[@]}"; do
+        if [[ "$sub" == "$QWEN4_SUBDIR" ]]; then manifest="$Q4_FILES"; else manifest="$Q8_FILES"; fi
+        while read -r name size sha; do
+            if [[ "$(stat -c %s "${MODELS_DIR}/${sub}/${name}" 2>/dev/null || echo 0)" != "$size" ]]; then need=$(( need + size )); fi
+        done <<< "$manifest"
+    done
+    mkdir -p "$MODELS_DIR"
+    avail="$(df -B1 --output=avail "$MODELS_DIR" | tail -1)"
+    [[ "$avail" -ge $(( need + (10 << 30) )) ]] || fail "localize needs $(( need >> 30 )) GiB plus 10 GiB spare on ${MODELS_DIR}; $(( avail >> 30 )) GiB is free (raise the container disk)"
+    for sub in "${subs[@]}"; do
+        if [[ "$sub" == "$QWEN4_SUBDIR" ]]; then manifest="$Q4_FILES"; else manifest="$Q8_FILES"; fi
+        mkdir -p "${MODELS_DIR}/${sub}"
+        while read -r name size sha; do
+            if [[ "$(stat -c %s "${MODELS_DIR}/${sub}/${name}" 2>/dev/null || echo 0)" == "$size" ]]; then echo "present: ${sub}/${name}"; continue; fi
+            [[ -f "${MODELS_SOURCE}/${sub}/${name}" ]] || fail "${MODELS_SOURCE}/${sub}/${name} is missing; run the fetch stage again"
+            echo "copying ${sub}/${name} (${size} bytes)"
+            cp "${MODELS_SOURCE}/${sub}/${name}" "${MODELS_DIR}/${sub}/${name}.part" && mv "${MODELS_DIR}/${sub}/${name}.part" "${MODELS_DIR}/${sub}/${name}" \
+                || fail "copying ${name} failed"
+        done <<< "$manifest"
+        verify_files "${MODELS_DIR}/${sub}" "$manifest" size || fail "${sub} does not match its pins after the copy"
+    done
+    echo "localize ok in $(( $(date +%s) - started )) s: ${MODELS_DIR}"
 }
 
 stage_ptx_check() {
@@ -405,15 +533,19 @@ stage_llama() {
         -DLLAMA_CURL=OFF > "${dir}/cmake.log" 2>&1 || fail "llama.cpp configure failed; see ${dir}/cmake.log"
     cmake --build "${LLAMA_DIR}/build" -j "$(nproc)" --target llama-server llama-bench > "${dir}/build.log" 2>&1 \
         || fail "llama.cpp build failed; see ${dir}/build.log"
+    llama_placement "$(manifest_bytes "$Q4_FILES")"
     llama_references "$GGUF" "$dir" "q4"
-    echo "llama-bench (GPU 0, all layers on the GPU):"
-    CUDA_VISIBLE_DEVICES=0 "${LLAMA_DIR}/build/bin/llama-bench" -m "$GGUF" -ngl 99 -p 512 -n 128 -o md 2>&1 | tee "${dir}/llama_bench_q4.md"
+    echo "llama-bench (${LLAMA_WHERE}, every layer on a GPU):"
+    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-bench" -m "$GGUF" -ngl 99 "${LLAMA_ARGS[@]}" -p 512 -n 128 -o md 2>&1 \
+        | tee "${dir}/llama_bench_q4.md"
 }
 
-# Starts llama-server on one GPU, writes the greedy reference, the forced self-rescoring and the tokenizer ids, and stops it.
+# Starts llama-server where llama_placement put it, writes the greedy reference, the forced self-rescoring and the tokenizer ids, and
+# stops it.
 llama_references() {   # llama_references <gguf> <dir> <tag>
     local gguf="$1" dir="$2" tag="$3" name server="http://127.0.0.1:${LLAMA_PORT}"
-    CUDA_VISIBLE_DEVICES=0 "${LLAMA_DIR}/build/bin/llama-server" -m "$gguf" -ngl 999 -c 8192 -np 1 --host 127.0.0.1 \
+    echo "llama.cpp (${tag}) on ${LLAMA_WHERE}" | tee "${dir}/llama_placement_${tag}.txt"
+    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-server" -m "$gguf" -ngl 999 "${LLAMA_ARGS[@]}" -c 8192 -np 1 --host 127.0.0.1 \
         --port "$LLAMA_PORT" > "${dir}/llama_server_${tag}.log" 2>&1 &
     BACKGROUND_PIDS+=($!)
     local pid=$!
@@ -451,7 +583,7 @@ stage_probe() {
         HARTSY_GPU_TEST_KNOBS="numerics.noTf32=true;numerics.sdpaNoTf32=true" || failed=$((failed + 1))
     echo "probe peak VRAM: $(peak_vram "${dir}/vram.csv")" | tee "${dir}/peak.txt"
     if [[ -f "${dir}/engine_prose_cached.json" ]]; then
-        echo "single-GPU probe: $(json_get "${dir}/engine_prose_cached.json" '"%.2f tok/s cached decode, prefill %.0f ms for %d tokens, load %.1f s, placement %s" % (d["tokens_per_second"], d["prefill_ms"], d["prompt_tokens"], d["load_ms"] / 1000, (d.get("placement") or {}).get("mode"))')" \
+        echo "baseline probe: $(json_get "${dir}/engine_prose_cached.json" '"%.2f tok/s cached decode, prefill %.0f ms for %d tokens, load %.1f s, placement %s" % (d["tokens_per_second"], d["prefill_ms"], d["prompt_tokens"], d["load_ms"] / 1000, (d.get("placement") or {}).get("mode"))')" \
             | tee -a "${dir}/peak.txt"
     fi
     [[ "$failed" -eq 0 ]] || fail "${failed} probe run(s) failed; see ${dir}"
@@ -645,13 +777,13 @@ stage_api() {
         2>&1 | tee "${dir}/api.log" || status=1
     local before after
     curl -fsS "${server}/admin/memory" > "${dir}/memory_before.json" 2>/dev/null || true
-    before="$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits)"
+    before="$(gpu_used_mib)"   # every GPU: on cards too small for the model the default placement splits it
     curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' "${server}/admin/memory/free" > "${dir}/memory_free.json" 2>&1 \
         || { echo "  /admin/memory/free failed"; status=1; }
     sleep 5
-    after="$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits)"
-    echo "memory free: GPU 0 used ${before} MiB before, ${after} MiB after" | tee -a "${dir}/api.log"
-    # The Q4_K_M weights alone are about 31 GiB on the device; giving most of that back is the check.
+    after="$(gpu_used_mib)"
+    echo "memory free: the GPUs used ${before} MiB before, ${after} MiB after" | tee -a "${dir}/api.log"
+    # The Q4_K_M weights alone are about 31 GiB on the devices; giving most of that back is the check.
     [[ $(( before - after )) -ge 20000 ]] || { echo "  /admin/memory/free gave back less than 20000 MiB"; status=1; }
     echo "api peak VRAM: $(peak_vram "${dir}/vram.csv")" | tee "${dir}/peak.txt"
     [[ "$status" -eq 0 ]] || fail "API checks failed; see ${dir}/api.log"
@@ -665,6 +797,16 @@ stage_hf_reference() {
         *) fail "set QWEN4_HF=bf16 (about 114 GB; two 80 GB GPUs) or QWEN4_HF=fp8 (about 60 GB; compute capability 8.9 or newer)" ;;
     esac
     require_cmd hf python3
+    # device_map=auto puts what the GPUs cannot hold in host RAM: slow, but it runs, if the host has the room.
+    local need_gb gpu_gb host_gb
+    if [[ "$kind" == bf16 ]]; then need_gb=120; else need_gb=66; fi
+    gpu_gb=$(( $(gpu_mib all) / 1024 ))
+    host_gb="$(awk '/MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo)"
+    if [[ "$gpu_gb" -lt "$need_gb" ]]; then
+        [[ "$host_gb" -ge $(( need_gb - gpu_gb + 32 )) ]] || fail "the ${kind} release needs about ${need_gb} GB; the GPUs have ${gpu_gb} GB and \
+${host_gb} GB of host RAM is free, short of the $(( need_gb - gpu_gb + 32 )) GB the rest needs"
+        echo "note: about $(( need_gb - gpu_gb )) GB of the ${kind} release will run from host RAM (slow)"
+    fi
     dir="$(stage_dir "hf-${kind}")"
     hf_dir="$(realpath -m "${QWEN4_HF_DIR:-${DEFAULT_ROOT}/hf/$(basename "$repo")}")"
     venv="${DEFAULT_ROOT}/venv-qwen4-ref"
@@ -716,8 +858,10 @@ stage_q8() {
     verify_files "$q8_dir" "$Q8_FILES" "${QWEN4_VERIFY:-sha256}" || fail "the Q8_0 files do not match their pins"
     q8="${q8_dir}/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"
     [[ -x "${LLAMA_DIR}/build/bin/llama-server" ]] || fail "run the llama stage first"
+    llama_placement "$(manifest_bytes "$Q8_FILES")"
     llama_references "$q8" "$dir" "q8"
-    CUDA_VISIBLE_DEVICES=0 "${LLAMA_DIR}/build/bin/llama-bench" -m "$q8" -ngl 99 -p 512 -n 128 -o md > "${dir}/llama_bench_q8.md" 2>&1 || true
+    env "${LLAMA_ENV[@]}" "${LLAMA_DIR}/build/bin/llama-bench" -m "$q8" -ngl 99 "${LLAMA_ARGS[@]}" -p 512 -n 128 -o md \
+        > "${dir}/llama_bench_q8.md" 2>&1 || true
     : > "${dir}/results.tsv"
     for name in prose chat; do
         probe_run "${dir}/engine_q8_${name}_cached" QWEN4_GGUF_PATH="$q8" QWEN4_FORCE_FROM="${dir}/llama_q8_${name}.json" \
@@ -765,13 +909,33 @@ stage_collect() {
     echo "collected: ${summary} and ${RUN_DIR}.tar.gz ($(du -h "${RUN_DIR}.tar.gz" | cut -f1); logits files left out)"
 }
 
-# Each stage of `all` runs in its own process, so `set -e` holds inside it.
+write_status() { mkdir -p "$RUN_DIR"; printf '%s\t%s\n' "$(date -u +%FT%TZ)" "$*" >> "${RUN_DIR}/status.txt"; }
+
+# Each stage of `all` runs in its own process, so `set -e` holds inside it, and in its own process group, so a stage past
+# QWEN4_STAGE_TIMEOUT_MIN is killed with everything it started (test hosts, llama-server, the API) and frees the GPUs for the next.
 run_stage() {
-    local stage="$1" started status=0
+    local stage="$1" started status=0 pid watchdog result timed_out="${RUN_DIR}/.timed_out_$1"
     started="$(date +%s)"
+    rm -f "$timed_out"
     echo "=== ${stage} ($(date -u +%H:%M:%S))"
-    bash "$SCRIPT" "$stage" 2>&1 | tee "${RUN_DIR}/stage_${stage}.log" || status=$?
-    printf '%s\t%s\t%ss\n' "$stage" "$([[ $status -eq 0 ]] && echo ok || echo "FAILED ($status)")" "$(( $(date +%s) - started ))" >> "${RUN_DIR}/stages.tsv"
+    write_status "stage ${stage} running"
+    setsid bash "$SCRIPT" "$stage" > >(tee "${RUN_DIR}/stage_${stage}.log") 2>&1 &
+    pid=$!
+    ( sleep $(( STAGE_TIMEOUT_MIN * 60 )); touch "$timed_out"; kill -TERM -- "-${pid}" 2>/dev/null; sleep 60; kill -KILL -- "-${pid}" 2>/dev/null ) &
+    watchdog=$!
+    wait "$pid" || status=$?
+    kill "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    if [[ -f "$timed_out" ]]; then
+        result="FAILED (killed after ${STAGE_TIMEOUT_MIN} min)"
+        status=124
+    elif [[ "$status" -eq 0 ]]; then
+        result=ok
+    else
+        result="FAILED (${status})"
+    fi
+    printf '%s\t%s\t%ss\n' "$stage" "$result" "$(( $(date +%s) - started ))" >> "${RUN_DIR}/stages.tsv"
+    write_status "stage ${stage} ${result}"
     return "$status"
 }
 
@@ -779,7 +943,7 @@ stage_all() {
     mkdir -p "$RUN_DIR"
     : > "${RUN_DIR}/stages.tsv"
     local stage failed=()
-    for stage in preflight build download ptx-check gpu-lane llama; do
+    for stage in preflight localize build download ptx-check gpu-lane llama; do
         run_stage "$stage" || { bash "$SCRIPT" collect || true; fail "foundation stage ${stage} failed; later stages need it"; }
     done
     for stage in probe compare tokenizer chat split offload cli api; do
@@ -790,12 +954,84 @@ stage_all() {
     echo "all stages passed"
 }
 
+# Copies the run's summary, stage table, status, environment and tarball (logits left out) to QWEN4_RESULTS_DIR/<run id>.
+save_results() {
+    [[ -n "$RESULTS_DIR" ]] || return 0
+    local dest="${RESULTS_DIR}/${RUN_ID:-qwen4-run}" f
+    mkdir -p "$dest" || { echo "cannot create ${dest}; results stay in ${RUN_DIR}"; return 0; }
+    for f in summary.txt stages.tsv status.txt environment.txt unattended.log; do
+        if [[ -f "${RUN_DIR}/${f}" ]]; then cp "${RUN_DIR}/${f}" "${dest}/" || true; fi
+    done
+    if [[ -f "${RUN_DIR}.tar.gz" ]]; then cp "${RUN_DIR}.tar.gz" "${dest}/" || true; fi
+    write_status "results copied to ${dest}"
+}
+
+# Deletes this Runpod pod with the pod's own key: every pod comes with runpodctl and a pod-scoped RUNPOD_API_KEY. The key is never
+# printed and never on a command line (curl reads the header from a file descriptor).
+delete_pod() {
+    if command -v runpodctl > /dev/null 2>&1; then
+        runpodctl pod delete "$RUNPOD_POD_ID" > /dev/null 2>&1 && return 0
+        runpodctl remove pod "$RUNPOD_POD_ID" > /dev/null 2>&1 && return 0
+    fi
+    if [[ -n "${RUNPOD_API_KEY:-}" ]]; then
+        curl -fsS -X DELETE -H @<(printf 'Authorization: Bearer %s\n' "$RUNPOD_API_KEY") "https://rest.runpod.io/v1/pods/${RUNPOD_POD_ID}" \
+            > /dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+# On a Runpod pod (RUNPOD_POD_ID set) and unless QWEN4_DELETE_POD=0: deletes the pod and never returns, retrying every five minutes
+# until the pod is gone. Anywhere else it returns.
+finish_pod() {
+    if [[ -z "${RUNPOD_POD_ID:-}" || "${QWEN4_DELETE_POD:-1}" != 1 ]]; then
+        write_status "pod kept (not a Runpod pod, or QWEN4_DELETE_POD=0)"
+        return 0
+    fi
+    while true; do
+        if delete_pod; then write_status "pod ${RUNPOD_POD_ID} delete requested"; else write_status "pod delete FAILED; retrying in 5 min"; fi
+        sleep 300
+    done
+}
+
+stage_unattended() {
+    local -a stages=("$@")
+    local stage status=0
+    if [[ "${#stages[@]}" -eq 0 ]]; then stages=(all); fi
+    RUN_ID="${QWEN4_RUN_ID:-qwen4-$(date -u +%Y%m%dT%H%MZ)-${RUNPOD_POD_ID:-local}}"
+    export RUN_ID
+    mkdir -p "$RUN_DIR"
+    exec > >(tee -a "${RUN_DIR}/unattended.log") 2>&1
+    write_status "unattended ${RUN_ID}: stages ${stages[*]}; deadline ${DEADLINE_MIN} min; stage limit ${STAGE_TIMEOUT_MIN} min"
+    if [[ -n "$STATUS_PORT" ]]; then
+        python3 -m http.server "$STATUS_PORT" --bind 0.0.0.0 --directory "$RUN_DIR" > /dev/null 2>&1 &
+        BACKGROUND_PIDS+=($!)
+        write_status "serving ${RUN_DIR} read-only on port ${STATUS_PORT}"
+    fi
+    # The deadline holds whatever is still running: collect what there is, copy it, delete the pod.
+    (
+        sleep $(( DEADLINE_MIN * 60 ))
+        write_status "DEADLINE: ${DEADLINE_MIN} min passed; collecting and stopping"
+        timeout 600 bash "$SCRIPT" collect > /dev/null 2>&1 || true
+        save_results
+        finish_pod
+    ) &
+    for stage in "${stages[@]}"; do
+        bash "$SCRIPT" "$stage" || { status=$?; break; }
+    done
+    write_status "finished: exit ${status}"
+    save_results
+    finish_pod
+    return "$status"
+}
+
 usage() {
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SCRIPT"
 }
 
 case "${1:-}" in
     preflight)    stage_preflight ;;
+    localize)     stage_localize ;;
+    fetch)        stage_fetch ;;
     build)        stage_build ;;
     download)     stage_download ;;
     verify)       stage_verify ;;
@@ -814,6 +1050,7 @@ case "${1:-}" in
     q8)           stage_q8 ;;
     collect)      stage_collect ;;
     all)          stage_all ;;
+    unattended)   shift; stage_unattended "$@" ;;
     -h|--help|"") usage ;;
     *) fail "unknown stage: $1" ;;
 esac

@@ -10,7 +10,8 @@ and `collect` summarizes them. **No pod run has been made yet.** Where the model
 
 - **Approve this plan and the gates in section 5.** They are fixed before the run. A gate changed after a result is seen needs a
   written reason in the results.
-- **The pod and the budget** (section 2): two 80 GB GPUs, about 10 GPU-hours with the optional arms. Price it at rental time.
+- **The pods and the budget** (section 2): a cheap pod fetches the model onto a global volume once, then one pod with 2 × RTX 4090
+  runs the campaign (about 3 to 4 hours, unmeasured; `QWEN4_DEADLINE_MIN` caps it at 6). Price it at rental time.
 - **The optional arms.** `hf-reference` compares against the full-precision Hugging Face release (114 GB BF16, or 60 GB FP8) and is
   the only check against the original weights; `q8` separates quantization error from engine error. Both are recommended for this
   first run; neither is in `all`.
@@ -24,7 +25,7 @@ and `collect` summarizes them. **No pod run has been made yet.** Where the model
 | Cached decode against a full recompute | `probe`, `compare` | Gated |
 | Tokenizer (21 cases: whitespace, code, numbers, CJK, Arabic, Devanagari, emoji, chat markers on and off) | `llama`, `tokenizer` | Every id equal to llama.cpp's; plain text decodes back exactly |
 | Chat through `TextService`: thinking off and on, multi-turn with a system prompt, streamed | `chat` | Thinking off names Canberra; no empty reply; the stream ends with a result chunk equal to its pieces |
-| Layer split over two GPUs: placement `split` (the planner) and the composite key `cuda:0+cuda:1` (no planner) | `split` | Gated against the single-GPU logits; the planner records `Split`; both run on two stages; the chat fact on the planned split |
+| Layer split over two GPUs: placement `split` (the planner) and the composite key `cuda:0+cuda:1` (no planner) | `split` | Gated against the baseline logits (one GPU on 80 GB cards; on 24 GB cards the baseline is itself a split, so this checks the explicit placement and the composite key against it); the planner records `Split`; both run on two stages; the chat fact on the planned split |
 | Expert offload (one GPU, and split + offload) under a VRAM ballast | `offload` | Gated against resident logits; with only GPU 0 visible, the default placement must choose `Offload` by itself (with a free second GPU it rightly prefers a split); the split under ballast must attach expert offloads |
 | CLI `text`: catalog id, model path, thinking with low effort, system prompt, seeded sampling twice, a long prompt file, the image refusal, the split | `cli` | Each case passes (table in `cli/results.tsv`) |
 | API `/v1/chat/completions`: non-streamed, streamed, thinking, `reasoning_effort`, two requests at once, image refusal, 8k and 32k needle prompts, a 20-request soak, `/admin/memory/free` | `api` | Each check passes (`scripts/qwen4_api_check.py`); soak growth at most 512 MiB; memory free gives back at least 20,000 MiB |
@@ -46,53 +47,81 @@ and `collect` summarizes them. **No pod run has been made yet.** Where the model
 
 ## 2. Pod spec
 
-- **GPUs: 2 × H100 80 GB** (SXM or PCIe). Two cards because the split stage needs two and the BF16 reference (114 GB) needs 160 GB.
-  The Q4_K_M model itself is about 31 GiB and fits one card; a one-GPU pod runs everything except `split` (recorded as skipped)
-  and the BF16 arm. **Fallback: 2 × A100 80 GB** (compute capability 8.0: the FP8 arm needs 8.9 or newer, the BF16 arm is fine).
-- **Driver 580 or newer** (CUDA 13): the shipped PTX is ISA 9.0. Pick a host that reports CUDA 13 (RunPod's CUDA-version filter);
+- **GPUs: 2 × RTX 4090** (24 GB each, compute capability 8.9). The Q4_K_M weights (about 31 GiB) fit neither card, so on this pod
+  the default placement is a split over both: that is the baseline every gate compares against. With one card visible the model
+  must offload, which is the `offload` stage's one-GPU case. `preflight` prints the placement it expects from the cards it finds.
+  **Alternative: 2 × H100 or A100 80 GB**, where one card holds the model (the baseline is then one GPU) and the BF16 reference
+  fits the GPUs.
+- **Driver 580 or newer** (CUDA 13): the shipped PTX is ISA 9.0. Pick a host that reports CUDA 13 (Runpod's CUDA-version filter);
   `preflight` refuses an older driver.
-- **Image:** a RunPod PyTorch image with a CUDA devel toolkit (nvcc and cmake build llama.cpp; PyTorch runs the ballast and the
+- **Image:** a Runpod PyTorch image with a CUDA devel toolkit (nvcc and cmake build llama.cpp; PyTorch runs the ballast and the
   HF arm). .NET 10 is installed on the pod (section 3).
-- **Host RAM: 128 GB or more.** The offload stage keeps the streamed experts in host memory; the BF16 load passes through it.
-- **Network volume: 300 GB** with both optional arms (Q4_K_M 33 GB, Q8_0 60 GB, BF16 114 GB, the hub cache and a virtual
-  environment, llama.cpp, the run folder); 100 GB without them. Same region as the pod.
-- **Time.** `all` about 3 hours; `hf-reference` about 40 minutes and `q8` about 30 more. Roughly 4 to 5 hours of pod time, so about
-  10 GPU-hours. These are estimates, not measurements; the run records each stage's time in `stages.tsv`.
+- **Host RAM: 64 GB or more**; the offload runs serve the streamed experts from host memory. The optional BF16 arm on 2 × 24 GB
+  puts about 75 GB of the release in host RAM, so it needs about 110 GB free (the stage checks before it downloads).
+- **Container disk: 120 GB** (the model copy 34 GB, the .NET SDK, build and NuGet cache, llama.cpp, the run folder); 170 GB with the
+  `q8` arm, and 114 GB more for the BF16 arm. Everything runs from this disk.
+- **Storage: one Runpod global volume** for the model files and the copied results, nothing else. It mounts in any data center at
+  `/workspace`, but it is object storage: no permission bits (a build on it would not run), no atomic rename, a charge per request,
+  and files written after a pod starts may not be visible inside it. So `fetch` writes the model to it from a cheap pod, the GPU pod
+  starts after that pod has finished, and `localize` copies the model to the container disk before the first load.
+- **The fetch pod:** anything with git and curl; it needs no GPU. Runpod's documentation describes global volumes on GPU pods: if
+  the deploy page does not offer the volume on a CPU pod, use the cheapest single-GPU pod instead. It runs for about 10 to 20 minutes.
+- **The `q8` arm on 2 × 24 GB:** the Q8_0 weights (about 46 GiB) do not fit the two cards with llama.cpp's buffers; set
+  `QWEN4_LLAMA_N_CPU_MOE` (the layers whose experts llama.cpp keeps on the CPU; start at 16, not measured). Fetch its files on the
+  fetch pod with `QWEN4_FETCH_Q8=1`.
+- **Time.** `all` about 3 to 4 hours on 2 × 4090; `hf-reference` and `q8` add an hour or more each. These are estimates, not
+  measurements; the run records each stage's time in `stages.tsv`.
 
 ## 3. Setup on the pod
 
+The repository is public, so no token goes on a pod. On both pods, work on the container disk, not the volume:
+
 ```bash
-cd /workspace                                   # the network volume
+cd /root
 git clone https://github.com/HartsyAI/HartsyInference.git && cd HartsyInference
 git checkout <branch under test>                # record git rev-parse HEAD
-curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir /workspace/dotnet
-export PATH=/workspace/dotnet:$PATH DOTNET_ROOT=/workspace/dotnet
-export HF_HOME=/workspace/hf-cache              # keep the hub cache on the volume
-python3 -m pip install numpy "huggingface_hub[cli]"
-command -v cmake nvcc                           # apt-get install -y cmake if cmake is missing
-scripts/qwen4_pod_run.sh preflight
 ```
 
-The repository is private: the clone needs a read-only token on the pod (a fine-grained token with contents read on this
-repository, held as a pod secret). Never write it into a command line that is logged.
+The fetch pod needs nothing else (bash, git, curl, sha256sum). The GPU pod also needs:
+
+```bash
+curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir /root/.dotnet
+export PATH=/root/.dotnet:$PATH DOTNET_ROOT=/root/.dotnet
+python3 -m pip install numpy "huggingface_hub[cli]"
+command -v cmake nvcc                           # apt-get install -y cmake if cmake is missing
+```
 
 ## 4. The run
 
+On the fetch pod, once:
+
 ```bash
-scripts/qwen4_pod_run.sh all                    # preflight .. api, then collect; about 3 hours
+QWEN4_MODELS_DIR=/workspace/Models QWEN4_RESULTS_DIR=/workspace/qwen4-results QWEN4_DEADLINE_MIN=90 \
+    scripts/qwen4_pod_run.sh unattended fetch    # add QWEN4_FETCH_Q8=1 for the q8 arm
+```
+
+On the GPU pod, after the fetch pod has finished:
+
+```bash
+export QWEN4_MODELS_SOURCE=/workspace/Models QWEN4_RESULTS_DIR=/workspace/qwen4-results
+scripts/qwen4_pod_run.sh all                    # preflight .. api, then collect; about 3 to 4 hours
 QWEN4_HF=bf16 scripts/qwen4_pod_run.sh hf-reference
 scripts/qwen4_pod_run.sh q8
 scripts/qwen4_pod_run.sh collect                # again, to fold the optional arms into summary.txt
 ```
 
-Every stage can be run alone, in this order (later stages read earlier records from the run folder, `/workspace/qwen4-run` by
-default):
+or, as the pod's start command, `QWEN4_STATUS_PORT=8000 scripts/qwen4_pod_run.sh unattended` (section 8).
+
+Every stage can be run alone, in this order (later stages read earlier records from the run folder, `~/qwen4-work/qwen4-run` by
+default). In `all` each stage is killed, with everything it started, after `QWEN4_STAGE_TIMEOUT_MIN` (120) minutes:
 
 | Stage | What it does | Main records |
 |---|---|---|
-| `preflight` | Tools, .NET 10, numpy, driver, GPUs and topology, CPU, RAM, disk; no other GPU process | `environment.txt` |
+| `fetch` (fetch pod, not in `all`) | The Q4_K_M files at the pinned GGUF revision, by curl straight to their final names in the models root, then sha256 | stdout |
+| `preflight` | Tools, .NET 10, numpy, driver, GPUs and topology, CPU, RAM, disk, the placement the cards should get; no other GPU process | `environment.txt` |
+| `localize` | With `QWEN4_MODELS_SOURCE`: copies the model from the volume to the models root on the container disk (sizes checked) | stdout |
 | `build` | Release `net10.0` build of the CLI, the API, Engine.Tests and LLM.Tests | `build/*.log` |
-| `download` | `pull qwen4exp` through the CLI into `/workspace/Models` (sha256 checked by the downloader), then `verify` | `download.log` |
+| `download` | `pull qwen4exp` through the CLI into the models root (sha256 checked by the downloader), then `verify`; after `localize` the files are present and only `verify` runs | `download.log` |
 | `verify` | Size and sha256 of the three shards and the mmproj against the pins; each pin must be in `ModelCatalog.cs` | stdout |
 | `ptx-check` | `check_ptx_isa.sh` | `ptx/check.log` |
 | `gpu-lane` | The tiny-model Qwen4 tests of LLM.Tests and Engine.Tests (TRX parsed for CUDA skips) | `gpu-lane/*.trx`, `*.summary` |
@@ -126,7 +155,7 @@ full KL, so it is a lower bound on it.
 |---|---|---|
 | Engine against llama.cpp, Q4_K_M, each prompt | Top-1 agreement ≥ 0.95; top-20 KL over llama.cpp's top 20 ≤ 0.02 | Same weights, same quantization; only kernels and accumulation order differ. A wrong layer, rope or router moves KL by more than 0.1. |
 | Cached decode against recompute, each prompt | Full-vocabulary KL ≤ 0.01 | The same arithmetic in a different order; a state bug shows as a large KL that grows with the step. |
-| Split against single GPU | Full KL ≤ 0.01 | Same kernels on two devices. |
+| Split against the baseline | Full KL ≤ 0.01 | Same kernels on two devices. |
 | Offload against resident (one GPU, and split + offload) | Full KL ≤ 0.02 | Experts run from the cache or on the host runner; more room for the host path. |
 | Engine against the HF release (optional) | Engine's top-20 KL ≤ 1.5 × llama.cpp's + 0.01 | Both GGUF runtimes carry the Q4_K_M error; the engine may not be much further from the original than llama.cpp is. |
 | Engine Q8_0 against llama.cpp Q8_0 (optional) | As for Q4_K_M | |
@@ -158,11 +187,19 @@ Copy the run folder (without the logits files) to `benchmarks/results/<date>_qwe
 measured numbers, the commit, the llama.cpp commit and the card. The catalog entry stays `ValidationPending` until every gate
 holds; the change of status is a separate decision.
 
-## 8. Driving the pod from an agent session
+## 8. Driving the pods from an agent session
 
-- **RunPod API key:** saved through the session's credential form for the RunPod API host, never pasted into chat or a log.
-- **Repository on the pod:** the read-only token of section 3, as a pod secret.
-- **Start and results:** the pod's start command runs sections 3 and 4 and then serves the run folder read-only on one HTTP port;
-  the agent reads `summary.txt` and the records through the pod's HTTPS proxy address. No write access to the repository is given
-  to the pod.
-- **Stop:** terminate the pod as soon as the results are copied; delete the network volume when they are in the repository.
+- **Runpod API key:** saved through the session's credential form for the Runpod API host, never pasted into chat or a log. The
+  pods themselves need no key: every Runpod pod comes with `runpodctl` and a pod-scoped key, which `unattended` uses to delete its
+  own pod.
+- **Start command:** clone and set up as in section 3, then `scripts/qwen4_pod_run.sh unattended [stages]`. It runs the stages,
+  copies `summary.txt`, `stages.tsv`, `status.txt` and the tarball to `QWEN4_RESULTS_DIR/<run id>` on the volume, then deletes the
+  pod. After `QWEN4_DEADLINE_MIN` (360) it does the same whatever is still running. It never returns on a pod: Runpod restarts a
+  container whose command exits, which would run everything again, so it keeps retrying the delete instead.
+- **Watching:** with `QWEN4_STATUS_PORT=8000` and port 8000 exposed over HTTP, the run folder is served read-only at the pod's proxy
+  address (`https://<pod id>-8000.proxy.runpod.net/`). `status.txt` has a line per stage start and result and ends with `finished`;
+  `stages.tsv` has each stage's result and time. Anyone with the address can read it; it holds logs and no secrets.
+- **The outside check:** every 10 minutes while a pod exists, the agent reads the pod's state through the API and `status.txt`, and
+  terminates the pod itself when the run has finished, when the pod has exited or keeps restarting, when no new status line has come
+  for longer than the stage limit, or at the deadline. This does not depend on the pod deleting itself.
+- **Stop:** results are on the volume before the pod goes. Delete the volume's model files when the run is in the repository.
