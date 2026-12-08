@@ -3,10 +3,13 @@ Qwen4RealWeightsGpuTests probe writes, so compare_probe.py reads both and the pr
 
     python llamacpp_reference.py --server http://127.0.0.1:8080 (--text T | --ids 1,2,3 | --ids-from rec.json)
                                  [--tokens 32] [--force-from rec.json] --out ref.json
+    python llamacpp_reference.py --server http://127.0.0.1:8080 --tokenize tokenizer_cases.json --out tok.json
 
 Without --force-from it asks for one greedy continuation of --tokens ids (EOS ignored) with the top-20 log-probabilities of every
 step. With --force-from it scores another run's continuation instead: one single-token request per step, at the other run's
 contexts. --text is tokenized by the server with special tokens parsed, so chat markers such as <|im_start|> become their ids.
+With --tokenize it only tokenizes: every case of the file (text and parse_special) through /tokenize, no BOS added, for the
+engine's Tokenizer_MatchesReferenceIds fact (QWEN4_TOKENIZE_REF).
 
 The log-probabilities must be the softmax of the raw logits, not of the sampler's output: the request uses a negative temperature
 (greedy, raw probabilities) and post_sampling_probs false, and the script refuses a response that looks post-sampling (top-1 at
@@ -53,6 +56,19 @@ def complete(server, ids, n):
     return steps
 
 
+def tokenize_cases(server, cases_path):
+    with open(cases_path, encoding="utf-8") as f:
+        cases = json.load(f)["cases"]
+    out = []
+    for case in cases:
+        special = bool(case.get("parse_special", True))
+        ids = post(server, "/tokenize", {"content": case["text"], "add_special": False, "parse_special": special})["tokens"]
+        if ids and isinstance(ids[0], dict):   # a server that answers with pieces
+            ids = [t["id"] for t in ids]
+        out.append({"text": case["text"], "parse_special": special, "ids": ids})
+    return out
+
+
 def read_ids(path, key):
     with open(path, encoding="utf-8") as f:
         record = json.load(f)
@@ -68,8 +84,21 @@ def main():
     source.add_argument("--ids-from")
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--force-from")
+    parser.add_argument("--tokenize", help="a case file (tokenizer_cases.json): tokenize its texts only")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
+
+    if args.tokenize:
+        cases = tokenize_cases(args.server, args.tokenize)
+        try:
+            props = get(args.server, "/props")
+        except OSError as ex:
+            props = {"error": str(ex)}
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump({"source": "llama.cpp", "server": {k: props.get(k) for k in ("build_info", "model_path") if k in props},
+                       "cases": cases}, f, ensure_ascii=False, indent=2)
+        print(f"wrote {args.out}: {len(cases)} tokenized cases")
+        return
 
     forced = None
     if args.force_from:

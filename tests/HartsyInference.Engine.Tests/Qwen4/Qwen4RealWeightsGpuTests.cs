@@ -12,6 +12,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -23,7 +24,7 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// <remarks>The probe fact then drives the loaded trunk with raw token ids and records, per step, the time and the top-20 ids, logits and
 /// log-probabilities (and optionally every logit) to JSON, for comparison with another run or a reference (see
 /// <c>tests/python-reference/qwen4/compare_probe.py</c>). The chat fact answers fixed prompts through <see cref="ITextService"/>, streamed and
-/// one-shot. Environment (paths are never written into the repository):
+/// one-shot, and the tokenizer fact checks the model's tokenizer against reference ids. Environment (paths are never written into the repository):
 /// <list type="bullet">
 /// <item><c>QWEN4_GGUF_PATH</c>: the GGUF (shard 1 of a split file; the others are found beside it). Unset or missing, every fact is
 /// skipped, unless <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c>, which makes them fail.</item>
@@ -37,6 +38,8 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// <item><c>QWEN4_PROBE_OUT</c>, <c>QWEN4_LOGITS_OUT</c>, <c>QWEN4_CHAT_OUT</c>: the probe JSON, every step's logits as little-endian F32
 /// <c>[steps, vocab]</c>, and the chat report. Relative paths resolve against the repository root.</item>
 /// <item><c>QWEN4_CHAT_TOKENS</c>: the reply limit per chat prompt, default 160.</item>
+/// <item><c>QWEN4_TOKENIZE_REF</c>, <c>QWEN4_TOKENIZE_OUT</c>: the tokenizer fact's reference ids (written by
+/// <c>llamacpp_reference.py --tokenize</c>) and its per-case report.</item>
 /// </list>
 /// Knobs such as TF32 come from <c>HARTSY_GPU_TEST_KNOBS</c>, whose value is recorded.</remarks>
 [Trait("Category", "GpuIntegration")]
@@ -155,14 +158,17 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         report.AppendLine($"Qwen4 chat through TextService on {load.Device} (placement requested: {load.PlacementRequested ?? "default"}; "
             + $"planned: {load.Placement?.Mode.ToString() ?? "none"}); load {load.LoadMs / 1000:F1} s");
 
-        // A factual answer with thinking off: the one content check, which a broken trunk or tokenizer fails.
-        TextResult capital = await Ask(load, maxTokens, report, "thinking off",
-            [User("What is the capital city of Australia? Answer in one short sentence.")], thinking: false);
-        Assert.Contains("Canberra", capital.Text, StringComparison.OrdinalIgnoreCase);
+        // Every reply is recorded before any check fails the fact, so a failing run still leaves its report.
+        List<string> failures = [];
 
-        await Ask(load, maxTokens, report, "thinking on",
+        // A factual answer with thinking off: the one content check, which a broken trunk or tokenizer fails.
+        TextResult capital = await Ask(load, maxTokens, report, failures, "thinking off",
+            [User("What is the capital city of Australia? Answer in one short sentence.")], thinking: false);
+        if (!capital.Text.Contains("Canberra", StringComparison.OrdinalIgnoreCase)) failures.Add("thinking off: the reply does not name Canberra");
+
+        await Ask(load, maxTokens, report, failures, "thinking on",
             [User("A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?")], thinking: true);
-        await Ask(load, maxTokens, report, "multi-turn with a system prompt",
+        await Ask(load, maxTokens, report, failures, "multi-turn with a system prompt",
             [User("Name one primary colour."), new TextMessage { Role = TextRole.Assistant, Content = "Red." }, User("Name a different one.")],
             thinking: false, system: "You are terse. Answer in at most five words.");
 
@@ -192,14 +198,72 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         if (!same) report.AppendLine($"[final] {final}");
         report.AppendLine(GpuMemory.Query());
         foreach (OffloadReport offload in OffloadReports(loaded.Slot())) report.AppendLine($"offload: {offload.Description}");
+        if (chunks == 0) failures.Add("the stream produced no text pieces");
+        report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
         output.WriteLine(report.ToString());
         if (outPath is not null) File.WriteAllText(outPath, report.ToString());
 
-        Assert.True(chunks > 0, "the stream produced no text pieces");
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 
-    private async Task<TextResult> Ask(LoadInfo load, int maxTokens, StringBuilder report, string label, IReadOnlyList<TextMessage> messages,
-        bool thinking, string? system = null)
+    /// <summary>The loaded model's tokenizer against reference ids for the same texts: llama.cpp's <c>/tokenize</c> on the same GGUF, written by
+    /// <c>llamacpp_reference.py --tokenize tokenizer_cases.json</c>. Every case must give the same ids, with control-token literals parsed or
+    /// not as the case says; a case without control tokens must also decode back to its text.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_TOKENIZE_REF")]
+    public async Task Tokenizer_MatchesReferenceIds()
+    {
+        await loaded.EnsureLoadedAsync();
+        string refPath = Environment.GetEnvironmentVariable("QWEN4_TOKENIZE_REF") is { Length: > 0 } r ? r
+            : throw new InvalidOperationException("QWEN4_TOKENIZE_REF is unset.");
+        string? outPath = ResolveOutput("QWEN4_TOKENIZE_OUT");
+        JsonArray cases = JsonNode.Parse(File.ReadAllText(refPath))!["cases"]?.AsArray()
+            ?? throw new InvalidOperationException($"{refPath} has no 'cases' array.");
+        ILlmTokenizer tokenizer = loaded.Slot().SsmModel!.Tokenizer;
+        List<string> differences = [];
+        JsonArray results = [];
+        int agreeing = 0;
+        foreach (JsonNode? node in cases)
+        {
+            string text = node!["text"]!.GetValue<string>();
+            bool special = node["parse_special"]?.GetValue<bool>() ?? true;
+            int[] expected = [.. node["ids"]!.AsArray().Select(static n => n!.GetValue<int>())];
+            int[] actual = tokenizer.Encode(text, addSpecial: special);
+            string label = $"{JsonSerializer.Serialize(text.Length > 48 ? text[..48] + "…" : text)} (special {special.ToString().ToLowerInvariant()})";
+            bool same = expected.AsSpan().SequenceEqual(actual);
+            if (!same)
+            {
+                int at = 0;
+                while (at < Math.Min(expected.Length, actual.Length) && expected[at] == actual[at]) at++;
+                differences.Add($"{label}: first difference at {at} of {expected.Length}; reference [{Window(expected, at)}], engine [{Window(actual, at)}]");
+            }
+            // Only text without control tokens must survive the round trip: Decode skips control tokens by contract.
+            bool roundTrips = special || tokenizer.Decode(actual) == text;
+            if (!roundTrips) differences.Add($"{label}: the engine's ids do not decode back to the text");
+            if (same && roundTrips) agreeing++;
+            results.Add(new JsonObject
+            {
+                ["text"] = text, ["parse_special"] = special, ["match"] = same, ["round_trip"] = roundTrips,
+                ["reference_ids"] = new JsonArray([.. expected.Select(static i => (JsonNode?)i)]),
+                ["engine_ids"] = new JsonArray([.. actual.Select(static i => (JsonNode?)i)]),
+            });
+        }
+        string summary = $"Qwen4 tokenizer: {agreeing} of {cases.Count} cases agree with {Path.GetFileName(refPath)}";
+        output.WriteLine(summary);
+        foreach (string difference in differences) output.WriteLine("  " + difference);
+        if (outPath is not null)
+        {
+            JsonObject report = new() { ["reference"] = refPath, ["summary"] = summary, ["cases"] = results };
+            File.WriteAllText(outPath, report.ToJsonString(JsonOptions));
+        }
+
+        Assert.True(cases.Count > 0, $"{refPath} holds no cases");
+        Assert.True(differences.Count == 0, $"{differences.Count} tokenizer difference(s):\n" + string.Join("\n", differences));
+    }
+
+    private static string Window(int[] ids, int at) => string.Join(", ", ids.Skip(Math.Max(0, at - 2)).Take(6));
+
+    private async Task<TextResult> Ask(LoadInfo load, int maxTokens, StringBuilder report, List<string> failures, string label,
+        IReadOnlyList<TextMessage> messages, bool thinking, string? system = null)
     {
         TextResult result = await loaded.Engine.Text.GenerateAsync(load.Spec, Request(load, maxTokens, messages, thinking, system));
         double decodeRate = result.CompletionTokens > 1 && result.DecodeMilliseconds > 0
@@ -208,8 +272,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             + $"{result.CompletionTokens} tokens (stop {result.Stop}), {decodeRate:F2} tok/s after the first");
         if (result.Reasoning.Length > 0) report.AppendLine($"[reasoning] {result.Reasoning}");
         report.AppendLine(result.Text);
-        Assert.InRange(result.CompletionTokens, 1, maxTokens);
-        Assert.False(string.IsNullOrWhiteSpace(result.Text + result.Reasoning), $"{label}: the reply is empty");
+        if (result.CompletionTokens < 1 || result.CompletionTokens > maxTokens)
+            failures.Add($"{label}: {result.CompletionTokens} completion tokens, outside 1..{maxTokens}");
+        if (string.IsNullOrWhiteSpace(result.Text + result.Reasoning)) failures.Add($"{label}: the reply is empty");
         return result;
     }
 
@@ -479,12 +544,13 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     }
 }
 
-/// <summary>Skipped (never passed) unless QWEN4_GGUF_PATH names an existing file and, for the probe, a prompt is set. With
-/// <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> a missing input fails the fact instead. It does not check for a CUDA device: the load fails without one.</summary>
+/// <summary>Skipped (never passed) unless QWEN4_GGUF_PATH names an existing file and, for the probe, a prompt is set, and for a fact that names
+/// one, its input variable. With <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> a missing input fails the fact instead. It does not check for a CUDA
+/// device: the load fails without one.</summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
 internal sealed class Qwen4RealWeightsFactAttribute : FactAttribute
 {
-    public Qwen4RealWeightsFactAttribute(bool needsProbePrompt)
+    public Qwen4RealWeightsFactAttribute(bool needsProbePrompt, string? requiredVariable = null)
     {
         if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1") return;
         string? path = Environment.GetEnvironmentVariable("QWEN4_GGUF_PATH");
@@ -493,5 +559,7 @@ internal sealed class Qwen4RealWeightsFactAttribute : FactAttribute
         else if (needsProbePrompt && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_FORCE_FROM"))
             && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_IDS")) && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_IDS_FILE")))
             Skip = "SKIPPED: set QWEN4_IDS, QWEN4_IDS_FILE or QWEN4_FORCE_FROM to run the probe; the real-weight probe did not run.";
+        else if (requiredVariable is not null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(requiredVariable)))
+            Skip = $"SKIPPED: set {requiredVariable} to run this fact; it did not run.";
     }
 }

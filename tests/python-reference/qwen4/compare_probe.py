@@ -35,12 +35,17 @@ def load(path):
 
 
 def logits_rows(path, steps, vocab):
+    if not vocab:
+        sys.exit(f"{path}: the record beside it gives no vocab size")
     data = np.fromfile(path, dtype="<f4")
     if data.size != steps * vocab:
         sys.exit(f"{path}: {data.size} floats, expected {steps} steps x {vocab} vocab")
-    rows = data.reshape(steps, vocab).astype(np.float64)
-    rows -= rows.max(axis=1, keepdims=True)
-    return rows - np.log(np.exp(rows).sum(axis=1, keepdims=True))   # log-softmax
+    return data.reshape(steps, vocab).astype(np.float64)
+
+
+def log_softmax(rows):
+    rows = rows - rows.max(axis=1, keepdims=True)
+    return rows - np.log(np.exp(rows).sum(axis=1, keepdims=True))
 
 
 def main():
@@ -59,11 +64,18 @@ def main():
     ref, cand = load(args.reference), load(args.candidate)
     if ref["prompt_ids"] != cand["prompt_ids"]:
         sys.exit("the two records have different prompt_ids; nothing is comparable")
-    vocab = cand.get("vocab") or ref.get("vocab")
     if (args.cand_logits or args.ref_logits) and np is None:
         sys.exit("a logits file needs numpy")
-    cand_lp = logits_rows(args.cand_logits, len(cand["steps"]), vocab) if args.cand_logits else None
-    ref_lp = logits_rows(args.ref_logits, len(ref["steps"]), vocab) if args.ref_logits else None
+    # Each file is read at its own record's vocab. Two runtimes can pad the output rows differently (the GGUF and the Hugging Face
+    # release need not agree), so when both files are given and differ, both are cut to the shorter vocab before the softmax.
+    cand_raw = logits_rows(args.cand_logits, len(cand["steps"]), cand.get("vocab")) if args.cand_logits else None
+    ref_raw = logits_rows(args.ref_logits, len(ref["steps"]), ref.get("vocab")) if args.ref_logits else None
+    present = [r for r in (cand_raw, ref_raw) if r is not None]
+    common = min(r.shape[1] for r in present) if present else None
+    if cand_raw is not None and ref_raw is not None and cand_raw.shape[1] != ref_raw.shape[1]:
+        print(f"note: vocab {ref_raw.shape[1]} (reference) and {cand_raw.shape[1]} (candidate); both cut to {common}", file=sys.stderr)
+    cand_lp = log_softmax(cand_raw[:, :common]) if cand_raw is not None else None
+    ref_lp = log_softmax(ref_raw[:, :common]) if ref_raw is not None else None
 
     rows, flips, ties = [], 0, 0
     steps = min(len(ref["steps"]), len(cand["steps"]))
@@ -121,7 +133,8 @@ def main():
     if args.min_top1 is not None and agreement < args.min_top1:
         failures.append(f"top-1 agreement {agreement:.4f} < {args.min_top1}")
     if args.max_mean_kl is not None and (summary["mean_kl"] is None or summary["mean_kl"] > args.max_mean_kl):
-        failures.append(f"mean KL {summary['mean_kl']} > {args.max_mean_kl} (None means no logits file was given)")
+        failures.append(f"mean KL {summary['mean_kl']} > {args.max_mean_kl}" if summary["mean_kl"] is not None
+                        else "no KL: the gate needs the candidate's logits file")
     if args.max_top1_delta is not None and (summary["mean_abs_top1_logprob_delta"] is None
                                             or summary["mean_abs_top1_logprob_delta"] > args.max_top1_delta):
         failures.append(f"mean |top-1 logprob delta| {summary['mean_abs_top1_logprob_delta']} > {args.max_top1_delta}")
