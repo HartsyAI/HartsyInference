@@ -23,9 +23,9 @@ and `collect` summarizes them. **No pod run has been made yet.** Where the model
 | Real-weight logits against llama.cpp on the same GGUF | `llama`, `probe`, `compare` | Gated (section 5), four prompts (prose, chat-marked, code, Japanese), 32 teacher-forced steps each |
 | Cached decode against a full recompute | `probe`, `compare` | Gated |
 | Tokenizer (21 cases: whitespace, code, numbers, CJK, Arabic, Devanagari, emoji, chat markers on and off) | `llama`, `tokenizer` | Every id equal to llama.cpp's; plain text decodes back exactly |
-| Chat through `TextService`: thinking off and on, multi-turn with a system prompt, streamed | `chat` | Thinking off names Canberra; no empty reply; the streamed pieces equal the final text |
-| Layer split over two GPUs | `split` | Gated against the single-GPU logits; the chat fact on the split |
-| Expert offload (one GPU, and split + offload) under a VRAM ballast | `offload` | Gated against resident logits; the default placement must choose `Offload` by itself |
+| Chat through `TextService`: thinking off and on, multi-turn with a system prompt, streamed | `chat` | Thinking off names Canberra; no empty reply; the stream ends with a result chunk equal to its pieces |
+| Layer split over two GPUs: placement `split` (the planner) and the composite key `cuda:0+cuda:1` (no planner) | `split` | Gated against the single-GPU logits; the planner records `Split`; both run on two stages; the chat fact on the planned split |
+| Expert offload (one GPU, and split + offload) under a VRAM ballast | `offload` | Gated against resident logits; with only GPU 0 visible, the default placement must choose `Offload` by itself (with a free second GPU it rightly prefers a split); the split under ballast must attach expert offloads |
 | CLI `text`: catalog id, model path, thinking with low effort, system prompt, seeded sampling twice, a long prompt file, the image refusal, the split | `cli` | Each case passes (table in `cli/results.tsv`) |
 | API `/v1/chat/completions`: non-streamed, streamed, thinking, `reasoning_effort`, two requests at once, image refusal, 8k and 32k needle prompts, a 20-request soak, `/admin/memory/free` | `api` | Each check passes (`scripts/qwen4_api_check.py`); soak growth at most 512 MiB; memory free gives back at least 20,000 MiB |
 | CUDA kernels on tiny fixtures (parity, cached decode, packed Q8_0, numerics probe, the two-device split) | `gpu-lane` | No failure; no fact skipped for want of CUDA or of a second GPU |
@@ -101,8 +101,8 @@ default):
 | `compare` | The gates of section 5 | `compare/results.tsv` |
 | `tokenizer` | The engine's tokenizer against llama.cpp's ids | `tokenizer/tokenizer.json` |
 | `chat` | The chat fact on GPU 0 | `chat/chat.txt` |
-| `split` | Probe (prose, chat) and the chat fact on `cuda:0+cuda:1` | `split/` |
-| `offload` | A PyTorch process holds all but `QWEN4_BALLAST_FREE_MIB` (20,480) of GPU 0; probe with placement `offload`; the chat fact with the default placement; then the same ballast on both GPUs for split + offload | `offload/`, offload statistics in the probe JSON |
+| `split` | Probe (prose, chat) and the chat fact on `cuda:0` with placement `split`, so the planner chooses the split and records it; one probe (prose) on the composite key `cuda:0+cuda:1`, which loads the split without the planner and is checked by its stages | `split/` |
+| `offload` | A PyTorch process holds all but `QWEN4_BALLAST_FREE_MIB` (20,480) of GPU 0; probe with placement `offload`; the chat fact with the default placement and `CUDA_VISIBLE_DEVICES=0`; then all but `QWEN4_BALLAST_SPLIT_FREE_MIB` (12,288) of each GPU, less than the model across both, for split + offload on `cuda:0+cuda:1` | `offload/`, offload statistics in the probe JSON |
 | `cli` | The CLI cases of section 1 | `cli/results.tsv`, one log per case |
 | `api` | Starts the API on port 5077, runs `qwen4_api_check.py`, then `/admin/memory/free` | `api/api.json`, `server.log` |
 | `hf-reference` | Pinned transformers (`c7dbc44b`) in a virtual environment; the release at a pinned revision; teacher-forced on llama.cpp's contexts | `hf-bf16/` |
@@ -118,10 +118,13 @@ hashes are in the script. llama.cpp is not pinned in advance (`master` at run ti
 
 Every comparison is at identical contexts: the engine and the Hugging Face run are teacher-forced on llama.cpp's greedy continuation.
 "KL" is the mean over the 32 steps, in nats. Near-ties (the reference's top-1 margin under 0.1 nats) are not counted as flips.
+"Top-20 KL" is used where only the candidate writes a logits file (llama.cpp writes none): the KL over the reference's top 20 tokens
+plus one bucket for the rest of the vocabulary. It is never negative, so steps cannot cancel in the mean, and it never exceeds the
+full KL, so it is a lower bound on it.
 
 | Comparison | Gate | Why this bound |
 |---|---|---|
-| Engine against llama.cpp, Q4_K_M, each prompt | Top-1 agreement ≥ 0.95; KL over llama.cpp's top 20 ≤ 0.02 | Same weights, same quantization; only kernels and accumulation order differ. A wrong layer, rope or router moves KL by more than 0.1. |
+| Engine against llama.cpp, Q4_K_M, each prompt | Top-1 agreement ≥ 0.95; top-20 KL over llama.cpp's top 20 ≤ 0.02 | Same weights, same quantization; only kernels and accumulation order differ. A wrong layer, rope or router moves KL by more than 0.1. |
 | Cached decode against recompute, each prompt | Full-vocabulary KL ≤ 0.01 | The same arithmetic in a different order; a state bug shows as a large KL that grows with the step. |
 | Split against single GPU | Full KL ≤ 0.01 | Same kernels on two devices. |
 | Offload against resident (one GPU, and split + offload) | Full KL ≤ 0.02 | Experts run from the cache or on the host runner; more room for the host path. |

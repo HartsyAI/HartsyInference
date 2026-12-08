@@ -162,6 +162,8 @@ public sealed class SsmGenerationPipeline
             }
         }
 
+        // Read before detokenizing, as TextGenerationPipeline does, so decode time is the token loop alone.
+        double decodeMs = clock.Elapsed.TotalMilliseconds - prefillMs;
         return new GenerationResult
         {
             TokenIds = generated,
@@ -169,7 +171,7 @@ public sealed class SsmGenerationPipeline
             PromptTokens = promptIds.Length,
             StoppedOnStopToken = stopped,
             PrefillMilliseconds = prefillMs,
-            DecodeMilliseconds = clock.Elapsed.TotalMilliseconds - prefillMs,
+            DecodeMilliseconds = decodeMs,
         };
     }
 }

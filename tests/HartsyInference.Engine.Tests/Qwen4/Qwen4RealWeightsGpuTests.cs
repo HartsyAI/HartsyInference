@@ -191,14 +191,17 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             }
         }
         clock.Stop();
-        bool same = final is null || string.Equals(final.Trim(), pieces.ToString().Trim(), StringComparison.Ordinal);
+        // StreamAsync always ends with a Result chunk holding the reply, so a missing one is a failure, like a mismatch.
+        bool same = final is not null && string.Equals(final.Trim(), pieces.ToString().Trim(), StringComparison.Ordinal);
         report.AppendLine($"--- streamed: {chunks} pieces in {clock.Elapsed.TotalSeconds:F1} s; "
             + (final is null ? "no final result chunk" : same ? "the pieces equal the final text" : "the final text differs from the pieces"));
         report.AppendLine(pieces.ToString());
-        if (!same) report.AppendLine($"[final] {final}");
+        if (final is not null && !same) report.AppendLine($"[final] {final}");
         report.AppendLine(GpuMemory.Query());
         foreach (OffloadReport offload in OffloadReports(loaded.Slot())) report.AppendLine($"offload: {offload.Description}");
         if (chunks == 0) failures.Add("the stream produced no text pieces");
+        if (final is null) failures.Add("the stream ended without a result chunk");
+        else if (!same) failures.Add("the stream's result text differs from its pieces");
         report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
         output.WriteLine(report.ToString());
         if (outPath is not null) File.WriteAllText(outPath, report.ToString());

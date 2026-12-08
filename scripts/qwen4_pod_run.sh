@@ -16,9 +16,11 @@
 #   compare       the gates: engine vs llama.cpp per prompt, cached vs recompute; TF32 and free-greedy rows are reported only
 #   tokenizer     the engine's tokenizer against llama.cpp's ids for tokenizer_cases.json
 #   chat          the chat fact on one GPU: thinking off (must name Canberra), thinking on, multi-turn with a system prompt, streamed
-#   split         two GPUs: the probe and the chat fact on cuda:0+cuda:1, gated against the single-GPU probe (skipped on one GPU)
-#   offload       a VRAM ballast leaves QWEN4_BALLAST_FREE_MIB free: the probe with placement offload gated against resident, the chat
-#                 fact with the default placement (must plan Offload); with two GPUs, the split under ballast too
+#   split         two GPUs: the probe and the chat fact with placement split (the planner must choose Split), and the probe on the
+#                 composite key cuda:0+cuda:1 (no planner), gated against the single-GPU probe (skipped on one GPU)
+#   offload       a VRAM ballast leaves QWEN4_BALLAST_FREE_MIB free on GPU 0: the probe with placement offload gated against
+#                 resident, the chat fact with the default placement and only GPU 0 visible (must plan Offload); with two GPUs, the
+#                 split on cuda:0+cuda:1 with QWEN4_BALLAST_SPLIT_FREE_MIB free on each, which must offload experts
 #   cli           the CLI text command: catalog id, model path, thinking with low effort, seeded sampling twice, a long prompt file,
 #                 the image refusal; the split on two GPUs
 #   api           the API server: tests/../qwen4_api_check.py (non-streamed, streamed, thinking, effort, concurrency, image refusal,
@@ -34,8 +36,9 @@
 # Environment: QWEN4_RUN_DIR (default /workspace/qwen4-run, or ./qwen4-run without /workspace), QWEN4_MODELS_DIR (default
 # /workspace/Models, the models root the CLI pulls into), QWEN4_GGUF_PATH (default: shard 1 found under the models root),
 # QWEN4_LLAMA_DIR (default /workspace/llama.cpp), QWEN4_LLAMA_REF (git ref, default master; the commit is recorded), QWEN4_TOKENS (32),
-# QWEN4_BALLAST_FREE_MIB (20480), QWEN4_SOAK (20), QWEN4_SOAK_MAX_GROWTH_MIB (512), QWEN4_LONG (8000,32000), QWEN4_VERIFY (sha256 or
-# size; default sha256), QWEN4_HF, QWEN4_HF_DIR, QWEN4_Q8_DIR, QWEN4_API_PORT (5077), QWEN4_LLAMA_PORT (8080), and the gates
+# QWEN4_BALLAST_FREE_MIB (20480), QWEN4_BALLAST_SPLIT_FREE_MIB (12288), QWEN4_SOAK (20), QWEN4_SOAK_MAX_GROWTH_MIB (512),
+# QWEN4_LONG (8000,32000), QWEN4_VERIFY (sha256 or size; default sha256), QWEN4_HF, QWEN4_HF_DIR, QWEN4_Q8_DIR, QWEN4_API_PORT (5077),
+# QWEN4_LLAMA_PORT (8080), and the gates
 # QWEN4_GATE_TOP1 (0.95), QWEN4_GATE_KL (0.02), QWEN4_GATE_SELF_KL (0.01), QWEN4_GATE_OFFLOAD_KL (0.02), QWEN4_GATE_HF_RATIO (1.5),
 # QWEN4_GATE_HF_SLACK (0.01). Gates are fixed before the run (runbook section 5); changing one afterwards needs a written reason.
 set -euo pipefail
@@ -76,6 +79,7 @@ LLAMA_DIR="$(realpath -m "${QWEN4_LLAMA_DIR:-${DEFAULT_ROOT}/llama.cpp}")"
 LLAMA_REF="${QWEN4_LLAMA_REF:-master}"
 TOKENS="${QWEN4_TOKENS:-32}"
 BALLAST_FREE_MIB="${QWEN4_BALLAST_FREE_MIB:-20480}"
+BALLAST_SPLIT_FREE_MIB="${QWEN4_BALLAST_SPLIT_FREE_MIB:-12288}"
 API_PORT="${QWEN4_API_PORT:-5077}"
 LLAMA_PORT="${QWEN4_LLAMA_PORT:-8080}"
 GATE_TOP1="${QWEN4_GATE_TOP1:-0.95}"
@@ -195,7 +199,9 @@ compare() {   # compare <output base> <reference> <candidate> [compare_probe.py 
     return "$status"
 }
 
-placement_of() { json_get "$1" '(d.get("placement") or {}).get("mode")'; }
+placement_of() { json_get "$1" '(d.get("placement") or {}).get("mode")'; }   # the planner's mode; None when it was not asked
+stages_of() { json_get "$1" 'len(d.get("stages") or [])'; }                      # devices the trunk runs on
+offload_rows_of() { json_get "$1" 'len(d.get("offload") or [])'; }               # expert offloads attached
 
 # Holds all but <free MiB> of each listed GPU in a separate process until the stage ends, so the planner sees a smaller card.
 start_ballast() {   # start_ballast <free MiB> <gpu list, comma-separated> <log>
@@ -386,9 +392,14 @@ stage_llama() {
     local dir
     dir="$(stage_dir llama)"
     if [[ ! -d "${LLAMA_DIR}/.git" ]]; then git clone https://github.com/ggml-org/llama.cpp "$LLAMA_DIR"; fi
-    git -C "$LLAMA_DIR" fetch --quiet origin
-    git -C "$LLAMA_DIR" checkout --quiet "$LLAMA_REF"
-    if [[ "$LLAMA_REF" == master ]]; then git -C "$LLAMA_DIR" pull --quiet --ff-only origin master; fi
+    # The ref as the remote has it now, so a rerun on any branch builds its latest commit; an abbreviated commit id cannot be
+    # fetched by name, so it falls back to a full fetch.
+    if git -C "$LLAMA_DIR" fetch --quiet origin "$LLAMA_REF" 2>/dev/null; then
+        git -C "$LLAMA_DIR" checkout --quiet --detach FETCH_HEAD || fail "checking out llama.cpp '${LLAMA_REF}' failed"
+    else
+        git -C "$LLAMA_DIR" fetch --quiet origin && git -C "$LLAMA_DIR" checkout --quiet --detach "$LLAMA_REF" \
+            || fail "llama.cpp ref '${LLAMA_REF}' could not be fetched or checked out"
+    fi
     git -C "$LLAMA_DIR" log -1 --format='%H %cs %s' | tee "${dir}/llama_commit.txt"
     cmake -S "$LLAMA_DIR" -B "${LLAMA_DIR}/build" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native \
         -DLLAMA_CURL=OFF > "${dir}/cmake.log" 2>&1 || fail "llama.cpp configure failed; see ${dir}/cmake.log"
@@ -489,16 +500,29 @@ stage_split() {
     dir="$(stage_dir split)"
     if [[ "$(gpu_count)" -lt 2 ]]; then echo "SKIPPED: one GPU visible" | tee "${dir}/SKIPPED"; return 0; fi
     start_vram "${dir}/vram.csv"
+    # Placement "split" on one device goes through the planner, which records the split it chose.
     for name in prose chat; do
-        probe_run "${dir}/engine_${name}_split" QWEN4_DEVICE="cuda:0+cuda:1" QWEN4_PLACEMENT=split \
+        probe_run "${dir}/engine_${name}_split" QWEN4_DEVICE=cuda:0 QWEN4_PLACEMENT=split \
             QWEN4_FORCE_FROM="${RUN_DIR}/llama/llama_q4_${name}.json" || { failed=$((failed + 1)); continue; }
         [[ "$(placement_of "${dir}/engine_${name}_split.json")" == Split ]] || { echo "  ${name}: the planner did not split"; failed=$((failed + 1)); }
+        [[ "$(stages_of "${dir}/engine_${name}_split.json")" -ge 2 ]] || { echo "  ${name}: the split runs on one device"; failed=$((failed + 1)); }
         compare "${dir}/split_vs_single_${name}" "${RUN_DIR}/probe/engine_${name}_cached.json" "${dir}/engine_${name}_split.json" \
             --ref-logits "${RUN_DIR}/probe/engine_${name}_cached.f32" --cand-logits "${dir}/engine_${name}_split.f32" \
             --max-mean-kl "$GATE_SELF_KL" || failed=$((failed + 1))
     done
+    # A composite device key ("cuda:0+cuda:1") loads the split directly, without the planner, so it has no planner record: check
+    # the stages instead.
+    if probe_run "${dir}/engine_prose_composite" QWEN4_DEVICE="cuda:0+cuda:1" QWEN4_FORCE_FROM="${RUN_DIR}/llama/llama_q4_prose.json"; then
+        [[ "$(stages_of "${dir}/engine_prose_composite.json")" -eq 2 ]] || { echo "  composite key: not split over two devices"; failed=$((failed + 1)); }
+        compare "${dir}/composite_vs_single_prose" "${RUN_DIR}/probe/engine_prose_cached.json" "${dir}/engine_prose_composite.json" \
+            --ref-logits "${RUN_DIR}/probe/engine_prose_cached.f32" --cand-logits "${dir}/engine_prose_composite.f32" \
+            --max-mean-kl "$GATE_SELF_KL" || failed=$((failed + 1))
+    else
+        failed=$((failed + 1))
+    fi
     real_facts "${dir}/chat_split.log" 1 "FullyQualifiedName~Qwen4RealWeightsGpuTests.Chat_ThroughTextService" \
-        QWEN4_DEVICE="cuda:0+cuda:1" QWEN4_PLACEMENT=split QWEN4_CHAT_OUT="${dir}/chat_split.txt" || failed=$((failed + 1))
+        QWEN4_DEVICE=cuda:0 QWEN4_PLACEMENT=split QWEN4_CHAT_OUT="${dir}/chat_split.txt" || failed=$((failed + 1))
+    grep -q "planned: Split" "${dir}/chat_split.txt" 2>/dev/null || { echo "  the chat fact did not run on a planned split"; failed=$((failed + 1)); }
     echo "split peak VRAM: $(peak_vram "${dir}/vram.csv")" | tee "${dir}/peak.txt"
     [[ "$failed" -eq 0 ]] || fail "${failed} split check(s) failed; see ${dir}"
 }
@@ -518,20 +542,25 @@ stage_offload() {
             --ref-logits "${RUN_DIR}/probe/engine_${name}_cached.f32" --cand-logits "${dir}/engine_${name}_offload.f32" \
             --max-mean-kl "$GATE_OFFLOAD_KL" || failed=$((failed + 1))
     done
-    # The default placement must find the offload on its own when the card is short.
+    # The default placement must find the offload on its own when the card is short. Only GPU 0 is visible to it: with a free second
+    # GPU the default prefers a split, which the split stage covers.
     real_facts "${dir}/chat_auto.log" 1 "FullyQualifiedName~Qwen4RealWeightsGpuTests.Chat_ThroughTextService" \
-        QWEN4_CHAT_OUT="${dir}/chat_auto.txt" || failed=$((failed + 1))
+        CUDA_VISIBLE_DEVICES=0 QWEN4_CHAT_OUT="${dir}/chat_auto.txt" || failed=$((failed + 1))
     grep -q "planned: Offload" "${dir}/chat_auto.txt" 2>/dev/null || { echo "  the default placement did not plan Offload under the ballast"; failed=$((failed + 1)); }
     stop_ballast
     if [[ "$(gpu_count)" -ge 2 ]]; then
-        start_ballast "$BALLAST_FREE_MIB" 0,1 "${dir}/ballast_split.log"
-        probe_run "${dir}/engine_prose_split_offload" QWEN4_DEVICE="cuda:0+cuda:1" QWEN4_FORCE_FROM="${RUN_DIR}/llama/llama_q4_prose.json" \
-            && compare "${dir}/split_offload_vs_resident_prose" "${RUN_DIR}/probe/engine_prose_cached.json" "${dir}/engine_prose_split_offload.json" \
+        # Split + offload: both GPUs together must be short of the model (BALLAST_SPLIT_FREE_MIB each), or the split holds every
+        # expert and nothing is offloaded.
+        start_ballast "$BALLAST_SPLIT_FREE_MIB" 0,1 "${dir}/ballast_split.log"
+        if probe_run "${dir}/engine_prose_split_offload" QWEN4_DEVICE="cuda:0+cuda:1" QWEN4_FORCE_FROM="${RUN_DIR}/llama/llama_q4_prose.json"; then
+            [[ "$(stages_of "${dir}/engine_prose_split_offload.json")" -eq 2 ]] || { echo "  split + offload: not split over two devices"; failed=$((failed + 1)); }
+            [[ "$(offload_rows_of "${dir}/engine_prose_split_offload.json")" -ge 1 ]] || { echo "  split + offload: no expert offload attached"; failed=$((failed + 1)); }
+            json_get "${dir}/engine_prose_split_offload.json" '"\n".join("  split offload: " + o["description"] for o in d.get("offload") or []) or "  no offload rows"'
+            compare "${dir}/split_offload_vs_resident_prose" "${RUN_DIR}/probe/engine_prose_cached.json" "${dir}/engine_prose_split_offload.json" \
                 --ref-logits "${RUN_DIR}/probe/engine_prose_cached.f32" --cand-logits "${dir}/engine_prose_split_offload.f32" \
-                --max-mean-kl "$GATE_OFFLOAD_KL" \
-            || failed=$((failed + 1))
-        if [[ -f "${dir}/engine_prose_split_offload.json" ]]; then
-            echo "  split under ballast placed as: $(placement_of "${dir}/engine_prose_split_offload.json")"
+                --max-mean-kl "$GATE_OFFLOAD_KL" || failed=$((failed + 1))
+        else
+            failed=$((failed + 1))
         fi
         stop_ballast
     fi
@@ -654,12 +683,16 @@ stage_hf_reference() {
         # The same metric both ways: KL from each GGUF runtime's top-20 to the full-precision release.
         compare "${dir}/llama_vs_hf_${name}" "${RUN_DIR}/llama/llama_q4_${name}.json" "${dir}/hf_${name}.json" --cand-logits "${dir}/hf_${name}.f32" || true
         compare "${dir}/engine_vs_hf_${name}" "${RUN_DIR}/probe/engine_${name}_cached.json" "${dir}/hf_${name}.json" --cand-logits "${dir}/hf_${name}.f32" || true
+        # Reported only, not gated: the engine's full-vocabulary KL to the release (llama.cpp writes no logits file to match it).
         compare "${dir}/engine_full_vs_hf_${name}" "${dir}/hf_${name}.json" "${RUN_DIR}/probe/engine_${name}_cached.json" \
             --ref-logits "${dir}/hf_${name}.f32" --cand-logits "${RUN_DIR}/probe/engine_${name}_cached.f32" || true
         local llama_kl engine_kl
-        llama_kl="$(json_get "${dir}/llama_vs_hf_${name}.json" 'd["mean_kl"]')"
-        engine_kl="$(json_get "${dir}/engine_vs_hf_${name}.json" 'd["mean_kl"]')"
-        if python3 -c 'import sys; e, l, r, s = map(float, sys.argv[1:]); sys.exit(0 if e <= r * l + s else 1)' \
+        llama_kl="$(json_get "${dir}/llama_vs_hf_${name}.json" 'd["mean_kl"]' 2>/dev/null || echo None)"
+        engine_kl="$(json_get "${dir}/engine_vs_hf_${name}.json" 'd["mean_kl"]' 2>/dev/null || echo None)"
+        if [[ "$llama_kl" == None || "$engine_kl" == None ]]; then
+            echo "  ${name}: NO DATA: a KL is missing (llama.cpp ${llama_kl}, engine ${engine_kl}); see ${dir}" | tee -a "${dir}/gate.txt"
+            failed=$((failed + 1))
+        elif python3 -c 'import sys; e, l, r, s = map(float, sys.argv[1:]); sys.exit(0 if e <= r * l + s else 1)' \
             "$engine_kl" "$llama_kl" "$GATE_HF_RATIO" "$GATE_HF_SLACK"; then
             echo "  ${name}: engine KL to HF ${engine_kl} <= ${GATE_HF_RATIO} x llama.cpp's ${llama_kl} + ${GATE_HF_SLACK}" | tee -a "${dir}/gate.txt"
         else
