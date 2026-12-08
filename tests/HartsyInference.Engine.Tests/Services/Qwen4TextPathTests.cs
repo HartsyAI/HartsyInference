@@ -309,6 +309,7 @@ public sealed class Qwen4TextPathTests : IDisposable
 
         Assert.True(result.PromptTokens > 0, "the chat template produced no prompt tokens");
         Assert.True(result.CompletionTokens >= 1, "the trunk produced no reply token");
+        Assert.True(result.PrefillMilliseconds > 0, "the SSM route reported no prefill time, so the CLI and the API cannot report a speed");
     }
 
     [Qwen4TinyFact]

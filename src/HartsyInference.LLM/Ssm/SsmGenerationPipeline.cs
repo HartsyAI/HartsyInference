@@ -92,7 +92,10 @@ public sealed class SsmGenerationPipeline
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
         _model.ReserveContext(promptIds.Length, 0, _backend);
+        // The same wall-clock split the transformer pipeline reports: prefill ends when the first token is sampled.
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
         int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
+        double prefillMs = clock.Elapsed.TotalMilliseconds;
         bool stopped = false;
 
         // Graph decode (Qwen3.5 class): greedy-only, penalty-free, capture-once + replay-per-token —
@@ -165,6 +168,8 @@ public sealed class SsmGenerationPipeline
             Text = _tokenizer.Decode(generated),
             PromptTokens = promptIds.Length,
             StoppedOnStopToken = stopped,
+            PrefillMilliseconds = prefillMs,
+            DecodeMilliseconds = clock.Elapsed.TotalMilliseconds - prefillMs,
         };
     }
 }
