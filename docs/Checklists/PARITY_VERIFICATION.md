@@ -694,7 +694,7 @@ CPU-dequantized weights vs CPU reference: relRMS 0.01246, so the Q8 quantization
 
 Reading: at tiny scale both cards are within the stated tolerances, and both flip the same near-tie position. The 4090 F32 error is about 1,600 times the 3060's (3.8e-4 against 2.4e-7); it is inside the bound but its cause is not yet identified. The leading suspect is TF32: the probe has not yet been rerun on the 4090 with TF32 off for GEMM and SDPA (the `Tf32Gemm=… Tf32Sdpa=…` startup line names the knobs); a drop to about 1e-7 would identify it, and TF32 would then be a direct candidate for the step-0 0.117 delta on the 35B. The tiny fixture does not use the real 35B shapes or Q4_K experts, so this does not show the 35B step-8 flip is numerical.
 
-**Still open:** the device-level comparison on the real 35B GGUF (a per-layer residual checksum at step 0 to find where the 3060 departs; the split result points at layers 0-25). Both real-model runs need the user's yes in their own session.
+**Still open:** the device-level comparison on the real 35B GGUF (a per-layer residual checksum at step 0 to find where the 3060 departs; the split result points at layers 0-25). Both real-model runs need the user's yes in their own session. The missing reference is planned in [QWEN4_POD_RUNBOOK.md](QWEN4_POD_RUNBOOK.md): llama.cpp on the same GGUF and the Hugging Face release, teacher-forced at the same contexts, with TF32 off as a reported arm (not run yet). The 3060 and 4090 records were made by the earlier probe, since replaced by `Qwen4RealWeightsGpuTests`.
 
 Caveat for the packed Q8 test: its top-1 tie-band rule (flip margin below 1e-3) was added after a run showed a flip at a 3.4e-4 margin. It is a post-hoc criterion; it is called out here, not changed.
 

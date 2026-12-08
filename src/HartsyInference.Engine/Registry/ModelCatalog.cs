@@ -799,8 +799,10 @@ public static class ModelCatalog
                         TargetSubdir = "LLM/qwen35moe", Role = "mmproj" },
                 },
             },
-            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. Status ValidationPending: the CPU
-            // reader is parity-checked on tiny fixtures only; the text-service dispatch and the real-weight run are not built (see the Phase 6 PR).
+            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. Status ValidationPending: TextService
+            // runs it (one GPU, a layer split, expert offload; cached decode), parity-checked on tiny fixtures only. The real weights load and
+            // run but are not checked against a reference; the pod run that does is docs/Checklists/QWEN4_POD_RUNBOOK.md. CliDrivable stays
+            // false until that run passes.
             new CatalogEntry
             {
                 Id = "qwen4exp", Modality = txt, DisplayName = "Qwen4-35B-A3B (Q4_K_M)",
