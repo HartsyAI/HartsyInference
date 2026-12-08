@@ -3,8 +3,10 @@ namespace HartsyInference.LLM.Qwen4;
 /// <summary>How a Qwen4 load keeps its weights on the devices.</summary>
 public sealed record Qwen4LoadOptions
 {
-    /// <summary>Keep each layer's non-expert weights on its device. Without it the routed experts upload lazily and are never
-    /// released — a checkpoint this size only fits that way on a device with room to spare; a split placement requires it on.</summary>
+    /// <summary>Keep each stage's weights on its device (non-expert weights only for a stage flagged in
+    /// <see cref="OffloadedStages"/>). Without it every weight uploads lazily on first use and is never released — on CUDA a
+    /// caller must then attach a <c>MoeExpertOffload</c> (<see cref="Transformer.IExpertOffloadTarget.AttachExpertOffload"/>) before the first
+    /// forward, or the routed experts accumulate until the device is out of memory; a split placement requires it on.</summary>
     public bool ResidentWeights { get; init; }
 
     /// <summary>With <see cref="ResidentWeights"/>, upload every resident weight during the load instead of on first use. Without it the

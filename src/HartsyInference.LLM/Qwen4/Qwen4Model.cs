@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Moe;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Mhc;
@@ -11,7 +12,8 @@ namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>
 /// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/>. Every projection and expert multiply runs through
-/// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, or a quantized GGUF block format kept packed (CUDA only).
+/// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, a plain-float safetensors view in its stored dtype
+/// (BF16, F16 or F32, on the mapped route), or a quantized GGUF block format kept packed (CUDA only).
 /// The gated residual read is host code over the host floats; its write, attention, the Gated DeltaNet conv and delta scan, and the norms
 /// and activations go through the backend. The router's softmax and top-k are host code. Each layer's MoE is a
 /// <see cref="MoeFeedForward"/>, so a stage's routed experts can be governed by a <see cref="MoeExpertOffload"/> that keeps what fits
@@ -80,13 +82,24 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public static Qwen4Model Load(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust);
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, Qwen4ReferenceModel.LoadWeights);
+    }
+
+    /// <summary>As <see cref="Load(string, IBackend, Func{Qwen4Config, Qwen4Config}?)"/>, but the projection matrices stay mapped
+    /// safetensors views in their stored dtype — see <see cref="LoadMapped(string, LlmPlacement, Qwen4LoadOptions, Func{Qwen4Config, Qwen4Config}?)"/>.
+    /// On CUDA, attach a <see cref="MoeExpertOffload"/> (<see cref="Transformer.IExpertOffloadTarget.AttachExpertOffload"/>) before the
+    /// first forward unless the whole checkpoint fits the device.</summary>
+    public static Qwen4Model LoadMapped(string dir, IBackend backend, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, Qwen4MappedWeights.Load);
     }
 
     /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
     /// device's live free memory: free VRAM less a reserve for activations, state and fragmentation, less the packed device bytes the
     /// non-expert weights still have to upload. The engine sizes the cache with it; zero on the CPU, where the experts are already host
-    /// tensors and nothing uploads.</summary>
+    /// tensors and nothing uploads. Single-device loads only: it reads the first stage's backend and sums every layer's non-expert
+    /// bytes, so a layer split must size each stage's cache from that stage's own accounting instead.</summary>
     public long ExpertOffloadBudgetBytes()
     {
         IBackend be = _layerBackends[0];
@@ -128,28 +141,32 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <see cref="Qwen4LoadOptions.ResidentWeights"/>.</summary>
     /// <exception cref="ArgumentException">The placement does not cover exactly the checkpoint's layers.</exception>
     /// <exception cref="NotSupportedException">A stage has no Qwen4 path, a split is not resident, or a stage's weights exceed its device budget.</exception>
-    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null)
-    {
-        ArgumentNullException.ThrowIfNull(placement);
-        return LoadOn(dir, _ => placement, options, adjust);
-    }
+    public static Qwen4Model Load(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null) =>
+        LoadOn(dir, _ => placement, options, adjust, Qwen4ReferenceModel.LoadWeights);
+
+    /// <summary>As <see cref="Load(string, LlmPlacement, Qwen4LoadOptions, Func{Qwen4Config, Qwen4Config}?)"/>, but the projection matrices
+    /// stay mapped safetensors views in their stored dtype (a BF16 checkpoint keeps BF16) instead of the F32 decode
+    /// <see cref="Qwen4ReferenceModel.LoadWeights"/> performs — the device path for a checkpoint too large to widen.</summary>
+    public static Qwen4Model LoadMapped(string dir, LlmPlacement placement, Qwen4LoadOptions options, Func<Qwen4Config, Qwen4Config>? adjust = null) =>
+        LoadOn(dir, _ => placement, options, adjust, Qwen4MappedWeights.Load);
 
     /// <summary>Reads the config and refuses an unrunnable placement before any weight file is read.</summary>
     private static Qwen4Model LoadOn(string dir, Func<int, LlmPlacement> placementFor, Qwen4LoadOptions options,
-        Func<Qwen4Config, Qwen4Config>? adjust)
+        Func<Qwen4Config, Qwen4Config>? adjust, Func<string, Func<Qwen4Config, Qwen4Config>?, Qwen4Weights> readWeights)
     {
         ArgumentNullException.ThrowIfNull(options);
         Qwen4Config cfg = ReadConfig(dir, adjust);
         LlmPlacement placement = placementFor(cfg.NumLayers);
         RequirePlacement(placement, options, cfg.NumLayers);
-        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(dir, adjust);
+        Qwen4Weights loaded = readWeights(dir, adjust);
         try
         {
             return FromWeights(placement, loaded, options);
         }
         catch
         {
-            foreach (IDisposable d in loaded.Owned) d.Dispose();
+            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
+            for (int i = loaded.Owned.Count - 1; i >= 0; i--) loaded.Owned[i].Dispose();
             throw;
         }
     }
@@ -171,8 +188,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 throw new NotSupportedException($"Qwen4Model runs on the CPU and CUDA backends only; {stage.Backend.Device} has no Qwen4 path yet.");
         }
         if (placement.Stages.Count > 1 && !options.ResidentWeights)
-            throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: a released expert is re-uploaded on every token, so the "
-                + "split would keep nothing on its devices.");
+            throw new NotSupportedException("A split Qwen4 placement needs ResidentWeights: each stage's dense weights must stay on its "
+                + "device; without it every weight uploads lazily on first use and is never released.");
         if (options.OffloadedStages is { } offloaded && offloaded.Count != placement.Stages.Count)
             throw new ArgumentException($"{offloaded.Count} offloaded-stage flags for {placement.Stages.Count} stages.", nameof(options));
     }
@@ -423,7 +440,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             foreach (Tensor t in _tensors.Values) t.Dispose();
             _tensors.Clear();
-            foreach (IDisposable d in _owned) d.Dispose();
+            // LIFO: borrowed tensor views must die before the checkpoint mapping they view.
+            for (int i = _owned.Count - 1; i >= 0; i--) _owned[i].Dispose();
             _owned.Clear();
         }
     }
@@ -635,12 +653,29 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return x;
     }
 
-    /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, or the codec's decode of its block bytes.</summary>
+    /// <summary>Row <paramref name="id"/> of the embedding table as F32: a copy of an F32 row, the half-precision decode of a BF16 or F16
+    /// row (a mapped safetensors view keeps its stored dtype), or the codec's decode of a packed block row.</summary>
     private static unsafe void EmbedRow(Tensor table, int id, float[] dst)
     {
         if (table.DType == DType.F32)
         {
             table.AsReadOnlySpan<float>().Slice(id * dst.Length, dst.Length).CopyTo(dst);
+            return;
+        }
+        if (table.DType == DType.BF16 || table.DType == DType.F16)
+        {
+            int count = dst.Length;
+            byte* src = (byte*)table.DataPointer + (nint)id * count * 2;
+            if (table.DType == DType.BF16)
+            {
+                for (int e = 0; e < count; e++)
+                    dst[e] = BFloat16Bits.ToFloat(*(ushort*)(src + e * 2));
+            }
+            else
+            {
+                for (int e = 0; e < count; e++)
+                    dst[e] = (float)BitConverter.Int16BitsToHalf(*(short*)(src + e * 2));
+            }
             return;
         }
         if (!table.DType.IsQuantized || !GgufCodecRegistry.Supports(table.DType))

@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -38,7 +39,8 @@ public static class TextPlacementDemandReader
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
         TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
-        TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16);
+        TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16,
+            architecture: arch);
         ActivationKind activation = GgufConfigFactory.MoeExpertActivation(arch);
         if (demand.ExpertBytes == 0 || !demand.ExpertsHostRunnable || MoeFeedForward.HostRunsExpertActivation(activation)) return demand;
         return demand with
@@ -49,9 +51,10 @@ public static class TextPlacementDemandReader
     }
 
     /// <summary>The same reading over parsed header facts; <paramref name="archValue"/> looks up an architecture key such as
-    /// <c>block_count</c>.</summary>
+    /// <c>block_count</c>. <paramref name="architecture"/> is the checkpoint's architecture name when the caller knows it; without it
+    /// qwen4exp is recognized by its <c>hyper_connection.count</c> metadata key.</summary>
     public static TextPlacementDemand FromHeader(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        int contextTokens, bool includeRedundantSplits, bool kvF16)
+        int contextTokens, bool includeRedundantSplits, bool kvF16, string? architecture = null)
     {
         ArgumentNullException.ThrowIfNull(tensors);
         ArgumentNullException.ThrowIfNull(archValue);
@@ -80,7 +83,8 @@ public static class TextPlacementDemandReader
         // qwen4exp keeps every layer's carried state — attention K/V rows, indexer keys, PLE gated values, the Gated DeltaNet
         // conv and recurrent state — in host arrays, so a token adds no device KV; its prefill instead holds the gated
         // residual stream, hyper_connection.count times wider than hidden.
-        bool qwen4 = archValue("hyper_connection.count") is not null;
+        bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
+            || archValue("hyper_connection.count") is not null;
         long hcCount = archValue("hyper_connection.count") ?? 1;
         long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
         long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount);
