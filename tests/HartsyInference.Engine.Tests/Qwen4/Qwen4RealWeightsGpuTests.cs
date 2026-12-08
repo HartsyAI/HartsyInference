@@ -1,0 +1,563 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Moe;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Qwen4;
+using HartsyInference.ModelAssets.Tokenizers;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Engine.Tests.Qwen4;
+
+/// <summary>The real qwen4exp GGUF through the engine's Text service, the path a user's request takes: the placement planner, a single device
+/// with the routed experts behind the expert offload, or a layer split with per-stage offload. The model is loaded once per class, by a one-token
+/// request with the requested device and placement.</summary>
+/// <remarks>The probe fact then drives the loaded trunk with raw token ids and records, per step, the time and the top-20 ids, logits and
+/// log-probabilities (and optionally every logit) to JSON, for comparison with another run or a reference (see
+/// <c>tests/python-reference/qwen4/compare_probe.py</c>). The chat fact answers fixed prompts through <see cref="ITextService"/>, streamed and
+/// one-shot, and the tokenizer fact checks the model's tokenizer against reference ids. Environment (paths are never written into the repository):
+/// <list type="bullet">
+/// <item><c>QWEN4_GGUF_PATH</c>: the GGUF (shard 1 of a split file; the others are found beside it). Unset or missing, every fact is
+/// skipped, unless <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c>, which makes them fail.</item>
+/// <item><c>QWEN4_DEVICE</c>: the device key, default <c>cuda:0</c>; <c>cuda:0+cuda:1</c> asks for the layer split.</item>
+/// <item><c>QWEN4_PLACEMENT</c>: <c>auto</c>, <c>gpu</c>, <c>split</c> or <c>offload</c>, passed as <see cref="TextRequest.Placement"/>.</item>
+/// <item><c>QWEN4_IDS</c> or <c>QWEN4_IDS_FILE</c>: the probe prompt as raw ids. Not needed with <c>QWEN4_FORCE_FROM</c>.</item>
+/// <item><c>QWEN4_FORCE_FROM</c>: a probe or reference JSON; its prompt and its fed ids are teacher-forced, so two runs compare at the same
+/// contexts.</item>
+/// <item><c>QWEN4_TOKENS</c>: probe steps, default 32 (at most the forced ids' count when forcing).</item>
+/// <item><c>QWEN4_DECODE</c>: <c>cached</c> (default, one new row per step) or <c>recompute</c> (the whole context each step).</item>
+/// <item><c>QWEN4_PROBE_OUT</c>, <c>QWEN4_LOGITS_OUT</c>, <c>QWEN4_CHAT_OUT</c>: the probe JSON, every step's logits as little-endian F32
+/// <c>[steps, vocab]</c>, and the chat report. Relative paths resolve against the repository root.</item>
+/// <item><c>QWEN4_CHAT_TOKENS</c>: the reply limit per chat prompt, default 160.</item>
+/// <item><c>QWEN4_TOKENIZE_REF</c>, <c>QWEN4_TOKENIZE_OUT</c>: the tokenizer fact's reference ids (written by
+/// <c>llamacpp_reference.py --tokenize</c>) and its per-case report.</item>
+/// </list>
+/// Knobs such as TF32 come from <c>HARTSY_GPU_TEST_KNOBS</c>, whose value is recorded.</remarks>
+[Trait("Category", "GpuIntegration")]
+[Trait("Category", "Integration")]
+public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedModel loaded, ITestOutputHelper output)
+    : IClassFixture<Qwen4RealWeightsGpuTests.LoadedModel>
+{
+    private const string Architecture = "qwen4exp";
+    private const int TopCount = 20;
+    private const int DefaultProbeTokens = 32;
+    private const int DefaultChatTokens = 160;
+    private const string RepoMarker = "HartsyInference.sln";
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    [Qwen4RealWeightsFact(needsProbePrompt: true)]
+    public async Task Probe_RawIds_RecordsTopLogitsAndTimings()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        ProbeInput input = ProbeInput.Read();
+        bool recompute = ReadDecodeMode();
+        string? outPath = ResolveOutput("QWEN4_PROBE_OUT");
+        string? logitsPath = ResolveOutput("QWEN4_LOGITS_OUT");
+
+        TextDeviceSlot slot = loaded.Slot();
+        Qwen4SsmModel model = (Qwen4SsmModel)slot.SsmModel!.Model;
+        IBackend backend = slot.Backend!;
+        IBackend[] stageBackends = StageBackends(slot);
+        int vocab = model.VocabSize;
+        if (input.Prompt.Any(id => id < 0 || id >= vocab) || (input.Forced?.Any(id => id < 0 || id >= vocab) ?? false))
+            throw new InvalidOperationException($"A token id is outside the vocabulary (0..{vocab - 1}).");
+        int steps = input.Forced is null ? input.Tokens : Math.Min(input.Tokens, input.Forced.Count);
+        long[] peakUsed = new long[stageBackends.Length];
+
+        List<ProbeStep> records = new(steps);
+        List<int> decoded = new(steps);
+        List<int> fed = new(steps);
+        List<int> context = [.. input.Prompt];
+        using FileStream? logitsFile = logitsPath is null ? null : new FileStream(logitsPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        try
+        {
+            model.ResetState();
+            int[] next = input.Prompt;
+            for (int step = 0; step < steps; step++)
+            {
+                long started = Stopwatch.GetTimestamp();
+                float[] logits;
+                if (recompute)
+                {
+                    model.ResetState();
+                    logits = model.ForwardLastLogits(backend, context);
+                }
+                else
+                {
+                    logits = model.ForwardLastLogits(backend, next);
+                }
+                double ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                SampleUsed(stageBackends, peakUsed);
+                for (int i = 0; i < logits.Length; i++)
+                {
+                    if (!float.IsFinite(logits[i]))
+                        throw new InvalidOperationException($"Step {step}: logit {i} is {logits[i]}; every logit must be finite.");
+                }
+                logitsFile?.Write(MemoryMarshal.AsBytes(logits.AsSpan()));
+                records.Add(TopOf(step, context.Count, ms, logits));
+                int argmax = records[^1].TopIds[0];
+                int append = input.Forced is null ? argmax : input.Forced[step];
+                decoded.Add(argmax);
+                fed.Add(append);
+                context.Add(append);
+                next = [append];
+            }
+        }
+        finally
+        {
+            // The chat fact shares this model; it starts from a clean sequence either way.
+            model.ResetState();
+        }
+
+        double prefillMs = records[0].Ms;
+        double? msPerToken = steps > 1 ? records.Skip(1).Average(s => s.Ms) : null;
+        ProbeRecord record = new(
+            Checkpoint: Path.GetFileName(load.Path), Architecture: Architecture, Device: load.Device,
+            PlacementRequested: load.PlacementRequested, Placement: load.Placement, Stages: load.Stages,
+            Decode: recompute ? "recompute" : "cached", ForcedFrom: input.ForcedFrom, Knobs: Environment.GetEnvironmentVariable("HARTSY_GPU_TEST_KNOBS"),
+            GpusBeforeLoad: load.GpusBeforeLoad, GpusAfterLoad: load.GpusAfterLoad, LoadMs: load.LoadMs,
+            PromptTokens: input.Prompt.Length, NewTokens: steps, PrefillMs: prefillMs, MsPerToken: msPerToken,
+            TokensPerSecond: msPerToken is double m ? 1000.0 / m : null,
+            Note: recompute
+                ? "each step recomputes the whole context from a fresh state; ms_per_token is not a decode cost"
+                : "the first step is the prefill; ms_per_token is the mean of the cached single-token steps after it",
+            Vocab: vocab, LogitsFile: logitsPath is null ? null : Path.GetFileName(logitsPath),
+            PromptIds: input.Prompt, DecodedIds: [.. decoded], FedIds: [.. fed], Steps: records,
+            StagePeakUsedMib: [.. peakUsed.Select(static b => b / (double)(1 << 20))], Offload: OffloadReports(slot),
+            TimestampUtc: DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        string json = JsonSerializer.Serialize(record, JsonOptions);
+        if (outPath is not null) File.WriteAllText(outPath, json);
+        output.WriteLine($"Qwen4 probe on {load.Device} ({record.Decode}): load {load.LoadMs / 1000:F1} s, prefill {prefillMs:F0} ms, "
+            + $"{(msPerToken is double t ? $"{t:F1} ms/token" : "one step")}; decoded {string.Join(',', decoded)}");
+        foreach (OffloadReport offload in record.Offload) output.WriteLine($"offload: {offload.Description}");
+
+        Assert.Equal(steps, records.Count);
+    }
+
+    [Qwen4RealWeightsFact(needsProbePrompt: false)]
+    public async Task Chat_ThroughTextService_AnswersStreamedAndOneShot()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        int maxTokens = ReadPositive("QWEN4_CHAT_TOKENS", DefaultChatTokens);
+        string? outPath = ResolveOutput("QWEN4_CHAT_OUT");
+        StringBuilder report = new();
+        report.AppendLine($"Qwen4 chat through TextService on {load.Device} (placement requested: {load.PlacementRequested ?? "default"}; "
+            + $"planned: {load.Placement?.Mode.ToString() ?? "none"}); load {load.LoadMs / 1000:F1} s");
+
+        // Every reply is recorded before any check fails the fact, so a failing run still leaves its report.
+        List<string> failures = [];
+
+        // A factual answer with thinking off: the one content check, which a broken trunk or tokenizer fails.
+        TextResult capital = await Ask(load, maxTokens, report, failures, "thinking off",
+            [User("What is the capital city of Australia? Answer in one short sentence.")], thinking: false);
+        if (!capital.Text.Contains("Canberra", StringComparison.OrdinalIgnoreCase)) failures.Add("thinking off: the reply does not name Canberra");
+
+        await Ask(load, maxTokens, report, failures, "thinking on",
+            [User("A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?")], thinking: true);
+        await Ask(load, maxTokens, report, failures, "multi-turn with a system prompt",
+            [User("Name one primary colour."), new TextMessage { Role = TextRole.Assistant, Content = "Red." }, User("Name a different one.")],
+            thinking: false, system: "You are terse. Answer in at most five words.");
+
+        // The streamed route the CLI and the API take: the pieces must add up to the reply.
+        TextRequest streamed = Request(load, maxTokens, [User("Count from one to five in words, separated by commas.")], thinking: false, null);
+        StringBuilder pieces = new();
+        string? final = null;
+        int chunks = 0;
+        Stopwatch clock = Stopwatch.StartNew();
+        await foreach (TextChunk chunk in loaded.Engine.Text.StreamAsync(load.Spec, streamed))
+        {
+            if (chunk.Kind == TextChunkKind.Chunk && chunk.Text is { Length: > 0 } piece)
+            {
+                pieces.Append(piece);
+                chunks++;
+            }
+            else if (chunk.Kind == TextChunkKind.Result)
+            {
+                final = chunk.Text;
+            }
+        }
+        clock.Stop();
+        // StreamAsync always ends with a Result chunk holding the reply, so a missing one is a failure, like a mismatch.
+        bool same = final is not null && string.Equals(final.Trim(), pieces.ToString().Trim(), StringComparison.Ordinal);
+        report.AppendLine($"--- streamed: {chunks} pieces in {clock.Elapsed.TotalSeconds:F1} s; "
+            + (final is null ? "no final result chunk" : same ? "the pieces equal the final text" : "the final text differs from the pieces"));
+        report.AppendLine(pieces.ToString());
+        if (final is not null && !same) report.AppendLine($"[final] {final}");
+        report.AppendLine(GpuMemory.Query());
+        foreach (OffloadReport offload in OffloadReports(loaded.Slot())) report.AppendLine($"offload: {offload.Description}");
+        if (chunks == 0) failures.Add("the stream produced no text pieces");
+        if (final is null) failures.Add("the stream ended without a result chunk");
+        else if (!same) failures.Add("the stream's result text differs from its pieces");
+        report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
+        output.WriteLine(report.ToString());
+        if (outPath is not null) File.WriteAllText(outPath, report.ToString());
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>The loaded model's tokenizer against reference ids for the same texts: llama.cpp's <c>/tokenize</c> on the same GGUF, written by
+    /// <c>llamacpp_reference.py --tokenize tokenizer_cases.json</c>. Every case must give the same ids, with control-token literals parsed or
+    /// not as the case says; a case with <c>parse_special</c> false must also decode back to its text.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_TOKENIZE_REF")]
+    public async Task Tokenizer_MatchesReferenceIds()
+    {
+        await loaded.EnsureLoadedAsync();
+        string refPath = Environment.GetEnvironmentVariable("QWEN4_TOKENIZE_REF") is { Length: > 0 } r ? r
+            : throw new InvalidOperationException("QWEN4_TOKENIZE_REF is unset.");
+        string? outPath = ResolveOutput("QWEN4_TOKENIZE_OUT");
+        JsonArray cases = JsonNode.Parse(File.ReadAllText(refPath))!["cases"]?.AsArray()
+            ?? throw new InvalidOperationException($"{refPath} has no 'cases' array.");
+        ILlmTokenizer tokenizer = loaded.Slot().SsmModel!.Tokenizer;
+        List<string> differences = [];
+        JsonArray results = [];
+        int agreeing = 0;
+        foreach (JsonNode? node in cases)
+        {
+            string text = node!["text"]!.GetValue<string>();
+            bool special = node["parse_special"]?.GetValue<bool>() ?? true;
+            int[] expected = [.. node["ids"]!.AsArray().Select(static n => n!.GetValue<int>())];
+            int[] actual = tokenizer.Encode(text, addSpecial: special);
+            string label = $"{JsonSerializer.Serialize(text.Length > 48 ? text[..48] + "…" : text)} (special {special.ToString().ToLowerInvariant()})";
+            bool same = expected.AsSpan().SequenceEqual(actual);
+            if (!same)
+            {
+                int at = 0;
+                while (at < Math.Min(expected.Length, actual.Length) && expected[at] == actual[at]) at++;
+                differences.Add($"{label}: first difference at {at} of {expected.Length}; reference [{Window(expected, at)}], engine [{Window(actual, at)}]");
+            }
+            // A case with parse_special true need not round-trip: Decode skips the control tokens its literals parse to.
+            bool roundTrips = special || tokenizer.Decode(actual) == text;
+            if (!roundTrips) differences.Add($"{label}: the engine's ids do not decode back to the text");
+            if (same && roundTrips) agreeing++;
+            results.Add(new JsonObject
+            {
+                ["text"] = text, ["parse_special"] = special, ["match"] = same, ["round_trip"] = roundTrips,
+                ["reference_ids"] = new JsonArray([.. expected.Select(static i => (JsonNode?)i)]),
+                ["engine_ids"] = new JsonArray([.. actual.Select(static i => (JsonNode?)i)]),
+            });
+        }
+        string summary = $"Qwen4 tokenizer: {agreeing} of {cases.Count} cases agree with {Path.GetFileName(refPath)}";
+        output.WriteLine(summary);
+        foreach (string difference in differences) output.WriteLine("  " + difference);
+        if (outPath is not null)
+        {
+            JsonObject report = new() { ["reference"] = refPath, ["summary"] = summary, ["cases"] = results };
+            File.WriteAllText(outPath, report.ToJsonString(JsonOptions));
+        }
+
+        Assert.True(cases.Count > 0, $"{refPath} holds no cases");
+        Assert.True(differences.Count == 0, $"{differences.Count} tokenizer difference(s):\n" + string.Join("\n", differences));
+    }
+
+    private static string Window(int[] ids, int at) => string.Join(", ", ids.Skip(Math.Max(0, at - 2)).Take(6));
+
+    private async Task<TextResult> Ask(LoadInfo load, int maxTokens, StringBuilder report, List<string> failures, string label,
+        IReadOnlyList<TextMessage> messages, bool thinking, string? system = null)
+    {
+        TextResult result = await loaded.Engine.Text.GenerateAsync(load.Spec, Request(load, maxTokens, messages, thinking, system));
+        double decodeRate = result.CompletionTokens > 1 && result.DecodeMilliseconds > 0
+            ? (result.CompletionTokens - 1) / (result.DecodeMilliseconds / 1000) : 0;
+        report.AppendLine($"--- {label}: prompt {result.PromptTokens} tokens, prefill {result.PrefillMilliseconds:F0} ms; "
+            + $"{result.CompletionTokens} tokens (stop {result.Stop}), {decodeRate:F2} tok/s after the first");
+        if (result.Reasoning.Length > 0) report.AppendLine($"[reasoning] {result.Reasoning}");
+        report.AppendLine(result.Text);
+        if (result.CompletionTokens < 1 || result.CompletionTokens > maxTokens)
+            failures.Add($"{label}: {result.CompletionTokens} completion tokens, outside 1..{maxTokens}");
+        if (string.IsNullOrWhiteSpace(result.Text + result.Reasoning)) failures.Add($"{label}: the reply is empty");
+        return result;
+    }
+
+    private static TextRequest Request(LoadInfo load, int maxTokens, IReadOnlyList<TextMessage> messages, bool thinking, string? system) => new()
+    {
+        Messages = messages,
+        SystemPrompt = system,
+        Device = load.Device,
+        Placement = load.PlacementRequested,
+        Temperature = 0,
+        Greedy = true,
+        MaxTokens = maxTokens,
+        EnableThinking = thinking,
+    };
+
+    private static TextMessage User(string content) => new() { Role = TextRole.User, Content = content };
+
+    /// <summary>The top <see cref="TopCount"/> ids by logit, with their logits and log-probabilities over the whole vocabulary.</summary>
+    private static ProbeStep TopOf(int step, int seqLen, double ms, float[] logits)
+    {
+        double max = double.NegativeInfinity;
+        foreach (float v in logits) max = Math.Max(max, v);
+        double sum = 0;
+        foreach (float v in logits) sum += Math.Exp(v - max);
+        double logZ = max + Math.Log(sum);
+        int[] ids = new int[TopCount];
+        float[] top = new float[TopCount];
+        Array.Fill(ids, -1);
+        Array.Fill(top, float.NegativeInfinity);
+        for (int i = 0; i < logits.Length; i++)
+        {
+            float v = logits[i];
+            if (v <= top[TopCount - 1]) continue;
+            int at = TopCount - 1;
+            while (at > 0 && v > top[at - 1])
+            {
+                top[at] = top[at - 1];
+                ids[at] = ids[at - 1];
+                at--;
+            }
+            top[at] = v;
+            ids[at] = i;
+        }
+        double[] logprobs = [.. top.Select(v => v - logZ)];
+        return new ProbeStep(step, seqLen, ms, ids[0], ids, top, logprobs);
+    }
+
+    private static IBackend[] StageBackends(TextDeviceSlot slot) =>
+        slot.Placement is { } placement ? [.. placement.Stages.Select(static s => s.Backend)] : [slot.Backend!];
+
+    private static void SampleUsed(IBackend[] backends, long[] peak)
+    {
+        for (int i = 0; i < backends.Length; i++)
+        {
+            DeviceMemoryUsage usage = backends[i].GetDeviceMemoryUsage();
+            if (usage.TotalBytes > 0) peak[i] = Math.Max(peak[i], usage.TotalBytes - usage.FreeBytes);
+        }
+    }
+
+    private static IReadOnlyList<OffloadReport> OffloadReports(TextDeviceSlot slot) =>
+        [.. slot.ExpertOffloads.Select(static o =>
+        {
+            MoeOffloadStats s = o.Stats;
+            return new OffloadReport(TextService.DescribeOffload(o), s.ResidentRows, s.StreamedRows, s.HostRows, s.Admitted, o.CacheBase.Stats.BudgetBytes);
+        })];
+
+    private static bool ReadDecodeMode()
+    {
+        string? raw = Environment.GetEnvironmentVariable("QWEN4_DECODE");
+        if (string.IsNullOrWhiteSpace(raw) || raw.Equals("cached", StringComparison.OrdinalIgnoreCase)) return false;
+        if (raw.Equals("recompute", StringComparison.OrdinalIgnoreCase)) return true;
+        throw new InvalidOperationException($"QWEN4_DECODE must be cached or recompute, got '{raw}'.");
+    }
+
+    private static int ReadPositive(string variable, int fallback)
+    {
+        string? raw = Environment.GetEnvironmentVariable(variable);
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) || n < 1)
+            throw new InvalidOperationException($"{variable} must be a positive integer, got '{raw}'.");
+        return n;
+    }
+
+    /// <summary>An output path from <paramref name="variable"/>: absolute as given, relative under the repository root; null when unset.
+    /// Its folder is created.</summary>
+    private static string? ResolveOutput(string variable)
+    {
+        string? raw = Environment.GetEnvironmentVariable(variable);
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string path = Path.IsPathRooted(raw) ? raw : Path.GetFullPath(Path.Combine(RepositoryRoot(), raw));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return path;
+    }
+
+    private static string RepositoryRoot()
+    {
+        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, RepoMarker))) return dir.FullName;
+        }
+        throw new DirectoryNotFoundException($"No {RepoMarker} above the test assembly; give the output as an absolute path.");
+    }
+
+    /// <summary>The engine and the model it loaded, shared by the facts of the class. The load happens on the first fact that asks, so a run
+    /// where every fact is skipped loads nothing.</summary>
+    public sealed class LoadedModel : IDisposable
+    {
+        private readonly Lazy<Task<LoadInfo>> _load;
+        private InferenceEngine? _engine;
+        private string? _device;
+
+        public LoadedModel() => _load = new Lazy<Task<LoadInfo>>(LoadAsync);
+
+        /// <summary>The engine the model is loaded in; valid after <see cref="EnsureLoadedAsync"/>.</summary>
+        public InferenceEngine Engine => _engine ?? throw new InvalidOperationException("The model is not loaded yet.");
+
+        /// <summary>Loads the model once; later calls return the first load's record.</summary>
+        public Task<LoadInfo> EnsureLoadedAsync() => _load.Value;
+
+        /// <summary>The device slot holding the loaded model.</summary>
+        internal TextDeviceSlot Slot() =>
+            ((TextService)Engine.Text).SlotFor(_device) ?? throw new InvalidOperationException($"No slot holds a model on '{_device}'.");
+
+        private async Task<LoadInfo> LoadAsync()
+        {
+            string path = Environment.GetEnvironmentVariable("QWEN4_GGUF_PATH")
+                ?? throw new InvalidOperationException("QWEN4_GGUF_PATH is unset.");
+            if (!File.Exists(path)) throw new FileNotFoundException("QWEN4_GGUF_PATH does not name an existing file.", path);
+            string device = Environment.GetEnvironmentVariable("QWEN4_DEVICE") is { Length: > 0 } d ? d.Trim().ToLowerInvariant() : "cuda:0";
+            string? placement = Environment.GetEnvironmentVariable("QWEN4_PLACEMENT") is { Length: > 0 } p ? p.Trim().ToLowerInvariant() : null;
+            _device = device;
+            IReadOnlyList<string> before = GpuMemory.Rows();
+            _engine = new InferenceEngine(device);
+            ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+            Stopwatch clock = Stopwatch.StartNew();
+            // A one-token request loads the model the way a user's first request does, planner and offload included.
+            await _engine.Text.GenerateAsync(spec, new TextRequest
+            {
+                Messages = [new TextMessage { Role = TextRole.User, Content = "Hi" }],
+                Device = device,
+                Placement = placement,
+                Temperature = 0,
+                Greedy = true,
+                MaxTokens = 1,
+                EnableThinking = false,
+            });
+            clock.Stop();
+            TextDeviceSlot slot = Slot();
+            if (slot.SsmModel?.Model is not Qwen4SsmModel)
+                throw new InvalidOperationException($"'{Path.GetFileName(path)}' did not load as a qwen4exp trunk on {device}.");
+            TextPlacement? planned = slot.PlannedPlacement;
+            PlacementReport? placementReport = planned is null ? null
+                : new PlacementReport(planned.Mode, planned.Devices, planned.ExpertBudgetBytes, planned.RequiredBytes, planned.AvailableBytes, planned.Reason);
+            IReadOnlyList<StageReport> stages = slot.Placement is { } split
+                ? [.. split.Stages.Select(static s => new StageReport(s.Backend.Capabilities.Name, s.StartLayer, s.EndLayer))]
+                : [new StageReport(slot.Backend!.Capabilities.Name, 0, -1)];
+            return new LoadInfo(path, device, placement, spec, clock.Elapsed.TotalMilliseconds, placementReport, stages, before, GpuMemory.Rows());
+        }
+
+        public void Dispose()
+        {
+            _engine?.Dispose();
+            _engine = null;
+        }
+    }
+
+    /// <summary>What the class load recorded. <c>LoadMs</c> includes the one-token request that triggered it. <c>Placement</c> is null when
+    /// the load did not go through the planner: a composite device key, or a CPU device.</summary>
+    public sealed record LoadInfo(string Path, string Device, string? PlacementRequested, ModelSpec Spec, double LoadMs, PlacementReport? Placement,
+        IReadOnlyList<StageReport> Stages, IReadOnlyList<string> GpusBeforeLoad, IReadOnlyList<string> GpusAfterLoad);
+
+    /// <summary>The planner's decision.</summary>
+    public sealed record PlacementReport(TextPlacementMode Mode, IReadOnlyList<string> Devices, long ExpertBudgetBytes, long RequiredBytes,
+        long AvailableBytes, string Reason);
+
+    /// <summary>One stage of the loaded trunk. A single-device load has one stage with <c>EndLayer</c> -1 (every layer).</summary>
+    public sealed record StageReport(string Backend, int StartLayer, int EndLayer);
+
+    /// <summary>One expert offload's counters, cumulative from the load (the one-token load request included).</summary>
+    public sealed record OffloadReport(string Description, long ResidentRows, long StreamedRows, long HostRows, long Admitted, long BudgetBytes);
+
+    /// <summary>One step: the context length it saw, its time, its argmax, and the top-20 ids, logits and log-probabilities.</summary>
+    public sealed record ProbeStep(int Step, int SeqLen, double Ms, int Token, int[] TopIds, float[] TopLogits, double[] TopLogprobs);
+
+    /// <summary>The JSON record of one probe run. <c>DecodedIds</c> are the run's own argmaxes; <c>FedIds</c> what was appended (the same unless
+    /// forced). Nothing in it is an absolute path.</summary>
+    public sealed record ProbeRecord(string Checkpoint, string Architecture, string Device, string? PlacementRequested, PlacementReport? Placement,
+        IReadOnlyList<StageReport> Stages, string Decode, string? ForcedFrom, string? Knobs, IReadOnlyList<string> GpusBeforeLoad,
+        IReadOnlyList<string> GpusAfterLoad, double LoadMs, int PromptTokens, int NewTokens, double PrefillMs, double? MsPerToken,
+        double? TokensPerSecond, string Note, int Vocab, string? LogitsFile, int[] PromptIds, int[] DecodedIds, int[] FedIds,
+        IReadOnlyList<ProbeStep> Steps, double[] StagePeakUsedMib, IReadOnlyList<OffloadReport> Offload, string TimestampUtc);
+
+    /// <summary>The probe's prompt, steps and optional teacher-forced continuation, read from the environment.</summary>
+    private sealed record ProbeInput(int[] Prompt, IReadOnlyList<int>? Forced, string? ForcedFrom, int Tokens)
+    {
+        public static ProbeInput Read()
+        {
+            int tokens = ReadPositive("QWEN4_TOKENS", DefaultProbeTokens);
+            string? forceFrom = Environment.GetEnvironmentVariable("QWEN4_FORCE_FROM");
+            if (!string.IsNullOrWhiteSpace(forceFrom))
+            {
+                JsonNode root = JsonNode.Parse(File.ReadAllText(forceFrom)) ?? throw new InvalidDataException($"{forceFrom} is empty.");
+                int[] prompt = IdsOf(root, "prompt_ids") ?? throw new InvalidDataException($"{forceFrom} has no prompt_ids.");
+                int[] forced = IdsOf(root, "fed_ids") ?? IdsOf(root, "decoded_ids") ?? throw new InvalidDataException($"{forceFrom} has no fed_ids or decoded_ids.");
+                if (RawIds() is { } own && !ParseIds(own).SequenceEqual(prompt))
+                    throw new InvalidOperationException($"QWEN4_IDS differs from the prompt_ids of {forceFrom}; unset it to take the forced run's prompt.");
+                if (forced.Length == 0) throw new InvalidDataException($"{forceFrom} forces no ids.");
+                return new ProbeInput(prompt, forced, Path.GetFileName(forceFrom), tokens);
+            }
+            string raw = RawIds() ?? throw new InvalidOperationException("Set QWEN4_IDS, QWEN4_IDS_FILE or QWEN4_FORCE_FROM.");
+            return new ProbeInput(ParseIds(raw), null, null, tokens);
+        }
+
+        public static string? RawIds()
+        {
+            string? inline = Environment.GetEnvironmentVariable("QWEN4_IDS");
+            if (!string.IsNullOrWhiteSpace(inline)) return inline;
+            string? file = Environment.GetEnvironmentVariable("QWEN4_IDS_FILE");
+            return !string.IsNullOrWhiteSpace(file) ? File.ReadAllText(file) : null;
+        }
+
+        private static int[] ParseIds(string raw)
+        {
+            int[] ids = [.. raw.Split([',', ' ', '\t', '\r', '\n', '[', ']'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(static s => int.Parse(s, NumberStyles.Integer, CultureInfo.InvariantCulture))];
+            if (ids.Length == 0) throw new InvalidOperationException("The prompt holds no token ids.");
+            return ids;
+        }
+
+        private static int[]? IdsOf(JsonNode root, string key) =>
+            root[key] is JsonArray array ? [.. array.Select(static n => n!.GetValue<int>())] : null;
+    }
+
+    /// <summary>Per-GPU used and total memory as nvidia-smi reports them, or the reason it could not be read.</summary>
+    private static class GpuMemory
+    {
+        public static IReadOnlyList<string> Rows()
+        {
+            try
+            {
+                using Process smi = Process.Start(new ProcessStartInfo("nvidia-smi",
+                    "--query-gpu=index,name,memory.used,memory.total --format=csv,noheader")
+                {
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                })!;
+                List<string> rows = [];
+                while (smi.StandardOutput.ReadLine() is { } line)
+                {
+                    if (line.Length > 0) rows.Add(line.Trim());
+                }
+                smi.WaitForExit();
+                return rows;
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                return [$"nvidia-smi not read ({ex.Message})"];
+            }
+        }
+
+        public static string Query() => "nvidia-smi: " + string.Join(" | ", Rows());
+    }
+}
+
+/// <summary>Skipped (never passed) unless QWEN4_GGUF_PATH names an existing file and, for the probe, a prompt is set, and for a fact that names
+/// one, its input variable. With <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> a missing input fails the fact instead. It does not check for a CUDA
+/// device: on the default device, <c>cuda:0</c>, the load fails without one.</summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+internal sealed class Qwen4RealWeightsFactAttribute : FactAttribute
+{
+    public Qwen4RealWeightsFactAttribute(bool needsProbePrompt, string? requiredVariable = null)
+    {
+        if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1") return;
+        string? path = Environment.GetEnvironmentVariable("QWEN4_GGUF_PATH");
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            Skip = "SKIPPED: QWEN4_GGUF_PATH is unset or not an existing file; the real-weight run did not run.";
+        else if (needsProbePrompt && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_FORCE_FROM"))
+            && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_IDS")) && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_IDS_FILE")))
+            Skip = "SKIPPED: set QWEN4_IDS, QWEN4_IDS_FILE or QWEN4_FORCE_FROM to run the probe; the real-weight probe did not run.";
+        else if (requiredVariable is not null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(requiredVariable)))
+            Skip = $"SKIPPED: set {requiredVariable} to run this fact; it did not run.";
+    }
+}

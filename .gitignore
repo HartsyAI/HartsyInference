@@ -168,6 +168,8 @@ appsettings.*.json
 /scripts/*
 !/scripts/ernie55_pod_run.sh
 !/scripts/ernie55-flash-base-028544b2.manifest
+!/scripts/qwen4_pod_run.sh
+!/scripts/qwen4_api_check.py
 
 # CUDA kernel build intermediates — source is *.cu here; the shipped artifacts live in ../Ptx/
 src/HartsyInference.Cuda/Kernels/**/*.ptx
