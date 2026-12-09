@@ -1,3 +1,4 @@
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
@@ -17,7 +18,7 @@ internal static class Qwen4GgufWeights
     private const string Prefix = "model.language_model.";
 
     /// <exception cref="InvalidDataException">A tensor is missing, or the layout does not match <paramref name="cfg"/>.</exception>
-    internal static Qwen4Weights Load(string ggufPath, Qwen4Config cfg)
+    internal static unsafe Qwen4Weights Load(string ggufPath, Qwen4Config cfg)
     {
         ArgumentException.ThrowIfNullOrEmpty(ggufPath);
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(ggufPath);
@@ -29,7 +30,10 @@ internal static class Qwen4GgufWeights
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             Dictionary<string, Tensor> m = new(StringComparer.Ordinal);
             Convert(t, cfg, w, m, owned);
-            Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight"), cfg);
+            Tensor? pleTable = cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight");
+            Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, pleTable, cfg);
+            // After the mapping in the list, so the LIFO release stops the warm-up thread before it unmaps.
+            if (pleTable is not null) owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount)));
             return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned);
         }
         catch
@@ -193,6 +197,8 @@ internal static class Qwen4GgufWeights
     /// <summary>One GGUF table seen through the PLE layer's reads: rows decoded on demand from the mapped tensor, and the integer buffers from the metadata.</summary>
     private sealed unsafe class GgufRowTable : IRowTable
     {
+        private const int PrefetchBatch = 64;
+
         private readonly Tensor _table;
         private readonly int _rowCount, _rowWidth;
         private readonly Dictionary<string, long[]> _i64;
@@ -213,6 +219,8 @@ internal static class Qwen4GgufWeights
 
         public long[] ReadI64(string key) => _i64[key];
 
+        public bool ConcurrentReads => true;
+
         public float[] ReadRowsF32(string key, long firstRow, int count, out int width)
         {
             width = _rowWidth;
@@ -224,11 +232,49 @@ internal static class Qwen4GgufWeights
                 return data;
             }
             // Rows are whole blocks, so a row range is a contiguous byte range of the mapping.
-            long rowBytes = (long)_rowWidth / _table.DType.BlockElementCount * _table.DType.BlockByteSize;
-            byte* src = (byte*)_table.DataPointer + firstRow * rowBytes;
-            fixed (float* dst = data) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(src, dst, (long)count * _rowWidth);
+            fixed (float* dst = data) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(RowPointer(firstRow), dst, (long)count * _rowWidth);
             return data;
         }
+
+        public void ReadRowF32(string key, long row, Span<float> destination)
+        {
+            if ((ulong)row >= (ulong)_rowCount) throw new ArgumentOutOfRangeException(nameof(row), "n-gram row past the table.");
+            if (destination.Length != _rowWidth) throw new ArgumentException($"The destination holds {destination.Length} values, not the row width {_rowWidth}.", nameof(destination));
+            if (_table.DType == DType.F32)
+            {
+                _table.AsReadOnlySpan<float>().Slice((int)(row * _rowWidth), _rowWidth).CopyTo(destination);
+                return;
+            }
+            fixed (float* dst = destination) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(RowPointer(row), dst, _rowWidth);
+        }
+
+        public bool PrefetchRows(string key, ReadOnlySpan<long> rows)
+        {
+            long rowBytes = RowBytes;
+            bool taken = true, any = false;
+            Span<(nint Start, long Length)> batch = stackalloc (nint, long)[PrefetchBatch];
+            int filled = 0;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                // A negative or out-of-table index is a slot the layer leaves empty or refuses when it reads it; there is nothing to hint.
+                if ((ulong)rows[i] >= (ulong)_rowCount) continue;
+                batch[filled++] = ((nint)RowPointer(rows[i]), rowBytes);
+                if (filled < PrefetchBatch && i + 1 < rows.Length) continue;
+                taken &= HostMemoryPrefetch.Prefetch(batch[..filled]);
+                any = true;
+                filled = 0;
+            }
+            if (filled > 0)
+            {
+                taken &= HostMemoryPrefetch.Prefetch(batch[..filled]);
+                any = true;
+            }
+            return any && taken;
+        }
+
+        private long RowBytes => _table.DType == DType.F32 ? (long)_rowWidth * 4 : (long)_rowWidth / _table.DType.BlockElementCount * _table.DType.BlockByteSize;
+
+        private byte* RowPointer(long row) => (byte*)_table.DataPointer + row * RowBytes;
     }
 
     private static Tensor Raw(Dictionary<string, Tensor> t, string key) =>

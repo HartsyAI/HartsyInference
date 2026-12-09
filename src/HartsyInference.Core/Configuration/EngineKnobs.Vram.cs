@@ -167,6 +167,13 @@ public static partial class EngineKnobs
             "Fixes a single-device qwen4exp load's expert device cache in MiB (0 = every routed expert on the host); -1 sizes it from free VRAM.",
             v => Math.Max(-1, v));
 
+    /// <summary>Whether a qwen4exp load brings its n-gram table (<c>per_layer_token_embd</c>, 11 to 14 GB) into host memory in the background: <c>auto</c> (the default: when free host RAM is at least 1.25 times the table), <c>on</c> or <c>off</c>.</summary>
+    /// <remarks>The table stays a view of the mapped file either way; the warm-up only asks the OS to read it ahead, on a low-priority thread, so the first token never waits for it.</remarks>
+    public static readonly Knob<string?> Qwen4PleWarmup =
+        Choice("vram.qwen4PleWarmup", KnobScope.Construction, KnobDomain.Vram,
+            "Reads a qwen4exp load's n-gram table into host memory in the background: auto (the default: when free host RAM is at least 1.25 times the table), on, or off (rows are read from the file on demand).",
+            "auto", "on", "off");
+
     /// <summary>Forces the query-tiled F32 SDPA path on CUDA and Vulkan (CUDA BF16 calls run it on their F32 casts)
     /// instead of materializing the full score matrix.</summary>
     public static readonly Knob<bool> SdpaForceTiled =
