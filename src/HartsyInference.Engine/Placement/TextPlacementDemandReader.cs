@@ -68,6 +68,8 @@ public static class TextPlacementDemandReader
         foreach (TextTensorInfo t in tensors)
         {
             if (draft > 0 && Qwen4MtpLayout.IsDraftTensor(t.Name, trunkLayers)) continue;
+            // A separate head leaves the token embedding on the host. qwen4exp moves it to the first stage only from what that stage has
+            // left after its planned weights (Qwen4Model.PlaceResidentStages), so it is not charged here: charging it shrank the expert cache.
             if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")) continue;
             long bytes = DeviceBytes(t);
             if (t.Name.Contains("_exps.", StringComparison.Ordinal))

@@ -8568,9 +8568,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     public unsafe void EmbedGatherDecodeStep(Tensor output, Tensor embedTable, ulong tokenId)
     {
         bool narrow = embedTable.DType == DType.F16 || embedTable.DType == DType.BF16;
-        if (tokenId == 0 || output.DType != DType.F32 || (embedTable.DType != DType.F32 && !narrow))
+        bool q8 = embedTable.DType == DType.Q8_0;
+        if (tokenId == 0 || output.DType != DType.F32 || (embedTable.DType != DType.F32 && !narrow && !q8)
+            || q8 && (output.ElementCount % 32 != 0 || _kernels is { HasEmbedGatherQ8_0: false }))
         {
-            throw new NotSupportedException("EmbedGatherDecodeStep requires an F32, F16 or BF16 embed table and a valid device token-id buffer.");
+            throw new NotSupportedException("EmbedGatherDecodeStep requires an F32, F16, BF16 or Q8_0 embed table and a valid device token-id buffer.");
         }
         using OpScope _op = EnterOp();
         EnsureKernels();
@@ -8578,7 +8580,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         ulong pEmb = GpuTransferHelper.CopyToDevice(embedTable);
         nuint outBytes = GpuTransferHelper.ByteSize(output);
         ulong pOut = GpuTransferHelper.AllocateDevice(outBytes);
-        if (narrow) _kernels!.LaunchEmbedGatherDecodeTable(pOut, pEmb, tokenId, hidden, embedTable.DType == DType.BF16, _stream.Handle);
+        if (q8) _kernels!.LaunchEmbedGatherDecodeQ8_0(pOut, pEmb, tokenId, hidden, _stream.Handle);
+        else if (narrow) _kernels!.LaunchEmbedGatherDecodeTable(pOut, pEmb, tokenId, hidden, embedTable.DType == DType.BF16, _stream.Handle);
         else _kernels!.LaunchEmbedGatherDecode(pOut, pEmb, tokenId, hidden, _stream.Handle);
         GpuTransferHelper.CacheActivation(output, pOut, outBytes);
     }
@@ -8654,6 +8657,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         _kernels!.LaunchRepetitionPenalty(pLogits, history, historyCount, penalty, vocabSize, _stream.Handle);
         GpuTransferHelper.CacheActivation(logits, pLogits, GpuTransferHelper.ByteSize(logits));
     }
+
+    /// <inheritdoc />
+    public long KernelLaunches => DriverCounters.Launches;
 
     /// <summary>Backend-agnostic graph capture (see IBackend); auto-free-on-relaunch since replays require repeated launches.</summary>
     /// <remarks>Validated on hardware (docs/Research/CUDA_GRAPH_FINDINGS.md): per-op stream-ordered activation

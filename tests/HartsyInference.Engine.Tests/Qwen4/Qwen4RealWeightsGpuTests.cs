@@ -150,6 +150,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         output.WriteLine($"Qwen4 probe on {load.Device} ({record.Decode}): load {load.LoadMs / 1000:F1} s, prefill {prefillMs:F0} ms, "
             + $"{(msPerToken is double t ? $"{t:F1} ms/token" : "one step")}; decoded {string.Join(',', decoded)}");
         foreach (OffloadReport offload in record.Offload) output.WriteLine($"offload: {offload.Description}");
+        output.WriteLine($"step graphs: {model.Trunk.StepGraphStats}");
         if (StageProfiler.Enabled && steps > profileFrom)
         {
             string stages = $"stage profile over the {steps - profileFrom} step(s) from step {profileFrom} (the scopes sync, so totals run slower than unprofiled):"

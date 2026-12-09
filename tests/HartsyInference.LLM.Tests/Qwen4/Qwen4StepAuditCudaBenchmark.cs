@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -16,7 +17,10 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
 {
-    private const int Context = 200, Warmup = 5, Steps = 20;
+    private const int Warmup = 5, Steps = 20, LongRun = 200;
+
+    // HARTSY_QWEN4_STEP_CONTEXT sets the prefill length (default 200); a short one makes the long run grow the caches and re-capture.
+    private static readonly int Context = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_STEP_CONTEXT"), out int c) ? c : 200;
 
     [Fact]
     public void DecodeStep_Audit()
@@ -25,8 +29,13 @@ public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
         int layerCount = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_STEP_LAYERS"), out int l) ? l : 8;
         bool[] layers = new bool[layerCount];
         for (int i = 0; i < layers.Length; i++) layers[i] = i % 4 != 3;
+        int stages = Environment.GetEnvironmentVariable("HARTSY_QWEN4_STEP_STAGES") == "2" ? 2 : 1;
+        int vocab = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_STEP_VOCAB"), out int v) ? v : 0;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        using CudaBackend second = new(0, CudaPtxDirectory.Resolve());
+        // Two stages are two backends on the one device: the stream crosses to the host between them, as at a real stage boundary.
+        using Qwen4Model model = Qwen4RealShapeModel.Build(n => stages == 1 ? LlmPlacement.Single(backend, n)
+            : new LlmPlacement([new LlmStage(backend, 0, n / 2), new LlmStage(second, n / 2, n)]), layers, fileTypes: true, vocab: vocab);
         model.UseStepGraph = false;
         int d = model.Config.HiddenSize;
         Random rng = new(3);
@@ -40,7 +49,8 @@ public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
             model.Project(hidden.AsSpan(hidden.Length - d, d).ToArray(), 1);
         }
         for (int i = 0; i < Warmup; i++) Step();
-        output.WriteLine($"{layerCount} layers ({layers.Count(x => x)} Gated DeltaNet, {layers.Count(x => !x)} attention), context {Context}");
+        output.WriteLine($"{layerCount} layers ({layers.Count(x => x)} Gated DeltaNet, {layers.Count(x => !x)} attention), {stages} stage(s), "
+            + $"vocabulary {model.Config.VocabSize}, context {Context}");
 
         StageProfiler.Counters = DriverCounters.Snapshot;
         KnobStore.Set(EngineKnobs.StageProfile, true);
@@ -80,6 +90,26 @@ public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
         Step();   // the segments' eager warm-up
         Step();   // the capture
         TimeSteps("from captured graphs");
+        model.UseStepGraph = false;
+
+        // A long run on a fresh state from the prefill, as a reply decodes: warm-up, capture and the re-captures as the caches grow.
+        foreach (bool graph in (bool[])[false, true])
+        {
+            model.UseStepGraph = graph;
+            using Qwen4DecodeState fresh = model.NewState();
+            model.Advance(fresh, prompt, null);
+            backend.Sync();
+            long recapturesBefore = model.StepGraphStats.Recaptures;
+            Stopwatch run = Stopwatch.StartNew();
+            for (int i = 0; i < LongRun; i++)
+            {
+                float[] hidden = model.Advance(fresh, [rng.Next(model.Config.VocabSize)], null);
+                model.Project(hidden.AsSpan(hidden.Length - d, d).ToArray(), 1);
+            }
+            backend.Sync();
+            output.WriteLine($"{LongRun}-step run from the prefill, {(graph ? "graphs" : "eager")}: {run.Elapsed.TotalMilliseconds * 1000 / LongRun,9:F1} us/step"
+                + (graph ? $"; re-captures {model.StepGraphStats.Recaptures - recapturesBefore}; {model.StepGraphStats}" : ""));
+        }
         model.UseStepGraph = false;
         foreach (bool syncEach in (bool[])[false, true])
         {
