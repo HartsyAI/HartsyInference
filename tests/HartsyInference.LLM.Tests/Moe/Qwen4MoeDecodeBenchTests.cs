@@ -17,10 +17,11 @@ namespace HartsyInference.LLM.Tests.Moe;
 /// whole block on each route it can take, and each backend op of the device-routed route on its own. A measurement, not a gate. Run under
 /// the GPU lock with nothing else on the card.</summary>
 [Trait("Category", "GpuBenchmark")]
+[Collection(MoeKnobCollection.Name)]
 public sealed class Qwen4MoeDecodeBenchTests(ITestOutputHelper output)
 {
     private const int Hidden = 2048, Experts = 256, TopK = 8, Inter = 512, SharedInter = 512;
-    private const int Warmup = 200, Calls = 3000;
+    private const int Warmup = 200, Calls = 3000, Inputs = 64;
 
     [Fact]
     public void SingleTokenMoe_MicrosecondsPerCall()
@@ -31,6 +32,8 @@ public sealed class Qwen4MoeDecodeBenchTests(ITestOutputHelper output)
         MoeFeedForward block = layer.Load(cuda);
         using Tensor x = Qwen4MoeLayerFixture.Input(1, Hidden, 11);
         Assert.True(block.CanRunIndexed(cuda), "The synthetic layer must take the device-routed path.");
+        // Distinct inputs route to different experts from call to call, so the timed weights do not all sit in L2.
+        Tensor[][] inputs = [.. new[] { 1, 8 }.Select(t => Enumerable.Range(0, Inputs).Select(i => Qwen4MoeLayerFixture.Input(t, Hidden, 100 + i)).ToArray())];
 
         try
         {
@@ -39,11 +42,16 @@ public sealed class Qwen4MoeDecodeBenchTests(ITestOutputHelper output)
                 KnobStore.Set(EngineKnobs.MoeIndexed, route != Route.HostRouted);
                 KnobStore.Set(EngineKnobs.MoeFused, route == Route.Fused);
                 if (route == Route.Fused) Assert.True(block.CanRunFused(cuda, 1), "The synthetic layer must take the fused path.");
-                Time($"block.Forward, {route}", cuda, () => block.Forward(cuda, x, 1).Dispose());
+                foreach (Tensor[] batch in inputs)
+                {
+                    int tokens = (int)batch[0].Shape[1], at = 0;
+                    Time($"block.Forward, {route}, T={tokens}", cuda, () => block.Forward(cuda, batch[at++ % Inputs], tokens).Dispose());
+                }
             }
         }
         finally
         {
+            foreach (Tensor t in inputs.SelectMany(static b => b)) t.Dispose();
             KnobStore.Clear(EngineKnobs.MoeIndexed);
             KnobStore.Clear(EngineKnobs.MoeFused);
         }

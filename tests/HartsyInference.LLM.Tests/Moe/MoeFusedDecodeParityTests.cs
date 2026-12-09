@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Routing;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -10,9 +11,11 @@ namespace HartsyInference.LLM.Tests.Moe;
 
 /// <summary>The fused MoE decode stage (<see cref="Core.Backends.IBackend.MoeExpertsFused"/>) against the separate expert-indexed ops on CUDA, at the
 /// Qwen4-35B-A3B layer widths (hidden 2048, top 8, expert and shared width 512) with 32 distinct experts: T = 1 and T = 8, Q4_K experts with a
-/// Q8_0 shared expert (the Qwen4 GGUF), Q4_K gate/up with Q6_K down, and Q8_0 throughout. Token 0's router logits carry exact ties across the
+/// Q8_0 shared expert (the Qwen4 GGUF), Q4_K gate/up with Q6_K down, Q8_0 and Q6_K throughout, a wider shared expert without its gate, and no
+/// shared expert. Token 0's router logits carry exact ties across the
 /// top-8 boundary, which both paths must break the same way (lowest index), and a repeated fused call must be bit-identical.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection(MoeKnobCollection.Name)]
 public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
 {
     private const int Hidden = 2048, Experts = 32, TopK = 8, Inter = 512, SharedInter = 512;
@@ -21,24 +24,27 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
     // ordered differently, so the outputs agree to F32 rounding.
     private const double Tolerance = 2e-5;
 
-    public static TheoryData<string, string, string, int> Cases => new()
+    // gate/up, down, shared expert type, tokens, shared width (0: no shared expert), shared sigmoid gate.
+    public static TheoryData<string, string, string, int, int, bool> Cases => new()
     {
-        { "Q4_K", "Q4_K", "Q8_0", 1 },
-        { "Q4_K", "Q4_K", "Q8_0", 8 },
-        { "Q4_K", "Q6_K", "Q8_0", 1 },
-        { "Q4_K", "Q6_K", "Q8_0", 8 },
-        { "Q8_0", "Q8_0", "Q8_0", 8 },
-        { "Q6_K", "Q6_K", "Q6_K", 3 },
+        { "Q4_K", "Q4_K", "Q8_0", 1, SharedInter, true },
+        { "Q4_K", "Q4_K", "Q8_0", 8, SharedInter, true },
+        { "Q4_K", "Q6_K", "Q8_0", 1, SharedInter, true },
+        { "Q4_K", "Q6_K", "Q8_0", 8, SharedInter, true },
+        { "Q8_0", "Q8_0", "Q8_0", 8, SharedInter, true },
+        { "Q6_K", "Q6_K", "Q6_K", 3, SharedInter, true },
+        { "Q4_K", "Q4_K", "Q8_0", 2, 1024, false },
+        { "Q4_K", "Q4_K", "Q8_0", 4, 0, false },
     };
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public void FusedStage_MatchesIndexedOps(string gateUp, string down, string shared, int tokens)
+    public void FusedStage_MatchesIndexedOps(string gateUp, string down, string shared, int tokens, int sharedInter, bool sharedGate)
     {
         if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, Type(gateUp), Type(down), Type(shared),
-            patterns: Experts, seed: 3);
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, sharedInter, Type(gateUp), Type(down), Type(shared),
+            patterns: Experts, seed: 3, sharedGateScore: sharedGate);
         using Tensor x = Qwen4MoeLayerFixture.Input(tokens, Hidden, 5);
         TieRouter(layer.Weights[Qwen4MoeLayerFixture.Prefix + ".mlp.gate.weight"], x);
         MoeFeedForward block = layer.Load(cuda);
@@ -62,10 +68,24 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
         double scale = 0, worst = 0;
         foreach (float v in indexed) scale = Math.Max(scale, Math.Abs(v));
         for (int i = 0; i < indexed.Length; i++) worst = Math.Max(worst, Math.Abs(indexed[i] - fused[i]));
-        output.WriteLine($"{gateUp}/{down}/{shared}, T={tokens}: max |fused - indexed| = {worst:E3}, max |indexed| = {scale:E3}, relative {worst / scale:E3}");
+        AssertTieBreak(cuda, layer, x, tokens);
+        output.WriteLine($"{gateUp}/{down}/{shared} (shared width {sharedInter}, gate {sharedGate}), T={tokens}: max |fused - indexed| = {worst:E3}, max |indexed| = {scale:E3}, relative {worst / scale:E3}");
         Assert.True(scale > 0, "The indexed output is all zeros.");
         Assert.True(worst <= Tolerance * scale, $"Fused differs from indexed by {worst / scale:E3} of the output scale (bound {Tolerance:E1}).");
         Assert.Equal(fused, again);
+    }
+
+    /// <summary>Token 0's route: the six experts tied at the top, then the lowest two of the four tied below them.</summary>
+    private static void AssertTieBreak(CudaBackend cuda, Qwen4MoeLayerFixture layer, Tensor x, int tokens)
+    {
+        using Tensor logits = new(new TensorShape(1, tokens, Experts), DType.F32);
+        using Tensor idx = new(new TensorShape(tokens, TopK), DType.I32);
+        using Tensor weights = new(new TensorShape(tokens, TopK), DType.F32);
+        GenericTransformer.Project(cuda, logits, x, layer.Weights[Qwen4MoeLayerFixture.Prefix + ".mlp.gate.weight"], null, lowVram: false);
+        cuda.MoeRoute(idx, weights, logits, new MoeRouteArgs(Experts, TopK, MoeRouteScoring.Softmax, Renormalize: true, RenormEpsilon: 0f, Scale: 1f));
+        int[] picked = [.. idx.AsReadOnlySpan<int>()[..TopK]];
+        Array.Sort(picked);
+        Assert.Equal([0, 1, 2, 3, 4, 5, 6, 7], picked);
     }
 
     private static DType Type(string name) => name switch

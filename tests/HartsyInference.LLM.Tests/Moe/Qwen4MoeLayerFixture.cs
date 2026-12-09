@@ -16,7 +16,7 @@ internal sealed unsafe class Qwen4MoeLayerFixture : IDisposable
     private readonly List<Tensor> _owned = [];
 
     public Qwen4MoeLayerFixture(int hidden, int experts, int topK, int inter, int sharedInter, DType expertType, DType downType,
-        DType sharedType, int patterns, int seed)
+        DType sharedType, int patterns, int seed, bool sharedGateScore = true)
     {
         Hidden = hidden;
         Config = new MoeConfig
@@ -43,7 +43,7 @@ internal sealed unsafe class Qwen4MoeLayerFixture : IDisposable
             Weights[block + ".shared_expert.gate_proj.weight"] = Own(Quantized(rng, sharedInter, hidden, sharedType));
             Weights[block + ".shared_expert.up_proj.weight"] = Own(Quantized(rng, sharedInter, hidden, sharedType));
             Weights[block + ".shared_expert.down_proj.weight"] = Own(Quantized(rng, hidden, sharedInter, sharedType));
-            Weights[block + ".shared_expert_gate.weight"] = Own(F32(rng, 1, hidden, 0.05f));
+            if (sharedGateScore) Weights[block + ".shared_expert_gate.weight"] = Own(F32(rng, 1, hidden, 0.05f));
         }
     }
 
