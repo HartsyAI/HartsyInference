@@ -1366,7 +1366,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 if (!device) _offHostPlan[hostExperts++] = i;
             }
             // A miss is uploaded for this call and runs with the cached experts: one expert's upload costs a fraction of computing it on the
-            // CPU. The cache and its admissions do not see it; the copy is freed after the stage, ordered on the stream.
+            // CPU. The cache and its admissions do not see it.
             _fusedStreamed.Clear();
             int streamedExperts = 0;
             if (hostExperts > 0 && HartsyInference.Core.Configuration.EngineKnobs.MoeFusedStreamMisses.Value)
@@ -1392,14 +1392,27 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
             using (StageProfiler.Begin(backend, "moe", "device_experts"))
             {
-                if (streamedExperts > 0) backend.PreloadWeights(_fusedStreamed);
+                // Every miss of the call goes up in one batch on the streaming cache's upload stream (from page-locked host copies where the
+                // offload keeps them), and only the kernels wait for it; the copies are freed after the stage, ordered on the compute stream.
+                IStreamingWeightCache? streaming = backend.StreamingCache;
+                if (streamedExperts > 0)
+                {
+                    using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
+                    if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
+                    else backend.PreloadWeights(_fusedStreamed);
+                }
                 try
                 {
+                    using StageProfiler.Scope fusedScope = StageProfiler.Begin(backend, "moe", "fused");
                     backend.MoeExpertsFusedRows(output, x, _fusedRun.AsSpan(0, rows), topkWeight, FusedExperts, k);
                 }
                 finally
                 {
-                    if (streamedExperts > 0) backend.FreeWeights(_fusedStreamed);
+                    if (streamedExperts > 0)
+                    {
+                        if (streaming is not null) streaming.EvictAsync(_fusedStreamed);
+                        else backend.FreeWeights(_fusedStreamed);
+                    }
                 }
             }
             for (int i = 0; i < distinct; i++)
