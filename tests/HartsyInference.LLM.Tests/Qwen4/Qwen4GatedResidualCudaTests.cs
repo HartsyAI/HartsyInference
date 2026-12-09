@@ -89,7 +89,9 @@ public sealed class Qwen4GatedResidualCudaTests
             Assert.Equal(fused, cuda.HcGatedReadIsFused(rows, N, dim, rank));
             float[][] results = new float[2][];
             using Tensor xT = HostMath.Tensor(x, rows, N, dim);
-            using Tensor normT = HostMath.Tensor(norm, width);
+            float[] folded = new float[width];
+            for (int c = 0; c < width; c++) folded[c] = 1f + norm[c];
+            using Tensor normT = HostMath.Tensor(folded, width);
             using Tensor downT = HostMath.Tensor(down, rank, width);
             using Tensor upT = HostMath.Tensor(up, width, rank);
             using Tensor? injectWT = withInject ? HostMath.Tensor(injectWeight, N, width) : null;

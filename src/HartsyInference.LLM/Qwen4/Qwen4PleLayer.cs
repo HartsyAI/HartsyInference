@@ -10,6 +10,8 @@ namespace HartsyInference.LLM.Qwen4;
 /// </summary>
 internal sealed class Qwen4PleLayer
 {
+    private static readonly ParallelOptions ReadOptions = new() { MaxDegreeOfParallelism = 16 };
+
     private readonly int _d, _n, _D, _E, _K, _dil, _ngram, _headsPerNgram, _eos, _heads, _width;
     private readonly float _eps;
     private readonly long[] _mult, _headSize, _headOffset;
@@ -18,6 +20,7 @@ internal sealed class Qwen4PleLayer
     private readonly string[] _shardKey;
     private readonly long[] _shardStart;
     private readonly int[] _shardRows;
+    private readonly bool _concurrentReads;
 
     private Qwen4PleLayer(Qwen4Config cfg, Dictionary<string, float[]> w, long[] mult, long[] headSize, long[] headOffset,
         IRowTable[] shardFile, string[] shardKey, long[] shardStart, int[] shardRows, int width, string prefix)
@@ -47,6 +50,7 @@ internal sealed class Qwen4PleLayer
         _shardKey = shardKey;
         _shardStart = shardStart;
         _shardRows = shardRows;
+        _concurrentReads = shardFile.All(static f => f.ConcurrentReads);
     }
 
     /// <summary>Reads one PLE block's buffers, norms, projections and table layout. The table rows stay in their shard files.</summary>
@@ -120,6 +124,8 @@ internal sealed class Qwen4PleLayer
         long[][] shifted = new long[_ngram][];
         for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
         using StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows");
+        long[] flat = new long[T * _heads];
+        Array.Fill(flat, -1L);
         for (int order = 2; order <= _ngram; order++)
         {
             int headStart = (order - 2) * _headsPerNgram;
@@ -132,11 +138,11 @@ internal sealed class Qwen4PleLayer
                 {
                     int j = headStart + h;
                     // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
-                    long flat = mixed % _headSize[j] + _headOffset[j];
-                    ReadRow(flat, emb.AsSpan(t * _E + j * _width, _width));
+                    flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
                 }
             }
         }
+        ReadRows(flat, emb);
 
         // Key and value from the embedding; query from the stream; gate per stream.
         float[] keyN = new float[T * _D], gv = new float[T * _D];
@@ -204,6 +210,24 @@ internal sealed class Qwen4PleLayer
         return result;
     }
 
+    /// <summary>Fills <paramref name="emb"/> slot <c>i</c> (<c>width</c> values) from table row <c>flat[i]</c>; a negative index leaves the slot zero.
+    /// Rows are independent, so the reads overlap when the table allows it and the result does not depend on their order.</summary>
+    private void ReadRows(long[] flat, float[] emb)
+    {
+        int count = flat.Length;
+        // A taken hint queues every page read at once, and the decode after it is a few microseconds; without a hint the decodes themselves overlap.
+        bool hinted = _shardKey.Length == 1 && _shardFile[0].PrefetchRows(_shardKey[0], flat);
+        if (!hinted && count > 1 && _concurrentReads)
+            Parallel.For(0, count, ReadOptions, i => ReadSlot(flat, emb, i));
+        else
+            for (int i = 0; i < count; i++) ReadSlot(flat, emb, i);
+    }
+
+    private void ReadSlot(long[] flat, float[] emb, int i)
+    {
+        if (flat[i] >= 0) ReadRow(flat[i], emb.AsSpan(i * _width, _width));
+    }
+
     /// <summary>Copies the flat table row <paramref name="flat"/> into <paramref name="dst"/>, reading it from its shard.</summary>
     private void ReadRow(long flat, Span<float> dst)
     {
@@ -211,8 +235,7 @@ internal sealed class Qwen4PleLayer
         {
             long local = flat - _shardStart[k];
             if (local < 0 || local >= _shardRows[k]) continue;
-            float[] row = _shardFile[k].ReadRowsF32(_shardKey[k], local, 1, out _);
-            row.AsSpan(0, _width).CopyTo(dst);
+            _shardFile[k].ReadRowF32(_shardKey[k], local, dst);
             return;
         }
         throw new ArgumentOutOfRangeException(nameof(flat), $"Table row {flat} is outside the n-gram table.");

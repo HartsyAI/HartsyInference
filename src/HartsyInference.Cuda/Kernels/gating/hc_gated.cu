@@ -2,7 +2,7 @@
 // for a few decode rows (T <= HC_GATED_MAX_ROWS). Formulas: HcGatedCompose and GatedResidualHost.
 //
 //   hc_gated_down_f32   blocks [0, ceil(P / 8)): one warp per (projection row j, group g) of P = rows * n pairs, the group's
-//                       partial dot  sum_c x[t, g, c] (1 + w[g, c]) W[j, g, c]  for every row t, where W is the down projection
+//                       partial dot  sum_c x[t, g, c] s[g, c] W[j, g, c]  for every row t, where W is the down projection
 //                       (j < r) or the inject projection (j >= r). Blocks after those: one per (t, g), the group's sum of squares.
 //   hc_gated_up_f32     every block forms inv[t, g] = 1 / sqrt(ss / d + eps) and low[t, j] = silu(sum_g inv P / n) in shared
 //                       memory (block 0 also writes inject[t, g] = 2 sigmoid(sum_g' inv P / n)); then one warp per column c:
@@ -27,7 +27,7 @@ __device__ __forceinline__ float sigmoid_f(float x)
     return x >= 0.0f ? 1.0f / (1.0f + expf(-x)) : expf(x) / (1.0f + expf(x));
 }
 
-// x [T, n * d], w (norm) [n * d], down [r, n * d], injectW [n, n * d] or null, partial [T, rows, n], ss [T, n].
+// x [T, n * d], w (the norm scale s, Qwen4's folded 1 + w) [n * d], down [r, n * d], injectW [n, n * d] or null, partial [T, rows, n], ss [T, n].
 // rows = r (+ n with the inject projection). d is a multiple of 4.
 extern "C" __global__ void __launch_bounds__(256) hc_gated_down_f32(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ down,
@@ -69,7 +69,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_gated_down_f32(
     {
         const float4 wv = *reinterpret_cast<const float4*>(wr + c);
         const float4 nv = *reinterpret_cast<const float4*>(nr + c);
-        const float h0 = (1.0f + nv.x) * wv.x, h1 = (1.0f + nv.y) * wv.y, h2 = (1.0f + nv.z) * wv.z, h3 = (1.0f + nv.w) * wv.w;
+        const float h0 = nv.x * wv.x, h1 = nv.y * wv.y, h2 = nv.z * wv.z, h3 = nv.w * wv.w;
 #pragma unroll
         for (int t = 0; t < HC_GATED_MAX_ROWS; t++)
         {
@@ -148,7 +148,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_gated_up_f32(
                     dot[t] += uv.x * l[0] + uv.y * l[1] + uv.z * l[2] + uv.w * l[3];
                 }
             }
-            const float wn = 1.0f + w[row];
+            const float wn = w[row];
 #pragma unroll
             for (int t = 0; t < HC_GATED_MAX_ROWS; t++)
             {

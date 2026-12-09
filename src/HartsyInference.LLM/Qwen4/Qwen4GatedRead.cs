@@ -3,41 +3,51 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Qwen4;
 
-/// <summary>The Qwen4 gated-residual read and write of host stream rows on a backend: <see cref="IBackend.HcGatedRead"/> and
-/// <see cref="IBackend.HcGatedWrite"/>, the formulas of <see cref="HartsyInference.LLM.Transformer.Mhc.GatedResidualHost"/>.</summary>
+/// <summary>The Qwen4 gated-residual read and write on a backend: <see cref="IBackend.HcGatedRead"/> and <see cref="IBackend.HcGatedWrite"/>,
+/// the formulas of <see cref="HartsyInference.LLM.Transformer.Mhc.GatedResidualHost"/>. The stream, the sublayer input and the write weights
+/// are tensors, so nothing is read back to the host between the pieces of a pass.</summary>
 internal static class Qwen4GatedRead
 {
-    /// <summary>Reads <paramref name="rows"/> stream rows; <paramref name="hcNorm"/> is <c>[n * d]</c>, <paramref name="down"/> <c>[r, n * d]</c>,
-    /// <paramref name="up"/> <c>[n * d, r]</c> and <paramref name="injectWeight"/> <c>[n, n * d]</c> (null for the final mixer, then
-    /// <paramref name="inject"/> is empty).</summary>
-    internal static void Read(IBackend backend, ReadOnlySpan<float> x, int rows, int n, int d, float eps, Tensor hcNorm, Tensor down, Tensor up,
-        Tensor? injectWeight, Span<float> mixed, Span<float> inject)
+    /// <summary>Reads the <paramref name="rows"/> rows of <paramref name="stream"/> (<c>[rows, n, d]</c>, not consumed) and returns the sublayer
+    /// input <c>[rows, d]</c> and, with <paramref name="injectWeight"/> (<c>[n, n * d]</c>), the write weights <c>[rows, n]</c>; the final mixer
+    /// has no inject weight and returns null there. <paramref name="normScale"/> is the folded <c>(1 + w)</c> of length <c>n * d</c>,
+    /// <paramref name="down"/> <c>[r, n * d]</c> and <paramref name="up"/> <c>[n * d, r]</c>.</summary>
+    internal static (Tensor Mixed, Tensor? Inject) Read(IBackend backend, Tensor stream, int rows, int n, int d, float eps, Tensor normScale,
+        Tensor down, Tensor up, Tensor? injectWeight)
     {
-        if (x.Length != rows * n * d) throw new ArgumentException($"x must have {rows * n * d} values.", nameof(x));
-        if (mixed.Length != rows * d) throw new ArgumentException($"mixed must have {rows * d} values.", nameof(mixed));
-        if (injectWeight is null != inject.IsEmpty) throw new ArgumentException("inject and injectWeight must be given together.");
-        if (injectWeight is not null && inject.Length != rows * n) throw new ArgumentException($"inject must have {rows * n} values.", nameof(inject));
-        using Tensor xT = new(new TensorShape(rows, n, d), DType.F32);
-        x.CopyTo(xT.AsSpan<float>());
-        using Tensor mixedT = new(new TensorShape(rows, d), DType.F32);
-        using Tensor? injectT = injectWeight is null ? null : new Tensor(new TensorShape(rows, n), DType.F32);
-        backend.HcGatedRead(mixedT, injectT, xT, hcNorm, down, up, injectWeight, eps);
-        mixedT.AsReadOnlySpan<float>().CopyTo(mixed);
-        injectT?.AsReadOnlySpan<float>().CopyTo(inject);
+        if (stream.Shape.ElementCount != (long)rows * n * d) throw new ArgumentException($"The stream must have {rows * n * d} values.", nameof(stream));
+        Tensor mixed = new(new TensorShape(rows, d), DType.F32);
+        Tensor? inject = injectWeight is null ? null : new Tensor(new TensorShape(rows, n), DType.F32);
+        try
+        {
+            backend.HcGatedRead(mixed, inject, stream, normScale, down, up, injectWeight, eps);
+            return (mixed, inject);
+        }
+        catch
+        {
+            mixed.Dispose();
+            inject?.Dispose();
+            throw;
+        }
     }
 
-    /// <summary>The write side, <c>out[t, g] = residual[t, g] + inject[t, g] * sub[t]</c>, for host rows; returns the new stream.</summary>
-    internal static float[] Write(IBackend backend, ReadOnlySpan<float> residual, ReadOnlySpan<float> inject, ReadOnlySpan<float> sub, int rows,
-        int n, int d)
+    /// <summary>The write side, <c>out[t, g] = residual[t, g] + inject[t, g] * sub[t]</c>. Consumes <paramref name="residual"/>,
+    /// <paramref name="inject"/> and <paramref name="sub"/>; returns a new <c>[rows, n, d]</c> stream.</summary>
+    internal static Tensor Write(IBackend backend, Tensor residual, Tensor inject, Tensor sub, int rows, int n, int d)
     {
-        using Tensor resT = new(new TensorShape(rows, n, d), DType.F32);
-        residual.CopyTo(resT.AsSpan<float>());
-        using Tensor subT = new(new TensorShape(rows, d), DType.F32);
-        sub.CopyTo(subT.AsSpan<float>());
-        using Tensor injectT = new(new TensorShape(rows, n), DType.F32);
-        inject.CopyTo(injectT.AsSpan<float>());
-        using Tensor outT = new(new TensorShape(rows, n, d), DType.F32);
-        backend.HcGatedWrite(outT, resT, subT, injectT);
-        return outT.AsReadOnlySpan<float>().ToArray();
+        using Tensor resT = residual;
+        using Tensor injectT = inject;
+        using Tensor subT = sub;
+        Tensor outT = new(new TensorShape(rows, n, d), DType.F32);
+        try
+        {
+            backend.HcGatedWrite(outT, resT, subT, injectT);
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 }

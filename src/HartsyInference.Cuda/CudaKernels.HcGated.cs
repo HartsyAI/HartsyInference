@@ -41,13 +41,13 @@ public sealed partial class CudaKernels
 
     /// <summary>The gated residual read in two launches: partial down (and inject) dots with the group sums of squares, then the
     /// low-rank gate, the up product and the group mean. <paramref name="injectWeight"/> and <paramref name="inject"/> are 0 together.</summary>
-    public unsafe void LaunchHcGatedRead(ulong mixed, ulong inject, ulong x, ulong hcNorm, ulong down, ulong up, ulong injectWeight,
+    public unsafe void LaunchHcGatedRead(ulong mixed, ulong inject, ulong x, ulong normScale, ulong down, ulong up, ulong injectWeight,
         ulong scratch, int rows, int n, int d, int r, float eps, nint stream)
     {
         if (!HasHcGatedKernels) throw new InvalidOperationException("hc_gated.ptx not present in the Ptx folder.");
         int projRows = r + (injectWeight != 0 ? n : 0);
         ulong partial = scratch, ss = scratch + (ulong)((long)rows * projRows * n * sizeof(float));
-        ulong xA = x, wA = hcNorm, dA = down, iwA = injectWeight, pA = partial, sA = ss, uA = up, mA = mixed, ijA = inject;
+        ulong xA = x, wA = normScale, dA = down, iwA = injectWeight, pA = partial, sA = ss, uA = up, mA = mixed, ijA = inject;
         int tA = rows, nA = n, dimA = d, rA = r, prA = projRows;
         float eA = eps;
         void** a = stackalloc void*[11];

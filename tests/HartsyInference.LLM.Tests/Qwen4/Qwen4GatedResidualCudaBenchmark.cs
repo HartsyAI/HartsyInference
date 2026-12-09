@@ -32,12 +32,12 @@ public sealed class Qwen4GatedResidualCudaBenchmark(ITestOutputHelper output)
         IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
         try
         {
-            using Tensor norm = HostMath.Tensor(Fill(rng, D, 0.1f), D);
+            using Tensor norm = HostMath.Tensor(Fill(rng, D, 0.1f).Select(v => 1f + v).ToArray(), D);
             using Tensor down = HostMath.Tensor(Fill(rng, Rank * D, 0.02f), Rank, D);
             using Tensor up = HostMath.Tensor(Fill(rng, D * Rank, 0.05f), D, Rank);
             using Tensor injectWeight = HostMath.Tensor(Fill(rng, N * D, 0.02f), N, D);
-            // Resident as the trunk keeps them (Qwen4Model.PlaceResidentStages): the norm and inject weights sit below the size the
-            // backend promotes on its own.
+            // Resident as the trunk keeps them (Qwen4Model.PlaceResidentStages): the norm scale and inject weights sit below the size the
+            // backend promotes on its own. The stream is a fresh host tensor per call, the worst case: in the trunk it stays on the device.
             if (Environment.GetEnvironmentVariable("HARTSY_QWEN4_GATED_NO_PRELOAD") != "1") backend.PreloadWeights([norm, down, up, injectWeight]);
             float[] sink = new float[rows * D];
             void Read(bool fused)
@@ -72,7 +72,8 @@ public sealed class Qwen4GatedResidualCudaBenchmark(ITestOutputHelper output)
             output.WriteLine($"rows {rows}");
             output.WriteLine($"composed read  {Time(backend, () => Read(false)),8:F1} us/call");
             output.WriteLine($"fused read     {Time(backend, () => Read(true)),8:F1} us/call");
-            output.WriteLine($"fused read, kept stream, no readback {Time(backend, () => ReadOnDevice(true)),8:F1} us/call");
+            output.WriteLine($"composed read, kept stream, no readback {Time(backend, () => ReadOnDevice(false)),8:F1} us/call");
+            output.WriteLine($"fused read, kept stream, no readback    {Time(backend, () => ReadOnDevice(true)),8:F1} us/call");
             output.WriteLine($"composed write {Time(backend, () => Write(false)),8:F1} us/call");
             output.WriteLine($"fused write    {Time(backend, () => Write(true)),8:F1} us/call");
         }

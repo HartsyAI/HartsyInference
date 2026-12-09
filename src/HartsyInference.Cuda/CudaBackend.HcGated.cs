@@ -17,13 +17,13 @@ public sealed partial class CudaBackend
     /// <inheritdoc />
     /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows, a group or rank
     /// width that is not a multiple of 4, a low-rank row block past the shared-memory budget, or a missing module take the composed ops.</remarks>
-    public void HcGatedRead(Tensor mixed, Tensor? inject, Tensor x, Tensor hcNorm, Tensor down, Tensor up, Tensor? injectWeight, float eps)
+    public void HcGatedRead(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps)
     {
         using NvtxRange _nvtx = NvtxRange.Push("HcGatedRead");
-        (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, hcNorm, down, up, injectWeight);
+        (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, normScale, down, up, injectWeight);
         if (!HcGatedReadIsFused(rows, n, d, r))
         {
-            HcGatedCompose.Read(this, mixed, inject, x, hcNorm, down, up, injectWeight, eps);
+            HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
             return;
         }
         using OpScope _op = EnterOp();
@@ -35,7 +35,7 @@ public sealed partial class CudaBackend
         try
         {
             pX = GpuTransferHelper.CopyToDevice(x);
-            pNorm = GpuTransferHelper.CopyToDevice(hcNorm);
+            pNorm = GpuTransferHelper.CopyToDevice(normScale);
             pDown = GpuTransferHelper.CopyToDevice(down);
             pUp = GpuTransferHelper.CopyToDevice(up);
             if (injectWeight is not null) pInjW = GpuTransferHelper.CopyToDevice(injectWeight);
