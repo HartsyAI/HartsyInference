@@ -5,24 +5,42 @@
   "file": "src/diffusers/models/transformers/transformer_qwenimage.py",
   "sha256_of_fetched_source": "df956f9c910c559388ecac05f2e7c3b08f592c68ae362f90e4fcd369c15acb69"
  },
- "reference_status": "upstream-executed (QwenImageTransformer2DModel and QwenEmbedLayer3DRope; shims for lru_cache_unless_export, apply_lora_scale and the context-parallel plan only)",
- "case": {
-  "layers": 2,
-  "h_packed": 4,
-  "w_packed": 6,
-  "txt_len": 7,
-  "tokens": 96,
-  "timestep": 0.6,
-  "additional_t_cond": 0
- },
+ "reference_status": "upstream-executed (QwenImageTransformer2DModel and QwenEmbedLayer3DRope). Shims: lru_cache_unless_export (functools.lru_cache), apply_lora_scale (identity decorator), the context-parallel plan classes (inert), and dispatch_attention_fn, which is RE-IMPLEMENTED here as plain torch scaled_dot_product_attention on [B, S, H, D] (the upstream function is not executed)",
+ "cases": [
+  {
+   "layers": 2,
+   "suffix": "",
+   "h_packed": 4,
+   "w_packed": 6,
+   "txt_len": 7,
+   "tokens": 96,
+   "timestep": 0.6,
+   "additional_t_cond": 0,
+   "out_shape": [
+    1,
+    96,
+    64
+   ]
+  },
+  {
+   "layers": 5,
+   "suffix": "_L5",
+   "h_packed": 4,
+   "w_packed": 6,
+   "txt_len": 7,
+   "tokens": 168,
+   "timestep": 0.6,
+   "additional_t_cond": 0,
+   "out_shape": [
+    1,
+    168,
+    64
+   ]
+  }
+ ],
  "versions": {
   "torch": "2.6.0+cu124",
   "diffusers": "0.35.1",
   "numpy": "2.5.4"
- },
- "out_shape": [
-  1,
-  96,
-  64
- ]
+ }
 }
