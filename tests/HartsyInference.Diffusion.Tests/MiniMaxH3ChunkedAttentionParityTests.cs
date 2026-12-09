@@ -108,7 +108,9 @@ public sealed class MiniMaxH3ChunkedAttentionParityTests
         Assert.Equal(directRow.Site, layerRow.Site);
         Assert.Equal(directRow.Implementation, layerRow.Implementation);
         Assert.Equal(directRow.Branch, layerRow.Branch);
-        Assert.Equal(directRow.Numerics, layerRow.Numerics);
+        // The layer call carries H3's F16 refusal, which the direct call never had; the permissions are otherwise the same.
+        Assert.Equal(AttentionFormats.F16, layerRow.Numerics.Refused);
+        Assert.Equal(directRow.Numerics, layerRow.Numerics with { Refused = directRow.Numerics.Refused });
         Assert.Equal(directRow.Route, layerRow.Route);
         Assert.Equal(directRow.DeclaredLowering, layerRow.DeclaredLowering);
         Assert.Equal((directRow.QueryTokens, directRow.KeyCapacity, directRow.QueryType, directRow.KvType),
