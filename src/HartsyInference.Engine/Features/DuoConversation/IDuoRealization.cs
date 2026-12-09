@@ -17,6 +17,11 @@ public interface IDuoRealization : IDisposable
     /// what it has now; checked before the prefill.</summary>
     DuoDeviceNeed MemoryNeed(int sharedRows);
 
+    /// <summary>What the Realization's device has now, with the decoders and a streamed DiT off it and the allocator's pool trimmed: its available
+    /// figure and the history held so far (<see cref="DuoDeviceNeed.HeldHistoryBytes"/>) beside its capacity. Null when the Realization keeps no
+    /// such figures. The session reads it before each Intent forward (see <see cref="DuoConversationMemoryPlan.RefusalBeforeIntentForward"/>).</summary>
+    DuoDeviceNeed? Residency() => null;
+
     /// <summary>Encodes the portrait and commits it with the shared Intent rows (<paramref name="rows"/> rows of <see cref="TextWidth"/>).</summary>
     void Prefill(float[] sharedRows, int rows);
 
