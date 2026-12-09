@@ -87,6 +87,17 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             : new Dictionary<string, int>(funControlModelIndices, VideoArtifactPath.Comparer);
     }
 
+    /// <summary>Logs each generation's and each chain segment's stage times at info level (<see cref="MiniMaxH3StageClock"/>).
+    /// On by default; a test turns it off to show the timing changes neither the output nor the tensors made.</summary>
+    internal bool StageTiming { get; init; } = true;
+
+    /// <summary>Receives every stage line as well as the log (a test seam).</summary>
+    internal Action<string>? StageSink { get; init; }
+
+    /// <summary>Test seam: preloads every text-encoder weight, the host-only embedding table and an unused vision tower
+    /// included, as before the device set existed, so a test can compare the two.</summary>
+    internal bool LegacyTextEncoderPreload { get; init; }
+
     /// <summary>Tier 3.8's <c>&lt;refcrop:&gt;</c> backend — a pipeline-owned cache (mirrors <c>ImagesService</c>'s own <c>ClipSegSegmenter</c> instance) so a prompt with no <c>&lt;refcrop:&gt;</c> tags never loads it.</summary>
     private readonly ClipSegSegmenter _clipSeg = new();
 
@@ -146,8 +157,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
 
     /// <summary>Keeps each conditioning encoder resident from its first actual use through the complete conditioning
     /// phase, then releases it before the DiT is made resident.</summary>
-    private sealed class ConditioningWeightResidency(MiniMaxH3RecipePipeline owner) : IDisposable
+    private sealed class ConditioningWeightResidency(MiniMaxH3RecipePipeline owner, MiniMaxH3StageClock? stages)
+        : IDisposable
     {
+        public MiniMaxH3StageClock? Stages => stages;
+
         private bool _videoLoaded;
         private bool _audioLoaded;
 
@@ -163,6 +177,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     "MiniMax-H3 visual conditioning requires a video VAE that carries its encoder half.");
             owner._vaeBackend.PreloadWeights(encoder.EnumerateWeights());
             _videoLoaded = true;
+            if (stages is not null)
+            {
+                stages.Lap("video encoder upload");
+                stages.Note($"video encoder {MiniMaxH3StageClock.Megabytes(encoder.EnumerateWeights())}");
+            }
         }
 
         /// <summary>Uploads the audio encoder at most once for this generation.</summary>
@@ -177,6 +196,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     "MiniMax-H3 audio conditioning requires an audio VAE that carries its encoder half.");
             owner._vaeBackend.PreloadWeights(encoder.EnumerateWeights());
             _audioLoaded = true;
+            if (stages is not null)
+            {
+                stages.Lap("audio encoder upload");
+                stages.Note($"audio encoder {MiniMaxH3StageClock.Megabytes(encoder.EnumerateWeights())}");
+            }
         }
 
         public void Dispose()
@@ -371,8 +395,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <param name="keepAfter">Whether a later segment follows, so the DiT may stay resident after this one.</param>
     private VideoGenerationResult GenerateOnce(VideoRequest request, VideoEffectiveSettings settings,
         IProgress<StepPreview>? progress, CancellationToken cancel, int stepOffset = 0, int? totalSteps = null,
-        MiniMaxH3ChainResidency? residency = null, bool keepAfter = false)
+        MiniMaxH3ChainResidency? residency = null, bool keepAfter = false, string stageLabel = "generation")
     {
+        MiniMaxH3StageClock? stages = StageTiming
+            ? new MiniMaxH3StageClock(stageLabel, [_backend, _pipeline.DitShardBackend, _vaeBackend, _textEncoderBackend],
+                StageSink)
+            : null;
         int requestedFrames = settings.Frames;
         // H3's grids are coarse and non-obvious: frames snap to 17k+5, latent frames are NOT frames/4, and each pixel
         // axis rounds to 32 (a multiple of 16 alone leaves an odd latent axis and the 2x2 patchifier drops its last
@@ -412,14 +440,33 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             // A DiT the previous segment kept must leave this segment's encodes the room they had before it was kept;
             // when the estimate is wrong anyway, the encode releases it and runs once more.
             bool legacyRefuses = false;
+            int conditioningAttempts = 0;
+            stages?.Lap("request setup");
             using PreparedDenoiseMasks denoiseMasks = ConditionBeside(residency,
                 EstimateConditioningReserveBytes(width, height),
                 () =>
                 {
+                    conditioningAttempts++;
+                    stages?.Lap("room check");
                     legacyRefuses = CheckEarlyVramFeasibility(request, settings, width, height, frames, residency);
-                    return PrepareConditioning(request, width, height, frames, cancel, controls, keyframes, references);
+                    stages?.Lap("early vram check");
+                    return PrepareConditioning(request, width, height, frames, cancel, controls, keyframes, references,
+                        stages);
                 },
                 () => DisposeConditioning(keyframes, references, controls));
+            if (stages is not null)
+            {
+                stages.Lap("encoder release");
+                if (conditioningAttempts > 1)
+                {
+                    stages.Note($"conditioning ran {conditioningAttempts} times (the kept DiT was released after an "
+                        + "out-of-memory encode)");
+                }
+                if (residency is not null)
+                {
+                    stages.Note(residency.Kept ? "dit kept beside conditioning" : "no dit kept beside conditioning");
+                }
+            }
             if (keyframes.Count > 0 && references.Count > 0 && !_supportsHybridConditioning)
             {
                 throw new ArgumentException(
@@ -435,6 +482,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             audioRowParts.AddRange(references.Where(r => r.AudioRows is not null).Select(r => r.AudioRows!));
             Tensor? condVideoRows = videoRowParts.Count == 0 ? null : ConcatRows(videoRowParts);
             Tensor? condAudioRows = audioRowParts.Count == 0 ? null : ConcatRows(audioRowParts);
+            stages?.Lap("conditioning rows");
             try
             {
                 MiniMaxH3GenerationRequest inner = new MiniMaxH3GenerationRequest
@@ -491,25 +539,35 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     // labels them <Picture 1>/<Picture 2> ahead of the prompt — so the two conditioning paths agree.
                     // Guidance's unconditional branch: the negative prompt is plain text, no reference conditions.
                     (encoded, negative) = EncodePrompts(request.Prompt, conditions, visionInputs,
-                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel);
+                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel,
+                        stages);
+                    stages?.Lap("prompt cache");
 
                     int textLength = (int)encoded!.HiddenStates.Shape[0];
                     int? negativeTextLength = negative is null ? null : (int)negative.HiddenStates.Shape[0];
                     CheckExactVramFeasibility(inner, textLength, negativeTextLength, width, height, frames, legacyRefuses,
                         residency);
+                    stages?.Lap("exact vram check");
                     if (residency is not null)
                     {
                         residency.Needs = SegmentNeeds(inner, textLength, negativeTextLength, keepAfter, residency);
+                        stages?.Lap("segment needs");
                     }
                     result = _pipeline.Generate(encoded.HiddenStates, inner, encoded.TagRuns, bridge,
-                        negative?.HiddenStates, negative?.TagRuns, residency, cancel);
+                        negative?.HiddenStates, negative?.TagRuns, residency, cancel, stages);
                 }
                 finally
                 {
                     encoded?.HiddenStates.Dispose();
                     negative?.HiddenStates.Dispose();
                 }
-                return Finish(result, request);
+                VideoGenerationResult finished = Finish(result, request);
+                if (stages is not null)
+                {
+                    stages.Lap("result");
+                    stages.Flush("finish");
+                }
+                return finished;
             }
             finally
             {
@@ -769,16 +827,26 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// only once. The returned mask rows outlive this residency scope; model weights do not.</summary>
     private PreparedDenoiseMasks PrepareConditioning(VideoRequest request, int width, int height, int frames,
         CancellationToken cancel, List<MiniMaxH3FunControlCondition> controls, List<Keyframe> keyframes,
-        List<Reference> references)
+        List<Reference> references, MiniMaxH3StageClock? stages = null)
     {
         PreparedDenoiseMasks? masks = null;
-        using ConditioningWeightResidency weights = new ConditioningWeightResidency(this);
+        using ConditioningWeightResidency weights = new ConditioningWeightResidency(this, stages);
         try
         {
             masks = PrepareDenoiseMasks(request, width, height, frames, cancel, weights);
-            EncodeControls(request, width, height, frames, cancel, controls, weights);
+            if (request.Controls is { Count: > 0 })
+            {
+                EncodeControls(request, width, height, frames, cancel, controls, weights);
+                stages?.Lap("controls");
+            }
             EncodeGuides(request, width, height, frames, cancel, keyframes, weights);
-            EncodeReferences(request, width, height, frames, cancel, references, weights);
+            stages?.Lap("guides");
+            if (request.ReferenceImages is { Count: > 0 } || request.ReferenceVideos is { Count: > 0 }
+                || request.ReferenceAudios is { Count: > 0 })
+            {
+                EncodeReferences(request, width, height, frames, cancel, references, weights);
+                stages?.Lap("references");
+            }
             return masks;
         }
         catch
@@ -802,7 +870,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// the encoder is made resident only around the misses, and not at all on a full hit.</summary>
     private (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) EncodePrompts(string prompt,
         IReadOnlyList<MiniMaxH3TextEncoding.Condition> conditions, IReadOnlyList<Tensor> visionInputs, string? negativeText,
-        MiniMaxH3ChainResidency? residency, CancellationToken cancel)
+        MiniMaxH3ChainResidency? residency, CancellationToken cancel, MiniMaxH3StageClock? stages = null)
     {
         // A cache miss makes the encoder resident; a DiT a chain kept on that device goes first, as it would have been
         // freed after the previous denoise without the chain residency. A full hit keeps it.
@@ -812,24 +880,68 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             MiniMaxH3PromptEncodes.Present(_tokenizer.EncodeRawByteLevel, prompt, conditions, visionInputs, negativeText,
                 HartsyInference.Core.Configuration.KnobProfileScope.Current,
                 HartsyInference.Core.Configuration.KnobStore.Generation);
-        return MiniMaxH3PromptEncodes.Resolve(_promptCache,
+        bool positiveMissed = false, negativeMissed = false;
+        // The vision tower is uploaded only when a presentation carries vision inputs; the embedding table never is
+        // (TextEncoderPreloadSet).
+        bool vision = positive.Vision is not null || negative?.Vision is not null;
+        (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) resolved =
+            MiniMaxH3PromptEncodes.Resolve(_promptCache,
             new MiniMaxH3PromptEncodes.Encode(positive.Key,
-                () => _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision, cancel)),
+                () =>
+                {
+                    positiveMissed = true;
+                    return _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision, cancel);
+                }),
             negative is null ? null : new MiniMaxH3PromptEncodes.Encode(negative.Key,
-                () => _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision, cancel)),
+                () =>
+                {
+                    negativeMissed = true;
+                    return _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision, cancel);
+                }),
             preload: () =>
             {
                 if (sharesDitDevice)
                 {
+                    bool kept = residency?.Kept == true;
                     residency?.Release();
+                    if (kept && stages is not null)
+                    {
+                        stages.Lap("dit release for text encoder");
+                        stages.Note("kept dit released for the text encoder");
+                    }
                 }
-                _textEncoderBackend.PreloadWeights(_textEncoder.EnumerateWeights());
+                stages?.Lap("prompt lookup");
+                IEnumerable<Tensor> preloadSet = TextEncoderPreloadSet(vision);
+                _textEncoderBackend.PreloadWeights(preloadSet);
+                if (stages is not null)
+                {
+                    stages.Lap("text encoder upload");
+                    stages.Note($"text encoder upload {MiniMaxH3StageClock.Megabytes(preloadSet)}");
+                }
             },
             // Load-bearing when the encoder sits on another device: the DiT's first read of these hidden states faults
             // them back from here, and a fault does not await this device's stream.
-            sync: () => _textEncoderBackend.Sync(),
-            release: () => ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights()));
+            sync: () =>
+            {
+                _textEncoderBackend.Sync();
+                stages?.Lap("text encode");
+            },
+            release: () =>
+            {
+                ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights());
+                stages?.Lap("text encoder release");
+            });
+        stages?.Note("prompt cache: positive " + (positiveMissed ? "miss" : "hit")
+            + (negative is null ? "" : ", negative " + (negativeMissed ? "miss" : "hit")));
+        return resolved;
     }
+
+    /// <summary>The text-encoder weights a cache miss makes resident: the device set (the language blocks, plus the
+    /// vision tower when <paramref name="vision"/>), or every weight under <see cref="LegacyTextEncoderPreload"/>. The
+    /// embedding table is read on the host, so uploading it moved its whole size for nothing; the release still frees
+    /// the full set, so whatever an encode cached lazily goes too.</summary>
+    internal IEnumerable<Tensor> TextEncoderPreloadSet(bool vision) =>
+        LegacyTextEncoderPreload ? _textEncoder.EnumerateWeights() : _textEncoder.EnumerateDeviceWeights(vision);
 
     /// <summary>Encodes ref2va references in the order the presentation and the packed layout both expect: images, then videos, then standalone audio. Each becomes one <see cref="MiniMaxH3RefBlock"/> plus its presentation label(s). The work is phased so each VAE is made resident exactly once even though a soundtracked video needs both of them.</summary>
     private void EncodeReferences(VideoRequest request, int width, int height, int frameCount,
@@ -1192,7 +1304,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             (segmentRequest, segment, residency, keepAfter) => GenerateOnce(segmentRequest,
                 settings with { Frames = segment.FrameCount }, progress, cancel,
                 stepOffset: segment.Index * steps, totalSteps: plan.Count * steps,
-                residency: residency, keepAfter: keepAfter),
+                residency: residency, keepAfter: keepAfter,
+                stageLabel: $"segment {segment.Index + 1}/{plan.Count}"),
             residency => ReleaseBetweenSegments(residency),
             cancel);
     }
@@ -1318,8 +1431,16 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             cancel.ThrowIfCancellationRequested();
             bool isFinal = segment.Index == plan.Count - 1;
+            long carryStart = System.Diagnostics.Stopwatch.GetTimestamp();
             VideoRequest segmentRequest = BuildSegmentRequest(request, segment, isFinal, baseSeed, drivingSampleRate,
                 assembled, width, height, sampleRate, assembledAudio);
+            if (segment.Index > 0)
+            {
+                // Between the previous segment's "finish" line and this one's "prep" line.
+                Logs.Info($"[MiniMaxH3] stages segment {segment.Index + 1}/{plan.Count} carry: "
+                    + $"{segment.ContextFrames} frame(s) and their audio taken from the assembly in "
+                    + $"{System.Diagnostics.Stopwatch.GetElapsedTime(carryStart).TotalMilliseconds:F0} ms");
+            }
             VideoGenerationResult result = generateSegment(segmentRequest, segment);
             if (result.Frames.Count == 0)
             {
@@ -1602,6 +1723,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             videoMaskRows = PrepareVideoMaskRows(request.VideoDenoiseMask, latentT, latentH, latentW,
                 cancel, out videoFeatureMaskValues);
         }
+        MiniMaxH3StageClock? stages = weights.Stages;
         float[]? audioMaskRows = null;
         float[]? audioFeatureMaskRows = null;
         if (request.AudioDenoiseMask is not null)
@@ -1628,12 +1750,15 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     throw new InvalidOperationException(
                         "MiniMax-H3 video denoise masks require a video VAE that carries its encoder half.");
                 }
+                stages?.Lap("mask rows");
                 IReadOnlyList<byte[]> sourceFrames = PrepareVideoMaskSource(mask, width, height, frames, cancel);
+                stages?.Lap("video source frames");
                 weights.EnsureVideo();
                 using Tensor latent = _videoVaeEncoder.EncodeRgbClip(
-                    _vaeBackend, sourceFrames, width, height, cancel);
+                    _vaeBackend, sourceFrames, width, height, cancel, stages);
                 videoSourceRows = MiniMaxH3Latents.PackVideo(latent, _config);
                 _vaeBackend.Sync();
+                stages?.Lap("video source rows");
                 if (videoSourceRows.Shape[0] != videoMaskRows.Length)
                 {
                     // The encoder is a causal CNN, so a short source's rows are bit-identical to the same frames
@@ -1656,9 +1781,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     throw new InvalidOperationException(
                         "MiniMax-H3 audio denoise masks require an audio VAE that carries its encoder half.");
                 }
+                stages?.Lap("audio mask prep");
                 weights.EnsureAudio();
-                audioSourceRows = EncodeAudioMaskSource(mask.Source, audioT, cancel);
+                audioSourceRows = EncodeAudioMaskSource(mask.Source, audioT, cancel, stages);
                 _vaeBackend.Sync();
+                stages?.Lap("audio source rows");
                 if (audioSourceRows.Shape[0] != audioMaskRows.Length)
                 {
                     throw new InvalidOperationException(
@@ -1850,10 +1977,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         return sourceFrames;
     }
 
-    private unsafe Tensor EncodeAudioMaskSource(AudioClip source, int targetAudioT, CancellationToken cancel)
+    private unsafe Tensor EncodeAudioMaskSource(AudioClip source, int targetAudioT, CancellationToken cancel,
+        MiniMaxH3StageClock? stages = null)
     {
         cancel.ThrowIfCancellationRequested();
         (float[] left, float[] right) = AudioClipCodec.DecodeStereo(source, _audioVaeEncoder!.Config.SampleRate);
+        stages?.Lap("audio source decode");
         int samples = checked(targetAudioT * _audioVaeEncoder.SamplesPerLatentFrame);
         using Tensor waveform = new Tensor(new TensorShape(1, 2, samples), DType.F32);
         float* destination = (float*)waveform.DataPointer;
@@ -1864,6 +1993,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             destination[samples + i] = right[i];
         }
         using Tensor latent = _audioVaeEncoder.Encode(_vaeBackend, waveform);
+        stages?.Lap("audio encode");
         int encodedT = checked((int)latent.Shape[3]);
         Tensor rows = MiniMaxH3Latents.PackAudio(latent, _config);
         if (encodedT == targetAudioT)

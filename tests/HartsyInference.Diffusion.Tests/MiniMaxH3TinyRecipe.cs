@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Tests.Duo;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Video;
@@ -36,7 +37,12 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
     public IVideoRecipePipeline Construct(RecipeContext context) => BuildPipeline(context.Backend);
 
     /// <summary>The tiny recipe pipeline on <paramref name="backend"/>; it owns every component it is built from.</summary>
-    public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend)
+    public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend) => BuildPipeline(backend, videoEncoder: null);
+
+    /// <summary>As <see cref="BuildPipeline(IBackend)"/>, with a video VAE encoder (which a chain's carried tail needs; the
+    /// caller keeps and disposes it) and the stage-timing and text-preload seams set.</summary>
+    public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend, MiniMaxH3VideoVaeEncoder? videoEncoder,
+        bool stageTiming = true, Action<string>? stageSink = null, bool legacyTextEncoderPreload = false)
     {
         SafeTensorsLoader vaeWeights = new();
         vaeWeights.Load(Path.Combine("Fixtures/Duo", "duo_l3b_codec_stream.safetensors"));
@@ -45,7 +51,12 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
             audioVae: null);
         TextTower text = BuildTextEncoder();
         return new MiniMaxH3RecipePipeline(backend, pipeline, transformer.Config, text.Encoder, new Qwen2Tokenizer(),
-            [vaeWeights, text]);
+            [vaeWeights, text], videoVaeEncoder: videoEncoder)
+        {
+            StageTiming = stageTiming,
+            StageSink = stageSink,
+            LegacyTextEncoderPreload = legacyTextEncoderPreload,
+        };
     }
 
     /// <summary>A loaded tiny text tower and the tensors it borrows; dispose the tower first, then this.</summary>

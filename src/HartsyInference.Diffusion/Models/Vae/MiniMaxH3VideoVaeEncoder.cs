@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
 
 namespace HartsyInference.Diffusion.Models.Vae;
 
@@ -171,7 +172,10 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
     /// <summary>Encodes RGB <c>[1, 3, T, H, W]</c> in [-1, 1] to normalized latents <c>[1, 24, T', H/16, W/16]</c> —
     /// the same space the DiT denoises, so the result drops straight into a keyframe or reference block.</summary>
     /// <param name="cancel">Checked before each temporal chunk and each spatial tile.</param>
-    public Tensor Encode(IBackend backend, Tensor rgb, CancellationToken cancel = default)
+    public Tensor Encode(IBackend backend, Tensor rgb, CancellationToken cancel = default) =>
+        Encode(backend, rgb, cancel, stages: null);
+
+    private Tensor Encode(IBackend backend, Tensor rgb, CancellationToken cancel, MiniMaxH3StageClock? stages)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
@@ -180,7 +184,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         {
             throw new ArgumentException($"Expected RGB [1, {_config.OutChannels}, T, H, W]; got {rgb.Shape}.", nameof(rgb));
         }
-        return EncodeNormalized(backend, NormalizePixels(rgb), cancel);
+        return EncodeNormalized(backend, NormalizePixels(rgb), cancel, stages);
     }
 
     /// <summary>Encodes one interleaved-RGB24 frame to <c>[1, 24, 1, H/16, W/16]</c> with the pixels taken as <c>byte / 255</c>, as the Duo codec's
@@ -210,16 +214,19 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 
     /// <summary>The stack, posterior mean and latent normalisation over pixels already in the encoder's normalised space; disposes
     /// <paramref name="normalized"/>.</summary>
-    private Tensor EncodeNormalized(IBackend backend, Tensor normalized, CancellationToken cancel = default)
+    private Tensor EncodeNormalized(IBackend backend, Tensor normalized, CancellationToken cancel = default,
+        MiniMaxH3StageClock? stages = null)
     {
         int frames = (int)normalized.Shape[2];
+        stages?.Lap("video encode input");
         Tensor moments;
         try
         {
             // A single frame still runs the full stack — the temporal strides collapse it to one token — but the
             // chunked path's clip padding would invent frames that are not there.
             moments = frames == 1
-                ? LastToken(AdaptiveEncode(backend, normalized, cancel)) : EncodeTemporal(backend, normalized, cancel);
+                ? LastToken(AdaptiveEncode(backend, normalized, cancel))
+                : EncodeTemporal(backend, normalized, cancel, stages);
         }
         finally
         {
@@ -227,7 +234,9 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         }
         try
         {
-            return NormalizeLatents(moments);
+            Tensor latents = NormalizeLatents(moments);
+            stages?.Lap("video encode normalize");
+            return latents;
         }
         finally
         {
@@ -259,8 +268,10 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
     }
 
     /// <summary>Encodes a clip frame by frame from interleaved RGB24 — the ref2va reference-video entry point.</summary>
+    /// <param name="stages">Laps the encode's input preparation, each temporal chunk, the readback and the latent
+    /// normalisation; null times nothing.</param>
     public Tensor EncodeRgbClip(IBackend backend, IReadOnlyList<byte[]> frames, int width, int height,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, MiniMaxH3StageClock? stages = null)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(frames);
@@ -286,18 +297,28 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 }
             }
         }
-        return Encode(backend, rgb, cancel);
+        return Encode(backend, rgb, cancel, stages);
     }
 
     /// <summary>Splits the clip on the encoder's own chunk length, encoding each independently, then drops the trailing
     /// tokens the reference discards. A short tail repeats the last frame rather than zero-filling.</summary>
-    private Tensor EncodeTemporal(IBackend backend, Tensor x, CancellationToken cancel)
+    private Tensor EncodeTemporal(IBackend backend, Tensor x, CancellationToken cancel,
+        MiniMaxH3StageClock? stages = null)
     {
         int frames = (int)x.Shape[2], clip = _config.ClipLength;
         Tensor padded = frames % clip == 0 ? x : RepeatLastFrame(x, clip - frames % clip);
         try
         {
             int chunks = (int)padded.Shape[2] / clip;
+            if (stages is not null)
+            {
+                int tiles = _config.DecoderTiling
+                    ? _config.SplitTiles((int)x.Shape[3]).Item1.Length * _config.SplitTiles((int)x.Shape[4]).Item1.Length
+                    : 1;
+                stages.Note($"video encode {frames} frame(s) {x.Shape[4]}x{x.Shape[3]} as {chunks} chunk(s) of {clip}, "
+                    + $"{tiles} tile(s) each");
+                stages.Lap("video encode pad");
+            }
             List<Tensor> encoded = new List<Tensor>(chunks);
             try
             {
@@ -306,8 +327,10 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                     cancel.ThrowIfCancellationRequested();
                     using Tensor slice = SliceFrames(padded, i * clip, clip);
                     encoded.Add(AdaptiveEncode(backend, slice, cancel));
+                    stages?.Lap("video encode chunk");
                 }
                 using Tensor joined = ConcatFrames(encoded);
+                stages?.Lap("video encode readback");
                 int keep = (int)joined.Shape[2] - _config.TokenDrop;
                 if (keep <= 0)
                 {
