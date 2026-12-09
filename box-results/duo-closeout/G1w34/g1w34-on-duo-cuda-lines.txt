@@ -1,0 +1,47 @@
+1796805750.512 [INF] [Qwen3-VL] Layer split: CUDA (NVIDIA GeForce RTX 4090, SM 8.9)[0,40) + CUDA (NVIDIA GeForce RTX 3060, SM 8.6)[40,64), about 293 MiB per layer with its KV.
+1796805750.576 [INF] [Qwen3-VL] 448 weights convert (448 Plain→Q4_K); 259 are used as stored.
+1796805750.605 [INF] [Qwen3-VL] Mapped the quant cache '/mnt/model-storage/scratch/quant-io/cache/intent-q4_k.gguf' (16740 MB).
+1796805798.941 [INF] [Qwen3-VL] CUDA (NVIDIA GeForce RTX 4090, SM 8.9): packed weights dequantize per prefill GEMM, no cached 16-bit copies.
+1796805798.941 [INF] [Qwen3-VL] CUDA (NVIDIA GeForce RTX 3060, SM 8.6): packed weights dequantize per prefill GEMM, no cached 16-bit copies.
+1796805803.988 [INF] [preload] stage 0 [0,40) kept=400 on its device.
+1796805826.607 [INF] [preload] stage 0: advised away 10462.5 MiB of host file pages (of 10462.5 MiB mapped) under weights resident on the device and split originals of fused layers.
+1796805826.607 [INF] [preload] stage 1 [40,64) kept=242 on its device.
+1796805845.592 [INF] [preload] stage 1: advised away 7758.8 MiB of host file pages (of 7758.8 MiB mapped) under weights resident on the device and split originals of fused layers.
+1796805848.794 [INF] [Duo] Reference: 101x113 portrait fitted to 320x384 and encoded to 120 rows in 1942 ms.
+1796805905.718 [INF] [DuoConversation] Heard 10 words over 7 chunks: "Hello there. Please turn the lights on in the kitchen.".
+1796805906.562 [INF] [Duo] DiT 22.77 GB with reserve + run peak 2.19 GB vs 7.91 GB free: streaming
+1796805927.023 [INF] [Duo] Block 0: 2 denoise steps in 14120 ms, commit 6334 ms.
+1796805927.812 [INF] [Duo] DiT 22.77 GB with reserve + run peak 2.19 GB vs 5.36 GB free: streaming
+1796805946.787 [INF] [Duo] Block 1: 2 denoise steps in 12642 ms, commit 6332 ms.
+1796805946.797 [INF] [Duo] Device memory at a Video decode (weights uploaded per operation): free 2704 MB of 24082 MB, pool reserved 7232 MB (used 5308 MB), weights 276 MB, activations 4017 MB.
+1796805989.695 [INF] [Duo] Video decode 42898 ms.
+1796805989.703 [INF] [Duo] Device memory at a Audio decode (weights uploaded per operation): free 2701 MB of 24082 MB, pool reserved 7232 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796805990.050 [INF] [Duo] Audio decode 346 ms.
+1796805991.047 [INF] [Duo] DiT 22.77 GB with reserve + run peak 2.19 GB vs 2.83 GB free: streaming
+1796806010.725 [INF] [Duo] Block 2: 2 denoise steps in 13118 ms, commit 6553 ms.
+1796806010.735 [INF] [Duo] Device memory at a Video decode (weights uploaded per operation): free 2477 MB of 24082 MB, pool reserved 7456 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806034.126 [INF] [Duo] Video decode 23390 ms.
+1796806034.134 [INF] [Duo] Device memory at a Audio decode (weights uploaded per operation): free 2487 MB of 24082 MB, pool reserved 7456 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806034.271 [INF] [Duo] Audio decode 137 ms.
+1796806035.240 [INF] [Duo] DiT 22.77 GB with reserve + run peak 2.19 GB vs 2.61 GB free: streaming
+1796806054.213 [INF] [Duo] Block 3: 2 denoise steps in 12654 ms, commit 6318 ms.
+1796806054.221 [INF] [Duo] Device memory at a Video decode (weights uploaded per operation): free 2551 MB of 24082 MB, pool reserved 7392 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806077.849 [INF] [Duo] Video decode 23628 ms.
+1796806077.858 [INF] [Duo] Device memory at a Audio decode (weights uploaded per operation): free 2551 MB of 24082 MB, pool reserved 7392 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806077.996 [INF] [Duo] Audio decode 138 ms.
+1796806079.064 [INF] [Duo] DiT 22.77 GB with reserve + run peak 2.19 GB vs 2.68 GB free: streaming
+1796806098.030 [INF] [Duo] Block 4: 2 denoise steps in 12663 ms, commit 6301 ms.
+1796806098.038 [INF] [Duo] Device memory at a Video decode (weights uploaded per operation): free 2711 MB of 24082 MB, pool reserved 7232 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806121.621 [INF] [Duo] Video decode 23583 ms.
+1796806121.629 [INF] [Duo] Device memory at a Audio decode (weights uploaded per operation): free 2711 MB of 24082 MB, pool reserved 7232 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806121.769 [INF] [Duo] Audio decode 140 ms.
+1796806122.996 [INF] [Duo] DiT 22.77 GB with reserve + run peak 2.19 GB vs 2.84 GB free: streaming
+1796806142.008 [INF] [Duo] Block 5: 2 denoise steps in 12676 ms, commit 6334 ms.
+1796806142.016 [INF] [Duo] Device memory at a Video decode (weights uploaded per operation): free 2583 MB of 24082 MB, pool reserved 7360 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806165.566 [INF] [Duo] Video decode 23551 ms.
+1796806165.574 [INF] [Duo] Device memory at a Audio decode (weights uploaded per operation): free 2574 MB of 24082 MB, pool reserved 7360 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806165.712 [INF] [Duo] Audio decode 138 ms.
+1796806165.914 [INF] [Duo] Device memory at a Video decode (weights uploaded per operation): free 2574 MB of 24082 MB, pool reserved 7360 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806189.534 [INF] [Duo] Video decode 23621 ms.
+1796806189.542 [INF] [Duo] Device memory at a Audio decode (weights uploaded per operation): free 2575 MB of 24082 MB, pool reserved 7360 MB (used 5309 MB), weights 276 MB, activations 4017 MB.
+1796806189.681 [INF] [Duo] Audio decode 138 ms.

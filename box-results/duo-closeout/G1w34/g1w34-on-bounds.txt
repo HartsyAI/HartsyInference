@@ -1,0 +1,6 @@
+chunks done 1 at +200 s: md0 33543 MiB since the previous boundary; RssFile 3.14 GiB; DiT resident 0.0%; Intent cache resident 0.0%; MemFree 5.69 GiB; Cached 37.96 GiB
+chunks done 2 at +262 s: md0 8234 MiB since the previous boundary; RssFile 3.15 GiB; DiT resident 0.0%; Intent cache resident 0.0%; MemFree 0.42 GiB; Cached 43.11 GiB
+chunks done 3 at +308 s: md0 0 MiB since the previous boundary; RssFile 3.15 GiB; DiT resident 0.0%; Intent cache resident 0.0%; MemFree 0.56 GiB; Cached 42.92 GiB
+chunks done 4 at +354 s: md0 0 MiB since the previous boundary; RssFile 3.15 GiB; DiT resident 0.0%; Intent cache resident 0.0%; MemFree 0.55 GiB; Cached 42.93 GiB
+chunks done 5 at +395 s: md0 0 MiB since the previous boundary; RssFile 3.15 GiB; DiT resident 0.0%; Intent cache resident 0.0%; MemFree 0.55 GiB; Cached 42.94 GiB
+chunks done 6 at +442 s: md0 0 MiB since the previous boundary; RssFile 3.15 GiB; DiT resident 0.0%; Intent cache resident 0.0%; MemFree 0.75 GiB; Cached 42.94 GiB

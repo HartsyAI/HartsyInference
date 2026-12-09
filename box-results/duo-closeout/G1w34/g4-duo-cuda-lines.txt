@@ -1,0 +1,4 @@
+1796807517.060 [WRN] [Qwen3-VL] Stage 1 (CUDA (NVIDIA GeForce RTX 3060, SM 8.6)) needs about 8219 MiB for 28 layers and their 4096-token KV; 7889 MiB is free past the reserve, so the rest is uploaded per use.
+1796807517.061 [INF] [Qwen3-VL] Layer split: CUDA (NVIDIA GeForce RTX 4090, SM 8.9)[0,36) + CUDA (NVIDIA GeForce RTX 3060, SM 8.6)[36,64), about 293 MiB per layer with its KV.
+1796807517.116 [INF] [Qwen3-VL] 448 weights convert (448 Plain→Q4_K); 259 are used as stored.
+1796807517.146 [INF] [Qwen3-VL] Mapped the quant cache '/mnt/model-storage/scratch/quant-io/cache/intent-q4_k.gguf' (16740 MB).

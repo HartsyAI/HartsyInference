@@ -1,0 +1,7 @@
+chunk	decision	source	interrupted	user_text	assistant_text	asr_ms	intent_ms	denoise_ms	decode_ms	wall_ms	end_to_end_ms	real_time_factor
+0	wait	forced_wait_forward	False	Hello there.	<wait>	108.4	808.2	69761.2	7.8	70627.5	70735.9	99.86
+1	wait	intent_greedy	False	<blank>	<wait>	44.1	770.3	18867.3	65795.0	85448.3	85492.4	120.70
+2	wait	intent_greedy	False	 Please	<wait>	76.0	778.1	120355.3	24310.3	145459.9	145535.9	205.46
+3	wait	intent_greedy	False	 turn the lights on	<wait>	80.3	769.1	119587.2	25395.0	145764.7	145845.0	205.90
+4	speak	intent_greedy	False	 in the kitchen.	<speak>Okay,	103.4	866.2	111990.3	23513.3	136383.5	136486.9	192.69
+5	speak	intent_greedy	False	<blank>	<speak> I'm on it.	105.9	1009.0	89988.5	58623.4	149634.7	149740.6	211.40
