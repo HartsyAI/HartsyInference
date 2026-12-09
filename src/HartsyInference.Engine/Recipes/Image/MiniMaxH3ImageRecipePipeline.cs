@@ -175,7 +175,8 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
     private MiniMaxH3TextEncoder.Result EncodePromptCached(string prompt)
     {
         MiniMaxH3TextEncoding.Encoded presentation = PresentPrompt(_tokenizer, prompt);
-        PromptEncodingKey key = PromptEncodingKey.For(presentation, null, KnobProfileScope.Current);
+        PromptEncodingKey key = PromptEncodingKey.For(presentation, null, KnobProfileScope.Current,
+            KnobStore.Generation);
         MiniMaxH3TextEncoder.Result? cached = _promptCache.Get(key);
         if (cached is not null)
         {

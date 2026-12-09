@@ -23,7 +23,7 @@ public sealed class PromptEncodingCacheTests
     }
 
     internal static PromptEncodingKey Key(string prompt) =>
-        PromptEncodingKey.For(MiniMaxH3TextEncoding.Build(PromptEncodingKeyTests.FakeTokenizer, prompt), null, null);
+        PromptEncodingKey.For(MiniMaxH3TextEncoding.Build(PromptEncodingKeyTests.FakeTokenizer, prompt), null, null, 0);
 
     [Fact]
     public void AHitIsBitIdenticalToTheStoredEncode()

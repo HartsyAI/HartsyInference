@@ -16,9 +16,11 @@ namespace HartsyInference.Engine.Recipes;
 /// <para>Encoder identity is not in the key. A <see cref="PromptEncodingCache"/> belongs to one pipeline instance, and
 /// the engine already keys pipelines on their components (text-encoder file, LoRA stack), so one cache only ever sees
 /// one checkpoint and one backend.</para>
-/// <para>Knob overrides set host-wide (<c>KnobStore.Set</c>, the settings file, a run profile) are not in the key; only
-/// the per-request <see cref="KnobProfileScope"/> profile is, because that is the layer that can differ between two
-/// requests served by the same pipeline.</para></remarks>
+/// <para>Knobs enter in two parts. The per-request <see cref="KnobProfileScope"/> profile is hashed by value. Host-wide
+/// layers (<c>KnobStore.Set</c>, the settings file and its <c>PUT /settings/engine</c> saves, a run profile) enter as
+/// <see cref="KnobStore.Generation"/>, a counter bumped on every change, so a live settings change such as
+/// <c>vram.sdpaForceTiled</c> makes the next request miss. The counter also moves for knobs that cannot affect the
+/// encoder; that costs an occasional extra encode, never a stale hit.</para></remarks>
 internal sealed class PromptEncodingKey : IEquatable<PromptEncodingKey>
 {
     private const string Domain = "minimax-h3-text-encode/v1";
@@ -33,9 +35,10 @@ internal sealed class PromptEncodingKey : IEquatable<PromptEncodingKey>
     }
 
     /// <summary>The key for encoding <paramref name="presentation"/> with <paramref name="visionInputs"/> (one per vision
-    /// block, in order) under <paramref name="knobs"/>.</summary>
+    /// block, in order) under the request profile <paramref name="knobs"/> and the host-wide
+    /// <paramref name="knobGeneration"/> (<see cref="KnobStore.Generation"/>, passed in so tests can hold it fixed).</summary>
     internal static PromptEncodingKey For(MiniMaxH3TextEncoding.Encoded presentation, IReadOnlyList<Tensor>? visionInputs,
-        KnobProfile? knobs)
+        KnobProfile? knobs, long knobGeneration)
     {
         ArgumentNullException.ThrowIfNull(presentation);
         using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -85,6 +88,7 @@ internal sealed class PromptEncodingKey : IEquatable<PromptEncodingKey>
             hash.AppendData(bytes);
         }
 
+        AppendLong(hash, knobGeneration);
         if (knobs is null)
         {
             AppendInt(hash, 0);

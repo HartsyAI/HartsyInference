@@ -41,12 +41,13 @@ public sealed class PromptEncodingKeyTests
 
     /// <summary>One conditioned presentation: a picture, an audio label, then the prompt, with one vision input.</summary>
     private static PromptEncodingKey Baseline(Func<string, IReadOnlyList<int>>? tokenizer = null, string prompt = "a (red:1.2) fox",
-        IReadOnlyList<Condition>? conditions = null, Tensor? vision = null, KnobProfile? knobs = null, bool weighted = true)
+        IReadOnlyList<Condition>? conditions = null, Tensor? vision = null, KnobProfile? knobs = null, bool weighted = true,
+        long generation = 0)
     {
         conditions ??= [MiniMaxH3TextEncoding.Image(4), MiniMaxH3TextEncoding.Audio()];
         MiniMaxH3TextEncoding.Encoded presentation =
             MiniMaxH3TextEncoding.Build(tokenizer ?? FakeTokenizer, prompt, conditions, weighted);
-        return PromptEncodingKey.For(presentation, [vision ?? Rgb(4, 6)], knobs);
+        return PromptEncodingKey.For(presentation, [vision ?? Rgb(4, 6)], knobs, generation);
     }
 
     [Fact]
@@ -75,6 +76,7 @@ public sealed class PromptEncodingKeyTests
         "vision input dtype",
         "knob profile present",
         "knob profile value",
+        "host-wide knob generation",
     ];
 
     [Theory]
@@ -100,6 +102,7 @@ public sealed class PromptEncodingKeyTests
             "vision input dtype" => Baseline(vision: Rgb(4, 6).CastTo(DType.F16)),
             "knob profile present" => Baseline(knobs: KnobProfile.Create("empty")),
             "knob profile value" => Baseline(knobs: Profile("numerics.sdpaTile", "128")),
+            "host-wide knob generation" => Baseline(generation: 1),
             _ => throw new ArgumentOutOfRangeException(nameof(mutation)),
         };
 

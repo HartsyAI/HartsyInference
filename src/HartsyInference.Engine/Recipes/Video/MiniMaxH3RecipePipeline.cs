@@ -629,17 +629,15 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) EncodePrompts(string prompt,
         IReadOnlyList<MiniMaxH3TextEncoding.Condition> conditions, IReadOnlyList<Tensor> visionInputs, string? negativeText)
     {
-        HartsyInference.Core.Configuration.KnobProfile? knobs = HartsyInference.Core.Configuration.KnobProfileScope.Current;
-        IReadOnlyList<Tensor>? vision = visionInputs.Count == 0 ? null : visionInputs;
-        MiniMaxH3TextEncoding.Encoded positive =
-            MiniMaxH3TextEncoding.Build(_tokenizer, prompt, conditions.Count == 0 ? null : conditions);
-        MiniMaxH3TextEncoding.Encoded? negative =
-            negativeText is null ? null : MiniMaxH3TextEncoding.Build(_tokenizer, negativeText);
+        (MiniMaxH3PromptEncodes.Presented positive, MiniMaxH3PromptEncodes.Presented? negative) =
+            MiniMaxH3PromptEncodes.Present(_tokenizer.EncodeRawByteLevel, prompt, conditions, visionInputs, negativeText,
+                HartsyInference.Core.Configuration.KnobProfileScope.Current,
+                HartsyInference.Core.Configuration.KnobStore.Generation);
         return MiniMaxH3PromptEncodes.Resolve(_promptCache,
-            new MiniMaxH3PromptEncodes.Encode(PromptEncodingKey.For(positive, vision, knobs),
-                () => _textEncoder.Encode(_textEncoderBackend, positive, vision)),
-            negative is null ? null : new MiniMaxH3PromptEncodes.Encode(PromptEncodingKey.For(negative, null, knobs),
-                () => _textEncoder.Encode(_textEncoderBackend, negative, null)),
+            new MiniMaxH3PromptEncodes.Encode(positive.Key,
+                () => _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision)),
+            negative is null ? null : new MiniMaxH3PromptEncodes.Encode(negative.Key,
+                () => _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision)),
             preload: () => _textEncoderBackend.PreloadWeights(_textEncoder.EnumerateWeights()),
             // Load-bearing when the encoder sits on another device: the DiT's first read of these hidden states faults
             // them back from here, and a fault does not await this device's stream.
