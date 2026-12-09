@@ -14,6 +14,12 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
 {
     private readonly FluxConfig _config;
+
+    /// <summary>The configuration this transformer was built from.</summary>
+    public FluxConfig Config => _config;
+
+    /// <summary>Whether the damped F16 block loop is active (numerics.ditF16, and the config allows it): the activations are then F16, else F32.</summary>
+    public bool F16BlockLoop => _f16Mode;
     private readonly FluxDoubleStreamBlock[] _doubleBlocks;
     private readonly FluxSingleStreamBlock[] _singleBlocks;
     private readonly FluxRope _rope;
@@ -36,6 +42,10 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     // txt_in: Linear(context_in_dim=4096, hidden_size=3072)
     private Tensor? _contextEmbedWeight, _contextEmbedBias;
 
+    // Optional RMSNorm over the text features before txt_in (Ovis-Image: context_embedder_norm)
+    private Tensor? _contextNormWeight;
+    private bool _ownsContextNormWeight;
+
     // Timestep embedding MLP: sinusoidal → Linear → SiLU → Linear
     private Tensor? _timestepLinear1Weight, _timestepLinear1Bias;
     private Tensor? _timestepLinear2Weight, _timestepLinear2Bias;
@@ -55,6 +65,11 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     public FluxTransformer(FluxConfig config)
     {
         _config = config;
+        foreach (int axis in config.TextPositionAxes)
+        {
+            if (axis < 0 || axis >= 3)
+                throw new ArgumentOutOfRangeException(nameof(config), axis, "FluxConfig.TextPositionAxes entries must be RoPE axes 0 to 2.");
+        }
 
         int mlpDim = (int)(config.HiddenSize * config.MlpRatio);
 
@@ -63,14 +78,14 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         {
             _doubleBlocks[i] = new FluxDoubleStreamBlock(
                 config.HiddenSize, config.NumHeads, mlpDim,
-                config.QkvBias, config.QkNormEps);
+                config.QkvBias, config.QkNormEps, config.GatedMlp);
         }
 
         _singleBlocks = new FluxSingleStreamBlock[config.DepthSingleBlocks];
         for (int i = 0; i < config.DepthSingleBlocks; i++)
         {
             _singleBlocks[i] = new FluxSingleStreamBlock(
-                config.HiddenSize, config.NumHeads, mlpDim, config.QkNormEps);
+                config.HiddenSize, config.NumHeads, mlpDim, config.QkNormEps, config.GatedMlp);
         }
 
         _rope = new FluxRope(config.AxesDim, config.Theta, InvalidateStepGraph);
@@ -80,8 +95,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
         // Schnell's 4-step chain amplifies 16-bit rounding, so its DiT runs in F32 (dev keeps the F16 path).
-        bool schnell = !_config.GuidanceEmbed;
-        _f16Mode = DitDtype.Act == DType.F16 && !schnell;
+        bool schnell = _config.DistilledShortChain;
+        _f16Mode = DitDtype.Act == DType.F16 && !schnell && _config.AllowF16Loop;
         float branchDamp = _f16Mode ? ChromaF16.ResidualDamp : 1.0f;
 
         // The native fp8 GEMM quantizes each input to e4m3 with one per-tensor scale; Flux keeps it off by default.
@@ -108,6 +123,13 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         // Text input projection (context_embedder)
         _contextEmbedWeight = weights["context_embedder.weight"];
         _contextEmbedBias = weights["context_embedder.bias"];
+        if (_config.ContextNorm)
+        {
+            // RmsNorm reads its weight as floats, so a BF16/F16 checkpoint scale is widened once here (as QkNorm does).
+            Tensor norm = weights["context_embedder_norm.weight"];
+            _contextNormWeight = TensorCasts.EnsureF32(norm);
+            _ownsContextNormWeight = !ReferenceEquals(_contextNormWeight, norm);
+        }
 
         if (_f16Mode)
         {
@@ -122,16 +144,19 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
                 $"[Flux] F16 block loop active (residual damp 1/{1.0f / ChromaF16.ResidualDamp:F0})");
         }
 
-        _timestepLinear1Weight = weights["time_text_embed.timestep_embedder.linear_1.weight"];
-        _timestepLinear1Bias = weights["time_text_embed.timestep_embedder.linear_1.bias"];
-        _timestepLinear2Weight = weights["time_text_embed.timestep_embedder.linear_2.weight"];
-        _timestepLinear2Bias = weights["time_text_embed.timestep_embedder.linear_2.bias"];
+        _timestepLinear1Weight = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_1.weight"];
+        _timestepLinear1Bias = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_1.bias"];
+        _timestepLinear2Weight = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_2.weight"];
+        _timestepLinear2Bias = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_2.bias"];
 
-        // Pooled text projection MLP
-        _textLinear1Weight = weights["time_text_embed.text_embedder.linear_1.weight"];
-        _textLinear1Bias = weights["time_text_embed.text_embedder.linear_1.bias"];
-        _textLinear2Weight = weights["time_text_embed.text_embedder.linear_2.weight"];
-        _textLinear2Bias = weights["time_text_embed.text_embedder.linear_2.bias"];
+        // Pooled text projection MLP (absent on models that condition on the text sequence alone)
+        if (_config.PooledVector)
+        {
+            _textLinear1Weight = weights["time_text_embed.text_embedder.linear_1.weight"];
+            _textLinear1Bias = weights["time_text_embed.text_embedder.linear_1.bias"];
+            _textLinear2Weight = weights["time_text_embed.text_embedder.linear_2.weight"];
+            _textLinear2Bias = weights["time_text_embed.text_embedder.linear_2.bias"];
+        }
 
         // Optional guidance embedding (Dev only)
         if (_config.GuidanceEmbed)
@@ -178,6 +203,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         if (_xEmbedBias is not null) yield return _xEmbedBias;
         if (_contextEmbedWeight is not null) yield return _contextEmbedWeight;
         if (_contextEmbedBias is not null) yield return _contextEmbedBias;
+        if (_contextNormWeight is not null) yield return _contextNormWeight;
         if (_timestepLinear1Weight is not null) yield return _timestepLinear1Weight;
         if (_timestepLinear1Bias is not null) yield return _timestepLinear1Bias;
         if (_timestepLinear2Weight is not null) yield return _timestepLinear2Weight;
@@ -269,7 +295,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     /// reference tokens; pipelines route ControlNet steps through the eager host path (never the step graph).</param>
     /// <returns>Predicted velocity [B, imgSeqLen, 64].</returns>
     public Tensor Forward(IBackend backend, Tensor packedLatent, Tensor t5Embeddings, float sigma,
-        Tensor clipPooled, float guidanceScale, int txtSeqLen, int hPacked, int wPacked, Tensor? attnBias = null,
+        Tensor? clipPooled, float guidanceScale, int txtSeqLen, int hPacked, int wPacked, Tensor? attnBias = null,
         int refSeqLen = 0, int refHPacked = 0, int refWPacked = 0,
         Adapters.FluxControlNetResiduals? controlNetResiduals = null, DeviceFeatureCache? stepCache = null)
     {
@@ -289,7 +315,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     /// a single-region split crosses the concatenated x+temb. The pipeline is responsible for routing excluded
     /// feature combinations to the unsharded path — this method throws on them.</summary>
     public Tensor ForwardSharded(IBackend backendA, IBackend backendB, Tensor packedLatent, Tensor t5Embeddings,
-        float sigma, Tensor clipPooled, float guidanceScale, int txtSeqLen, int hPacked, int wPacked, int splitBlock)
+        float sigma, Tensor? clipPooled, float guidanceScale, int txtSeqLen, int hPacked, int wPacked, int splitBlock)
     {
         int totalBlocks = _config.Depth + _config.DepthSingleBlocks;
         if (splitBlock <= 0 || splitBlock >= totalBlocks)
@@ -310,7 +336,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         Tensor img = new Tensor(new TensorShape(batch, imgSeqLen, hidden), DType.F32);
         backendA.Linear(img, packedLatent, _xEmbedWeight!, _xEmbedBias);
         Tensor txt = new Tensor(new TensorShape(batch, txtSeqLen, hidden), DType.F32);
-        backendA.Linear(txt, t5Embeddings, _contextEmbedWeight!, _contextEmbedBias);
+        ProjectContext(backendA, txt, t5Embeddings);
         // FluxRope keys its GPU cos/sin tables per backend, so one shared _rope serves both ranges.
         EnsureRope(txtSeqLen, hPacked, wPacked, 0, 0, 0);
 
@@ -434,6 +460,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         int imgSeqLen = (int)packedLatent.Shape[1];
         int totalSeqLen = txtSeqLen + imgSeqLen;
         int hidden = _config.HiddenSize;
+        if (controlNetResiduals is not null && _config.TextPositionAxes.Length > 0)
+            throw new NotSupportedException("Flux ControlNet residuals are built for all-zero text position ids; this configuration sets FluxConfig.TextPositionAxes.");
         // Kontext: packedLatent is [noise ; reference] concatenated along the sequence. The reference tokens
         // condition the model (channel-0=1 in RoPE) but are NOT denoised — the final output keeps only the
         // leading noise tokens. noiseSeqLen = imgSeqLen - refSeqLen.
@@ -447,7 +475,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         // ── 2. Project text tokens: [B, txtSeqLen, 4096] → [B, txtSeqLen, 3072] ──
         TensorShape txtTokShape = new TensorShape(batch, txtSeqLen, hidden);
         Tensor txtTokens = new Tensor(txtTokShape, DType.F32);
-        backend.Linear(txtTokens, t5Embeddings, _contextEmbedWeight!, _contextEmbedBias);
+        ProjectContext(backend, txtTokens, t5Embeddings);
 
         // ── 4. Precompute RoPE for this resolution — sig-cached (Precompute rebuilds the host trig
         //       tables AND re-uploads the GPU cos/sin tables; it ran EVERY forward before) ──
@@ -730,7 +758,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     /// are step-invariant and pinned. <c>callerOwns</c> false = transformer-owned fixed velocity buffer,
     /// rewritten next step. Kontext (refSeqLen>0) and attnBias paths stay eager via <see cref="Forward"/>.</summary>
     public (Tensor velocity, bool callerOwns) ForwardGraphable(IBackend backend, Tensor packedLatent,
-        Tensor t5Embeddings, float sigma, Tensor clipPooled, float guidanceScale,
+        Tensor t5Embeddings, float sigma, Tensor? clipPooled, float guidanceScale,
         int txtSeqLen, int hPacked, int wPacked, DeviceFeatureCache? stepCache = null)
     {
         int batch = (int)packedLatent.Shape[0];
@@ -756,7 +784,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             ^ ((long)txtSeqLen * 2654435761L)
             ^ ((long)BitConverter.SingleToInt32Bits(guidanceScale) << 13)
             ^ ((long)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(t5Embeddings) << 17)
-            ^ ((long)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(clipPooled) << 31);
+            ^ ((long)(clipPooled is null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(clipPooled)) << 31);
         bool ownerLost = !ReferenceEquals(backend.StepGraphOwner, this);
         if (sig != _graphSig || ownerLost)
         {
@@ -789,7 +817,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             }
             // Pin step-invariant conditioning as device-resident: pipelines host-materialize their prompt
             // caches, and a per-step PAGEABLE re-upload is an internally-syncing copy that breaks capture.
-            backend.PreloadWeights(new List<Tensor> { t5Embeddings, clipPooled });
+            backend.PreloadWeights(clipPooled is null ? new List<Tensor> { t5Embeddings } : new List<Tensor> { t5Embeddings, clipPooled });
             EnsureRope(txtSeqLen, hPacked, wPacked, 0, 0, 0);
         }
         int outDim = _projOutWeight is not null ? (int)_projOutWeight.Shape[0] : 64;
@@ -836,7 +864,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     /// <summary>The captured (or capture-warming) step body: temb from the fixed device sin buffers, then
     /// the full forward, landing the velocity in the fixed pre-capture buffer via <c>CopyInto</c>.</summary>
     private void RunStepIntoFixed(IBackend backend, Tensor packedLatent, Tensor t5Embeddings,
-        Tensor clipPooled, int txtSeqLen, int hPacked, int wPacked)
+        Tensor? clipPooled, int txtSeqLen, int hPacked, int wPacked)
     {
         Tensor temb = ComputeTembFromSin(backend, _sinFixed!, _guidanceSinFixed, clipPooled, 1);
         Tensor v = ForwardWithTemb(backend, packedLatent, t5Embeddings, temb, txtSeqLen, hPacked, wPacked,
@@ -853,9 +881,13 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             ^ ((long)refSeqLen << 16) ^ ((long)refHPacked << 8) ^ (long)refWPacked ^ 0x5F0F5F0F;
         if (sig == _ropeSig)
             return;
-        Tensor posIds = refSeqLen > 0
+        if (refSeqLen > 0 && _config.TextPositionAxes.Length > 0 && _config.PositionIds == FluxPositionIdLayout.Flux)
+            throw new NotSupportedException("Kontext reference tokens assume all-zero text position ids; this configuration sets FluxConfig.TextPositionAxes.");
+        Tensor posIds = _config.PositionIds == FluxPositionIdLayout.LongCat
+            ? FluxRope.BuildPositionIdsLongCat(txtSeqLen, hPacked, wPacked, refHPacked, refWPacked)
+            : refSeqLen > 0
             ? FluxRope.BuildPositionIdsKontext(txtSeqLen, hPacked, wPacked, refHPacked, refWPacked)
-            : FluxRope.BuildPositionIds(txtSeqLen, hPacked, wPacked);
+            : FluxRope.BuildPositionIds(txtSeqLen, hPacked, wPacked, _config.TextPositionAxes);
         try
         {
             _rope.Precompute(posIds);
@@ -867,7 +899,21 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         _ropeSig = sig;
     }
 
-    private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, Tensor clipPooled, float guidanceScale, int batch)
+    /// <summary>Projects the text features into the model width: [RMSNorm] then txt_in. Writes into <paramref name="output"/> ([B, T, hidden]).</summary>
+    private void ProjectContext(IBackend backend, Tensor output, Tensor features)
+    {
+        if (_contextNormWeight is null)
+        {
+            backend.Linear(output, features, _contextEmbedWeight!, _contextEmbedBias);
+            return;
+        }
+        Tensor normed = new Tensor(features.Shape, features.DType);
+        backend.RmsNorm(normed, features, _contextNormWeight, _config.ContextNormEps);
+        backend.Linear(output, normed, _contextEmbedWeight!, _contextEmbedBias);
+        normed.Dispose();
+    }
+
+    private Tensor ComputeTimestepEmbedding(IBackend backend, float sigma, Tensor? clipPooled, float guidanceScale, int batch)
     {
         // Sinusoidal timestep embedding: Flux uses time_factor=1000; sigma in [0,1] scales to [0,1000].
         TensorShape sinShape = new TensorShape(batch, 256);
@@ -890,7 +936,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     /// <summary>temb MLP core from (already-built) sinusoidal embeddings: timestep MLP + pooled-CLIP MLP
     /// (+ optional guidance MLP), all device ops — the step-graph path feeds FIXED device sin buffers so
     /// the whole temb compute is capturable.</summary>
-    private Tensor ComputeTembFromSin(IBackend backend, Tensor sinEmbed, Tensor? guidanceSin, Tensor clipPooled, int batch)
+    private Tensor ComputeTembFromSin(IBackend backend, Tensor sinEmbed, Tensor? guidanceSin, Tensor? clipPooled, int batch)
     {
         int hidden = _config.HiddenSize;
         TensorShape hidShape = new TensorShape(batch, hidden);
@@ -905,20 +951,29 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         backend.Linear(tEmb, t1Act, _timestepLinear2Weight!, _timestepLinear2Bias);
         t1Act.Dispose();
 
-        // Pooled text (CLIP) MLP: Linear(768, hidden) → SiLU → Linear(hidden, hidden)
-        Tensor p1 = new Tensor(hidShape, DType.F32);
-        backend.Linear(p1, clipPooled, _textLinear1Weight!, _textLinear1Bias);
-        Tensor p1Act = new Tensor(hidShape, DType.F32);
-        backend.Silu(p1Act, p1);
-        p1.Dispose();
-        Tensor pEmb = new Tensor(hidShape, DType.F32);
-        backend.Linear(pEmb, p1Act, _textLinear2Weight!, _textLinear2Bias);
-        p1Act.Dispose();
+        // Pooled text (CLIP) MLP: Linear(768, hidden) → SiLU → Linear(hidden, hidden); a vector-free model's temb is the timestep MLP alone
+        Tensor temb;
+        if (_config.PooledVector)
+        {
+            ArgumentNullException.ThrowIfNull(clipPooled, "clipPooled (this configuration has PooledVector = true)");
+            Tensor p1 = new Tensor(hidShape, DType.F32);
+            backend.Linear(p1, clipPooled!, _textLinear1Weight!, _textLinear1Bias);
+            Tensor p1Act = new Tensor(hidShape, DType.F32);
+            backend.Silu(p1Act, p1);
+            p1.Dispose();
+            Tensor pEmb = new Tensor(hidShape, DType.F32);
+            backend.Linear(pEmb, p1Act, _textLinear2Weight!, _textLinear2Bias);
+            p1Act.Dispose();
 
-        Tensor temb = new Tensor(hidShape, DType.F32);
-        backend.Add(temb, tEmb, pEmb);
-        tEmb.Dispose();
-        pEmb.Dispose();
+            temb = new Tensor(hidShape, DType.F32);
+            backend.Add(temb, tEmb, pEmb);
+            tEmb.Dispose();
+            pEmb.Dispose();
+        }
+        else
+        {
+            temb = tEmb;
+        }
 
         if (guidanceSin is not null && _guidanceLinear1Weight != null)
         {
@@ -1102,6 +1157,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
                 _xEmbedBias = null;
                 _contextEmbedWeight = null;
                 _contextEmbedBias = null;
+                if (_ownsContextNormWeight) _contextNormWeight?.Dispose();
+                _contextNormWeight = null;
                 _timestepLinear1Weight = null;
                 _timestepLinear1Bias = null;
                 _timestepLinear2Weight = null;

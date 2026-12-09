@@ -139,6 +139,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
         MiniMaxH3VideoVaeDecoder? constructedVideoVae = null;
         MiniMaxH3AudioVaeDecoder? constructedAudioVae = null;
         MiniMaxH3AudioVaeEncoder? constructedAudioVaeEncoder = null;
+        MiniMaxH3VideoVaeEncoder? constructedVideoVaeEncoder = null;
         MiniMaxH3TextEncoder? constructedTextEncoder = null;
         try
         {
@@ -199,6 +200,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             (MiniMaxH3VideoVaeDecoder videoVae, MiniMaxH3VideoVaeEncoder? videoVaeEncoder) =
                 LoadVideoVae(assets.VideoVae, loaders);
             constructedVideoVae = videoVae;
+            constructedVideoVaeEncoder = videoVaeEncoder;
             (MiniMaxH3AudioVaeDecoder? audioVae, MiniMaxH3AudioVaeEncoder? audioVaeEncoder) =
                 LoadAudioVae(assets.AudioVae, loaders);
             constructedAudioVae = audioVae;
@@ -300,6 +302,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 pddAdapter?.Dispose();
                 constructedTransformer?.Dispose();
             }
+            constructedVideoVaeEncoder?.Dispose();
             constructedAudioVaeEncoder?.Dispose();
             constructedTextEncoder?.Dispose();
             loraStack?.Dispose();
@@ -510,13 +513,14 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 File.Exists(source) ? File.ReadAllText(source) : null)
             : MiniMaxH3VideoVaeConfig.Detect(weights);
         MiniMaxH3VideoVaeDecoder decoder = new MiniMaxH3VideoVaeDecoder(config);
+        MiniMaxH3VideoVaeEncoder? encoder = null;
         try
         {
             decoder.LoadWeights(weights);
-            MiniMaxH3VideoVaeEncoder? encoder = null;
             if (MiniMaxH3VideoVaeConfig.MatchesEncoder(weights))
             {
-                // The encoder only borrows checkpoint tensors and owns no persistent allocations of its own.
+                // The encoder's convolutions hold their own weight copies, so its owner must dispose it
+                // (MiniMaxH3RecipePipeline does; Duo's codecs do not yet).
                 encoder = new MiniMaxH3VideoVaeEncoder(config);
                 encoder.LoadWeights(weights);
             }
@@ -527,7 +531,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
         }
         catch
         {
-            // Construction has not returned yet, so the outer ownership-transfer guard cannot see this decoder.
+            // Construction has not returned yet, so the outer ownership-transfer guard cannot see this decoder or encoder.
+            encoder?.Dispose();
             decoder.Dispose();
             throw;
         }

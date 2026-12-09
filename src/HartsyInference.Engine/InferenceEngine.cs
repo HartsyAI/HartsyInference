@@ -776,8 +776,12 @@ public sealed class InferenceEngine : IInferenceEngine
             ModelArchitecture.StableDiffusion3 => "sd3",
             ModelArchitecture.Flux1 => "flux1",
             ModelArchitecture.Flux2 => "flux2",
+            // Explicit: the fallback would lowercase to "longcatimage", which no recipe matches.
+            ModelArchitecture.LongCatImage => "longcat-image",
             ModelArchitecture.Flux3 => "flux3",
             ModelArchitecture.MossImage => "moss-image",
+            // Explicit: the fallback would lowercase to "ovisimage", which no recipe matches.
+            ModelArchitecture.OvisImage => "ovis-image",
             ModelArchitecture.AuraFlow => "auraflow",
             ModelArchitecture.Chroma => "chroma",
             ModelArchitecture.MiniMaxH3 => "minimax-h3",

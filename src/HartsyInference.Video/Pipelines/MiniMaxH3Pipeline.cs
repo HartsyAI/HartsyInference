@@ -264,6 +264,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 }
 
                 DenoiserProbe? probe = DenoiserProbe.Open(request.Steps);
+                _transformer.ResetRouteLog();
                 for (int step = 0; step < request.Steps; step++)
                 {
                     Stopwatch sw = Stopwatch.StartNew();
