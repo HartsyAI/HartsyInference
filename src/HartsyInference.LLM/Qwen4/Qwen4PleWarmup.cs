@@ -10,7 +10,8 @@ namespace HartsyInference.LLM.Qwen4;
 internal sealed unsafe class Qwen4PleWarmup : IDisposable
 {
     private const long ChunkBytes = 32L << 20;
-    private const long AutoRamFactor = 2;
+    // Warmed pages are clean file-backed pages the OS drops under pressure, so auto needs only a margin over the table, not room for every other consumer.
+    private const double AutoRamFactor = 1.25;
 
     private readonly CancellationTokenSource _cancel = new();
     private readonly Thread? _thread;
@@ -43,8 +44,8 @@ internal sealed unsafe class Qwen4PleWarmup : IDisposable
             case "on": chosen = "on"; return true;
             case "off": chosen = "off"; return false;
             case null or "" or "auto":
-                bool fits = availableRam is { } free && free >= tableBytes * AutoRamFactor;
-                chosen = fits ? "auto (on: free host RAM is at least twice the table)" : "auto (off: free host RAM is under twice the table or unknown)";
+                bool fits = availableRam is { } free && free >= (long)(tableBytes * AutoRamFactor);
+                chosen = fits ? "auto (on: free host RAM is at least 1.25 times the table)" : "auto (off: free host RAM is under 1.25 times the table or unknown)";
                 return fits;
             default: throw new ArgumentException($"vram.qwen4PleWarmup is '{mode}'; expected auto, on or off.", nameof(mode));
         }

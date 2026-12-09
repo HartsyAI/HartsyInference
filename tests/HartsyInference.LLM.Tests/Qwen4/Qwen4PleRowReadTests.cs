@@ -88,8 +88,8 @@ public sealed unsafe class Qwen4PleRowReadTests
     [Theory]
     [InlineData("on", 1, 0, true)]
     [InlineData("off", 1L << 40, 1L << 50, false)]
-    [InlineData("auto", 100, 200, true)]
-    [InlineData("auto", 100, 199, false)]
+    [InlineData("auto", 100, 125, true)]
+    [InlineData("auto", 100, 124, false)]
     [InlineData(null, 100, 1000, true)]
     public void Decide_FollowsTheModeAndTheFreeRam(string? mode, long table, long free, bool expected)
     {
