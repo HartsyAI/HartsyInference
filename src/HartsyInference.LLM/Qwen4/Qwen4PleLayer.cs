@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HartsyInference.Core.Backends;
 
 namespace HartsyInference.LLM.Qwen4;
@@ -11,6 +12,7 @@ namespace HartsyInference.LLM.Qwen4;
 internal sealed class Qwen4PleLayer
 {
     private static readonly ParallelOptions ReadOptions = new() { MaxDegreeOfParallelism = 16 };
+    private static readonly long SlowPassTicks = Stopwatch.Frequency / 1000;
 
     private readonly int _d, _n, _D, _E, _K, _dil, _ngram, _headsPerNgram, _eos, _heads, _width;
     private readonly float _eps;
@@ -21,6 +23,7 @@ internal sealed class Qwen4PleLayer
     private readonly long[] _shardStart;
     private readonly int[] _shardRows;
     private readonly bool _concurrentReads;
+    private bool _slowReads;
 
     private Qwen4PleLayer(Qwen4Config cfg, Dictionary<string, float[]> w, long[] mult, long[] headSize, long[] headOffset,
         IRowTable[] shardFile, string[] shardKey, long[] shardStart, int[] shardRows, int width, string prefix)
@@ -142,7 +145,7 @@ internal sealed class Qwen4PleLayer
                 }
             }
         }
-        ReadRows(flat, emb);
+        ReadRows(flat, emb, profile);
 
         // Key and value from the embedding; query from the stream; gate per stream.
         float[] keyN = new float[T * _D], gv = new float[T * _D];
@@ -212,15 +215,22 @@ internal sealed class Qwen4PleLayer
 
     /// <summary>Fills <paramref name="emb"/> slot <c>i</c> (<c>width</c> values) from table row <c>flat[i]</c>; a negative index leaves the slot zero.
     /// Rows are independent, so the reads overlap when the table allows it and the result does not depend on their order.</summary>
-    private void ReadRows(long[] flat, float[] emb)
+    private void ReadRows(long[] flat, float[] emb, IBackend? profile)
     {
         int count = flat.Length;
-        // A taken hint queues every page read at once, and the decode after it is a few microseconds; without a hint the decodes themselves overlap.
-        bool hinted = _shardKey.Length == 1 && _shardFile[0].PrefetchRows(_shardKey[0], flat);
-        if (!hinted && count > 1 && _concurrentReads)
-            Parallel.For(0, count, ReadOptions, i => ReadSlot(flat, emb, i));
-        else
-            for (int i = 0; i < count; i++) ReadSlot(flat, emb, i);
+        bool hinted;
+        using (StageProfiler.Scope hintStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_hint"))
+        {
+            // A taken hint queues every page read at once, and the decode after it is a few microseconds; a table that knows it is resident takes it for free.
+            hinted = _shardKey.Length == 1 && _shardFile[0].PrefetchRows(_shardKey[0], flat);
+        }
+        using StageProfiler.Scope decodeStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_decode");
+        // Without a hint the decodes overlap, but only once serial passes have proved slow: a pass over resident rows costs less than the hand-off to the pool.
+        bool overlap = !hinted && count > 1 && _concurrentReads && Volatile.Read(ref _slowReads);
+        long begin = Stopwatch.GetTimestamp();
+        if (overlap) Parallel.For(0, count, ReadOptions, i => ReadSlot(flat, emb, i));
+        else for (int i = 0; i < count; i++) ReadSlot(flat, emb, i);
+        Volatile.Write(ref _slowReads, Stopwatch.GetTimestamp() - begin > SlowPassTicks);
     }
 
     private void ReadSlot(long[] flat, float[] emb, int i)

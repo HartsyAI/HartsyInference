@@ -33,7 +33,7 @@ internal static class Qwen4GgufWeights
             Tensor? pleTable = cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight");
             Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, pleTable, cfg);
             // After the mapping in the list, so the LIFO release stops the warm-up thread before it unmaps.
-            if (pleTable is not null) owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount)));
+            if (pleTable is not null) owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount), rows.Values.First().MarkResident));
             return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned);
         }
         catch
@@ -200,6 +200,7 @@ internal static class Qwen4GgufWeights
         private const int PrefetchBatch = 64;
 
         private readonly Tensor _table;
+        private bool _resident;
         private readonly int _rowCount, _rowWidth;
         private readonly Dictionary<string, long[]> _i64;
 
@@ -248,8 +249,11 @@ internal static class Qwen4GgufWeights
             fixed (float* dst = destination) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(RowPointer(row), dst, _rowWidth);
         }
 
+        public void MarkResident() => Volatile.Write(ref _resident, true);
+
         public bool PrefetchRows(string key, ReadOnlySpan<long> rows)
         {
+            if (Volatile.Read(ref _resident)) return true;
             long rowBytes = RowBytes;
             bool taken = true, any = false;
             Span<(nint Start, long Length)> batch = stackalloc (nint, long)[PrefetchBatch];
