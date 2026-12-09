@@ -38,6 +38,13 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>Key and value rows appended so far.</summary>
     internal int Count { get; private set; }
 
+    /// <summary>Bumped whenever a buffer of this cache moves (it grew): work captured against the old addresses is stale.</summary>
+    internal int Generation { get; private set; }
+
+    /// <summary>True when one more row fits the key, value and (while the indexer waits) hidden buffers without moving them.</summary>
+    internal bool FitsOneMore => _k is not null && Count + 1 <= _k.Shape[2]
+        && (_indexerLive || _pendingHidden is not null && Count + 1 <= _pendingHidden.Shape[2]);
+
     /// <summary>True once a call needed the selection: the host indexer holds every row and takes each call's rows directly.</summary>
     internal bool IndexerLive => _indexerLive;
 
@@ -68,13 +75,50 @@ internal sealed class Qwen4AttentionCache : IDisposable
         {
             if (_indexerLive) throw new InvalidOperationException("The indexer is live: it takes the rows directly.");
             int pending = Count;
-            if (_pendingHidden is null || pending + rows > _pendingHidden.Shape[0]) GrowPending(be, Math.Max(pending + rows, 2 * pending));
-            StridedView hDst = StridedView.Of(_pendingHidden!.Shape).Slice(0, pending, rows);
+            if (_pendingHidden is null || pending + rows > _pendingHidden.Shape[2]) GrowPending(be, Math.Max(pending + rows, 2 * pending));
+            StridedView hDst = StridedView.Of(_pendingHidden!.Shape).Slice(2, pending, rows);
             be.CopyStrided(_pendingHidden, hidden, StridedCopySpec.Scatter(hDst));
             if (positions is not null)
                 for (int t = 0; t < rows; t++) _pendingPositions.AddRange([positions[t], positions[rows + t], positions[2 * rows + t]]);
         }
         Count = needed;
+    }
+
+    /// <summary><see cref="Append"/> for one decode row whose slot is the device position buffer's query offset
+    /// (<see cref="IBackend.KvCacheAppendDev"/>), so the append is the same work whatever the step: what a captured step needs. The buffers
+    /// must already hold the row (<see cref="EnsureRoomForOne"/>). Consumes <paramref name="k"/> (<c>[1, 1, kv heads, head dim]</c>),
+    /// <paramref name="v"/> (<c>[1, kv heads · head dim]</c>) and <paramref name="hidden"/> (<c>[1, hidden]</c>, null once the indexer is live).</summary>
+    internal void AppendAtDevicePosition(IBackend be, Tensor k, Tensor v, Tensor? hidden, ulong devicePos)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!FitsOneMore) throw new InvalidOperationException("The cache has no room for the row; call EnsureRoomForOne first.");
+        // One token-major row is the head-major row: the same bytes under the cache's [1, heads, 1, head dim] layout.
+        using (Tensor kh = k.IntoShape(new TensorShape(1, _kvHeads, 1, _headDim))) be.KvCacheAppendDev(_k!, kh, Count, devicePos);
+        using (Tensor vh = v.IntoShape(new TensorShape(1, _kvHeads, 1, _headDim))) be.KvCacheAppendDev(_v!, vh, Count, devicePos);
+        if (hidden is not null)
+        {
+            if (_indexerLive) throw new InvalidOperationException("The indexer is live: it takes the rows directly.");
+            using Tensor hh = hidden.IntoShape(new TensorShape(1, 1, 1, _hidden));
+            be.KvCacheAppendDev(_pendingHidden!, hh, Count, devicePos);
+        }
+        Count++;
+    }
+
+    /// <summary>Grows the buffers, before a step, so one more row fits without moving them during it.</summary>
+    internal void EnsureRoomForOne(IBackend be)
+    {
+        if (_k is null || Count + 1 > _k.Shape[2]) Grow(be, Math.Max(Count + 1, Math.Max(InitialRows, _k is null ? 0 : 2 * (int)_k.Shape[2])));
+        if (!_indexerLive && (_pendingHidden is null || Count + 1 > _pendingHidden.Shape[2])) GrowPending(be, Math.Max(Count + 1, 2 * Count));
+    }
+
+    /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run).</summary>
+    internal void CommitReplayedRow() => Count++;
+
+    /// <summary>Takes back rows counted by a step whose device work never ran (a capture that failed); the buffers did not change.</summary>
+    internal void RollBackTo(int count)
+    {
+        if (count < 0 || count > Count) throw new ArgumentOutOfRangeException(nameof(count));
+        Count = count;
     }
 
     /// <summary>Makes the host indexer live: feeds it every row appended so far (the pending hidden rows, read on the host once), so it
@@ -135,21 +179,23 @@ internal sealed class Qwen4AttentionCache : IDisposable
         }
         _k = k;
         _v = v;
+        Generation++;
     }
 
     private void GrowPending(IBackend be, int rows)
     {
         // Pending rows never outgrow the budget by more than a group plus one call: past it the indexer is live and takes rows directly.
-        Tensor grown = new(new TensorShape(Math.Max(rows, InitialRows), _hidden), DType.F32);
+        Tensor grown = new(new TensorShape(1, 1, Math.Max(rows, InitialRows), _hidden), DType.F32);
         be.ResidentAllocateKv(grown);
         int pending = Count;
         if (_pendingHidden is not null && pending > 0)
         {
-            StridedCopySpec copy = new(StridedView.Of(grown.Shape).Slice(0, 0, pending), StridedView.Of(_pendingHidden.Shape).Slice(0, 0, pending));
+            StridedCopySpec copy = new(StridedView.Of(grown.Shape).Slice(2, 0, pending), StridedView.Of(_pendingHidden.Shape).Slice(2, 0, pending));
             be.CopyStrided(grown, _pendingHidden, copy);
             be.Sync();
         }
         _pendingHidden?.Dispose();
         _pendingHidden = grown;
+        Generation++;
     }
 }

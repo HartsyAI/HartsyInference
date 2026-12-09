@@ -44,6 +44,23 @@ public sealed partial class Qwen4Model
         be.RmsNorm(qNorm, qRows, _tensors[sa + "q_norm.weight"], _cfg.RmsNormEps);
         be.RmsNorm(kNorm, kRows, _tensors[sa + "k_norm.weight"], _cfg.RmsNormEps);
 
+        // A one-token text step while every key is visible reads its position from the device: the rotation, the append and the attention
+        // are then the same device work at every position (a captured step replays it).
+        ulong devicePos = T == 1 && positions is null && allVisible ? DevicePosFor(be) : 0;
+        if (devicePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table) && table.Cos.Shape[0] > P)
+        {
+            using Tensor qRot1 = qNorm.IntoShape(new TensorShape(1, 1, Hq, hd));
+            be.Rotary(RotaryCall.DecodeStep(qRot1, table.Cos, table.Sin, R, interleaved: false, devicePos));
+            be.Rotary(RotaryCall.DecodeStep(kNorm, table.Cos, table.Sin, R, interleaved: false, devicePos));
+            cache.AppendAtDevicePosition(be, kNorm, vT, xT, devicePos);
+            using Tensor q1 = qRot1.IntoShape(new TensorShape(1, Hq, 1, hd));
+            using Tensor ctx1 = new(new TensorShape(1, Hq, 1, hd), DType.F32);
+            be.Attention(AttentionCall.FromFlashAttentionDev(ctx1, q1, cache.Keys, cache.Values, total, causal: true, qOffset: P,
+                1f / MathF.Sqrt(hd), devicePos, softcap: 0f, slidingWindow: 0));
+            // One head-major query row is the token-major context row.
+            return GateAndProject(be, ctx1.IntoShape(new TensorShape(1, Hq * hd)), gateRows, 1, Hq * hd, sa);
+        }
+
         // Rotary at the absolute positions P..P+T-1 (or the M-RoPE phases); the tables are shared by the layers of this step on one backend.
         (Tensor cosT, Tensor sinT) = RopeTables(be, P, T, positions);
         using Tensor qRot = qNorm.IntoShape(new TensorShape(1, T, Hq, hd));

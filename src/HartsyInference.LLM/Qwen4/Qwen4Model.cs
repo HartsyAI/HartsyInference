@@ -484,6 +484,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         // The host tensors and owned files are released even when a backend is already gone.
         try
         {
+            ReleaseStepGraphs();
+            ReleaseDecodeResources();
             foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
             _deviceWeights.Clear();
             foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
@@ -695,17 +697,54 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        if (T == 1 && streams is null && imageRows is null && positions is null)
+        {
+            PrepareDecodeStep(st);
+            if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+        }
         Tensor? x = null;
         try
         {
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed")) x = HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
-            for (int i = 0; i < _cfg.NumLayers; i++)
+            Tensor embedded = x;
+            x = null;
+            x = RunLayers(st, embedded, T, all, start, streams, positions);
+
+            if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
+            Tensor finalRows;
+            using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
+                (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
+            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+        }
+        catch
+        {
+            // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
+            st.Faulted = true;
+            throw;
+        }
+        finally
+        {
+            x?.Dispose();
+            ReleaseRopeTables();
+        }
+    }
+
+    /// <summary>The decoder layers <paramref name="from"/>..<paramref name="to"/>-1 over the stream <paramref name="x"/> (<c>[T, n, d]</c>,
+    /// consumed); returns the stream after the last of them. With <paramref name="pleDone"/> the first layer's PLE delta is already in
+    /// <paramref name="x"/> (a captured segment starts after it).</summary>
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions, int from = 0,
+        int to = -1, bool pleDone = false)
+    {
+        if (to < 0) to = _cfg.NumLayers;
+        try
+        {
+            for (int i = from; i < to; i++)
             {
                 IBackend be = _layerBackends[i];
-                bool boundary = i > 0 && !ReferenceEquals(be, _layerBackends[i - 1]);
-                if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
+                if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();
@@ -739,23 +778,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
                 streams?.Add(x.AsReadOnlySpan<float>().ToArray());
             }
-
-            if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
-            Tensor finalRows;
-            using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
-                (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
-            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+            return x;
         }
         catch
         {
-            // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
-            st.Faulted = true;
+            x.Dispose();
             throw;
-        }
-        finally
-        {
-            x?.Dispose();
-            ReleaseRopeTables();
         }
     }
 

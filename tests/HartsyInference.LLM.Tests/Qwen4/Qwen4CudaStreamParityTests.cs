@@ -15,6 +15,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// match the CPU backend on the same weights within <see cref="Tolerance"/>, on one stage and on two stages (two CUDA backends on the one
 /// device), with and without a host expert offload attached. A machine with no CUDA device reports each as skipped.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class Qwen4CudaStreamParityTests
 {
     private const float Tolerance = 1e-3f;
@@ -40,7 +41,13 @@ public sealed class Qwen4CudaStreamParityTests
     [InlineData("tiny", 1, Experts.DeviceCache)]
     [InlineData("tiny_ple", 1, Experts.DeviceCache)]
     [InlineData("tiny", 2, Experts.DeviceCache)]
-    public void Cuda_PrefillAndDecode_MatchCpu(string fixture, int stages, Experts experts)
+    [InlineData("tiny", 1, Experts.Resident, true)]
+    [InlineData("tiny_ple", 1, Experts.Resident, true)]
+    [InlineData("tiny_sparse", 1, Experts.Resident, true)]
+    [InlineData("tiny", 2, Experts.Resident, true)]
+    [InlineData("tiny_ple", 2, Experts.Resident, true)]
+    [InlineData("tiny", 1, Experts.HostCache, true)]
+    public void Cuda_PrefillAndDecode_MatchCpu(string fixture, int stages, Experts experts, bool stepGraph = false)
     {
         string dir = Path.Combine(Root, fixture);
         string modelDir = Path.Combine(dir, "model");
@@ -82,6 +89,7 @@ public sealed class Qwen4CudaStreamParityTests
             offloads.Add(current);
             model.AttachStageExpertOffload(current, start, end);
         }
+        model.UseStepGraph = stepGraph;
         float[][] got = Steps(model, ids);
         foreach (MoeExpertOffload o in offloads) o.Dispose();
 

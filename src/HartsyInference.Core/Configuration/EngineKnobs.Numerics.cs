@@ -360,6 +360,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeFused =
         Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops.");
 
+    /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
+    public static readonly Knob<bool> Qwen4StepGraph =
+        Bool("numerics.qwen4StepGraph", false, KnobScope.Runtime, KnobDomain.Numerics, "=1 replays the Qwen4 one-token decode step from captured CUDA graphs where its layers allow it (a stage with an expert offload, a layer past the attention budget and the n-gram layer run eagerly). The replay runs the eager step's kernels, so the results are the same. Off by default until verified on real weights: a capture is process-wide (global mode), so another thread's device allocation during it fails.");
+
     /// <summary>Optional expert-offload admission mode: a missed expert admitted after this many misses, displacing the least recently used
     /// resident; 0 keeps the default (decayed-frequency score admission and eviction).</summary>
     public static readonly Knob<int> MoeAdmitAfterMisses =

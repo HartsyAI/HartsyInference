@@ -76,13 +76,25 @@ internal static partial class CudaDriverApi
 
     // ── Kernel Launch ───────────────────────────────────────────────────
 
-    [LibraryImport(LibName)]
-    internal static partial int cuLaunchKernel(
+    [LibraryImport(LibName, EntryPoint = "cuLaunchKernel")]
+    private static partial int cuLaunchKernelNative(
         nint function,
         uint gridDimX, uint gridDimY, uint gridDimZ,
         uint blockDimX, uint blockDimY, uint blockDimZ,
         uint sharedMemBytes, nint stream,
         nint kernelParams, nint extra);
+
+    /// <summary>Launches a kernel; counted in <see cref="DriverCounters"/>, and synced after the launch when
+    /// <see cref="DriverCounters.SyncAfterLaunch"/> is set (a diagnostic that exposes each kernel's own time).</summary>
+    internal static int cuLaunchKernel(nint function, uint gridDimX, uint gridDimY, uint gridDimZ, uint blockDimX, uint blockDimY,
+        uint blockDimZ, uint sharedMemBytes, nint stream, nint kernelParams, nint extra)
+    {
+        DriverCounters.Launches++;
+        int status = cuLaunchKernelNative(function, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, stream,
+            kernelParams, extra);
+        if (status == 0 && DriverCounters.SyncAfterLaunch) status = cuStreamSynchronizeNative(stream);
+        return status;
+    }
 
     // Set a function attribute. CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8 — required to opt a kernel into
     // >48 KB dynamic shared memory (up to ~99 KB/block on sm_89), e.g. the fused flash-attention kernel's K/V/S/O tiles.
@@ -111,7 +123,14 @@ internal static partial class CudaDriverApi
     internal static partial int cuMemcpyHtoD(ulong dst, nint src, nuint bytes);
 
     [LibraryImport(LibName, EntryPoint = "cuMemcpyDtoH_v2")]
-    internal static partial int cuMemcpyDtoH(nint dst, ulong src, nuint bytes);
+    private static partial int cuMemcpyDtoHNative(nint dst, ulong src, nuint bytes);
+
+    /// <summary>A synchronous device-to-host copy, counted as a readback.</summary>
+    internal static int cuMemcpyDtoH(nint dst, ulong src, nuint bytes)
+    {
+        DriverCounters.Readbacks++;
+        return cuMemcpyDtoHNative(dst, src, bytes);
+    }
 
     [LibraryImport(LibName, EntryPoint = "cuMemcpyDtoD_v2")]
     internal static partial int cuMemcpyDtoD(ulong dst, ulong src, nuint bytes);
@@ -147,10 +166,24 @@ internal static partial class CudaDriverApi
     // (201) when the driver tries to validate the pointer. Same gotcha that
     // cuMemcpyHtoD_v2 / cuMemAlloc_v2 already pin in the sync functions above.
     [LibraryImport(LibName, EntryPoint = "cuMemcpyHtoDAsync_v2")]
-    internal static partial int cuMemcpyHtoDAsync(ulong dst, nint src, nuint bytes, nint stream);
+    private static partial int cuMemcpyHtoDAsyncNative(ulong dst, nint src, nuint bytes, nint stream);
+
+    /// <summary>A stream-ordered host-to-device copy, counted as an upload.</summary>
+    internal static int cuMemcpyHtoDAsync(ulong dst, nint src, nuint bytes, nint stream)
+    {
+        DriverCounters.Uploads++;
+        return cuMemcpyHtoDAsyncNative(dst, src, bytes, stream);
+    }
 
     [LibraryImport(LibName, EntryPoint = "cuMemcpyDtoHAsync_v2")]
-    internal static partial int cuMemcpyDtoHAsync(nint dst, ulong src, nuint bytes, nint stream);
+    private static partial int cuMemcpyDtoHAsyncNative(nint dst, ulong src, nuint bytes, nint stream);
+
+    /// <summary>A stream-ordered device-to-host copy, counted as a readback.</summary>
+    internal static int cuMemcpyDtoHAsync(nint dst, ulong src, nuint bytes, nint stream)
+    {
+        DriverCounters.Readbacks++;
+        return cuMemcpyDtoHAsyncNative(dst, src, bytes, stream);
+    }
 
     // ── Peer (device-to-device across GPUs) ─────────────────────────────
     //
@@ -200,8 +233,15 @@ internal static partial class CudaDriverApi
     [LibraryImport(LibName, EntryPoint = "cuStreamDestroy_v2")]
     internal static partial int cuStreamDestroy(nint stream);
 
-    [LibraryImport(LibName)]
-    internal static partial int cuStreamSynchronize(nint stream);
+    [LibraryImport(LibName, EntryPoint = "cuStreamSynchronize")]
+    private static partial int cuStreamSynchronizeNative(nint stream);
+
+    /// <summary>Waits for <paramref name="stream"/>; counted as a host wait.</summary>
+    internal static int cuStreamSynchronize(nint stream)
+    {
+        DriverCounters.StreamSyncs++;
+        return cuStreamSynchronizeNative(stream);
+    }
 
     [LibraryImport(LibName)]
     internal static partial int cuStreamQuery(nint stream);
