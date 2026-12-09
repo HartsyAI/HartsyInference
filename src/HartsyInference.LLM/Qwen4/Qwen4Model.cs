@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
@@ -348,6 +349,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             model.BuildBackendParameters();
             model.BuildMoeLayers();
             if (options.ResidentWeights) model.PlaceResidentStages(placement, options);
+            else Logs.Info("Qwen4 load: token embedding on the host: the load keeps no resident weights.");
             return model;
         }
         catch
@@ -384,15 +386,30 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     + $"{need >> 20} MB on {stage.Backend.Device}, but its budget is {Math.Max(budget, 0) >> 20} MB "
                     + $"({usage.FreeBytes >> 20} MB free less headroom). Spread the layers over more devices, or load without ResidentWeights.");
             }
-            // The token embedding joins the first stage when its device can gather a row of the table's type and the budget still holds it;
-            // otherwise the host decodes the row as before.
-            Tensor embed = _m[Prefix + "embed_tokens.weight"];
-            long embedBytes = Tensor.ComputeByteSize(embed.Shape, embed.DType);
-            if (s == 0 && DeviceEmbedType(embed.DType) && need + embedBytes <= budget && stage.Backend.AllocDeviceTokenId() is ulong token and not 0)
+            // The token embedding joins the first stage when its device can gather a row of the table's type, the stage keeps no expert
+            // offload (cached experts are worth more of its memory than the row read) and the budget still holds it; otherwise the host
+            // decodes the row as before.
+            if (s == 0)
             {
-                _embedToken = token;
-                _embedBackend = stage.Backend;
-                matrices.Add(new KeyValuePair<string, Tensor>(Prefix + "embed_tokens.weight", embed));
+                Tensor embed = _m[Prefix + "embed_tokens.weight"];
+                long embedBytes = Tensor.ComputeByteSize(embed.Shape, embed.DType);
+                string? hostReason = expertsOffloaded ? "the stage keeps an expert offload"
+                    : !DeviceEmbedType(embed.DType) ? $"the device has no row gather for {embed.DType}"
+                    : need + embedBytes > budget ? $"the stage budget has {Math.Max(0, budget - need) >> 20} MB left, the table needs {embedBytes >> 20} MB"
+                    : null;
+                ulong token = hostReason is null ? stage.Backend.AllocDeviceTokenId() : 0;
+                if (hostReason is null && token == 0) hostReason = $"{stage.Backend.Device} has no device token buffer";
+                if (hostReason is null)
+                {
+                    _embedToken = token;
+                    _embedBackend = stage.Backend;
+                    matrices.Add(new KeyValuePair<string, Tensor>(Prefix + "embed_tokens.weight", embed));
+                    Logs.Info($"Qwen4 load: token embedding {embed.DType}, {embedBytes >> 20} MB, on {stage.Backend.Device}.");
+                }
+                else
+                {
+                    Logs.Info($"Qwen4 load: token embedding {embed.DType}, {embedBytes >> 20} MB, on the host: {hostReason}.");
+                }
             }
             plans.Add((stage.Backend, matrices));
             _deviceWeights.Add((stage.Backend, matrices.Select(kv => kv.Value).ToList()));
