@@ -1,7 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Diagnostics;
 
 namespace HartsyInference.Diffusion.Models.Vae;
 
@@ -218,10 +218,10 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         MiniMaxH3StageClock? stages = null)
     {
         int frames = (int)normalized.Shape[2];
-        stages?.Lap("video encode input");
         Tensor moments;
         try
         {
+            stages?.Lap("video encode input");
             // A single frame still runs the full stack — the temporal strides collapse it to one token — but the
             // chunked path's clip padding would invent frames that are not there.
             moments = frames == 1
@@ -234,9 +234,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         }
         try
         {
-            Tensor latents = NormalizeLatents(moments);
-            stages?.Lap("video encode normalize");
-            return latents;
+            return NormalizeLatents(moments);
         }
         finally
         {

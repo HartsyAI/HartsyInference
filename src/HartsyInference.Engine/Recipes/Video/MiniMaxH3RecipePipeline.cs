@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Diagnostics;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Music;
@@ -87,9 +88,13 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             : new Dictionary<string, int>(funControlModelIndices, VideoArtifactPath.Comparer);
     }
 
-    /// <summary>Logs each generation's and each chain segment's stage times at info level (<see cref="MiniMaxH3StageClock"/>).
-    /// On by default; a test turns it off to show the timing changes neither the output nor the tensors made.</summary>
-    internal bool StageTiming { get; init; } = true;
+    /// <summary>Whether each generation and chain segment logs its stage times (<see cref="MiniMaxH3StageClock"/>). Null
+    /// (the default) follows <c>diagnostics.stageProfile</c>, which is off by default: the clock's laps sync every device,
+    /// so a default generation builds no clock and adds no sync. A test sets it either way.</summary>
+    internal bool? StageTiming { get; init; }
+
+    /// <summary>Whether this generation records stage times: <see cref="StageTiming"/>, else the stage-profile knob.</summary>
+    private bool StageTimingOn => StageTiming ?? HartsyInference.Core.Configuration.EngineKnobs.StageProfile.Value;
 
     /// <summary>Receives every stage line as well as the log (a test seam).</summary>
     internal Action<string>? StageSink { get; init; }
@@ -397,7 +402,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         IProgress<StepPreview>? progress, CancellationToken cancel, int stepOffset = 0, int? totalSteps = null,
         MiniMaxH3ChainResidency? residency = null, bool keepAfter = false, string stageLabel = "generation")
     {
-        MiniMaxH3StageClock? stages = StageTiming
+        MiniMaxH3StageClock? stages = StageTimingOn
             ? new MiniMaxH3StageClock(stageLabel, [_backend, _pipeline.DitShardBackend, _vaeBackend, _textEncoderBackend],
                 StageSink)
             : null;
@@ -482,9 +487,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             audioRowParts.AddRange(references.Where(r => r.AudioRows is not null).Select(r => r.AudioRows!));
             Tensor? condVideoRows = videoRowParts.Count == 0 ? null : ConcatRows(videoRowParts);
             Tensor? condAudioRows = audioRowParts.Count == 0 ? null : ConcatRows(audioRowParts);
-            stages?.Lap("conditioning rows");
             try
             {
+                stages?.Lap("conditioning rows");
                 MiniMaxH3GenerationRequest inner = new MiniMaxH3GenerationRequest
                 {
                     Width = width,
@@ -880,10 +885,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             MiniMaxH3PromptEncodes.Present(_tokenizer.EncodeRawByteLevel, prompt, conditions, visionInputs, negativeText,
                 HartsyInference.Core.Configuration.KnobProfileScope.Current,
                 HartsyInference.Core.Configuration.KnobStore.Generation);
-        bool positiveMissed = false, negativeMissed = false;
-        // The vision tower is uploaded only when a presentation carries vision inputs; the embedding table never is
-        // (TextEncoderPreloadSet).
-        bool vision = positive.Vision is not null || negative?.Vision is not null;
+        bool positiveMissed = false, negativeMissed = false, encoded = false;
+        bool vision = PreloadsVision(positive, negative);
         (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) resolved =
             MiniMaxH3PromptEncodes.Resolve(_promptCache,
             new MiniMaxH3PromptEncodes.Encode(positive.Key,
@@ -924,17 +927,29 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             sync: () =>
             {
                 _textEncoderBackend.Sync();
+                encoded = true;
                 stages?.Lap("text encode");
             },
             release: () =>
             {
                 ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights());
-                stages?.Lap("text encoder release");
+                // The release runs in Resolve's finally: after a failed encode a lap's sync could replace that error.
+                if (encoded)
+                {
+                    stages?.Lap("text encoder release");
+                }
             });
         stages?.Note("prompt cache: positive " + (positiveMissed ? "miss" : "hit")
             + (negative is null ? "" : ", negative " + (negativeMissed ? "miss" : "hit")));
         return resolved;
     }
+
+    /// <summary>Whether a miss uploads the vision tower: when either presentation carries vision inputs (an FL2VA or
+    /// keyframe image, a reference image or video). The negative never does today; it is checked anyway. The embedding
+    /// table is never uploaded (<see cref="TextEncoderPreloadSet"/>).</summary>
+    internal static bool PreloadsVision(MiniMaxH3PromptEncodes.Presented positive,
+        MiniMaxH3PromptEncodes.Presented? negative) =>
+        positive.Vision is not null || negative?.Vision is not null;
 
     /// <summary>The text-encoder weights a cache miss makes resident: the device set (the language blocks, plus the
     /// vision tower when <paramref name="vision"/>), or every weight under <see cref="LegacyTextEncoderPreload"/>. The
@@ -1299,6 +1314,13 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             : _audioVaeEncoder?.Config.SampleRate ?? throw new InvalidOperationException(
                 "MiniMax-H3 driving audio requires an audio VAE that carries its encoder half.");
         bool phaseUnload = VramPolicyRegistry.Resolve(_backend).PhaseUnload == LeverState.On;
+        Action<string>? stageLine = StageTimingOn
+            ? line =>
+            {
+                Logs.Info(line);
+                StageSink?.Invoke(line);
+            }
+            : null;
         return RunChainWithResidency(request, plan, baseSeed, drivingSampleRate, _pipeline.BeginChainResidency,
             phaseUnload,
             (segmentRequest, segment, residency, keepAfter) => GenerateOnce(segmentRequest,
@@ -1307,7 +1329,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 residency: residency, keepAfter: keepAfter,
                 stageLabel: $"segment {segment.Index + 1}/{plan.Count}"),
             residency => ReleaseBetweenSegments(residency),
-            cancel);
+            cancel, stageLine);
     }
 
     /// <summary>The chain's residency wiring around <see cref="RunChain"/>: opens one residency and disposes it on every
@@ -1319,7 +1341,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed, int drivingSampleRate,
         Func<MiniMaxH3ChainResidency> openResidency, bool phaseUnload,
         Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, MiniMaxH3ChainResidency, bool, VideoGenerationResult> generateSegment,
-        Action<MiniMaxH3ChainResidency> releaseBetweenSegments, CancellationToken cancel)
+        Action<MiniMaxH3ChainResidency> releaseBetweenSegments, CancellationToken cancel,
+        Action<string>? stageLine = null)
     {
         using MiniMaxH3ChainResidency residency = openResidency();
         // Under a phase-unloading tier the DiT is released before the next conditioning anyway; holding it through the
@@ -1334,7 +1357,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 }
                 return generateSegment(segmentRequest, segment, residency, reuse && segment.Index < plan.Count - 1);
             },
-            cancel);
+            cancel, stageLine);
     }
 
     /// <summary>Whether a chain may hold the DiT past a segment. Only the carried tail (and a driving slice) is encoded
@@ -1417,10 +1440,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// last segment's final frame is the delivered final frame.</summary>
     /// <param name="drivingSampleRate">Rate the driving track is sliced at: the audio VAE encoder's own, so the slice
     /// is resampled once. Unused without driving audio.</param>
+    /// <param name="stageLine">Receives each later segment's carry timing line when stage timing is on; null logs none.</param>
     internal static VideoGenerationResult RunChain(VideoRequest request,
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed, int drivingSampleRate,
         Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, VideoGenerationResult> generateSegment,
-        CancellationToken cancel)
+        CancellationToken cancel, Action<string>? stageLine = null)
     {
         RejectDrivingAudioConflicts(request);
         List<byte[]> assembled = [];
@@ -1434,10 +1458,10 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             long carryStart = System.Diagnostics.Stopwatch.GetTimestamp();
             VideoRequest segmentRequest = BuildSegmentRequest(request, segment, isFinal, baseSeed, drivingSampleRate,
                 assembled, width, height, sampleRate, assembledAudio);
-            if (segment.Index > 0)
+            if (segment.Index > 0 && stageLine is not null)
             {
                 // Between the previous segment's "finish" line and this one's "prep" line.
-                Logs.Info($"[MiniMaxH3] stages segment {segment.Index + 1}/{plan.Count} carry: "
+                stageLine($"[MiniMaxH3] stages segment {segment.Index + 1}/{plan.Count} carry: "
                     + $"{segment.ContextFrames} frame(s) and their audio taken from the assembly in "
                     + $"{System.Diagnostics.Stopwatch.GetElapsedTime(carryStart).TotalMilliseconds:F0} ms");
             }

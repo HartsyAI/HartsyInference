@@ -4,7 +4,7 @@ using System.Text;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 
-namespace HartsyInference.Diffusion.Models.Denoisers;
+namespace HartsyInference.Diffusion.Diagnostics;
 
 /// <summary>Wall time of the stages of one MiniMax-H3 generation or chain segment, logged at info level once per phase.
 /// Each <see cref="Lap"/> waits for every device the generation uses and charges the time since the previous lap to its
@@ -13,8 +13,11 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 /// progress report; "finish" runs from the last step's report through the result. The steps between them are logged by
 /// the pipeline's own per-step lines. On the CLI, the console counter's interval before a segment's first step is the
 /// previous segment's "finish", the chain's carry line and this segment's "prep".</para>
-/// <para>The laps sync the devices, so they sit only at stage boundaries (a handful per phase, one per encode chunk), never
-/// inside the denoise loop. The clock allocates no tensors.</para></remarks>
+/// <para>The laps sync the devices, which changes how device work overlaps the host, so the recipe builds a clock only
+/// under <c>diagnostics.stageProfile</c> (off by default); a default generation holds no clock and adds no sync. The laps
+/// sit only at stage boundaries (a handful per phase, one per encode chunk), never inside the denoise loop, and only where
+/// no tensor is between its creation and its owner, so a device error surfacing at a lap leaks nothing. The clock
+/// allocates no tensors. A generation that throws or is cancelled logs no line for the phase it was in.</para></remarks>
 public sealed class MiniMaxH3StageClock
 {
     private readonly IBackend[] _devices;

@@ -7,6 +7,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Diagnostics;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Music;
 using HartsyInference.Diffusion.Models.Vae;
@@ -569,9 +570,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 {
                     videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
                     stages?.Lap("video decoder upload");
-                    Tensor decoded = _videoVae.Decode(vaeBackend, videoLatent, cancel: cancel);
-                    stages?.Lap("video decode");
-                    return decoded;
+                    return _videoVae.Decode(vaeBackend, videoLatent, cancel: cancel);
                 }
                 finally
                 {
@@ -581,12 +580,14 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                     if (videoVaePreloaded && !VaeIsWarmPlaced) vaeBackend.FreeWeights(_videoVae.EnumerateWeights());
                 }
             });
-            stages?.Lap("video decoder release");
 
             byte[][] frames;
             int outW, outH;
             try
             {
+                // Here rather than inside the decode: rgb is owned by this try, so a device error surfacing at the lap's
+                // sync still disposes it.
+                stages?.Lap("video decode and release");
                 outH = (int)rgb.Shape[3];
                 outW = (int)rgb.Shape[4];
                 int f = (int)rgb.Shape[2];
@@ -617,9 +618,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                             audioVaePreloaded = TryPreloadWeights(
                                 vaeBackend, "audio VAE decoder", _audioVae.EnumerateWeights());
                             stages?.Lap("audio decoder upload");
-                            Tensor decodedAudio = _audioVae.Decode(vaeBackend, audioLatent);
-                            stages?.Lap("audio decode");
-                            return decodedAudio;
+                            return _audioVae.Decode(vaeBackend, audioLatent);
                         },
                         () =>
                         {
@@ -631,6 +630,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 });
                 try
                 {
+                    stages?.Lap("audio decode and release");
                     sampleRate = _audioVae.SampleRate;
                     int ch = (int)wave.Shape[1], samples = (int)wave.Shape[2];
                     audio = new float[ch][];
@@ -645,7 +645,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 {
                     wave.Dispose();
                 }
-                stages?.Lap("audio release and to host");
+                stages?.Lap("audio to host");
                 // The audio decode does not observe the token, so a cancel during it must not come back as a result.
                 cancel.ThrowIfCancellationRequested();
             }

@@ -3,7 +3,7 @@ using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Diagnostics;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
@@ -64,8 +64,8 @@ public sealed class MiniMaxH3EncodeStageTests(ITestOutputHelper output)
     [Fact]
     public void StageTimingChangesNoChainOutputOrTensorAndNamesTheTailEncodeChunks()
     {
-        (byte[] untimed, int untimedEvents, _) = RunChain(stageTiming: false);
-        (byte[] timed, int timedEvents, List<string> lines) = RunChain(stageTiming: true);
+        (byte[] untimed, int untimedEvents, _, _) = RunChain(stageTiming: false);
+        (byte[] timed, int timedEvents, List<string> lines, _) = RunChain(stageTiming: true);
         foreach (string line in lines)
         {
             output.WriteLine(line);
@@ -73,21 +73,80 @@ public sealed class MiniMaxH3EncodeStageTests(ITestOutputHelper output)
 
         Assert.Equal(untimed, timed);
         Assert.Equal(untimedEvents, timedEvents);
-        Assert.Equal(4, lines.Count);
+        Assert.Equal(5, lines.Count);
         Assert.StartsWith("[MiniMaxH3] stages segment 1/2 prep:", lines[0]);
         Assert.StartsWith("[MiniMaxH3] stages segment 1/2 finish:", lines[1]);
-        Assert.StartsWith("[MiniMaxH3] stages segment 2/2 prep:", lines[2]);
-        Assert.StartsWith("[MiniMaxH3] stages segment 2/2 finish:", lines[3]);
+        Assert.StartsWith("[MiniMaxH3] stages segment 2/2 carry:", lines[2]);
+        Assert.StartsWith("[MiniMaxH3] stages segment 2/2 prep:", lines[3]);
+        Assert.StartsWith("[MiniMaxH3] stages segment 2/2 finish:", lines[4]);
         Assert.Contains("prompt cache: positive miss", lines[0]);
         Assert.DoesNotContain("video encode", lines[0]);
         // 39 carried frames on 17-frame chunks: three chunks, the last padded by repeating the final frame.
-        Assert.Contains("video encoder upload", lines[2]);
-        Assert.Contains("video encode chunk", lines[2]);
-        Assert.Contains("(x3)", lines[2]);
-        Assert.Contains($"video encode {Context} frame(s) {Size}x{Size} as 3 chunk(s) of 17", lines[2]);
-        Assert.Contains("prompt cache: positive hit", lines[2]);
-        Assert.Contains("step 1 ", lines[2]);
-        Assert.Contains("video decode ", lines[1]);
+        Assert.Contains("video encoder upload", lines[3]);
+        Assert.Contains("video encode chunk", lines[3]);
+        Assert.Contains("(x3)", lines[3]);
+        Assert.Contains($"video encode {Context} frame(s) {Size}x{Size} as 3 chunk(s) of 17", lines[3]);
+        Assert.Contains("prompt cache: positive hit", lines[3]);
+        Assert.Contains("step 1 ", lines[3]);
+        Assert.Contains("video decode and release ", lines[1]);
+    }
+
+    /// <summary>With <c>diagnostics.stageProfile</c> at its default (off) and no override, a chain builds no clock: it syncs the
+    /// devices exactly as often as with the timing forced off, logs no stage line, and makes the same frames. Forced on, the
+    /// count rises, which shows the counter sees the laps.</summary>
+    [Fact]
+    public void ByDefaultAChainAddsNoDeviceSyncAndLogsNoStageLine()
+    {
+        Assert.False(HartsyInference.Core.Configuration.EngineKnobs.StageProfile.Value);
+        (byte[] off, _, _, int offSyncs) = RunChain(stageTiming: false);
+        (byte[] byDefault, _, List<string> defaultLines, int defaultSyncs) = RunChain(stageTiming: null);
+        (_, _, _, int onSyncs) = RunChain(stageTiming: true);
+        output.WriteLine($"syncs: forced off {offSyncs}, default {defaultSyncs}, forced on {onSyncs}");
+
+        Assert.Equal(off, byDefault);
+        Assert.Empty(defaultLines);
+        Assert.Equal(offSyncs, defaultSyncs);
+        Assert.True(onSyncs > offSyncs, $"the timed chain synced {onSyncs} times, no more than the untimed {offSyncs}");
+    }
+
+    /// <summary>The device set against the full set on a tower that has vision weights: with vision it is the full set less the
+    /// embedding table; without, less the table and every vision weight.</summary>
+    [Fact]
+    public void TheDeviceSetIsTheFullSetLessTheTableAndLessTheTowerOnlyWithoutVision()
+    {
+        using MiniMaxH3TinyRecipe.TextTower tower = MiniMaxH3TinyRecipe.BuildTextEncoder(withVision: true);
+        using MiniMaxH3TinyRecipe.TextTower textOnly = MiniMaxH3TinyRecipe.BuildTextEncoder();
+        List<Tensor> all = [.. tower.Encoder.EnumerateWeights()];
+        Tensor table = tower.Weights["model.embed_tokens.weight"];
+        Assert.Same(table, all[0]);
+        // The tower's weights: whatever the vision checkpoint adds to the encoder's full set.
+        int towerCount = all.Count - textOnly.Encoder.EnumerateWeights().Count();
+        Assert.True(towerCount > 0, "the tiny tower should carry vision weights");
+        List<Tensor> withVision = [.. tower.Encoder.EnumerateDeviceWeights(vision: true)];
+        List<Tensor> withoutVision = [.. tower.Encoder.EnumerateDeviceWeights(vision: false)];
+
+        Assert.Equal(all.Skip(1), withVision);
+        Assert.Equal(all.Skip(1).Take(all.Count - 1 - towerCount), withoutVision);
+        Assert.DoesNotContain(table, withVision);
+    }
+
+    /// <summary>The recipe's vision decision follows the presentation: a prompt carrying an image uploads the tower, a text-only one
+    /// (with or without guidance) does not.</summary>
+    [Fact]
+    public void APresentationWithAnImageUploadsTheTowerAndATextOnlyOneDoesNot()
+    {
+        using HartsyInference.ModelAssets.Tokenizers.Qwen2Tokenizer tokenizer = new();
+        using Tensor image = new(new TensorShape(3, 32, 32), DType.F32);
+        (MiniMaxH3PromptEncodes.Presented textOnly, MiniMaxH3PromptEncodes.Presented? textNegative) =
+            MiniMaxH3PromptEncodes.Present(tokenizer.EncodeRawByteLevel, "a fox", [], [], "blurry", null, 0);
+        (MiniMaxH3PromptEncodes.Presented withImage, MiniMaxH3PromptEncodes.Presented? imageNegative) =
+            MiniMaxH3PromptEncodes.Present(tokenizer.EncodeRawByteLevel, "a fox",
+                [HartsyInference.Diffusion.Models.TextEncoders.MiniMaxH3TextEncoding.Image(4)], [image], "blurry", null, 0);
+
+        Assert.False(MiniMaxH3RecipePipeline.PreloadsVision(textOnly, null));
+        Assert.False(MiniMaxH3RecipePipeline.PreloadsVision(textOnly, textNegative));
+        Assert.True(MiniMaxH3RecipePipeline.PreloadsVision(withImage, null));
+        Assert.True(MiniMaxH3RecipePipeline.PreloadsVision(withImage, imageNegative));
     }
 
     /// <summary>A cache miss preloads the language blocks only: the embedding table (read on the host) and the vision tower (no vision
@@ -129,9 +188,10 @@ public sealed class MiniMaxH3EncodeStageTests(ITestOutputHelper output)
         }
     }
 
-    private static (byte[] Frames, int Events, List<string> Lines) RunChain(bool stageTiming)
+    private static (byte[] Frames, int Events, List<string> Lines, int Syncs) RunChain(bool? stageTiming)
     {
-        using CpuBackend backend = new();
+        using CpuBackend cpu = new();
+        SyncCounter syncs = SyncCounter.Create(cpu, out IBackend backend);
         using MiniMaxH3TinyVideoEncoder encoder = new();
         List<string> lines = [];
         using MiniMaxH3RecipePipeline recipe = MiniMaxH3TinyRecipe.BuildPipeline(backend, encoder.Encoder, stageTiming,
@@ -144,7 +204,36 @@ public sealed class MiniMaxH3EncodeStageTests(ITestOutputHelper output)
         using TensorFaultProbe counter = new();
         VideoGenerationResult result = recipe.Generate(request, Settings(SegmentFrames), progress: null,
             CancellationToken.None);
-        return ([.. result.Frames.SelectMany(static frame => frame.Rgb)], counter.Events, lines);
+        return ([.. result.Frames.SelectMany(static frame => frame.Rgb)], counter.Events, lines, syncs.Count);
+    }
+
+    /// <summary>Counts <see cref="IBackend.Sync"/> calls and forwards each to the real backend.</summary>
+    public class SyncCounter : DispatchProxy
+    {
+        private IBackend _inner = null!;
+
+        public int Count { get; private set; }
+
+        public static SyncCounter Create(IBackend inner, out IBackend forwarding)
+        {
+            IBackend proxy = Create<IBackend, SyncCounter>();
+            SyncCounter counter = (SyncCounter)(object)proxy;
+            counter._inner = inner;
+            forwarding = ForwardingBackend.Create(inner, intercept: proxy,
+                intercepted: new HashSet<string>(StringComparer.Ordinal) { nameof(IBackend.Sync) });
+            return counter;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name != nameof(IBackend.Sync))
+            {
+                throw new NotSupportedException(targetMethod?.Name);
+            }
+            Count++;
+            _inner.Sync();
+            return null;
+        }
     }
 
     private static VideoEffectiveSettings Settings(int frames) => new()

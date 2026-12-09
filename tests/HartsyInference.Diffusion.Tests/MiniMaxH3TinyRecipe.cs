@@ -42,7 +42,7 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
     /// <summary>As <see cref="BuildPipeline(IBackend)"/>, with a video VAE encoder (which a chain's carried tail needs; the
     /// caller keeps and disposes it) and the stage-timing and text-preload seams set.</summary>
     public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend, MiniMaxH3VideoVaeEncoder? videoEncoder,
-        bool stageTiming = true, Action<string>? stageSink = null, bool legacyTextEncoderPreload = false)
+        bool? stageTiming = null, Action<string>? stageSink = null, bool legacyTextEncoderPreload = false)
     {
         SafeTensorsLoader vaeWeights = new();
         vaeWeights.Load(Path.Combine("Fixtures/Duo", "duo_l3b_codec_stream.safetensors"));
@@ -60,7 +60,9 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
     }
 
     /// <summary>A loaded tiny text tower and the tensors it borrows; dispose the tower first, then this.</summary>
-    public static TextTower BuildTextEncoder()
+    /// <param name="withVision">Also loads a one-block Qwen3-VL vision tower (hidden 16, three deepstack mergers) whose weights
+    /// are only enumerated, never run.</param>
+    public static TextTower BuildTextEncoder(bool withVision = false)
     {
         Dictionary<string, Tensor> weights = new()
         {
@@ -82,9 +84,46 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
             weights[$"{p}.mlp.up_proj.weight"] = Make(new TensorShape(TextInner, width), 88 + i);
             weights[$"{p}.mlp.down_proj.weight"] = Make(new TensorShape(width, TextInner), 91 + i);
         }
+        if (withVision)
+        {
+            AddVisionTower(weights);
+        }
         MiniMaxH3TextEncoder encoder = new(mropeSection: [1, 1, 0]);
         encoder.LoadWeights(weights);
         return new TextTower(encoder, weights);
+    }
+
+    private static void AddVisionTower(Dictionary<string, Tensor> weights)
+    {
+        const int hidden = 16, inner = 8, merged = hidden * 4;
+        int width = MiniMaxH3DuoForwardTests.TextDim, seed = 200;
+        void Add(string key, params long[] shape) => weights["visual." + key] = Make(new TensorShape(shape), seed++);
+        Add("patch_embed.proj.weight", hidden, 3, 2, 16, 16);
+        Add("patch_embed.proj.bias", hidden);
+        Add("pos_embed.weight", 4, hidden);
+        foreach (string norm in (string[])["norm1", "norm2"])
+        {
+            Add($"blocks.0.{norm}.weight", hidden);
+            Add($"blocks.0.{norm}.bias", hidden);
+        }
+        Add("blocks.0.attn.qkv.weight", 3 * hidden, hidden);
+        Add("blocks.0.attn.qkv.bias", 3 * hidden);
+        Add("blocks.0.attn.proj.weight", hidden, hidden);
+        Add("blocks.0.attn.proj.bias", hidden);
+        Add("blocks.0.mlp.linear_fc1.weight", inner, hidden);
+        Add("blocks.0.mlp.linear_fc1.bias", inner);
+        Add("blocks.0.mlp.linear_fc2.weight", hidden, inner);
+        Add("blocks.0.mlp.linear_fc2.bias", hidden);
+        foreach ((string prefix, int normWidth) in (ValueTuple<string, int>[])[("merger", hidden),
+            ("deepstack_merger_list.0", merged), ("deepstack_merger_list.1", merged), ("deepstack_merger_list.2", merged)])
+        {
+            Add($"{prefix}.norm.weight", normWidth);
+            Add($"{prefix}.norm.bias", normWidth);
+            Add($"{prefix}.linear_fc1.weight", merged, merged);
+            Add($"{prefix}.linear_fc1.bias", merged);
+            Add($"{prefix}.linear_fc2.weight", width, merged);
+            Add($"{prefix}.linear_fc2.bias", width);
+        }
     }
 
     private static Tensor Make(TensorShape shape, int seed) =>
@@ -95,8 +134,12 @@ internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
     {
         public MiniMaxH3TextEncoder Encoder { get; } = encoder;
 
+        /// <summary>The checkpoint tensors the tower was loaded from, by key.</summary>
+        public IReadOnlyDictionary<string, Tensor> Weights => weights;
+
         public void Dispose()
         {
+            Encoder.Dispose();
             foreach (Tensor tensor in weights.Values)
             {
                 tensor.Dispose();
