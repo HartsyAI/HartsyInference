@@ -141,6 +141,57 @@ public sealed unsafe class Qwen4PleRowReadTests
     }
 
     [Fact]
+    public void Warmup_Finished_MarksTheTableResident()
+    {
+        const long length = 4L << 20;
+        byte* buffer = (byte*)NativeMemory.AllocZeroed((nuint)length);
+        try
+        {
+            using ManualResetEventSlim done = new();
+            using Qwen4PleWarmup warmup = Qwen4PleWarmup.Start(buffer, length, run: true, onComplete: done.Set);
+            Assert.True(done.Wait(TimeSpan.FromSeconds(30)));
+            Assert.Equal(length, warmup.BytesTouched);
+        }
+        finally
+        {
+            NativeMemory.Free(buffer);
+        }
+    }
+
+    [Fact]
+    public void Warmup_StoppedEarly_DoesNotMarkTheTableResident()
+    {
+        const long length = 2L << 30;
+        byte* buffer = (byte*)NativeMemory.AllocZeroed((nuint)length);
+        bool marked = false;
+        try
+        {
+            Qwen4PleWarmup warmup = Qwen4PleWarmup.Start(buffer, length, run: true, onComplete: () => marked = true);
+            warmup.Dispose();
+            Assert.Equal(warmup.BytesTouched >= length, marked);
+        }
+        finally
+        {
+            NativeMemory.Free(buffer);
+        }
+    }
+
+    [Fact]
+    public void ResidentTable_GivesTheSameRowsAsBefore()
+    {
+        Qwen4Config cfg = Config(DType.F32);
+        using Tensor table = Table(DType.F32, cfg.PleHeads * 7, cfg.PleEmbedDim / cfg.PleHeads);
+        Dictionary<string, IRowTable> rows = Qwen4GgufWeights.PleRows(Metadata(cfg), table, cfg);
+        Qwen4PleLayer layer = Qwen4PleLayer.Create(cfg, cfg.PleLayers[0], Weights(cfg), rows);
+        int[] ids = [3, 9, 27, 81, 5];
+        float[] x = new float[ids.Length * cfg.HcCount * cfg.HiddenSize];
+        for (int i = 0; i < x.Length; i++) x[i] = i % 13 * 0.01f;
+        float[] before = layer.Forward(x, ids);
+        rows.Values.First().MarkResident();
+        AssertBitEqual(before, layer.Forward(x, ids));
+    }
+
+    [Fact]
     public void Warmup_NotRun_StartsNoThread()
     {
         byte local = 0;

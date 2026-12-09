@@ -7,6 +7,7 @@ namespace HartsyInference.Core.Memory.Host;
 public static unsafe partial class HostMemoryPrefetch
 {
     private const int MadvWillNeed = 3;
+    private const int MadvPopulateRead = 22;
 
     /// <summary>Hints that <paramref name="length"/> bytes at <paramref name="start"/> will be read soon. The caller keeps the mapping alive for the call.</summary>
     public static bool Prefetch(byte* start, long length)
@@ -14,6 +15,22 @@ public static unsafe partial class HostMemoryPrefetch
         if (length <= 0) return false;
         ReadOnlySpan<(nint Start, long Length)> one = [((nint)start, length)];
         return Prefetch(one);
+    }
+
+    /// <summary>Reads a range into memory and maps it before returning (<c>MADV_POPULATE_READ</c>, Linux 5.14 and later); false where the call is missing or refused.</summary>
+    public static bool Populate(byte* start, long length)
+    {
+        if (length <= 0 || !OperatingSystem.IsLinux()) return false;
+        long page = Environment.SystemPageSize;
+        long aligned = (long)start / page * page;
+        try
+        {
+            return Madvise((nint)aligned, (nuint)(length + ((long)start - aligned)), MadvPopulateRead) == 0;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Hints several ranges at once; on Windows the kernel queues them as one batch, so the reads overlap.</summary>

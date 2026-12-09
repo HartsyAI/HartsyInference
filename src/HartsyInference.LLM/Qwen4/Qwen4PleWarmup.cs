@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
@@ -17,11 +18,13 @@ internal sealed unsafe class Qwen4PleWarmup : IDisposable
     private readonly Thread? _thread;
     private readonly byte* _start;
     private readonly long _length;
+    private readonly Action? _onComplete;
     private long _touched;
     private int _disposed;
 
-    private Qwen4PleWarmup(byte* start, long length, bool run)
+    private Qwen4PleWarmup(byte* start, long length, bool run, Action? onComplete)
     {
+        _onComplete = onComplete;
         _start = start;
         _length = length;
         if (!run) return;
@@ -53,30 +56,50 @@ internal sealed unsafe class Qwen4PleWarmup : IDisposable
 
     /// <summary>Starts a warm-up of the table's byte range when <see cref="Decide"/> says so, and logs one line with the mode and the table size.
     /// The caller disposes it before the mapping that holds <paramref name="start"/>.</summary>
-    public static Qwen4PleWarmup Begin(byte* start, long tableBytes)
+    public static Qwen4PleWarmup Begin(byte* start, long tableBytes, Action? onComplete = null)
     {
         bool run = Decide(EngineKnobs.Qwen4PleWarmup.Value, tableBytes, HostMemoryInfo.AvailableBytes(), out string chosen);
         Logs.Info($"[qwen4] n-gram table warm-up: {chosen}, table {tableBytes >> 20} MiB.");
-        return new Qwen4PleWarmup(start, tableBytes, run);
+        return new Qwen4PleWarmup(start, tableBytes, run, onComplete);
     }
 
     /// <summary>A warm-up that was decided elsewhere; for tests and callers that own the decision.</summary>
-    public static Qwen4PleWarmup Start(byte* start, long length, bool run) => new(start, length, run);
+    public static Qwen4PleWarmup Start(byte* start, long length, bool run, Action? onComplete = null) => new(start, length, run, onComplete);
 
+    /// <summary>Linux fills a chunk with <c>MADV_POPULATE_READ</c>, which reads and maps it before returning; where that is missing, and on Windows,
+    /// a prefetch hint is followed by a touch of every page.</summary>
     private void Run()
     {
         CancellationToken token = _cancel.Token;
         long page = Environment.SystemPageSize;
+        long begin = Stopwatch.GetTimestamp();
+        bool populate = true;
         byte sink = 0;
         for (long offset = 0; offset < _length && !token.IsCancellationRequested; offset += ChunkBytes)
         {
             long length = Math.Min(ChunkBytes, _length - offset);
-            HostMemoryPrefetch.Prefetch(_start + offset, length);
-            // The touch waits for the pages the hint queued, which paces the loop and keeps the thread inside the range a chunk at a time.
-            for (long o = 0; o < length && !token.IsCancellationRequested; o += page) sink ^= _start[offset + o];
+            if (populate && !HostMemoryPrefetch.Populate(_start + offset, length)) populate = false;
+            if (!populate)
+            {
+                HostMemoryPrefetch.Prefetch(_start + offset, length);
+                // The touch waits for the pages the hint queued, which paces the loop and keeps the thread inside the range a chunk at a time.
+                for (long o = 0; o < length && !token.IsCancellationRequested; o += page) sink ^= _start[offset + o];
+            }
             Interlocked.Add(ref _touched, length);
         }
         GC.KeepAlive(sink);
+        double seconds = Stopwatch.GetElapsedTime(begin).TotalSeconds;
+        long done = BytesTouched;
+        string how = populate ? "MADV_POPULATE_READ" : "prefetch hint and touch";
+        if (done >= _length)
+        {
+            _onComplete?.Invoke();
+            Logs.Info($"[qwen4] n-gram table warm-up finished: {done >> 20} MiB in {seconds:F1} s ({done / 1e6 / Math.Max(seconds, 1e-3):F0} MB/s, {how}).");
+        }
+        else
+        {
+            Logs.Warning($"[qwen4] n-gram table warm-up stopped early at {done >> 20} of {_length >> 20} MiB after {seconds:F1} s.");
+        }
     }
 
     public void Dispose()

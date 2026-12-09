@@ -25,4 +25,9 @@ internal interface IRowTable
     /// <summary>Hints that these rows will be read soon, so a mapped table can start reading their pages together; false when the table or the OS
     /// took no hint. Never changes a result.</summary>
     bool PrefetchRows(string key, ReadOnlySpan<long> rows) => false;
+
+    /// <summary>Tells the table every page of it is in memory (a finished warm-up), so it can skip hints. A later eviction only costs a page fault.</summary>
+    void MarkResident()
+    {
+    }
 }
