@@ -37,8 +37,8 @@ public sealed class LongCatImageParityTests
     private static FluxConfig Tiny => new()
     {
         HiddenSize = 32, NumHeads = 2, HeadDim = 16, Depth = 2, DepthSingleBlocks = 3, InChannels = 16, OutChannels = 16,
-        ContextInDim = 24, VecInDim = 0, AxesDim = [4, 6, 6], PooledTextEmbed = false, GuidanceEmbed = false,
-        PositionIds = FluxPositionIdLayout.LongCat, ForceF32Gemm = true,
+        ContextInDim = 24, VecInDim = 0, AxesDim = [4, 6, 6], PooledVector = false, GuidanceEmbed = false, TextPositionAxes = [1, 2], TimeEmbedKeyPrefix = "time_embed",
+        PositionIds = FluxPositionIdLayout.LongCat, AllowF16Loop = false,
     };
 
     [Fact]

@@ -77,7 +77,8 @@ public static class ModelArchitectureDetector
                 && k.HasPrefixAfterOptional("model.diffusion_model.", "time_in.")
                 && !k.HasPrefixAfterOptional("model.diffusion_model.", "vector_in.")
                 && !k.HasPrefixAfterOptional("model.diffusion_model.", "guidance_in.")
-                && !k.HasPrefixAfterOptional("model.diffusion_model.", "distilled_guidance_layer."))
+                && !k.HasPrefixAfterOptional("model.diffusion_model.", "distilled_guidance_layer.")
+                && !k.HasPrefixAfterOptional("model.diffusion_model.", "txt_norm."))
             || (k.HasPrefix("transformer_blocks.") && k.HasPrefix("single_transformer_blocks.")
                 && k.HasPrefix("time_embed.timestep_embedder.") && k.HasPrefix("context_embedder."))),
 

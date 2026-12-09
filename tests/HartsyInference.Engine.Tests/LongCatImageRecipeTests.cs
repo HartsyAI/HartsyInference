@@ -33,7 +33,7 @@ public sealed class LongCatImageRecipeTests
 
         Assert.Equal((10, 20, 3072, 24), (config.Depth, config.DepthSingleBlocks, config.HiddenSize, config.NumHeads));
         Assert.Equal(3584, config.ContextInDim);
-        Assert.False(config.PooledTextEmbed);
+        Assert.False(config.PooledVector);
         Assert.False(config.GuidanceEmbed);
         Assert.Equal(FluxPositionIdLayout.LongCat, config.PositionIds);
         Assert.Equal(128, config.AxesDim.Sum());

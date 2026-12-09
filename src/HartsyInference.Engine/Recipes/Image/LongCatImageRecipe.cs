@@ -69,7 +69,7 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
             CheckpointSource source = CheckpointSource.Open(context.CheckpointPath, CheckpointOpenOptions.ForResidentNvfp4(context.TransformerBackends));
             loaders.Add(source);
             Dictionary<string, Tensor> transformerWeights =
-                FluxCheckpointConverter.Convert(source.Weights, pooledTextEmbed: false).Transformer;
+                FluxCheckpointConverter.Convert(source.Weights, FluxConfig.LongCatImage.TimeEmbedKeyPrefix).Transformer;
             if (transformerWeights.Count == 0)
             {
                 throw new InvalidOperationException("LongCat-Image: this checkpoint contains no transformer weights.");

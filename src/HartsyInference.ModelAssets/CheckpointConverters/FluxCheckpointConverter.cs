@@ -22,18 +22,15 @@ public sealed class FluxCheckpointConverter
         public required Dictionary<string, Tensor> Vae { get; init; }
     }
 
-    /// <summary>Hidden size for Flux.1 models (3072). Used for QKV split sizing.</summary>
-    private const int HiddenSize = 3072;
-
-    /// <summary>MLP inner dimension (4 * 3072 = 12288).</summary>
-    private const int MlpDim = 12288;
+    /// <summary>Hidden size of Flux.1 (3072), used when the checkpoint carries no <c>img_in.weight</c> to read it from.</summary>
+    private const int DefaultHiddenSize = 3072;
 
     /// <summary>Converts a single-file Flux checkpoint into separate per-component weight dictionaries. Auto-detects BFL vs diffusers format.</summary>
     /// <remarks>Quantization companions are expected to be folded already — <see cref="Checkpoints.CheckpointSource"/>
     /// does it before any converter runs, because this converter renames <c>.weight</c> and splits fused projections
     /// without renaming <c>.weight_scale</c>, so folding after the rename drops the scale silently.</remarks>
-    /// <param name="pooledTextEmbed">False for a model without a pooled-text branch (LongCat-Image): its timestep embedder is named <c>time_embed</c> instead of <c>time_text_embed.timestep_embedder</c>.</param>
-    public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights, bool pooledTextEmbed = true)
+    /// <param name="timeEmbedKeyPrefix">Where the timestep embedder lands in the diffusers names: <c>time_text_embed</c> (Flux, Ovis-Image) or <c>time_embed</c> (LongCat-Image).</param>
+    public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights, string timeEmbedKeyPrefix = "time_text_embed")
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(FluxCheckpointConverter));
         Dictionary<string, Tensor> transformer = new(4000);
@@ -53,6 +50,8 @@ public sealed class FluxCheckpointConverter
             }
         }
 
+        int hidden = isBflFormat ? ReadHiddenSize(allWeights) : DefaultHiddenSize;
+
         foreach (KeyValuePair<string, Tensor> kvp in allWeights)
         {
             string key = kvp.Key;
@@ -69,12 +68,13 @@ public sealed class FluxCheckpointConverter
                     bflKey.StartsWith("single_blocks.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("img_in.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("txt_in.", StringComparison.Ordinal) ||
+                    bflKey.StartsWith("txt_norm.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("time_in.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("vector_in.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("guidance_in.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("final_layer.", StringComparison.Ordinal))
                 {
-                    ConvertBflTransformerKey(bflKey, tensor, transformer, pooledTextEmbed);
+                    ConvertBflTransformerKey(bflKey, tensor, hidden, transformer, timeEmbedKeyPrefix);
                 }
                 else if (key.StartsWith("text_encoders.clip_l.", StringComparison.Ordinal) ||
                          key.StartsWith("conditioner.embedders.0.", StringComparison.Ordinal))
@@ -94,6 +94,9 @@ public sealed class FluxCheckpointConverter
             else
             {
                 // Diffusers format: keys are already in the expected naming
+                if (key.StartsWith("context_embedder_norm.", StringComparison.Ordinal))
+                    throw new NotSupportedException(
+                        "Ovis-Image checkpoints are read in the BFL / ComfyUI single-file layout (double_blocks.*, txt_norm.scale); the diffusers folder layout with its fused ff.net.0.proj is not supported.");
                 if (key.StartsWith("transformer_blocks.", StringComparison.Ordinal) ||
                     key.StartsWith("single_transformer_blocks.", StringComparison.Ordinal) ||
                     key.StartsWith("x_embedder.", StringComparison.Ordinal) ||
@@ -125,10 +128,28 @@ public sealed class FluxCheckpointConverter
         };
     }
 
+    /// <summary>The model width, from the image input projection's row count (<c>img_in.weight</c> is <c>[hidden, in_channels]</c>). It sizes every fused-projection split, so a narrower-than-Flux.1 transformer converts too.</summary>
+    private static int ReadHiddenSize(IReadOnlyDictionary<string, Tensor> allWeights)
+    {
+        foreach (KeyValuePair<string, Tensor> kvp in allWeights)
+        {
+            if (kvp.Key is "img_in.weight" or "model.diffusion_model.img_in.weight")
+                return (int)kvp.Value.Shape[0];
+        }
+        return DefaultHiddenSize;
+    }
+
     // ── BFL Transformer Key Conversion ──────────────────────────────────────────
 
-    private static void ConvertBflTransformerKey(string bflKey, Tensor tensor, Dictionary<string, Tensor> output, bool pooledTextEmbed)
+    private static void ConvertBflTransformerKey(string bflKey, Tensor tensor, int hidden, Dictionary<string, Tensor> output, string timeEmbedKeyPrefix)
     {
+        // Ovis-Image: RMSNorm over the text features before txt_in (diffusers name context_embedder_norm).
+        if (bflKey.StartsWith("txt_norm.", StringComparison.Ordinal))
+        {
+            output["context_embedder_norm.weight"] = tensor;
+            return;
+        }
+
         if (bflKey.StartsWith("img_in.", StringComparison.Ordinal))
         {
             output["x_embedder." + bflKey["img_in.".Length..]] = tensor;
@@ -144,7 +165,7 @@ public sealed class FluxCheckpointConverter
         // Timestep embedder
         if (bflKey.StartsWith("time_in.", StringComparison.Ordinal))
         {
-            ConvertEmbedderKey(bflKey["time_in.".Length..], pooledTextEmbed ? "time_text_embed.timestep_embedder" : "time_embed.timestep_embedder", tensor, output);
+            ConvertEmbedderKey(bflKey["time_in.".Length..], timeEmbedKeyPrefix + ".timestep_embedder", tensor, output);
             return;
         }
 
@@ -170,13 +191,13 @@ public sealed class FluxCheckpointConverter
 
         if (bflKey.StartsWith("double_blocks.", StringComparison.Ordinal))
         {
-            ConvertDoubleBlockKey(bflKey["double_blocks.".Length..], tensor, output);
+            ConvertDoubleBlockKey(bflKey["double_blocks.".Length..], tensor, hidden, output);
             return;
         }
 
         if (bflKey.StartsWith("single_blocks.", StringComparison.Ordinal))
         {
-            ConvertSingleBlockKey(bflKey["single_blocks.".Length..], tensor, output);
+            ConvertSingleBlockKey(bflKey["single_blocks.".Length..], tensor, hidden, output);
             return;
         }
     }
@@ -215,7 +236,7 @@ public sealed class FluxCheckpointConverter
         }
     }
 
-    private static void ConvertDoubleBlockKey(string rest, Tensor tensor, Dictionary<string, Tensor> output)
+    private static void ConvertDoubleBlockKey(string rest, Tensor tensor, int hidden, Dictionary<string, Tensor> output)
     {
         // Parse block index: "{i}.img_mod.lin.*" etc.
         int firstDot = rest.IndexOf('.');
@@ -241,14 +262,14 @@ public sealed class FluxCheckpointConverter
         // Image attention
         if (afterBlockIdx.StartsWith("img_attn.", StringComparison.Ordinal))
         {
-            ConvertDoubleBlockImgAttn(prefix, afterBlockIdx["img_attn.".Length..], tensor, output);
+            ConvertDoubleBlockImgAttn(prefix, afterBlockIdx["img_attn.".Length..], tensor, hidden, output);
             return;
         }
 
         // Text attention
         if (afterBlockIdx.StartsWith("txt_attn.", StringComparison.Ordinal))
         {
-            ConvertDoubleBlockTxtAttn(prefix, afterBlockIdx["txt_attn.".Length..], tensor, output);
+            ConvertDoubleBlockTxtAttn(prefix, afterBlockIdx["txt_attn.".Length..], tensor, hidden, output);
             return;
         }
 
@@ -267,17 +288,17 @@ public sealed class FluxCheckpointConverter
         }
     }
 
-    private static void ConvertDoubleBlockImgAttn(string prefix, string rest, Tensor tensor, Dictionary<string, Tensor> output)
+    private static void ConvertDoubleBlockImgAttn(string prefix, string rest, Tensor tensor, int hidden, Dictionary<string, Tensor> output)
     {
         // Fused QKV → split
         if (rest == "qkv.weight")
         {
-            CheckpointConvertUtils.SplitQkvWeight(tensor, HiddenSize, prefix, "attn.to_q", "attn.to_k", "attn.to_v", output);
+            CheckpointConvertUtils.SplitQkvWeight(tensor, hidden, prefix, "attn.to_q", "attn.to_k", "attn.to_v", output);
             return;
         }
         if (rest == "qkv.bias")
         {
-            CheckpointConvertUtils.SplitQkvBias(tensor, HiddenSize, prefix, "attn.to_q", "attn.to_k", "attn.to_v", output);
+            CheckpointConvertUtils.SplitQkvBias(tensor, hidden, prefix, "attn.to_q", "attn.to_k", "attn.to_v", output);
             return;
         }
 
@@ -300,17 +321,17 @@ public sealed class FluxCheckpointConverter
         }
     }
 
-    private static void ConvertDoubleBlockTxtAttn(string prefix, string rest, Tensor tensor, Dictionary<string, Tensor> output)
+    private static void ConvertDoubleBlockTxtAttn(string prefix, string rest, Tensor tensor, int hidden, Dictionary<string, Tensor> output)
     {
         // Fused QKV → split
         if (rest == "qkv.weight")
         {
-            CheckpointConvertUtils.SplitQkvWeight(tensor, HiddenSize, prefix, "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", output);
+            CheckpointConvertUtils.SplitQkvWeight(tensor, hidden, prefix, "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", output);
             return;
         }
         if (rest == "qkv.bias")
         {
-            CheckpointConvertUtils.SplitQkvBias(tensor, HiddenSize, prefix, "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", output);
+            CheckpointConvertUtils.SplitQkvBias(tensor, hidden, prefix, "attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj", output);
             return;
         }
 
@@ -333,7 +354,7 @@ public sealed class FluxCheckpointConverter
         }
     }
 
-    private static void ConvertSingleBlockKey(string rest, Tensor tensor, Dictionary<string, Tensor> output)
+    private static void ConvertSingleBlockKey(string rest, Tensor tensor, int hidden, Dictionary<string, Tensor> output)
     {
         // Parse block index: "{i}.linear1.weight" etc.
         int firstDot = rest.IndexOf('.');
@@ -349,16 +370,15 @@ public sealed class FluxCheckpointConverter
             return;
         }
 
-        // Fused linear1: [3*hidden + mlpDim, hidden] = [21504, 3072]
-        // Split into Q [3072, 3072], K [3072, 3072], V [3072, 3072], proj_mlp [12288, 3072]
+        // Fused linear1: [3*hidden + mlp rows, hidden]; SplitSingleLinear1Weight handles the two layouts.
         if (afterBlockIdx == "linear1.weight")
         {
-            SplitSingleLinear1Weight(tensor, prefix, output);
+            SplitSingleLinear1Weight(tensor, prefix, hidden, output);
             return;
         }
         if (afterBlockIdx == "linear1.bias")
         {
-            SplitSingleLinear1Bias(tensor, prefix, output);
+            SplitSingleLinear1Bias(tensor, prefix, hidden, output);
             return;
         }
 
@@ -385,6 +405,14 @@ public sealed class FluxCheckpointConverter
     /// <summary>Converts BFL MLP key format to diffusers. BFL: img_mlp.0.weight → ff.net.0.proj.weight, img_mlp.2.weight → ff.net.2.weight.</summary>
     private static void ConvertMlpKey(string prefix, string rest, string ffName, Tensor tensor, Dictionary<string, Tensor> output)
     {
+        // Ovis-Image: gated MLP with separate projections (gate_proj / up_proj / down_proj), kept split under their own names.
+        if (rest.StartsWith("gate_proj.", StringComparison.Ordinal) || rest.StartsWith("up_proj.", StringComparison.Ordinal)
+            || rest.StartsWith("down_proj.", StringComparison.Ordinal))
+        {
+            output[$"{prefix}.{ffName}.{rest}"] = tensor;
+            return;
+        }
+
         // rest is like "0.weight", "0.bias", "2.weight", "2.bias"
         if (rest.StartsWith("0.", StringComparison.Ordinal))
         {
@@ -399,22 +427,29 @@ public sealed class FluxCheckpointConverter
 
     // ── QKV Splitting ──────────────────────────────────────────
 
-    /// <summary>Splits single-stream fused linear1 weight [3*hidden + mlpDim, hidden] = [21504, 3072] into Q, K, V, proj_mlp weights, carrying the fused tensor's quantization companions onto each.</summary>
-    private static void SplitSingleLinear1Weight(Tensor fused, string prefix, Dictionary<string, Tensor> output)
-        => PublishSplit(fused, prefix, "weight", output);
+    /// <summary>Splits the single-stream fused <c>linear1</c> weight into Q, K, V and the MLP input projection(s), carrying the fused tensor's quantization companions onto each. Flux.1's <c>[3*hidden + 4*hidden, hidden]</c> gives one GELU <c>proj_mlp</c>; Ovis-Image's <c>[3*hidden + 2*4*hidden, hidden]</c> gives <c>proj_mlp_up</c> (first half) and <c>proj_mlp_gate</c> (second half). The layout is read from the row count, not assumed.</summary>
+    private static void SplitSingleLinear1Weight(Tensor fused, string prefix, int hidden, Dictionary<string, Tensor> output)
+        => PublishSplit(fused, prefix, "weight", hidden, output);
 
-    /// <summary>Splits single-stream fused linear1 bias [3*hidden + mlpDim] = [21504] into Q, K, V, proj_mlp biases.</summary>
-    private static void SplitSingleLinear1Bias(Tensor fused, string prefix, Dictionary<string, Tensor> output)
-        => PublishSplit(fused, prefix, "bias", output);
+    /// <summary>Splits the single-stream fused <c>linear1</c> bias the same way as its weight.</summary>
+    private static void SplitSingleLinear1Bias(Tensor fused, string prefix, int hidden, Dictionary<string, Tensor> output)
+        => PublishSplit(fused, prefix, "bias", hidden, output);
 
-    private static void PublishSplit(Tensor fused, string prefix, string suffix, Dictionary<string, Tensor> output)
+    private static void PublishSplit(Tensor fused, string prefix, string suffix, int hidden, Dictionary<string, Tensor> output)
     {
-        string[] keys =
-        [
-            $"{prefix}.attn.to_q.{suffix}", $"{prefix}.attn.to_k.{suffix}", $"{prefix}.attn.to_v.{suffix}",
-            $"{prefix}.proj_mlp.{suffix}",
-        ];
-        Tensor[] pieces = CheckpointConvertUtils.SplitRows(fused, [HiddenSize, HiddenSize, HiddenSize, MlpDim], keys);
+        int mlpRows = (int)fused.Shape[0] - 3 * hidden;
+        int gelu = 4 * hidden;
+        if (mlpRows != gelu && mlpRows != 2 * gelu)
+            throw new NotSupportedException(
+                $"Flux single-block linear1 '{prefix}.{suffix}' has {fused.Shape[0]} rows: expected 3*{hidden} plus {gelu} (GELU MLP) or {2 * gelu} (gated MLP).");
+        bool gated = mlpRows == 2 * gelu;
+        string[] keys = gated
+            ? [$"{prefix}.attn.to_q.{suffix}", $"{prefix}.attn.to_k.{suffix}", $"{prefix}.attn.to_v.{suffix}",
+               $"{prefix}.proj_mlp_up.{suffix}", $"{prefix}.proj_mlp_gate.{suffix}"]
+            : [$"{prefix}.attn.to_q.{suffix}", $"{prefix}.attn.to_k.{suffix}", $"{prefix}.attn.to_v.{suffix}",
+               $"{prefix}.proj_mlp.{suffix}"];
+        int[] rows = gated ? [hidden, hidden, hidden, gelu, gelu] : [hidden, hidden, hidden, gelu];
+        Tensor[] pieces = CheckpointConvertUtils.SplitRows(fused, rows, keys);
         for (int i = 0; i < keys.Length; i++) output[keys[i]] = pieces[i];
     }
 
