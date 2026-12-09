@@ -2,6 +2,12 @@
 
 Read with `git fetch origin manager/gpu-box-jobs && git show origin/manager/gpu-box-jobs:jobs/h3-splat-orbit-gpu-jobs.md`.
 
+**ON HOLD (2026-12-09): do not run this job until the session that sent it says so.** `--vram-mode Aggressive` does not
+change H3's residency. `MiniMaxH3Recipe` keeps the fp8 DiT resident whenever free VRAM is at least the weights plus a
+fixed chunk reserve (1.78 GB), whatever the requested size and VRAM mode. The geometry floor is then checked against
+what is left. So on the 4090 any clip longer than about 5 frames at 992x992 is refused exactly as O1 was. That needs an
+engine change before this job can produce an orbit.
+
 **Re-pin 2026-12-09 (second version).** The first attempt (PR head d952be62d) stopped in O1 at H3's VRAM preflight. At 39f and
 992x992 the DiT was placed resident (20.96 GB). The feasibility floor then needed 3,447 MB of activations on top of it, which
 left it 1,026 MB short. This version pins the review-fixed head below and runs every H3 step with `--vram-mode Aggressive`
