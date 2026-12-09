@@ -7,6 +7,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Diagnostics;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Music;
 using HartsyInference.Diffusion.Models.Vae;
@@ -160,10 +161,14 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// <param name="cancel">Observed before each step and each DiT block, between the video decode's temporal chunks and
     /// tile rows, and around the audio decode; a cancel throws <see cref="OperationCanceledException"/> and frees what
     /// the call holds.</param>
+    /// <param name="stages">The caller's stage clock: laps the setup, the DiT upload and the first step, flushes the
+    /// "prep" phase once the first step is reported, restarts after the last step, and laps the DiT release and both
+    /// decodes. The caller laps and flushes "finish". Null times nothing.</param>
     public Result Generate(Tensor textStates, MiniMaxH3GenerationRequest request,
         IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns = null, Action<GenerationProgress>? onProgress = null,
         Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null,
-        MiniMaxH3ChainResidency? chainResidency = null, CancellationToken cancel = default)
+        MiniMaxH3ChainResidency? chainResidency = null, CancellationToken cancel = default,
+        MiniMaxH3StageClock? stages = null)
     {
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();
@@ -281,8 +286,16 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             // Park the DiT on device up front. Without this its weights land in the cache lazily per op and get evicted
             // by whatever else is resident, so every Linear pays a fresh host->device upload. Gated on it actually
             // fitting: the 66 GB bf16 build is larger than the card and must stay on the per-call streaming path.
+            stages?.Lap("denoise setup");
+            bool keptBefore = chainResidency?.Kept == true;
             bool preloaded = TryPreloadTransformer();
             chainResidency?.NotePreload(preloaded);
+            if (stages is not null)
+            {
+                stages.Lap("dit upload");
+                stages.Note(keptBefore ? "dit kept from the previous segment"
+                    : preloaded ? "dit uploaded resident" : "dit streamed per call");
+            }
             bool denoised = false;
             using PddHeadFusionSession? pddFusion = _pddAdapter is null
                 ? null : new PddHeadFusionSession(Backend, _pddAdapter.HeadBank);
@@ -314,6 +327,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                     audioDenoisedScratch = new Tensor(audioLat.Shape, DType.F32);
                 }
 
+                stages?.Lap("mask setup");
                 DenoiserProbe? probe = DenoiserProbe.Open(request.Steps);
                 _transformer.ResetRouteLog();
                 for (int step = 0; step < request.Steps; step++)
@@ -462,6 +476,10 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                     DitShardBackend?.Sync();
                     sw.Stop();
                     Logs.Info($"[minimax-h3] step {step + 1}/{request.Steps}: {sw.ElapsedMilliseconds} ms");
+                    if (step == 0)
+                    {
+                        stages?.Lap("step 1");
+                    }
                     if (onProgress is not null)
                     {
                         // A using, not a trailing Dispose: the recipe's progress bridge throws to cancel, and the preview
@@ -474,6 +492,15 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                             Latent = previewLatent,
                             LatentArch = LatentArchitecture.MiniMaxH3,
                         });
+                    }
+                    if (stages is not null && step == 0)
+                    {
+                        stages.Lap("step 1 report");
+                        stages.Flush("prep");
+                    }
+                    if (step == request.Steps - 1)
+                    {
+                        stages?.Restart();
                     }
                     // Window the op profiler onto the steady-state steps: step 0 carries the weight-residency
                     // warm-up, and everything before the loop is text encode. Both are one-time and vary enough
@@ -524,6 +551,14 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 }
             }
 
+            if (stages is not null)
+            {
+                stages.Lap(chainResidency?.Kept == true ? "dit keep" : preloaded ? "dit release" : "denoise end");
+                if (chainResidency?.Kept == true)
+                {
+                    stages.Note("dit kept for the next segment");
+                }
+            }
             cancel.ThrowIfCancellationRequested();
             IBackend vaeBackend = VaeBackend;
             // Beside a DiT a chain kept, an out-of-memory decode releases the DiT and runs once more.
@@ -534,6 +569,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 try
                 {
                     videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
+                    stages?.Lap("video decoder upload");
                     return _videoVae.Decode(vaeBackend, videoLatent, cancel: cancel);
                 }
                 finally
@@ -549,6 +585,9 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             int outW, outH;
             try
             {
+                // Here rather than inside the decode: rgb is owned by this try, so a device error surfacing at the lap's
+                // sync still disposes it.
+                stages?.Lap("video decode and release");
                 outH = (int)rgb.Shape[3];
                 outW = (int)rgb.Shape[4];
                 int f = (int)rgb.Shape[2];
@@ -562,6 +601,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             {
                 rgb.Dispose();
             }
+            stages?.Lap("frames to host");
 
             cancel.ThrowIfCancellationRequested();
             float[][]? audio = null;
@@ -577,6 +617,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                         {
                             audioVaePreloaded = TryPreloadWeights(
                                 vaeBackend, "audio VAE decoder", _audioVae.EnumerateWeights());
+                            stages?.Lap("audio decoder upload");
                             return _audioVae.Decode(vaeBackend, audioLatent);
                         },
                         () =>
@@ -589,6 +630,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 });
                 try
                 {
+                    stages?.Lap("audio decode and release");
                     sampleRate = _audioVae.SampleRate;
                     int ch = (int)wave.Shape[1], samples = (int)wave.Shape[2];
                     audio = new float[ch][];
@@ -603,6 +645,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 {
                     wave.Dispose();
                 }
+                stages?.Lap("audio to host");
                 // The audio decode does not observe the token, so a cancel during it must not come back as a result.
                 cancel.ThrowIfCancellationRequested();
             }

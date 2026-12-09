@@ -340,7 +340,7 @@ public sealed class MiniMaxH3CancellationTests(ITestOutputHelper output)
     [Fact]
     public void ACancelledVideoEncodeStopsAtTheNextTileAndReleasesEveryTensor()
     {
-        using TinyVideoEncoder tiny = new();
+        using MiniMaxH3TinyVideoEncoder tiny = new();
         using CpuBackend backend = new();
         // Two 17-frame chunks of a 64-pixel clip cut by 32-pixel tiles: at least two tiles per axis in each chunk.
         Assert.True(tiny.Encoder.Config.SplitTiles(64).Start.Length >= 2);
@@ -555,75 +555,6 @@ public sealed class MiniMaxH3CancellationTests(ITestOutputHelper output)
     {
         using Tensor latent = encoder.EncodeRgbClip(backend, clip, size, size, cancel);
         return latent.AsSpan<byte>().ToArray();
-    }
-
-    /// <summary>A video VAE encoder on random weights: four channels through four stages that halve space each and halve time
-    /// twice, as the released stack does, with 32-pixel tiles.</summary>
-    private sealed class TinyVideoEncoder : IDisposable
-    {
-        private const int Width = 4, LatentMoments = 48;
-        private readonly Dictionary<string, Tensor> _weights = [];
-
-        public TinyVideoEncoder()
-        {
-            int seed = 100;
-            Add("encoder.conv_in.weight", [Width, 3, 3, 3, 3], ref seed);
-            Add("encoder.conv_in.bias", [Width], ref seed);
-            for (int i = 0; i < 4; i++)
-            {
-                string p = $"encoder.down.{i}.block.0";
-                Add($"{p}.norm1.weight", [Width], ref seed, offset: 1f);
-                Add($"{p}.norm1.bias", [Width], ref seed);
-                Add($"{p}.norm2.weight", [Width], ref seed, offset: 1f);
-                Add($"{p}.norm2.bias", [Width], ref seed);
-                Add($"{p}.conv1.weight", [Width, Width, 3, 3, 3], ref seed);
-                Add($"{p}.conv1.bias", [Width], ref seed);
-                Add($"{p}.conv2.weight", [Width, Width, 3, 3, 3], ref seed);
-                Add($"{p}.conv2.bias", [Width], ref seed);
-                Add($"encoder.down.{i}.downsample.conv.weight", [Width, Width, 3, 3, 3], ref seed);
-                Add($"encoder.down.{i}.downsample.conv.bias", [Width], ref seed);
-            }
-            Add("encoder.norm_out.weight", [Width], ref seed, offset: 1f);
-            Add("encoder.norm_out.bias", [Width], ref seed);
-            Add("encoder.conv_out.weight", [LatentMoments, Width, 3, 3, 3], ref seed);
-            Add("encoder.conv_out.bias", [LatentMoments], ref seed);
-            Add("quant_conv.weight", [LatentMoments, LatentMoments, 1, 1, 1], ref seed);
-            Add("quant_conv.bias", [LatentMoments], ref seed);
-            Encoder = new MiniMaxH3VideoVaeEncoder(new MiniMaxH3VideoVaeConfig
-            {
-                EncoderBaseChannels = Width,
-                EncoderChannelMult = [1, 1, 1, 1],
-                EncoderSpaceDown = [2, 2, 2, 2],
-                EncoderTimeDown = [1, 2, 2, 1],
-                EncoderResBlocks = 1,
-                EncoderNormGroups = 2,
-                TileSize = 32,
-                TileOverlapMin = 16,
-            });
-            Encoder.LoadWeights(_weights);
-        }
-
-        public MiniMaxH3VideoVaeEncoder Encoder { get; }
-
-        public void Dispose()
-        {
-            Encoder.Dispose();
-            foreach (Tensor tensor in _weights.Values)
-            {
-                tensor.Dispose();
-            }
-        }
-
-        private void Add(string key, long[] shape, ref int seed, float offset = 0f)
-        {
-            TensorShape tensorShape = new(shape);
-            float[] values = MiniMaxH3DuoForwardTests.Values(seed++, (int)tensorShape.ElementCount, 0.2f);
-            for (int i = 0; i < values.Length; i++)
-            {
-                values[i] += offset;
-            }
-            _weights[key] = MiniMaxH3DuoForwardTests.MakeTensor(tensorShape, values);
-        }
     }
 
     private static byte[] Frames(VideoGenerationResult result) => [.. result.Frames.SelectMany(static frame => frame.Rgb)];
