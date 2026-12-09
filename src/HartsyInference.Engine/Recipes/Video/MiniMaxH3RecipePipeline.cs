@@ -235,7 +235,6 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         if (request.ChainTotalFrames is int chainTotal
             && chainTotal > settings.Frames)
         {
-            RejectDrivingAudioConflicts(request);
             return GenerateChain(request, settings, chainTotal, progress, cancel);
         }
         return GenerateOnce(ApplyDrivingAudio(request, settings.Frames), settings, progress, cancel);
@@ -1004,7 +1003,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>Runs <paramref name="plan"/> through <paramref name="generateSegment"/> and assembles the new frames
-    /// and soundtrack. Nothing is cropped, so the last segment's final frame is the delivered final frame.</summary>
+    /// and soundtrack, after refusing driving-audio conflicts before any segment runs. Nothing is cropped, so the
+    /// last segment's final frame is the delivered final frame.</summary>
     /// <param name="drivingSampleRate">Rate the driving track is sliced at: the audio VAE encoder's own, so the slice
     /// is resampled once. Unused without driving audio.</param>
     internal static VideoGenerationResult RunChain(VideoRequest request,
@@ -1012,6 +1012,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, VideoGenerationResult> generateSegment,
         CancellationToken cancel)
     {
+        RejectDrivingAudioConflicts(request);
         List<byte[]> assembled = [];
         List<float[]> assembledAudio = [];
         int sampleRate = 0, width = 0, height = 0;

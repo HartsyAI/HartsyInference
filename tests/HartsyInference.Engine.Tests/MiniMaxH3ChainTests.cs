@@ -140,13 +140,33 @@ public sealed class MiniMaxH3ChainTests
                 AudioDenoiseMask = new AudioDenoiseMask { Values = [1f], Rate = 40, Source = driven.VideoAudioReference },
             },
         };
-        Assert.Throws<ArgumentException>(() => MiniMaxH3RecipePipeline.RejectDrivingAudioConflicts(request));
+        int generated = 0;
+        Assert.Throws<ArgumentException>(() => MiniMaxH3RecipePipeline.RunChain(request,
+            MiniMaxH3ChainPlanner.Plan(400, 39, 124), 1, AudioRate,
+            (segmentRequest, segment) =>
+            {
+                generated++;
+                return FakeSegment(segmentRequest, segment, signal: 0.5f);
+            },
+            CancellationToken.None));
+        Assert.Equal(0, generated);
     }
 
     [Fact]
     public void DrivenChainAcceptsAnEndTrimAndUndrivenChainsAreUntouched()
     {
-        MiniMaxH3RecipePipeline.RejectDrivingAudioConflicts(DrivenRequest() with { TrimVideoEndFrames = 5, Fps = 24 });
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan = MiniMaxH3ChainPlanner.Plan(400, 39, 124);
+        int generated = 0;
+        VideoGenerationResult result = MiniMaxH3RecipePipeline.RunChain(
+            DrivenRequest() with { TrimVideoEndFrames = 5, Fps = 24 }, plan, 1, AudioRate,
+            (segmentRequest, segment) =>
+            {
+                generated++;
+                return FakeSegment(segmentRequest, segment, signal: 0.5f);
+            },
+            CancellationToken.None);
+        Assert.Equal(plan.Count, generated);
+        Assert.Equal(MiniMaxH3ChainPlanner.TotalFrames(plan) - 5, result.Frames.Count);
         MiniMaxH3RecipePipeline.RejectDrivingAudioConflicts(
             new VideoRequest { Prompt = "x", TrimVideoStartFrames = 3, VideoBoomerang = true });
     }
