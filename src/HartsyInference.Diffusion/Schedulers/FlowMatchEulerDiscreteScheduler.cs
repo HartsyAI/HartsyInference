@@ -47,11 +47,41 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
         _timesteps = Array.Empty<float>();
     }
 
-    private FlowMatchEulerDiscreteScheduler(float shift, double? shiftTerminal, bool dynamicShift)
+    // Set only by FromMuTrainingGrid: the exact mu and the training-timestep count of diffusers' step-count path.
+    private readonly double? _trainingGridMu;
+    private readonly int _trainingGridSteps;
+    private readonly double _trainingGridSigmaMin;
+
+    private FlowMatchEulerDiscreteScheduler(float shift, double? shiftTerminal, bool dynamicShift,
+        double? trainingGridMu = null, int trainingGridSteps = 1000, double trainingGridSigmaMin = 0.0)
         : this(shift, (float?)shiftTerminal)
     {
         _dynamicShift = dynamicShift;
         _dynamicShiftTerminal = shiftTerminal;
+        _trainingGridMu = trainingGridMu;
+        _trainingGridSteps = trainingGridSteps;
+        _trainingGridSigmaMin = trainingGridSigmaMin;
+    }
+
+    /// <summary>diffusers' dynamic shifting on the step-count path: <c>set_timesteps(n, mu=mu)</c> with no explicit sigmas, after
+    /// the pipeline sets <c>sigma_min</c>. The grid is <c>linspace(numTrainTimesteps·1, numTrainTimesteps·sigmaMin, n) /
+    /// numTrainTimesteps</c>, then <c>exp(mu) / (exp(mu) + (1/t − 1))</c>, then a terminal 0. Ming-Image uses <paramref name="sigmaMin"/>
+    /// = 0 (upstream <c>pipeline.py:538</c>), so the last denoise sigma is exactly 0. <see cref="FromMu"/> keeps its own grid
+    /// (<c>linspace(1, 1/n)</c>) for the families that depend on it. Computed in float64 and rounded once to float32.</summary>
+    /// <param name="sigmaMin">diffusers' <c>sigma_min</c>, in sigma units. 0 is Ming-Image's value.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><c>exp(mu)</c> is not a positive finite number, <paramref name="numTrainTimesteps"/>
+    /// is below 2, or <paramref name="sigmaMin"/> is outside [0, 1).</exception>
+    public static FlowMatchEulerDiscreteScheduler FromMuTrainingGrid(double mu, double sigmaMin, int numTrainTimesteps = 1000)
+    {
+        if (!(sigmaMin >= 0.0 && sigmaMin < 1.0))
+            throw new ArgumentOutOfRangeException(nameof(sigmaMin), sigmaMin, "sigma_min must be in [0, 1).");
+        double expMu = Math.Exp(mu);
+        if (!double.IsFinite(expMu) || expMu <= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(mu), mu, $"Dynamic shift resolved to {expMu}; exp(mu) must be a positive finite number.");
+        if (numTrainTimesteps < 2)
+            throw new ArgumentOutOfRangeException(nameof(numTrainTimesteps), numTrainTimesteps, "The training grid needs at least two timesteps.");
+        return new FlowMatchEulerDiscreteScheduler((float)expMu, null, dynamicShift: true, trainingGridMu: mu,
+            trainingGridSteps: numTrainTimesteps, trainingGridSigmaMin: sigmaMin);
     }
 
     /// <summary>diffusers' dynamic shifting for a pipeline that passes <c>sigmas = np.linspace(1, 1/N, N)</c> and
@@ -167,6 +197,10 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
     /// cast to float32, and every later operation is float32 in numpy's order, so the order here is load-bearing.</summary>
     private float[] DynamicShiftSigmas(int numInferenceSteps)
     {
+        if (_trainingGridMu is double trainingMu)
+        {
+            return TrainingGridSigmas(trainingMu, numInferenceSteps, _trainingGridSteps, _trainingGridSigmaMin);
+        }
         float[] sigmas = new float[numInferenceSteps + 1];
         double stop = 1.0 / numInferenceSteps;
         double step = numInferenceSteps > 1 ? (stop - 1.0) / (numInferenceSteps - 1) : 0.0;
@@ -187,6 +221,24 @@ public sealed class FlowMatchEulerDiscreteScheduler : IScheduler
                 float oneMinus = 1.0f - sigmas[i];
                 sigmas[i] = 1.0f - oneMinus / scale;
             }
+        }
+        return sigmas;
+    }
+
+    /// <summary>diffusers' step-count path under dynamic shifting (see <see cref="FromMuTrainingGrid"/>): numpy's
+    /// <c>linspace</c> from the training maximum down to <c>sigmaMin</c>, last point written as its stop value, then the time
+    /// shift in float64. When the stop is 0 the shift of 0 is exactly 0 (not a division by zero).</summary>
+    private static float[] TrainingGridSigmas(double mu, int numInferenceSteps, int numTrainTimesteps, double sigmaMin)
+    {
+        double expMu = Math.Exp(mu);
+        float[] sigmas = new float[numInferenceSteps + 1];
+        double start = numTrainTimesteps, stop = sigmaMin * numTrainTimesteps;
+        double step = numInferenceSteps > 1 ? (stop - start) / (numInferenceSteps - 1) : 0.0;
+        for (int i = 0; i < numInferenceSteps; i++)
+        {
+            double timestep = i > 0 && i == numInferenceSteps - 1 ? stop : i * step + start;
+            double t = timestep / numTrainTimesteps;
+            sigmas[i] = t == 0.0 ? 0f : (float)(expMu / (expMu + (1.0 / t - 1.0)));
         }
         return sigmas;
     }

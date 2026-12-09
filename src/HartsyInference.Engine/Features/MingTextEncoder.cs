@@ -122,15 +122,12 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         if (prompts.Count == 0) throw new ArgumentException("Encode needs at least one prompt.", nameof(prompts));
 
         int[][] ids = new int[prompts.Count][];
-        List<int> key = [];
         for (int i = 0; i < prompts.Count; i++)
         {
             ids[i] = MingPrompt.Build(_tokenizer, prompts[i] ?? throw new ArgumentException("A prompt is null.", nameof(prompts)));
-            key.AddRange(ids[i]);
-            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
         }
         int discriminator = prompts.Count;
-        int[] keyIds = [.. key];
+        int[] keyIds = KeyOf(ids);
         // One source for the lengths: the encoder's DirectVlmLengths. A cache hit has the same ids, so the lengths of the last store are its lengths.
         if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm)
             && _lastDirectVlmLengths is not null)
@@ -141,6 +138,28 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         _cache.Store(1, keyIds, discriminator, streams.DirectVlm);
         _lastDirectVlmLengths = streams.DirectVlmLengths;
         return Result(streams.Connector, streams.DirectVlm, streams.DirectVlmLengths);
+    }
+
+    /// <summary>True when <paramref name="prompt"/> is the last prompt encoded here, so <see cref="Encode"/> returns its cached
+    /// streams without running the encoder. A caller can skip staging the encoder's device weights when this is true.</summary>
+    public bool IsCached(string prompt)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int[] keyIds = KeyOf([MingPrompt.Build(_tokenizer, prompt)]);
+        return _cache.TryGet(0, keyIds, 1, out _) && _cache.TryGet(1, keyIds, 1, out _) && _lastDirectVlmLengths is not null;
+    }
+
+    /// <summary>The cache key of a batch: the ids of every prompt, each followed by a separator.</summary>
+    private static int[] KeyOf(int[][] ids)
+    {
+        List<int> key = [];
+        foreach (int[] prompt in ids)
+        {
+            key.AddRange(prompt);
+            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
+        }
+        return [.. key];
     }
 
     /// <summary>The result of a batch: the connector's length is the query-row count for every prompt.</summary>

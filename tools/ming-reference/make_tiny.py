@@ -374,6 +374,7 @@ def build_schedule(fx, up, scratch):
             max_image_seq_len, max_shift = 4096, 1.15
         mu = calculate_shift(image_seq_len, 256, max_image_seq_len, 0.5, max_shift)
         sched = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=6.0, use_dynamic_shifting=True)
+        sched.sigma_min = 0.0   # pipeline.py:538 sets sigma_min = 0.0 before retrieve_timesteps, so the grid ends at t = 0
         sched.set_timesteps(12, device="cpu", mu=mu)
         sigmas = sched.sigmas.detach().cpu().numpy()
         timesteps = sched.timesteps.detach().cpu().numpy()
@@ -506,7 +507,7 @@ def main():
         "upstream": upstream, "shims": shims, "versions": versions,
         "reference_status": {
             "dit_* (outputs)": "re-implemented, not upstream-executed: tools/ming-reference/dit_reference.py follows diffusion/transformer.py line by line (cited in that file); upstream attention cannot run on installed diffusers 0.35.1 (dispatch_attention_fn signature). Weights are the upstream DiffusionTransformer state dict, bf16-rounded.",
-            "sigmas_*, timesteps_*, model_time_*": "calculate_shift extracted verbatim from diffusion/pipeline.py:73-83; mu branch per pipeline.py:524-538; FlowMatchEulerDiscreteScheduler from installed diffusers 0.35.1 (pinned 0.36.0 not installed); set_timesteps(12, mu=...) is the num_inference_steps path",
+            "sigmas_*, timesteps_*, model_time_*": "calculate_shift extracted verbatim from diffusion/pipeline.py:73-83; mu branch per pipeline.py:524-538; sigma_min = 0.0 per pipeline.py:538; FlowMatchEulerDiscreteScheduler from installed diffusers 0.35.1 (pinned 0.36.0 not installed); set_timesteps(12, mu=...) is the num_inference_steps path",
             "vae_*": "upstream-executed: diffusion/autoencoder_kl_qwenimage.py decode, unmodified; latent scaling by scaling_factor is NOT applied in the fixture",
         },
         "dit_config": DIT_CFG, "vae_config": VAE_CFG,

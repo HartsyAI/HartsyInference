@@ -37,10 +37,10 @@ public static class TrellisImageProcessor
         int cropWidth = x1 - x0;
         int cropHeight = y1 - y0;
         // PIL filters RGBA premultiplied (RGBa): multiply, resize, divide back, as Image.resize does for this mode.
-        PilRgba.Premultiply(crop);
+        HartsyInference.Core.Imaging.PilRgba.Premultiply(crop);
         byte[] resized = new byte[size * size * 4];
         Resample.LanczosPil8(crop, cropWidth, cropHeight, 4, resized, size, size);
-        PilRgba.Unpremultiply(resized);
+        HartsyInference.Core.Imaging.PilRgba.Unpremultiply(resized);
 
         byte[] output = new byte[size * size * 3];
         for (int i = 0; i < size * size; i++)

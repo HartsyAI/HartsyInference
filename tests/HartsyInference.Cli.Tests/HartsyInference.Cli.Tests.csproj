@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
+    <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
     <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoSpeechFolders.cs" Link="Shared\DuoSpeechFolders.cs" />
   </ItemGroup>
 

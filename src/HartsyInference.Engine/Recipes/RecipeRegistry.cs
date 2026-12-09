@@ -78,5 +78,6 @@ public static class RecipeRegistry
         new Image.BooguImageRecipe(),
         new Image.LensRecipe(),
         new Image.Fibo2Recipe(),
+        new Image.MingImageRecipe(),
     };
 }

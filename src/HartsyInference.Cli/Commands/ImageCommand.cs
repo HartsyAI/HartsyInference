@@ -236,10 +236,11 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [Description("Path or name of a VAE to use instead of the family's default.")]
         public string? Vae { get; init; }
 
-        /// <summary>Text-encoder override for families with a Qwen encoder.</summary>
+        /// <summary>Text-encoder override: the Ling encoder for Ming-Image, the Qwen encoder for other families.</summary>
         [CommandOption("--text-encoder")]
-        [Description("Path or name of the Qwen text encoder to use instead of the family's default "
-            + "(MOSS-Image: a Qwen3.5-9B safetensors, folder or GGUF).")]
+        [Description("Path or name of the text encoder to use instead of the family's default. For Ming-Image (the catalog id, or a "
+            + "raw --model-path whose header identifies it) this is the Ling-mini-2.0 encoder file. For other families it is the Qwen "
+            + "text encoder (MOSS-Image: a Qwen3.5-9B safetensors, folder or GGUF).")]
         public string? TextEncoder { get; init; }
 
         /// <summary>Vision tower for a text encoder whose file has none.</summary>
