@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Vae;
@@ -7,10 +8,12 @@ namespace HartsyInference.Diffusion.Models.Vae;
 /// <see cref="MiniMaxH3VideoVaeDecoder"/>: <c>conv_in(3→128) → 6 stages (2 residual blocks each, strided downsample on
 /// the first four) → per-frame GroupNorm+SiLU → conv_out(1024→48) → quant_conv</c>, then the posterior mean is taken
 /// and normalized by the stored latent statistics. Supplies the keyframe and reference latents the DiT conditions on;
-/// the weights ship in the same file as the decoder and were simply never read before.</summary>
-public sealed unsafe class MiniMaxH3VideoVaeEncoder
+/// the weights ship in the same file as the decoder and were simply never read before. Every convolution holds its own
+/// copy of its weights, which <see cref="Dispose"/> releases; the GroupNorm tensors are the loader's and stay with it.</summary>
+public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 {
     private readonly MiniMaxH3VideoVaeConfig _config;
+    private int _disposed;
 
     private CausalConv3d? _convIn;
     private Stage[] _stages = [];
@@ -134,6 +137,30 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder
         {
             foreach (Tensor t in _quantConv.EnumerateWeights()) yield return t;
         }
+    }
+
+    /// <summary>Releases the convolutions' owned weight copies. The GroupNorm tensors are borrowed from the loader and
+    /// are left alone. Safe to call more than once.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _convIn?.Dispose();
+        foreach (Stage s in _stages)
+        {
+            foreach (ResBlock b in s.Blocks)
+            {
+                b.Conv1.Dispose();
+                b.Conv2.Dispose();
+                b.NinShortcut?.Dispose();
+            }
+            s.Downsample?.Dispose();
+        }
+        _convOut?.Dispose();
+        _quantConv?.Dispose();
+        _convIn = null;
+        _stages = [];
+        _convOut = null;
+        _quantConv = null;
     }
 
     /// <summary>Encodes RGB <c>[1, 3, T, H, W]</c> in [-1, 1] to normalized latents <c>[1, 24, T', H/16, W/16]</c> —
@@ -406,11 +433,18 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder
                 }
                 if (stage.Downsample is not null)
                 {
-                    Tensor padded = stage.SpaceStride == 2 ? PadRightBottomReflect(cur) : cur;
-                    Tensor down = stage.Downsample.Forward(backend, padded);
-                    if (!ReferenceEquals(padded, cur))
+                    Tensor padded = stage.SpaceStride == 2 ? PadRightBottomReflect(backend, cur) : cur;
+                    Tensor down;
+                    try
                     {
-                        padded.Dispose();
+                        down = stage.Downsample.Forward(backend, padded);
+                    }
+                    finally
+                    {
+                        if (!ReferenceEquals(padded, cur))
+                        {
+                            padded.Dispose();
+                        }
                     }
                     cur.Dispose();
                     cur = down;
@@ -497,28 +531,22 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder
     }
 
     /// <summary>Mirror-pads one column on the right and one row on the bottom, which the reference does before every
-    /// spatially strided downsample so the halved axis covers the full input.</summary>
-    private static Tensor PadRightBottomReflect(Tensor x)
+    /// spatially strided downsample so the halved axis covers the full input. Runs on the backend, so a device-resident
+    /// activation stays on the device. Reflect excludes the edge element (<c>F.pad(mode="reflect")</c>): the new row is
+    /// row <c>h - 2</c> and the new column is column <c>w - 2</c>. Height and width must be at least 2.</summary>
+    internal static Tensor PadRightBottomReflect(IBackend backend, Tensor x)
     {
-        int c = (int)x.Shape[1], t = (int)x.Shape[2], h = (int)x.Shape[3], w = (int)x.Shape[4];
-        Tensor outT = new Tensor(new TensorShape([1L, c, t, h + 1, w + 1]), DType.F32);
-        float* src = (float*)x.DataPointer;
-        float* dst = (float*)outT.DataPointer;
-        for (long ct = 0; ct < (long)c * t; ct++)
+        Tensor outT = new Tensor(new TensorShape([x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3] + 1, x.Shape[4] + 1]), x.DType);
+        try
         {
-            float* sp = src + ct * h * w;
-            float* dp = dst + ct * (h + 1) * (w + 1);
-            for (int y = 0; y <= h; y++)
-            {
-                int sy = y == h ? h - 2 : y;
-                for (int xi = 0; xi <= w; xi++)
-                {
-                    int sx = xi == w ? w - 2 : xi;
-                    dp[(long)y * (w + 1) + xi] = sp[(long)sy * w + sx];
-                }
-            }
+            backend.Pad(outT, x, new PadSpec(PadMode.Reflect, [0, 0, 0, 0, 0], [0, 0, 0, 1, 1]));
+            return outT;
         }
-        return outT;
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Applies the encoder's pixel normalization: [-1, 1] to [0, 1], then ImageNet mean/std.</summary>

@@ -531,7 +531,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             MiniMaxH3VideoVaeEncoder? encoder = null;
             if (MiniMaxH3VideoVaeConfig.MatchesEncoder(weights))
             {
-                // The encoder only borrows checkpoint tensors and owns no persistent allocations of its own.
+                // The encoder's convolutions hold their own weight copies, so its owner must dispose it
+                // (MiniMaxH3RecipePipeline does; Duo's codecs do not yet).
                 encoder = new MiniMaxH3VideoVaeEncoder(config);
                 encoder.LoadWeights(weights);
             }
