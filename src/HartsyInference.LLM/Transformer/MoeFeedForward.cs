@@ -51,8 +51,12 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// beats the grouped per-expert path while few tokens share an expert.</summary>
     internal const int IndexedMaxTokens = 16;
 
+    /// <summary>Largest batch the fused expert stage (<see cref="MoeConfig.FusedDecode"/>) serves: decode and short draft-verify blocks.</summary>
+    internal const int FusedMaxTokens = 8;
+
     private bool? _deviceShapeOk;                    // dtype/shape/routing eligibility, fixed once the weights are loaded
     private bool? _indexedAlignOk;                   // block alignment the indexed GEMVs need
+    private MoeFusedExperts? _fusedExperts;          // the expert stage as IBackend.MoeExpertsFused reads it, built on first use
     private int[] _groupedOffsets = [];              // host copy of the dispatch offsets, reused across calls
 
     // Opt-in heterogeneous runtime state (CPU-only slice). Created on first use; the direct path never touches it.
@@ -188,6 +192,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         _offloadLayer = -1;
         _deviceShapeOk = null;
         _indexedAlignOk = null;
+        _fusedExperts = null;
         ValidateRoutingOptions();
         string block = $"{prefix}.mlp";
         // Routers and router vectors may be BF16 or F16 in the checkpoint; they widen to F32 here (exactly), so the router GEMM and the
@@ -1262,9 +1267,50 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// GEMVs, then one combine that also folds in the shared expert. Capturable in a CUDA graph.</summary>
     private Tensor ForwardIndexed(IBackend backend, Tensor x, int n, Tensor? routerLogits)
     {
+        if (CanRunFused(backend, n)) return ForwardFused(backend, x, n, routerLogits);
         using MoeCombineParts parts = ForwardIndexedParts(backend, x, n, routerLogits);
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
         backend.MoeCombineSlots(output, parts.SlotOut, parts.TopkWeight, parts.Shared, parts.SharedGate, parts.TopK);
+        return output;
+    }
+
+    /// <summary>True when a batch of <paramref name="n"/> tokens on the device-routed path can run as one fused expert stage: the model opted in,
+    /// the knob allows it, the block has no latent projections or per-expert norm, and the backend fuses this layer's types and shapes.</summary>
+    internal bool CanRunFused(IBackend backend, int n) =>
+        _moe.FusedDecode && n <= FusedMaxTokens && HartsyInference.Core.Configuration.EngineKnobs.MoeFused.Value && _latentDown is null
+        && _moe.ExpertOutputNorm == ExpertOutputNorm.None && backend.SupportsMoeExpertsFused(FusedExperts, n, _moe.NumExpertsPerTok);
+
+    private MoeFusedExperts FusedExperts => _fusedExperts ??=
+        new MoeFusedExperts(_gateW, _upW, _downW, _shGateW, _shUpW, _shDownW, _shGateScoreW, DeviceGateIsGelu);
+
+    /// <summary>The routed stage as the router, <see cref="IBackend.MoeRoute"/> and one fused expert stage that also adds the shared expert
+    /// (<see cref="IBackend.MoeExpertsFused"/>): nothing leaves the device and nothing between the ops is allocated but the route.</summary>
+    private Tensor ForwardFused(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    {
+        int k = _moe.NumExpertsPerTok;
+        Tensor? ownLogits = null;
+        Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, _moe.NumExperts), DType.F32));
+        using Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
+        using Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
+        try
+        {
+            if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
+            backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
+        }
+        finally
+        {
+            ownLogits?.Dispose();
+        }
+        Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
+        try
+        {
+            backend.MoeExpertsFused(output, x, topkIdx, topkWeight, FusedExperts, k);
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
         return output;
     }
 

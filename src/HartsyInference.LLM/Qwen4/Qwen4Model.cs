@@ -230,6 +230,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The backend decoder layer <paramref name="layer"/> runs on.</summary>
     internal IBackend LayerBackend(int layer) => _layerBackends[layer];
 
+    /// <summary>Decoder layer <paramref name="layer"/>'s MoE block, or null when the layer has none.</summary>
+    internal MoeFeedForward? MoeBlock(int layer) => _moe[layer];
+
+    /// <summary>Decoder layers, each with a slot in <see cref="MoeBlock"/>.</summary>
+    internal int LayerCount => _moe.Length;
+
     /// <summary>Builds one <see cref="MoeFeedForward"/> per decoder layer from the checkpoint's <c>mlp.*</c> matrices: softmax router with
     /// top-k and renormalized weights, gated SwiGLU experts, and the sigmoid-gated shared expert — the same math the trunk's MoE always
     /// ran, now on the shared block the expert-offload path drives.</summary>
@@ -246,6 +252,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             GatedRoutedExperts = true,
             GatedSharedExpert = true,
             Activation = ActivationKind.Silu,
+            FusedDecode = true,
         };
         for (int i = 0; i < _cfg.NumLayers; i++)
         {

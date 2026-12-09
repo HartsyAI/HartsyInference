@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Experts;
 using HartsyInference.Core.Backends.Routing;
 using HartsyInference.Core.Tensors;
 
@@ -79,6 +80,64 @@ public partial interface IBackend
         {
             combined.Dispose();
         }
+    }
+
+    /// <summary>True when <see cref="MoeExpertsFused"/> runs <paramref name="experts"/> for <paramref name="tokens"/> tokens as a fused stage
+    /// (the routed experts and the shared expert in a few launches, nothing read back); false sends the caller to the separate ops.</summary>
+    bool SupportsMoeExpertsFused(in MoeFusedExperts experts, int tokens, int topk) => false;
+
+    /// <summary>The expert stage of a small batch after <see cref="MoeRoute"/>: <c>output[t] = sigmoid(sharedGateScore . x[t]) * shared(x[t]) +
+    /// sum_j topkWeight[t,j] * expert_{topkIdx[t,j]}(x[t])</c>, the routed terms in slot order after the shared term, as
+    /// <see cref="MoeExpertGateUp"/>, <see cref="MoeExpertDown"/> and <see cref="MoeCombineSlots"/> compute it (the default composes them).</summary>
+    /// <param name="output">F32 <c>[1, tokens, hidden]</c>.</param>
+    /// <param name="x">F32 <c>[1, tokens, hidden]</c>.</param>
+    /// <param name="topkIdx">I32 <c>[tokens, topk]</c> expert ids on the device.</param>
+    /// <param name="topkWeight">F32 <c>[tokens, topk]</c> combine weights.</param>
+    void MoeExpertsFused(Tensor output, Tensor x, Tensor topkIdx, Tensor topkWeight, in MoeFusedExperts experts, int topk)
+    {
+        int tokens = (int)(topkIdx.ElementCount / topk);
+        int inter = (int)experts.Gate[0].Shape[0], hidden = (int)experts.Down[0].Shape[0];
+        Tensor act = new(new TensorShape(1, tokens * topk, inter), DType.F32);
+        Tensor slots = new(new TensorShape(1, tokens * topk, hidden), DType.F32);
+        Tensor? shared = null, gateLogit = null;
+        try
+        {
+            MoeExpertGateUp(act, x, experts.Gate, experts.Up, topkIdx, topk, experts.Gelu);
+            MoeExpertDown(slots, act, experts.Down, topkIdx, topk);
+            if (experts.HasShared)
+            {
+                shared = new(new TensorShape(1, tokens, hidden), DType.F32);
+                SharedSwiGlu(shared, x, experts, tokens);
+                if (experts.SharedGateScore is not null)
+                {
+                    gateLogit = new(new TensorShape(1, tokens, 1), DType.F32);
+                    Linear(gateLogit, x, experts.SharedGateScore, null);
+                }
+            }
+            MoeCombineSlots(output, slots, topkWeight, shared, gateLogit, topk);
+        }
+        finally
+        {
+            act.Dispose();
+            slots.Dispose();
+            shared?.Dispose();
+            gateLogit?.Dispose();
+        }
+    }
+
+    /// <summary>The shared expert of <see cref="MoeExpertsFused"/>: <c>down(act(gate . x) * (up . x))</c>.</summary>
+    private void SharedSwiGlu(Tensor output, Tensor x, in MoeFusedExperts experts, int tokens)
+    {
+        TensorShape ff = new(1, tokens, experts.SharedUp!.Shape[0]);
+        using Tensor gate = new(ff, DType.F32);
+        using Tensor act = new(ff, DType.F32);
+        using Tensor up = new(ff, DType.F32);
+        Linear(gate, x, experts.SharedGate ?? throw new ArgumentException("A fused shared expert is gated.", nameof(experts)), null);
+        if (experts.Gelu) Gelu(act, gate);
+        else Silu(act, gate);
+        Linear(up, x, experts.SharedUp, null);
+        Mul(gate, act, up);
+        Linear(output, gate, experts.SharedDown!, null);
     }
 
     /// <summary>True when the three expert groups are resident on the device as contiguous stacks the expert-indexed and grouped ops can address
