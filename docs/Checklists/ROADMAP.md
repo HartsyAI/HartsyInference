@@ -28,7 +28,7 @@ collectives are described in [MULTI_GPU.md](../MULTI_GPU.md). Remaining work:
 Benchmark infrastructure already exists in [benchmarks](../../benchmarks/README.md).
 
 - [ ] Refresh matched baselines across consumer, Ada, A100, and Hopper hardware.
-- [ ] Flux-family presets without a pooled vector (LongCat-Image, Ovis-Image) run the F32 block loop because the damped F16 loop goes non-finite on the released LongCat weights at sigma 0.85 and below (finite at 0.9 and above, deterministic, about 1.6x faster per forward when it works); the overflowing tensor is not found ([TROUBLESHOOTING](TROUBLESHOOTING.md)).
+- [ ] LongCat-Image runs the F32 block loop because the damped F16 loop goes non-finite on its released weights (Ovis-Image also sets `AllowF16Loop = false`, as its F16 behaviour was never validated, not for this finding) at sigma 0.85 and below (finite at 0.9 and above, deterministic, about 1.6x faster per forward when it works); the overflowing tensor is not found ([TROUBLESHOOTING](TROUBLESHOOTING.md)).
 - [ ] General/packed variable-length attention; audit existing attention paths before designing another kernel.
 - [ ] `flash_attn_f16` at head dim 256 runs 122 TFLOPS on a 4090 (2.93 ms at Ideogram 4's 18×4400² shape) against
   FlashAttention-2's 143: every warp stalls through its softmax phase at once. Next rung is a warp ping-pong (FA3-style)

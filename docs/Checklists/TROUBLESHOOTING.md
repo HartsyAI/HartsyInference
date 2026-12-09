@@ -208,7 +208,7 @@ no bug, any more than one bad seed was proof there was one.
   low-contrast and loses composition (Ideogram 4 at 1/64). Tell: clean with `numerics.ditF16=false`, no Inf/NaN
   anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. A whole-stream damp read
   through LayerNorm (Chroma/Flux) is the same identity; it is safe only while the stream variance dwarfs `eps/c²`.
-- **The damped F16 block loop goes non-finite at low sigma on LongCat-Image, and Ovis-Image disables it too: the cause is not found.**
+- **The damped F16 block loop goes non-finite at low sigma on LongCat-Image: the cause is not found.** Ovis-Image also sets `AllowF16Loop = false`, but because its F16 behaviour was never validated, not because of this.
   On the released LongCat weights (bf16, block-streamed, RTX 3060, 1024², same input and text rows) one forward each at sigma 1.0 (twice),
   0.95 and 0.9 is finite, and every forward at 0.85 and below (down to 0.1) is entirely non-finite, so it is deterministic and
   sigma-dependent, not a streaming or state problem. `numerics.ditF16=false` is finite and gives a coherent image. The F16 loop is about
