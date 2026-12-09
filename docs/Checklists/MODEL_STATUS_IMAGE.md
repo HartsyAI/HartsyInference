@@ -718,8 +718,10 @@ against the empty prompt, Flux dynamic shift. Only the BFL / ComfyUI single-file
 - **Not verified.** A 1024x1024 50-step run (an estimate of about 10 minutes a step on this 3060 PC, scaled from the 512 steps and not measured; the 4090 job
   in the session notes is queued and has not run), real-weight DiT numerics against diffusers (the 14.7 GB DiT does not fit a 12 GB card in the
   reference; the layout is checked byte for byte instead, below), the text rows against `transformers.Qwen3Model` itself (4.41 on the host has no Qwen3),
-  and on real weights: the resident (non-streamed) DiT path, a non-empty negative prompt, any named sampler or schedule, seamless tiling, the variation
-  seed, LoRA (not wired), Vulkan and CPU runs.
+  and on real weights: the resident (non-streamed) DiT path, any named sampler or schedule, seamless tiling, the variation seed, LoRA (not wired),
+  Vulkan and CPU runs.
+- **Follow-up run (2026-12-09, RTX 3060, #1690 build).** 256x256, 2 steps, CFG 5, seed 1, negative prompt "blurry, low quality": the second step took 133 s and the
+  run finished (the non-empty negative encodes in the same encoder placement as the prompt). One tiny image from two steps; it shows the path runs, not quality.
 Evidence rows: [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md).
 
 ### Qwen-Image-Edit 2511
