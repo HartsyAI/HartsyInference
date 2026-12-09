@@ -199,13 +199,8 @@ public sealed class MiniMaxH3ChainCarryLatentsTests(ITestOutputHelper output)
             latentCarry: true, isFinal: false));
     }
 
-    /// <summary>Where main's tiled video decode leaves its spatial tiles when an allocation inside it faults: the same leak
-    /// with the carry off (the first segment's decode is the same code either way), so it is outside this change.</summary>
-    private const string MainDecoderTileLeak = "created at VaeTiling.ExtractTile < MiniMaxH3VideoVaeDecoder.TiledDecode";
-
     /// <summary>A fault at the carry's own allocations (the captured tail, the head's copy) and at points spread across the
-    /// chain, and a cancel between the segments, each release every tensor the chain made, the held rows included (spread
-    /// faults skip <see cref="MainDecoderTileLeak"/>).</summary>
+    /// chain, and a cancel between the segments, each release every tensor the chain made, the held rows included.</summary>
     [Fact]
     public void EveryExitReleasesTheCarriedRows()
     {
@@ -257,8 +252,7 @@ public sealed class MiniMaxH3ChainCarryLatentsTests(ITestOutputHelper output)
             {
                 failures.Add($"event {n}: {(error is null ? "no fault raised" : error.GetType().Name + ": " + error.Message)}");
             }
-            failures.AddRange(probe.Leaks().Where(static leak => !leak.Contains(MainDecoderTileLeak, StringComparison.Ordinal))
-                .Select(leak => $"event {n} ({probe.FaultSite}): {leak}"));
+            failures.AddRange(probe.Leaks().Select(leak => $"event {n} ({probe.FaultSite}): {leak}"));
         }
         using (TensorFaultProbe probe = new())
         {
