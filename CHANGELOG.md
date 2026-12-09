@@ -5,7 +5,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.468
 
-- Depth Anything 3 (ByteDance-Seed, SMALL and BASE, Apache-2.0) through `hartsy vision -m da3-s` / `da3-b`: relative depth, depth confidence and camera pose for one image or the views of one scene (a folder is one scene), matching the official model on CPU and, for SMALL, on CUDA
+- Depth Anything 3 (ByteDance-Seed, SMALL and BASE, Apache-2.0) through `hartsy vision -m da3-s` / `da3-b`: relative depth and a camera (intrinsics and pose) for one image or the views of one scene (a folder is one scene), matching the official model on CPU and, for SMALL, on CUDA
 
 ## alpha.467
 
