@@ -1040,12 +1040,14 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             throw new NotSupportedException("MiniMax-H3 VSA execution requires 56 heads with head dimension 128.");
         }
         TensorShape headed = new TensorShape(1, heads, seq, headDim);
-        Tensor q = new Tensor(headed, DType.F32);
-        Tensor k = new Tensor(headed, DType.F32);
-        Tensor v = new Tensor(headed, DType.F32);
-        Tensor gate = new Tensor(headed, DType.F32);
+        // Allocated inside the try, as in Attention: a throw on a later one must still release the earlier ones.
+        Tensor? q = null, k = null, v = null, gate = null;
         try
         {
+            q = new Tensor(headed, DType.F32);
+            k = new Tensor(headed, DType.F32);
+            v = new Tensor(headed, DType.F32);
+            gate = new Tensor(headed, DType.F32);
             using (Tensor qkv = new Tensor(new TensorShape(seq, inner * 3), DType.F32))
             using (Tensor gateTokenMajor = new Tensor(new TensorShape(seq, inner), DType.F32))
             {
@@ -1093,10 +1095,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         finally
         {
-            gate.Dispose();
-            q.Dispose();
-            k.Dispose();
-            v.Dispose();
+            gate?.Dispose();
+            q?.Dispose();
+            k?.Dispose();
+            v?.Dispose();
         }
     }
 

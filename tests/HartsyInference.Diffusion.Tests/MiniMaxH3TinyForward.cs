@@ -72,8 +72,9 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
     /// <c>vram.h3ChunkRows</c>, so its caller must sit in the <c>GlobalKnobStore</c> collection.</summary>
     public (Tensor Video, Tensor Audio) Run() => Run(Primary, Route == MiniMaxH3TinyRoute.Sharded ? Shard : null);
 
-    /// <summary>Runs one forward on the given backends: <paramref name="shard"/> takes blocks 1 and later when it is not null.</summary>
-    public (Tensor Video, Tensor Audio) Run(IBackend primary, IBackend? shard)
+    /// <summary>Runs one forward on the given backends: <paramref name="shard"/> takes blocks 1 and later when it is not null.
+    /// <paramref name="videoTimestepRows"/> replaces the route's per-token video timestep rows (4 rows, one per video token).</summary>
+    public (Tensor Video, Tensor Audio) Run(IBackend primary, IBackend? shard, int[]? videoTimestepRows = null)
     {
         bool chunked = Route == MiniMaxH3TinyRoute.Chunked;
         if (chunked)
@@ -82,7 +83,7 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
         }
         try
         {
-            int[]? videoRows = Route == MiniMaxH3TinyRoute.DenseTimestepRows ? [0, 1, 1, 0] : null;
+            int[]? videoRows = videoTimestepRows ?? (Route == MiniMaxH3TinyRoute.DenseTimestepRows ? [0, 1, 1, 0] : null);
             int[]? audioRows = Route == MiniMaxH3TinyRoute.DenseTimestepRows ? [1, 1, 0, 0, 1, 0] : null;
             return shard is null
                 ? Transformer.Forward(primary, _layout, _video, _audio, _text, _cos, _sin, _timesteps, _timestepRowOf,

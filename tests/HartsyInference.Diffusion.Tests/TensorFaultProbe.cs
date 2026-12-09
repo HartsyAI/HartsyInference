@@ -39,6 +39,9 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
     /// <summary>Where the fault was raised, or null when none was.</summary>
     public string? FaultSite { get; private set; }
 
+    /// <summary>The tensor whose creation or host-buffer allocation was failed, or null when none was.</summary>
+    public Tensor? FaultTensor { get; private set; }
+
     /// <summary>The tracked tensors in creation order.</summary>
     public IReadOnlyList<Record> Created => _order;
 
@@ -102,6 +105,7 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
         {
             StackFrame? caller = new StackTrace(3, false).GetFrame(0);
             FaultSite = $"{(creation ? "creation" : "host buffer")} of {tensor.Shape} in {caller?.GetMethod()?.Name}";
+            FaultTensor = tensor;
             throw new InjectedTensorFault($"Injected tensor fault at event {Events}: {FaultSite}.");
         }
     }

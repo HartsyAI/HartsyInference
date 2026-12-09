@@ -49,7 +49,7 @@ public sealed class MiniMaxH3ExceptionSafetyTests
     {
         using MiniMaxH3TinyForward forward = new(route);
         // A first forward fills whatever the backend caches, so every swept forward below takes the same path.
-        RunToBytes(forward);
+        byte[] warm = RunToBytes(forward);
         int events;
         using (TensorFaultProbe counter = new())
         {
@@ -80,6 +80,9 @@ public sealed class MiniMaxH3ExceptionSafetyTests
             }
         }
 
+        // A borrowed tensor (an input, a RoPE table, a weight) is created before any probe and is never tracked. Had a faulted
+        // forward disposed one, this clean forward would throw ObjectDisposedException or change its bytes.
+        Assert.Equal(warm, RunToBytes(forward));
         Assert.True(events > 100, $"the sweep saw only {events} events.");
         // The distinct creation sites first: one leaking method shows up at every later fault point.
         IEnumerable<string> sites = failures
@@ -113,6 +116,7 @@ public sealed class MiniMaxH3ExceptionSafetyTests
     public void ChunkedAttentionReleasesBothFullBuffersWhenTheFirstOpOfAChunkFails()
     {
         // The first op inside the first chunk writes the x row slice, the first tensor given a host buffer after vFull exists.
+        // This state was already safe at the pin (the op ran inside the old try); the test pins that it stays so.
         using MiniMaxH3TinyForward forward = new(MiniMaxH3TinyRoute.Chunked);
         TensorShape full = new(1, MiniMaxH3Tiny.Heads, MiniMaxH3Tiny.Seq, MiniMaxH3Tiny.HeadDim);
         int fullSeen = 0;
@@ -131,7 +135,27 @@ public sealed class MiniMaxH3ExceptionSafetyTests
 
         Assert.Throws<InjectedTensorFault>(() => RunToBytes(forward));
 
-        Assert.Equal(2, probe.Created.Count(record => record.Tensor.Shape.Equals(full)));
+        // The fault hit the first chunk's x row slice ([chunk rows, 1, hidden]), not some other op.
+        Assert.NotNull(probe.FaultTensor);
+        Assert.Equal(new TensorShape(MiniMaxH3TinyForward.ChunkRows, 1, MiniMaxH3Tiny.Hidden), probe.FaultTensor!.Shape);
+        List<TensorFaultProbe.Record> fullBuffers = probe.Created.Where(record => record.Tensor.Shape.Equals(full)).ToList();
+        Assert.Equal(2, fullBuffers.Count);
+        Assert.All(fullBuffers, record => Assert.Equal(1, record.Disposals));
+        List<string> leaks = probe.Leaks();
+        Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
+    }
+
+    [Fact]
+    public void OutOfRangeTimestepRowIsRefusedWithoutLeaking()
+    {
+        // BuildModulationIndex refuses a video timestep row outside [0, timesteps) after the time embedding exists; the
+        // embedding and the partly built index must both be released.
+        using MiniMaxH3TinyForward forward = new(MiniMaxH3TinyRoute.Dense);
+        using TensorFaultProbe probe = new();
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => forward.Run(forward.Primary, shard: null, videoTimestepRows: [0, 1, 2, 0]));
+
+        Assert.Contains(probe.Created, record => record.Tensor.DType == DType.I32);
         List<string> leaks = probe.Leaks();
         Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
     }
@@ -150,14 +174,28 @@ public sealed class MiniMaxH3ExceptionSafetyTests
 /// <summary>A tiny forward's geometry, for tests that pick a tensor out by shape.</summary>
 internal static class MiniMaxH3Tiny
 {
-    public const int Seq = 15, Heads = Duo.MiniMaxH3DuoForwardTests.Heads, HeadDim = Duo.MiniMaxH3DuoForwardTests.HeadDim;
+    public const int Seq = 15, Hidden = Duo.MiniMaxH3DuoForwardTests.Hidden, Heads = Duo.MiniMaxH3DuoForwardTests.Heads,
+        HeadDim = Duo.MiniMaxH3DuoForwardTests.HeadDim;
+}
+
+/// <summary>Runs <see cref="MiniMaxH3ExceptionSafetyGpuTests"/> alone. The pool figures it compares are the device's default
+/// pool, which every CUDA backend in the process shares, so a CUDA test in another collection running meanwhile would move them.
+/// A collection that disables parallelization runs after the parallel ones, by itself; that also covers the chunk-rows knob.</summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class MiniMaxH3GpuAllocatorCollection
+{
+    public const string Name = "MiniMaxH3GpuAllocator";
 }
 
 /// <summary>The same sweep on a CUDA device, where an allocation fault leaves device memory behind rather than host memory:
 /// after a fault mid-forward, a sync, a drain of the pending frees and a pool trim, the residency cache's activation bytes and
 /// the pool's handed-out bytes are back at their pre-forward values, and free VRAM is within a slack of it.</summary>
+/// <remarks>What it can fault: on CUDA an op binds its output on the device without a host buffer, so the fault points are almost
+/// all <c>new Tensor</c> (plus the few host-built tensors: the modulation index, timestep index and curve embedding). A real OOM
+/// is raised inside a CUDA op instead. The test shows that every tensor created before a fault gives its device memory back; it
+/// does not make a CUDA op fail.</remarks>
 [Trait("Category", "GpuIntegration")]
-[Collection(GlobalKnobStore.Name)]
+[Collection(MiniMaxH3GpuAllocatorCollection.Name)]
 public sealed class MiniMaxH3ExceptionSafetyGpuTests
 {
     /// <summary>At most this many faulted forwards per route, spread evenly over the events.</summary>
@@ -185,9 +223,12 @@ public sealed class MiniMaxH3ExceptionSafetyGpuTests
             events = counter.Events;
         }
         DeviceMemoryUsage before = Settled(cuda);
+        // A failed driver query reports -1 before and after, which would compare equal and pass.
+        Assert.True(before.PoolUsedBytes >= 0 && before.ActivationBytes >= 0,
+            $"the allocator figures are unavailable: {before.Describe()}");
 
         List<string> failures = [];
-        int stride = Math.Max(1, events / MaxFaultPoints);
+        int stride = Math.Max(1, (events + MaxFaultPoints - 1) / MaxFaultPoints);
         for (int n = 1; n <= events; n += stride)
         {
             using (TensorFaultProbe probe = new() { FailAtEvent = n })
