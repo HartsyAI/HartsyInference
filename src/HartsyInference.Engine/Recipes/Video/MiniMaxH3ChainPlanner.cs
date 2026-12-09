@@ -20,9 +20,14 @@ public static class MiniMaxH3ChainPlanner
         public int NewFrames => FrameCount - ContextFrames;
     }
 
+    /// <summary>Shortest segment limit a chain accepts: two grid steps, so a 5-frame context leaves new frames.</summary>
+    public const int MinSegmentFrames = 5 + 17;
+
     /// <summary>Splits <paramref name="targetFrames"/> into chained segments; a target that already fits one
     /// generation returns a single segment.</summary>
-    /// <param name="contextFrames">Frames carried between segments; must be on the <c>17k+5</c> grid.</param>
+    /// <remarks>Every non-final segment takes <see cref="EffectiveSegmentFrames"/>, so the audio it hands on covers
+    /// its frames. The final segment keeps the aligned remainder up to the limit itself.</remarks>
+    /// <param name="contextFrames">Frames carried between segments; must pass <see cref="ValidateContextGrid"/>.</param>
     public static IReadOnlyList<Segment> Plan(int targetFrames,
         int contextFrames = DefaultContextFrames,
         int maxSegmentFrames = MiniMaxH3Geometry.TrainedFrameEnvelope)
@@ -32,42 +37,29 @@ public static class MiniMaxH3ChainPlanner
             throw new ArgumentOutOfRangeException(nameof(targetFrames), targetFrames,
                 "A MiniMax-H3 chain needs at least 5 frames.");
         }
-        if (maxSegmentFrames < 5 + 17)
+        if (maxSegmentFrames < MinSegmentFrames)
         {
             throw new ArgumentOutOfRangeException(nameof(maxSegmentFrames), maxSegmentFrames,
                 "A MiniMax-H3 chain segment must be able to hold at least two grid steps.");
         }
+        if ((ValidateContextGrid(contextFrames) ?? ValidateContextFitsSegment(contextFrames, maxSegmentFrames))
+            is { } issue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(contextFrames), contextFrames, issue);
+        }
         int capped = MiniMaxH3Geometry.SnapFrameCountDown(maxSegmentFrames);
-        if (contextFrames < 5 || contextFrames % 17 != 5)
-        {
-            throw new ArgumentOutOfRangeException(nameof(contextFrames), contextFrames,
-                "MiniMax-H3 chain context frames must be on the 17k+5 grid so the protected head covers whole latent tokens.");
-        }
-        if (contextFrames >= capped)
-        {
-            throw new ArgumentOutOfRangeException(nameof(contextFrames), contextFrames,
-                $"MiniMax-H3 chain context of {contextFrames} frames leaves no new frames inside a {capped}-frame segment.");
-        }
-        // 40 Hz audio rows against 24 fps video: only a context that is a whole number of BOTH lands the audio join
-        // on a row boundary. Off it, the protected rows span a different stretch of time than the carried frames do
-        // and the two streams hand over out of alignment.
-        if (MiniMaxH3Geometry.AudioLatentFrames(contextFrames) * MiniMaxH3Geometry.Fps
-            != contextFrames * MiniMaxH3Geometry.AudioLatentFps)
-        {
-            throw new ArgumentOutOfRangeException(nameof(contextFrames), contextFrames,
-                $"MiniMax-H3 chain context of {contextFrames} frames does not cover whole audio latent rows; "
-                + "use a grid length that is also a whole number of 40 Hz rows (39, 90, 141, …).");
-        }
+        int full = EffectiveSegmentFrames(maxSegmentFrames);
 
         List<Segment> segments = [];
-        int first = Math.Min(MiniMaxH3Geometry.AlignFrameCount(targetFrames), capped);
+        int aligned = MiniMaxH3Geometry.AlignFrameCount(targetFrames);
+        int first = aligned <= capped ? aligned : full;
         segments.Add(new Segment(0, first, 0, 0, 0));
         int produced = first;
 
         while (produced < targetFrames)
         {
             int wanted = MiniMaxH3Geometry.AlignFrameCount(targetFrames - produced + contextFrames);
-            int frameCount = Math.Min(wanted, capped);
+            int frameCount = wanted <= capped ? wanted : full;
             segments.Add(new Segment(segments.Count, frameCount, contextFrames,
                 MiniMaxH3Geometry.VideoLatentFrames(contextFrames),
                 MiniMaxH3Geometry.AudioLatentFrames(contextFrames)));
@@ -75,6 +67,62 @@ public static class MiniMaxH3ChainPlanner
         }
         return segments;
     }
+
+    /// <summary>Why <paramref name="contextFrames"/> cannot be a chain context on any segment length, or null when it
+    /// can: at least 5 frames, on the <c>17k+5</c> grid, and a whole number of 40 Hz audio rows.</summary>
+    public static string? ValidateContextGrid(int contextFrames)
+    {
+        // 40 Hz audio rows against 24 fps video: only a context that is a whole number of BOTH lands the audio join
+        // on a row boundary. Off it, the protected rows span a different stretch of time than the carried frames do.
+        if (contextFrames < 5 || contextFrames % 17 != 5
+            || MiniMaxH3Geometry.AudioLatentFrames(contextFrames) * MiniMaxH3Geometry.Fps
+                != contextFrames * MiniMaxH3Geometry.AudioLatentFps)
+        {
+            return $"MiniMax-H3 chain context of {contextFrames} frames must be on the 17k+5 grid and cover whole "
+                + "40 Hz audio rows, so the protected head ends on both a latent token and an audio row; "
+                + "use 39, 90, 141, … (every third grid length).";
+        }
+        return null;
+    }
+
+    /// <summary>Why <paramref name="contextFrames"/> leaves no new frames in a chain whose segments are limited to
+    /// <paramref name="segmentLimit"/>, or null when it fits. Assumes <see cref="ValidateContextGrid"/> passed.</summary>
+    public static string? ValidateContextFitsSegment(int contextFrames, int segmentLimit)
+    {
+        if (segmentLimit < MinSegmentFrames)
+        {
+            return $"A MiniMax-H3 chain segment of {segmentLimit} frames cannot hold a context and new frames; "
+                + $"use a segment length of at least {MinSegmentFrames}.";
+        }
+        int full = EffectiveSegmentFrames(segmentLimit);
+        if (contextFrames >= full)
+        {
+            return $"MiniMax-H3 chain context of {contextFrames} frames leaves no new frames inside a {full}-frame "
+                + $"segment (segment length {segmentLimit}); use a shorter context from 39, 90, 141, … or a longer "
+                + "segment length.";
+        }
+        return null;
+    }
+
+    /// <summary>Length of every non-final segment: the longest grid length at or under <paramref name="segmentLimit"/>
+    /// whose audio rows cover its frames. A shorter track would carry a gap of silence into the next segment's
+    /// locked head.</summary>
+    public static int EffectiveSegmentFrames(int segmentLimit)
+    {
+        if (segmentLimit < MinSegmentFrames)
+        {
+            throw new ArgumentOutOfRangeException(nameof(segmentLimit), segmentLimit,
+                "A MiniMax-H3 chain segment must be able to hold at least two grid steps.");
+        }
+        int frames = MiniMaxH3Geometry.SnapFrameCountDown(segmentLimit);
+        // A grid step of 17 moves the length to the next residue mod 3, so one step down always clears a deficit.
+        return HasAudioDeficit(frames) ? frames - 17 : frames;
+    }
+
+    /// <summary>Whether <paramref name="frames"/>' audio rows end before its video does (the 17k+5 lengths with
+    /// k ≡ 0 mod 3: 5, 56, 107, …), leaving the decoded track up to 267 samples short at 32 kHz.</summary>
+    public static bool HasAudioDeficit(int frames) =>
+        MiniMaxH3Geometry.AudioLatentFrames(frames) * MiniMaxH3Geometry.Fps < frames * MiniMaxH3Geometry.AudioLatentFps;
 
     /// <summary>Frames the assembled output carries once every segment's protected head is dropped.</summary>
     public static int TotalFrames(IReadOnlyList<Segment> segments)

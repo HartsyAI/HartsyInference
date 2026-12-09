@@ -247,6 +247,7 @@ internal static class VideoProfileResolver
         ValidateRequestedFeatures(request, profile, issues);
         ValidateChain(request, issues);
         VideoEffectiveSettings settings = ResolveEffectiveSettings(request, profile, recipe.Constraints.Frames, issues);
+        ValidateChainFitsSegment(request, settings, issues);
         issues.Add(Warning("minimax.h3.license",
             "MiniMax-H3 use is subject to its community license, including territory restrictions and notice, disclosure, and display obligations."));
 
@@ -1019,9 +1020,9 @@ internal static class VideoProfileResolver
         }
     }
 
-    /// <summary>Refuses a long-form chain whose context length cannot produce whole latent tokens, before any
+    /// <summary>Refuses a long-form chain whose context cannot end on a whole latent token and audio row, before any
     /// weights load. The planner would throw the same way mid-generation; this turns it into a plan issue.</summary>
-    private static void ValidateChain(VideoRequest request, List<VideoPlanIssue> issues)
+    internal static void ValidateChain(VideoRequest request, List<VideoPlanIssue> issues)
     {
         if (request.ChainTotalFrames is not int total)
         {
@@ -1032,17 +1033,26 @@ internal static class VideoProfileResolver
             issues.Add(Error("video.chain.total_too_short",
                 $"chainTotalFrames must be at least 5; got {total}.", nameof(VideoRequest.ChainTotalFrames)));
         }
-        if (request.ChainContextFrames < 5 || request.ChainContextFrames % 17 != 5)
+        if (MiniMaxH3ChainPlanner.ValidateContextGrid(request.ChainContextFrames) is { } gridIssue)
         {
-            issues.Add(Error("video.chain.context_off_grid",
-                $"chainContextFrames must be on the 17k+5 grid (39, 56, 73, 90, …); got {request.ChainContextFrames}.",
-                nameof(VideoRequest.ChainContextFrames)));
+            issues.Add(Error("video.chain.context_off_grid", gridIssue, nameof(VideoRequest.ChainContextFrames)));
         }
-        else if (request.ChainContextFrames >= MiniMaxH3Geometry.TrainedFrameEnvelope)
+    }
+
+    /// <summary>Refuses a chain whose context leaves no new frames in a segment. Runs after the settings resolve,
+    /// since the segment limit is the resolved frame count, and only when the request actually chains.</summary>
+    internal static void ValidateChainFitsSegment(VideoRequest request, VideoEffectiveSettings settings,
+        List<VideoPlanIssue> issues)
+    {
+        if (request.ChainTotalFrames is not int total || total <= settings.Frames
+            || MiniMaxH3ChainPlanner.ValidateContextGrid(request.ChainContextFrames) is not null)
         {
-            issues.Add(Error("video.chain.context_too_long",
-                $"chainContextFrames of {request.ChainContextFrames} leaves no new frames inside a segment.",
-                nameof(VideoRequest.ChainContextFrames)));
+            return;
+        }
+        if (MiniMaxH3ChainPlanner.ValidateContextFitsSegment(request.ChainContextFrames, settings.Frames)
+            is { } fitIssue)
+        {
+            issues.Add(Error("video.chain.context_too_long", fitIssue, nameof(VideoRequest.ChainContextFrames)));
         }
     }
 
