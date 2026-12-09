@@ -19,12 +19,14 @@ internal sealed unsafe class Qwen4PleWarmup : IDisposable
     private readonly byte* _start;
     private readonly long _length;
     private readonly Action? _onComplete;
+    private readonly string _label;
     private long _touched;
     private int _disposed;
 
-    private Qwen4PleWarmup(byte* start, long length, bool run, Action? onComplete)
+    private Qwen4PleWarmup(byte* start, long length, bool run, Action? onComplete, string label)
     {
         _onComplete = onComplete;
+        _label = label;
         _start = start;
         _length = length;
         if (!run) return;
@@ -56,15 +58,15 @@ internal sealed unsafe class Qwen4PleWarmup : IDisposable
 
     /// <summary>Starts a warm-up of the table's byte range when <see cref="Decide"/> says so, and logs one line with the mode and the table size.
     /// The caller disposes it before the mapping that holds <paramref name="start"/>.</summary>
-    public static Qwen4PleWarmup Begin(byte* start, long tableBytes, Action? onComplete = null)
+    public static Qwen4PleWarmup Begin(byte* start, long tableBytes, Action? onComplete = null, string label = "n-gram table")
     {
         bool run = Decide(EngineKnobs.Qwen4PleWarmup.Value, tableBytes, HostMemoryInfo.AvailableBytes(), out string chosen);
-        Logs.Info($"[qwen4] n-gram table warm-up: {chosen}, table {tableBytes >> 20} MiB.");
-        return new Qwen4PleWarmup(start, tableBytes, run, onComplete);
+        Logs.Info($"[qwen4] {label} warm-up: {chosen}, table {tableBytes >> 20} MiB.");
+        return new Qwen4PleWarmup(start, tableBytes, run, onComplete, label);
     }
 
     /// <summary>A warm-up that was decided elsewhere; for tests and callers that own the decision.</summary>
-    public static Qwen4PleWarmup Start(byte* start, long length, bool run, Action? onComplete = null) => new(start, length, run, onComplete);
+    public static Qwen4PleWarmup Start(byte* start, long length, bool run, Action? onComplete = null) => new(start, length, run, onComplete, "table");
 
     /// <summary>Linux fills a chunk with <c>MADV_POPULATE_READ</c>, which reads and maps it before returning; where that is missing, and on Windows,
     /// a prefetch hint is followed by a touch of every page.</summary>
@@ -94,11 +96,11 @@ internal sealed unsafe class Qwen4PleWarmup : IDisposable
         if (done >= _length)
         {
             _onComplete?.Invoke();
-            Logs.Info($"[qwen4] n-gram table warm-up finished: {done >> 20} MiB in {seconds:F1} s ({done / 1e6 / Math.Max(seconds, 1e-3):F0} MB/s, {how}).");
+            Logs.Info($"[qwen4] {_label} warm-up finished: {done >> 20} MiB in {seconds:F1} s ({done / 1e6 / Math.Max(seconds, 1e-3):F0} MB/s, {how}).");
         }
         else
         {
-            Logs.Warning($"[qwen4] n-gram table warm-up stopped early at {done >> 20} of {_length >> 20} MiB after {seconds:F1} s.");
+            Logs.Warning($"[qwen4] {_label} warm-up stopped early at {done >> 20} of {_length >> 20} MiB after {seconds:F1} s.");
         }
     }
 

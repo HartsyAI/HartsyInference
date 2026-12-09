@@ -111,8 +111,9 @@ internal sealed class Qwen4PleLayer
     /// <summary>The PLE output for the <paramref name="x"/> rows <c>[n, D]</c> of the new positions <paramref name="start"/>..<c>start + n - 1</c>:
     /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
     /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
+    /// <param name="device">When given, the key and value projections run on this device instead of the host.</param>
     /// <param name="profile">When given, the layer's parts are timed under <c>diagnostics.stageProfile</c>: <c>qwen4.ple_rows</c> (index hash, hint and decode, with <c>ple_hint</c> and <c>ple_decode</c> inside), <c>ple_history</c> (the shifted id history), <c>ple_proj</c>, <c>ple_gate</c> and <c>ple_conv</c>.</param>
-    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null)
+    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null, Qwen4PleDevice? device = null)
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
@@ -157,8 +158,16 @@ internal sealed class Qwen4PleLayer
         float[] value;
         using (StageProfiler.Scope projStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_proj"))
         {
-            float[] key = Transformer.HostMath.Linear(emb, _keyProj, T, _E, _D);
-            value = Transformer.HostMath.Linear(emb, _valueProj, T, _E, _d);
+            float[] key;
+            if (device is null)
+            {
+                key = Transformer.HostMath.Linear(emb, _keyProj, T, _E, _D);
+                value = Transformer.HostMath.Linear(emb, _valueProj, T, _E, _d);
+            }
+            else
+            {
+                (key, value) = device.Project(emb, T, _E, _D, _d);
+            }
             for (int t = 0; t < T; t++) RmsGroup(key.AsSpan(t * _D, _D), keyN.AsSpan(t * _D, _D), _normKey);
         }
         using (StageProfiler.Scope gateStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_gate"))

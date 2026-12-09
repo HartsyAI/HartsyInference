@@ -215,14 +215,14 @@ public sealed unsafe class Qwen4PleRowReadTests
         }
     }
 
-    private static Qwen4Config Config(DType dtype)
+    internal static Qwen4Config Config(DType dtype)
     {
         Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(Root, "tiny_ple", "model", "config.json")));
         // A quantized row must be whole 32-value blocks.
         return dtype == DType.F32 ? cfg : cfg with { PleEmbedDim = cfg.PleHeads * 32 };
     }
 
-    private static GgufMetadata Metadata(Qwen4Config cfg)
+    internal static GgufMetadata Metadata(Qwen4Config cfg)
     {
         long[] sizes = new long[cfg.PleHeads];
         long[] offsets = new long[cfg.PleHeads];
@@ -238,7 +238,7 @@ public sealed unsafe class Qwen4PleRowReadTests
         return meta;
     }
 
-    private static Tensor Table(DType dtype, int rows, int width)
+    internal static Tensor Table(DType dtype, int rows, int width)
     {
         Random random = new(5);
         Tensor table = new(new TensorShape(rows, width), dtype);
@@ -259,7 +259,7 @@ public sealed unsafe class Qwen4PleRowReadTests
         return table;
     }
 
-    private static Dictionary<string, float[]> Weights(Qwen4Config cfg)
+    internal static Dictionary<string, float[]> Weights(Qwen4Config cfg)
     {
         int d = cfg.HiddenSize, D = cfg.HcCount * d, E = cfg.PleEmbedDim, K = cfg.PleConvKernel;
         string p = $"model.language_model.layers.{cfg.PleLayers[0]}.ple.";
@@ -276,7 +276,7 @@ public sealed unsafe class Qwen4PleRowReadTests
         };
     }
 
-    private static void AssertBitEqual(float[] expected, float[] actual)
+    internal static void AssertBitEqual(float[] expected, float[] actual)
     {
         Assert.Equal(expected.Length, actual.Length);
         for (int i = 0; i < expected.Length; i++) Assert.Equal(BitConverter.SingleToInt32Bits(expected[i]), BitConverter.SingleToInt32Bits(actual[i]));

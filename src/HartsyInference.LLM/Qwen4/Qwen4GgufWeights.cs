@@ -34,6 +34,9 @@ internal static class Qwen4GgufWeights
             Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, pleTable, cfg);
             // After the mapping in the list, so the LIFO release stops the warm-up thread before it unmaps.
             if (pleTable is not null) owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount), rows.Values.First().MarkResident));
+            // The token embedding is read one random row per step; a cold page there costs a disk read inside the step.
+            Tensor embedding = Raw(t, "token_embd.weight");
+            owned.Add(Qwen4PleWarmup.Begin((byte*)embedding.DataPointer, embedding.DType.ComputeByteCount(embedding.ElementCount), label: "token embedding"));
             return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned);
         }
         catch
