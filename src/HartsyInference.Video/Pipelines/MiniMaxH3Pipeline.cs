@@ -157,12 +157,16 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// modulate as video.</summary>
     /// <param name="chainResidency">A chain's DiT residency (<see cref="BeginChainResidency()"/>); null runs the single
     /// generation lifecycle: preload before the denoise, free after it.</param>
+    /// <param name="cancel">Observed before each step and each DiT block, between the video decode's temporal chunks and
+    /// tile rows, and around the audio decode; a cancel throws <see cref="OperationCanceledException"/> and frees what
+    /// the call holds.</param>
     public Result Generate(Tensor textStates, MiniMaxH3GenerationRequest request,
         IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns = null, Action<GenerationProgress>? onProgress = null,
         Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null,
-        MiniMaxH3ChainResidency? chainResidency = null)
+        MiniMaxH3ChainResidency? chainResidency = null, CancellationToken cancel = default)
     {
         ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(textStates);
         ArgumentNullException.ThrowIfNull(request);
         DenoiserProbe.Condition("text", textStates);
@@ -314,6 +318,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 _transformer.ResetRouteLog();
                 for (int step = 0; step < request.Steps; step++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     Stopwatch sw = Stopwatch.StartNew();
                     double sigma = sigmas[step];
                     double dSigma = sigmas[step + 1] - sigma;
@@ -362,14 +367,16 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                                 videoTimestepRows: b.Plan.VideoRowOf,
                                 audioTimestepRows: b.Plan.AudioRowOf,
                                 sparseAttentionA: sparseAttentionPrimary,
-                                sparseAttentionB: sparseAttentionShard)
+                                sparseAttentionB: sparseAttentionShard,
+                                cancel: cancel)
                             : _transformer.ForwardPlanned(
                                 Backend, b.Layout, video, audio, b.TextStates, b.Cos, b.Sin,
                                 b.Plan.Timesteps, b.Plan.RowOf, textTagRuns: b.TagRuns,
                                 pddHeads: pddHeads, controls: controlSchedule[step],
                                 videoTimestepRows: b.Plan.VideoRowOf,
                                 audioTimestepRows: b.Plan.AudioRowOf,
-                                sparseAttention: sparseAttentionPrimary);
+                                sparseAttention: sparseAttentionPrimary,
+                                cancel: cancel);
                         (Tensor Video, Tensor Audio) Forward(Tensor video, Tensor audio) => ForwardOn(condBranch, video, audio);
                         bool probed = probe?.Takes(step) == true;
                         if (probed && probe!.Replays)
@@ -517,6 +524,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 }
             }
 
+            cancel.ThrowIfCancellationRequested();
             IBackend vaeBackend = VaeBackend;
             // Beside a DiT a chain kept, an out-of-memory decode releases the DiT and runs once more.
             Tensor rgb = MiniMaxH3ChainResidency.RunBeside(chainResidency, "video VAE decode", () =>
@@ -526,7 +534,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 try
                 {
                     videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
-                    return _videoVae.Decode(vaeBackend, videoLatent);
+                    return _videoVae.Decode(vaeBackend, videoLatent, cancel: cancel);
                 }
                 finally
                 {
@@ -555,6 +563,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 rgb.Dispose();
             }
 
+            cancel.ThrowIfCancellationRequested();
             float[][]? audio = null;
             int sampleRate = 0;
             if (_audioVae is not null)
@@ -594,6 +603,8 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 {
                     wave.Dispose();
                 }
+                // The audio decode does not observe the token, so a cancel during it must not come back as a result.
+                cancel.ThrowIfCancellationRequested();
             }
             return new Result(frames, outW, outH, seed, audio, sampleRate);
         }

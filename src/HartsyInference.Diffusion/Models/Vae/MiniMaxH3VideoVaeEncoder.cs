@@ -170,7 +170,8 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 
     /// <summary>Encodes RGB <c>[1, 3, T, H, W]</c> in [-1, 1] to normalized latents <c>[1, 24, T', H/16, W/16]</c> —
     /// the same space the DiT denoises, so the result drops straight into a keyframe or reference block.</summary>
-    public Tensor Encode(IBackend backend, Tensor rgb)
+    /// <param name="cancel">Checked before each temporal chunk and each spatial tile.</param>
+    public Tensor Encode(IBackend backend, Tensor rgb, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
@@ -179,7 +180,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         {
             throw new ArgumentException($"Expected RGB [1, {_config.OutChannels}, T, H, W]; got {rgb.Shape}.", nameof(rgb));
         }
-        return EncodeNormalized(backend, NormalizePixels(rgb));
+        return EncodeNormalized(backend, NormalizePixels(rgb), cancel);
     }
 
     /// <summary>Encodes one interleaved-RGB24 frame to <c>[1, 24, 1, H/16, W/16]</c> with the pixels taken as <c>byte / 255</c>, as the Duo codec's
@@ -209,7 +210,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 
     /// <summary>The stack, posterior mean and latent normalisation over pixels already in the encoder's normalised space; disposes
     /// <paramref name="normalized"/>.</summary>
-    private Tensor EncodeNormalized(IBackend backend, Tensor normalized)
+    private Tensor EncodeNormalized(IBackend backend, Tensor normalized, CancellationToken cancel = default)
     {
         int frames = (int)normalized.Shape[2];
         Tensor moments;
@@ -217,7 +218,8 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         {
             // A single frame still runs the full stack — the temporal strides collapse it to one token — but the
             // chunked path's clip padding would invent frames that are not there.
-            moments = frames == 1 ? LastToken(AdaptiveEncode(backend, normalized)) : EncodeTemporal(backend, normalized);
+            moments = frames == 1
+                ? LastToken(AdaptiveEncode(backend, normalized, cancel)) : EncodeTemporal(backend, normalized, cancel);
         }
         finally
         {
@@ -235,7 +237,8 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 
     /// <summary>Encodes one interleaved-RGB24 frame to <c>[1, 24, 1, H/16, W/16]</c> — the fl2va keyframe entry point.
     /// The caller owns the result.</summary>
-    public Tensor EncodeRgbFrame(IBackend backend, ReadOnlySpan<byte> rgb24, int width, int height)
+    public Tensor EncodeRgbFrame(IBackend backend, ReadOnlySpan<byte> rgb24, int width, int height,
+        CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (rgb24.Length < (long)width * height * 3)
@@ -252,11 +255,12 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 p[c * plane + pix] = rgb24[(int)(pix * 3 + c)] / 127.5f - 1f;
             }
         }
-        return Encode(backend, rgb);
+        return Encode(backend, rgb, cancel);
     }
 
     /// <summary>Encodes a clip frame by frame from interleaved RGB24 — the ref2va reference-video entry point.</summary>
-    public Tensor EncodeRgbClip(IBackend backend, IReadOnlyList<byte[]> frames, int width, int height)
+    public Tensor EncodeRgbClip(IBackend backend, IReadOnlyList<byte[]> frames, int width, int height,
+        CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(frames);
@@ -282,12 +286,12 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 }
             }
         }
-        return Encode(backend, rgb);
+        return Encode(backend, rgb, cancel);
     }
 
     /// <summary>Splits the clip on the encoder's own chunk length, encoding each independently, then drops the trailing
     /// tokens the reference discards. A short tail repeats the last frame rather than zero-filling.</summary>
-    private Tensor EncodeTemporal(IBackend backend, Tensor x)
+    private Tensor EncodeTemporal(IBackend backend, Tensor x, CancellationToken cancel)
     {
         int frames = (int)x.Shape[2], clip = _config.ClipLength;
         Tensor padded = frames % clip == 0 ? x : RepeatLastFrame(x, clip - frames % clip);
@@ -299,8 +303,9 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
             {
                 for (int i = 0; i < chunks; i++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     using Tensor slice = SliceFrames(padded, i * clip, clip);
-                    encoded.Add(AdaptiveEncode(backend, slice));
+                    encoded.Add(AdaptiveEncode(backend, slice, cancel));
                 }
                 using Tensor joined = ConcatFrames(encoded);
                 int keep = (int)joined.Shape[2] - _config.TokenDrop;
@@ -329,12 +334,12 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         }
     }
 
-    private Tensor AdaptiveEncode(IBackend backend, Tensor x) =>
-        _config.DecoderTiling ? TiledEncode(backend, x) : EncodeMoments(backend, x);
+    private Tensor AdaptiveEncode(IBackend backend, Tensor x, CancellationToken cancel) =>
+        _config.DecoderTiling ? TiledEncode(backend, x, cancel) : EncodeMoments(backend, x);
 
     /// <summary>Encodes tile by tile, blending each against the RAW (unblended) latents of its top and left neighbours
     /// then cropping the overlap away — the encode-side mirror of the decoder's tiling, sharing its tile grid.</summary>
-    private Tensor TiledEncode(IBackend backend, Tensor x)
+    private Tensor TiledEncode(IBackend backend, Tensor x, CancellationToken cancel)
     {
         int height = (int)x.Shape[3], width = (int)x.Shape[4], ratio = _config.VaeRatio;
         (int[] ys, int[] yLen, int[] yOverlap) = _config.SplitTiles(height);
@@ -352,6 +357,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 rows[i] = new Tensor[xs.Length];
                 for (int j = 0; j < xs.Length; j++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     using Tensor tile = SpatialTile(x, ys[i], xs[j], yLen[i], xLen[j]);
                     rows[i][j] = EncodeMoments(backend, tile);
                 }

@@ -191,12 +191,14 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
     /// <summary>Encodes an already-built presentation. <paramref name="referenceImages"/> carries one entry per spliced
     /// vision block in sequence order: an RGB <c>[3, H, W]</c> still, or a <c>[T, 3, H, W]</c> frame stack filling the
     /// temporal patch. Both are in <c>[0, 1]</c> and expand to the same token count at equal resolution.</summary>
+    /// <param name="cancel">Checked before the vision tower and before each language layer.</param>
     public Result Encode(IBackend backend, MiniMaxH3TextEncoding.Encoded presentation,
-        IReadOnlyList<Tensor>? referenceImages = null)
+        IReadOnlyList<Tensor>? referenceImages = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(presentation);
         ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         if (_embedWeight is null)
             throw new InvalidOperationException("MiniMaxH3TextEncoder.LoadWeights must run before Encode.");
 
@@ -231,6 +233,7 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
 
             for (int i = 0; i < _blocks.Count; i++)
             {
+                cancel.ThrowIfCancellationRequested();
                 Tensor next = _blocks[i].Forward(backend, hidden, ropeCos, ropeSin, seqLen, this, dequantScratch);
                 hidden.Dispose();
                 hidden = next;

@@ -280,11 +280,12 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         int[]? videoTimestepRows = null,
         int[]? audioTimestepRows = null,
         IVideoSparseAttentionSession? sparseAttention = null,
-        Tensor? attentionBias = null)
+        Tensor? attentionBias = null,
+        CancellationToken cancel = default)
     {
         (Tensor video, Tensor? audio) = ForwardCore(backend, layout, videoRows, audioRows, textStates, cos, sin,
             uniqueTimesteps, timestepRowOf, textTagRuns, pddHeads, controls, videoTimestepRows, audioTimestepRows,
-            sparseAttention, attentionBias);
+            sparseAttention, attentionBias, cancel);
         return (video, audio ?? throw new InvalidOperationException("MiniMax-H3 video forward produced no audio head."));
     }
 
@@ -346,7 +347,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         int[]? videoTimestepRows,
         int[]? audioTimestepRows,
         IVideoSparseAttentionSession? sparseAttention,
-        Tensor? attentionBias = null)
+        Tensor? attentionBias = null,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(layout);
@@ -396,6 +398,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                 }
                 for (int i = 0; i < _config.NumLayers; i++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     ForwardBlock(backend, ref h, tEmb, modIndex, cos, sin, i, chunkRows, sparseAttention, attentionBias);
                     ApplyFunControlAtLayer(backend, ref h, tEmb, modIndex, cos, sin, i, chunkRows,
                         controlRuntimes, controlTargetAudio);
@@ -452,7 +455,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         int[]? videoTimestepRows = null,
         int[]? audioTimestepRows = null,
         IVideoSparseAttentionSession? sparseAttentionA = null,
-        IVideoSparseAttentionSession? sparseAttentionB = null)
+        IVideoSparseAttentionSession? sparseAttentionB = null,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backendA);
         ArgumentNullException.ThrowIfNull(backendB);
@@ -496,6 +500,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                 videoTimestepRows, audioTimestepRows, uniqueTimesteps.Length);
             for (int i = 0; i < splitBlock; i++)
             {
+                cancel.ThrowIfCancellationRequested();
                 ForwardBlock(backendA, ref h, tEmb, modIndex, cos, sin, i, chunkRowsA, sparseAttentionA);
             }
             EndRoute(route);
@@ -512,6 +517,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             {
                 for (int i = splitBlock; i < _config.NumLayers; i++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     ForwardBlock(backendB, ref h, tEmbB, modIndex, cos, sin, i, chunkRowsB, sparseAttentionB);
                 }
             }
