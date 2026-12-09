@@ -101,10 +101,8 @@ internal static class MiniMaxH3SequenceBound
         }
 
         VideoReferenceSizing sizing = request.ReferenceSizing ?? VideoReferenceSizing.Native;
-        int imageIndex = 0;
         foreach (ImageData image in request.ReferenceImages ?? [])
         {
-            imageIndex++;
             (int tw, int th) = MiniMaxH3RecipePipeline.ReferenceCanvas(image.Width, image.Height, width, height, sizing);
             conditionRows += ReferenceImageRows(tw, th);
             conditions.Add(ImageCondition(Tokens(visionTokens, th, tw)));

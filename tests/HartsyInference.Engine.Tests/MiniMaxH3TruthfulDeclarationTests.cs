@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -6,11 +9,49 @@ using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Video.Pipelines;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests;
+
+/// <summary>With CFG-parallel and context parallelism no longer declared, the central memory report is what tells the
+/// operator H3 runs neither, and the placement still runs rather than being refused.</summary>
+[Collection(GlobalLogSink.Name)]
+public sealed class MiniMaxH3PlacementReportTests : IDisposable
+{
+    private readonly ConcurrentQueue<string> _warnings = new();
+
+    public MiniMaxH3PlacementReportTests() =>
+        Logs.SetLogger((level, message) =>
+        {
+            if (level == LogLevel.Warning) _warnings.Enqueue(message);
+        });
+
+    public void Dispose() => Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+
+    [Fact]
+    public void ConfiguredCfgAndContextParallelBackendsAreReportedUnwiredNotRefused()
+    {
+        string name = "MiniMaxH3Report-" + Guid.NewGuid().ToString("N");
+        IVideoRecipe recipe = new MiniMaxH3Recipe();
+        using CpuBackend primary = new();
+        using CpuBackend cfg = new();
+        using CpuBackend rank1 = new();
+        RecipeContext context = new()
+        {
+            CheckpointPath = "h3-placement", Backend = primary, CfgParallelBackend = cfg, CpBackends = [primary, rank1],
+        };
+
+        Assert.False(recipe.RefusesUnhonouredPlacements);
+        MemorySupportReport.Report(name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
+
+        string[] mine = _warnings.Where(m => m.Contains(name, StringComparison.Ordinal)).ToArray();
+        Assert.Single(mine, static m => m.Contains("CFG-parallel is configured but not wired", StringComparison.Ordinal));
+        Assert.Single(mine, static m => m.Contains("Context parallelism is configured but not wired", StringComparison.Ordinal));
+    }
+}
 
 /// <summary>MiniMax-H3 declares only what it runs, warns on an unverified build, and sizes its VRAM pre-flight from
 /// the sequence it will actually build: stage (a) bounds stage (b) from above, and stage (b) is the layout
