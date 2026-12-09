@@ -11,20 +11,31 @@ namespace HartsyInference.Core.Tests.Backends;
 
 /// <summary>The query-tiled F32 attention core's strided-batched QKᵀ and PV launches against the per-head <c>cublasGemmEx</c> loops they
 /// replaced, on one backend through <see cref="CudaBackend.SdpaTiledPerHeadGemmsForTest"/>, at a pinned tile height so both arms run the
-/// same tiles. Each case checks that the same row ran in both arms and the tiled core ran once, that the score tile is the same size,
-/// and that the outputs agree within <see cref="MaxRelativeL2"/> and <see cref="MaxAbsDiff"/>.</summary>
-/// <remarks>The bound is fixed in advance, before any GPU run: each head is the same GEMM in both arms, but cuBLAS may choose a different
-/// kernel (tile shape, split-K) for a batched launch than for a single one, which changes the summation order of the K-dimension dot
-/// products by rounding only. Every case prints whether the arms were bit-identical, so the first GPU run records the real figure.</remarks>
+/// same tiles. Both arms are measured against exact (double) attention on the same inputs, with an error bound derived per shape by
+/// <see cref="TiledAttentionErrorModel"/>.</summary>
+/// <remarks>The two arms are not bit-identical: cuBLAS picks its kernel per call, and a strided-batched launch can get a different one
+/// (tile shape, split-K, and under TF32 how operands are rounded) than a single GEMM. So each case asserts:
+/// <list type="bullet">
+/// <item>TF32 (the engine default): each arm's error against the reference is within <see cref="Sigmas"/> times the model's expected
+/// error for TF32 (worst-case truncation of the 10-bit mantissa), and the strided-batched error is at most <see cref="MaxErrorRatio"/>
+/// times the per-head error.</item>
+/// <item>Plain F32 (<c>HighPrecisionGemm</c>): each arm within <see cref="Sigmas"/> times the model's F32 expectation, and the two arms
+/// within <see cref="Sigmas"/>·√2 times its accumulation-only expectation: they may differ in summation order and nothing else.</item>
+/// </list>
+/// Every case prints per-head-vs-reference, strided-batched-vs-reference and per-head-vs-strided-batched before any assertion.</remarks>
 [Trait("Category", "GpuIntegration")]
 [Collection("SdpaKnobs")]
 public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
 {
-    /// <summary>Relative L2 of the strided-batched output against the per-head output.</summary>
-    private const double MaxRelativeL2 = 1e-6;
+    /// <summary>How many model standard deviations an error may reach. A relative L2 over thousands of elements concentrates near one
+    /// standard deviation, so three leaves room for the model's approximations; a GEMM that ran in TF32 where F32 was asked for lands about
+    /// 2¹⁴ past the F32 expectation.</summary>
+    private const double Sigmas = 3;
 
-    /// <summary>Largest element difference allowed; the outputs are averages of values in [-0.5, 0.5).</summary>
-    private const double MaxAbsDiff = 1e-5;
+    /// <summary>Both arms round the same operands and differ in summation order, whose error is orders of magnitude below TF32's, so with
+    /// the same operand rounding their errors against the reference agree to a few percent. Truncating where the other rounds to nearest
+    /// doubles the error; 1.5 sits between, so a batched kernel that rounds worse fails here even inside the absolute bound.</summary>
+    private const double MaxErrorRatio = 1.5;
 
     /// <summary>Every narrow format refused, so no INT8, Sage, flash F16 or cuDNN row can take the F32 call before the tiled rows.</summary>
     private static readonly AttentionNumerics F32Only = AttentionNumerics.Exact with
@@ -37,8 +48,8 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
     /// 147 MB each, the score tile 147 MB.</summary>
     [CudaDeviceFact]
     public void H3LikeShapeAgreesWithThePerHeadLoop() => CompareAll(
-        new Case("h3", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.None, Reference: false),
-        new Case("h3.keybias", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.PerHead, Reference: false));
+        new Case("h3", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.None),
+        new Case("h3.keybias", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.PerHead));
 
     /// <summary>A small call, a tile of one query row (the most launches per call), a tile that does not divide the query rows, a tile
     /// that leaves one short last tile, and a tile clamped to the whole call.</summary>
@@ -60,7 +71,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
     /// <summary>The BF16 materialized row runs the same core on its F32 casts when tiling is forced (S.11).</summary>
     [CudaDeviceFact]
     public void Bf16CastCallAgreesWithThePerHeadLoop() =>
-        CompareAll(new Case("bf16.cast", 1, 4, 513, 640, 64, Tile: 100, BiasKind.None, Reference: false, DTypeOverride: DType.BF16));
+        CompareAll(new Case("bf16.cast", 1, 4, 513, 640, 64, Tile: 100, BiasKind.None, DTypeOverride: DType.BF16));
 
     /// <summary>A throw between one tile's QKᵀ and its softmax, after earlier tiles completed, releases the score tile, the bias ones
     /// vector and the uploaded operands: once settled, the pool's handed-out bytes and the activation cache are back where they were, and
@@ -118,9 +129,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
-    /// <summary>One case on one backend: null when every check holds, else what failed. Both arms are also measured against the host
-    /// reference where it is cheap, so a run can tell a summation reorder (both arms equally close) from a precision change (one arm
-    /// near TF32's 1e-3, the other far closer).</summary>
+    /// <summary>One case on one backend: null when every check holds, else what failed.</summary>
     private string? Compare(Case shape, bool exact)
     {
         using KnobPins _ = new(shape.Tile);
@@ -131,16 +140,17 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
         Arm old = Run(backend, ops, shape, perHead: true);
         Arm batched = Run(backend, ops, shape, perHead: false);
         string label = $"{shape.Name} {(exact ? "F32" : "TF32")}";
-        (double relL2, double maxAbs, bool identical) = Diff(old.Values, batched.Values);
-        string referenceText = "";
-        if (shape.Reference)
-        {
-            float[] reference = HostReference(ops);
-            referenceText = $", against the host reference: per-head {Diff(reference, old.Values).RelL2:E3}, "
-                + $"strided-batched {Diff(reference, batched.Values).RelL2:E3}";
-        }
-        log.WriteLine($"{label}: bit-identical {identical}, relative L2 {relL2:E3}, max abs {maxAbs:E3}, rows {old.Row}/{batched.Row}, "
-            + $"tiled calls {old.TiledCalls}/{batched.TiledCalls}, score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes{referenceText}");
+        (double fullL2, double maxAbs, bool identical) = Diff(old.Values, batched.Values);
+
+        TiledAttentionErrorModel.Sample model = Reference(ops, shape);
+        double oldError = model.RelativeError(old.Values), newError = model.RelativeError(batched.Values);
+        double between = model.RelativeDifference(old.Values, batched.Values);
+        double expected = model.Expected(exact ? model.F32Variance : model.Tf32Variance);
+        double expectedOrder = model.Expected(model.AccumulationVariance);
+        log.WriteLine($"{label}: per-head vs reference {oldError:E3}, strided-batched vs reference {newError:E3} "
+            + $"(ratio {newError / oldError:F3}), per-head vs strided-batched {between:E3} on {model.Rows.Length} rows; model expects "
+            + $"{expected:E3} against the reference, {expectedOrder:E3} from summation order; whole output: bit-identical {identical}, "
+            + $"relative L2 {fullL2:E3}, max abs {maxAbs:E3}; rows {old.Row}/{batched.Row}, score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes");
 
         List<string> wrong = [];
         if (old.TiledCalls != 1 || batched.TiledCalls != 1) wrong.Add($"tiled core ran {old.TiledCalls}/{batched.TiledCalls} times, not once");
@@ -150,16 +160,28 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
         long tileBytes = (long)shape.B * shape.H * Math.Min(shape.Tile, shape.Sq) * shape.Skv * sizeof(float);
         if (old.ScoreTileBytes != tileBytes || batched.ScoreTileBytes != tileBytes)
             wrong.Add($"score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes, expected {tileBytes}");
-        if (relL2 > MaxRelativeL2 || maxAbs > MaxAbsDiff) wrong.Add($"relative L2 {relL2:E3}, max abs {maxAbs:E3}");
+        if (oldError > Sigmas * expected) wrong.Add($"per-head error {oldError:E3} past {Sigmas} x the model's {expected:E3}");
+        if (newError > Sigmas * expected) wrong.Add($"strided-batched error {newError:E3} past {Sigmas} x the model's {expected:E3}");
+        if (exact)
+        {
+            double orderBound = Sigmas * Math.Sqrt(2) * expectedOrder;
+            if (between > orderBound) wrong.Add($"arms differ by {between:E3}, past the summation-order bound {orderBound:E3}");
+        }
+        else if (newError > MaxErrorRatio * oldError)
+        {
+            wrong.Add($"strided-batched error {newError:E3} is {newError / oldError:F2} x the per-head {oldError:E3}, past {MaxErrorRatio}");
+        }
         return wrong.Count == 0 ? null : $"{label}: {string.Join("; ", wrong)}";
     }
 
-    private static float[] HostReference(Operands ops)
+    /// <summary>Exact attention and the error model on the case's sampled rows, from the very values both arms read.</summary>
+    private static TiledAttentionErrorModel.Sample Reference(Operands ops, Case shape)
     {
-        using Tensor expected = new(ops.Query.Shape, DType.F32);
-        AttentionCall call = AttentionCall.FromScaledDotProductAttention(expected, ops.Query, ops.Key, ops.Value, ops.Bias, ops.Scale, false);
-        AttentionHostReference.Run(in call);
-        return expected.AsReadOnlySpan<float>().ToArray();
+        float[]? bias = ops.Bias is null ? null : ToFloats(ops.Bias);
+        int biasBatch = ops.Bias is null ? 1 : (int)ops.Bias.Shape[0], biasHeads = ops.Bias is null ? 1 : (int)ops.Bias.Shape[1];
+        long[] rows = TiledAttentionErrorModel.PickRows(shape.B * shape.H, shape.Sq, shape.Tile);
+        return TiledAttentionErrorModel.Run(ToFloats(ops.Query), ToFloats(ops.Key), ToFloats(ops.Value), bias, biasBatch, biasHeads, shape.H,
+            shape.Sq, shape.Skv, shape.D, ops.Scale, rows, shape.Type == DType.BF16 ? TiledAttentionErrorModel.Bf16Unit : 0);
     }
 
     private static Arm Run(CudaBackend backend, Operands ops, Case shape, bool perHead)
@@ -229,9 +251,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
 
     internal enum BiasKind { None, Shared, PerHead, PerBatch }
 
-    /// <summary>One shape; <paramref name="Reference"/> also runs the host reference (too slow at the H3-like shape).</summary>
-    internal sealed record Case(string Name, int B, int H, int Sq, int Skv, int D, int Tile, BiasKind Mask, bool Reference = true,
-        DType? DTypeOverride = null)
+    internal sealed record Case(string Name, int B, int H, int Sq, int Skv, int D, int Tile, BiasKind Mask, DType? DTypeOverride = null)
     {
         public DType Type => DTypeOverride ?? DType.F32;
 
