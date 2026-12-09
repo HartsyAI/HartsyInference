@@ -954,6 +954,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     private void FreeBlockScaleCache(GpuTransferHelper.State? explicitState = null)
     {
         FlushBlockScaledDispatchCounts();
+        FlushFp8Bf16CastCounts();
         List<Exception>? failures = null;
         lock (_blockScaleLock)
         {
@@ -1548,6 +1549,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         EnableNativeFp4Gemm = EngineKnobs.Fp4Native.Value ?? false;
         CacheResidentCasts = EngineKnobs.ResidentCastCache.Value;
         EnableStaticFp8InputScale = EngineKnobs.Fp8StaticInputScale.Value;
+        _fp8CastLadderKnob = EngineKnobs.Fp8CastLadder.Value;
         EnableModulateEmitFp8 = EngineKnobs.ModulateEmitFp8.Value;
         EnableW8A8 = EngineKnobs.W8a8.Value;
         HighPrecisionGemm = EngineKnobs.HighPrecisionGemm.Value;
@@ -7888,16 +7890,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             CudaMemory.FreeAsync(temp, _stream.Handle);
         }
         else if (srcDtype.IsFp8 && dstDtype == DType.BF16)
-        {
-            // F8 → F32 → BF16 (the values FP8 represents are within F16 range, so we could go
-            // F8→F16 first, but the F16→BF16 path also goes via F32; folding them avoids a
-            // redundant intermediate). FP8 max ≈ 448, well within BF16's range.
-            ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            // F8 → F32 (re-uses the two-step F8→F16→F32 ladder via recursion).
-            CastOnGpu(temp, input, srcDtype, DType.F32, count);
-            _kernels!.LaunchCastF32ToBf16(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
-        }
+            CastFp8ToBf16(output, input, srcDtype, count);
         else if (srcDtype == DType.BF16 && dstDtype.IsFp8)
         {
             // BF16 → F32 → F16 → F8. BF16 represents values up to 3.4e38; FP8's max is 448.
@@ -7946,6 +7939,193 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         else
             throw new NotSupportedException($"GPU cast from {srcDtype} to {dstDtype} not supported.");
+    }
+
+    /// <summary>How <see cref="CastFp8ToBf16"/> turns fp8 into BF16.</summary>
+    internal enum Fp8Bf16CastRoute
+    {
+        /// <summary>fp8 to F16 straight into the destination, then F16 to BF16 in place: two launches, no staging buffer.</summary>
+        InPlace,
+
+        /// <summary>fp8 to F16 to F32 to BF16 through an F16 and an F32 staging buffer: three launches, six bytes per element staged.</summary>
+        Ladder,
+    }
+
+    /// <summary>The route an fp8 to BF16 cast takes. Only a card without native fp8 tensor cores (SM below 8.9) takes the in-place route,
+    /// so a native-fp8 card keeps the ladder it had; the in-place kernel is optional (<c>moe_prefill.ptx</c>, SM 8.0+) and reads 16 bytes
+    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits: every e4m3 value is exact in F16 and in
+    /// BF16 (at most three mantissa bits, magnitude at most 480), so neither BF16 rounding has anything to round.</summary>
+    internal static Fp8Bf16CastRoute PlanFp8Bf16Cast(bool nativeFp8Device, bool hasInPlaceKernel, ulong destination, bool forceLadder) =>
+        !nativeFp8Device && hasInPlaceKernel && !forceLadder && destination % 16 == 0 ? Fp8Bf16CastRoute.InPlace : Fp8Bf16CastRoute.Ladder;
+
+    /// <summary>Test seam: forces <see cref="CastFp8ToBf16"/> onto the ladder, so a test can run both routes on one card.</summary>
+    internal bool ForceFp8Bf16CastLadderForTest { get; set; }
+
+    /// <summary><c>numerics.fp8CastLadder</c>, read at construction: the old ladder on every card, so one build can A/B the two routes.</summary>
+    private readonly bool _fp8CastLadderKnob;
+
+    private long _fp8Bf16InPlaceCasts, _fp8Bf16LadderCasts;
+
+    // Route visibility: the first route of a model logs at info, a fallback to the ladder on a card that should take the in-place route
+    // warns once, and the unload logs the model's counts. The flags and baselines reset at that unload.
+    private int _fp8Bf16RouteLogged, _fp8Bf16FallbackWarned;
+    private long _fp8Bf16InPlaceAtFlush, _fp8Bf16LadderAtFlush;
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.InPlace"/> on this backend, counted per launch piece.</summary>
+    public long Fp8Bf16InPlaceCastCount => Interlocked.Read(ref _fp8Bf16InPlaceCasts);
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.Ladder"/> on this backend, counted per launch piece.</summary>
+    public long Fp8Bf16LadderCastCount => Interlocked.Read(ref _fp8Bf16LadderCasts);
+
+    /// <summary>The line that names an fp8 to BF16 cast route, and whether it is a warning: a ladder on a card without native fp8, outside
+    /// the test seam, is the slower fallback the in-place route should have replaced.</summary>
+    internal static (string Line, bool Warning) DescribeFp8Bf16Cast(Fp8Bf16CastRoute route, int sm, bool nativeFp8Device, bool hasInPlaceKernel,
+        ulong destination, bool forceLadder)
+    {
+        string device = $"SM {sm / 10}.{sm % 10}";
+        if (route == Fp8Bf16CastRoute.InPlace)
+            return ($"[Cuda] fp8->BF16 weight cast: in-place ({device}).", false);
+        string reason = nativeFp8Device ? "native fp8 card" : forceLadder ? "forced by numerics.fp8CastLadder or the test seam" : !hasInPlaceKernel ? "no moe_prefill kernel"
+            : destination % 16 != 0 ? "unaligned destination" : "unknown";
+        if (nativeFp8Device || forceLadder)
+            return ($"[Cuda] fp8->BF16 weight cast: ladder ({device}; {reason}).", false);
+        return ($"[Cuda] fp8->BF16 weight cast fell back to the slower ladder ({device}; {reason}): it stages 6 bytes per element "
+            + "through F16 and F32 buffers.", true);
+    }
+
+    // Per-model cost of the casts, logged and reset at the unload: host time around each cast (allocation and enqueue; the kernels run
+    // asynchronously, so this is not GPU time) and the largest staging the ladder allocated. The in-place route stages nothing.
+    private long _fp8Bf16InPlaceTicks, _fp8Bf16LadderTicks, _fp8Bf16LadderPeakStagingBytes;
+
+    /// <summary>The unload summary of one model's fp8 to BF16 casts.</summary>
+    internal static string DescribeFp8Bf16CastCounts(long inPlace, long ladder, double inPlaceHostMs, double ladderHostMs,
+        long ladderPeakStagingBytes) =>
+        FormattableString.Invariant($"[Cuda] fp8->BF16 weight casts this model: {inPlace} in-place ({inPlaceHostMs:F1} ms host, ")
+        + FormattableString.Invariant($"peak staging 0 MB), {ladder} ladder ({ladderHostMs:F1} ms host, ")
+        + FormattableString.Invariant($"peak staging {ladderPeakStagingBytes / (1024.0 * 1024.0):F1} MB); host time is allocation and enqueue, not GPU time.");
+
+    /// <summary>Logs the model's fp8 to BF16 cast counts and costs by route and resets the route log, at the unload.</summary>
+    private void FlushFp8Bf16CastCounts()
+    {
+        long inPlace = Interlocked.Read(ref _fp8Bf16InPlaceCasts), ladder = Interlocked.Read(ref _fp8Bf16LadderCasts);
+        long newInPlace = inPlace - Interlocked.Exchange(ref _fp8Bf16InPlaceAtFlush, inPlace);
+        long newLadder = ladder - Interlocked.Exchange(ref _fp8Bf16LadderAtFlush, ladder);
+        long inPlaceTicks = Interlocked.Exchange(ref _fp8Bf16InPlaceTicks, 0), ladderTicks = Interlocked.Exchange(ref _fp8Bf16LadderTicks, 0);
+        long peakStaging = Interlocked.Exchange(ref _fp8Bf16LadderPeakStagingBytes, 0);
+        Volatile.Write(ref _fp8Bf16RouteLogged, 0);
+        Volatile.Write(ref _fp8Bf16FallbackWarned, 0);
+        if (newInPlace == 0 && newLadder == 0) return;
+        HartsyInference.Core.Logging.Logs.Info(DescribeFp8Bf16CastCounts(newInPlace, newLadder,
+            inPlaceTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, ladderTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            peakStaging));
+    }
+
+    /// <summary>Casts <paramref name="count"/> fp8 values to BF16 by the route <see cref="PlanFp8Bf16Cast"/> picks.</summary>
+    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before. Only the first cast of a route class formats a line; every
+    /// cast adds a timestamp pair and a few interlocked counters.</remarks>
+    private void CastFp8ToBf16(ulong output, ulong input, DType srcDtype, int count)
+    {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool nativeFp8Device = CudaArch.HasFp8TensorCores(_context.Sm);
+        bool hasKernel = _kernels!.HasCastF16ToBf16InPlace;
+        bool force = ForceFp8Bf16CastLadderForTest || _fp8CastLadderKnob;
+        Fp8Bf16CastRoute route = PlanFp8Bf16Cast(nativeFp8Device, hasKernel, output, force);
+        bool fallback = route == Fp8Bf16CastRoute.Ladder && !nativeFp8Device && !force;
+        if (fallback ? Interlocked.CompareExchange(ref _fp8Bf16FallbackWarned, 1, 0) == 0
+                : Interlocked.CompareExchange(ref _fp8Bf16RouteLogged, 1, 0) == 0)
+        {
+            (string line, bool warning) = DescribeFp8Bf16Cast(route, _context.Sm, nativeFp8Device, hasKernel, output, force);
+            if (warning) HartsyInference.Core.Logging.Logs.Warning(line);
+            else HartsyInference.Core.Logging.Logs.Info(line);
+        }
+        if (route == Fp8Bf16CastRoute.InPlace)
+        {
+            Interlocked.Increment(ref _fp8Bf16InPlaceCasts);
+            _kernels.LaunchCastF8E4M3ToF16(output, input, count, _stream.Handle);
+            _kernels.LaunchCastF16ToBf16InPlace(output, count, _stream.Handle);
+            Interlocked.Add(ref _fp8Bf16InPlaceTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+            return;
+        }
+        Interlocked.Increment(ref _fp8Bf16LadderCasts);
+        long staging = (long)count * (DType.F16.SizeInBytes + DType.F32.SizeInBytes);
+        for (long peak = Interlocked.Read(ref _fp8Bf16LadderPeakStagingBytes); staging > peak;
+             peak = Interlocked.Read(ref _fp8Bf16LadderPeakStagingBytes))
+        {
+            if (Interlocked.CompareExchange(ref _fp8Bf16LadderPeakStagingBytes, staging, peak) == peak) break;
+        }
+        ulong temp16 = 0, temp32 = 0;
+        try
+        {
+            temp16 = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
+            temp32 = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
+            _kernels.LaunchCastF8E4M3ToF16(temp16, input, count, _stream.Handle);
+            _kernels.LaunchCastF16ToF32(temp32, temp16, count, _stream.Handle);
+            _kernels.LaunchCastF32ToBf16(output, temp32, count, _stream.Handle);
+        }
+        finally
+        {
+            if (temp16 != 0) CudaMemory.FreeAsync(temp16, _stream.Handle);
+            if (temp32 != 0) CudaMemory.FreeAsync(temp32, _stream.Handle);
+            Interlocked.Add(ref _fp8Bf16LadderTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    /// <summary>Test-only (benchmark): the mean wall time in milliseconds of one fp8 to BF16 cast of <paramref name="count"/> elements on the
+    /// given route, the stream drained before and after <paramref name="reps"/> casts, so it is GPU time plus enqueue. Device buffers only;
+    /// the source holds e4m3 1.0 everywhere.</summary>
+    internal double TimeFp8ToBf16CastForTest(long count, bool forceLadder, int reps)
+    {
+        EnsureKernels();
+        ulong pIn = 0, pOut = 0;
+        bool previous = ForceFp8Bf16CastLadderForTest;
+        try
+        {
+            pIn = CudaMemory.AllocatePersistent((nuint)count);
+            pOut = CudaMemory.AllocatePersistent((nuint)(count * DType.BF16.SizeInBytes));
+            CudaDriverApi.cuMemsetD8(pIn, 0x38, (nuint)count).ThrowOnError();
+            ForceFp8Bf16CastLadderForTest = forceLadder;
+            _stream.Synchronize();
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (int i = 0; i < reps; i++)
+                CastOnGpu(pOut, pIn, DType.F8E4M3, DType.BF16, count);
+            _stream.Synchronize();
+            return (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / reps;
+        }
+        finally
+        {
+            ForceFp8Bf16CastLadderForTest = previous;
+            if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
+    }
+
+    /// <summary>Test-only: casts <paramref name="codes"/> (fp8 of <paramref name="srcDtype"/>) to BF16 on the device and returns the raw BF16
+    /// bits. The destination starts <paramref name="destinationOffsetElements"/> BF16 elements into its allocation, so an unaligned
+    /// destination can be tried.</summary>
+    internal unsafe ushort[] CastFp8ToBf16BitsForTest(byte[] codes, DType srcDtype, int destinationOffsetElements = 0)
+    {
+        EnsureKernels();
+        ulong pIn = 0, pOut = 0;
+        nuint outBytes = (nuint)((long)(codes.Length + destinationOffsetElements) * DType.BF16.SizeInBytes);
+        try
+        {
+            pIn = CudaMemory.AllocatePersistent((nuint)codes.Length);
+            pOut = CudaMemory.AllocatePersistent(outBytes);
+            fixed (byte* src = codes)
+                CudaMemory.CopyHostToDevice(pIn, src, (nuint)codes.Length);
+            ulong destination = pOut + (ulong)((long)destinationOffsetElements * DType.BF16.SizeInBytes);
+            CastOnGpu(destination, pIn, srcDtype, DType.BF16, codes.Length);
+            _stream.Synchronize();
+            ushort[] bits = new ushort[codes.Length];
+            fixed (ushort* dst = bits)
+                CudaMemory.CopyDeviceToHost(dst, destination, (nuint)((long)codes.Length * DType.BF16.SizeInBytes));
+            return bits;
+        }
+        finally
+        {
+            if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
     }
 
     /// <summary>Dispatches the GGUF dequant kernel for <paramref name="srcDtype"/>; the kernel set knows which types it has.</summary>
@@ -9452,12 +9632,29 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         (long skippedBefore, long skippedBytesBefore) = GpuTransferHelper.PreloadSkipped();
         // The weights that went up from the host, the only ones a full device may take back: an activation promoted in place has no host copy.
         List<Tensor> fromHostWeights = [];
+        bool trace = HartsyInference.Core.Logging.Logs.MinLevel <= HartsyInference.Core.Logging.LogLevel.Debug;
+        int index = 0;
         foreach (Tensor weight in weights)
         {
             // Only weights this call actually uploaded are rollback candidates — one already resident from
             // an earlier phase (or from vram.keepModels) is not ours to free. PreloadWeight reports this
             // itself so ownership is decided by the same lookup that does the registration.
-            if (GpuTransferHelper.PreloadWeight(weight, out bool fromHost))
+            bool ours, fromHost;
+            try
+            {
+                ours = GpuTransferHelper.PreloadWeight(weight, out fromHost);
+            }
+            catch (Exception) when (TracePreloadFailure(index, weight, uploaded.Count))
+            {
+                throw;   // unreachable: the filter logs and declines
+            }
+            if (trace)
+            {
+                HartsyInference.Core.Logging.Logs.Debug(DescribePreloadStep($"[Cuda] preload #{index}", weight,
+                    ours ? fromHost ? "uploaded" : "promoted" : "already resident", ReadDeviceMemoryForTrace(), _transferState.CachedCastBytes));
+            }
+            index++;
+            if (ours)
             {
                 uploaded.Add(weight);
                 if (fromHost)
@@ -9514,6 +9711,39 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     private static int _preloadSkipWarned;
+
+    /// <summary>One preload trace line: the weight (tensors carry no name, so its position in the batch, dtype and shape), the bytes it asked
+    /// for, what happened, and the device reading after it: driver free, the stream-ordered pool's reserved and handed-out bytes, and the
+    /// residency cache's weight and activation bytes. Grep <c>[Cuda] preload #</c>.</summary>
+    internal static string DescribePreloadStep(string prefix, Tensor weight, string outcome, DeviceMemoryUsage memory, long castBytes) =>
+        $"{prefix} {weight.DType.Name} {weight.Shape} requested {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(weight.DType.ComputeByteCount(weight.ElementCount))}"
+        + $" ({weight.DType.ComputeByteCount(weight.ElementCount)} B), {outcome}; {memory.Describe()}"
+        + $"; weights include cached casts {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(castBytes)}"
+        + $" [free {memory.FreeBytes} B, pool reserved {memory.PoolReservedBytes} B, pool used {memory.PoolUsedBytes} B, weights {memory.WeightBytes} B, casts {castBytes} B]";
+
+    /// <summary>The device reading for the preload trace, read without entering an op (the preload may already be inside one).</summary>
+    private DeviceMemoryUsage ReadDeviceMemoryForTrace()
+    {
+        (long free, long total) = CudaMemory.GetMemInfo();
+        (long reserved, long used) = GetMemPoolUsage();
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+    }
+
+    /// <summary>Exception filter for a failed preload: logs the weight that failed with the same figures as the trace, then declines, so the
+    /// exception propagates untouched to the rollback. At Info: a failure is rare and this is the line an A/B compares.</summary>
+    private bool TracePreloadFailure(int index, Tensor weight, int uploadedCount)
+    {
+        try
+        {
+            HartsyInference.Core.Logging.Logs.Info(DescribePreloadStep($"[Cuda] preload FAILED at #{index} after {uploadedCount} uploaded:",
+                weight, "allocation refused", ReadDeviceMemoryForTrace(), _transferState.CachedCastBytes));
+        }
+        catch
+        {
+            // A diagnostic must never replace the real failure.
+        }
+        return false;
+    }
 
     /// <summary>Runs a preload pass; if it throws, frees every weight it reported as uploaded, then rethrows.</summary>
     private static void PreloadWithRollback(Action<List<Tensor>> pass)

@@ -184,6 +184,11 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> F5Graph =
         Bool("numerics.f5Graph", false, KnobScope.Runtime, KnobDomain.Numerics, "Enables the experimental F5-TTS DiT CUDA-graph capture; replay currently throws ILLEGAL_ADDRESS, keep off.");
 
+    /// <summary>Casts fp8 weights to BF16 through the old F16 and F32 staging ladder instead of the in-place route on a card without native
+    /// fp8 (SM 8.0 to 8.7). Same output bits; for A/B of memory and speed on one build.</summary>
+    public static readonly Knob<bool> Fp8CastLadder =
+        Bool("numerics.fp8CastLadder", false, KnobScope.Construction, KnobDomain.Numerics, "Casts fp8 weights to BF16 through the old F16/F32 staging ladder instead of in place (same bits; A/B only).");
+
     /// <summary>Quantizes fp8 activations with the checkpoint's .input_scale rather than a per-call absmax; changes numerics.</summary>
     public static readonly Knob<bool> Fp8StaticInputScale =
         Bool("numerics.fp8StaticInputScale", true, KnobScope.Construction, KnobDomain.Numerics, "Quantizes fp8 activations with the checkpoint's .input_scale rather than a per-call absmax; changes numerics.");
