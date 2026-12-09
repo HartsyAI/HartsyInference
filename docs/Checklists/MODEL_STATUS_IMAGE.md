@@ -715,9 +715,11 @@ against the empty prompt, Flux dynamic shift. Only the BFL / ComfyUI single-file
   141 s, 154 s and 144 s per step (steps 2 to 4, two forwards each; the host warned it would page: 18.3 GB wanted, 14.9 GB free), 12.5 min wall
   including load and text encoding, GPU memory 10.2 GB peak sampled (2.7 GB of it other processes). The image is a coherent red neon sign
   with letters that read approximately "OPEN"; four steps are too few to judge text rendering. No speed or VRAM comparison with the Python pipeline.
-- **Not verified.** A 1024x1024 50-step run (about 10 minutes a step at this rate, so it needs the 4090 job in the session notes), real-weight
-  DiT numerics against diffusers (the 14.7 GB DiT does not fit a 12 GB card in the reference; the layout is checked byte for byte instead, below),
-  the text rows against `transformers.Qwen3Model` itself (4.41 on the host has no Qwen3), LoRA, Vulkan and CPU runs on real weights.
+- **Not verified.** A 1024x1024 50-step run (an estimate of about 10 minutes a step on this 3060 PC, scaled from the 512 steps and not measured; the 4090 job
+  in the session notes is queued and has not run), real-weight DiT numerics against diffusers (the 14.7 GB DiT does not fit a 12 GB card in the
+  reference; the layout is checked byte for byte instead, below), the text rows against `transformers.Qwen3Model` itself (4.41 on the host has no Qwen3),
+  and on real weights: the resident (non-streamed) DiT path, a non-empty negative prompt, any named sampler or schedule, seamless tiling, the variation
+  seed, LoRA (not wired), Vulkan and CPU runs.
 Evidence rows: [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md).
 
 ### Qwen-Image-Edit 2511

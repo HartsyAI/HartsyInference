@@ -24,8 +24,8 @@ public sealed class OvisImageRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public PromptProfile? Prompt { get; } = new()
     {
+        // No Guide: no reviewed prompting guide covers Ovis-Image yet (the model card says only English and Chinese, quoted text).
         Kind = "image", Encoders = ["llm"], Format = "text", Negative = "separate", Supports = ["text-rendering"],
-        Guide = "docs/prompting/ovis-image.md",
     };
 
     /// <inheritdoc/>
