@@ -33,49 +33,12 @@ public static class DuoConversationHostPlan
     private static double BytesPerWeight(DType quant) =>
         quant.BlockByteSize > 0 ? quant.BlockByteSize / (double)quant.BlockElementCount : quant.SizeInBytes;
 
-    /// <summary>What this process can still take as anonymous memory under its memory limit, in bytes: the machine's total capped by the memory
-    /// cgroup's limit (<see cref="HostMemoryInfo.TotalBytes"/>) less this process's anonymous resident memory (<c>RssAnon</c> in
-    /// <c>/proc/self/status</c>). Anonymous memory is what the cgroup's OOM killer acts on; file pages (the mapped weights of the Realization and
-    /// of the Intent's cache, active or inactive) are re-read from disk when the group is short, so they are not counted. Other processes in the
-    /// group are not either. Linux only: elsewhere null, and the check is skipped, since Windows charges commit to a page file that grows on
-    /// demand, so free physical memory is not a limit there.</summary>
-    public static long? AnonymousRoomBytes()
-    {
-        if (!OperatingSystem.IsLinux())
-        {
-            return null;
-        }
-        try
-        {
-            return AnonymousRoom(HostMemoryInfo.TotalBytes(), RssAnonBytes(File.ReadAllText("/proc/self/status")));
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
-
-    /// <summary><paramref name="limitBytes"/> less <paramref name="anonBytes"/>, or null when either is unread.</summary>
-    internal static long? AnonymousRoom(long? limitBytes, long? anonBytes) =>
-        limitBytes is long limit && anonBytes is long anon ? Math.Max(0, limit - anon) : null;
-
-    /// <summary><c>RssAnon</c> from the text of <c>/proc/self/status</c>, in bytes, or null when it is missing.</summary>
-    internal static long? RssAnonBytes(string status)
-    {
-        foreach (string line in status.Split('\n'))
-        {
-            if (line.StartsWith("RssAnon:", StringComparison.Ordinal))
-            {
-                string[] parts = line.Split(' ', '\t', StringSplitOptions.RemoveEmptyEntries);
-                return parts.Length >= 2 && long.TryParse(parts[1], out long kb) ? kb * 1024 : null;
-            }
-        }
-        return null;
-    }
-
     /// <summary>Why the Intent cannot load beside what the host already holds, or null when it fits (or the host reports no figure).
-    /// <paramref name="availableBytes"/> is what the process can still take as anonymous memory (<see cref="AnonymousRoomBytes"/>), read after the
-    /// Realization is built so a load-time merge's copies are already in it.</summary>
+    /// <paramref name="availableBytes"/> is the host's room for memory that dropping file pages cannot free (<see cref="HostMemoryInfo.AnonymousRoomBytes"/>:
+    /// the memory cgroup's limit less the group's anonymous and shared memory, every process in it counted, capped by <c>MemAvailable</c> for the
+    /// machine's other processes; Linux only, so null and no check elsewhere), read after the Realization is built so a load-time merge's copies are
+    /// already in it. Mapped file pages, active or inactive, are not counted: they are re-read from disk when the group is short, and a merged-on-disk
+    /// Realization's mapped shards would otherwise count against themselves.</summary>
     public static string? Refusal(DType? quant, long? availableBytes)
     {
         long need = IntentHostBytes(quant);
@@ -84,8 +47,9 @@ public static class DuoConversationHostPlan
             return null;
         }
         return $"The Duo Intent needs about {Gb(need)} of host memory once loaded ({quant!.Value.Name} gate and up copies, the F32 embedding and its cut "
-            + $"copy, the vision tower) with {Gb(ReserveBytes)} left to the system, and the process has {Gb(available)} of anonymous memory left under "
-            + "its limit (file-backed pages, which are re-read from disk when short, are not counted), after the Realization is loaded. A Realization loaded with the load-time LoRA "
+            + $"copy, the vision tower) with {Gb(ReserveBytes)} left to the system, and the host has {Gb(available)} left for memory that reclaiming file pages cannot free "
+            + "(the memory limit less the group's anonymous and shared memory, capped by the machine's available memory; mapped files are "
+            + "not counted), after the Realization is loaded. A Realization loaded with the load-time LoRA "
             + "merge holds about 54 GiB of host memory; the merged-on-disk route (DuoRepack merge --drop-adaln, then DuoRepack tables) holds about 3 GiB. "
             + "Use it, give the process a larger memory limit, or quantize the Intent further.";
     }

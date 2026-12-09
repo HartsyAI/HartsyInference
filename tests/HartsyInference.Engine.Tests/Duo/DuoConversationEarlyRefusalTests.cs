@@ -76,7 +76,7 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             intentQuant: DType.Q4_K);
         DuoMemoryPlanException error = Assert.IsType<DuoMemoryPlanException>(tight.Refusal);
         Assert.Contains($"needs about {need / 1e9:F2} GB of host memory once loaded (Q4_K gate and up copies", error.Message, StringComparison.Ordinal);
-        Assert.Contains($"the process has {(need + DuoConversationHostPlan.ReserveBytes - 1) / 1e9:F2} GB of anonymous memory left", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"the host has {(need + DuoConversationHostPlan.ReserveBytes - 1) / 1e9:F2} GB left for memory that reclaiming file pages cannot free", error.Message, StringComparison.Ordinal);
         Assert.Contains("the merged-on-disk route (DuoRepack merge --drop-adaln, then DuoRepack tables)", error.Message, StringComparison.Ordinal);
         Assert.Equal(0, tight.IntentLinears);
         Assert.Equal(0, tight.Device.ResidentBytes);
@@ -87,23 +87,6 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         // No quantized Intent, nothing counted: a host with no room at all still opens (a native Intent is mapped from its shards).
         using Attempt native = await Attempt.OpenAsync(_release, 16L << 30, hostAvailable: 0);
         Assert.NotNull(native.Session);
-    }
-
-    /// <summary>The room the host check reads is anonymous: the limit less <c>RssAnon</c>, so file pages (active or not) and off-Linux hosts do
-    /// not enter it.</summary>
-    [Fact]
-    public void TheHostRoom_IsTheLimitLessAnonymousMemory()
-    {
-        Assert.Equal(40_000_000L * 1024, DuoConversationHostPlan.RssAnonBytes("Name:\tdotnet\nRssAnon:\t  40000000 kB\nRssFile:\t  19000000 kB\n"));
-        Assert.Null(DuoConversationHostPlan.RssAnonBytes("Name:\tdotnet\n"));
-        Assert.Equal(18L << 30, DuoConversationHostPlan.AnonymousRoom(58L << 30, 40L << 30));
-        Assert.Equal(0, DuoConversationHostPlan.AnonymousRoom(58L << 30, 60L << 30));
-        Assert.Null(DuoConversationHostPlan.AnonymousRoom(null, 1));
-        Assert.Null(DuoConversationHostPlan.AnonymousRoom(1, null));
-        if (!OperatingSystem.IsLinux())
-        {
-            Assert.Null(DuoConversationHostPlan.AnonymousRoomBytes());
-        }
     }
 
     /// <summary>The Intent's host bytes follow the packed size of its gate and up copies: Q4_K, Q5_K, Q6_K and Q8_0 are the 8.8, 10.7, 12.8 and 16.6 GiB

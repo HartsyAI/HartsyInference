@@ -18,6 +18,8 @@ public sealed class Da3ParityTests(ITestOutputHelper output)
     private const string WeightsVariable = "HARTSY_DA3_WEIGHTS";
     private const string ReferenceVariable = "HARTSY_DA3_REFERENCE";
     private const string ComfyVariable = "HARTSY_DA3_COMFY_WEIGHTS";
+    private const string BaseWeightsVariable = "HARTSY_DA3_BASE_WEIGHTS";
+    private const string BaseReferenceVariable = "HARTSY_DA3_BASE_REFERENCE";
 
     [RealWeightsFact(WeightsVariable, ReferenceVariable)]
     public void OneView_MatchesTheOfficialModel() => Run("A", 1e-4, 1e-4);
@@ -35,14 +37,25 @@ public sealed class Da3ParityTests(ITestOutputHelper output)
     [RealWeightsFact(ComfyVariable, ReferenceVariable)]
     public void ComfyRepack_OneView_MatchesTheOfficialModel() => Run("A", 1e-4, 1e-4, ComfyVariable);
 
-    private void Run(string name, double stageTolerance, double outputTolerance, string weightsVariable = WeightsVariable)
+    /// <summary>DA3-BASE (its own dump from the same script): the reference view it picks for three views is view 0, so the reorder path is the SMALL case's.</summary>
+    [RealWeightsFact(BaseWeightsVariable, BaseReferenceVariable)]
+    public void Base_OneView_MatchesTheOfficialModel() => Run("A", 1e-4, 1e-4, BaseWeightsVariable, BaseReferenceVariable, "depth-anything/DA3-BASE");
+
+    [RealWeightsFact(BaseWeightsVariable, BaseReferenceVariable)]
+    public void Base_TwoViews_MatchTheOfficialModel() => Run("B", 1e-4, 1e-4, BaseWeightsVariable, BaseReferenceVariable, "depth-anything/DA3-BASE");
+
+    [RealWeightsFact(BaseWeightsVariable, BaseReferenceVariable)]
+    public void Base_ThreeViews_MatchTheOfficialModel() => Run("C", 1e-4, 1e-4, BaseWeightsVariable, BaseReferenceVariable, "depth-anything/DA3-BASE");
+
+    private void Run(string name, double stageTolerance, double outputTolerance, string weightsVariable = WeightsVariable,
+        string referenceVariable = ReferenceVariable, string expectedName = "depth-anything/DA3-SMALL")
     {
-        Da3ReferenceDump reference = new(Environment.GetEnvironmentVariable(ReferenceVariable)!);
+        Da3ReferenceDump reference = new(Environment.GetEnvironmentVariable(referenceVariable)!);
         using SafeTensorsLoader loader = new();
         loader.Load(Environment.GetEnvironmentVariable(weightsVariable)!);
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
         Da3Preset preset = Da3Preset.FromWeights(weights);
-        Assert.Equal("depth-anything/DA3-SMALL", preset.Name);
+        Assert.Equal(expectedName, preset.Name);
         using Da3Model model = new(preset);
         model.LoadWeights(weights);
 
