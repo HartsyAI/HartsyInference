@@ -778,13 +778,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
         int n = (int)weight.Shape[0];
         int k = (int)weight.Shape[1];
-        // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor).
-        if (k % 4 != 0 || n % 4 != 0) return Int8Refusal.Alignment;
+        // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor). For a row range the GEMM's N is
+        // the range count, checked below, not the whole weight's.
+        bool rowRange = weightRowOffset != 0 || weightRowCount >= 0;
+        if (k % 4 != 0 || (!rowRange && n % 4 != 0)) return Int8Refusal.Alignment;
         // A row range is the same chain on offset pointers: the rows are contiguous in the [N, K] weight and the row scale and bias are
         // indexed from the same row. Its count is the GEMM's N (the same multiple-of-4 rule) and its first row must keep the weight
         // operand's alignment (see Int8RowRangeByteAlignment). Anything else takes the host fallback rather than a misaligned operand.
-        if ((weightRowOffset != 0 || weightRowCount >= 0)
-            && (weightRowCount % 4 != 0 || (long)weightRowOffset * k % Int8RowRangeByteAlignment != 0))
+        if (rowRange && (weightRowCount % 4 != 0 || (long)weightRowOffset * k % Int8RowRangeByteAlignment != 0))
         {
             return Int8Refusal.RowRangeAlignment;
         }

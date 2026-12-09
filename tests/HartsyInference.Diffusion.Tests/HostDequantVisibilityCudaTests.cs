@@ -36,12 +36,13 @@ public sealed class HostDequantVisibilityCudaTests : IDisposable
     public void Dispose() => Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
 
     /// <summary>A row range the IMMA chain serves from offset pointers is no longer a fallback (see <c>Int8ResidentRowRangeCudaTests</c>); one
-    /// whose count is not a multiple of 4 still is: offset 4 with 130 and 134 rows.</summary>
+    /// whose count is not a multiple of 4 still is: offset 2 (512 bytes, aligned) with 130 and 134 rows.</summary>
     [CudaDeviceFact]
     public void ARowRangeCountsEveryCallAndWarnsOncePerWeight() =>
-        AssertVisible(rows: 134, otherRows: 138, "is not aligned for the IMMA chain: the count must be a multiple of 4",fullPrecision: false, group: 0, DType.F32,
-            (backend, output, input, weight, bias) => backend.LinearWeightRows(output, input, weight, bias, 4, (int)output.Shape[1]),
-            rowOffset: 4);
+        AssertVisible(rows: 132, otherRows: 136, "is not aligned for the IMMA chain: the count must be a multiple of 4", fullPrecision: false,
+            group: 0, DType.F32,
+            (backend, output, input, weight, bias) => backend.LinearWeightRows(output, input, weight, bias, 2, (int)output.Shape[1]),
+            rowOffset: 2);
 
     [CudaDeviceFact]
     public void ABf16ActivationCountsEveryCallAndWarnsOncePerWeight() =>
