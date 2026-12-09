@@ -75,6 +75,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
     });
     private long _chunks, _sent, _turnsPushed, _rejected, _micSamples, _micIgnored, _cameraIgnored, _dropped, _droppedInRow, _micDropped, _micAccepted;
     private long _busyNs, _idleNs, _micStartNs = -1, _lastMicNoticeNs = -1;
+    private long _turnWaits;
     private int _pendingTurns;
     private long _pendingSamples;
     private int _lastBlock = -1;
@@ -108,6 +109,9 @@ public sealed class DuoLiveSession : IAsyncDisposable
         _stages = StageNames.ToDictionary(n => n, _ => new LatencyHistogram(StageBoundsUs));
         _startNs = _time.NowNs();
     }
+
+    /// <summary>Waits for a turn the worker has begun: each counts once its idle start has been read from the clock.</summary>
+    internal long TurnWaits => Interlocked.Read(ref _turnWaits);
 
     /// <summary>The options the session runs with.</summary>
     public DuoLiveOptions Options => _options;
@@ -393,6 +397,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
                     }
                     // Nothing to run: wait for a turn or the end without counting the wait as producing.
                     long idle = _time.NowNs();
+                    Interlocked.Increment(ref _turnWaits);
                     await _wake.WaitAsync(stop).ConfigureAwait(false);
                     Interlocked.Add(ref _idleNs, _time.NowNs() - idle);
                     _idleBefore = true;

@@ -6,7 +6,7 @@ namespace HartsyInference.Engine.Tests;
 
 /// <summary>The recipe registries are process-wide and test classes run in parallel: one class registers a fake family while another resolves
 /// a real one. <c>Resolve</c> must never see a registration half done, and a registered recipe must be found once <c>Register</c> returns. Each
-/// test runs resolvers on every core while it registers recipes of unique names (they match nothing else, so the families other tests use are
+/// test runs resolvers on half the cores (leaving room for the test classes running beside it) while it registers recipes of unique names (they match nothing else, so the families other tests use are
 /// unchanged).</summary>
 public sealed class RecipeRegistryConcurrencyTests
 {
@@ -27,14 +27,15 @@ public sealed class RecipeRegistryConcurrencyTests
         Stress(name => MusicRecipeRegistry.Register(new RaceMusic(name)), name => MusicRecipeRegistry.Resolve(name) is not null,
             () => MusicRecipeRegistry.Resolve("registry-race-none"));
 
-    /// <summary>Registers <see cref="Registrations"/> recipes while resolvers on every core walk the whole registry (a family nobody registers);
+    /// <summary>Registers <see cref="Registrations"/> recipes while resolvers on half the cores walk the whole registry (a family nobody registers);
     /// any exception a resolver meets fails the test, and every registered recipe must resolve afterwards.</summary>
     private static void Stress(Action<string> register, Func<string, bool> found, Action resolveMissing)
     {
         string prefix = $"registry-race-{Guid.NewGuid():N}-";
         using CancellationTokenSource stop = new();
-        using Barrier start = new(Environment.ProcessorCount + 1);
-        Task[] resolvers = [.. Enumerable.Range(0, Environment.ProcessorCount).Select(_ => Task.Factory.StartNew(() =>
+        int threads = Math.Max(1, Environment.ProcessorCount / 2);
+        using Barrier start = new(threads + 1);
+        Task[] resolvers = [.. Enumerable.Range(0, threads).Select(_ => Task.Factory.StartNew(() =>
         {
             start.SignalAndWait();
             while (!stop.IsCancellationRequested)
