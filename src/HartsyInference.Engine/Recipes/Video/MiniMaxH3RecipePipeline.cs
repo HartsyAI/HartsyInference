@@ -218,8 +218,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
             SyncAfterCancel();
-            Logs.Info("[MiniMaxH3RecipePipeline] Generation cancelled; its device work has finished and its tensors and "
-                + "weights are released.");
+            Logs.Info("[MiniMaxH3RecipePipeline] Generation cancelled; its device work has finished and the request's "
+                + "tensors and chain residency are released. The loaded model stays as after a completed request.");
             throw;
         }
     }
