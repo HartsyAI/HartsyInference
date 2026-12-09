@@ -141,6 +141,7 @@ public sealed partial class Qwen4Model
     private float[] AdvanceGraphed(Qwen4DecodeState st, int id)
     {
         long eagerBefore = StepGraphStats.EagerSegments, launchesBefore = _outBackend.KernelLaunches;
+        long capturesBefore = StepGraphStats.Captures + StepGraphStats.Recaptures;
         float[] rows = AdvanceGraphedCore(st, id, out int segments);
         if (StepGraphStats.EagerSegments != eagerBefore)
         {
@@ -148,7 +149,8 @@ public sealed partial class Qwen4Model
             return rows;
         }
         StepGraphStats.GraphSteps++;
-        if (launchesBefore >= 0 && StepGraphStats.Captures + StepGraphStats.Recaptures > 0)
+        // Counted on a pure replay: a step that captured also counted the launches it recorded.
+        if (launchesBefore >= 0 && StepGraphStats.Captures + StepGraphStats.Recaptures == capturesBefore)
         {
             StepGraphStats.OutsideLaunchesPerGraphStep = _outBackend.KernelLaunches - launchesBefore;
             if (!_outsideLaunchesLogged)
