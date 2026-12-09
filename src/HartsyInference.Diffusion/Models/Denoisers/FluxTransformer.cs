@@ -14,6 +14,12 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
 {
     private readonly FluxConfig _config;
+
+    /// <summary>The configuration this transformer was built from.</summary>
+    public FluxConfig Config => _config;
+
+    /// <summary>Whether the damped F16 block loop is active (numerics.ditF16, and the config allows it): the activations are then F16, else F32.</summary>
+    public bool F16BlockLoop => _f16Mode;
     private readonly FluxDoubleStreamBlock[] _doubleBlocks;
     private readonly FluxSingleStreamBlock[] _singleBlocks;
     private readonly FluxRope _rope;
