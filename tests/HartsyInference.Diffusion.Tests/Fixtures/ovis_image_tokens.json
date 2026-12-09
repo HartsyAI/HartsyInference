@@ -1,4 +1,6 @@
 {
+ "padding_side_in_tokenizer_config": null,
+ "truncation_side_in_tokenizer_config": null,
  "tokenizer_json_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
  "system_prompt": "Describe the image by detailing the color, quantity, text, shape, size, texture, spatial relationships of the objects and background: ",
  "user_prompt_begin_id": 28,

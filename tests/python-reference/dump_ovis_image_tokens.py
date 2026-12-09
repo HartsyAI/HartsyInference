@@ -64,7 +64,12 @@ def main() -> None:
         ids = tokenizer.encode(text, add_special_tokens=False).ids
         cases.append({"prompt": prompt, "rendered": text, "ids": ids})
 
+    # padding_side matters: Qwen3 takes rotary positions from the sequence index, so left padding would shift every real token.
+    tokenizer_config = json.loads((args.tokenizer_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+
     args.out.write_text(json.dumps({
+        "padding_side_in_tokenizer_config": tokenizer_config.get("padding_side"),
+        "truncation_side_in_tokenizer_config": tokenizer_config.get("truncation_side"),
         "tokenizer_json_sha256": hashlib.sha256((args.tokenizer_dir / "tokenizer.json").read_bytes()).hexdigest(),
         "system_prompt": SYSTEM_PROMPT,
         "user_prompt_begin_id": USER_PROMPT_BEGIN_ID,
