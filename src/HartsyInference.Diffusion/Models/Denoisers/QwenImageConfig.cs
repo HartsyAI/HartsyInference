@@ -48,6 +48,22 @@ public sealed record QwenImageConfig
     /// <c>apply_text_rotary_emb=false</c> — text tokens get identity rotation, only image tokens are rotated.</summary>
     public bool RopeText { get; init; } = true;
 
+    /// <summary>Qwen-Image-Layered's <c>use_additional_t_cond</c>: the checkpoint carries
+    /// <c>time_text_embed.addition_t_embedding</c> <c>[2, hidden]</c>, an embedding of the <c>is_rgb</c> flag the pipeline always passes as 0,
+    /// added to the timestep embedding. Row 0 is folded into the timestep MLP's second bias at load.</summary>
+    public bool UseAdditionalTCond { get; init; }
+
+    /// <summary>Qwen-Image-Layered's <c>use_layer3d_rope</c> (diffusers <c>QwenEmbedLayer3DRope</c>): the frame axis counts layers. The
+    /// token sequence is <c>[frame 0 ; layer 1 … L ; condition image]</c>: the main grid is frame 0, reference grid <c>r</c> sits at
+    /// frame <c>r + 1</c> for every grid but the last, and the last reference grid (the condition image) sits at frame −1. The
+    /// text start position is <c>max(grid half-extents, reference count)</c>, and the returned velocity covers every row but the
+    /// condition image's (diffusers <c>noise_pred[:, :latents.size(1)]</c>).</summary>
+    public bool UseLayer3dRope { get; init; }
+
+    /// <summary>`Qwen/Qwen-Image-Layered` (20B): the Qwen-Image DiT with <see cref="UseAdditionalTCond"/> and <see cref="UseLayer3dRope"/>
+    /// (transformer/config.json: 60 layers, 24×128, <c>in_channels</c> 64 = 16 latent channels × 2×2 patch, <c>joint_attention_dim</c> 3584).</summary>
+    public static QwenImageConfig Layered => V1 with { UseAdditionalTCond = true, UseLayer3dRope = true };
+
     /// <summary>`Qwen/Qwen-Image` (20B): 60 transformer blocks, hidden=3072, 24 heads, head_dim=128. Matches diffusers `transformer_qwenimage.py` config. Pairs with Qwen2.5-VL-7B text encoder (~15 GB at BF16). Requires ~30 GB total VRAM at FP8 — fits 40+ GB cards (A100 / L40S / 4090 with offload) or needs Q4_K backbone quant for 12 GB consumer cards.</summary>
     public static QwenImageConfig V1 => new()
     {

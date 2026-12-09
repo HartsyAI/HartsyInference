@@ -57,6 +57,8 @@ public sealed partial class AttentionLayer
                 throw new ArgumentException("The fused split-norm projection takes one epsilon for Q and K.", nameof(weights));
             if (config.QkNorm == AttentionQkNorm.PerHeadLayerNorm && (hasQuery && weights.QueryNormBias is null || weights.KeyNormBias is null))
                 throw new ArgumentException("A PerHeadLayerNorm QK norm needs the norm biases as well as the weights.", nameof(weights));
+            if (config.QkNorm != AttentionQkNorm.PerHeadLayerNorm && (weights.QueryNormBias is not null || weights.KeyNormBias is not null))
+                throw new ArgumentException($"Norm biases belong to a PerHeadLayerNorm QK norm, not {config.QkNorm}.", nameof(weights));
             if (config.QkNorm != AttentionQkNorm.None)
                 _norms = new AttentionNormWeights(weights.QueryNorm, weights.KeyNorm, weights.QueryNormEps, weights.KeyNormEps, weights.QueryNormBias, weights.KeyNormBias);
         }
@@ -73,6 +75,9 @@ public sealed partial class AttentionLayer
             throw new ArgumentException("Norm weights need a QK norm in the config.", nameof(norms));
         ArgumentNullException.ThrowIfNull(norms.Query);
         ArgumentNullException.ThrowIfNull(norms.Key);
+        if (config.QkNorm == AttentionQkNorm.PerHeadLayerNorm != (norms.QueryBias is not null && norms.KeyBias is not null)
+            || config.QkNorm != AttentionQkNorm.PerHeadLayerNorm && (norms.QueryBias is not null || norms.KeyBias is not null))
+            throw new ArgumentException($"A {config.QkNorm} QK norm {(config.QkNorm == AttentionQkNorm.PerHeadLayerNorm ? "needs the query and key biases" : "takes no bias")}.", nameof(norms));
         _config = config;
         _norms = norms;
     }
@@ -272,8 +277,8 @@ public sealed partial class AttentionLayer
         if (_config.QkNorm == AttentionQkNorm.FullWidth)
             throw new NotSupportedException("The fused full-width norm runs inside the attention call.");
         AttentionNormWeights n = _norms ?? throw new InvalidOperationException("A QK norm needs the layer's norm weights.");
-        q = NormPerHead(backend, q, Have(n.Query), n.QueryBias, n.QueryEps);
-        k = NormPerHead(backend, k, Have(n.Key), n.KeyBias, n.KeyEps);
+        q = NormPerHead(backend, q, Have(n.Query), n.QueryBias, n.QueryEps, _config.QkNorm);
+        k = NormPerHead(backend, k, Have(n.Key), n.KeyBias, n.KeyEps, _config.QkNorm);
     }
 
     /// <summary>The output stage alone: the output projection of <paramref name="flat"/> (<c>[.., heads·D]</c> or
@@ -310,7 +315,7 @@ public sealed partial class AttentionLayer
             if (_config.QkNorm != AttentionQkNorm.None)
             {
                 AttentionNormWeights n = _norms!.Value;
-                q = NormPerHead(backend, q, Have(n.Query), n.QueryBias, n.QueryEps);
+                q = NormPerHead(backend, q, Have(n.Query), n.QueryBias, n.QueryEps, _config.QkNorm);
             }
             RotateWithTables(backend, q, context.QueryRotation, _config.Heads);
             qMh = new(new TensorShape(batch, _config.Heads, sq, _config.HeadDim), q.DType);
@@ -357,7 +362,7 @@ public sealed partial class AttentionLayer
                 if (_config.QkNorm != AttentionQkNorm.None)
                 {
                     AttentionNormWeights n = _norms!.Value;
-                    k = NormPerHead(backend, k, Have(n.Key), n.KeyBias, n.KeyEps);
+                    k = NormPerHead(backend, k, Have(n.Key), n.KeyBias, n.KeyEps, _config.QkNorm);
                 }
                 RotateWithTables(backend, k, context.KeyRotation, _config.KvHeads);
                 TensorShape headMajor = new(batch, _config.KvHeads, skv, _config.HeadDim);
@@ -715,9 +720,12 @@ public sealed partial class AttentionLayer
     private static Tensor Have(Tensor? norm) =>
         norm ?? throw new InvalidOperationException("This attention layer's weights have no norm for that projection.");
 
-    // RMSNorm over each head's dims, or LayerNorm with a bias for PerHeadLayerNorm (the caller passes the bias only then).
-    private static Tensor NormPerHead(IBackend backend, Tensor x, Tensor weight, Tensor? bias, float eps)
+    // The norm follows the config: RMSNorm over each head's dims for PerHead, LayerNorm with a bias for PerHeadLayerNorm. A bias the config does not use, or
+    // one it needs and lacks, is refused rather than silently running the other norm.
+    private static Tensor NormPerHead(IBackend backend, Tensor x, Tensor weight, Tensor? bias, float eps, AttentionQkNorm kind)
     {
+        if (kind == AttentionQkNorm.PerHeadLayerNorm != (bias is not null))
+            throw new InvalidOperationException($"A {kind} QK norm {(bias is null ? "needs" : "takes no")} bias.");
         Tensor normed = new(x.Shape, x.DType);
         if (bias is null) backend.RmsNorm(normed, x, weight, eps);
         else backend.LayerNorm(normed, x, weight, bias, eps);
