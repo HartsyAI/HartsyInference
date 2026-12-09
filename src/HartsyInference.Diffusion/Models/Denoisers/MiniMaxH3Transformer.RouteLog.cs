@@ -44,18 +44,11 @@ public sealed unsafe partial class MiniMaxH3Transformer
         }
         else
         {
-            try
-            {
-                row = chunked
-                    ? PlannedRow(backend, chunkRows, seq, null, layerNumerics: false)
-                        + (seq % chunkRows is int tail and > 0
-                            ? $", tail chunk of {tail} rows: {PlannedRow(backend, tail, seq, null, layerNumerics: false)}" : "")
-                    : PlannedRow(backend, seq, seq, bias, layerNumerics: true);
-            }
-            catch (Exception error)
-            {
-                row = $"planning failed ({error.GetType().Name}: {error.Message})";
-            }
+            row = chunked
+                ? PlannedRow(backend, chunkRows, seq, null, layerNumerics: false)
+                    + (seq % chunkRows is int tail and > 0
+                        ? $", tail chunk of {tail} rows: {PlannedRow(backend, tail, seq, null, layerNumerics: false)}" : "")
+                : PlannedRow(backend, seq, seq, bias, layerNumerics: true);
         }
         string prefix = shard.Length > 0 ? $"[MiniMaxH3] {shard}: " : "[MiniMaxH3] ";
         Logs.Info($"{prefix}seq={seq} {chunk} (freeBytes={freeBytes}); attention row {row}.");
@@ -66,16 +59,27 @@ public sealed unsafe partial class MiniMaxH3Transformer
     private string PlannedRow(IBackend backend, int queryRows, int keyRows, Tensor? bias, bool layerNumerics)
     {
         int heads = _config.NumAttentionHeads, hd = _config.AttentionHeadDim;
-        // Shape only: planning never touches the storage, which a new tensor allocates on first touch.
-        using Tensor q = new(new TensorShape(1, heads, queryRows, hd), DType.F32);
-        using Tensor k = new(new TensorShape(1, heads, keyRows, hd), DType.F32);
-        using Tensor v = new(new TensorShape(1, heads, keyRows, hd), DType.F32);
-        using Tensor output = new(new TensorShape(1, heads, queryRows, hd), DType.F32);
+        // Shape descriptors, not tensors of the forward: the borrowing constructor with no address owns no storage, allocates
+        // nothing and is never materialized (planning reads shapes only), so the route log cannot fail, shift or absorb an
+        // allocation of the forward it describes. Nothing to dispose.
+        Tensor q = Descriptor(heads, queryRows, hd), k = Descriptor(heads, keyRows, hd), v = Descriptor(heads, keyRows, hd);
+        Tensor output = Descriptor(heads, queryRows, hd);
         AttentionCall call = AttentionCall.FromScaledDotProductAttention(output, q, k, v, bias, 1f / MathF.Sqrt(hd), allowF16: false);
         if (layerNumerics)
         {
             call = call with { Numerics = _attention.Config.Numerics };
         }
-        return backend.PlanAttention(in call).RowId;
+        try
+        {
+            return backend.PlanAttention(in call).RowId;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            // Only the planner's own refusal or validation is caught; nothing above it allocates.
+            return $"planning failed ({error.GetType().Name}: {error.Message})";
+        }
     }
+
+    private static Tensor Descriptor(int heads, int rows, int headDim) =>
+        new((void*)null, new TensorShape(1, heads, rows, headDim), DType.F32);
 }
