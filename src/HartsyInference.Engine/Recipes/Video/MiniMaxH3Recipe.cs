@@ -92,7 +92,9 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     /// <inheritdoc/>
     /// <remarks>CFG-parallel and context parallelism are not declared: H3 runs its unconditional branch serially on
     /// the primary and never splits its sequence, so <see cref="MemorySupportReport"/> names either placement as
-    /// unwired when it is configured.</remarks>
+    /// unwired when it is configured.
+    /// <para>TODO(shared-cfg): wire CfgBranchRunner into the H3 unconditional branch; until then CFG&gt;1 runs its
+    /// unconditional forward serially on the primary backend.</para></remarks>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.DitSharding | MemoryCapabilities.ComponentPlacement
         | MemoryCapabilities.PhaseUnload | MemoryCapabilities.Chunking;
 

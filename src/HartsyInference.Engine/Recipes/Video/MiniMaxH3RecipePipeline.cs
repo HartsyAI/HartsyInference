@@ -31,7 +31,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private const int MaxReferenceImages = 9, MaxReferenceAudios = 3, MaxReferenceVideos = 3;
 
     /// <summary>Pixels per latent cell on H/W; a reference block's grid is stated in latent cells.</summary>
-    private const int VaeSpatialRatio = 16;
+    internal const int VaeSpatialRatio = 16;
 
     private readonly MiniMaxH3Pipeline _pipeline;
     private readonly MiniMaxH3Config _config;
@@ -349,7 +349,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         List<MiniMaxH3FunControlCondition> controls = [];
         try
         {
-            int clearedSeq = CheckEarlyVramFeasibility(request, settings, width, height, frames);
+            bool legacyRefuses = CheckEarlyVramFeasibility(request, settings, width, height, frames);
             using PreparedDenoiseMasks denoiseMasks = PrepareConditioning(
                 request, width, height, frames, cancel, controls, keyframes, references);
             if (keyframes.Count > 0 && references.Count > 0 && !_supportsHybridConditioning)
@@ -441,7 +441,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     }
 
                     CheckExactVramFeasibility(inner, (int)encoded!.HiddenStates.Shape[0],
-                        negative is null ? null : (int)negative.HiddenStates.Shape[0], width, height, frames, clearedSeq);
+                        negative is null ? null : (int)negative.HiddenStates.Shape[0], width, height, frames, legacyRefuses);
                     result = _pipeline.Generate(encoded.HiddenStates, inner, encoded.TagRuns, bridge,
                         negative?.HiddenStates, negative?.TagRuns);
                 }
@@ -488,13 +488,14 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             || string.Equals(selection.Trim(), canonical, StringComparison.OrdinalIgnoreCase);
     }
 
-    /// <summary>Stage (a) of the VRAM pre-flight, before any conditioning is encoded. Bounds the packed sequence from
-    /// request metadata (<see cref="MiniMaxH3SequenceBound.Early"/>) and refuses only on a length the request cannot
-    /// come in under — and never on one longer than the old fixed allowance cleared, so nothing that passed this check
-    /// before is refused here. An upper bound that does not fit only warns: the refusal waits for
-    /// <see cref="CheckExactVramFeasibility"/>, once the rows are known.</summary>
-    /// <returns>The sequence length this stage proved fits (or did not check, on a backend without a VRAM report).</returns>
-    private int CheckEarlyVramFeasibility(VideoRequest request, VideoEffectiveSettings settings, int width, int height,
+    /// <summary>Stage (a) of the VRAM pre-flight, before any conditioning is encoded. It refuses only a request the
+    /// check before this pre-flight existed also refused — the target plus a fixed
+    /// <see cref="MiniMaxH3SequenceBound.LegacyNonTargetAllowance"/>-row allowance — and even then only when the
+    /// request's certain lower bound does not fit either (<see cref="MiniMaxH3SequenceBound.DecideEarly"/>). An upper
+    /// bound from request metadata (<see cref="MiniMaxH3SequenceBound.Early"/>) that does not fit only warns.</summary>
+    /// <returns>Whether the old allowance-based check refuses this request; <see cref="CheckExactVramFeasibility"/>
+    /// may refuse only then.</returns>
+    private bool CheckEarlyVramFeasibility(VideoRequest request, VideoEffectiveSettings settings, int width, int height,
         int frames)
     {
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
@@ -512,35 +513,51 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             Logs.Verbose($"[MiniMaxH3RecipePipeline] Early sequence bound unavailable ({ex.Message}); using the "
                 + $"{MiniMaxH3SequenceBound.LegacyNonTargetAllowance}-row allowance.");
         }
-        int clearedSeq = MiniMaxH3SequenceBound.RefusalRows(bound, target);
-        CheckVramFeasibility(width, height, frames, clearedSeq - target);
-        if (bound is not null && bound.UpperRows > clearedSeq
+        MiniMaxH3SequenceBound.EarlyDecision decision = MiniMaxH3SequenceBound.DecideEarly(target, bound,
+            seq => WorstShortfall(width, height, frames, seq) is null);
+        if (decision.Refuse)
+        {
+            CheckVramFeasibility(width, height, frames, decision.RefuseRows - target);
+        }
+        int legacy = target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance;
+        if (!decision.LegacyRefuses && bound is not null && bound.UpperRows > legacy
             && WorstShortfall(width, height, frames, bound.UpperRows) is Shortfall shortfall)
         {
             Logs.Warning($"[MiniMaxH3RecipePipeline] The packed sequence may reach {bound.UpperRows} rows once the "
                 + "conditioning is encoded"
                 + (bound.Certain ? "" : $" (assuming {string.Join("; ", bound.Assumptions)})")
-                + $", which would not fit: {shortfall.Failure.Message} The exact check runs after encoding, before "
-                + "the DiT loads.");
+                + $", which may not fit: {shortfall.Failure.Message} The exact length is measured after encoding.");
         }
-        return clearedSeq;
+        return decision.LegacyRefuses;
     }
 
     /// <summary>Stage (b) of the VRAM pre-flight, after conditioning and text encoding and before the DiT preloads.
-    /// Measures the layout <see cref="MiniMaxH3Pipeline.Generate"/> builds (<see cref="MiniMaxH3Pipeline.PackedSequenceLength"/>)
-    /// and refuses if it does not fit. A sequence no longer than the one stage (a) already cleared is not re-checked:
-    /// free VRAM read here also counts the encoded conditioning, and refusing on that alone would refuse a request the
-    /// early check let through before this stage existed.</summary>
+    /// Measures the layout <see cref="MiniMaxH3Pipeline.Generate"/> builds (<see cref="MiniMaxH3Pipeline.PackedSequenceLength"/>).
+    /// A length that does not fit refuses only when the old allowance-based check refused too
+    /// (<see cref="MiniMaxH3SequenceBound.DecideExact"/>); otherwise it warns with the bytes needed and free and runs,
+    /// because the pre-flight must never refuse a request the previous check let through.</summary>
     private void CheckExactVramFeasibility(MiniMaxH3GenerationRequest request, int textLength, int? negativeTextLength,
-        int width, int height, int frames, int clearedSeq)
+        int width, int height, int frames, bool legacyRefuses)
     {
         int seq = MiniMaxH3SequenceBound.Exact(request, textLength, negativeTextLength);
-        Logs.Info($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows (early check cleared {clearedSeq}).");
-        if (seq <= clearedSeq)
+        int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
+        Shortfall? shortfall = WorstShortfall(width, height, frames, seq);
+        switch (MiniMaxH3SequenceBound.DecideExact(shortfall is null, legacyRefuses))
         {
-            return;
+            case MiniMaxH3SequenceBound.ExactAction.Proceed:
+                Logs.Info($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows.");
+                break;
+            case MiniMaxH3SequenceBound.ExactAction.Refuse:
+                CheckVramFeasibility(width, height, frames, seq - target);
+                break;
+            default:
+                Logs.Warning($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows, "
+                    + $"{seq - target - MiniMaxH3SequenceBound.LegacyNonTargetAllowance} more than the pre-encoding "
+                    + $"check allows for. At this length it may not fit: {shortfall!.Value.Failure.Message} Running "
+                    + "anyway, because the pre-encoding check passed it; an out-of-memory error during denoising is "
+                    + "likely.");
+                break;
         }
-        CheckVramFeasibility(width, height, frames, seq - MiniMaxH3SequenceBound.TargetRows(width, height, frames));
     }
 
     /// <summary>The worst per-backend shortfall at one sequence length, with what the frame-count advice needs.</summary>
@@ -831,15 +848,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
         FfmpegProcessDecoder.Result decoded =
             decoder.DecodeAsync(reference.Video.Data, reference.Video.Format, cancel).GetAwaiter().GetResult();
-        int kept = Math.Min(decoded.Frames.Count, frameCount);
-        if (kept < 5)
-        {
-            throw new ArgumentException(
-                $"A MiniMax-H3 reference video needs at least 5 frames (~0.2 s at 24 fps); got {kept}.");
-        }
-        kept = MiniMaxH3Geometry.SnapFrameCountDown(kept);
-        (int canvasWidth, int canvasHeight) = ReferenceCanvas(
-            decoded.Width, decoded.Height, targetWidth, targetHeight, sizing);
+        (int kept, int canvasWidth, int canvasHeight) = ReferenceClipShape(decoded.Frames.Count, decoded.Width,
+            decoded.Height, frameCount, targetWidth, targetHeight, sizing);
 
         List<byte[]> resized = new List<byte[]>(kept);
         for (int i = 0; i < kept; i++)
@@ -852,6 +862,21 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         Logs.Info($"[MiniMaxH3RecipePipeline] Reference clip {decoded.Width}x{decoded.Height} -> "
             + $"{canvasWidth}x{canvasHeight}, {kept} frame(s).");
         return new PreparedVideo(resized, canvasWidth, canvasHeight, reference.Audio);
+    }
+
+    /// <summary>Frames a decoded reference clip keeps — the target length at most, snapped down onto the 17k+5 grid —
+    /// and the canvas it is resized onto.</summary>
+    internal static (int Kept, int Width, int Height) ReferenceClipShape(int decodedFrames, int decodedWidth,
+        int decodedHeight, int frameCount, int targetWidth, int targetHeight, VideoReferenceSizing sizing)
+    {
+        int kept = Math.Min(decodedFrames, frameCount);
+        if (kept < 5)
+        {
+            throw new ArgumentException(
+                $"A MiniMax-H3 reference video needs at least 5 frames (~0.2 s at 24 fps); got {kept}.");
+        }
+        (int width, int height) = ReferenceCanvas(decodedWidth, decodedHeight, targetWidth, targetHeight, sizing);
+        return (MiniMaxH3Geometry.SnapFrameCountDown(kept), width, height);
     }
 
     /// <summary>Assembles a prepared clip into its reference block, presentation labels, and the 2 fps frame stacks the vision tower sees. The stack count must equal what <see cref="MiniMaxH3TextEncoding.VideoBlocks"/> produces — a mismatch only surfaces as the vision tower's token-count assertion once real weights are loaded.</summary>

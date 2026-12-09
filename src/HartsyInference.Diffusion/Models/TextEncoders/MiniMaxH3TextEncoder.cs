@@ -163,11 +163,19 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         {
             throw new InvalidOperationException("The checkpoint has no 'visual.*' tower, so it encodes no images.");
         }
-        Qwen3VlImageProcessor processor = new Qwen3VlImageProcessor(_visionConfig, MinPixels, MaxPixels,
+        return VisionTokenCount(_visionConfig, height, width);
+    }
+
+    /// <summary>The same count for a given tower configuration, with no weights loaded — what a pre-flight that sizes
+    /// the presentation ahead of the encoder needs.</summary>
+    public static int VisionTokenCount(Qwen3VlVisionConfig visionConfig, int height, int width)
+    {
+        ArgumentNullException.ThrowIfNull(visionConfig);
+        Qwen3VlImageProcessor processor = new Qwen3VlImageProcessor(visionConfig, MinPixels, MaxPixels,
             imageMean: NormalizationMean, imageStd: NormalizationStd);
         (int dstH, int dstW) = processor.SmartResize(height, width);
-        return MiniMaxH3TextEncoding.MergedTokenCount(dstH / _visionConfig.PatchSize, dstW / _visionConfig.PatchSize,
-            _visionConfig.SpatialMergeSize);
+        return MiniMaxH3TextEncoding.MergedTokenCount(dstH / visionConfig.PatchSize, dstW / visionConfig.PatchSize,
+            visionConfig.SpatialMergeSize);
     }
 
     /// <summary>Tokenizes <paramref name="prompt"/> with H3's presentation rules and encodes it.</summary>

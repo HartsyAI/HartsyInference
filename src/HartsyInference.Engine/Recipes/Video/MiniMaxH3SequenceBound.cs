@@ -15,15 +15,13 @@ namespace HartsyInference.Engine.Recipes.Video;
 /// leave the refusal to the exact stage.</remarks>
 internal static class MiniMaxH3SequenceBound
 {
-    /// <summary>Pixels per latent cell on H/W.</summary>
-    private const int VaeSpatialRatio = 16;
+    private const int VaeSpatialRatio = MiniMaxH3RecipePipeline.VaeSpatialRatio;
 
     /// <summary>Pixel area one packed video row covers: a 2x2 latent patch over the 16x VAE.</summary>
     private const int PixelsPerPackedRow = VaeSpatialRatio * 2 * VaeSpatialRatio * 2;
 
-    /// <summary>The fixed allowance the pre-flight used for every non-target row before it could count them. Stage (a)
-    /// never refuses a sequence longer than this one did, so no request that passed the old check fails the new one
-    /// before its rows are actually known.</summary>
+    /// <summary>The fixed allowance the pre-flight used for every non-target row before it could count them. A request
+    /// whose target plus this allowance fits is never refused by either stage.</summary>
     internal const int LegacyNonTargetAllowance = 512;
 
     /// <summary>Extra label tokens allowed per reference-video block. Block timestamps of a shorter clip can render
@@ -122,7 +120,8 @@ internal static class MiniMaxH3SequenceBound
             conditionRows += (long)latentT * rowsPerFrame;
             if (video.Audio is not null)
             {
-                assumptions.Add($"reference video {videoIndex}'s soundtrack is no longer than the target");
+                assumptions.Add($"reference video {videoIndex}'s soundtrack length was not checked and is taken "
+                    + "as no longer than the target");
                 conditionRows += targetAudioT * 2L;
                 conditions.Add(MiniMaxH3TextEncoding.Audio());
             }
@@ -134,7 +133,8 @@ internal static class MiniMaxH3SequenceBound
         foreach (AudioClip _ in request.ReferenceAudios ?? [])
         {
             audioIndex++;
-            assumptions.Add($"reference audio {audioIndex} is no longer than the target");
+            assumptions.Add($"reference audio {audioIndex}'s length was not checked and is taken as no longer than "
+                + "the target");
             conditionRows += targetAudioT * 2L;
             conditions.Add(MiniMaxH3TextEncoding.Audio());
         }
@@ -151,10 +151,43 @@ internal static class MiniMaxH3SequenceBound
         return new EarlyBound(target, lower, upper, assumptions);
     }
 
-    /// <summary>The sequence length stage (a) may refuse on: the bound's floor, but never more than the old fixed
-    /// allowance, so a request that passed the old check is not refused before its rows are known.</summary>
-    internal static int RefusalRows(EarlyBound? bound, int targetRows) =>
-        Math.Min(bound?.LowerRows ?? int.MaxValue, targetRows + LegacyNonTargetAllowance);
+    /// <summary>Stage (a)'s verdict. <see cref="LegacyRefuses"/> records whether the old target-plus-allowance check
+    /// refuses; it is the only condition under which either stage may refuse.</summary>
+    internal readonly record struct EarlyDecision(bool Refuse, int RefuseRows, bool LegacyRefuses);
+
+    /// <summary>What stage (b) does with the exact length.</summary>
+    internal enum ExactAction
+    {
+        /// <summary>The exact sequence fits.</summary>
+        Proceed,
+        /// <summary>It does not fit, but the old check passed the request: warn and run.</summary>
+        Warn,
+        /// <summary>It does not fit and the old check refused the request too.</summary>
+        Refuse,
+    }
+
+    /// <summary>Stage (a): refuses only when the old check (target plus <see cref="LegacyNonTargetAllowance"/>) refuses
+    /// AND the request's certain lower bound does not fit either. When only the old allowance fails but the lower bound
+    /// fits, the request goes on to the exact check. <paramref name="fits"/> must not throw; the activation floor is
+    /// not monotone in the sequence length (the scratch term changes at the chunking threshold), so each length is
+    /// probed rather than inferred.</summary>
+    internal static EarlyDecision DecideEarly(int targetRows, EarlyBound? bound, Func<int, bool> fits)
+    {
+        ArgumentNullException.ThrowIfNull(fits);
+        int legacy = targetRows + LegacyNonTargetAllowance;
+        if (fits(legacy))
+        {
+            return new EarlyDecision(false, 0, false);
+        }
+        int lower = Math.Min(bound?.LowerRows ?? legacy, legacy);
+        return lower < legacy && fits(lower)
+            ? new EarlyDecision(false, 0, true)
+            : new EarlyDecision(true, lower, true);
+    }
+
+    /// <summary>Stage (b): refuses only when the exact length does not fit and the old check refused as well.</summary>
+    internal static ExactAction DecideExact(bool exactFits, bool legacyRefuses) =>
+        exactFits ? ExactAction.Proceed : legacyRefuses ? ExactAction.Refuse : ExactAction.Warn;
 
     /// <summary>Stage (b): the exact sequence <see cref="MiniMaxH3Pipeline.Generate"/> will run — the longer of the
     /// conditional layout and, under CFG, the unconditional one.</summary>

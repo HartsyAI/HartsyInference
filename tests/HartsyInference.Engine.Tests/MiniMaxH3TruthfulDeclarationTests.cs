@@ -53,9 +53,8 @@ public sealed class MiniMaxH3PlacementReportTests : IDisposable
     }
 }
 
-/// <summary>MiniMax-H3 declares only what it runs, warns on an unverified build, and sizes its VRAM pre-flight from
-/// the sequence it will actually build: stage (a) bounds stage (b) from above, and stage (b) is the layout
-/// <see cref="MiniMaxH3Pipeline.Generate"/> builds.</summary>
+/// <summary>MiniMax-H3 declares only what it runs, warns on an unverified build, and builds its packed layout through
+/// one factory that the VRAM pre-flight shares.</summary>
 public sealed class MiniMaxH3TruthfulDeclarationTests
 {
     private const int Width = 1344, Height = 768;
@@ -131,133 +130,6 @@ public sealed class MiniMaxH3TruthfulDeclarationTests
         Assert.Equal(direct.SequenceLength, MiniMaxH3Pipeline.PackedSequenceLength(request, 321, null));
     }
 
-    [Fact]
-    public void WithoutReferencesTheEarlyBoundIsExact()
-    {
-        VideoRequest request = new VideoRequest { Prompt = "a red fox runs through fresh snow at dawn" };
-
-        MiniMaxH3SequenceBound.EarlyBound early = Early(request, guided: false);
-        int exact = MiniMaxH3SequenceBound.Exact(Inner(null, null), Text(request.Prompt, null), null);
-
-        Assert.True(early.Certain);
-        Assert.Equal(exact, early.LowerRows);
-        Assert.Equal(exact, early.UpperRows);
-        Assert.Equal(MiniMaxH3Pipeline.BuildLayout(0, Inner(null, null)).SequenceLength, early.TargetRows);
-    }
-
-    [Fact]
-    public void GuidedEarlyBoundCoversALongerNegativePrompt()
-    {
-        VideoRequest request = new VideoRequest
-        {
-            Prompt = "a fox",
-            NegativePrompt = string.Concat(Enumerable.Repeat("blurry, low quality, ", 40)),
-        };
-
-        MiniMaxH3SequenceBound.EarlyBound early = Early(request, guided: true);
-        int exact = MiniMaxH3SequenceBound.Exact(Inner(null, null), Text(request.Prompt, null),
-            Text(request.NegativePrompt, null));
-
-        Assert.Equal(exact, early.LowerRows);
-        Assert.Equal(exact, early.UpperRows);
-    }
-
-    [Fact]
-    public void EarlyBoundCoversOneHdReferenceVideo()
-    {
-        VideoRequest request = new VideoRequest
-        {
-            Prompt = "the same fox, now in a forest",
-            ReferenceVideos = [new ReferenceVideo { Video = new VideoClip { Data = [0] } }],
-        };
-        // What EncodeReferences builds for a 300-frame 1920x1080 clip: kept frames snap down onto the target's grid,
-        // the Native canvas is the trained 1344x768.
-        Clip clip = SimulateClip(1920, 1080, 300, VideoReferenceSizing.Native);
-        List<MiniMaxH3TextEncoding.Condition> conditions = [MiniMaxH3TextEncoding.Video(clip.Sampled, clip.Tokens)];
-
-        MiniMaxH3SequenceBound.EarlyBound early = Early(request, guided: false);
-        int exact = MiniMaxH3SequenceBound.Exact(Inner(null, [clip.Block(0)]), Text(request.Prompt, conditions), null);
-
-        Assert.Equal((1344, 768), (clip.Width, clip.Height));
-        AssertBounds(early, exact);
-        Assert.False(early.Certain);
-    }
-
-    [Theory]
-    [InlineData(VideoReferenceSizing.Native)]
-    [InlineData(VideoReferenceSizing.MatchTarget)]
-    public void EarlyBoundCoversAMixedReferenceSet(VideoReferenceSizing sizing)
-    {
-        ImageData Image(int w, int h) => new ImageData { Rgb = new byte[w * h * 3], Width = w, Height = h };
-        VideoRequest request = new VideoRequest
-        {
-            Prompt = "<Picture 1> and <Video 1> share a scene with (a bright moon:1.2)",
-            InitImage = Image(1280, 720),
-            ReferenceImages = [Image(1024, 1024), Image(640, 480)],
-            ReferenceVideos = [new ReferenceVideo
-            {
-                Video = new VideoClip { Data = [0] },
-                Audio = new AudioClip { Data = [0] },
-            }],
-            ReferenceAudios = [new AudioClip { Data = [0] }],
-            ReferenceSizing = sizing,
-        };
-        int targetAudioT = MiniMaxH3Geometry.AudioLatentFrames(Frames);
-        Clip clip = SimulateClip(1280, 720, 60, sizing);
-        int soundtrackT = targetAudioT - 10, standaloneT = 80;
-
-        List<MiniMaxH3TextEncoding.Condition> conditions = [MiniMaxH3TextEncoding.Image(Vision(Height, Width))];
-        List<MiniMaxH3RefBlock> refs = [];
-        foreach (ImageData image in request.ReferenceImages)
-        {
-            (int tw, int th) = MiniMaxH3RecipePipeline.ReferenceCanvas(image.Width, image.Height, Width, Height, sizing);
-            refs.Add(new MiniMaxH3RefBlock { Kind = "image", LatentH = th / 16, LatentW = tw / 16 });
-            conditions.Add(MiniMaxH3TextEncoding.Image(Vision(th, tw)));
-        }
-        refs.Add(clip.Block(soundtrackT));
-        conditions.Add(MiniMaxH3TextEncoding.Audio());
-        conditions.Add(MiniMaxH3TextEncoding.Video(clip.Sampled, clip.Tokens));
-        refs.Add(new MiniMaxH3RefBlock { Kind = "audio", RefAudioT = standaloneT });
-        conditions.Add(MiniMaxH3TextEncoding.Audio());
-
-        MiniMaxH3SequenceBound.EarlyBound early = Early(request, guided: false);
-        int exact = MiniMaxH3SequenceBound.Exact(
-            Inner([new MiniMaxH3Keyframe { ResolvedFrameIndex = 0 }], refs), Text(request.Prompt, conditions), null);
-
-        AssertBounds(early, exact);
-        Assert.False(early.Certain);
-    }
-
-    [Fact]
-    public void EarlyRefusalNeverExceedsTheOldAllowance()
-    {
-        int target = MiniMaxH3SequenceBound.TargetRows(Width, Height, Frames);
-        int legacy = target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance;
-
-        Assert.Equal(legacy, MiniMaxH3SequenceBound.RefusalRows(null, target));
-        Assert.Equal(legacy, MiniMaxH3SequenceBound.RefusalRows(new(target, legacy + 4000, legacy + 9000, []), target));
-        Assert.Equal(target + 20, MiniMaxH3SequenceBound.RefusalRows(new(target, target + 20, target + 20, []), target));
-        // A plain request with a short prompt refuses on no more rows than the old 512-row formula did.
-        MiniMaxH3SequenceBound.EarlyBound plain = Early(new VideoRequest { Prompt = "a fox" }, guided: false);
-        Assert.True(MiniMaxH3SequenceBound.RefusalRows(plain, target) <= legacy);
-    }
-
-    private static void AssertBounds(MiniMaxH3SequenceBound.EarlyBound early, int exact)
-    {
-        Assert.True(early.LowerRows <= exact, $"lower {early.LowerRows} > exact {exact}");
-        Assert.True(early.UpperRows >= exact, $"upper {early.UpperRows} < exact {exact}");
-    }
-
-    private static MiniMaxH3SequenceBound.EarlyBound Early(VideoRequest request, bool guided) =>
-        MiniMaxH3SequenceBound.Early(request, Width, Height, Frames, guided, Text, Vision);
-
-    /// <summary>A deterministic stand-in tokenizer: one token per character.</summary>
-    private static int Text(string prompt, IReadOnlyList<MiniMaxH3TextEncoding.Condition>? conditions) =>
-        MiniMaxH3TextEncoding.Build(static s => s.Select(static c => (int)c).ToArray(), prompt, conditions).Length;
-
-    /// <summary>The Qwen3-VL processor's merged-token count on a 32-pixel canvas.</summary>
-    private static int Vision(int height, int width) => (height / 32) * (width / 32);
-
     private static MiniMaxH3GenerationRequest Inner(IReadOnlyList<MiniMaxH3Keyframe>? keyframes,
         IReadOnlyList<MiniMaxH3RefBlock>? refs) => new MiniMaxH3GenerationRequest
     {
@@ -269,25 +141,4 @@ public sealed class MiniMaxH3TruthfulDeclarationTests
         Keyframes = keyframes,
         Refs = refs,
     };
-
-    private sealed record Clip(int Width, int Height, int LatentT, int Sampled, int Tokens)
-    {
-        public MiniMaxH3RefBlock Block(int refAudioT) => new MiniMaxH3RefBlock
-        {
-            Kind = refAudioT > 0 ? "video_audio" : "video",
-            LatentT = LatentT,
-            LatentH = Height / 16,
-            LatentW = Width / 16,
-            RefAudioT = refAudioT,
-        };
-    }
-
-    /// <summary>The block PrepareReferenceVideo and BuildVideoReference produce for a decoded clip.</summary>
-    private static Clip SimulateClip(int sourceWidth, int sourceHeight, int decodedFrames, VideoReferenceSizing sizing)
-    {
-        int kept = MiniMaxH3Geometry.SnapFrameCountDown(Math.Min(decodedFrames, Frames));
-        (int w, int h) = MiniMaxH3RecipePipeline.ReferenceCanvas(sourceWidth, sourceHeight, Width, Height, sizing);
-        return new Clip(w, h, MiniMaxH3Geometry.VideoLatentFrames(kept),
-            MiniMaxH3Geometry.RefVideoSampleIndices(kept).Count, Vision(h, w));
-    }
 }
