@@ -1,10 +1,13 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Tests.Duo;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests.Shared;
 using HartsyInference.Video.Pipelines;
@@ -67,7 +70,7 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
             Assert.Equal(3, tight.Releases);
             Assert.False(tight.Kept);
         }
-        Assert.Equal(4, tight.Releases);
+        Assert.Equal(3, tight.Releases);
 
         // Roomy: held as today across each boundary, never counted as resident, and released when the chain ends.
         MiniMaxH3ChainResidency roomy = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
@@ -149,8 +152,18 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
         Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
     }
 
+    /// <summary>The CPU-lane sweep: every third event of a masked two-segment kept chain (the full sweep is
+    /// <see cref="EveryAllocationFaultInAChainReleasesEveryTensorFullSweep"/>, under <c>Category=Slow</c>).</summary>
     [Fact]
-    public void EveryAllocationFaultInAChainReleasesEveryTensorAndTheResidency()
+    public void EveryAllocationFaultInAChainReleasesEveryTensorAndTheResidency() => Sweep(MaxFaultPoints);
+
+    [Fact]
+    [Trait("Category", "Slow")]
+    public void EveryAllocationFaultInAChainReleasesEveryTensorFullSweep() => Sweep(int.MaxValue);
+
+    /// <summary>Faults the chain at up to <paramref name="faultPoints"/> allocation events, spread evenly. Every tensor the
+    /// chain created must be released (no exclusions), and the residency must hold nothing once disposed.</summary>
+    private void Sweep(int faultPoints)
     {
         using CpuBackend backend = new();
         using MiniMaxH3TinyPipeline tiny = new(backend);
@@ -164,9 +177,11 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
         }
 
         List<string> failures = [];
-        int stride = Math.Max(1, (events + MaxFaultPoints - 1) / MaxFaultPoints);
+        int stride = Math.Max(1, (int)Math.Min(int.MaxValue, ((long)events + faultPoints - 1) / faultPoints));
+        int swept = 0;
         for (int n = 1; n <= events; n += stride)
         {
+            swept++;
             using TensorFaultProbe probe = new() { FailAtEvent = n };
             MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
             Exception? error;
@@ -189,26 +204,185 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
             failures.AddRange(probe.Leaks().Select(leak => $"event {n} ({probe.FaultSite}): {leak}"));
         }
 
+        output.WriteLine($"{swept} faulted chains over {events} events (stride {stride}).");
         Assert.Equal(warm, KeptChain(tiny));
         Assert.True(events > 100, $"the sweep saw only {events} events.");
-        // The video VAE decoder's own intermediates are not exception-safe at this pin (its tile, chunk and block steps leak
-        // the tensor in hand when the next allocation faults). That is the decoder's to fix, outside the chain lifecycle, so
-        // those leaks are reported here by site and not counted; every other tensor must be released.
-        List<string> decoder = [.. failures.Where(IsKnownDecoderLeak)];
-        List<string> counted = [.. failures.Where(failure => !IsKnownDecoderLeak(failure))];
-        output.WriteLine($"{decoder.Count} known video VAE decoder leaks over {events} events, by site:{Environment.NewLine}"
-            + string.Join(Environment.NewLine, decoder.Select(Site).GroupBy(site => site).Select(group => $"  {group.Count()} x {group.Key}")));
-        Assert.True(counted.Count == 0, $"{counted.Count} problems over {events} events:{Environment.NewLine}"
-            + string.Join(Environment.NewLine, counted.Take(40)));
+        Assert.True(failures.Count == 0, $"{failures.Count} problems over {events} events:{Environment.NewLine}"
+            + string.Join(Environment.NewLine, failures.Take(40)));
     }
 
-    private static string Site(string failure) =>
-        failure.IndexOf("created at ", StringComparison.Ordinal) is int at and >= 0 ? failure[(at + 11)..] : failure;
+    [Fact]
+    public void AnOutOfMemoryDecodeBesideAKeptDitReleasesItRetriesAndFinishesTheChain()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend);
+        List<byte[]> today = tiny.Chain(3, residency: null);
+        TensorShape latent = tiny.DecoderLatentShape;
 
-    private static bool IsKnownDecoderLeak(string failure) =>
-        Site(failure).StartsWith("MiniMaxH3VideoVaeDecoder.", StringComparison.Ordinal)
-        || Site(failure).StartsWith("MiniMaxH3VideoVaeVitBlock.", StringComparison.Ordinal);
+        // Armed once segment 0's last step has reported: the next tensor of the decoder's latent shape is the decode's own
+        // input, and its allocation fails the way a device does.
+        bool armed = false;
+        bool fired = false;
+        using TensorFaultProbe probe = new()
+        {
+            FailWhen = (creation, tensor) =>
+            {
+                if (!armed || fired || !creation || !tensor.Shape.Equals(latent))
+                {
+                    return false;
+                }
+                fired = true;
+                return true;
+            },
+            MakeFault = message => new OutOfVramException(message),
+        };
+        List<byte[]> chain = [];
+        MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+        using (residency)
+        {
+            chain.Add(tiny.Segment(0, residency, keepAfter: true,
+                onProgress: progress => armed |= progress.Step == progress.TotalSteps));
+            chain.Add(tiny.Segment(1, residency, keepAfter: true));
+            chain.Add(tiny.Segment(2, residency, keepAfter: false));
+        }
 
+        Assert.True(fired);
+        Assert.True(residency.FellBack);
+        Assert.Equal(today, chain);
+        // Kept once, released by the fallback; the later segments preload again and free as a single generation does.
+        Assert.Equal(1, residency.Keeps);
+        Assert.Equal(3, residency.TransformerUploads);
+        Assert.False(residency.Kept);
+        List<string> leaks = probe.Leaks();
+        Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
+    }
+
+    [Fact]
+    public void AnOutOfMemoryNextEncodeBesideAKeptDitReleasesItRetriesAndFinishesTheChain()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend);
+        List<byte[]> today = tiny.Chain(2, residency: null);
+
+        List<byte[]> chain = [];
+        MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+        int resets = 0;
+        using (residency)
+        {
+            chain.Add(tiny.Segment(0, residency, keepAfter: true));
+            Assert.True(residency.KeptResident);
+
+            // The next segment's conditioning, as the recipe runs it: two encodes into a list the reset clears, the second
+            // of which runs out of memory beside the kept DiT on the first attempt.
+            List<Tensor> encoded = [];
+            using (TensorFaultProbe probe = new()
+            {
+                FailWhen = (creation, _) => creation && residency.Kept && encoded.Count == 1,
+                MakeFault = message => new OutOfVramException(message),
+            })
+            {
+                int count = MiniMaxH3RecipePipeline.ConditionBeside(residency, reserve: 1L << 20,
+                    () =>
+                    {
+                        encoded.Add(tiny.EncodeLike(1));
+                        encoded.Add(tiny.EncodeLike(2));
+                        return encoded.Count;
+                    },
+                    () =>
+                    {
+                        resets++;
+                        encoded.ForEach(static tensor => tensor.Dispose());
+                        encoded.Clear();
+                    });
+                Assert.Equal(2, count);
+                encoded.ForEach(static tensor => tensor.Dispose());
+                List<string> leaks = probe.Leaks();
+                Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
+            }
+            Assert.Equal(1, resets);
+            Assert.True(residency.FellBack);
+            Assert.False(residency.Kept);
+
+            chain.Add(tiny.Segment(1, residency, keepAfter: false));
+        }
+
+        Assert.Equal(today, chain);
+        Assert.Equal(2, residency.TransformerUploads);
+    }
+
+    [Theory]
+    [InlineData(107, false, false, new[] { true, false })]
+    [InlineData(124, false, false, new[] { true, true, false })]
+    [InlineData(124, true, false, new[] { false, false, false })]
+    [InlineData(124, false, true, new[] { false, false, false })]
+    public void TheRecipeKeepsTheDitOnlyBeforeALaterSegmentOfACarryOnlyChain(int total, bool referenced,
+        bool phaseUnload, bool[] expectedKeepAfter)
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend);
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan = MiniMaxH3ChainPlanner.Plan(total, 39, 73);
+        Assert.Equal(expectedKeepAfter.Length, plan.Count);
+        VideoRequest request = new()
+        {
+            Prompt = "x",
+            ReferenceImages = referenced ? [new ImageData { Rgb = [1, 2, 3], Width = 1, Height = 1 }] : null,
+        };
+        MiniMaxH3ChainResidency? opened = null;
+        List<bool> keepAfter = [];
+        List<int> releasedBefore = [];
+        MiniMaxH3RecipePipeline.RunChainWithResidency(request, plan, 5, 0,
+            () => opened = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue), phaseUnload,
+            (segmentRequest, segment, residency, keep) =>
+            {
+                Assert.Same(opened, residency);
+                keepAfter.Add(keep);
+                return FakeSegment(segment);
+            },
+            residency =>
+            {
+                Assert.Same(opened, residency);
+                releasedBefore.Add(keepAfter.Count);
+            },
+            CancellationToken.None);
+
+        Assert.Equal(expectedKeepAfter, keepAfter);
+        Assert.Equal(phaseUnload ? Enumerable.Range(1, plan.Count - 1) : [], releasedBefore);
+    }
+
+    [Fact]
+    public void AFaultInALaterSegmentDisposesTheRecipesResidency()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend);
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan = MiniMaxH3ChainPlanner.Plan(124, 39, 73);
+        MiniMaxH3ChainResidency? opened = null;
+        Assert.Throws<InvalidOperationException>(() => MiniMaxH3RecipePipeline.RunChainWithResidency(
+            new VideoRequest { Prompt = "x" }, plan, 5, 0,
+            () => opened = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue), phaseUnload: false,
+            (segmentRequest, segment, residency, keep) =>
+            {
+                if (segment.Index == 1)
+                {
+                    Assert.True(residency.Kept);
+                    throw new InvalidOperationException("segment 1 failed");
+                }
+                residency.Needs = new MiniMaxH3SegmentNeeds(1, 1, long.MaxValue, keep);
+                Assert.True(residency.DecideAfterDenoise(preloaded: true));
+                return FakeSegment(segment);
+            },
+            _ => { },
+            CancellationToken.None));
+
+        Assert.NotNull(opened);
+        Assert.False(opened!.Kept);
+        Assert.Equal(1, opened.Releases);
+    }
+
+    private static VideoGenerationResult FakeSegment(MiniMaxH3ChainPlanner.Segment segment) => new()
+    {
+        Frames = [.. Enumerable.Range(0, segment.FrameCount)
+            .Select(i => new VideoFrame { Rgb = [(byte)segment.Index, (byte)i, 0], Width = 1, Height = 1, Index = i })],
+    };
     private static List<byte[]> KeptChain(MiniMaxH3TinyPipeline tiny)
     {
         using MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
@@ -319,6 +493,15 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
     private static int AudioRows => MiniMaxH3Geometry.AudioLatentFrames(Frames) * 2;
 
     public MiniMaxH3Transformer Transformer { get; }
+
+    /// <summary>The <c>[1, 24, T, H/16, W/16]</c> latent the video decode unpacks as its first tensor.</summary>
+    public TensorShape DecoderLatentShape =>
+        new([1L, Transformer.Config.LatentsDim, MiniMaxH3Geometry.VideoLatentFrames(Frames) * Transformer.Config.PatchT,
+            Size / 16, Size / 16]);
+
+    /// <summary>A stand-in for one conditioning encode's output: a new host tensor the caller owns.</summary>
+    public Tensor EncodeLike(int seed) =>
+        HartsyInference.Diffusion.Utilities.SeedGenerator.CreateNoise(new TensorShape(VideoRows, Transformer.Config.VideoPatchDim), seed);
 
     public MiniMaxH3Pipeline Pipeline { get; }
 

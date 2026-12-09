@@ -190,7 +190,15 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         backend.Transpose2D(rows, latent, c, n);
         backend.AffineBroadcastLastDim(rows, rows, _latentsStd!, _latentsMean);
         Tensor outT = new Tensor(new TensorShape([1L, c, zt, zh, zw]), DType.F32);
-        backend.Transpose2D(outT, rows, n, c);
+        try
+        {
+            backend.Transpose2D(outT, rows, n, c);
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
         return outT;
     }
 
@@ -236,14 +244,21 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
                     Tensor part = SliceFrames(clipDec, clipFrames, height, width, from, to - from, asRank5: false);
                     if (j == 0)
                     {
-                        if (overlap is not null)
+                        try
                         {
-                            BlendFrames(overlap, part, to - from, height * width);
-                            overlap.Dispose();
-                            overlap = null;
+                            if (overlap is not null)
+                            {
+                                BlendFrames(overlap, part, to - from, height * width);
+                                overlap.Dispose();
+                                overlap = null;
+                            }
+                            WritePart(ref dec, part, to - from, height, width, outputFrames, ref writePos);
                         }
-                        WritePart(ref dec, part, to - from, height, width, outputFrames, ref writePos);
-                        part.Dispose();
+                        finally
+                        {
+                            // Disposed when the blend or the write fails too: only the overlap is carried on.
+                            part.Dispose();
+                        }
                     }
                     else
                     {
@@ -627,7 +642,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int frames = zt * pt, height = zh * p, width = zw * p;
         Tensor outT = new Tensor(new TensorShape(1, (long)c * frames, height, width), DType.F32);
         float* src = (float*)patches.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        float* dst = HostPointerOrDispose(outT);
         long plane = (long)height * width;
         long rowBytes = (long)p * sizeof(float);
         for (int t = 0; t < zt; t++)
@@ -665,7 +680,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int total = (int)(z.ElementCount / (c * cell));
         Tensor outT = new Tensor(new TensorShape([1L, c, count, zh, zw]), DType.F32);
         float* src = (float*)z.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        float* dst = HostPointerOrDispose(outT);
         long bytes = count * cell * sizeof(float);
         for (int ci = 0; ci < c; ci++)
         {
@@ -681,7 +696,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int total = zt + padTokens;
         Tensor outT = new Tensor(new TensorShape([1L, c, total, zh, zw]), DType.F32);
         float* src = (float*)z.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        float* dst = HostPointerOrDispose(outT);
         for (int ci = 0; ci < c; ci++)
         {
             long head = (long)zt * cell * sizeof(float);
@@ -695,6 +710,22 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         return outT;
     }
 
+    /// <summary>A new output's host buffer. The tensor is disposed when the buffer cannot be had, so a failed slice or
+    /// scatter never hands its caller a tensor it does not know it owns. The source is read first, as before: its own
+    /// failure leaves nothing to release.</summary>
+    private static float* HostPointerOrDispose(Tensor tensor)
+    {
+        try
+        {
+            return (float*)tensor.DataPointer;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Frame sub-range of a folded plane stack; <paramref name="asRank5"/> emits the public
     /// <c>[1, C, F, H, W]</c> shape instead of the internal <c>[1, C·F, H, W]</c>.</summary>
     private Tensor SliceFrames(Tensor tile, int frames, int height, int width, int start, int count, bool asRank5)
@@ -705,7 +736,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
             : new TensorShape(1, (long)c * count, height, width);
         Tensor outT = new Tensor(shape, DType.F32);
         float* src = (float*)tile.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        float* dst = HostPointerOrDispose(outT);
         long bytes = count * plane * sizeof(float);
         for (int ci = 0; ci < c; ci++)
         {

@@ -368,11 +368,17 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         List<MiniMaxH3FunControlCondition> controls = [];
         try
         {
-            // A DiT the previous segment kept must leave this segment's encodes the room they had before it was kept.
-            residency?.EnsureRoom(EstimateConditioningReserveBytes(width, height));
-            bool legacyRefuses = CheckEarlyVramFeasibility(request, settings, width, height, frames, residency);
-            using PreparedDenoiseMasks denoiseMasks = PrepareConditioning(
-                request, width, height, frames, cancel, controls, keyframes, references);
+            // A DiT the previous segment kept must leave this segment's encodes the room they had before it was kept;
+            // when the estimate is wrong anyway, the encode releases it and runs once more.
+            bool legacyRefuses = false;
+            using PreparedDenoiseMasks denoiseMasks = ConditionBeside(residency,
+                EstimateConditioningReserveBytes(width, height),
+                () =>
+                {
+                    legacyRefuses = CheckEarlyVramFeasibility(request, settings, width, height, frames, residency);
+                    return PrepareConditioning(request, width, height, frames, cancel, controls, keyframes, references);
+                },
+                () => DisposeConditioning(keyframes, references, controls));
             if (keyframes.Count > 0 && references.Count > 0 && !_supportsHybridConditioning)
             {
                 throw new ArgumentException(
@@ -452,7 +458,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                         residency);
                     if (residency is not null)
                     {
-                        residency.Needs = SegmentNeeds(inner, textLength, negativeTextLength, keepAfter);
+                        residency.Needs = SegmentNeeds(inner, textLength, negativeTextLength, keepAfter, residency);
                     }
                     result = _pipeline.Generate(encoded.HiddenStates, inner, encoded.TagRuns, bridge,
                         negative?.HiddenStates, negative?.TagRuns, residency);
@@ -477,21 +483,43 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         }
         finally
         {
-            foreach (Keyframe k in keyframes)
-            {
-                k.VideoRows?.Dispose();
-                k.AudioRows?.Dispose();
-                k.VisionRgb?.Dispose();
-            }
-            foreach (Reference r in references)
-            {
-                DisposeReference(r);
-            }
-            foreach (MiniMaxH3FunControlCondition control in controls)
-            {
-                control.ControlRows.Dispose();
-            }
+            DisposeConditioning(keyframes, references, controls);
         }
+    }
+
+    /// <summary>Runs a segment's conditioning, which may run beside a DiT the chain kept: first releases the DiT when
+    /// <paramref name="reserve"/> does not fit beside it, then runs <paramref name="condition"/> through
+    /// <see cref="MiniMaxH3ChainResidency.RunBeside{T}"/>, so an out-of-memory encode releases the DiT,
+    /// <paramref name="reset"/> drops the failed attempt's partial results, and the encode runs once more. With no
+    /// residency it is just <paramref name="condition"/>.</summary>
+    internal static T ConditionBeside<T>(MiniMaxH3ChainResidency? residency, long reserve, Func<T> condition,
+        Action reset)
+    {
+        residency?.EnsureRoom(reserve);
+        return MiniMaxH3ChainResidency.RunBeside(residency, "conditioning encode", condition, reset);
+    }
+
+    /// <summary>Disposes and clears every encoded guide, reference and control, so a retried conditioning starts empty.</summary>
+    private static void DisposeConditioning(List<Keyframe> keyframes, List<Reference> references,
+        List<MiniMaxH3FunControlCondition> controls)
+    {
+        foreach (Keyframe k in keyframes)
+        {
+            k.VideoRows?.Dispose();
+            k.AudioRows?.Dispose();
+            k.VisionRgb?.Dispose();
+        }
+        foreach (Reference r in references)
+        {
+            DisposeReference(r);
+        }
+        foreach (MiniMaxH3FunControlCondition control in controls)
+        {
+            control.ControlRows.Dispose();
+        }
+        keyframes.Clear();
+        references.Clear();
+        controls.Clear();
     }
 
     private static bool IsCanonicalSamplingSelection(string? selection, string canonical)
@@ -599,9 +627,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         throw new OutOfVramException(worst.Failure.Message + advice);
     }
 
-    /// <param name="kept">The DiT is already resident (a chain kept it), so free VRAM already excludes its weights: they are added
-    /// back before the same subtraction, which charges them once and reads the free count the forward's chunk policy saw
-    /// before a preload.</param>
+    /// <param name="kept">A chain kept the preloaded DiT, so free VRAM already excludes the weights that are on the device:
+    /// exactly those are added back before the same subtraction, which charges them once and reads the free count the
+    /// forward's chunk policy saw before a preload. Weights a preload left on the host are not credited.</param>
     private Shortfall? WorstShortfall(int width, int height, int frames, int seq, bool kept)
     {
         // Every backend running block ranges needs the same per-block floor, so when sharding is on, BOTH have to
@@ -618,7 +646,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         foreach ((IBackend backend, string label, long weights) in stages)
         {
             if (CheckOneBackend(backend, label, _config, _pipeline.UsesSparseAttention, weights,
-                    kept ? weights : 0, frames, width, height, seq,
+                    kept ? Math.Min(weights, _pipeline.ResidentTransformerBytes(shard: label == "shard")) : 0,
+                    frames, width, height, seq,
                     out long deficit, out long budget, out long free) is OutOfVramException failure
                 && deficit > worstDeficit)
             {
@@ -1113,19 +1142,40 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         int drivingSampleRate = request.VideoAudioReference is null ? 0
             : _audioVaeEncoder?.Config.SampleRate ?? throw new InvalidOperationException(
                 "MiniMax-H3 driving audio requires an audio VAE that carries its encoder half.");
-        // Disposed on every exit: a fault, a cancellation or a refusal in any segment releases what the chain kept.
-        using MiniMaxH3ChainResidency residency = _pipeline.BeginChainResidency();
-        bool reuse = ChainKeepsDit(request);
+        bool phaseUnload = VramPolicyRegistry.Resolve(_backend).PhaseUnload == LeverState.On;
+        return RunChainWithResidency(request, plan, baseSeed, drivingSampleRate, _pipeline.BeginChainResidency,
+            phaseUnload,
+            (segmentRequest, segment, residency, keepAfter) => GenerateOnce(segmentRequest,
+                settings with { Frames = segment.FrameCount }, progress, cancel,
+                stepOffset: segment.Index * steps, totalSteps: plan.Count * steps,
+                residency: residency, keepAfter: keepAfter),
+            residency => ReleaseBetweenSegments(residency),
+            cancel);
+    }
+
+    /// <summary>The chain's residency wiring around <see cref="RunChain"/>: opens one residency and disposes it on every
+    /// exit (a fault, a cancellation or a refusal in any segment releases what the chain held), lets a segment keep the
+    /// DiT only when a later segment follows, the request encodes nothing but the carry between segments
+    /// (<see cref="ChainKeepsDit"/>) and the tier does not unload between phases, and runs the tier's release between
+    /// segments.</summary>
+    internal static VideoGenerationResult RunChainWithResidency(VideoRequest request,
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed, int drivingSampleRate,
+        Func<MiniMaxH3ChainResidency> openResidency, bool phaseUnload,
+        Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, MiniMaxH3ChainResidency, bool, VideoGenerationResult> generateSegment,
+        Action<MiniMaxH3ChainResidency> releaseBetweenSegments, CancellationToken cancel)
+    {
+        using MiniMaxH3ChainResidency residency = openResidency();
+        // Under a phase-unloading tier the DiT is released before the next conditioning anyway; holding it through the
+        // decode first would only put the decode beside it, which main never did.
+        bool reuse = ChainKeepsDit(request) && !phaseUnload;
         return RunChain(request, plan, baseSeed, drivingSampleRate,
             (segmentRequest, segment) =>
             {
-                if (segment.Index > 0)
+                if (segment.Index > 0 && phaseUnload)
                 {
-                    ReleaseBetweenSegments(residency);
+                    releaseBetweenSegments(residency);
                 }
-                return GenerateOnce(segmentRequest, settings with { Frames = segment.FrameCount }, progress, cancel,
-                    stepOffset: segment.Index * steps, totalSteps: plan.Count * steps,
-                    residency: residency, keepAfter: reuse && segment.Index < plan.Count - 1);
+                return generateSegment(segmentRequest, segment, residency, reuse && segment.Index < plan.Count - 1);
             },
             cancel);
     }
@@ -1140,10 +1190,16 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <summary>What a segment's DiT residency is counted against: its decodes, the next segment's conditioning when
     /// one follows, and its own denoise floor (the bound that keeps the chain's peak where it was).</summary>
     private MiniMaxH3SegmentNeeds SegmentNeeds(MiniMaxH3GenerationRequest inner, int textLength, int? negativeTextLength,
-        bool keepAfter)
+        bool keepAfter, MiniMaxH3ChainResidency residency)
     {
         int seq = MiniMaxH3SequenceBound.Exact(inner, textLength, negativeTextLength);
+        // The same free count the pre-flight reads: after a pool trim, with a kept DiT's resident bytes added back.
+        _backend.TrimMemoryPool();
         (long free, _) = _backend.GetVramInfo();
+        if (free > 0 && residency.KeptResident)
+        {
+            free += Math.Min(_pipeline.EstimateResidentWeightBytes(), _pipeline.ResidentTransformerBytes(shard: false));
+        }
         long floor = MiniMaxH3ActivationEstimate.EstimateFloorBytes(seq, _config, DType.F32,
             MiniMaxH3ChunkPolicy.ScratchRows(seq, _config, DType.F32, free, _backend), _pipeline.UsesSparseAttention);
         long decode = _pipeline.EstimateDecodeReserveBytes(inner.LatentFrames, inner.Height / VaeSpatialRatio,

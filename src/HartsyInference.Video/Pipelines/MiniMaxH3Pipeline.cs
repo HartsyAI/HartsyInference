@@ -116,6 +116,22 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// <summary>The backend the DiT's shared weights and first block range run on.</summary>
     internal IBackend PrimaryBackend => Backend;
 
+    /// <summary>Bytes of this backend's share of the DiT (<see cref="EstimateResidentWeightBytes"/> on the primary,
+    /// <see cref="EstimateShardResidentWeightBytes"/> on the shard) that are on the device now. A preload can leave
+    /// weights on the host without failing, so a kept DiT is credited with what it actually holds.</summary>
+    public long ResidentTransformerBytes(bool shard)
+    {
+        IBackend? backend = shard ? DitShardBackend : Backend;
+        if (backend is null)
+        {
+            return 0;
+        }
+        IEnumerable<Tensor> share = DitShardBackend is null ? _transformer.EnumerateWeights()
+            : shard ? _transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers)
+            : _transformer.EnumerateSharedWeights().Concat(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
+        return SumBytes(share.Where(backend.IsWeightResident));
+    }
+
     /// <summary>Opens the DiT residency for one chain; pass it to every segment's <see cref="Generate"/> and dispose it when
     /// the chain ends, however it ends.</summary>
     public MiniMaxH3ChainResidency BeginChainResidency() => new(this, null);
@@ -482,6 +498,10 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 // returns the second card's share pre-decode. A chain may keep it instead, counted against the decode and
                 // the next segment's encodes (MiniMaxH3ChainResidency); a failed denoise always takes the free.
                 bool kept = denoised && chainResidency is not null && chainResidency.DecideAfterDenoise(preloaded);
+                if (!denoised)
+                {
+                    chainResidency?.NoteFreed();
+                }
                 if (preloaded && !kept)
                 {
                     if (DitShardBackend is not null)
@@ -498,20 +518,24 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             }
 
             IBackend vaeBackend = VaeBackend;
-            Tensor videoLatent = MiniMaxH3Latents.UnpackVideo(videoLat, latentT, latentH, latentW, _config);
-            Tensor rgb;
-            bool videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
-            try
+            // Beside a DiT a chain kept, an out-of-memory decode releases the DiT and runs once more.
+            Tensor rgb = MiniMaxH3ChainResidency.RunBeside(chainResidency, "video VAE decode", () =>
             {
-                rgb = _videoVae.Decode(vaeBackend, videoLatent);
-            }
-            finally
-            {
-                videoLatent.Dispose();
-                // The preload flag still gates the free — it is false when PreloadWeights rolled back on OOM and the
-                // lazy per-op path ran instead, where there is nothing resident to free.
-                if (videoVaePreloaded && !VaeIsWarmPlaced) vaeBackend.FreeWeights(_videoVae.EnumerateWeights());
-            }
+                Tensor videoLatent = MiniMaxH3Latents.UnpackVideo(videoLat, latentT, latentH, latentW, _config);
+                bool videoVaePreloaded = false;
+                try
+                {
+                    videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
+                    return _videoVae.Decode(vaeBackend, videoLatent);
+                }
+                finally
+                {
+                    videoLatent.Dispose();
+                    // The preload flag still gates the free — it is false when PreloadWeights rolled back on OOM and the
+                    // lazy per-op path ran instead, where there is nothing resident to free.
+                    if (videoVaePreloaded && !VaeIsWarmPlaced) vaeBackend.FreeWeights(_videoVae.EnumerateWeights());
+                }
+            });
 
             byte[][] frames;
             int outW, outH;
@@ -535,22 +559,25 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             int sampleRate = 0;
             if (_audioVae is not null)
             {
-                Tensor audioLatent = MiniMaxH3Latents.UnpackAudio(audioLat, audioT, _config);
-                bool audioVaePreloaded = false;
-                Tensor wave = DecodeAudioWithCleanup(audioLatent,
-                    () =>
-                    {
-                        audioVaePreloaded = TryPreloadWeights(
-                            vaeBackend, "audio VAE decoder", _audioVae.EnumerateWeights());
-                        return _audioVae.Decode(vaeBackend, audioLatent);
-                    },
-                    () =>
-                    {
-                        if (audioVaePreloaded && !VaeIsWarmPlaced)
+                Tensor wave = MiniMaxH3ChainResidency.RunBeside(chainResidency, "audio VAE decode", () =>
+                {
+                    Tensor audioLatent = MiniMaxH3Latents.UnpackAudio(audioLat, audioT, _config);
+                    bool audioVaePreloaded = false;
+                    return DecodeAudioWithCleanup(audioLatent,
+                        () =>
                         {
-                            vaeBackend.FreeWeights(_audioVae.EnumerateWeights());
-                        }
-                    });
+                            audioVaePreloaded = TryPreloadWeights(
+                                vaeBackend, "audio VAE decoder", _audioVae.EnumerateWeights());
+                            return _audioVae.Decode(vaeBackend, audioLatent);
+                        },
+                        () =>
+                        {
+                            if (audioVaePreloaded && !VaeIsWarmPlaced)
+                            {
+                                vaeBackend.FreeWeights(_audioVae.EnumerateWeights());
+                            }
+                        });
+                });
                 try
                 {
                     sampleRate = _audioVae.SampleRate;
