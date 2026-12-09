@@ -329,6 +329,11 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [Description("Qwen-Image-Layered: number of RGBA layers to decompose --init-image into (default 4). Layers are written as layer-00.png (bottom) onward beside the composite.")]
         public int? Layers { get; init; }
 
+        /// <summary>Qwen-Image-Layered: turn off the guided-prediction normalization.</summary>
+        [CommandOption("--no-layer-cfg-normalize")]
+        [Description("Qwen-Image-Layered: turn off cfg_normalize (on by default, as in the model card's example; it rescales the guided prediction to the conditional's per-token norm).")]
+        public bool NoLayerCfgNormalize { get; init; }
+
         /// <summary>Qwen-Image-Layered: resolution bucket.</summary>
         [CommandOption("--layer-resolution")]
         [Description("Qwen-Image-Layered: working resolution bucket, 640 (default, recommended) or 1024; the size follows the input image's aspect ratio.")]
@@ -443,6 +448,10 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         parameters.PutIfSet("slg-stop", settings.SlgStop);
         parameters.PutIfSet("layers", settings.Layers);
         parameters.PutIfSet("layer-resolution", settings.LayerResolution);
+        if (settings.NoLayerCfgNormalize)
+        {
+            parameters.Put("no-layer-cfg-normalize", "true");
+        }
         parameters.PutIfSet("preview-output", settings.PreviewOutput);
         if (settings.RemoveBackground || !string.IsNullOrWhiteSpace(settings.RemoveBackgroundModel))
         {

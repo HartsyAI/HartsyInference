@@ -1487,6 +1487,10 @@ public static class GenerationDispatch
                 extra[key] = value;
             }
         }
+        if (parameters.GetBool("no-layer-cfg-normalize", false))
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.LayeredCfgNormalize] = false;
+        }
         (string Flag, string Key)[] slgLists =
         [
             ("slg-uncond-layers", HartsyInference.Engine.Features.RequestExtras.SlgUncondSkipLayers),
