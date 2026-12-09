@@ -85,12 +85,12 @@ internal sealed class Qwen4AttentionCache : IDisposable
         _indexerLive = true;
         if (Count == 0) return;
         ReadOnlySpan<float> rows = _pendingHidden!.AsReadOnlySpan<float>();
-        bool[] visible = new bool[Count];
         bool withPositions = _pendingPositions.Count > 0;
+        // Only the keys: the selections of these rows were the causal ones and are not needed again.
         for (int t = 0; t < Count; t++)
         {
             ReadOnlySpan<int> pos = withPositions ? CollectionsMarshal.AsSpan(_pendingPositions).Slice(3 * t, 3) : default;
-            Indexer.Append(rows.Slice(t * _hidden, _hidden), visible.AsSpan(0, t + 1), pos);
+            Indexer.AppendKeyOnly(rows.Slice(t * _hidden, _hidden), pos);
         }
         _pendingHidden.Dispose();
         _pendingHidden = null;

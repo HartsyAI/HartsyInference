@@ -10,12 +10,13 @@ using Xunit.Abstractions;
 namespace HartsyInference.LLM.Tests.Qwen4;
 
 /// <summary>Cached decode (one token per step) of a real-shape Qwen4 trunk on CUDA (<see cref="Qwen4RealShapeModel"/>: one Gated DeltaNet and one
-/// sparse-attention layer) after a prefill of 200 and of 2,000 tokens: the per-call time of <c>qwen4.attention</c> and <c>qwen4.delta_net</c> from
+/// sparse-attention layer) after a prefill of 200, 2,000 and 2,100 tokens (the last past the selection budget): the per-call time of <c>qwen4.attention</c> and <c>qwen4.delta_net</c> from
 /// the stage profiler (synced around each stage), and the unprofiled step time. Opt-in (<c>HARTSY_QWEN4_LAYER_BENCH=1</c>); prints only.</summary>
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4LayerCudaBenchmark(ITestOutputHelper output)
 {
-    private const int Warmup = 5, Steps = 50;
+    // 2,000 + 45 rows stays below the selection budget (2,048 tokens); 2,100 is past it, where the host indexer selects.
+    private const int Warmup = 5, Steps = 40;
 
     [Fact]
     public void CachedDecode_PerLayerTime()
@@ -26,7 +27,7 @@ public sealed class Qwen4LayerCudaBenchmark(ITestOutputHelper output)
         Qwen4Config cfg = Qwen4RealShapeModel.Config(layers);
         using Qwen4Model model = Qwen4RealShapeModel.Build(backend, layers);
         Random rng = new(3);
-        foreach (int context in (int[])[200, 2000])
+        foreach (int context in (int[])[200, 2000, 2100])
         {
             using Qwen4DecodeState st = model.NewState();
             int[] prompt = new int[context];
