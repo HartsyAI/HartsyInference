@@ -79,6 +79,10 @@ public sealed class QwenImageVaeEncoder : IDisposable
 
     public VaeConfig Config => _config;
 
+    /// <summary>Input image channels, read from the conv_in weight: 3 for Qwen-Image's RGB encoder, 4 for Qwen-Image-Layered's
+    /// RGBA encoder (<c>input_channels: 4</c>). Returns 3 before weights are loaded.</summary>
+    public int InChannels => _convInWeight is null ? 3 : (int)_convInWeight.Shape[1];
+
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
         Tensor cinW = weights["encoder.conv1.weight"];
@@ -127,12 +131,12 @@ public sealed class QwenImageVaeEncoder : IDisposable
         if (_quantConvBias is not null) yield return _quantConvBias;
     }
 
-    /// <summary>Encodes an RGB image <c>[B, 3, H, W]</c> (values in <c>[-1, 1]</c>) to a scaled latent
+    /// <summary>Encodes an image <c>[B, <see cref="InChannels"/>, H, W]</c> (RGB, or RGBA for the layered VAE; values in <c>[-1, 1]</c>) to a scaled latent
     /// <c>[B, 16, H/8, W/8]</c> — the posterior mean, scaled into the denoise-loop space.</summary>
     public unsafe Tensor Encode(IBackend backend, Tensor image)
     {
-        if (image.Shape.Rank != 4 || (int)image.Shape[1] != 3)
-            throw new ArgumentException($"Image must be [B, 3, H, W], got {image.Shape}.", nameof(image));
+        if (image.Shape.Rank != 4 || (int)image.Shape[1] != InChannels)
+            throw new ArgumentException($"Image must be [B, {InChannels}, H, W], got {image.Shape}.", nameof(image));
         int batch = (int)image.Shape[0];
         int h = (int)image.Shape[2];
         int w = (int)image.Shape[3];
