@@ -3,6 +3,22 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.469
+
+- Duo v1 conversations now run end to end on the released weights on a 24 GB + 12 GB pair of cards, not in real time (about 267 s per 0.708 s chunk in the demo run); history eviction and video decode now match upstream, the video decoder stays resident when it fits (a 20-block clip in 13:47 instead of 24:16), and conversations that cannot fit are refused with the memory figures.
+
+## alpha.468
+
+- Depth Anything 3 (ByteDance-Seed, SMALL and BASE, Apache-2.0) through `hartsy vision -m da3-s` / `da3-b`: relative depth and a camera (intrinsics and pose) for one image or the views of one scene (a folder is one scene), matching the official model on CPU and, for SMALL, on CUDA
+
+## alpha.467
+
+- Qwen-Image-Layered (Qwen, Apache-2.0) splits an input image into RGBA layers through `hartsy image -m qwen-image --init-image` with `--layers` and `--layer-resolution`, writing each layer as a `layer-NN.png` next to the composite; it ran on a 12 GB RTX 3060 for one 4-step probe only (about 330 s per step), and an empty prompt is encoded as is because the engine cannot caption the image the way upstream does.
+
+## alpha.466
+
+- Ovis-Image (AIDC-AI, 7B, Apache-2.0) text-to-image through `hartsy image -m ovis-image`: the Flux transformer now takes gated MLPs, a text RMSNorm, no pooled vector and text position ids, with a Qwen3-1.7B text encoder and the Flux.1 VAE; one 512x512 4-step image on the RTX 3060 (block-streamed), full-size run and reference image comparison still open.
+
 ## alpha.465
 
 - SenseNova-Loop-9B (Q4_K_M) tokenizes like the Hugging Face reference, no longer makes a 4 GB F32 copy of its embedding table, runs its hyper-connections and graph decode on the device (about 18.5 to 24.4 tok/s on a 12 GB RTX 3060) and sizes its KV cache to the request; Qwen3.5-family GGUFs no longer fall to 1.3 tok/s when the embedding table is not resident (Qwen3.5-9B Q4_K_M: 47.2 tok/s).

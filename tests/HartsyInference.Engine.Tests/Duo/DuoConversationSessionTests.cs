@@ -287,6 +287,33 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.True(asr.Disposed);
     }
 
+    /// <summary>Before each Intent forward the session reads what the Realization's device has now. When something has taken the room the forward
+    /// needs (on the box, what the Realization left between its phases), the pull is refused with the figures and no Intent forward runs, instead
+    /// of the allocator failing inside it; the session is then faulted, so the same pull cannot go on to the forward.</summary>
+    [Fact]
+    public void BeforeAnIntentForward_ADeviceWithoutRoomRefusesThePullWithFigures()
+    {
+        DuoTrackingDevice device = new(_harness.Cpu);
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), device: device);
+        h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
+        Assert.NotNull(h.Session.Next());
+        int forwards = h.Forward.Chunks;
+        Assert.True(forwards > 0);
+
+        // The pool is trimmed as the check does it, and then only one byte less than a forward needs is left.
+        device.Backend.TrimMemoryPool();
+        device.Capacity = device.ResidentBytes + DuoConversationMemoryPlan.IntentForwardBytes - 1;
+        DuoMemoryPlanException error = Assert.Throws<DuoMemoryPlanException>(() => h.Session.Next());
+
+        output.WriteLine(error.Message);
+        Assert.Contains("The Duo Intent's next forward would not fit", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"{(DuoConversationMemoryPlan.IntentForwardBytes - 1) / 1e9:F2} GB is available now", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"the forward needs about {DuoConversationMemoryPlan.IntentForwardBytes / 1e9:F2} GB", error.Message, StringComparison.Ordinal);
+        Assert.Equal(forwards, h.Forward.Chunks);
+        Assert.Contains("failed", Assert.ThrowsAny<InvalidOperationException>(() => h.Session.Next()).Message, StringComparison.Ordinal);
+        Assert.Equal(forwards, h.Forward.Chunks);
+    }
+
     /// <summary>A block that fails on the device leaves no weight placed by the conversation (the books count placed weights; the history cache and
     /// the decoders' tensors are freed by their owners on dispose, not booked here), faults the session (the Intent and the history may disagree),
     /// and disposing leaves the device as it was. An Intent failure faults it the same way without touching the device.</summary>

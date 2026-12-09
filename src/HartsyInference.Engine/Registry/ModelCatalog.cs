@@ -1591,6 +1591,22 @@ public static class ModelCatalog
                 "f601c1e1161915fb3fea003da0c1782e374dd960fbb3978bc0e4e3fa1f2d8e6f"),
             MossImage("moss-image-sft-int8", "MOSS-Image SFT (int8 ConvRot)", "moss_image_sft_int8_convrot.safetensors",
                 "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"),
+            // Ovis-Image (AIDC-AI, 7B, Apache-2.0): Flux.1 blocks with gated MLPs over Qwen3-1.7B text rows (Ovis2.5 language tower).
+            // The ungated Comfy-Org repack of AIDC-AI/Ovis-Image-7B; hashes are its LFS object ids. ValidationPending until a
+            // real-weight image has been checked against the diffusers reference.
+            new CatalogEntry
+            {
+                Id = "ovis-image", Modality = img, DisplayName = "Ovis-Image (T2I)", Architecture = "Flux-layout DiT, gated MLPs (Qwen3-1.7B text)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Ovis-Image", RepoPath = "split_files/diffusion_models/ovis_image_bf16.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "eb3d9e1b201412b3b527472cf82a2c5add6b5a40a37e94d99f11c381f18a9e2b" },
+                    SideModels.OvisTextEncoder,
+                    SideModels.FluxAe,
+                },
+            },
             new CatalogEntry
             {
                 Id = "chroma", Modality = img, DisplayName = "Chroma", Architecture = "Flux-derivative DiT", Status = ok,
@@ -1684,6 +1700,22 @@ public static class ModelCatalog
                         Sha256 = "645473886d7dbb0103f84c563c798f7b0867293d919752d4d6be6a432b0bc988" },
                     SideModels.Qwen2_5_VL_7B,
                     SideModels.QwenImageVae,
+                },
+            },
+            new CatalogEntry
+            {
+                // Qwen-Image-Layered (Qwen, Apache-2.0 per the model card and the Comfy-Org repack's card): decomposes one image into RGBA
+                // layers. The Qwen-Image DiT with a layer-3D RoPE and an is_rgb timestep embedding, a four-channel VAE, and Qwen-Image's
+                // Qwen2.5-VL text encoder. The 20.5 GB fp8-mixed build is the default; the 40.9 GB bf16 build (sha256
+                // 736a424a7abe52613b1fb4445cad3cd4603dc00055ad5ec790e3b8b1550290fd) is the same checkpoint unquantized.
+                Id = "qwen-image-layered", Modality = img, DisplayName = "Qwen-Image-Layered", Architecture = "MMDiT (Qwen2.5-VL), RGBA layer decomposition", Status = vp,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Qwen-Image-Layered", RepoPath = "split_files/diffusion_models/qwen_image_layered_fp8mixed.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "e68c406b1bc08c97382a46dce6ed46699bc18a0f50422d97952ee4e8b63ad50a" },
+                    SideModels.Qwen2_5_VL_7B,
+                    SideModels.QwenImageLayeredVae,
                 },
             },
             new CatalogEntry
@@ -2811,6 +2843,9 @@ public static class ModelCatalog
             DepthPro2Catalog.Base(),
             DepthPro2Catalog.Large(),
             DepthPro2Catalog.HugePlus(),
+            // Depth Anything 3 any-view depth and camera pose: Apache-2.0 SMALL and BASE only (licences in Da3Catalog).
+            Da3Catalog.Small(),
+            Da3Catalog.Base(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,

@@ -12,6 +12,8 @@
     <InternalsVisibleTo Include="HartsyInference.ModelAssets" />
     <InternalsVisibleTo Include="HartsyInference.Engine" />
     <InternalsVisibleTo Include="HartsyInference.Core.Tests" />
+    <!-- For TensorLifetimeProbe, the test seam the DiT exception-safety sweeps install. -->
+    <InternalsVisibleTo Include="HartsyInference.Diffusion.Tests" />
   </ItemGroup>
 
   <ItemGroup>
