@@ -12,8 +12,9 @@ public sealed partial class Qwen4Model
     /// <summary>Dense causal attention with the query gate and partial rotary, where the sparse indexer's selection is an additive mask of
     /// <c>-∞</c> on every key a query does not see (docs/ATTENTION_CONTRACT.md §4). The <paramref name="T"/> rows are the new positions;
     /// the keys and values of the earlier positions come from the layer's cache, and the new ones are appended to it.
-    /// <paramref name="positions"/> is the new rows' axis-major M-RoPE positions (<c>[3 · T]</c>), or null for text positions.</summary>
-    private float[] AttentionLayer(float[] h, int T, int layer, Qwen4DecodeState st, int[]? positions = null)
+    /// <paramref name="positions"/> is the new rows' axis-major M-RoPE positions (<c>[3 · T]</c>), or null for text positions. Takes ownership of
+    /// <paramref name="h"/> (<c>[T, d]</c>) and returns the output <c>[T, d]</c>; <paramref name="h"/> is read on the host once, for the indexer.</summary>
+    private Tensor AttentionLayer(Tensor h, int T, int layer, Qwen4DecodeState st, int[]? positions = null)
     {
         IBackend be = _layerBackends[layer];
         string sa = Prefix + $"layers.{layer}.self_attn.";
@@ -24,7 +25,7 @@ public sealed partial class Qwen4Model
         int P = keys.Count, total = P + T;
 
         // q, k and v stay on the backend through the norms and the rotation; only the new k and v rows are read, for the host caches.
-        using Tensor xT = HostMath.Tensor(h, T, d);
+        using Tensor xT = h;
         using Tensor qgRows = Project(be, xT, T, Hq * 2 * hd, sa + "q_proj.weight").IntoShape(new TensorShape(T * Hq, 2 * hd));   // per head: query, then gate
         using Tensor qRows = new(new TensorShape(T * Hq, hd), DType.F32);
         using Tensor gateRows = new(new TensorShape(T * Hq, hd), DType.F32);
@@ -59,13 +60,15 @@ public sealed partial class Qwen4Model
         keys.AddRows(kNorm.AsReadOnlySpan<float>());
         values.AddRows(vT.AsReadOnlySpan<float>());
 
+        // The last use of h: reading it gives up its device copy.
+        ReadOnlySpan<float> hHost = xT.AsReadOnlySpan<float>();
         // The additive mask: query t (absolute P + t) sees the keys the indexer selects among 0..P+t, and no later key.
         float[] bias = new float[T * total];
         bool[] visible = new bool[total];
         for (int t = 0; t < T; t++)
         {
             int[]? pos = positions is null ? null : [positions[t], positions[T + t], positions[2 * T + t]];
-            indexer.Append(h.AsSpan(t * d, d), visible.AsSpan(0, P + t + 1), pos);
+            indexer.Append(hHost.Slice(t * d, d), visible.AsSpan(0, P + t + 1), pos);
             for (int j = 0; j < total; j++) bias[t * total + j] = j <= P + t && visible[j] ? 0f : float.NegativeInfinity;
         }
 
@@ -88,14 +91,14 @@ public sealed partial class Qwen4Model
         be.Sigmoid(gateSig, gateFlat);
         using Tensor gated = new(new TensorShape(T, Hq * hd), DType.F32);
         be.Mul(gated, ctxTok, gateSig);
-        using Tensor yT = Project(be, gated, T, d, sa + "o_proj.weight");
-        return yT.AsReadOnlySpan<float>().ToArray();
+        return Project(be, gated, T, d, sa + "o_proj.weight");
     }
 
     /// <summary>Gated DeltaNet over the <paramref name="T"/> new rows: projections, the causal conv and SiLU and the L2 norms (backend conv op),
     /// the delta-rule scan with the sigmoid output gate (backend op), then the output projection. The conv history and the recurrent state
-    /// are the layer's carried tensors, advanced in place, so a call continues the sequence.</summary>
-    private float[] DeltaNetLayer(float[] h, int T, int layer, Qwen4DecodeState st)
+    /// are the layer's carried tensors, advanced in place, so a call continues the sequence. Takes ownership of <paramref name="h"/>
+    /// (<c>[T, d]</c>) and returns the output <c>[T, d]</c>; nothing is read on the host.</summary>
+    private Tensor DeltaNetLayer(Tensor h, int T, int layer, Qwen4DecodeState st)
     {
         IBackend be = _layerBackends[layer];
         string la = Prefix + $"layers.{layer}.linear_attn.";
@@ -103,8 +106,7 @@ public sealed partial class Qwen4Model
         int keyDim = Hk * dk, valueDim = Hv * dv, convDim = ConvDim(), K = _cfg.LinearConvKernel, d = _d;
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
-        // Every tensor stays on the backend from the input to the scan output; only the layer's result is read on the host.
-        using Tensor xT = HostMath.Tensor(h, T, d);
+        using Tensor xT = h;
         using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
         using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
         using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
@@ -130,8 +132,7 @@ public sealed partial class Qwen4Model
             be.SsmDeltaPrefillSigmoidGate(outT, state, qT, kT, vT, zT, alphaT, betaT, _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], Hv, dv, dk, Hv / Hk, _cfg.RmsNormEps);
         }
-        using Tensor yT = Project(be, outT, T, d, la + "out_proj.weight");
-        return yT.AsReadOnlySpan<float>().ToArray();
+        return Project(be, outT, T, d, la + "out_proj.weight");
     }
 
     /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="be"/> from a tensor to a new tensor <c>[rows, outDim]</c>; no host copy.</summary>
@@ -144,11 +145,11 @@ public sealed partial class Qwen4Model
 
     /// <summary>Sparse MoE through the layer's <see cref="MoeFeedForward"/>: softmax router with top-k and renormalized weights, gated
     /// SwiGLU experts, and the shared expert scaled by its sigmoid gate. When a <see cref="MoeExpertOffload"/> is attached to the layer
-    /// the routed experts it does not hold run on the host or stream to the device; otherwise they run resident.</summary>
-    private float[] MoeLayer(float[] h, int T, int layer)
+    /// the routed experts it does not hold run on the host or stream to the device; otherwise they run resident. Takes ownership of
+    /// <paramref name="h"/> (<c>[T, d]</c>) and returns the output <c>[T, d]</c>.</summary>
+    private Tensor MoeLayer(Tensor h, int T, int layer)
     {
-        using Tensor x = HostMath.Tensor(h, 1, T, _d);
-        using Tensor y = _moe[layer]!.Forward(_layerBackends[layer], x, T);
-        return y.AsReadOnlySpan<float>().ToArray();
+        using Tensor x = h.IntoShape(new TensorShape(1, T, _d));
+        return _moe[layer]!.Forward(_layerBackends[layer], x, T).IntoShape(new TensorShape(T, _d));
     }
 }

@@ -1,64 +1,59 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
-using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.LLM.Qwen4;
 
-/// <summary>The Qwen4 gated-residual read with its three matrix products on a backend, the formulas of
-/// <see cref="HartsyInference.LLM.Transformer.Mhc.GatedResidualHost.ReadRows"/>. One upload and at most two readbacks per block of rows.</summary>
+/// <summary>The Qwen4 gated-residual read on a backend, the formulas of
+/// <see cref="HartsyInference.LLM.Transformer.Mhc.GatedResidualHost.ReadRows"/>: the stream, the sublayer input and the write weights are
+/// tensors, so nothing is read back to the host between the pieces of a pass.</summary>
 internal static class Qwen4GatedRead
 {
-    private const int Block = 64;
-
-    /// <summary>Reads <paramref name="rows"/> stream rows; <paramref name="down"/> is <c>[r, n * d]</c>, <paramref name="up"/> <c>[n * d, r]</c>
-    /// and <paramref name="injectWeight"/> <c>[n, n * d]</c> (null for the final mixer, then <paramref name="inject"/> is empty).</summary>
-    internal static void Read(IBackend backend, ReadOnlySpan<float> x, int rows, int n, int d, int r, float eps, ReadOnlySpan<float> hcNorm,
-        Tensor down, Tensor up, Tensor? injectWeight, Span<float> mixed, Span<float> inject)
+    /// <summary>Reads the <paramref name="rows"/> rows of <paramref name="stream"/> (<c>[rows, n, d]</c>) and returns the sublayer input
+    /// <c>[rows, d]</c> and, with <paramref name="injectWeight"/> (<c>[n, n * d]</c>), the write weights <c>[rows, n]</c>; the final mixer has
+    /// no inject weight and returns null there. <paramref name="down"/> is <c>[r, n * d]</c> and <paramref name="up"/> <c>[n * d, r]</c>.
+    /// The stream is handed through a flat view and given back: <paramref name="stream"/> is replaced by the same storage under its
+    /// original shape, so the caller keeps using it. Temporaries are three <c>[rows, n * d]</c> F32 tensors at most (the normalized stream,
+    /// the gate and the stream itself). <paramref name="onesRow"/> is a <c>[d]</c> ones weight and <paramref name="foldedNorm"/> the
+    /// <c>(1 + w)</c> vector of length <c>n * d</c>. <paramref name="mean"/> is <c>[rows, n]</c> of <c>1 / n</c>.</summary>
+    internal static (Tensor Mixed, Tensor? Inject) Read(IBackend backend, ref Tensor stream, int rows, int n, int d, int r, float eps,
+        Tensor onesRow, Tensor foldedNorm, Tensor down, Tensor up, Tensor? injectWeight, Tensor mean)
     {
         int D = n * d;
-        if (x.Length != rows * D) throw new ArgumentException($"x must have {rows * D} values.", nameof(x));
-        if (hcNorm.Length != D) throw new ArgumentException($"hcNorm must have {D} values.", nameof(hcNorm));
-        if (mixed.Length != rows * d) throw new ArgumentException($"mixed must have {rows * d} values.", nameof(mixed));
-        if (injectWeight is null != inject.IsEmpty) throw new ArgumentException("inject and injectWeight must be given together.");
-        if (injectWeight is not null && inject.Length != rows * n) throw new ArgumentException($"inject must have {rows * n} values.", nameof(inject));
-        float[] xn = new float[Math.Min(Block, rows) * D];
-        float[] mean = new float[Math.Min(Block, rows) * n];
-        Array.Fill(mean, 1f / n);
-        for (int first = 0; first < rows; first += Block)
-        {
-            int count = Math.Min(Block, rows - first);
-            for (int t = 0; t < count; t++)
-            {
-                for (int g = 0; g < n; g++)
-                {
-                    int src = (first + t) * D + g * d, at = t * D + g * d;
-                    double ss = 0;
-                    for (int c = 0; c < d; c++) ss += (double)x[src + c] * x[src + c];
-                    float inv = (float)(1.0 / Math.Sqrt(ss / d + eps));
-                    for (int c = 0; c < d; c++) xn[at + c] = x[src + c] * inv * (1f + hcNorm[g * d + c]);
-                }
-            }
-            using Tensor xnT = HostMath.Tensor(xn.AsSpan(0, count * D), count, D);
-            using Tensor lowT = new(new TensorShape(count, r), DType.F32);
-            backend.Linear(lowT, xnT, down, null);
-            backend.Scale(lowT, lowT, 1f / n);
-            backend.Silu(lowT, lowT);
-            using Tensor gateT = new(new TensorShape(count, D), DType.F32);
-            backend.Linear(gateT, lowT, up, null);
-            backend.Sigmoid(gateT, gateT);
-            backend.Mul(gateT, gateT, xnT);
-            using Tensor gatedT = gateT.IntoShape(new TensorShape(count, n, d));
-            using Tensor preT = HostMath.Tensor(mean.AsSpan(0, count * n), count, n);
-            using Tensor mixedT = new(new TensorShape(count, d), DType.F32);
-            backend.HcPreMix(mixedT, gatedT, preT);
-            mixedT.AsReadOnlySpan<float>().CopyTo(mixed.Slice(first * d, count * d));
-            if (injectWeight is null) continue;
-            using Tensor rawT = new(new TensorShape(count, n), DType.F32);
-            backend.Linear(rawT, xnT, injectWeight, null);
-            backend.Scale(rawT, rawT, 1f / n);
-            backend.Sigmoid(rawT, rawT);
-            backend.Scale(rawT, rawT, 2f);
-            rawT.AsReadOnlySpan<float>().CopyTo(inject.Slice(first * n, count * n));
-        }
+        if (stream.Shape.ElementCount != (long)rows * D) throw new ArgumentException($"The stream must have {rows * D} values.", nameof(stream));
+        if (foldedNorm.Shape.ElementCount != D) throw new ArgumentException($"foldedNorm must have {D} values.", nameof(foldedNorm));
+
+        // RMS norm per group (rows of width d, ones weight), then the folded (1 + w) over the whole n * d row.
+        using Tensor xnT = NormalizedStream(backend, ref stream, rows, n, d, D, eps, onesRow, foldedNorm);
+        using Tensor lowT = new(new TensorShape(rows, r), DType.F32);
+        backend.Linear(lowT, xnT, down, null);
+        backend.Scale(lowT, lowT, 1f / n);
+        backend.Silu(lowT, lowT);
+        using Tensor gateT = new(new TensorShape(rows, D), DType.F32);
+        backend.Linear(gateT, lowT, up, null);
+        backend.Sigmoid(gateT, gateT);
+        backend.Mul(gateT, gateT, xnT);
+        using Tensor gatedT = gateT.IntoShape(new TensorShape(rows, n, d));
+        Tensor mixedT = new(new TensorShape(rows, d), DType.F32);
+        backend.HcPreMix(mixedT, gatedT, mean);
+        if (injectWeight is null) return (mixedT, null);
+        Tensor rawT = new(new TensorShape(rows, n), DType.F32);
+        backend.Linear(rawT, xnT, injectWeight, null);
+        backend.Scale(rawT, rawT, 1f / n);
+        backend.Sigmoid(rawT, rawT);
+        backend.Scale(rawT, rawT, 2f);
+        return (mixedT, rawT);
+    }
+
+    private static Tensor NormalizedStream(IBackend backend, ref Tensor stream, int rows, int n, int d, int D, float eps, Tensor onesRow,
+        Tensor foldedNorm)
+    {
+        Tensor groups = new(new TensorShape(rows * n, d), DType.F32);
+        Tensor flat = stream.IntoShape(new TensorShape(rows * n, d));
+        backend.RmsNorm(groups, flat, onesRow, eps);
+        stream = flat.IntoShape(new TensorShape(rows, n, d));
+        using Tensor wide = groups.IntoShape(new TensorShape(1, rows, D));
+        Tensor scaled = new(new TensorShape(1, rows, D), DType.F32);
+        backend.AffineBroadcastLastDim(scaled, wide, foldedNorm, null);
+        return scaled.IntoShape(new TensorShape(rows, D));
     }
 }
