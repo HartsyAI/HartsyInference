@@ -11,12 +11,13 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 
 /// <summary>The fused CUDA gated residual (<see cref="IBackend.HcGatedRead"/>, <see cref="IBackend.HcGatedWrite"/>) against the composed
 /// ops on the same device and against <see cref="GatedResidualHost"/>, at Qwen4's stream shape (4 groups of 2048, rank 256). Tolerance:
-/// every element within 1e-5 of the largest magnitude of the host result (F32 dots of 8,192 and 256 terms summed in another order).</summary>
+/// every element of the fused result within 1e-5 of the largest magnitude of the host result (F32 dots of 8,192 and 256 terms summed in
+/// another order); the composed ops, whose GEMMs reduce in the library's order, within 3e-5.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class Qwen4GatedResidualCudaTests
 {
     private const int N = 4, Dim = 2048, Rank = 256, D = N * Dim;
-    private const float Tolerance = 1e-5f;
+    private const float Tolerance = 1e-5f, ComposedTolerance = 3e-5f;
 
     [CudaFact]
     public void Read_OneRowWithInject() => AssertRead(1, true, Dim, Rank, fused: true);
@@ -61,7 +62,7 @@ public sealed class Qwen4GatedResidualCudaTests
                 backend.HcGatedWrite(fused, resT, subT, injT);
                 HcGatedCompose.Write(backend, composed, resT, subT, injT);
                 AssertClose(want, fused.AsReadOnlySpan<float>().ToArray(), "fused write");
-                AssertClose(want, composed.AsReadOnlySpan<float>().ToArray(), "composed write");
+                AssertClose(want, composed.AsReadOnlySpan<float>().ToArray(), "composed write", ComposedTolerance);
             }
             finally
             {
@@ -97,12 +98,13 @@ public sealed class Qwen4GatedResidualCudaTests
                 using Tensor? inject = withInject ? new Tensor(new TensorShape(rows, N), DType.F32) : null;
                 if (op) backend.HcGatedRead(mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
                 else HcGatedCompose.Read(backend, mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
-                string label = (op ? "op" : "composed") + $" read, {rows} rows";
-                AssertClose(wantMixed, mixed.AsReadOnlySpan<float>().ToArray(), label + ", mixed");
-                if (inject is not null) AssertClose(wantInject, inject.AsReadOnlySpan<float>().ToArray(), label + ", inject");
+                string label = (op && fused ? "fused" : "composed") + $" read, {rows} rows";
+                float tolerance = op && fused ? Tolerance : ComposedTolerance;
+                AssertClose(wantMixed, mixed.AsReadOnlySpan<float>().ToArray(), label + ", mixed", tolerance);
+                if (inject is not null) AssertClose(wantInject, inject.AsReadOnlySpan<float>().ToArray(), label + ", inject", tolerance);
                 results[op ? 0 : 1] = mixed.AsReadOnlySpan<float>().ToArray();
             }
-            AssertClose(results[1], results[0], $"op against composed, {rows} rows");
+            AssertClose(results[1], results[0], $"op against composed, {rows} rows", ComposedTolerance);
         }
         finally
         {
@@ -110,13 +112,13 @@ public sealed class Qwen4GatedResidualCudaTests
         }
     }
 
-    private static void AssertClose(float[] want, float[] got, string label)
+    private static void AssertClose(float[] want, float[] got, string label, float tolerance = Tolerance)
     {
         Assert.Equal(want.Length, got.Length);
         float scale = 0f, worst = 0f;
         for (int i = 0; i < want.Length; i++) scale = MathF.Max(scale, MathF.Abs(want[i]));
         for (int i = 0; i < want.Length; i++) worst = MathF.Max(worst, MathF.Abs(got[i] - want[i]));
-        Assert.True(worst <= Tolerance * scale, $"{label}: worst |diff| {worst:G4} over max |want| {scale:G4} exceeds {Tolerance:G2} relative.");
+        Assert.True(worst <= tolerance * scale, $"{label}: worst |diff| {worst:G4} over max |want| {scale:G4} exceeds {tolerance:G2} relative.");
     }
 
     private static float[] Fill(Random rng, int length, float scale)

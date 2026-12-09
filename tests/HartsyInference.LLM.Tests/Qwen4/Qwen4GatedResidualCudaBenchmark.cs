@@ -43,6 +43,15 @@ public sealed class Qwen4GatedResidualCudaBenchmark(ITestOutputHelper output)
                 mixedT.AsReadOnlySpan<float>().CopyTo(sink);
                 injectT.AsReadOnlySpan<float>().CopyTo(sink.AsSpan(rows * Dim));
             }
+            using Tensor xKept = HostMath.Tensor(x, rows, N, Dim);
+            // The same stream tensor every call and no readback: the device work and the op's own host cost, without the transfers.
+            void ReadOnDevice(bool fused)
+            {
+                using Tensor mixedT = new(new TensorShape(rows, Dim), DType.F32);
+                using Tensor injectT = new(new TensorShape(rows, N), DType.F32);
+                if (fused) backend.HcGatedRead(mixedT, injectT, xKept, norm, down, up, injectWeight, 1e-6f);
+                else HcGatedCompose.Read(backend, mixedT, injectT, xKept, norm, down, up, injectWeight, 1e-6f);
+            }
             void Write(bool fused)
             {
                 using Tensor resT = HostMath.Tensor(x, rows, N, Dim);
@@ -56,6 +65,7 @@ public sealed class Qwen4GatedResidualCudaBenchmark(ITestOutputHelper output)
             output.WriteLine($"rows {rows}");
             output.WriteLine($"composed read  {Time(backend, () => Read(false)),8:F1} us/call");
             output.WriteLine($"fused read     {Time(backend, () => Read(true)),8:F1} us/call");
+            output.WriteLine($"fused read, kept stream, no readback {Time(backend, () => ReadOnDevice(true)),8:F1} us/call");
             output.WriteLine($"composed write {Time(backend, () => Write(false)),8:F1} us/call");
             output.WriteLine($"fused write    {Time(backend, () => Write(true)),8:F1} us/call");
         }
