@@ -165,6 +165,15 @@ public sealed partial class Qwen4Model
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
         using Tensor xT = h;
+        if (T == 1 && _m.ContainsKey(la + Qwen4ReferenceModel.FusedInProjKey))
+        {
+            // A decode step: one product for the five input projections, then the conv, norms, gates, state update and gated norm as one op.
+            using Tensor row = Project(be, xT, 1, convDim + valueDim + 2 * Hv, la + Qwen4ReferenceModel.FusedInProjKey);
+            using Tensor stepOut = new(new TensorShape(1, valueDim), DType.F32);
+            be.SsmGatedDeltaDecode(stepOut, state, history, row, _tensors[la + "conv1d.weight"], _tensors[la + "dt_bias"], _tensors[la + "neg_exp_A"],
+                _tensors[la + "norm.weight"], K, Hk, dk, Hv, dv, 1e-6f, 1f / MathF.Sqrt(dk), _cfg.RmsNormEps, sigmoidGate: !_cfg.OutputGateSilu);
+            return Project(be, stepOut, 1, d, la + "out_proj.weight");
+        }
         using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
         using Tensor zT = new(new TensorShape(T, valueDim), DType.F32);
         using Tensor alphaT = new(new TensorShape(T, Hv), DType.F32);
