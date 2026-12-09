@@ -60,7 +60,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     {
         if (EngineKnobs.SdpaF16.Value && Interlocked.Exchange(ref _sdpaF16Warned, 1) == 0)
         {
-            Logs.Warning("numerics.sdpaF16 is ignored for MiniMax-H3: its attention refuses F16 because its V overflows F16.");
+            Logs.Warning("numerics.sdpaF16 is ignored for the MiniMax-H3 DiT's attention: it refuses F16 because its V overflows F16.");
         }
     }
 
