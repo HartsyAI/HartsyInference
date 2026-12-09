@@ -7854,16 +7854,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             CudaMemory.FreeAsync(temp, _stream.Handle);
         }
         else if (srcDtype.IsFp8 && dstDtype == DType.BF16)
-        {
-            // F8 → F32 → BF16 (the values FP8 represents are within F16 range, so we could go
-            // F8→F16 first, but the F16→BF16 path also goes via F32; folding them avoids a
-            // redundant intermediate). FP8 max ≈ 448, well within BF16's range.
-            ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            // F8 → F32 (re-uses the two-step F8→F16→F32 ladder via recursion).
-            CastOnGpu(temp, input, srcDtype, DType.F32, count);
-            _kernels!.LaunchCastF32ToBf16(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
-        }
+            CastFp8ToBf16(output, input, srcDtype, count);
         else if (srcDtype == DType.BF16 && dstDtype.IsFp8)
         {
             // BF16 → F32 → F16 → F8. BF16 represents values up to 3.4e38; FP8's max is 448.
@@ -7912,6 +7903,93 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         else
             throw new NotSupportedException($"GPU cast from {srcDtype} to {dstDtype} not supported.");
+    }
+
+    /// <summary>How <see cref="CastFp8ToBf16"/> turns fp8 into BF16.</summary>
+    internal enum Fp8Bf16CastRoute
+    {
+        /// <summary>fp8 to F16 straight into the destination, then F16 to BF16 in place: two launches, no staging buffer.</summary>
+        InPlace,
+
+        /// <summary>fp8 to F16 to F32 to BF16 through an F16 and an F32 staging buffer: three launches, six bytes per element staged.</summary>
+        Ladder,
+    }
+
+    /// <summary>The route an fp8 to BF16 cast takes. Only a card without native fp8 tensor cores (SM below 8.9) takes the in-place route,
+    /// so a native-fp8 card keeps the ladder it had; the in-place kernel is optional (<c>moe_prefill.ptx</c>, SM 8.0+) and reads 16 bytes
+    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits: every e4m3 value is exact in F16 and in
+    /// BF16 (at most three mantissa bits, magnitude at most 480), so neither BF16 rounding has anything to round.</summary>
+    internal static Fp8Bf16CastRoute PlanFp8Bf16Cast(bool nativeFp8Device, bool hasInPlaceKernel, ulong destination, bool forceLadder) =>
+        !nativeFp8Device && hasInPlaceKernel && !forceLadder && destination % 16 == 0 ? Fp8Bf16CastRoute.InPlace : Fp8Bf16CastRoute.Ladder;
+
+    /// <summary>Test seam: forces <see cref="CastFp8ToBf16"/> onto the ladder, so a test can run both routes on one card.</summary>
+    internal bool ForceFp8Bf16CastLadderForTest { get; set; }
+
+    private long _fp8Bf16InPlaceCasts, _fp8Bf16LadderCasts;
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.InPlace"/>, counted per launch piece.</summary>
+    internal long Fp8Bf16InPlaceCastCount => Interlocked.Read(ref _fp8Bf16InPlaceCasts);
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.Ladder"/>, counted per launch piece.</summary>
+    internal long Fp8Bf16LadderCastCount => Interlocked.Read(ref _fp8Bf16LadderCasts);
+
+    /// <summary>Casts <paramref name="count"/> fp8 values to BF16 by the route <see cref="PlanFp8Bf16Cast"/> picks.</summary>
+    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before.</remarks>
+    private void CastFp8ToBf16(ulong output, ulong input, DType srcDtype, int count)
+    {
+        Fp8Bf16CastRoute route = PlanFp8Bf16Cast(CudaArch.HasFp8TensorCores(_context.Sm), _kernels!.HasCastF16ToBf16InPlace, output,
+            ForceFp8Bf16CastLadderForTest);
+        if (route == Fp8Bf16CastRoute.InPlace)
+        {
+            Interlocked.Increment(ref _fp8Bf16InPlaceCasts);
+            _kernels.LaunchCastF8E4M3ToF16(output, input, count, _stream.Handle);
+            _kernels.LaunchCastF16ToBf16InPlace(output, count, _stream.Handle);
+            return;
+        }
+        Interlocked.Increment(ref _fp8Bf16LadderCasts);
+        ulong temp16 = 0, temp32 = 0;
+        try
+        {
+            temp16 = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
+            temp32 = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
+            _kernels.LaunchCastF8E4M3ToF16(temp16, input, count, _stream.Handle);
+            _kernels.LaunchCastF16ToF32(temp32, temp16, count, _stream.Handle);
+            _kernels.LaunchCastF32ToBf16(output, temp32, count, _stream.Handle);
+        }
+        finally
+        {
+            if (temp16 != 0) CudaMemory.FreeAsync(temp16, _stream.Handle);
+            if (temp32 != 0) CudaMemory.FreeAsync(temp32, _stream.Handle);
+        }
+    }
+
+    /// <summary>Test-only: casts <paramref name="codes"/> (fp8 of <paramref name="srcDtype"/>) to BF16 on the device and returns the raw BF16
+    /// bits. The destination starts <paramref name="destinationOffsetElements"/> BF16 elements into its allocation, so an unaligned
+    /// destination can be tried.</summary>
+    internal unsafe ushort[] CastFp8ToBf16BitsForTest(byte[] codes, DType srcDtype, int destinationOffsetElements = 0)
+    {
+        EnsureKernels();
+        ulong pIn = 0, pOut = 0;
+        nuint outBytes = (nuint)((long)(codes.Length + destinationOffsetElements) * DType.BF16.SizeInBytes);
+        try
+        {
+            pIn = CudaMemory.AllocatePersistent((nuint)codes.Length);
+            pOut = CudaMemory.AllocatePersistent(outBytes);
+            fixed (byte* src = codes)
+                CudaMemory.CopyHostToDevice(pIn, src, (nuint)codes.Length);
+            ulong destination = pOut + (ulong)((long)destinationOffsetElements * DType.BF16.SizeInBytes);
+            CastOnGpu(destination, pIn, srcDtype, DType.BF16, codes.Length);
+            _stream.Synchronize();
+            ushort[] bits = new ushort[codes.Length];
+            fixed (ushort* dst = bits)
+                CudaMemory.CopyDeviceToHost(dst, destination, (nuint)((long)codes.Length * DType.BF16.SizeInBytes));
+            return bits;
+        }
+        finally
+        {
+            if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
     }
 
     /// <summary>Dispatches the GGUF dequant kernel for <paramref name="srcDtype"/>; the kernel set knows which types it has.</summary>

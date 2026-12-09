@@ -1,0 +1,54 @@
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using Xunit;
+using Route = HartsyInference.Cuda.CudaBackend.Fp8Bf16CastRoute;
+
+namespace HartsyInference.Core.Tests.Gemm;
+
+/// <summary>Pins <see cref="CudaBackend.PlanFp8Bf16Cast"/>: the in-place fp8 to BF16 cast is taken only on a card without native fp8 tensor
+/// cores, with the optional kernel loaded, into a 16-byte aligned destination, and not under the test seam.</summary>
+public sealed class Fp8Bf16CastPlanTests
+{
+    [Theory]
+    [InlineData(80)]
+    [InlineData(86)]
+    [InlineData(87)]
+    public void ACardWithoutNativeFp8TakesTheInPlaceCast(int sm) =>
+        Assert.Equal(Route.InPlace, CudaBackend.PlanFp8Bf16Cast(CudaArch.HasFp8TensorCores(sm), hasInPlaceKernel: true, 0x1000, forceLadder: false));
+
+    [Theory]
+    [InlineData(89)]
+    [InlineData(90)]
+    [InlineData(100)]
+    [InlineData(120)]
+    public void ANativeFp8CardKeepsTheLadder(int sm) =>
+        Assert.Equal(Route.Ladder, CudaBackend.PlanFp8Bf16Cast(CudaArch.HasFp8TensorCores(sm), hasInPlaceKernel: true, 0x1000, forceLadder: false));
+
+    [Fact]
+    public void WithoutTheKernelTheCastKeepsTheLadder() =>
+        Assert.Equal(Route.Ladder, CudaBackend.PlanFp8Bf16Cast(nativeFp8Device: false, hasInPlaceKernel: false, 0x1000, forceLadder: false));
+
+    [Fact]
+    public void TheTestSeamForcesTheLadder() =>
+        Assert.Equal(Route.Ladder, CudaBackend.PlanFp8Bf16Cast(nativeFp8Device: false, hasInPlaceKernel: true, 0x1000, forceLadder: true));
+
+    [Theory]
+    [InlineData(2ul)]
+    [InlineData(8ul)]
+    [InlineData(0x100Eul)]
+    public void AnUnalignedDestinationKeepsTheLadder(ulong destination) =>
+        Assert.Equal(Route.Ladder, CudaBackend.PlanFp8Bf16Cast(nativeFp8Device: false, hasInPlaceKernel: true, destination, forceLadder: false));
+
+    /// <summary>On a native-fp8 card an aligned per-tensor fp8 weight with an F32 activation passes the native GEMM gate, so its Linear
+    /// never reaches the cast at all; a weight the gate refuses (marked to skip it) does, and keeps the ladder there.</summary>
+    [Fact]
+    public void ANativeFp8CardSendsTheFp8LinearToTheNativeGemmAndOtherwiseKeepsTheLadder()
+    {
+        using Tensor weight = new(new TensorShape(64, 128), DType.F8E4M3);
+        Assert.True(CudaArch.HasFp8TensorCores(CudaArch.Ada));
+        Assert.True(NativeFp8GemmGate.Takes(weight, DType.F32, DType.F32, 64, 128));
+        weight.SkipNativeFp8Gemm = true;
+        Assert.False(NativeFp8GemmGate.Takes(weight, DType.F32, DType.F32, 64, 128));
+        Assert.Equal(Route.Ladder, CudaBackend.PlanFp8Bf16Cast(CudaArch.HasFp8TensorCores(CudaArch.Ada), hasInPlaceKernel: true, 0x1000, forceLadder: false));
+    }
+}
