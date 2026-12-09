@@ -1020,36 +1020,36 @@ internal static class VideoProfileResolver
         }
     }
 
-    /// <summary>Refuses a long-form chain whose context cannot end on a whole latent token and audio row, before any
-    /// weights load. The planner would throw the same way mid-generation; this turns it into a plan issue.</summary>
+    /// <summary>Refuses a chain total below one grid step, before any weights load.</summary>
     internal static void ValidateChain(VideoRequest request, List<VideoPlanIssue> issues)
     {
-        if (request.ChainTotalFrames is not int total)
-        {
-            return;
-        }
-        if (total < 5)
+        if (request.ChainTotalFrames is int total && total < 5)
         {
             issues.Add(Error("video.chain.total_too_short",
                 $"chainTotalFrames must be at least 5; got {total}.", nameof(VideoRequest.ChainTotalFrames)));
         }
-        if (MiniMaxH3ChainPlanner.ValidateContextGrid(request.ChainContextFrames) is { } gridIssue)
-        {
-            issues.Add(Error("video.chain.context_off_grid", gridIssue, nameof(VideoRequest.ChainContextFrames)));
-        }
     }
 
-    /// <summary>Refuses a chain whose context leaves no new frames in a segment. Runs after the settings resolve,
-    /// since the segment limit is the resolved frame count, and only when the request actually chains.</summary>
+    /// <summary>Refuses what the chain planner would throw on mid-generation: a segment length too short to chain, a
+    /// context off the token-and-audio-row grid, or one that leaves no new frames. Runs after the settings resolve,
+    /// since the segment limit is the resolved frame count, and only when the request actually chains; a single
+    /// generation never reads the context.</summary>
     internal static void ValidateChainFitsSegment(VideoRequest request, VideoEffectiveSettings settings,
         List<VideoPlanIssue> issues)
     {
-        if (request.ChainTotalFrames is not int total || total <= settings.Frames
-            || MiniMaxH3ChainPlanner.ValidateContextGrid(request.ChainContextFrames) is not null)
+        if (request.ChainTotalFrames is not int total || total <= settings.Frames)
         {
             return;
         }
-        if (MiniMaxH3ChainPlanner.ValidateContextFitsSegment(request.ChainContextFrames, settings.Frames)
+        if (MiniMaxH3ChainPlanner.ValidateSegmentLimit(settings.Frames) is { } limitIssue)
+        {
+            issues.Add(Error("video.chain.segment_too_short", limitIssue, nameof(VideoRequest.Frames)));
+        }
+        else if (MiniMaxH3ChainPlanner.ValidateContextGrid(request.ChainContextFrames) is { } gridIssue)
+        {
+            issues.Add(Error("video.chain.context_off_grid", gridIssue, nameof(VideoRequest.ChainContextFrames)));
+        }
+        else if (MiniMaxH3ChainPlanner.ValidateContextFitsSegment(request.ChainContextFrames, settings.Frames)
             is { } fitIssue)
         {
             issues.Add(Error("video.chain.context_too_long", fitIssue, nameof(VideoRequest.ChainContextFrames)));

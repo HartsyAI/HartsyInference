@@ -20,8 +20,11 @@ public static class MiniMaxH3ChainPlanner
         public int NewFrames => FrameCount - ContextFrames;
     }
 
-    /// <summary>Shortest segment limit a chain accepts: two grid steps, so a 5-frame context leaves new frames.</summary>
-    public const int MinSegmentFrames = 5 + 17;
+    /// <summary>Shortest segment limit a chain accepts: the first whose <see cref="EffectiveSegmentFrames"/> (73) is
+    /// longer than the shortest valid context (39); every limit from 22 to 72 has an effective length of 39 or less.</summary>
+    public const int MinSegmentFrames = 73;
+
+    private const int TwoGridSteps = 5 + 17;
 
     /// <summary>Splits <paramref name="targetFrames"/> into chained segments; a target that already fits one
     /// generation returns a single segment.</summary>
@@ -37,10 +40,9 @@ public static class MiniMaxH3ChainPlanner
             throw new ArgumentOutOfRangeException(nameof(targetFrames), targetFrames,
                 "A MiniMax-H3 chain needs at least 5 frames.");
         }
-        if (maxSegmentFrames < MinSegmentFrames)
+        if (ValidateSegmentLimit(maxSegmentFrames) is { } limitIssue)
         {
-            throw new ArgumentOutOfRangeException(nameof(maxSegmentFrames), maxSegmentFrames,
-                "A MiniMax-H3 chain segment must be able to hold at least two grid steps.");
+            throw new ArgumentOutOfRangeException(nameof(maxSegmentFrames), maxSegmentFrames, limitIssue);
         }
         if ((ValidateContextGrid(contextFrames) ?? ValidateContextFitsSegment(contextFrames, maxSegmentFrames))
             is { } issue)
@@ -85,14 +87,25 @@ public static class MiniMaxH3ChainPlanner
         return null;
     }
 
+    /// <summary>Why a chain cannot run on segments limited to <paramref name="segmentLimit"/> with any context, or
+    /// null when it can (at least <see cref="MinSegmentFrames"/>).</summary>
+    public static string? ValidateSegmentLimit(int segmentLimit)
+    {
+        if (segmentLimit < MinSegmentFrames)
+        {
+            return $"A MiniMax-H3 chain segment of {segmentLimit} frames cannot hold the shortest context (39 frames; "
+                + $"contexts are 39, 90, 141, …) and new frames; use a segment length of at least {MinSegmentFrames}.";
+        }
+        return null;
+    }
+
     /// <summary>Why <paramref name="contextFrames"/> leaves no new frames in a chain whose segments are limited to
     /// <paramref name="segmentLimit"/>, or null when it fits. Assumes <see cref="ValidateContextGrid"/> passed.</summary>
     public static string? ValidateContextFitsSegment(int contextFrames, int segmentLimit)
     {
-        if (segmentLimit < MinSegmentFrames)
+        if (ValidateSegmentLimit(segmentLimit) is { } limitIssue)
         {
-            return $"A MiniMax-H3 chain segment of {segmentLimit} frames cannot hold a context and new frames; "
-                + $"use a segment length of at least {MinSegmentFrames}.";
+            return limitIssue;
         }
         int full = EffectiveSegmentFrames(segmentLimit);
         if (contextFrames >= full)
@@ -109,10 +122,10 @@ public static class MiniMaxH3ChainPlanner
     /// locked head.</summary>
     public static int EffectiveSegmentFrames(int segmentLimit)
     {
-        if (segmentLimit < MinSegmentFrames)
+        if (segmentLimit < TwoGridSteps)
         {
             throw new ArgumentOutOfRangeException(nameof(segmentLimit), segmentLimit,
-                "A MiniMax-H3 chain segment must be able to hold at least two grid steps.");
+                "A MiniMax-H3 segment length must hold at least two grid steps.");
         }
         int frames = MiniMaxH3Geometry.SnapFrameCountDown(segmentLimit);
         // A grid step of 17 moves the length to the next residue mod 3, so one step down always clears a deficit.

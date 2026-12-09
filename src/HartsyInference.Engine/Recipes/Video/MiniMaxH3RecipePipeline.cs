@@ -107,7 +107,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>Canonical guide media before VAE encoding. Legacy and arbitrary inputs have already been merged.</summary>
-    private sealed record PreparedGuide
+    internal sealed record PreparedGuide
     {
         public required int FrameIndex { get; init; }
         public IReadOnlyList<byte[]>? VisualFrames { get; init; }
@@ -1708,7 +1708,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             + string.Join(", ", into.Select(static guide => guide.FrameIndex)) + ".");
     }
 
-    private static IReadOnlyList<PreparedGuide> PrepareGuides(VideoRequest request, int width, int height,
+    /// <summary>Merges the start image, end frame and arbitrary guides into one anchor per frame index, before any
+    /// VAE encode.</summary>
+    internal static IReadOnlyList<PreparedGuide> PrepareGuides(VideoRequest request, int width, int height,
         int frames, CancellationToken cancel)
     {
         SortedDictionary<int, GuideBuilder> merged = new SortedDictionary<int, GuideBuilder>();

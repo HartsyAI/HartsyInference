@@ -44,6 +44,7 @@ public sealed class MiniMaxH3ChainTests
     [InlineData(141, 158, false)]
     [InlineData(141, 124, false)]
     [InlineData(39, 73, true)]
+    [InlineData(39, 72, false)]
     [InlineData(39, 56, false)]
     [InlineData(39, 21, false)]
     public void ContextMustFitTheEffectiveSegment(int context, int segmentLimit, bool valid)
@@ -56,10 +57,7 @@ public sealed class MiniMaxH3ChainTests
         }
         else
         {
-            if (segmentLimit >= MiniMaxH3ChainPlanner.MinSegmentFrames)
-            {
-                Assert.Contains("39, 90, 141", issue);
-            }
+            Assert.Contains("39, 90, 141", issue);
             Assert.Throws<ArgumentOutOfRangeException>(() => MiniMaxH3ChainPlanner.Plan(1000, context, segmentLimit));
         }
     }
@@ -72,6 +70,11 @@ public sealed class MiniMaxH3ChainTests
     [InlineData(362, 345)]
     [InlineData(22, 22)]
     [InlineData(56, 39)]
+    [InlineData(72, 39)]
+    [InlineData(73, 73)]
+    [InlineData(130, 124)]
+    [InlineData(160, 141)]
+    [InlineData(170, 141)]
     public void EffectiveSegmentIsTheLongestNoDeficitGridLength(int segmentLimit, int expected)
     {
         Assert.Equal(expected, MiniMaxH3ChainPlanner.EffectiveSegmentFrames(segmentLimit));
@@ -80,7 +83,7 @@ public sealed class MiniMaxH3ChainTests
     [Fact]
     public void ResolverAndPlannerAgreeOnEveryContextAndLimit()
     {
-        int[] limits = [10, 21, 22, 39, 56, 107, 124, 141, 158, 345, 362];
+        int[] limits = [10, 21, 22, 39, 56, 72, 73, 107, 124, 130, 141, 158, 160, 170, 345, 362];
         for (int context = 0; context <= 400; context++)
         {
             foreach (int limit in limits)
@@ -109,17 +112,30 @@ public sealed class MiniMaxH3ChainTests
         }
     }
 
-    [Fact]
-    public void ResolverChecksTheSegmentFitOnlyWhenTheRequestChains()
+    [Theory]
+    [InlineData(141, 124, null, "video.chain.context_too_long")]
+    [InlineData(56, 124, null, "video.chain.context_off_grid")]
+    [InlineData(73, 124, null, "video.chain.context_off_grid")]
+    [InlineData(39, 56, null, "video.chain.segment_too_short")]
+    [InlineData(141, 362, null, null)]
+    public void ResolverChecksTheContextOnlyWhenTheRequestChains(int context, int frames, string? singleCode,
+        string? chainedCode)
     {
-        VideoRequest request = new VideoRequest { Prompt = "x", ChainTotalFrames = 124, ChainContextFrames = 141 };
-        List<VideoPlanIssue> issues = [];
-        VideoProfileResolver.ValidateChainFitsSegment(request, Settings(124), issues);
-        Assert.Empty(issues);
-
-        VideoProfileResolver.ValidateChainFitsSegment(request with { ChainTotalFrames = 400 }, Settings(124), issues);
-        VideoPlanIssue issue = Assert.Single(issues);
-        Assert.Equal("video.chain.context_too_long", issue.Code);
+        foreach ((int total, string? expected) in new[] { (frames, singleCode), (frames + 300, chainedCode) })
+        {
+            VideoRequest request = new VideoRequest { Prompt = "x", ChainTotalFrames = total, ChainContextFrames = context };
+            List<VideoPlanIssue> issues = [];
+            VideoProfileResolver.ValidateChain(request, issues);
+            VideoProfileResolver.ValidateChainFitsSegment(request, Settings(frames), issues);
+            if (expected is null)
+            {
+                Assert.Empty(issues);
+            }
+            else
+            {
+                Assert.Equal(expected, Assert.Single(issues).Code);
+            }
+        }
     }
 
     [Theory]
@@ -202,6 +218,18 @@ public sealed class MiniMaxH3ChainTests
         }
         Assert.Equal(MiniMaxH3ChainPlanner.TotalFrames(plan), result.Frames.Count);
         Assert.Equal(endRgb, result.Frames[^1].Rgb);
+
+        // The pipeline anchors the end frame at the segment's last frame, inside its new frames, and nowhere else.
+        for (int i = 0; i < seen.Count; i++)
+        {
+            MiniMaxH3ChainPlanner.Segment segment = plan[i];
+            int[] anchors = [.. MiniMaxH3RecipePipeline.PrepareGuides(seen[i], 1, 1, segment.FrameCount,
+                CancellationToken.None).Select(static guide => guide.FrameIndex)];
+            int[] expected = i == 0 ? [0] : i == seen.Count - 1 ? [segment.FrameCount - 1] : [];
+            Assert.Equal(expected, anchors);
+        }
+        Assert.True(plan[^1].FrameCount - 1 >= plan[^1].ContextFrames);
+        Assert.NotNull(seen[^1].VideoDenoiseMask);
     }
 
     [Fact]
