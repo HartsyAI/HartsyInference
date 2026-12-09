@@ -196,6 +196,12 @@ no bug, any more than one bad seed was proof there was one.
   65504 → solid black. Fix: never let such V reach an F16 row. Lens's attention asserts no F16 bound and takes the
   BF16 grant (F32's range); `numerics.sdpaF16`, which forces F16 for every caller, is refused there (`AttentionNumerics.WideRange`), so it no longer clips it. A power-of-two
   damp on V (scaled back out of the output) is exact on F32 rows if an F16 path must be used.
+- **MiniMax-H3 DiT attention is F32 storage, F16 refused.** Its residual stream reaches ~2.7e6 by the last block on real
+  weights and |V| has no F16 bound, so the DiT's attention layer sets `RefusedFormats = F16`: `numerics.sdpaF16` (cuDNN
+  saturating and materialized F16 rows) and INT8 v2's F16-PV form (`numerics.int8AttnV2F16Pv`, an unsaturated F16 V store)
+  cannot take its dense or chunked calls, and setting `sdpaF16` logs a warning. Do not re-enable F16 there for speed; the
+  measured route experiment (BF16 cuDNN, INT8 v2 u8, tiled F32) is the way to a faster H3 attention. The video VAE's
+  attention carries no such refusal.
 - **F16 damp in front of a norm without a matched eps = washed-out image, never a NaN.** A damp `c` on a
   projection that feeds an RMSNorm is exact only as `RMSNorm(c·x, c²·eps)`; with the plain eps the norm sees
   `c²·mean(x²) + eps`, so a sublayer with a small output is shrunk instead of normalized and the image goes hazy,
