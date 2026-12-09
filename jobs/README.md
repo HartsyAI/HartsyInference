@@ -4,4 +4,4 @@ These are the manager's job texts. HEADS: the PR branches named inside were merg
 
 NOTE (manager 2026-12-04): all Duo PRs are merged; build origin/main at or after 47edc3dfc for the conversation and live jobs (this replaces any PR head named in those files).
 
-NOTE (manager 2026-12-08): duo-closeout-gpu-jobs.md (G0 to G6; G5 and G6 below the cut line) builds origin/main at e5be4757117759ba5429376fa934525e8948de62, which includes #1640, #1645 and #1647; it replaces the PR head pinned in origin/page-cache-jobs:jobs/page-cache-gpu-jobs.md. Results go to the branch box/duo-closeout-results.
+NOTE (manager 2026-12-08): duo-closeout-gpu-jobs.md (G0 to G6; G4b, G5 and G6 below the cut line) builds origin/main at adfb3a57d588671270b1a31270fbf02e71472b2b (#1666, the Duo history eviction-order fix), which contains e5be4757117759ba5429376fa934525e8948de62 and so #1640, #1645 and #1647. A G1 already run at e5be475 stands. The job replaces the PR head pinned in origin/page-cache-jobs:jobs/page-cache-gpu-jobs.md. Results go to the branch box/duo-closeout-results.

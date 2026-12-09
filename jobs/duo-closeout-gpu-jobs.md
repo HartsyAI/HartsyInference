@@ -6,50 +6,63 @@ Nothing here has run. These jobs are for the GPU Tester session only. The user t
 exactly as written. Where a step says **the box fills in**, take the value from the place it names, write it into the job's log, and report it.
 Do not guess a value.
 
-**Code: two pins.**
+**Code: one pin.** Build `origin/main` at **`adfb3a57d588671270b1a31270fbf02e71472b2b`** (`PIN`) for every job, G0 to G6. Record
+`git rev-parse HEAD` in every report.
 
-- **PIN-1, for G0 and G1:** `origin/main` at `e5be4757117759ba5429376fa934525e8948de62`. It holds every Duo PR, including:
-  - #1640, the early memory refusal;
-  - #1645, Qwen3-ASR in BF16 towers and `--speech-device`;
-  - #1647, the Intent cache's host file pages given back after upload. It is behind `vram.dropResidentFilePages`, which is on by default
-    for a quant cache.
+That commit is #1666, the Duo history eviction-order fix: it evicts before the denoise, so a block commits beside its own history. It
+contains the earlier pin `e5be4757117759ba5429376fa934525e8948de62`, checked with `git merge-base --is-ancestor`, and so every Duo PR
+before it:
 
-  The page-cache job on `origin/page-cache-jobs` pinned the #1647 PR head. G1 replaces it on main.
-- **PIN-2, for G2 to G6:** the merge commit of the Duo history eviction-order fix, set by the manager in the G2 section once the fix merges.
+- #1640, the early memory refusal;
+- #1645, Qwen3-ASR in BF16 towers and `--speech-device`;
+- #1647, the Intent cache's host file pages given back after upload. It is behind `vram.dropResidentFilePages`, which is on by default for a
+  quant cache.
 
-  A parity session found that the engine evicts Duo history in a different order from upstream, and keeps one block fewer. The fix is not
-  merged yet. G1's page-cache timing does not depend on it; every picture and every memory figure does.
-- **Build only the pin a job names.** Record `git rev-parse HEAD` in every report.
+The page-cache job on `origin/page-cache-jobs` pinned the #1647 PR head. G1 replaces it on main.
+
+**History, for the record only.** An earlier version of this job split the work over two pins: PIN-1 `e5be475…` for G0 and G1, and PIN-2,
+then unset, for G2 on. If the box already ran G0 or G1 at `e5be475…`:
+
+- keep G1's results, since its page-cache timing does not depend on the fix, and say which SHA it ran at;
+- run G0b, which rebuilds at `PIN`;
+- run everything after that at `PIN`.
 
 **What these jobs answer (plan C.3).**
 
-| Job | Question | Pin | Cards | Budget |
-|---|---|---|---|---|
-| G1 | With the fix on, does the int8 DiT stay in the host page cache by chunk 3, and does the denoise time per chunk drop? | PIN-1 | both | 45 min per arm |
-| G2 | Do the pictures degrade past 10 s with the release's own steps and a face, with no Intent, no interruption and no history reset? | PIN-2 | 4090 | 2 h |
-| G3 | Which single setting causes the degradation? | PIN-2 | 4090 | 2 h |
-| G4 | The demo clip and the measured speed, with Qwen3-ASR, on the BF16 Realization | PIN-2 | both | 3 h |
-| G4b | Optional speed arm: G4 on the int8 Realization, only if G1 kept the int8 DiT resident | PIN-2 | both | 2 h |
-| G5 | Realised live cadence with the fix on | PIN-2 | both | 90 min |
-| G6 | The CLI default size, 576x768: a clip or the plan's refusal figures | PIN-2 | both | 1 h |
+| Job | Question | Cards | Budget |
+|---|---|---|---|
+| G1 | With the fix on, does the int8 DiT stay in the host page cache by chunk 3, and does the denoise time per chunk drop? | both | 45 min per arm |
+| G2 | Do the pictures degrade past 10 s with the release's own steps and a face, with no Intent, no interruption and no history reset? | 4090 | 2 h |
+| G3 | Which single setting causes the degradation? | 4090 | 2 h |
+| G4 | The demo clip and the measured speed, with Qwen3-ASR, on the BF16 Realization | both | 3 h |
+| G4b | Optional speed arm: G4 on the int8 Realization, only if G1 kept the int8 DiT resident | both | 2 h |
+| G5 | Realised live cadence with the fix on | both | 90 min |
+| G6 | The CLI default size, 576x768: a clip or the plan's refusal figures | both | 1 h |
 
 **Cut line: G4b, G5 and G6 are below it. Run them only after G1 to G4 are done.**
 
-**History memory after PIN-2.** The fix keeps one block more of history. So these figures will be one block larger than in the 12-05 report
+**History memory after the fix.** The fix keeps one block more of history. So these figures will be larger than in the 12-05 report
 (`DUO_V1_WEIGHTS.md`):
 
 - the history bytes;
 - the memory-plan lines and every refusal;
 - how many blocks each window in G3's ladder keeps.
 
-Record the new figures as measured. Do not compare them with the old ones as if nothing had changed; where an old figure is quoted in this
-job, it is from before the fix.
+The PR gives these figures, **from PR #1666, computed, to be confirmed by the box's plan lines**:
+
+| Figure | Before the fix | After |
+|---|---|---|
+| History at 320x384, window 51 (78 shared rows assumed) | 4.34 GB | 6.23 GB |
+| Realization need in a conversation at J2's settings | 6.47 GB | about 8.36 GB |
+
+That 8.36 GB is against the 9.34 GB available at J2's settings. So G4, with Qwen3-ASR on the 4090, has about 1.89 GB less room than the split
+was computed for. Its first rerun rule (a smaller window) is likely to be needed.
+
+Record the new figures as measured, from the `[Duo] ... history rows` and `Memory plan` lines. Report them beside the PR's figures. Do not
+compare them with the 12-05 figures as if nothing had changed; where an old figure is quoted in this job, it is from before the fix.
 
 **Order.** Run the jobs one at a time, in the order G0, G1, G2, G3, G4. One exception: while the SwarmUI instance holds the 3060, the
 both-card jobs (G1, G4) wait, and G2 and G3, which use the 4090 only, run in the meantime. G4 needs the results of G1, G2 and G3.
-
-G2 onward also wait for PIN-2 (the hard stop at the top of G2). Until then, only G0 and G1 run.
-
 **Nothing here is parity.** The jobs have:
 
 - a stand-in portrait: a generated face of no real person, made with FLUX.2 Klein 4B at 768x1024 with seed 2222. It is
@@ -97,8 +110,8 @@ Report every number as a measurement of this setup only.
 Set these once per shell (the session knows `$REPO`, the box's HartsyInference checkout):
 
 ```
-export PIN1=e5be4757117759ba5429376fa934525e8948de62 G=/mnt/model-storage/scratch/duo-closeout MR=/mnt/model-storage/Models
-export WT=$REPO/.claude/worktrees/duo-closeout RW=$REPO/.claude/worktrees/duo-closeout-results
+export PIN=adfb3a57d588671270b1a31270fbf02e71472b2b G=/mnt/model-storage/scratch/duo-closeout MR=/mnt/model-storage/Models
+export WT=$REPO/.claude/worktrees/duo-closeout-adfb3a5 RW=$REPO/.claude/worktrees/duo-closeout-results
 export CLI=$WT/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll
 export API=$WT/src/HartsyInference.API/bin/Release/net10.0/HartsyInference.API.dll
 export LIVE=$WT/tools/DuoLiveClient/bin/Release/net10.0/DuoLiveClient.dll
@@ -118,20 +131,20 @@ The folders these jobs use:
 - `R12` is the BF16 1.2 causal release on the merge-at-load route (JOB B1d), which is J2's route.
 - `RDI8` is the distilled int8 release (JOB Q5, every linear ConvRot).
 
-The box fills in three more variables in G0: `RD`, `J2OUT` and `M1`. G0b adds the PIN-2 build: `WT2`, `CLI2`, `API2` and `LIVE2`. G1 runs
-`$CLI` (PIN-1); G2 to G6 run `$CLI2`, `$API2` and `$LIVE2` (PIN-2).
+The box fills in three more variables in G0: `RD`, `J2OUT` and `M1`. Every job runs the one build at `PIN`: `$CLI`, `$API` and `$LIVE`.
 
-## G0 Build, inputs, scripts and option checks at PIN-1 (no GPU; budget 45 min)
+## G0 Build, inputs, scripts and option checks at PIN (no GPU; budget 45 min)
 
 **Build.**
 
 ```
-cd $REPO && git fetch origin && git worktree add --detach $WT $PIN1 && cd $WT && git rev-parse HEAD | tee $G/logs/g0-sha.log
+cd $REPO && git fetch origin && git merge-base --is-ancestor e5be4757117759ba5429376fa934525e8948de62 $PIN && echo "PIN contains e5be475" \
+ && git worktree add --detach $WT $PIN && cd $WT && git rev-parse HEAD | tee $G/logs/g0-sha.log
 timeout 1500 dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -c Release -f net10.0 > $G/logs/g0-build.log 2>&1; echo "cli exit $?" >> $G/logs/g0-build.log
 timeout 1500 dotnet build src/HartsyInference.API/HartsyInference.API.csproj -c Release -f net10.0 >> $G/logs/g0-build.log 2>&1; echo "api exit $?" >> $G/logs/g0-build.log
 timeout 600 dotnet build tools/DuoLiveClient/DuoLiveClient.csproj -c Release >> $G/logs/g0-build.log 2>&1; echo "client exit $?" >> $G/logs/g0-build.log
 grep -E "exit [0-9]+$" $G/logs/g0-build.log; ls -la $CLI $API $LIVE
-cd $REPO && git worktree add -b box/duo-closeout-results $RW $PIN1 && mkdir -p $RW/box-results/duo-closeout
+cd $REPO && { [ -d $RW ] || git worktree add -b box/duo-closeout-results $RW $PIN; } && mkdir -p $RW/box-results/duo-closeout
 ```
 
 Over SSH, `dotnet` may need its PATH set, as in the earlier jobs. Stop and report if any build exit is not 0.
@@ -456,7 +469,7 @@ There are five cases, one per line of the cases file:
 4. G4b on the distilled int8 release;
 5. G6.
 
-Any other message names the bad option: stop and report it. G0b runs the same script again with the PIN-2 CLI.
+Any other message names the bad option: stop and report it.
 
 ```
 cat > $G/option-cases.txt <<EOF
@@ -488,30 +501,29 @@ The cases file is written with the variables expanded, so `M1` must be set befor
 
 Then commit `g0-*.log` to `box-results/duo-closeout/G0/` and push. The first push is `git push -u origin box/duo-closeout-results`.
 
-## G0b Build at PIN-2 (no GPU; budget 30 min; only after the manager has set PIN-2 in the G2 section)
+## G0b Rebuild at PIN (no GPU; budget 30 min; only if G0 already ran at `e5be475…`)
 
-The manager sets PIN-2 to the merge commit of the eviction-order fix, in the line at the top of G2. Until that line holds a 40-character SHA,
-do not run G0b or any job from G2 on.
+Skip G0b if G0 ran at `PIN`. If an earlier version of this job already ran G0 at `e5be4757…`:
 
-PIN-2 gets its own worktree, so G1 keeps running the PIN-1 build if it has not run yet.
+- its inputs, release folders, scripts and run folders stand;
+- only the build moves to `PIN`.
+
+First set the variables again from "Set these once per shell". `WT` now names a new worktree, `duo-closeout-adfb3a5`, and the old worktree
+is left in place. Then:
 
 ```
-export PIN2=<the SHA from the PIN-2 line in G2> WT2=$REPO/.claude/worktrees/duo-closeout-pin2
-export CLI2=$WT2/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll
-export API2=$WT2/src/HartsyInference.API/bin/Release/net10.0/HartsyInference.API.dll
-export LIVE2=$WT2/tools/DuoLiveClient/bin/Release/net10.0/DuoLiveClient.dll
-cd $REPO && git fetch origin && git merge-base --is-ancestor $PIN1 $PIN2 && echo "PIN-2 contains PIN-1" \
- && git worktree add --detach $WT2 $PIN2 && cd $WT2 && git rev-parse HEAD | tee $G/logs/g0b-sha.log && git log -1 --format='%H %s' | tee -a $G/logs/g0b-sha.log
+cd $REPO && git fetch origin && git merge-base --is-ancestor e5be4757117759ba5429376fa934525e8948de62 $PIN && echo "PIN contains e5be475" \
+ && git worktree add --detach $WT $PIN && cd $WT && git rev-parse HEAD | tee $G/logs/g0b-sha.log && git log -1 --format='%H %s' | tee -a $G/logs/g0b-sha.log
 timeout 1500 dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -c Release -f net10.0 > $G/logs/g0b-build.log 2>&1; echo "cli exit $?" >> $G/logs/g0b-build.log
 timeout 1500 dotnet build src/HartsyInference.API/HartsyInference.API.csproj -c Release -f net10.0 >> $G/logs/g0b-build.log 2>&1; echo "api exit $?" >> $G/logs/g0b-build.log
 timeout 600 dotnet build tools/DuoLiveClient/DuoLiveClient.csproj -c Release >> $G/logs/g0b-build.log 2>&1; echo "client exit $?" >> $G/logs/g0b-build.log
-grep -E "exit [0-9]+$" $G/logs/g0b-build.log; ls -la $CLI2 $API2 $LIVE2
-$G/options.sh $CLI2 > $G/logs/g0b-options.log 2>&1; cat $G/logs/g0b-options.log
+grep -E "exit [0-9]+$" $G/logs/g0b-build.log; ls -la $CLI $API $LIVE
+$G/options.sh $CLI > $G/logs/g0b-options.log 2>&1; cat $G/logs/g0b-options.log
 ```
 
 Stop and report if any of these hold:
 
-- PIN-2 does not contain PIN-1;
+- `PIN` does not contain `e5be475…`;
 - a build exit is not 0;
 - an option check prints anything but the ffmpeg refusal.
 
@@ -621,23 +633,16 @@ Commit `g1-*` logs, `g1-*-samples.csv`, `g1-*-before.csv`, both `chunks.tsv` (re
 
 ## G2 Realization only: distilled at its own 4 steps, 20 chunks, the stand-in face (4090 only; budget 2 h)
 
-**HARD STOP: G2, G3, G4, G4b, G5 and G6 do not start until the manager has set this line to a commit SHA, and G0b has built it:**
+**The pin.** G2 to G6 run at `PIN`, `adfb3a57d588671270b1a31270fbf02e71472b2b`, which holds the eviction-order fix (#1666). If an earlier
+`e5be475…` build exists on the box, G0b must have rebuilt at `PIN` before G2 starts. `git -C $WT rev-parse HEAD` must print `PIN`.
 
-```
-PIN-2: <set by the manager after the eviction-order fix merges>
-```
-
-The PIN-1 build evicts Duo history in a different order from upstream, and keeps one block fewer, so its pictures and memory figures are not
-the ones these jobs are meant to record. While the line holds the placeholder, run only G0 and G1, and report that G2 onward wait for PIN-2.
-From G2 on, every command runs `$CLI2`, `$API2` and `$LIVE2`, the PIN-2 build.
-
-**Memory figures at PIN-2 are new.** Record from each log:
+**Memory figures after the fix are new.** Record from each log:
 
 - the `[Duo] N blocks, S steps each, H history rows` line;
 - the `[Duo] Memory plan` line.
 
-The history is one block larger than the 12-05 report's figures. Report the new figures as measured, and do not present a difference from the
-old ones as a change in the run.
+Report them beside the PR's computed figures at the top of this job. Do not present a difference from the 12-05 figures as a change in the
+run.
 
 **What it runs.** `hartsy video --duo-run-folder` with:
 
@@ -661,7 +666,7 @@ under a 54G scope cap. That keeps the host clear of the SwarmUI process.
 if $G/gate.sh 4090 | tee -a $G/logs/gate.log | grep -q '^GPU free$' && [ $(awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo) -ge 48 ]; then \
  (nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1 -lms 1000 > $G/logs/g2dry-gpu.csv & echo $! > $G/logs/smi.pid); \
  systemd-run --user --scope --unit=duo-g2-dry -p MemoryMax=54G -p MemorySwapMax=0 /usr/bin/time -v -o $G/logs/g2dry-time.log timeout 1500 \
-  env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 dotnet $CLI2 video -m duo-v1-distill --model-path $G/rel-d-mal \
+  env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 dotnet $CLI video -m duo-v1-distill --model-path $G/rel-d-mal \
    --duo-run-folder $G/run-g2-dry --frames 34 --steps 4 -b cuda --gpu 0 --width 320 --height 384 --duo-window-frames 51 --seed 1 \
    -o $G/out/g2-dry $KN > $G/logs/g2dry.log 2>&1; echo "exit $?" >> $G/logs/g2dry.log; kill $(cat $G/logs/smi.pid); \
  echo "GPU peak $(sort -n $G/logs/g2dry-gpu.csv | tail -1) MiB" >> $G/logs/g2dry.log; tail -6 $G/logs/g2dry.log; \
@@ -727,7 +732,7 @@ logs, the unit and the output `g3-...`.
 **Branch A, G2 degrades: the history window.** Upstream's default window is 144 frames (the `video` command's default too). The window
 counts whole 17-frame blocks. Try the windows in this order and keep the first one the memory plan accepts:
 
-| Window (frames) | History blocks kept before the fix | At PIN-2 |
+| Window (frames) | History blocks kept before the fix | After the fix (PIN) |
 |---|---|---|
 | 144 | 7 | one more; record it from the log |
 | 119 | 6 | one more; record it from the log |
@@ -737,7 +742,7 @@ counts whole 17-frame blocks. Try the windows in this order and keep the first o
 
 Under the old rule, 136 keeps the same as 144, so the ladder skips it.
 
-The middle column is the old rule. PIN-2 keeps one block more, so each window's history, and every refusal's figures, are larger than they
+The middle column is the old rule. The fix keeps one block more, so each window's history, and every refusal's figures, are larger than they
 were before the fix. For each window, record the `[Duo] ... history rows` line, or the refusal line, as measured.
 
 A refusal comes in seconds, before the merge. It is a result: record its line.
@@ -747,7 +752,7 @@ for WIN in 144 119 102 85 68; do
  if $G/gate.sh 4090 | tee -a $G/logs/gate.log | grep -q '^GPU free$' && [ $(awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo) -ge 48 ]; then
   ($G/sampler.sh $G/logs/g3-win$WIN-samples.csv "HartsyInference.Cli.dll video" $G/out/g3-win$WIN $G/rel-d-mal/realization/backbone & echo $! > $G/logs/sampler.pid)
   systemd-run --user --scope --unit=duo-g3-win$WIN -p MemoryMax=54G -p MemorySwapMax=0 /usr/bin/time -v -o $G/logs/g3-win$WIN-time.log timeout 7200 \
-   env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 dotnet $CLI2 video -m duo-v1-distill --model-path $G/rel-d-mal \
+   env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 dotnet $CLI video -m duo-v1-distill --model-path $G/rel-d-mal \
     --duo-run-folder $G/run-g2 --frames 340 --steps 4 -b cuda --gpu 0 --width 320 --height 384 --duo-window-frames $WIN --seed 1 \
     -o $G/out/g3-win$WIN $KN > $G/logs/g3-win$WIN.log 2>&1; E=$?; echo "exit $E" >> $G/logs/g3-win$WIN.log; kill $(cat $G/logs/sampler.pid)
   grep -E "needs about|does not fit|pass the cached forward|Memory plan" $G/logs/g3-win$WIN.log | tee -a $G/logs/g3-refusals.log
@@ -812,8 +817,10 @@ computed beside.
 - `--speech-device 0,cpu`: the recogniser on the 4090, the forced aligner on the CPU;
 - `--intent-split 36,28`.
 
-That job computed the split for window 51 beside the BF16 Realization's 6.47 GB, from before the eviction fix. At PIN-2 the history is one
-block larger, so the 4090's margin (0.47 GB computed) is smaller, and a refusal at open is more likely. Rerun as the refusal rules below say.
+That job computed the split for window 51 beside the BF16 Realization's 6.47 GB, from before the eviction fix, and left the 4090 a margin
+of 0.47 GB (computed). PR #1666 changes the figures (computed, to be confirmed by the box's plan lines): at J2's settings the Realization
+needs about 8.36 GB against the 9.34 GB available, which is about 1.89 GB less room. That is more than the margin, so a refusal naming the
+4090 is likely at window 51. The first rerun rule below (a smaller window) is then expected to be needed.
 
 **Host memory.** Merge-at-load holds the merged DiT in host memory: a `RssAnon` of 39.5 GiB in JOB B1. Beside it sit the Intent and the CPU
 aligner, which is about 5 GB in F32. J2 ran this route with the Intent; its host peak is not recorded. So:
@@ -847,7 +854,7 @@ if $G/gate.sh both | tee -a $G/logs/gate.log | grep -q '^GPU free$' && [ $(awk '
  (nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -lms 2000 > $G/logs/g4-gpu2s.log & echo $! > $G/logs/smi.pid); \
  systemd-run --user --scope --unit=duo-g4 -p MemoryMax=58G -p MemorySwapMax=0 /usr/bin/time -v -o $G/logs/g4-time.log \
   timeout -s INT -k 900 10800 env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
-  dotnet $CLI2 duo $G/script-g4 -m $MODEL4 --model-path $REL4 -b cuda --gpu 0 --width 320 --height 384 --steps $STEPS4 --window-frames $WIN4 \
+  dotnet $CLI duo $G/script-g4 -m $MODEL4 --model-path $REL4 -b cuda --gpu 0 --width 320 --height 384 --steps $STEPS4 --window-frames $WIN4 \
    --seed 1 --intent-quant q4_k --intent-quant-cache $Q4 --intent-devices cuda:1 --intent-split $SPLIT4 --max-intent-tokens 4096 --max-chunks $MAXC4 \
    --speech-engine qwen3-asr --speech-model $SPEECH --speech-device 0,cpu -o $G/out/g4 $KN $PC4 > $G/logs/g4.log 2>&1; \
  echo "exit $?" >> $G/logs/g4.log; sleep 10; kill $(cat $G/logs/sampler.pid) $(cat $G/logs/smi.pid); \
@@ -865,8 +872,12 @@ clip cut by the timeout is shorter than asked, which is why the projection comes
 **Refusals at open are results.** An open refusal takes a few minutes. Allow at most two reruns, in this order, each with `-o $G/out/g4r1`
 (then `g4r2`), logs `g4r1*` (then `g4r2*`) and units `duo-g4r1` (then `duo-g4r2`):
 
-1. If `WIN4` is above 51 and the refusal names the 4090, rerun with `WIN4=51`.
-2. Otherwise, per the ASR-fit job:
+1. If the refusal names the 4090, rerun with a smaller window:
+   - `WIN4=51` if `WIN4` was above 51;
+   - `WIN4=34` (the smallest the CLI takes) if it was 51.
+
+   A run at window 34 keeps less history than J2's 51, and less than G2 and G3 measured. Say so beside the clip.
+2. If the rerun is refused again, or the first refusal names the 3060, follow the ASR-fit job:
    - if the refusal names the 4090, rerun with `SPLIT4=35,29`;
    - if it names the 3060, rerun with `SPLIT4=37,27`.
 
@@ -895,7 +906,7 @@ Do not retry it.
   - the mean `asr_ms`, `intent_ms`, `denoise_ms` and `decode_ms`;
   - the mean and worst `real_time_factor`.
 - **Memory:**
-  - the `history rows` and `Memory plan` lines (new figures at PIN-2);
+  - the `history rows` and `Memory plan` lines (new figures after the fix);
   - the host `RssAnon` and `RssFile` peaks from `g4-samples.csv`;
   - `bounds.sh` per chunk;
   - the 4090's peak from `g4-gpu2s.log`.
@@ -978,15 +989,15 @@ Edit this file if G0 changed a path: `intentQuantCache` is `$Q4`, written relati
 
 ```
 if $G/gate.sh both | tee -a $G/logs/gate.log | grep -q '^GPU free$'; then \
- cd $WT2 && ($G/sampler.sh $G/logs/g5-samples.csv "HartsyInference.API.dll" $G/out/g5 $RDI8/realization/merged $Q4 $B/intent & echo $! > $G/logs/sampler.pid); \
+ cd $WT && ($G/sampler.sh $G/logs/g5-samples.csv "HartsyInference.API.dll" $G/out/g5 $RDI8/realization/merged $Q4 $B/intent & echo $! > $G/logs/sampler.pid); \
  systemd-run --user --scope --unit=duo-g5 -p MemoryMax=52G -p MemorySwapMax=0 /usr/bin/time -v -o $G/logs/g5-time.log timeout 5400 \
    env HOME=$G/home TMPDIR=$G/tmp HartsyInference__Backend=cuda CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
-   dotnet $API2 --urls http://127.0.0.1:5056 > $G/logs/g5-server.log 2>&1 & \
+   dotnet $API --urls http://127.0.0.1:5056 > $G/logs/g5-server.log 2>&1 & \
  for i in $(seq 1 90); do curl -sf http://127.0.0.1:5056/health > /dev/null && break; sleep 2; done; echo "health after $i tries"; \
  curl -s http://127.0.0.1:5056/settings/engine/paths.allowDownloads | tee $G/logs/g5-settings.log; echo; \
  curl -s http://127.0.0.1:5056/settings/engine/paths.modelsRoot | tee -a $G/logs/g5-settings.log; echo; \
  grep -q '"value":false' $G/logs/g5-settings.log && grep -q '"value":"/mnt/model-storage"' $G/logs/g5-settings.log && echo "settings ok" && \
- timeout 5100 dotnet $LIVE2 --url ws://127.0.0.1:5056/v1/native/duo/ws --open $G/live/open-int8.json --portrait $G/portrait/standin.png \
+ timeout 5100 dotnet $LIVE --url ws://127.0.0.1:5056/v1/native/duo/ws --open $G/live/open-int8.json --portrait $G/portrait/standin.png \
    --wav $G/script-g4/user.wav --seconds 60 --gap 6 --turns vad --out $G/out/g5 --max-chunks 12 --idle-seconds 900 --timeout-seconds 5000 \
    > $G/logs/g5-client.log 2>&1; echo "client exit $?" >> $G/logs/g5-client.log; \
  systemctl --user kill --signal=INT duo-g5.scope; sleep 30; systemctl --user stop duo-g5.scope; kill $(cat $G/logs/sampler.pid); \
@@ -1023,7 +1034,7 @@ Take G4's final command (after any rerun), with these changes:
 - `--max-chunks 6`, `timeout -s INT -k 900 3600`;
 - `-o $G/out/g6`, unit `duo-g6`, logs `g6*`.
 
-G0's and G0b's fifth option check covered this command line, for the distilled BF16 release. At PIN-2 the history is one block larger
+G0's (or G0b's) fifth option check covered this command line, for the distilled BF16 release. At PIN the history is one block larger
 than in J3's figures below.
 
 **A memory-plan refusal at open is the expected result.** At J3, 448x640 was refused, needing 11.99 GB against 10.46 GB available. Report
@@ -1034,7 +1045,7 @@ Commit to `box-results/duo-closeout/G6/` and push.
 
 ## Afterwards
 
-Leave `$WT`, `$WT2`, `$RW` and `$G` in place. Report one table to the manager, with one row per job and these columns:
+Leave `$WT`, `$WT`, `$RW` and `$G` in place. Report one table to the manager, with one row per job and these columns:
 
 - the pin;
 
@@ -1051,7 +1062,7 @@ Add the results branch's last commit SHA.
 
 ## Filled in by the box, and not verified from source
 
-In G0 (and G0b for the PIN-2 items), report one line of evidence for each item below: the command output, the log line or the file that
+In G0 (and G0b if it ran), report one line of evidence for each item below: the command output, the log line or the file that
 settles it, or "not settled" with what was seen. An item that turns out wrong is a stop-and-report, not a guess.
 
 **Filled in by the box:**
@@ -1062,7 +1073,7 @@ settles it, or "not settled" with what was seen. An item that turns out wrong is
 3. `M1` and J6's whole command line: J6's `-m`, Q4_K cache and flags.
 4. `RI8`: that it is J6's folder and holds the Q7 repack. Settled from the manifest's `full_precision` and `lora_sha256`, and J6's
    `--model-path`.
-5. PIN-2: the SHA the manager sets in G2, and that it contains PIN-1.
+5. `PIN` (`adfb3a5…`): `git rev-parse HEAD` in `$WT`, and the `PIN contains e5be475` line.
 
 **Not verified from source, or a choice made in this job:**
 
@@ -1080,7 +1091,7 @@ settles it, or "not settled" with what was seen. An item that turns out wrong is
 14. The live client's frame layout, `frames/frame_%06d.png` from frame 0, is copied from the live job text.
 15. Whether the API server accepts `modelPath` `scratch/duo-closeout/rel4-distill`, a folder of links under the models root.
 16. The G1 warm-up (a filler read, then the drop) and its start-state check are this job's design, confirmed by the manager.
-17. The `36,28` split and `--speech-device 0,cpu` were computed beside the BF16 Realization at window 51 before the eviction fix. At PIN-2
+17. The `36,28` split and `--speech-device 0,cpu` were computed beside the BF16 Realization at window 51 before the eviction fix. At PIN
     the history is one block larger.
 18. The G4 projection's per-chunk figure is J2's 215 s, from before the fix and for the causal release, scaled by 5/3 for the distilled
     release.
