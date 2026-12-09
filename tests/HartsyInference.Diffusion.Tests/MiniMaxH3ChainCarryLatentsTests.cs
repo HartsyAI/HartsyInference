@@ -25,6 +25,59 @@ public sealed class MiniMaxH3ChainCarryLatentsTests(ITestOutputHelper output)
     /// <summary>The shortest chain the planner accepts: two 73-frame segments over a 39-frame carry (three with 141).</summary>
     private const int Size = 64, SegmentFrames = 73, TwoSegments = 107, ThreeSegments = 141, Context = 39;
 
+    /// <summary>Tensor events of the two-segment chain on main (<c>00c35f682</c>), recorded before this change.</summary>
+    private const int MainTwoSegmentEvents = 11160;
+
+    /// <summary>Each later segment's head is bit for bit the previous segment's final video latent, last 12 latent frames
+    /// (rows <c>[10 * frameRows, 22 * frameRows)</c> of 22): read from the <c>diagnostics.h3Dump</c> file of that latent, which
+    /// still holds the previous segment's when the next segment's head is prepared.</summary>
+    [Fact]
+    public void EachHeadIsThePreviousSegmentsFinalLatentTail()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "h3-carry-" + Guid.NewGuid().ToString("N"));
+        int latentT = MiniMaxH3Geometry.VideoLatentFrames(SegmentFrames);
+        int carried = MiniMaxH3Geometry.VideoLatentFrames(Context);
+        List<(float[] Head, float[] Expected)> pairs = [];
+        try
+        {
+            using CpuBackend backend = new();
+            using MiniMaxH3TinyVideoEncoder encoder = new();
+            using MiniMaxH3RecipePipeline recipe = MiniMaxH3TinyRecipe.BuildPipeline(backend, encoder.Encoder,
+                chainCarryLatents: true, videoSourceSink: rows =>
+                {
+                    float[] previous = ReadFloats(Path.Combine(dir, "video_latent_final.bin"));
+                    int perFrame = previous.Length / latentT;
+                    pairs.Add((ReadRows(rows), previous[((latentT - carried) * perFrame)..]));
+                });
+            using (KnobProfile.Create("h3-carry-dump").With(EngineKnobs.H3Dump, dir).Push())
+            {
+                Generate(recipe, ThreeSegments, CancellationToken.None);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        Assert.Equal(2, pairs.Count);
+        foreach ((float[] head, float[] expected) in pairs)
+        {
+            Assert.Equal(expected.Length, head.Length);
+            Assert.Equal(expected, head);
+        }
+    }
+
+    private static float[] ReadFloats(string path)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        float[] values = new float[bytes.Length / sizeof(float)];
+        Buffer.BlockCopy(bytes, 0, values, 0, values.Length * sizeof(float));
+        return values;
+    }
+
     /// <summary>The knob is off by default, and a chain left at the default makes the same frames and the same tensors as
     /// one with the carry forced off. The printed hash is compared against main's by hand (see the PR): a pinned CPU hash
     /// would break on another machine's SIMD path.</summary>
@@ -39,6 +92,9 @@ public sealed class MiniMaxH3ChainCarryLatentsTests(ITestOutputHelper output)
 
         Assert.Equal(off.Frames, byDefault.Frames);
         Assert.Equal(off.Events, byDefault.Events);
+        // Recorded by this request at the pin 00c35f682 (main) before this change. The tensor-event count does not depend on
+        // the SIMD path, so any allocation added to the default path fails here.
+        Assert.Equal(MainTwoSegmentEvents, byDefault.Events);
         // Off, the head is the encode of the decoded tail: one encoder upload, three 17-frame chunks.
         Assert.Contains("video encoder upload", byDefault.Lines[3]);
         Assert.Contains("video encode chunk", byDefault.Lines[3]);
