@@ -233,6 +233,16 @@ public sealed class MiniMaxH3ChainTests
     }
 
     [Fact]
+    public void ChainPlanLogNamesSegmentsCarryAndEndFrameLanding()
+    {
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan = MiniMaxH3ChainPlanner.Plan(107, 39, 73);
+        Assert.Equal("Long-form chain: 107 frames as 2 segment(s) of up to 73f [73, 73] with a 39-frame carry; "
+            + "end frame on segment 1 at frame 72 (output frame 106).",
+            MiniMaxH3RecipePipeline.DescribeChainPlan(plan, 73, hasEndFrame: true));
+        Assert.EndsWith("39-frame carry.", MiniMaxH3RecipePipeline.DescribeChainPlan(plan, 73, hasEndFrame: false));
+    }
+
+    [Fact]
     public void SegmentSeedsStayNonNegativeAndDistinctAcrossTheIntWrap()
     {
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan = MiniMaxH3ChainPlanner.Plan(400, 39, 124);

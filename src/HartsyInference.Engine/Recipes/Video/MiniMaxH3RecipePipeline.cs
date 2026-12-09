@@ -1077,8 +1077,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan =
             MiniMaxH3ChainPlanner.Plan(totalFrames, request.ChainContextFrames, perSegment);
         int steps = settings.Steps;
-        Logs.Info($"[MiniMaxH3RecipePipeline] Long-form chain: {MiniMaxH3ChainPlanner.TotalFrames(plan)} frames as "
-            + $"{plan.Count} segment(s) of up to {perSegment}f with a {request.ChainContextFrames}-frame carry.");
+        Logs.Info("[MiniMaxH3RecipePipeline] " + DescribeChainPlan(plan, perSegment, request.VideoEndFrame is not null));
 
         int baseSeed = RecipeRequestMapper.MapSeed(request.Seed) ?? SeedGenerator.RandomSeed();
         int drivingSampleRate = request.VideoAudioReference is null ? 0
@@ -1095,6 +1094,21 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     stepOffset: segment.Index * steps, totalSteps: plan.Count * steps);
             },
             cancel);
+    }
+
+    /// <summary>One line naming the chain plan: every segment length, the carry, and where a pinned end frame lands
+    /// (its segment, its index in that segment, and its index in the delivered assembly).</summary>
+    internal static string DescribeChainPlan(IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int segmentLimit,
+        bool hasEndFrame)
+    {
+        MiniMaxH3ChainPlanner.Segment last = plan[^1];
+        int total = MiniMaxH3ChainPlanner.TotalFrames(plan);
+        string text = $"Long-form chain: {total} frames as {plan.Count} segment(s) of up to {segmentLimit}f "
+            + $"[{string.Join(", ", plan.Select(static segment => segment.FrameCount))}] with a "
+            + $"{last.ContextFrames}-frame carry";
+        return hasEndFrame
+            ? text + $"; end frame on segment {last.Index} at frame {last.FrameCount - 1} (output frame {total - 1})."
+            : text + ".";
     }
 
     /// <summary>Runs <paramref name="plan"/> through <paramref name="generateSegment"/> and assembles the new frames
