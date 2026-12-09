@@ -287,6 +287,13 @@ two choices mean the decisions are not parity with upstream.
     between chunks. The same pair of runs measured the page-cache switch (`vram.dropResidentFilePages`): 11:36 on against 18:42 off, window 34, int8 causal, 6 chunks. At the end of chunk 2 the 4090 had 2,070 MiB (2.17 GB) free for the Intent's 1.60 GB forward; with window 51's 1,802 MiB more history it would have had
     268 MiB, which is what both window-51 arms found (344 to 508 MB free). The figures are the end of each chunk's line (after decode and speak), not each
     forward's.
+  - **Which check refuses, and on which figure.** The plan is checked twice at open and the first check is the one that fires for a window the
+    plan cannot hold. Step 5 reads the device with the Intent's weights placed and before its KV and still (G1: 10.63 GB available); step 7 reads it
+    after them (G1: 9.22 GB, the KV and still being 1.41 GB). The window-51 conversation needs 6.10 + 3.00 + 1.60 = 10.70 GB, so it is refused at step 5
+    with 10.63 GB, by 0.07 GB, after the Intent's load (about 96 s) and before its prefix forward; a card with 0.07 GB more would pass step 5 and be
+    refused at step 7 on 9.22. Both are open-time refusals, before any Intent forward and any Realization block. The 9.22 GB in the G1 log is step 7 of the
+    run that failed before this plan existed. The qwen3-asr 36,28 conversation (history 4.21 GB, 7.99 GB available with the recogniser's 4.09 GB) is refused
+    at step 5 the same way.
   - **Host memory.** Before the Intent loads (after the Realization is built, so a load-time merge's copies are held) the service refuses a conversation
     whose host has too little room for it: `DuoConversationHostPlan` counts the Intent's fused gate and up copies at the packed size (Q4_K 8.8 GiB, Q5_K 10.7,
     Q6_K 12.8, Q8_0 16.6; any other block type at its own bytes per weight), the F32 embedding, its cut copy and the vision tower (5.5 GiB) and 2 GiB left to
