@@ -1,3 +1,5 @@
+using HartsyInference.Core.Backends;
+
 namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>
@@ -103,7 +105,7 @@ internal sealed class Qwen4PleLayer
     /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
     /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
     /// <param name="profile">When given, the table row reads are timed as their own stage (<c>qwen4.ple_rows</c>) under <c>diagnostics.stageProfile</c>.</param>
-    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, Core.Backends.IBackend? profile = null)
+    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null)
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
@@ -117,7 +119,7 @@ internal sealed class Qwen4PleLayer
         float[] emb = new float[T * _E];
         long[][] shifted = new long[_ngram][];
         for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
-        using Core.Backends.StageProfiler.Scope rowsStage = profile is null ? default : Core.Backends.StageProfiler.Begin(profile, "qwen4", "ple_rows");
+        using StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows");
         for (int order = 2; order <= _ngram; order++)
         {
             int headStart = (order - 2) * _headsPerNgram;

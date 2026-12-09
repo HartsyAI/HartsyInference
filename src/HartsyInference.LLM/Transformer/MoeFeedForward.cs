@@ -699,8 +699,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         float[] logits = new float[(long)n * e];
         List<int>[] expertTokens = new List<int>[e];
         List<float>[] expertWeights = new List<float>[e];
-        // moe.router covers steps 1 and 2: the router projection, its logits' readback and the host top-k routing. On a latent block the
-        // caller passes the logits, so this scope holds only the readback and routing and sits inside the caller's moe.routed scope.
+        // On a latent block the caller passes the logits, so this scope nests inside the caller's moe.routed scope.
         using (StageProfiler.Begin(backend, "moe", "router"))
         {
             if (_namedRouterW is not null)
@@ -730,7 +729,6 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         // 3. Output accumulator, seeded with the shared expert (if any).
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
         backend.Fill(output, 0f);
-        // moe.shared covers the shared expert, its sigmoid gate (with the gate's readback) and the scatter into the accumulator.
         if (FoldsSharedExpert)
         {
             using (StageProfiler.Begin(backend, "moe", "shared"))
@@ -1006,8 +1004,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         for (int ex = 0; ex < e; ex++)
             for (int j = 0; j < expertTokens[ex].Count; j++) _offIds[fill++] = ex;
 
-        // moe.plan covers the scheduling plan, the pre-run cache admission and the post-layer admission (AfterLayer); none of the scopes
-        // below nest with it. The expert scopes (moe.host_gather, moe.device_experts, moe.host_experts) are likewise disjoint.
+        // The moe.plan, moe.host_gather, moe.device_experts and moe.host_experts scopes are disjoint, so their times add.
         int distinct;
         using (StageProfiler.Begin(backend, "moe", "plan"))
             distinct = ExpertScheduler.Plan(offload.Cache, _offIds.AsSpan(0, pairs), _offloadLayer, 0, e, offload.Policy, _offCounts,
@@ -1063,8 +1060,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
 
             // 2. Device experts: resident ones, and misses large enough to stream.
-            // moe.device_experts covers the whole loop: gather, the expert, scatter-add and any streamed upload. Its closing sync waits for
-            // the queued work, so the host experts below no longer overlap the device when the profiler is on.
+            // The scope's closing sync waits for queued work, so host experts stop overlapping the device while profiling.
             using (StageProfiler.Begin(backend, "moe", "device_experts"))
             {
                 for (int i = 0; i < distinct; i++)
@@ -1087,7 +1083,6 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             // 3. Host experts, computed while the device runs, then combined one expert at a time.
             if (hostExperts > 0)
             {
-                // moe.host_experts covers the CPU experts, the upload of their outputs (the host tensor and its norm) and the scatter-add combine.
                 using StageProfiler.Scope hostExpertsScope = StageProfiler.Begin(backend, "moe", "host_experts");
                 ExpertProgram program = HostExpertProgram(_moe.Activation);
                 int[] hostPlan = _offHostPlan;

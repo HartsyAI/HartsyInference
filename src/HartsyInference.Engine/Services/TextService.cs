@@ -2053,19 +2053,16 @@ public sealed partial class TextService : ITextService, IDisposable
             placement.ExpertBudgetBytes, "[TextService]");
     }
 
-    /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
-    /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
-    /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
-    /// <summary>An expert cache size that two loads of one model agree on: <paramref name="bytes"/> rounded down to a multiple of 256 MiB.
-    /// The size read from free VRAM moves by a few MiB between loads, and with it which experts run on the device and which on the
-    /// host, whose kernels round differently: greedy output then differed between identical runs. Measured on a 24 GB card: ten loads
-    /// spread over 14 MiB, and two runs at one fixed size gave byte-identical logits.</summary>
+    /// <summary>Rounds an expert cache size down to a multiple of 256 MiB so two loads of one model split experts between device and host alike.</summary>
     internal static long StableExpertBudget(long bytes)
     {
         const long Step = 256L << 20;
         return bytes < Step ? bytes : bytes - bytes % Step;
     }
 
+    /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
+    /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
+    /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
     private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;

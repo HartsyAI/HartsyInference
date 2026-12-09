@@ -99,7 +99,7 @@ public static class TextPlacementDemandReader
     }
 
     /// <summary>The most device bytes a qwen4exp prefill holds. The trunk runs a long prompt in passes
-    /// (<see cref="Qwen4Model.PassRows"/>): a pass's attention scores are at most <see cref="Qwen4Model.PassMaskElements"/> per head, and
+    /// (<c>Qwen4Model.PassRows</c>): a pass's attention scores are at most <see cref="Qwen4Model.PassMaskElements"/> per head, and
     /// a pass is at most the square root of that many rows, each holding <paramref name="perRowBytes"/> of activations.</summary>
     private static long Qwen4PrefillBound(long heads, long perRowBytes)
     {

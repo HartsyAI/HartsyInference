@@ -72,12 +72,10 @@ public sealed partial class Qwen4Model
         // The history is uploaded token-major and reordered head-major on the backend.
         using Tensor qT = new(new TensorShape(1, Hq, T, hd), DType.F32);
         be.Permute0213(qT, qRot, T, Hq, hd);
-        using Tensor kHist = HostMath.Tensor(keys.Data(total), total, Hkv, hd);
-        using Tensor vHist = HostMath.Tensor(values.Data(total), total, Hkv, hd);
         using Tensor kHead = new(new TensorShape(1, Hkv, total, hd), DType.F32);
         using Tensor vHead = new(new TensorShape(1, Hkv, total, hd), DType.F32);
-        be.Permute0213(kHead, kHist, total, Hkv, hd);
-        be.Permute0213(vHead, vHist, total, Hkv, hd);
+        using (Tensor kHist = HostMath.Tensor(keys.Data(total), total, Hkv, hd)) be.Permute0213(kHead, kHist, total, Hkv, hd);
+        using (Tensor vHist = HostMath.Tensor(values.Data(total), total, Hkv, hd)) be.Permute0213(vHead, vHist, total, Hkv, hd);
         using Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total);
         using Tensor ctxHead = new(new TensorShape(1, Hq, T, hd), DType.F32);
         be.ScaledDotProductAttention(ctxHead, qT, kHead, vHead, maskT, 1f / MathF.Sqrt(hd));

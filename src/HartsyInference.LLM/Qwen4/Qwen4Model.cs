@@ -127,7 +127,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0)
                     bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             }
-            // The gated-residual projections are F32 tensors that upload on first use (about 1.4 GB on the 35B).
+            // The gated-residual projections are F32 tensors that upload on first use.
             foreach (KeyValuePair<string, Tensor> kv in _tensors)
             {
                 if (kv.Key.Contains("hyper_connection", StringComparison.Ordinal))
@@ -619,7 +619,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <paramref name="maxRows"/>, and few enough that the attention mask of the last pass (its rows times every row before it) stays within
     /// <see cref="PassMaskElements"/>. A one-pass prefill builds a mask of prompt times prompt elements, which passes the array limit near
     /// 46,000 tokens.</summary>
-    public static int PassRows(int start, int count, int maxRows)
+    internal static int PassRows(int start, int count, int maxRows)
     {
         long total = (long)start + count;
         return (int)Math.Max(1, Math.Min(maxRows, PassMaskElements / Math.Max(1, total)));
