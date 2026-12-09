@@ -90,7 +90,7 @@ Gates for ✅:
 | Cosmos-Predict2 @bc1946fd79 | 2B and 14B × t2i and video2world (480/720 × 10/16 fps) | Cosmos DiT | P6 t2i, P8 v2w | ✅ Swarm | — (Anima 2B only, [image](MODEL_STATUS_IMAGE.md#anima)) |
 | Anima-LLLite @5b79999eea | 10 patches: any-test ×4, depth, inpaint v1/v2, lineart, pose, scribble | Cosmos DiT, control base | P6 | ✅ Swarm | — |
 | Qwen-Image-Layered @02130716aa | bf16, fp8mixed; RGBA VAE | layered output | P6 | ✅ Swarm | — |
-| LongCat-Image @d49457a376 | base, edit, edit-turbo | — | P6 | ✅ Swarm | — |
+| LongCat-Image @d49457a376 | base, edit, edit-turbo | — | P6 | ✅ Swarm | base: [image](MODEL_STATUS_IMAGE.md) (🔧); edit, edit-turbo: — |
 | JoyAI-Image-Edit @8010e7b4c2 | DiT bf16/int8; qwen3vl-8b bf16/int8; wan2.1 VAE | — | P6 | ✅ Swarm | — |
 | NewBie-Image-Exp0.1 @ae96af8db0 | DiT; gemma-3-4b; jina-clip-v2 | Jina-CLIP-v2 tower | P6 | ✅ Swarm | — |
 | Ovis-Image @b7d0cb855e | DiT; ovis-2.5 | — | P6 | ✅ Swarm | — |

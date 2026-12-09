@@ -202,6 +202,13 @@ no bug, any more than one bad seed was proof there was one.
   low-contrast and loses composition (Ideogram 4 at 1/64). Tell: clean with `numerics.ditF16=false`, no Inf/NaN
   anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. A whole-stream damp read
   through LayerNorm (Chroma/Flux) is the same identity; it is safe only while the stream variance dwarfs `eps/c²`.
+- **The damped F16 block loop goes non-finite at low sigma on LongCat-Image, and Ovis-Image disables it too: the cause is not found.**
+  On the released LongCat weights (bf16, block-streamed, RTX 3060, 1024², same input and text rows) one forward each at sigma 1.0 (twice),
+  0.95 and 0.9 is finite, and every forward at 0.85 and below (down to 0.1) is entirely non-finite, so it is deterministic and
+  sigma-dependent, not a streaming or state problem. `numerics.ditF16=false` is finite and gives a coherent image. The F16 loop is about
+  1.6x faster per forward (3.3 s against 5.4 s warm). Not bisected to a tensor: the first thing to check is the modulation and gate
+  outputs of the AdaLN-Zero linears and the residual damp, which a model without a pooled vector reaches at a different scale than Flux.1.
+  `FluxConfig.LongCatImage` sets `AllowF16Loop = false`. `LongCatImagePipeline` logs per-stage `non-finite` counts under `diagnostics.logLevel=debug`.
 - **YaRN RoPE needs HF's dimension-index ramp + `attention_factor` mscale** (Lens: 1.3466×), not a
   wavelength ramp.
 - **Phi head_dim=96** (non-power-of-two) hit an infinite CUDA fallback recursion; pad the flash-attn

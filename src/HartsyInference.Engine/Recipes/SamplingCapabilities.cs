@@ -65,6 +65,7 @@ public static class SamplingCapabilities
         ["kandinsky5"] = FullSeam,
         ["krea2"] = FullSeam,
         ["lens"] = FullSeam,
+        ["longcat-image"] = FullSeam,
         ["mage-flow"] = FullSeam,
         ["moss-image"] = FullSeam,
         ["omnigen2"] = FullSeam,

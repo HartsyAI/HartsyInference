@@ -50,6 +50,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
 
     public MiniMaxH3Config Config => _config;
 
+    /// <summary>The self-attention layer every block's attention call goes through, dense and chunked; tests plan and run
+    /// against it rather than a copy of its config.</summary>
+    internal AttentionLayer SelfAttention => _attention;
+
     /// <summary>Residual-stream dtype. F32 by default and <b>F32 is what ships</b> — <c>MiniMaxH3Recipe</c> pins it
     /// there because this DiT's stream genuinely leaves 16-bit range on real weights (the residual reaches ~2.7e6 by
     /// the last block), and BF16, while it holds that range, falls off the native fp8 GEMM guard for a large
@@ -1186,7 +1190,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                     using Tensor attnChunk = new Tensor(new TensorShape(1, heads, c, hd), DType.F32);
                     // A tiled Duo bias supplies this query tile's [c, seq] rows, borrowed: the caller owns and reuses them.
                     Tensor? tileMask = biasTile?.Invoke(r0, c);
-                    backend.ScaledDotProductAttention(attnChunk, qc, kFull, vFull, tileMask, 1f / MathF.Sqrt(hd));
+                    // Through the layer, as the dense Attention goes, so its numerics, refusals and profiler scope apply here
+                    // too. kFull and vFull serve every chunk, so nothing is consumed; attnChunk is written in place.
+                    _attention.AttendHeadMajorOperands(backend, qc, kFull, vFull, new AttentionCallContext { Bias = tileMask },
+                        OperandOwnership.None, output: attnChunk);
                     using Tensor merged = new Tensor(new TensorShape(c, inner), DType.F32);
                     backend.Permute0213(merged, attnChunk, heads, c, hd);
                     using Tensor outChunk = new Tensor(WithFirstDim(x.Shape, c), BodyDType);
