@@ -105,7 +105,8 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// when unsharded and the DiT streams per op instead (the bf16 build, or a request whose activations do not fit
     /// beside it, <see cref="StreamTransformer"/>). A request-streamed DiT is charged the one weight in flight,
     /// <see cref="StreamedUploadBytes"/>; the bf16 build, which has always streamed, is charged nothing, as before. A
-    /// pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current free VRAM the DiT is about to claim, on top of the activation floor it also needs.</summary>
+    /// pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current free VRAM the DiT
+    /// is about to claim, on top of the activation floor it also needs.</summary>
     public long EstimateResidentWeightBytes()
     {
         if (DitShardBackend is not null)
