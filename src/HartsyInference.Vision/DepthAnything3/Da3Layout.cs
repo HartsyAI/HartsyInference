@@ -49,8 +49,9 @@ internal sealed record Da3Layout(string Root, bool Official)
     }
 
     /// <summary>The backbone's tensors by the Hugging Face DINOv2 names <see cref="Dinov2VisionEncoder"/> reads, with Q and K (their rows, biases and norms) permuted
-    /// per head for the blocks that rotate them, so the rotation is the engine's rotate-half (<see cref="Da3RopeTables"/>). Nothing else is copied.</summary>
-    public Dictionary<string, Tensor> BackboneWeights(IReadOnlyDictionary<string, Tensor> weights, Da3Preset preset)
+    /// per head for the blocks that rotate them, so the rotation is the engine's rotate-half (<see cref="Da3RopeTables"/>). Nothing else is copied; the permuted copies join
+    /// <paramref name="owned"/>, which the caller disposes.</summary>
+    public Dictionary<string, Tensor> BackboneWeights(IReadOnlyDictionary<string, Tensor> weights, Da3Preset preset, ICollection<Tensor> owned)
     {
         Dictionary<string, Tensor> backbone;
         if (Official)
@@ -71,23 +72,29 @@ internal sealed record Da3Layout(string Root, bool Official)
             string layer = $"encoder.layer.{i}.attention.";
             foreach (string part in new[] { "attention.query", "attention.key" })
             {
-                backbone[layer + part + ".weight"] = PermuteHeads(backbone[layer + part + ".weight"], headDim, order);
-                backbone[layer + part + ".bias"] = PermuteHeads(backbone[layer + part + ".bias"], headDim, order);
+                backbone[layer + part + ".weight"] = Own(PermuteHeads(backbone[layer + part + ".weight"], headDim, order), owned);
+                backbone[layer + part + ".bias"] = Own(PermuteHeads(backbone[layer + part + ".bias"], headDim, order), owned);
             }
             foreach (string norm in new[] { "q_norm", "k_norm" })
             {
-                backbone[layer + norm + ".weight"] = PermuteHeads(backbone[layer + norm + ".weight"], headDim, order);
-                backbone[layer + norm + ".bias"] = PermuteHeads(backbone[layer + norm + ".bias"], headDim, order);
+                backbone[layer + norm + ".weight"] = Own(PermuteHeads(backbone[layer + norm + ".weight"], headDim, order), owned);
+                backbone[layer + norm + ".bias"] = Own(PermuteHeads(backbone[layer + norm + ".bias"], headDim, order), owned);
             }
         }
         return backbone;
+    }
+
+    private static Tensor Own(Tensor tensor, ICollection<Tensor> owned)
+    {
+        owned.Add(tensor);
+        return tensor;
     }
 
     /// <summary>A copy of <paramref name="source"/> (<c>[heads·headDim, ...]</c> rows, or a <c>[headDim]</c> norm) whose rows are reordered within each head:
     /// new row <c>j</c> is old row <c>order[j]</c>.</summary>
     internal static unsafe Tensor PermuteHeads(Tensor source, int headDim, int[] order)
     {
-        Tensor f32 = Dinov2VisionEncoder.F32(source);
+        Tensor f32 = Dinov2VisionEncoder.F32(source);   // a widened copy for a 16-bit source, disposed below
         long rows = f32.Shape[0], rowWidth = f32.ElementCount / rows;
         if (rows % headDim != 0)
             throw new InvalidDataException($"A {f32.Shape} tensor does not split into heads of {headDim} rows.");
@@ -102,6 +109,7 @@ internal sealed record Da3Layout(string Root, bool Official)
                 for (long c = 0; c < rowWidth; c++) to[c] = from[c];
             }
         }
+        if (!ReferenceEquals(f32, source)) f32.Dispose();
         return result;
     }
 }

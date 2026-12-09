@@ -18,6 +18,7 @@ internal sealed class Da3DualHead
 {
     private const float PositionRatio = 0.1f;
     private const float NormEps = 1e-5f;   // torch's LayerNorm default
+    private const int MaxCachedPositions = 16;
 
     private readonly int _features;
     private readonly DptHead _main;
@@ -166,7 +167,10 @@ internal sealed class Da3DualHead
         int views = (int)x.Shape[0], channels = (int)x.Shape[1], height = (int)x.Shape[2], width = (int)x.Shape[3];
         (int, int, int, int, int) key = (channels, height, width, imageHeight, imageWidth);
         if (!_positions.TryGetValue(key, out float[]? embedding))
+        {
+            if (_positions.Count >= MaxCachedPositions) _positions.Clear();   // a run uses a handful of shapes; a long-lived service must not keep every size it saw
             _positions[key] = embedding = PositionEmbedding(channels, width, height, imageWidth, imageHeight);
+        }
         using Tensor table = new(x.Shape, DType.F32);
         Span<float> dst = table.AsSpan<float>();
         for (int v = 0; v < views; v++) embedding.CopyTo(dst.Slice(v * embedding.Length, embedding.Length));

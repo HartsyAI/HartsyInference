@@ -36,11 +36,12 @@ public sealed class Da3BackboneOutput : IDisposable
 /// Blocks before <see cref="Da3Preset.AltStart"/> and every even block after it run each view on its own; every odd block after it runs all views as one sequence. At
 /// <c>AltStart</c> the CLS token of each view becomes a learned camera token (the reference view's own, the others' shared one). From <c>AltStart - 1</c> a reference view
 /// is moved to the front when three or more views are given. A tap concatenates the last per-view block's output and the normed current output.</summary>
-public sealed class Da3Backbone
+public sealed class Da3Backbone : IDisposable
 {
     private readonly Da3Preset _preset;
     private readonly Dinov2VisionEncoder _encoder;
     private Tensor? _cameraToken;   // [1, 2, C]
+    private readonly List<Tensor> _owned = [];   // the permuted Q/K copies made at load
     private int _headDim;
 
     public Da3Backbone(Da3Preset preset)
@@ -54,8 +55,18 @@ public sealed class Da3Backbone
     /// <summary>Loads the backbone from an official or Comfy-Org checkpoint's tensors.</summary>
     internal void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, Da3Layout layout)
     {
-        _encoder.LoadWeights(layout.BackboneWeights(weights, _preset));
+        ReleaseOwned();
+        _encoder.LoadWeights(layout.BackboneWeights(weights, _preset, _owned));
         _cameraToken = Dinov2VisionEncoder.F32(weights[layout.BackboneKey(layout.CameraTokenName)]);
+    }
+
+    /// <summary>Frees the permuted copies made at load; the other tensors are the loader's. Free the weights from a device first.</summary>
+    public void Dispose() => ReleaseOwned();
+
+    private void ReleaseOwned()
+    {
+        foreach (Tensor copy in _owned) copy.Dispose();
+        _owned.Clear();
     }
 
     public IEnumerable<Tensor> EnumerateWeights()

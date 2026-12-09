@@ -65,7 +65,7 @@ internal sealed class Da3CameraDecoder
     /// <summary>The pose encodings <c>[views·9]</c>, view-major: translation, quaternion (x, y, z, w), field of view along the height and along the width (radians).</summary>
     public float[] Forward(IBackend backend, Tensor cameraToken)
     {
-        int views = (int)cameraToken.Shape[0], width = (int)cameraToken.Shape[1];
+        int views = (int)cameraToken.Shape[0];
         Tensor h = Linear(backend, cameraToken, _w0!, _b0!, relu: true);
         Tensor h2 = Linear(backend, h, _w1!, _b1!, relu: true);
         h.Dispose();
@@ -81,7 +81,6 @@ internal sealed class Da3CameraDecoder
             q.Slice(v * 4, 4).CopyTo(encoding.AsSpan(v * 9 + 3, 4));
             f.Slice(v * 2, 2).CopyTo(encoding.AsSpan(v * 9 + 7, 2));
         }
-        _ = width;
         return encoding;
     }
 

@@ -42,6 +42,9 @@ public sealed class Da3Model : IDisposable
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
         ArgumentNullException.ThrowIfNull(weights);
+        // Only F32 is read in place: another dtype would be widened into copies nothing frees, and the official releases are F32.
+        foreach ((string key, Tensor tensor) in weights)
+            if (tensor.DType != DType.F32) throw new NotSupportedException($"Depth Anything 3 takes F32 weights; '{key}' is {tensor.DType}.");
         Da3Layout layout = Da3Layout.Detect(weights);
         _backbone.LoadWeights(weights, layout);
         _head.LoadWeights(weights, layout.Root + "head");
@@ -73,8 +76,6 @@ public sealed class Da3Model : IDisposable
         return new Da3Prediction(head, pose, cameras, features.ReferenceView);
     }
 
-    /// <summary>Nothing to release: the weights are borrowed from the loader that read them.</summary>
-    public void Dispose()
-    {
-    }
+    /// <summary>Frees the permuted Q/K copies made at load; the other weights are borrowed from the loader that read them. Free the weights from a device first.</summary>
+    public void Dispose() => _backbone.Dispose();
 }
