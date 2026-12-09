@@ -1475,6 +1475,18 @@ public static class GenerationDispatch
         {
             extra[HartsyInference.Engine.Features.RequestExtras.ReduxApplyStart] = reduxApplyStart;
         }
+        (string Flag, string Key)[] layeredNumbers =
+        [
+            ("layers", HartsyInference.Engine.Features.RequestExtras.LayeredLayers),
+            ("layer-resolution", HartsyInference.Engine.Features.RequestExtras.LayeredResolution),
+        ];
+        foreach ((string flag, string key) in layeredNumbers)
+        {
+            if (parameters.GetDoubleOrNull(flag) is { } value)
+            {
+                extra[key] = value;
+            }
+        }
         (string Flag, string Key)[] slgLists =
         [
             ("slg-uncond-layers", HartsyInference.Engine.Features.RequestExtras.SlgUncondSkipLayers),

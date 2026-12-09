@@ -1688,6 +1688,22 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Qwen-Image-Layered (Qwen, Apache-2.0 per the model card and the Comfy-Org repack's card): decomposes one image into RGBA
+                // layers. The Qwen-Image DiT with a layer-3D RoPE and an is_rgb timestep embedding, a four-channel VAE, and Qwen-Image's
+                // Qwen2.5-VL text encoder. The 20.5 GB fp8-mixed build is the default; the 40.9 GB bf16 build (sha256
+                // 736a424a7abe52613b1fb4445cad3cd4603dc00055ad5ec790e3b8b1550290fd) is the same checkpoint unquantized.
+                Id = "qwen-image-layered", Modality = img, DisplayName = "Qwen-Image-Layered", Architecture = "MMDiT (Qwen2.5-VL), RGBA layer decomposition", Status = vp,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Qwen-Image-Layered", RepoPath = "split_files/diffusion_models/qwen_image_layered_fp8mixed.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "e68c406b1bc08c97382a46dce6ed46699bc18a0f50422d97952ee4e8b63ad50a" },
+                    SideModels.Qwen2_5_VL_7B,
+                    SideModels.QwenImageLayeredVae,
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "hunyuan-image", Modality = img, DisplayName = "Hunyuan Image 2.1", Architecture = "17B MMDiT", Status = ok,
                 CliDrivable = true, // `hartsy image -m hunyuan-image` verified end-to-end 2026-07-21 (1024x1024;
                 // 2048x2048 still separately OOMs at VAE decode — see MODEL_STATUS_IMAGE.md). The former all-black
