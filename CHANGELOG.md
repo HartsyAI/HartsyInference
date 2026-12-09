@@ -3,6 +3,14 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.467
+
+- Qwen-Image-Layered (Qwen, Apache-2.0) splits an input image into RGBA layers through `hartsy image -m qwen-image --init-image` with `--layers` and `--layer-resolution`, writing each layer as a `layer-NN.png` next to the composite; it ran on a 12 GB RTX 3060 for one 4-step probe only (about 330 s per step), and an empty prompt is encoded as is because the engine cannot caption the image the way upstream does.
+
+## alpha.466
+
+- Ovis-Image (AIDC-AI, 7B, Apache-2.0) text-to-image through `hartsy image -m ovis-image`: the Flux transformer now takes gated MLPs, a text RMSNorm, no pooled vector and text position ids, with a Qwen3-1.7B text encoder and the Flux.1 VAE; one 512x512 4-step image on the RTX 3060 (block-streamed), full-size run and reference image comparison still open.
+
 ## alpha.465
 
 - SenseNova-Loop-9B (Q4_K_M) tokenizes like the Hugging Face reference, no longer makes a 4 GB F32 copy of its embedding table, runs its hyper-connections and graph decode on the device (about 18.5 to 24.4 tok/s on a 12 GB RTX 3060) and sizes its KV cache to the request; Qwen3.5-family GGUFs no longer fall to 1.3 tok/s when the embedding table is not resident (Qwen3.5-9B Q4_K_M: 47.2 tok/s).

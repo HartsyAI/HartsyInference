@@ -57,6 +57,7 @@ public static class SamplingCapabilities
         // Fibo 2.0 samples with its own flow-matching Euler and refuses any named sampler or schedule.
         ["fibo2"] = SolverOwned,
         ["flux1"] = FullSeam,
+        ["ovis-image"] = FullSeam,
         ["flux2"] = FullSeam,
         ["flux3"] = FullSeam,
         ["hidream"] = FullSeam,

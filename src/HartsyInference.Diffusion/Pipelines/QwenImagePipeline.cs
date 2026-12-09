@@ -119,7 +119,9 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         IReadOnlyList<Adapters.QwenImageControlNetConditioning>? controlNets = null,
         WeightedTokenSequence? promptWeights = null,
         WeightedTokenSequence? negativeWeights = null,
-        ScheduledPrompt? promptSchedule = null)
+        ScheduledPrompt? promptSchedule = null,
+        QwenImageLayeredOptions? layered = null,
+        bool cfgNormalize = false)
     {
         ThrowIfDisposed();
         // A schedule whose branches collapse to one text is not scheduled and stays on the single-encode path.
@@ -146,14 +148,28 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                 throw new InvalidOperationException("editRefImages (Qwen-Image-Edit) requires a QwenImageVaeEncoder. Construct the pipeline with the overload that accepts one.");
             foreach (Tensor editRef in editRefImages!)
             {
-                if (editRef.Shape.Rank != 4 || editRef.Shape[0] != 1 || editRef.Shape[1] != 3
+                if (editRef.Shape.Rank != 4 || editRef.Shape[0] != 1 || editRef.Shape[1] != _vaeEncoder.InChannels
                     || editRef.Shape[2] % 16 != 0 || editRef.Shape[3] % 16 != 0 || editRef.Shape[2] == 0)
                 {
                     throw new ArgumentException(
-                        $"each edit reference must be [1, 3, refH, refW] with dims divisible by 16; got {editRef.Shape}.",
+                        $"each edit reference must be [1, {_vaeEncoder.InChannels}, refH, refW] with dims divisible by 16; got {editRef.Shape}.",
                         nameof(editRefImages));
                 }
             }
+        }
+        if (layered is not null)
+        {
+            // The layered DiT reads the condition image as its one reference, at the output's own size, and has no composition path:
+            // no img2img/inpaint noise start, no ControlNet, no second reference.
+            if (!_config.UseLayer3dRope)
+                throw new InvalidOperationException("Layered generation needs the Qwen-Image-Layered DiT (QwenImageConfig.Layered).");
+            if (editRefImages is not { Count: 1 } || editRefImages[0].Shape[1] != 4)
+                throw new ArgumentException("Layered generation takes exactly one RGBA condition image [1, 4, H, W].", nameof(editRefImages));
+            if (request is ImageToImageRequest || hasCn)
+                throw new InvalidOperationException("Layered generation does not combine with img2img, inpaint or ControlNet.");
+            if (editRefImages[0].Shape[2] != request.Height || editRefImages[0].Shape[3] != request.Width)
+                throw new ArgumentException(
+                    $"The condition image {editRefImages[0].Shape} must be the output size {request.Width}x{request.Height}.", nameof(editRefImages));
         }
 
         int seed = request.Seed ?? SeedGenerator.RandomSeed();
@@ -163,7 +179,11 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         int latentW = width / 8;
         int hPacked = latentH / _config.PatchSize;
         int wPacked = latentW / _config.PatchSize;
-        int imgSeqLen = hPacked * wPacked;
+        // Layered: the frames stack along the latent's height, so one tall latent packs, unpacks and takes noise exactly as diffusers'
+        // frame-major packing does (see QwenImageLayered). Without layers the stack is the single latent and nothing changes.
+        int frames = layered?.Frames ?? 1;
+        int stackedLatentH = latentH * frames;
+        int imgSeqLen = frames * hPacked * wPacked;
         int patchDim = _config.PatchSize * _config.PatchSize * _config.InChannels;
         int steps = request.Steps;
         float cfgScale = request.CfgScale;
@@ -439,14 +459,17 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         DenoiserProbe.Condition("cond.scheduled", scheduledCond);
         DenoiserProbe.Condition("uncond", uncondHidden);
 
-        TensorShape latentShape = new TensorShape(1, _config.InChannels, latentH, latentW);
+        TensorShape latentShape = new TensorShape(1, _config.InChannels, stackedLatentH, latentW);
         TensorShape packedShape = new TensorShape(1, imgSeqLen, patchDim);
 
         // Qwen-Image scheduler constants (Qwen/Qwen-Image scheduler_config.json) — NOT Flux's defaults:
         // max_image_seq_len 8192 (Flux 4096), max_shift 0.9 (Flux 1.15); base 256 / 0.5 match.
         // shift_terminal 0.02 is applied inside SetTimesteps below.
-        FlowMatchEulerDiscreteScheduler scheduler =
-            FlowMatchEulerDiscreteScheduler.FromMu(
+        // Qwen-Image-Layered's scheduler differs (its scheduler_config.json: linear time shift, no terminal stretch) and the pipeline hands it
+        // mu = sqrt(conditionTokens / 256); a linear shift of mu over linspace(1, 0, n + 1)[:-1] is the engine's static shift rule.
+        FlowMatchEulerDiscreteScheduler scheduler = layered is not null
+            ? new FlowMatchEulerDiscreteScheduler(shift: (float)QwenImageLayered.ConditionMu(hPacked * wPacked)).WithShift(request.SigmaShift)
+            : FlowMatchEulerDiscreteScheduler.FromMu(
                 FlowMatchEulerDiscreteScheduler.DynamicShiftMu(imgSeqLen, baseSeqLen: 256, maxSeqLen: 8192, baseShift: 0.5, maxShift: 0.9),
                 shiftTerminal: 0.02)
                 .WithShift(request.SigmaShift);
@@ -459,7 +482,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         if (isImg2Img && ReferenceEquals(VaeBackend, Backend))
             EvictResidentTransformer("img2img source VAE encode");
         (Tensor packedLatent, Tensor? packedSourceLatent) =
-            BuildInitialPackedLatent(request, scheduler, latentShape, packedShape, latentH, latentW, seed, startStep, keepSourceLatent: isMaskedInpaint);
+            BuildInitialPackedLatent(request, scheduler, latentShape, packedShape, stackedLatentH, latentW, seed, startStep, keepSourceLatent: isMaskedInpaint);
         Tensor? packedMask = null;
         if (isMaskedInpaint)
         {
@@ -779,13 +802,17 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
             Backend.PreloadWeights(cnPackedControls!);
         }
 
+        // Layered: the DiT's main grid is frame 0; the other layer frames ride as per-layer reference grids ahead of the condition image's.
+        (int H, int W)[] forwardRefGrids = layered is null
+            ? refGrids : QwenImageLayered.ForwardRefGrids(layered.Layers, hPacked, wPacked, refGrids);
+
         // CP dispatch: the loop body below stays identical either way — a CP step forks rank 1 onto a worker
         // (CfgBranchRunner), runs rank 0 here, and gathers both ranks' packed velocity rows in global order.
         Tensor Predict(Tensor input, Tensor hidden, Tensor? hiddenRank1, float normalizedT, DeviceFeatureCache? cache,
             Adapters.QwenImageControlNetResiduals? cnResiduals = null) =>
             cpEnabled
                 ? RunForwardContextParallel(input, hidden, hiddenRank1!, normalizedT, hPacked, wPacked, cpPlan!, cpExchange!)
-                : RunForward(input, hidden, normalizedT, hPacked, wPacked, refGrids, editRefTimestepZero, cache, ditSharded, cnResiduals);
+                : RunForward(input, hidden, normalizedT, hPacked, wPacked, forwardRefGrids, editRefTimestepZero, cache, ditSharded, cnResiduals);
 
         Logs.Info("Starting Qwen-Image denoising loop...");
         ReadOnlySpan<float> timesteps = scheduler.Timesteps;
@@ -929,6 +956,15 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                                 return new DenoisePrediction(cond, cond);
                             }
                             Tensor uncond = Predict(input, uncondHidden!, uncondHiddenRank1, stepT, stepUncondCache, cnResiduals);
+                            if (cfgNormalize)
+                            {
+                                // diffusers cfg_normalize: guided = uncond + cfg·(cond − uncond), rescaled per token to the conditional's L2 norm. The pair is
+                                // combined here, so the sampler takes it as a guidance-free step (the Lumina-2 pattern).
+                                Tensor guided = CfgHelper.ApplyCfgNormalized(uncond, cond, cfgScale);
+                                cond.Dispose();
+                                uncond.Dispose();
+                                return new DenoisePrediction(guided, guided);
+                            }
                             return new DenoisePrediction(cond, uncond, cfgScale);
                         }
                         finally
@@ -951,7 +987,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                 {
                     Tensor condPred = Predict(transformerInput, condHidden, condHiddenRank1, normalizedT, stepCondCache, cnResiduals);
                     Tensor uncondPred = Predict(transformerInput, uncondHidden!, uncondHiddenRank1, normalizedT, stepUncondCache, cnResiduals);
-                    noisePred = CfgHelper.ApplyCfg(uncondPred, condPred, cfgScale);
+                    noisePred = cfgNormalize ? CfgHelper.ApplyCfgNormalized(uncondPred, condPred, cfgScale) : CfgHelper.ApplyCfg(uncondPred, condPred, cfgScale);
                     uncondPred.Dispose();
                     condPred.Dispose();
                 }
@@ -998,7 +1034,14 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
             if (onProgress is not null)
             {
                 Tensor previewLatent = UnpackLatent(
-                    packedLatent, latentH, latentW, _config.InChannels, _config.PatchSize);
+                    packedLatent, stackedLatentH, latentW, _config.InChannels, _config.PatchSize);
+                if (layered is not null)
+                {
+                    // A preview is one picture: the composite frame (frame 0), not the tall stack.
+                    Tensor compositeFrame = QwenImageLayered.SliceFrame(previewLatent, 0, latentH);
+                    previewLatent.Dispose();
+                    previewLatent = compositeFrame;
+                }
                 onProgress.Invoke(new GenerationProgress(i + 1, steps, stepSw.Elapsed.TotalMilliseconds)
                 {
                     Latent = previewLatent,
@@ -1092,7 +1135,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
             FreeTransformerWeights();
         }
 
-        Tensor unpacked = UnpackLatent(packedLatent, latentH, latentW, _config.InChannels, _config.PatchSize);
+        Tensor unpacked = UnpackLatent(packedLatent, stackedLatentH, latentW, _config.InChannels, _config.PatchSize);
         packedLatent.Dispose();
 
         // Reclaim the denoise-loop activation pool BEFORE the decoder preload: the drain-free loop never
@@ -1126,6 +1169,27 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         VaeBackend.PreloadWeights(_vaeDecoder.EnumerateWeights());
         Logs.Info("Decoding latents to image (QwenImage 3D-causal VAE)...");
         Stopwatch vaeSw = Stopwatch.StartNew();
+        if (layered is not null)
+        {
+            // Frame 0 is the composite the model also denoises and the reference pipeline drops; frames 1…L are the layers, decoded one at
+            // a time (a decode holds every feature map of its image) through the RGBA head.
+            List<byte[]> layerPixels = new(layered.Layers);
+            for (int layer = 1; layer <= layered.Layers; layer++)
+            {
+                using Tensor frame = QwenImageLayered.SliceFrame(unpacked, layer, latentH);
+                using Tensor decodedLayer = _vaeDecoder.Decode(VaeBackend, frame);
+                layerPixels.Add(MingImagePipeline.ToRgbaBytes(decodedLayer));
+                VaeBackend.FreeActivations();
+            }
+            unpacked.Dispose();
+            vaeSw.Stop();
+            Logs.Info($"VAE decode of {layered.Layers} layers done in {vaeSw.ElapsedMilliseconds}ms");
+            layered.Result.AddRange(layerPixels);
+            sw.Stop();
+            Logs.Info($"Qwen-Image {opMode} complete in {sw.ElapsedMilliseconds}ms (seed={seed})");
+            // The layers (layered.Result) are the result; there is no single RGB image to return.
+            return ([], width, height, seed);
+        }
         Tensor image = _vaeDecoder.Decode(VaeBackend, unpacked);
         unpacked.Dispose();
         vaeSw.Stop();

@@ -63,6 +63,11 @@ public static class ModelArchitectureDetector
         (ModelArchitecture.MossImage, k =>
             CheckpointConverters.MossImageCheckpointConverter.MatchesByKeys(k.Keys)),
 
+        // ── Ovis-Image before Flux.1: the same double/single layout, told apart by gated MLPs and the text norm ─
+        (ModelArchitecture.OvisImage, k =>
+            k.HasPrefixAfterOptional("model.diffusion_model.", "double_blocks.0.img_mlp.gate_proj.") &&
+            k.HasPrefixAfterOptional("model.diffusion_model.", "txt_norm.")),
+
         // ── Flux.2 before Flux.1 (Flux.2 modulation keys are distinctive) ─
         (ModelArchitecture.Flux2, k =>
             k.HasPrefixAfterOptional("model.diffusion_model.", "double_stream_modulation_img.")),

@@ -28,6 +28,10 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
     /// memory-tracking device behind. The service owns what it returns.</summary>
     internal Func<DeviceKind, IBackend>? IntentBackendFactory { get; init; }
 
+    /// <summary>Reads the host memory the process can still take (<see cref="DuoConversationHostPlan.AnonymousRoomBytes"/>: Linux only, so no check
+    /// runs elsewhere); null reads the machine's. The seam the tests put a figure behind.</summary>
+    internal Func<long?>? HostAvailableBytes { get; init; }
+
     /// <summary>Opens the resolved recogniser on its placement; null opens it on the engine (<see cref="DuoSpeechSelection"/>). The seam the tests
     /// put a scripted recogniser behind to see which selection the service opens. The session owns what it returns.</summary>
     internal Func<DuoSpeechSelection, DuoSpeechPlacement, CancellationToken, Task<IDuoUserSpeechTranscriber>>? TranscriberFactory { get; init; }
@@ -126,6 +130,12 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
                     WindowFrames = request.WindowFrames, Seed = request.Seed, Portrait = request.Portrait, MaxBodyRows = request.MaxNewTokens,
                 });
                 new DuoConversationMemoryPlan(realization.MemoryNeed(0), []).RequireFits();
+            }
+            // The Realization is built, so a load-time merge's host copies are already held and the figure below excludes them: refused here,
+            // minutes before the Intent's load would take the process past its memory cgroup's limit.
+            if (DuoConversationHostPlan.Refusal(request.IntentQuant, (HostAvailableBytes ?? DuoConversationHostPlan.AnonymousRoomBytes)()) is { } hostRefusal)
+            {
+                throw new DuoMemoryPlanException(hostRefusal);
             }
             transcriber = speech is null ? null
                 : await (TranscriberFactory ?? ((selection, place, token) => selection.OpenAsync(engine, place, token)))(speech, placement!, cancel)

@@ -61,6 +61,16 @@ public static class Dinov2HubKeys
             result[hf + "mlp.fc1.bias"] = Get(hub + "mlp.fc1.bias", ff);
             result[hf + "mlp.fc2.weight"] = Get(hub + "mlp.fc2.weight", d, ff);
             result[hf + "mlp.fc2.bias"] = Get(hub + "mlp.fc2.bias", d);
+            // The per-head Q/K LayerNorm of Depth Anything 3's alternating-attention blocks; the other blocks have none.
+            if (weights.ContainsKey(prefix + hub + "attn.q_norm.weight"))
+            {
+                int headDim = d / preset.NumHeads;
+                foreach (string name in new[] { "q_norm", "k_norm" })
+                {
+                    result[$"{hf}attention.{name}.weight"] = Get($"{hub}attn.{name}.weight", headDim);
+                    result[$"{hf}attention.{name}.bias"] = Get($"{hub}attn.{name}.bias", headDim);
+                }
+            }
             Tensor qkvWeight = Get(hub + "attn.qkv.weight", 3 * d, d);
             Tensor qkvBias = Get(hub + "attn.qkv.bias", 3 * d);
             for (int part = 0; part < 3; part++)
