@@ -1106,7 +1106,6 @@ public sealed partial class CudaKernels : IDisposable
         LoadDitNormActKernels();
         LoadHcGatedKernels();
         LoadSsmPrefillKernels();
-        LoadSsmDecodeFusedKernels();
         LoadChannelDecayPrefillKernel();
         LoadSelectiveScanKernel();
         LoadMxfp4LinearKernel();
