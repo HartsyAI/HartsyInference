@@ -5,6 +5,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
@@ -145,6 +146,122 @@ public sealed class Qwen4TextPathTests : IDisposable
 
         Assert.Equal([false, true], offloaded);
         Assert.Equal(0, budgets[1]);
+    }
+
+    [Fact]
+    public void Residency_TheRealCase_24And12GibCards_KeepEveryExpertResident()
+    {
+        // 40 layers with 4.5 GiB of dense weights, 20 GiB of routed experts and a 0.6 GiB lm_head, on a 4090 and a 3060 reporting all their
+        // memory free: the budgets are 20 and 8 GiB, so the 25.1 GiB fits and no stage caches.
+        long[] dense = [.. Enumerable.Repeat(4 * Gib / 40 + Gib / 80, 40)];
+        long[] expert = [.. Enumerable.Repeat(Gib / 2, 40)];
+        long[] budgets = [LlmPlacement.DeviceBudget(24 * Gib, 24 * Gib, allWeights: true), LlmPlacement.DeviceBudget(12 * Gib, 12 * Gib, allWeights: true)];
+
+        (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] cache) =
+            TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], budgets, dense, expert, headBytes: Gib * 6 / 10);
+
+        Assert.Equal([20 * Gib, 8 * Gib], budgets);
+        Assert.Equal([false, false], offloaded);
+        Assert.Equal([0L, 0L], cache);
+        Assert.Equal(40, plan[1].EndLayer);
+        for (int s = 0; s < 2; s++)
+        {
+            long need = s == 1 ? Gib * 6 / 10 : 0;
+            for (int l = plan[s].StartLayer; l < plan[s].EndLayer; l++) need += dense[l] + expert[l];
+            Assert.True(need <= budgets[s], $"stage {s} needs {need >> 20} MB against {budgets[s] >> 20} MB");
+        }
+    }
+
+    [Fact]
+    public void Residency_WhenTheWeightsExceedTheBudgets_EachStageDecidesFromItsOwnBudget()
+    {
+        // 30 GiB of experts no longer fit the 28 GiB of budgets: the ranges follow the dense weights and every stage whose experts exceed its room
+        // caches them in that room, with the rest on the host.
+        long[] dense = [.. Enumerable.Repeat(4 * Gib / 40 + Gib / 80, 40)];
+        long[] expert = [.. Enumerable.Repeat(3 * Gib / 4, 40)];
+        long[] budgets = [20 * Gib, 8 * Gib];
+
+        (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] cache) =
+            TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], budgets, dense, expert, headBytes: Gib * 6 / 10);
+
+        Assert.Equal([true, true], offloaded);
+        long hostBytes = 0;
+        for (int s = 0; s < 2; s++)
+        {
+            long denseNeed = s == 1 ? Gib * 6 / 10 : 0, expertNeed = 0;
+            for (int l = plan[s].StartLayer; l < plan[s].EndLayer; l++) { denseNeed += dense[l]; expertNeed += expert[l]; }
+            Assert.True(denseNeed + cache[s] <= budgets[s], $"stage {s}: {denseNeed >> 20} MB dense plus a {cache[s] >> 20} MB cache");
+            Assert.True(cache[s] < expertNeed);
+            hostBytes += expertNeed - cache[s];
+        }
+        Assert.True(hostBytes > 0 && hostBytes < 10 * Gib, $"{hostBytes >> 20} MB left on the host");
+    }
+
+    [Fact]
+    public void Residency_AStageThatFitsWithinTheSlack_CachesInsteadOfBeingRefusedAtPlacement()
+    {
+        // One layer of 1 GiB dense and 3 GiB of experts per card against a 4 GiB budget: the raw bytes fit, but the plan keeps 512 MiB back for what a
+        // load uploads beyond the checkpoint's own sizes, so the experts take the cache path rather than a resident load the trunk could refuse.
+        long[] dense = [Gib, Gib];
+        long[] expert = [3 * Gib, 3 * Gib];
+
+        (_, bool[] offloaded, long[] cache) = TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [4 * Gib, 4 * Gib], dense, expert, headBytes: 0);
+
+        Assert.Equal([true, true], offloaded);
+        Assert.Equal(4 * Gib - 512 * Mib - Gib, cache[0]);
+    }
+
+    [Fact]
+    public void Residency_AStageWhoseDenseWeightsDoNotFit_IsRefusedByName()
+    {
+        long[] dense = [3 * Gib, 3 * Gib];
+        long[] expert = [Gib, Gib];
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(
+            () => TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [2 * Gib, 2 * Gib], dense, expert, headBytes: 0));
+
+        Assert.Contains("cuda:", ex.Message);
+    }
+
+    [Fact]
+    public void ByteSplit_CountsTheGatedResidualAtF32_AndLeavesOutWhatNeverReachesADevice()
+    {
+        static GgufTensorDescriptor Describe(string name, DType dtype, params long[] dims) =>
+            new() { Name = name, DType = dtype, Shape = new TensorShape(dims), GgufTypeId = 0, RelativeOffset = 0 };
+        GgufTensorDescriptor[] descriptors =
+        [
+            Describe("token_embd.weight", DType.Q4_K, 256, 1000),
+            Describe("per_layer_token_embd.weight", DType.Q4_K, 256, 1000),
+            Describe("output.weight", DType.Q4_K, 256, 100),
+            Describe("output_hc_down.weight", DType.BF16, 10, 10),
+            Describe("blk.1.ffn_gate_exps.weight", DType.Q4_K, 256, 4, 8),
+            Describe("blk.1.hc_attn_up.weight", DType.BF16, 10, 10),
+            Describe("blk.1.attn_q.weight", DType.Q4_K, 256, 4),
+        ];
+
+        (long[] dense, long[] expert, long head) = TextService.Qwen4ByteSplit(descriptors, layers: 2);
+
+        Assert.Equal(0, dense[0]);
+        Assert.Equal(400 + Tensor.ComputeByteSize(new TensorShape(256, 4), DType.Q4_K), dense[1]);
+        Assert.Equal(Tensor.ComputeByteSize(new TensorShape(256, 4, 8), DType.Q4_K), expert[1]);
+        Assert.Equal(Tensor.ComputeByteSize(new TensorShape(256, 100), DType.Q4_K) + 400, head);
+    }
+
+    [Fact]
+    public void StageLines_NameLayersResidentExpertsCacheAndHostBytes()
+    {
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(500 * Mib, 4)];
+
+        string[] lines = TextService.Qwen4StageLines(plan, [false, true], [0, 512 * Mib], [2 * Gib, 2 * Gib], dense, expert, headBytes: Gib,
+            out long cacheBytes, out long requiredBytes);
+
+        Assert.Contains("layers [0,2)", lines[0]);
+        Assert.Contains("1000 MB of experts resident, 0 MB on the host", lines[0]);
+        Assert.Contains("expert cache 512 MB, 488 MB on the host", lines[1]);
+        Assert.Equal(512 * Mib, cacheBytes);
+        Assert.Equal(200 * Mib + 1000 * Mib + Gib + 200 * Mib + 512 * Mib, requiredBytes);
     }
 
     [Fact]
