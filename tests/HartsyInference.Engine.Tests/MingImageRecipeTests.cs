@@ -34,7 +34,8 @@ public sealed class MingImageRecipeTests
     [InlineData(1536)]
     public void PlainTextToImage_AtAnyAcceptedSize_DoesNotThrow(int size)
     {
-        MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "a red apple on a white table" }, size, size);
+        MingImageSizing.PlanFor(size, size);
+        MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "a red apple on a white table" });
         MingImageRecipe.RefuseUnsupported(new ImageRequest
         {
             Prompt = "a red apple",
@@ -45,7 +46,7 @@ public sealed class MingImageRecipeTests
                 ["cfg_normalization"] = false,
                 ["cfg_truncation"] = 1.0,
             },
-        }, size, size);
+        });
     }
 
     [Theory]
@@ -53,8 +54,7 @@ public sealed class MingImageRecipeTests
     [InlineData(1000, 4200)]
     public void SizesOutsideTheOneToFourRatio_AreRefusedByTheirFullName(int width, int height)
     {
-        NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
-            MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "p" }, width, height));
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageSizing.PlanFor(width, height));
         Assert.Contains("(Width/Height)", error.Message);
     }
 
@@ -84,7 +84,7 @@ public sealed class MingImageRecipeTests
     public void UnsupportedRequestFields_AreRefusedByTheirFullName(string field, string value)
     {
         ImageRequest request = Request(field, value);
-        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(request, W, H));
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(request));
         string token = field is "Sampler" or "Scheduler" ? "Sampler/Scheduler" : field;
         Assert.Contains($"({token})", error.Message);
     }
@@ -100,7 +100,7 @@ public sealed class MingImageRecipeTests
     public void UnsupportedOrUnknownExtraKeys_AreRefusedByTheirFullExtraKey(string key, object value)
     {
         ImageRequest request = new() { Prompt = "p", Extra = new Dictionary<string, object> { [key] = value } };
-        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(request, W, H));
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(request));
         Assert.Contains($"Extra['{key}']", error.Message);
     }
 
@@ -121,7 +121,7 @@ public sealed class MingImageRecipeTests
                 ["cfg_normalization"] = falseValue,
             },
         };
-        MingImageRecipe.RefuseUnsupported(request, W, H);
+        MingImageRecipe.RefuseUnsupported(request);
     }
 
     [Fact]
@@ -132,7 +132,7 @@ public sealed class MingImageRecipeTests
             Prompt = "p",
             Extra = new Dictionary<string, object> { ["cfg_truncation"] = JsonSerializer.Deserialize<JsonElement>("0.5") },
         };
-        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(json, W, H));
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(json));
         Assert.Contains("Extra['cfg_truncation']", error.Message);
 
         ImageRequest text = new()
@@ -140,7 +140,7 @@ public sealed class MingImageRecipeTests
             Prompt = "p",
             Extra = new Dictionary<string, object> { ["cfg_normalization"] = "true" },
         };
-        error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(text, W, H));
+        error = Assert.Throws<NotSupportedException>(() => MingImageRecipe.RefuseUnsupported(text));
         Assert.Contains("Extra['cfg_normalization']", error.Message);
     }
 
@@ -149,7 +149,7 @@ public sealed class MingImageRecipeTests
     [InlineData("Euler")]
     public void AnExplicitEulerSampler_DoesNotThrow(string sampler)
     {
-        MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "p", Sampler = sampler }, W, H);
+        MingImageRecipe.RefuseUnsupported(new ImageRequest { Prompt = "p", Sampler = sampler });
     }
 
     [Fact]
@@ -159,7 +159,7 @@ public sealed class MingImageRecipeTests
         {
             Prompt = "p",
             Components = new ComponentOverrides { Ling = "ling.safetensors" },
-        }, W, H);
+        });
     }
 
     private static ImageRequest Request(string field, string value) => field switch

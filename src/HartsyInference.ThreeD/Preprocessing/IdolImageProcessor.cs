@@ -57,7 +57,7 @@ public static class IdolImageProcessor
         byte[] plane = new byte[scaledWidth * scaledHeight];
         for (int i = 0; i < plane.Length; i++)
             plane[i] = scaled[i * 4 + 3];
-        byte[] eroded = PilRgba.MinFilter3(plane, scaledWidth, scaledHeight);
+        byte[] eroded = PilFilters.MinFilter3(plane, scaledWidth, scaledHeight);
         for (int i = 0; i < eroded.Length; i++)
             scaled[i * 4 + 3] = eroded[i];
 
@@ -73,7 +73,7 @@ public static class IdolImageProcessor
 
         byte[] crop = ForegroundPixels.CropRgba(scaled, scaledWidth, scaledHeight, x0, y0, x1, y1);
         byte[] square = HartsyInference.Core.Imaging.PilRgba.ResizeLanczos(crop, x1 - x0, y1 - y0, Size, Size);
-        return new PreparedImage(PilRgba.CompositeOnBlack(square, Size, Size), Size, Size);
+        return new PreparedImage(PilFilters.CompositeOnBlack(square, Size, Size), Size, Size);
     }
 
     /// <summary>Whether the coverage plane carries a matte: some pixel is not fully opaque (idol-sdk's <c>has_real_alpha</c>).</summary>

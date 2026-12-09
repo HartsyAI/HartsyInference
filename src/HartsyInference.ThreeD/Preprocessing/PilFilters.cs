@@ -2,10 +2,10 @@ using HartsyInference.Core.Imaging;
 
 namespace HartsyInference.ThreeD.Preprocessing;
 
-/// <summary>The 8-bit RGBA operations of Pillow that the model input preparations repeat: RGBA is filtered premultiplied (<c>RGBa</c>), and a
-/// foreground is composited on black by a paste through its alpha. Written in Pillow's integer arithmetic so a prepared image matches the
+/// <summary>The 8-bit operations of Pillow that the model input preparations repeat beyond the RGBA resize (which lives in
+/// <c>Core.Imaging.PilRgba</c>): a minimum filter over a plane, and a foreground composited on black by a paste through its alpha. Written in Pillow's integer arithmetic so a prepared image matches the
 /// reference's pixels.</summary>
-internal static class PilRgba
+internal static class PilFilters
 {
     /// <summary><c>ImageFilter.MinFilter(3)</c> of a plane: the minimum over the 3 × 3 window, clipped at the borders.</summary>
     public static byte[] MinFilter3(byte[] plane, int width, int height)

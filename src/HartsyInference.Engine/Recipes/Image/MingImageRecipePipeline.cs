@@ -64,7 +64,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         cancel.ThrowIfCancellationRequested();
 
         // Every refusal runs before anything is downloaded or loaded.
-        MingImageRecipe.RefuseUnsupported(request, settings.Width, settings.Height);
+        MingImageRecipe.RefuseUnsupported(request);
         MingImageSizing.Plan plan = MingImageSizing.PlanFor(settings.Width, settings.Height);
         MingImagePackage package = EnsurePackage(cancel);
 

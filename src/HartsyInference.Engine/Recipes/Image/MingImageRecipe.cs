@@ -66,14 +66,13 @@ public sealed class MingImageRecipe : IArchitectureRecipe
     /// <summary>Refuses, by name, every request field, component and upstream parameter the Ming-Image pipeline does not apply, and
     /// every size whose ratio is outside 1:4 to 4:1. Accepts the defaults in the forms a caller can send them: a
     /// number, a boolean, a string, or a <see cref="JsonElement"/>. Throws <see cref="NotSupportedException"/> for the first one set.</summary>
-    internal static void RefuseUnsupported(ImageRequest request, int width, int height)
+    internal static void RefuseUnsupported(ImageRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
 
         // Text and sizes.
         if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
             throw Refuse("NegativePrompt", "a negative prompt: the negative conditioning is zeros in this milestone, and a prompt is not encoded for it");
-        MingImageSizing.PlanFor(width, height);   // refuses a ratio outside 1:4 to 4:1 by name
         if (request.Batch != 1) throw Refuse("Batch", $"batch {request.Batch}: one image per request");
 
         // Sampling. The solver is euler over the shift rule; an explicit euler is accepted as that solver.
