@@ -9,9 +9,9 @@ Source: clone https://github.com/ByteDance-Seed/Depth-Anything-3, `git checkout 
 into an EMPTY directory and pass it as --src (it is treated as untrusted data and is never used as the working directory).
 
     python -I tests/python-reference/dump_depth_anything3.py --src <clone> \
-        --weights E:/Models/HartsyInference/Vision/DA3-SMALL/model.safetensors \
+        --weights <models>/Vision/DA3-SMALL/model.safetensors \
         --image docs/Research/images/world-viewer-w-held.jpg \
-        --out E:/Models/HartsyInference/Vision/DA3-SMALL/reference
+        --out <models>/Vision/DA3-SMALL/reference
 
 Third-party imports the official model modules need but this host does not have are stubbed IN THIS SCRIPT ONLY (sys.modules):
   addict (Dict = dict subclass with attribute access) and omegaconf (names only; the net is built from config.json kwargs, so

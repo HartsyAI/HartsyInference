@@ -93,32 +93,11 @@ public sealed class Da3Preprocessor
         return dst;
     }
 
+    // OpenCV's INTER_AREA through the engine's shared resampler.
     private static byte[] Area(byte[] src, int srcW, int srcH, int dstW, int dstH)
     {
         byte[] dst = new byte[dstW * dstH * 3];
-        double scaleX = (double)srcW / dstW, scaleY = (double)srcH / dstH;
-        for (int oy = 0; oy < dstH; oy++)
-        {
-            double y0 = oy * scaleY, y1 = Math.Min((oy + 1) * scaleY, srcH);
-            for (int ox = 0; ox < dstW; ox++)
-            {
-                double x0 = ox * scaleX, x1 = Math.Min((ox + 1) * scaleX, srcW);
-                double sum0 = 0, sum1 = 0, sum2 = 0, total = 0;
-                for (int y = (int)y0; y < Math.Ceiling(y1); y++)
-                {
-                    double weightY = Math.Min(y + 1, y1) - Math.Max(y, y0);
-                    for (int x = (int)x0; x < Math.Ceiling(x1); x++)
-                    {
-                        double weight = weightY * (Math.Min(x + 1, x1) - Math.Max(x, x0));
-                        long at = ((long)y * srcW + x) * 3;
-                        sum0 += weight * src[at]; sum1 += weight * src[at + 1]; sum2 += weight * src[at + 2];
-                        total += weight;
-                    }
-                }
-                long to = ((long)oy * dstW + ox) * 3;
-                dst[to] = ToByte((float)(sum0 / total)); dst[to + 1] = ToByte((float)(sum1 / total)); dst[to + 2] = ToByte((float)(sum2 / total));
-            }
-        }
+        Resample.AreaHwc8(src, srcW, srcH, 3, dst, dstW, dstH);
         return dst;
     }
 

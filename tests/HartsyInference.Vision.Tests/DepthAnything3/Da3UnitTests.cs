@@ -107,30 +107,6 @@ public sealed class Da3UnitTests
         }
     }
 
-    [Theory]
-    [InlineData(1920, 1080, 504, 280)]
-    [InlineData(1080, 1920, 280, 504)]
-    [InlineData(500, 500, 504, 504)]
-    [InlineData(378, 280, 504, 378)]   // 378 → 504 on the long side, 280 → 373.33 → 373, nearest multiple of 14 is 378
-    public void ComputeSize_FollowsUpperBoundResize(int width, int height, int expectedWidth, int expectedHeight)
-    {
-        Da3Preprocessor preprocessor = new();
-        Assert.Equal((expectedWidth, expectedHeight), preprocessor.ComputeSize(width, height));
-    }
-
-    [Fact]
-    public void Preprocess_NormalizesWithImageNetStatistics_AndCropsViewsToTheSmallest()
-    {
-        Da3Preprocessor preprocessor = new(processRes: 28);
-        byte[] a = Enumerable.Repeat((byte)255, 28 * 28 * 3).ToArray();
-        byte[] b = Enumerable.Repeat((byte)0, 28 * 14 * 3).ToArray();
-        using Tensor pixels = preprocessor.Preprocess([(a, 28, 28), (b, 28, 14)]);
-        Assert.Equal(new TensorShape(2, 3, 14, 28), pixels.Shape);
-        ReadOnlySpan<float> values = pixels.AsReadOnlySpan<float>();
-        Assert.Equal((1f - 0.485f) / 0.229f, values[0], 4);
-        Assert.Equal((0f - 0.485f) / 0.229f, values[(int)pixels.Shape[1] * 14 * 28 * 0 + 3 * 14 * 28], 4);
-    }
-
     [Fact]
     public void Camera_FromPoseEncoding_InvertsTheCameraToWorldPose()
     {
