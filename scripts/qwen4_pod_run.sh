@@ -1010,7 +1010,7 @@ stage_speed_llama() {
 stage_speed() {
     mkdir -p "$RUN_DIR"
     local stage failed=()
-    for stage in speed-A speed-C speed-profC speed-profA speed-llama speed-B; do
+    for stage in ${QWEN4_SPEED_STEPS:-speed-A speed-C speed-profC speed-profA speed-llama speed-B}; do   # QWEN4_SPEED_STEPS: a rerun of some steps
         run_stage "$stage" || failed+=("$stage")
     done
     bash "$SCRIPT" collect || true
