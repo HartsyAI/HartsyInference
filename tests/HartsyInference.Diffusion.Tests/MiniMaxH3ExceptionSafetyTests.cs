@@ -178,7 +178,8 @@ internal static class MiniMaxH3Tiny
         HeadDim = Duo.MiniMaxH3DuoForwardTests.HeadDim;
 }
 
-/// <summary>Runs <see cref="MiniMaxH3ExceptionSafetyGpuTests"/> alone. The pool figures it compares are the device's default
+/// <summary>Runs <see cref="MiniMaxH3ExceptionSafetyGpuTests"/> alone (and <see cref="MiniMaxH3ChunkedAttentionCudaTests"/>,
+/// which also sets the chunk-rows knob and reads process-wide profiler counts). The pool figures it compares are the device's default
 /// pool, which every CUDA backend in the process shares, so a CUDA test in another collection running meanwhile would move them.
 /// A collection that disables parallelization runs after the parallel ones, by itself; that also covers the chunk-rows knob.</summary>
 [CollectionDefinition(Name, DisableParallelization = true)]
