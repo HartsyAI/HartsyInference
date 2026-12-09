@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
@@ -558,6 +559,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                         residency.Needs = SegmentNeeds(inner, textLength, negativeTextLength, keepAfter, residency);
                         stages?.Lap("segment needs");
                     }
+                    // A streamed DiT whose weights auto-promote to resident copies refills the card its activations
+                    // need, with nothing to demote them on an allocation failure; Duo streams the same DiT this way.
+                    using IDisposable? unpromoted = _pipeline.StreamTransformer
+                        ? (KnobProfileScope.Current ?? KnobProfile.Create("minimax-h3")).With(EngineKnobs.NoAutopromote, true).Push()
+                        : null;
                     result = _pipeline.Generate(encoded.HiddenStates, inner, encoded.TagRuns, bridge,
                         negative?.HiddenStates, negative?.TagRuns, residency, cancel, stages);
                 }
@@ -588,6 +594,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         finally
         {
             DisposeConditioning(keyframes, references, controls);
+            _pipeline.StreamTransformer = false;
         }
     }
 
@@ -658,6 +665,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             Logs.Verbose($"[MiniMaxH3RecipePipeline] Early sequence bound unavailable ({ex.Message}); using the "
                 + $"{MiniMaxH3SequenceBound.LegacyNonTargetAllowance}-row allowance.");
         }
+        _pipeline.StreamTransformer = DecideDitStreaming(bound?.UpperRows ?? target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance,
+            residency);
+        kept = residency?.KeptResident == true;
         MiniMaxH3SequenceBound.EarlyDecision decision = MiniMaxH3SequenceBound.DecideEarly(target, bound,
             seq => WorstShortfall(width, height, frames, seq, kept) is null);
         if (decision.Refuse)
@@ -684,8 +694,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private void CheckExactVramFeasibility(MiniMaxH3GenerationRequest request, int textLength, int? negativeTextLength,
         int width, int height, int frames, bool legacyRefuses, MiniMaxH3ChainResidency? residency)
     {
-        bool kept = residency?.KeptResident == true;
         int seq = MiniMaxH3SequenceBound.Exact(request, textLength, negativeTextLength);
+        _pipeline.StreamTransformer = DecideDitStreaming(seq, residency);
+        bool kept = residency?.KeptResident == true;
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
         Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept);
         switch (MiniMaxH3SequenceBound.DecideExact(shortfall is null, legacyRefuses))
@@ -729,6 +740,34 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             : $" Not even the shortest clip fits at {width}x{height} — the resolution is the limit here, "
                 + "not the length.";
         throw new OutOfVramException(worst.Failure.Message + advice);
+    }
+
+    /// <summary>Whether this request streams its DiT (<see cref="MiniMaxH3DitPlacement"/>), for a packed sequence of
+    /// <paramref name="seq"/> rows. Sharded and too-large-to-preload DiTs keep the placement their route already has.
+    /// When the VRAM policy forces streaming, a DiT a chain kept resident is released first, as
+    /// <see cref="VramPlanner.ShouldDisplaceResident"/> asks of its callers.</summary>
+    private bool DecideDitStreaming(int seq, MiniMaxH3ChainResidency? residency)
+    {
+        if (_pipeline.DitShardBackend is not null || !_pipeline.CanPreloadTransformer)
+        {
+            return false;
+        }
+        VramPlanner planner = new(_backend.StreamingCache, MiniMaxH3DitPlacement.ModelName, _backend);
+        bool kept = residency?.KeptResident == true;
+        if (planner.ShouldDisplaceResident(kept))
+        {
+            residency!.Release();
+            kept = false;
+        }
+        // The same free count the pre-flight reads: after a pool trim, with a kept DiT's resident bytes added back.
+        _backend.TrimMemoryPool();
+        (long free, _) = _backend.GetVramInfo();
+        if (free > 0 && kept)
+        {
+            free += _pipeline.ResidentTransformerBytes(shard: false);
+        }
+        long floor = MiniMaxH3DitPlacement.FloorBytes(seq, _config, free, _pipeline.UsesSparseAttention, _backend);
+        return MiniMaxH3DitPlacement.Streams(planner, _pipeline.TransformerWeightBytes, floor, kept);
     }
 
     /// <param name="kept">A chain kept the preloaded DiT, so free VRAM already excludes the weights that are on the device:
@@ -783,9 +822,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         }
         freeBytes += alreadyResidentBytes;
         freeForPolicy = freeBytes;
-        long floorBytes = MiniMaxH3ActivationEstimate.EstimateFloorBytes(
-            seq, config, DType.F32, MiniMaxH3ChunkPolicy.ScratchRows(seq, config, DType.F32, freeBytes, backend),
-            sparseAttention);
+        long floorBytes = MiniMaxH3DitPlacement.FloorBytes(seq, config, freeBytes, sparseAttention, backend);
         long availableForActivations = freeBytes - residentWeightBytes;
         budget = availableForActivations;
         if (floorBytes <= availableForActivations)

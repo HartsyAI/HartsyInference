@@ -296,6 +296,12 @@ plus a ComfyUI/diffusers disagreement on stage-1 clamping) — a numerics detail
       `HARTSY_REQUIRE_REAL_WEIGHTS=1`. The friend-test seam first asserts that the public plan is release-blocked,
       then binds a test-only execution plan unavailable to shipped callers. This proves only the underlying dense
       implementation and does not advertise or release the guide/mask surface.
+- [x] **DiT placement per request (2026-12-09).** The fp8/int8 DiT stays resident only when its weights and the
+      request's own activation floor (the figure the VRAM pre-flight checks) fit the free memory. This is
+      `VramPlanner.PlanPhase`'s decision, as for the other streaming-capable recipes, so `--vram-mode` is honoured.
+      Otherwise the DiT streams per call, with auto-promotion off as Duo runs it. Before this, the 4090 kept the DiT
+      resident for any request and refused everything past about 5 frames at 992x992. Unit tests only (box figures);
+      no GPU run yet.
 - [ ] Block streaming (`IStreamingBlock`) is not wired for H3's 50 blocks.
 - [ ] Sampling with very few steps is pathological at shift 12 (a 4-step schedule puts ~80% of denoising in
       the final jump). The known Turbo/PDD profiles lock their published schedules; decide whether the ordinary

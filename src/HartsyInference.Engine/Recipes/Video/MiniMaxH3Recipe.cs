@@ -231,7 +231,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             // when it is usually a property of what else is on the card.
             Logs.Info($"[MiniMaxH3Recipe] DiT residency: weights {ditWeightBytes / 1e9:F2} GB + activation reserve "
                 + $"{activationReserveBytes / 1e9:F2} GB vs {primaryFreeBytes / 1e9:F2} GB free → "
-                + (fitsResidentSingleBackend ? "resident" : "streaming"));
+                + (fitsResidentSingleBackend ? "may stay resident (each request decides against its own activations)" : "streaming"));
 
             // DiT sharding: fp8 build only — the bf16 blocks alone (~64 GB) exceed any 2-consumer-card pool, so
             // sharding buys nothing there and the streaming path stands. 50 homogeneous blocks → the

@@ -55,6 +55,29 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ARequestStreamedOnAPreloadablePipelineUploadsNothingAndGivesTheSameFrames()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend);
+        List<byte[]> resident = tiny.Chain(2, residency: null);
+        Assert.True(tiny.Pipeline.CanPreloadTransformer);
+        Assert.Equal(tiny.Pipeline.TransformerWeightBytes, tiny.Pipeline.EstimateResidentWeightBytes());
+
+        tiny.Pipeline.StreamTransformer = true;
+        try
+        {
+            Assert.Equal(0, tiny.Pipeline.EstimateResidentWeightBytes());
+            using MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+            Assert.Equal(resident, tiny.Chain(2, residency));
+            Assert.Equal(0, residency.TransformerUploads);
+        }
+        finally
+        {
+            tiny.Pipeline.StreamTransformer = false;
+        }
+    }
+
+    [Fact]
     public void AStreamedDitsCachedCopiesAreReleasedWhenTheReserveDoesNotFitAndHeldWhenItDoes()
     {
         using CpuBackend backend = new();
