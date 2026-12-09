@@ -125,41 +125,48 @@ def main():
     cfg_json = dict(config, axes_dims_rope=list(config["axes_dims_rope"]))
     (args.out / "dit_config.json").write_text(json.dumps(cfg_json, indent=1), encoding="utf-8")
 
-    # Rope (img_shapes is the per-batch list, as transformer.forward passes it): the layer-3D table for [LAYERS + 1 noisy frames] + [condition image], as the pipeline's img_shapes lay them out.
-    img_shapes = [[(1, H_PACKED, W_PACKED)] * (LAYERS + 1) + [(1, H_PACKED, W_PACKED)]]
-    vid_freqs, txt_freqs = model.pos_embed(img_shapes, TXT_LEN, device=torch.device("cpu"))
-    np.save(args.out / "rope_vid.npy", to_complex_pairs(vid_freqs))
-    np.save(args.out / "rope_txt.npy", to_complex_pairs(txt_freqs))
+    # Two cases. LAYERS = 2 has as many reference grids (3) as the grid's half-extent (max(4 // 2, 6 // 2) = 3), so the layer-count term of the
+    # text start position (`max(max_vid_index, layer_num)`) cannot be told from the extent term; LAYERS = 5 (6 reference grids) makes
+    # the layer-count term the one that decides.
+    metas = []
+    for layers, suffix in ((LAYERS, ""), (5, "_L5")):
+        # Rope (img_shapes is the per-batch list, as transformer.forward passes it): the layer-3D table for [layers + 1 noisy frames] + [condition
+        # image], as the pipeline's img_shapes lay them out.
+        img_shapes = [[(1, H_PACKED, W_PACKED)] * (layers + 1) + [(1, H_PACKED, W_PACKED)]]
+        vid_freqs, txt_freqs = model.pos_embed(img_shapes, TXT_LEN, device=torch.device("cpu"))
+        np.save(args.out / f"rope_vid{suffix}.npy", to_complex_pairs(vid_freqs))
+        np.save(args.out / f"rope_txt{suffix}.npy", to_complex_pairs(txt_freqs))
 
-    # Forward: [noisy frames ; condition] tokens, as the pipeline's `torch.cat([latents, image_latents], dim=1)`.
-    gen = torch.Generator().manual_seed(7)
-    frame_tokens = H_PACKED * W_PACKED
-    total_tokens = (LAYERS + 1 + 1) * frame_tokens
-    x = torch.randn(1, total_tokens, 64, generator=gen)
-    txt = torch.randn(1, TXT_LEN, CONTEXT_DIM, generator=gen)
-    t = torch.tensor([0.6])
-    with torch.no_grad():
-        out = model(
-            hidden_states=x, timestep=t, encoder_hidden_states=txt,
-            encoder_hidden_states_mask=torch.ones(1, TXT_LEN, dtype=torch.long),
-            img_shapes=img_shapes, additional_t_cond=torch.zeros(1, dtype=torch.long), return_dict=False,
-        )[0]
-    np.save(args.out / "dit_x.npy", x.numpy())
-    np.save(args.out / "dit_txt.npy", txt.numpy())
-    np.save(args.out / "dit_t.npy", t.numpy())
-    np.save(args.out / "dit_out.npy", out.numpy())
+        # Forward: [noisy frames ; condition] tokens, as the pipeline's `torch.cat([latents, image_latents], dim=1)`.
+        gen = torch.Generator().manual_seed(7 + layers)
+        total_tokens = (layers + 1 + 1) * H_PACKED * W_PACKED
+        x = torch.randn(1, total_tokens, 64, generator=gen)
+        txt = torch.randn(1, TXT_LEN, CONTEXT_DIM, generator=gen)
+        t = torch.tensor([0.6])
+        with torch.no_grad():
+            out = model(
+                hidden_states=x, timestep=t, encoder_hidden_states=txt,
+                encoder_hidden_states_mask=torch.ones(1, TXT_LEN, dtype=torch.long),
+                img_shapes=img_shapes, additional_t_cond=torch.zeros(1, dtype=torch.long), return_dict=False,
+            )[0]
+        np.save(args.out / f"dit_x{suffix}.npy", x.numpy())
+        np.save(args.out / f"dit_txt{suffix}.npy", txt.numpy())
+        np.save(args.out / f"dit_t{suffix}.npy", t.numpy())
+        np.save(args.out / f"dit_out{suffix}.npy", out.numpy())
+        metas.append({"layers": layers, "suffix": suffix, "h_packed": H_PACKED, "w_packed": W_PACKED, "txt_len": TXT_LEN, "tokens": total_tokens,
+                      "timestep": 0.6, "additional_t_cond": 0, "out_shape": list(out.shape)})
 
     meta = {
         "upstream": {"repo": "huggingface/diffusers", "sha": UPSTREAM_SHA, "file": "src/diffusers/models/transformers/transformer_qwenimage.py",
                      "sha256_of_fetched_source": digest},
-        "reference_status": "upstream-executed (QwenImageTransformer2DModel and QwenEmbedLayer3DRope; shims for lru_cache_unless_export, apply_lora_scale and the context-parallel plan only)",
-        "case": {"layers": LAYERS, "h_packed": H_PACKED, "w_packed": W_PACKED, "txt_len": TXT_LEN, "tokens": total_tokens,
-                 "timestep": 0.6, "additional_t_cond": 0},
+        "reference_status": "upstream-executed (QwenImageTransformer2DModel and QwenEmbedLayer3DRope). Shims: lru_cache_unless_export (functools.lru_cache), "
+                            "apply_lora_scale (identity decorator), the context-parallel plan classes (inert), and dispatch_attention_fn, which is "
+                            "RE-IMPLEMENTED here as plain torch scaled_dot_product_attention on [B, S, H, D] (the upstream function is not executed)",
+        "cases": metas,
         "versions": {"torch": torch.__version__, "diffusers": diffusers.__version__, "numpy": np.__version__},
-        "out_shape": list(out.shape),
     }
     (args.out / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    print("wrote", args.out, "out", tuple(out.shape), "absmax", float(out.abs().max()))
+    print("wrote", args.out)
 
 
 if __name__ == "__main__":
