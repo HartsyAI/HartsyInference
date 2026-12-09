@@ -90,8 +90,10 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     };
 
     /// <inheritdoc/>
-    public MemoryCapabilities MemorySupports => MemoryCapabilities.DitSharding | MemoryCapabilities.CfgParallel
-        | MemoryCapabilities.ContextParallel | MemoryCapabilities.ComponentPlacement
+    /// <remarks>CFG-parallel and context parallelism are not declared: H3 runs its unconditional branch serially on
+    /// the primary and never splits its sequence, so <see cref="MemorySupportReport"/> names either placement as
+    /// unwired when it is configured.</remarks>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.DitSharding | MemoryCapabilities.ComponentPlacement
         | MemoryCapabilities.PhaseUnload | MemoryCapabilities.Chunking;
 
     public IVideoRecipePipeline Construct(RecipeContext context)
@@ -124,7 +126,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 nameof(context));
         }
         context = context with { VideoPlan = executionPlan };
-        WarnIfPlacementIgnored(context);
+        PlacementSupport.WarnIfComponentsSplit("MiniMaxH3Recipe", context);
         MiniMaxH3Assets assets = MiniMaxH3Assets.Resolve(context.CheckpointPath, context.Components);
         List<IDisposable> loaders = new List<IDisposable>();
         MergedLoraStack? loraStack = null;
@@ -325,8 +327,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     /// <summary>The devices that will actually execute H3's blocks: the primary, plus the DiT-shard peer when one is
     /// configured.</summary>
     /// <remarks><see cref="RecipeContext.TransformerBackends"/> is the wrong set here. It also yields the
-    /// context-parallel ranks and the CFG-parallel peer, and <see cref="WarnIfPlacementIgnored"/> exists precisely
-    /// because H3 runs on neither — so a peer that cannot hold Q2_K packed would widen the whole DiT on the host for
+    /// context-parallel ranks and the CFG-parallel peer, and H3 declares neither in <see cref="MemorySupports"/>
+    /// because it runs on neither — so a peer that cannot hold Q2_K packed would widen the whole DiT on the host for
     /// a device that never reads a block, turning a 6.7 GB build into roughly 40 GB. The shard peer is included
     /// unconditionally because whether it is used is not settled until the Fun ControlNet count is known, which is
     /// after the weights have to be prepared; including a device that turns out idle only costs precision, never
@@ -339,25 +341,6 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
         {
             yield return context.DitShardBackend;
         }
-    }
-
-    /// <summary>Warns when placement knobs are configured that H3 cannot use, so the operator learns why they saw no effect instead of silently paying for an unused second CUDA context (<see cref="RecipeContext.AllBackends"/> still constructs and gates on every configured backend regardless of whether a recipe consumes it).</summary>
-    private static void WarnIfPlacementIgnored(RecipeContext context)
-    {
-        if (context.CpBackends is { Count: > 0 })
-        {
-            Logs.Warning("[MiniMaxH3Recipe] Context parallelism is configured but not wired for MiniMax-H3, and is "
-                + "also hardware-blocked on an asymmetric pair here — the ~21 GB fp8 DiT replica does not fit a "
-                + "12 GB card. This generation runs single-GPU.");
-        }
-        if (context.CfgParallelBackend is not null)
-        {
-            // TODO(shared-cfg): wire CfgBranchRunner into the H3 unconditional branch; until then CFG>1 runs its
-            // unconditional forward serially on the primary backend.
-            Logs.Warning("[MiniMaxH3Recipe] CFG-parallel is configured but not wired for MiniMax-H3; guided runs "
-                + "execute the unconditional branch serially.");
-        }
-        PlacementSupport.WarnIfComponentsSplit("MiniMaxH3Recipe", context);
     }
 
     /// <summary>Merges the request's ordinary LoRA stack into the DiT weights. Every H3 target is a Linear
