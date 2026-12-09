@@ -287,7 +287,8 @@ public static class DuoLayoutBuilder
                 return;
             }
             int start = Cursor;
-            double baseT = startMs * DuoLayoutBuilder.ClockPerMs;
+            // Upstream's float + integer arange is a float32 sum in torch.
+            float baseT = (float)(startMs * DuoLayoutBuilder.ClockPerMs);
             for (int channel = 0; channel < 2; channel++)
             {
                 double w = channel == 0 ? wAxis[0] : wAxis[^1];

@@ -202,7 +202,7 @@ public sealed partial class DuoRecipePipeline
                 Blocks = [DuoBlockStream.BlockInput(0, _options.MaxBodyRows, _reference with { Frames = DuoCodecSpec.Get("duo_5_17").Latents })],
                 CleanBlocks = 0, NoisyBlocks = [],
             };
-            return DuoRunInput.HistoryRows(sample, (_options.WindowFrames / DuoCodecSpec.Get("duo_5_17").Frames) - 1);
+            return DuoRunInput.WindowCacheRows(sample, _options.WindowFrames, int.MaxValue);
         }
 
         /// <summary>The memory plan with <paramref name="sharedRows"/> shared rows: the history at its capacity, one cached forward of a block with

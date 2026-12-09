@@ -596,7 +596,7 @@ Real bugs surfaced by the parity loop — kept here so the patterns repeat-catch
 
 | Model | Parity | What ran | Commits |
 |---|---|---|---|
-| **Duo v1** (inclusionAI) | 🔬 three tiny-geometry upstream comparisons (L0 layout and mask, L1 DiT forward, L3 reference-image encode), L3 on the released video VAE, and the Intent protocol's token flow (stand-in model) and text side (released tokenizer); neither the DiT nor the Intent model is compared on released weights, so no model parity | **Against upstream** (CPU, F32, upstream `068e357`, fixtures committed beside their oracle scripts): L0, L1, L3 and the Intent protocol below. **Synthetic, not parity:** CPU tiny-model cached-vs-dense blocks, session driver, duo_5_17 video and audio stream decoders. CUDA on an RTX 3060 with synthetic weights (JOBs T, U, AF, AG, 2026-11-26): chunk session 3.9e-6 of CPU, audio stream 1e-5, video stream bytes equal. Backbone fit check, header-only, on the released backbone and the 317 realization LoRA modules (JOB BI, 2026-11-27, head 9bf4c2ad2, Passed 1, Failed 0, Skipped 0, 343 ms; #1392 merged as aa133cb7f). | Chunk session and stream decoders on main; the session driver merged as 79ac96501 (#1338) |
+| **Duo v1** (inclusionAI) | 🔬 four tiny-geometry upstream comparisons (L0 layout and mask, L1 DiT forward, L1b cached multi-block rollout with audio, L3 reference-image encode), L3 on the released video VAE, and the Intent protocol's token flow (stand-in model) and text side (released tokenizer); neither the DiT nor the Intent model is compared on released weights, so no model parity | **Against upstream** (CPU, F32, upstream `068e357`, fixtures committed beside their oracle scripts): L0, L1, L1b, L3 and the Intent protocol below. **Synthetic, not parity:** CPU tiny-model cached-vs-dense blocks, session driver, duo_5_17 video and audio stream decoders. CUDA on an RTX 3060 with synthetic weights (JOBs T, U, AF, AG, 2026-11-26): chunk session 3.9e-6 of CPU, audio stream 1e-5, video stream bytes equal. Backbone fit check, header-only, on the released backbone and the 317 realization LoRA modules (JOB BI, 2026-11-27, head 9bf4c2ad2, Passed 1, Failed 0, Skipped 0, 343 ms; #1392 merged as aa133cb7f). | Chunk session and stream decoders on main; the session driver merged as 79ac96501 (#1338) |
 
 **L0, layout and mask (`DuoLayoutParityTests`, #1108, 2026-11-24).** Upstream's own `prepare_sequence` and `build_mask` (oracle `tests/python-reference/duo_l0_oracle.py`) on five hand-built cases: groups, per-row positions (to 1e-12), tags, time ids and the causal mask rectangles equal; the flow grid (`DuoSchedule.Grid`, two grids) within 2e-7, one F32 ulp. It compares index arithmetic, not tensors.
 
@@ -604,7 +604,65 @@ Real bugs surfaced by the parity loop — kept here so the patterns repeat-catch
 
 *What this shows:* for that geometry the causal mask, the token refiner, the per-row AdaLN selection by `(time id, tag)`, the RoPE over fractional positions, the SwiGLU and the video output head agree with upstream, and the engine's conventions (fused qkv as `[Q; K; V]` blocks, gate-first fc1) agree with upstream's diffusers-layout weights.
 
-*What it does not show:* released weights or any real size (the real model has hidden 5376, 50 blocks, 56 heads of 128); the LoRA merge or the DCP layout against upstream; the per-head interleaved qkv layout of the released backbone shards (the oracle writes `[Q; K; V]` directly, so `DuoQkvLayout` and `MergeBackbone` are not compared); AdaLN beyond two arbitrary times (0.0 and 0.7, not schedule values; the pipeline's clean rows sit at 1.0) and the tags video and text, never audio; BF16 behaviour (the check is F32); the audio path (the fixture has no audio rows, so the audio head and audio rows are untested against upstream); more than one block of media, clean history, or the KV cache (prefill, denoise, commit and eviction are checked only against the engine's own dense forward); the samplers with replayed noise; the codecs, Intent or ASR. The distilled and 1.2 releases ran on released weights from random inputs only (2026-12-04, last paragraph of this section), with no upstream comparison.
+*What it does not show:* released weights or any real size (the real model has hidden 5376, 50 blocks, 56 heads of 128); the LoRA merge or the DCP layout against upstream; the per-head interleaved qkv layout of the released backbone shards (the oracle writes `[Q; K; V]` directly, so `DuoQkvLayout` and `MergeBackbone` are not compared); AdaLN beyond two arbitrary times (0.0 and 0.7, not schedule values; the pipeline's clean rows sit at 1.0) and the tags video and text, never audio; BF16 behaviour (the check is F32); the audio path (the fixture has no audio rows); more than one block of media, clean history, the KV cache or the samplers (L1b below covers those); the codecs, Intent or ASR. The distilled and 1.2 releases ran on released weights from random inputs only (2026-12-04, last paragraph of this section), with no upstream comparison.
+
+**L1b, cached multi-block rollout with audio (`DuoRolloutParityTests`, 2026-12-08, CPU, Windows PC, F32).**
+
+How it ran:
+- Oracle: `tests/python-reference/duo_l1b_rollout_oracle.py`. It runs upstream's own streaming path, unmodified: `MediaSession` with its prefill, eviction to `window_start`, `sample_sequence` and commit, over `DuoTransformer`.
+- Interpreter: the host's Python 3.12 with torch 2.6.0, on the CPU. The `hartsy-ref:cpu` image is absent on that PC.
+- diffusers: the host has 0.35.1, which lacks two names upstream imports and never calls on this path (`apply_lora_scale` and `_modeling_parallel`). The oracle supplies inert stand-ins and records them in the fixture. Under that shim the L1 oracle reproduces the committed L1 fixture to 7e-7 of 5.5.
+- Model: seeded, hidden 8, **two** blocks (so a committed block's keys and values carry what it saw), one refiner block, two heads of 96, text width 5120 (upstream's `prepare_sequence` requires it).
+- Inputs: a 2x4 latent reference; shared description and cue spans of 3 and 2 rows; body spans of 1 to 3 rows; `new` RoPE; the `duo_5_17` clock. That gives 10 video and 58 audio rows per block.
+- Rollouts: 8 blocks under a 51-frame window (two clean blocks behind the current one, J2's setting), with five evictions. The Euler sampler ran 3 steps at shift 1; the consistency re-noise sampler ran 4 steps at shift 5.
+- Engine side: upstream's seeded draws are replayed through the product's `DuoChunkSession` (`Prefill`, then `GenerateBlock` per block, with all eight blocks in the sample as the run-folder route gives them) over a cache sized by `DuoRunInput.WindowCacheRows`. The conversation route places each block with `PlaceBlock` first; that path is not driven here, and that its eviction is the same code is verified by reading only. `DuoRecipeTests.AWindowShorterThanTheRunEvictsBeforeTheLastBlock` runs eviction through the recipe (three blocks, window 34): block 0's frames equal the keep-all run, later frames differ.
+- Upstream checkout: a git clone of `github.com/inclusionAI/Duo`, `git rev-parse HEAD` = `068e357ede2bdea233b408645301e522f560da73`.
+- Measured: each step's video and audio prediction, each block's clean latents, the cache's blocks at every denoise step and after every commit, and each block's denoise and commit layout (groups, tags, time ids, positions).
+- Bound: relRMS at most 1e-5, fixed before the run (the L3 bound; F32 summation order gives about 1e-7). The oracle records that dropping the window alone moves the clean video by 0.9 to 6 % past the first eviction.
+
+**Engine bug found and fixed (same PR).** On the tiny model the engine differed from upstream by about 1e-3 to 6e-3 relRMS per block after the first eviction (measured 5.6e-4 to 5.8e-3, every step and both heads, from block 3, step 0, in both samplers). Blocks 0 to 2 matched at 1.1 to 3.0e-7.
+- Cause: the engine sized the cache for the clean blocks behind the current one and evicted after the denoise, before the commit. Block k was therefore denoised beside W-1 clean blocks but committed beside W-2.
+- Upstream evicts before the denoise and commits beside the same blocks. Every layer past the first carried the difference into every later block. One layer cannot show it, which is why L1 missed it. `DuoChunkSessionTests.LongRolloutSlidesTheWindowBeforeTheDenoise` and this test both fail with the eviction moved back after the denoise; both use a two-layer model.
+- Runs affected: every engine Duo run longer than its window (run-folder and conversation, every release, CPU and CUDA). That is from block 3 at 51 frames, and from block 8 at the default 144.
+  - It is a candidate cause of the picture degradation in the 2026-12 J2 conversation, not a shown one.
+  - Only a released-weight run after this fix can tell.
+- The fix: `DuoChunkSession` now evicts before the denoise. The cache (`DuoRunInput.WindowCacheRows`, used by both routes and both memory plans) now holds the whole window, one block more than before.
+  - History bytes (F32, 2.87 MB per row on the released model, with 78 shared rows):
+    - 320x384, window 51: 4.34 GB before, 6.23 GB now (+1.89 GB);
+    - 576x768, window 144: 45.98 GB before, 52.34 GB now (+6.36 GB).
+  - A forward still reads at most W-1 clean blocks, so its scratch and the row limit are unchanged.
+  - The history grows by one block in every run with at least as many blocks as the window holds. Two examples: JOB BL B (34 frames at window 34) goes from 842 history rows to about 1,500, about 1.9 GB more, and still fits; so do 136-frame runs at window 144. A run with fewer blocks than its window is unchanged.
+  - Pictures are unchanged in every run that never evicts. In a run with exactly as many blocks as its window, the extra block serves only the last block's commit, whose keys and values are never read. Skipping that final commit is a possible later saving; it is not done here.
+  - Effect on recorded box runs:
+    - No recorded run flips from fitting to refused.
+    - J2's plan (Realization 6.47 GB, history 4.21 GB, 9.34 GB available) becomes about 8.36 GB, so it fits with 0.98 GB to spare.
+    - The refused Q6_K 45,19 split and the 448x640 conversation stay refused.
+    - A conversation at J2's settings has 1.89 GB less room than before.
+- Also fixed: upstream's audio RoPE times are float32 sums (a Python float plus an integer arange). The engine kept them in float64.
+  - The gap reaches 2.0e-5 clock units within 30 chunks, against a clock near 850, so up to 2e-5 rad of phase on the fastest RoPE frequency.
+  - It grows each time the clock passes a power of two.
+  - `DuoLayoutTests.AudioTimesAreFloat32SumsOfTheBlockClock` checks blocks 0 to 29.
+
+After the fix (`ChunkLayoutsMatchUpstream` passes for all 16 layouts; the cache holds upstream's blocks at every step and after every commit):
+
+| Sampler | Outputs compared | relRMS, all blocks | Largest max abs | Block 3 onward (after evictions) |
+|---|---|---|---|---|
+| Euler, 3 steps | 8 blocks × (3 steps × 2 heads + 2 clean) = 64 | 1.1e-7 to 3.3e-7 | 3.5e-6 | 1.2e-7 to 3.3e-7, no growth |
+| Consistency, 4 steps | 8 blocks × (4 steps × 2 heads + 2 clean) = 80 | 1.8e-7 to 3.3e-7 | 2.6e-6 | 1.8e-7 to 3.3e-7, no growth |
+
+The test prints the full per-block, per-step table.
+
+*Interruptions and turn ends.* Upstream's Realization does nothing to its history when the user interrupts or a turn ends: `MediaSession` keeps one clock and one cache across requests. The engine's conversation service does the same: an interrupting turn changes only the Intent rows of the next block. `MediaSession.replay` (re-commit saved clean latents into a fresh cache) has no caller anywhere in upstream's `duo/` at that commit, so no pending tail or replay runs in the released runtime.
+
+Upstream's demo server also has operator controls that change the history. The engine has none of them:
+- `reset`, user-triggered over HTTP. Mode `all` starts a new stream at chunk 0. The other mode drops the whole KV cache, re-runs the prefill and keeps the clock.
+- `wait_kv_window`, off by default. It shrinks the window to two blocks while the Intent waits.
+- `wait_reuse`, off by default. It reuses an earlier chunk's Intent rows after three waits.
+- `refresh_shared`. It re-commits the shared rows when the prompt condition changes, which the wait-silence and global-prompt toggles (both off by default) can cause.
+
+None of these is covered here.
+
+*What it does not show:* released weights, the real sizes, BF16 or the AdaLN tables (the tiny model reads `adaln_proj`); CUDA (the chunk session's CUDA lane has been compared only with its own CPU result); a window of -1 or of 144 frames; history rows past the dense limit; Intent rows from the real Intent; the codecs; the operator controls above.
 
 **L3, reference-image encode (`DuoReferenceEncodeParityTests`, 2026-12-04).** Upstream's own `media_features.read_image` and `StreamingVideoCodec.encode_reference` (oracle `tests/python-reference/duo_l3_reference_oracle.py tiny`, run on the Windows host's Python 3.12 with torch 2.6.0 on the CPU, Pillow 13.0.0, not in the `hartsy-ref:cpu` image, which that PC lacks) on a seeded `AutoencoderKLLegacy` with the release's encoder layout at 32/64 channels (16x spatial, 4x temporal, reflect padding, per-frame GroupNorm, one channel change), tiles of 64 with overlaps of 32, 32, 16 and 16 so the tile blend runs on both axes, and two generated PNG portraits fitted to 224x96 (one cropped top and bottom, one at the sides, both on fractional boxes). Fitted pixels: equal, byte for byte, for both. F32 latent `[1, 24, 1, 6, 14]`: relRMS 1.19e-6, max abs 5.6e-6 (bound 1e-5 relRMS). Rows: the engine's packing of upstream's latent equals upstream's `sequence.video_rows` exactly; after the bfloat16 rounding upstream's feature dtype applies, 4 of 2016 values sit one bfloat16 step from upstream's, at rounding boundaries.
 

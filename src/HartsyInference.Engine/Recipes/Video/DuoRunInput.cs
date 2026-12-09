@@ -63,7 +63,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
             CleanBlocks = 0, NoisyBlocks = [],
         };
 
-        int cacheRows = HistoryRows(sample, window == -1 ? blocks : Math.Min((window / codec.Frames) - 1, blocks));
+        int cacheRows = WindowCacheRows(sample, window, blocks);
         ImageData? portrait = ResolvePortrait(request, shape);
         DuoRun run = DuoRunFiles.Read(folder, sample, config.TextDim, config.VideoPatchDim, config.AudioLatentsDim, encodedReference: portrait is null);
         if (distilled != (run.Renoise is not null))
@@ -184,6 +184,21 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
     }
 
 
+    /// <summary>The history capacity, in rows, of a window of <paramref name="windowFrames"/> frames counting the current block (-1 keeps all
+    /// <paramref name="runBlocks"/> blocks of the run). Every route sizes its <see cref="DuoStreamCache"/> here. The capacity holds every block of
+    /// the window, the current one included: upstream (<c>MediaSession.current</c> @068e357) evicts to <c>window_start</c> before the denoise and
+    /// commits the block beside the clean blocks it was denoised with, so the cache holds the whole window right after a commit.</summary>
+    internal static int WindowCacheRows(DuoSampleInput sample, int windowFrames, int runBlocks)
+    {
+        DuoCodecSpec codec = DuoCodecSpec.Get("duo_5_17");
+        int window = windowFrames == -1 ? runBlocks : Math.Min(windowFrames / codec.Frames, runBlocks);
+        // A forward reads at most window - 1 clean blocks; the capacity adds room for the current block's commit.
+        return HistoryRows(sample, Math.Max(0, window - 1)) + BlockRows(sample);
+    }
+
+    /// <summary>The rows one committed block takes in the history: its video rows and both audio channels.</summary>
+    internal static int BlockRows(DuoSampleInput sample) => sample.Blocks[0].Video.VideoRows + (2 * sample.Blocks[0].AudioSteps);
+
     /// <summary>The reference, the shared rows and <paramref name="historyBlocks"/> clean blocks. Refuses a run whose history plus current
     /// block passes the cached forward's row limit, before any work.</summary>
     internal static int HistoryRows(DuoSampleInput sample, int historyBlocks)
@@ -255,7 +270,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         {
             return DuoRecipePipeline.DefaultWindowFrames;
         }
-        // A window of one block keeps no room to commit the block, so two is the smallest.
+        // Two blocks, so at least one clean block of history; upstream also accepts one (no history at all), which the engine does not offer.
         int smallest = 2 * DuoCodecSpec.Get("duo_5_17").Frames;
         return int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int frames)
             && (frames == -1 || frames >= smallest)

@@ -260,33 +260,43 @@ public sealed class DuoChunkSessionTests
         Values(70 + block, (steps - 1) * VideoRows * VideoIn), Values(80 + block, (steps - 1) * AudioRows * AudioIn));
 
     [Fact]
-    public void LongRolloutSlidesTheWindowAndEachBlockMatchesTheWindowedForward()
+    public void LongRolloutSlidesTheWindowBeforeTheDenoise()
     {
+        // A two-block window: each block is denoised and committed beside the one clean block before it, as upstream's MediaSession does.
+        // The numbers against upstream are DuoRolloutParityTests; this pins which blocks each step and each commit sees.
         using MiniMaxH3Transformer transformer = Transformer();
         IBackend backend = TestBackends.Cpu;
         DuoSampleInput sample = ThreeBlockSample();
         float[] reference = Values(30, RefRows * VideoIn);
-        DuoStreamCache cache = new(TestBackends.Cpu, blocks: Layers, width: Inner, capacityRows: OneBlockCapacity);
+        const int capacity = OneBlockCapacity + VideoRows + AudioRows;
+        DuoStreamCache cache = new(TestBackends.Cpu, blocks: Layers, width: Inner, capacityRows: capacity);
         DuoChunkSession session = new(transformer, backend, sample, DuoRopePolicy.Old, cache);
         session.Prefill(Shared0(), reference);
         Assert.Equal(Shared + RefRows, cache.Length);
 
+        List<int>[] seen = [[], [], []];
+        session.StepPredictions = (block, step, _, _) => seen[block].Add(CleanBlocks(cache).Count);
+        int[][] expectedAtDenoise = [[], [0], [1]];
         float[][] video = new float[3][];
         float[][] audio = new float[3][];
         for (int b = 0; b < 3; b++)
         {
+            Assert.Equal(Enumerable.Range(0, b).TakeLast(2), CleanBlocks(cache));
             (video[b], audio[b]) = session.GenerateBlock(b, Body(b), Noise(40 + 10 * b, VideoRows), Values(41 + 10 * b, AudioRows * AudioIn), 2, 1.0);
-            Assert.True(cache.Length <= OneBlockCapacity, "The cache never exceeds its capacity.");
+            Assert.All(seen[b], count => Assert.Equal(expectedAtDenoise[b].Length, count));
+            // After the commit the cache holds the whole window: the block and the clean block it was denoised beside.
+            Assert.Equal(expectedAtDenoise[b].Append(b), CleanBlocks(cache));
+            Assert.True(cache.Length <= capacity, "The cache never exceeds its capacity.");
         }
-        // Once block 1 is committed, block 0 has gone: the cache holds the prefix and block 2 is about to see block 1 only.
-        Assert.Equal(OneBlockCapacity, cache.Length);
 
-        // Block 2 is denoised against the windowed history: reference, shared rows and clean block 1 only.
-        DuoSampleInput window = sample with { Blocks = [sample.Blocks[1], sample.Blocks[2]] };
-        (float[] windowVideo, _) = DuoChunkSession.FullBlock(transformer, backend, window, 1, DuoRopePolicy.Old,
-            Shared0(), [Body(1), Body(2)], reference, video[1], audio[1], Noise(60, VideoRows), Values(61, AudioRows * AudioIn), 2, 1.0);
-        AssertClose(windowVideo, video[2], Tolerance, "block 2 video against the windowed forward");
+        // Before any eviction the cached block equals the dense forward over its history.
+        (float[] denseVideo, _) = DuoChunkSession.FullBlock(transformer, backend, sample, 1, DuoRopePolicy.Old,
+            Shared0(), [Body(0), Body(1), Body(2)], reference, video[0], audio[0], Noise(50, VideoRows), Values(51, AudioRows * AudioIn), 2, 1.0);
+        AssertClose(denseVideo, video[1], Tolerance, "block 1 video against the dense forward");
     }
+
+    private static List<int> CleanBlocks(DuoStreamCache cache) =>
+        cache.Groups.Where(g => g.Kind == DuoGroupKind.Clean).Select(g => g.Block).Distinct().ToList();
 
     [Fact]
     public void EvictionTakesTheWholeOldestBlockIncludingItsAudio()
