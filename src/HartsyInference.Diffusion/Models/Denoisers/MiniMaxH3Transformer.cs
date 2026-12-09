@@ -350,10 +350,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // future CUDA-graph capture of this loop.
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
-        if (chunkRows != int.MaxValue)
-        {
-            Logs.Info($"[MiniMaxH3] chunked attention/MLP: seq={seq} chunkRows={chunkRows} freeBytes={freeBytes}.");
-        }
+        LogRoute(backend, seq, chunkRows, freeBytes, sparseAttention is not null, attentionBias);
         if (attentionBias is not null)
         {
             CheckBiasedRoute(seq, chunkRows, freeBytes, sparse: sparseAttention is not null,
@@ -465,11 +462,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         (long freeB, _) = backendB.GetVramInfo();
         int chunkRowsA = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeA, backendA);
         int chunkRowsB = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeB, backendB);
-        if (chunkRowsA != int.MaxValue || chunkRowsB != int.MaxValue)
-        {
-            Logs.Info($"[MiniMaxH3] chunked attention/MLP (sharded): seq={seq} chunkRowsA={chunkRowsA} "
-                + $"freeBytesA={freeA} chunkRowsB={chunkRowsB} freeBytesB={freeB}.");
-        }
+        LogRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "shard A");
+        LogRoute(backendB, seq, chunkRowsB, freeB, sparseAttentionB is not null, null, "shard B");
 
         Tensor h = EmbedSegments(backendA, layout, videoRows, audioRows, textStates);
         Tensor tEmb = BuildTimeEmbedding(backendA, uniqueTimesteps);
