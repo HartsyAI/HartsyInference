@@ -507,7 +507,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 bool kept = denoised && chainResidency is not null && chainResidency.DecideAfterDenoise(preloaded);
                 if (!denoised)
                 {
-                    chainResidency?.NoteFreed();
+                    chainResidency?.NoteFailedDenoise(preloaded);
                 }
                 if (preloaded && !kept)
                 {

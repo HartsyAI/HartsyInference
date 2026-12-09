@@ -206,7 +206,48 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private sealed record PreparedVideo(IReadOnlyList<byte[]> Frames, int Width, int Height, AudioClip? Soundtrack);
 
     /// <inheritdoc/>
+    /// <remarks>A cancel surfaces as <see cref="OperationCanceledException"/> once every exit path has released what the
+    /// request held (a chain's residency included) and the devices have finished the work it enqueued.</remarks>
     public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings,
+        IProgress<StepPreview>? progress, CancellationToken cancel)
+    {
+        try
+        {
+            return GenerateCore(request, settings, progress, cancel);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            SyncAfterCancel();
+            Logs.Info("[MiniMaxH3RecipePipeline] Generation cancelled; its device work has finished and its tensors and "
+                + "weights are released.");
+            throw;
+        }
+    }
+
+    /// <summary>Waits for each device this pipeline uses, so a cancelled request's queued work is done before it is
+    /// reported. Best effort: a failure here is logged and must not replace the cancellation.</summary>
+    private void SyncAfterCancel()
+    {
+        List<IBackend> synced = new List<IBackend>(4);
+        foreach (IBackend? backend in (IBackend?[])[_backend, _pipeline.DitShardBackend, _vaeBackend, _textEncoderBackend])
+        {
+            if (backend is null || synced.Exists(seen => ReferenceEquals(seen, backend)))
+            {
+                continue;
+            }
+            synced.Add(backend);
+            try
+            {
+                backend.Sync();
+            }
+            catch (Exception ex)
+            {
+                Logs.Warning($"[MiniMaxH3RecipePipeline] A device sync after the cancel failed: {ex.Message}");
+            }
+        }
+    }
+
+    private VideoGenerationResult GenerateCore(VideoRequest request, VideoEffectiveSettings settings,
         IProgress<StepPreview>? progress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -476,12 +517,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 condAudioRows?.Dispose();
             }
         }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-        {
-            Logs.Info("[MiniMaxH3RecipePipeline] Generation cancelled; its tensors and weights are released.");
-            throw;
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancel.IsCancellationRequested)
         {
             Logs.Error("[MiniMaxH3RecipePipeline] Generation failed.", ex);
             throw;

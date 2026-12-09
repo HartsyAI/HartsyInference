@@ -180,6 +180,73 @@ public sealed class MiniMaxH3CancellationTests(ITestOutputHelper output)
         Assert.Equal(warm, KeptChain(tiny));
     }
 
+    /// <summary>A streamed DiT (no preload) leaves per-op device copies after a denoise. A completed chain releases them once at
+    /// its end; a chain cancelled anywhere in a segment must release them the same way, whether a previous segment kept them or
+    /// not.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ACancelledStreamedChainReleasesTheDitsCachedCopiesAsACompletedChainDoes(int cancelledSegment)
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend, preloadTransformer: false);
+        MiniMaxH3ChainResidency completed = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+        using (completed)
+        {
+            tiny.Chain(2, completed);
+        }
+        Assert.False(completed.Kept);
+        Assert.Equal(1, completed.Releases);
+
+        int events;
+        using (MiniMaxH3ChainResidency counted = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue))
+        {
+            for (int i = 0; i < cancelledSegment; i++)
+            {
+                tiny.Segment(i, counted, keepAfter: true);
+            }
+            using TensorFaultProbe counter = new();
+            tiny.Segment(cancelledSegment, counted, keepAfter: true);
+            events = counter.Events;
+        }
+
+        List<string> failures = [];
+        int stride = Math.Max(1, events / MaxCancelPoints);
+        for (int n = 1; n <= events; n += stride)
+        {
+            using CancellationTokenSource source = new();
+            MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+            Exception? error;
+            List<string> leaks;
+            using (residency)
+            {
+                for (int i = 0; i < cancelledSegment; i++)
+                {
+                    tiny.Segment(i, residency, keepAfter: true);
+                    Assert.True(residency.Kept);
+                }
+                using TensorFaultProbe probe = CancelAt(n, source);
+                error = Record.Exception(() => tiny.Segment(cancelledSegment, residency, keepAfter: true, cancel: source.Token));
+                leaks = probe.Leaks();
+            }
+            if (!source.IsCancellationRequested)
+            {
+                continue;
+            }
+            if (error is not OperationCanceledException)
+            {
+                failures.Add($"event {n}: {(error is null ? "the segment returned a result" : error.GetType().Name + ": " + error.Message)}");
+            }
+            if (residency.Kept || residency.Releases != completed.Releases)
+            {
+                failures.Add($"event {n}: kept {residency.Kept}, {residency.Releases} releases; the completed chain made {completed.Releases}.");
+            }
+            failures.AddRange(leaks.Select(leak => $"event {n}: {leak}"));
+        }
+
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures.Take(40)));
+    }
+
     [Fact]
     public void AnAlreadyCancelledTokenStopsBeforeTheFirstTensor()
     {
@@ -250,13 +317,93 @@ public sealed class MiniMaxH3CancellationTests(ITestOutputHelper output)
             events = counter.Events;
         }
 
+        // One row of tiles of one chunk, with that chunk's assembly: a 32-pixel-high strip of the same width, one chunk long.
+        int row;
+        using (Tensor strip = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape([1L, 24, 2, 2, 4]),
+            MiniMaxH3DuoForwardTests.Values(10, 24 * 2 * 2 * 4)))
+        {
+            DecodeBytes(decoder, backend, strip, CancellationToken.None);
+            using TensorFaultProbe counter = new();
+            DecodeBytes(decoder, backend, strip, CancellationToken.None);
+            row = counter.Events;
+        }
+
         Sweep sweep = SweepCancels(events, token => DecodeBytes(decoder, backend, latent, token));
 
-        output.WriteLine($"decode: {events} events; {sweep.Describe()}");
+        output.WriteLine($"decode: {events} events, one row of one chunk {row}; {sweep.Describe()}");
         sweep.AssertClean();
         Assert.True(sweep.Cancelled > 0, "no cancel point stopped the decode.");
-        // Two chunks of at least two tile rows: one row of one chunk is at most half of the decode. Pre-change it ran all of it.
-        Assert.True(sweep.MaxAfter * 2 < events, $"a cancel ran {sweep.MaxAfter} of the decode's {events} events.");
+        // Pre-change a cancel ran the rest of the decode.
+        Assert.True(sweep.MaxAfter <= row, $"a cancel ran {sweep.MaxAfter} more events; one row of tiles of one chunk is {row}.");
+    }
+
+    [Fact]
+    public void ACancelledVideoEncodeStopsAtTheNextTileAndReleasesEveryTensor()
+    {
+        using TinyVideoEncoder tiny = new();
+        using CpuBackend backend = new();
+        // Two 17-frame chunks of a 64-pixel clip cut by 32-pixel tiles: at least two tiles per axis in each chunk.
+        Assert.True(tiny.Encoder.Config.SplitTiles(64).Start.Length >= 2);
+        List<byte[]> clip = Clip(34, 64, seed: 3);
+        byte[] plain = EncodeClipBytes(tiny.Encoder, backend, clip, 64, CancellationToken.None);
+        int events;
+        using (TensorFaultProbe counter = new())
+        {
+            using CancellationTokenSource live = new();
+            Assert.Equal(plain, EncodeClipBytes(tiny.Encoder, backend, clip, 64, live.Token));
+            events = counter.Events;
+        }
+        // One tile with its chunk's assembly: a single-tile, single-chunk clip.
+        int tile;
+        List<byte[]> small = Clip(17, 32, seed: 4);
+        EncodeClipBytes(tiny.Encoder, backend, small, 32, CancellationToken.None);
+        using (TensorFaultProbe counter = new())
+        {
+            EncodeClipBytes(tiny.Encoder, backend, small, 32, CancellationToken.None);
+            tile = counter.Events;
+        }
+
+        // Each encode is slow on the CPU, so this sweep takes fewer points; they still cover every tile of both chunks.
+        Sweep sweep = SweepCancels(events, token => EncodeClipBytes(tiny.Encoder, backend, clip, 64, token), maxPoints: 48);
+
+        output.WriteLine($"video encode: {events} events, one tile {tile}; {sweep.Describe()}");
+        sweep.AssertClean();
+        Assert.True(sweep.Cancelled > 0, "no cancel point stopped the encode.");
+        // After a chunk's last tile its tiles are blended and assembled before the next check: one tile plus that assembly.
+        Assert.True(sweep.MaxAfter <= 2 * tile, $"a cancel ran {sweep.MaxAfter} more events; one tile is {tile}.");
+        Assert.True(sweep.MaxAfter * 4 < events, $"a cancel ran {sweep.MaxAfter} of the encode's {events} events.");
+    }
+
+    /// <summary>The audio decode does not observe the token inside; a cancel during it or just before it still ends in
+    /// <see cref="OperationCanceledException"/>, never a result, with every tensor released.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(40)]
+    public void ACancelDuringTheAudioDecodeSurfacesAsCancellation(int audioEvent)
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend, withAudio: true);
+        tiny.Segment(0, residency: null, keepAfter: false);
+        using CancellationTokenSource source = new();
+        int hits = 0;
+        using TensorFaultProbe probe = new()
+        {
+            FailWhen = (creation, _) =>
+            {
+                if (creation && !source.IsCancellationRequested
+                    && new StackTrace(false).ToString().Contains("MiniMaxH3AudioVaeDecoder", StringComparison.Ordinal)
+                    && ++hits == audioEvent)
+                {
+                    source.Cancel();
+                }
+                return false;
+            },
+        };
+
+        Assert.Throws<OperationCanceledException>(() => tiny.Segment(0, residency: null, keepAfter: false, cancel: source.Token));
+        Assert.True(source.IsCancellationRequested, "the audio decode was never reached.");
+        List<string> leaks = probe.Leaks();
+        Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
     }
 
     [Fact]
@@ -379,10 +526,103 @@ public sealed class MiniMaxH3CancellationTests(ITestOutputHelper output)
             }
 
             Assert.Equal(before, Frames(await engine.Video.GenerateAsync(spec, request)));
+            // The cancelled prompt itself, a cache miss after a cancelled encode, against a freshly started engine.
+            byte[] after = Frames(await engine.Video.GenerateAsync(spec, cancelled));
+            using InferenceEngine fresh = new("cpu");
+            Assert.Equal(Frames(await fresh.Video.GenerateAsync(spec, cancelled)), after);
         }
         finally
         {
             Directory.Delete(checkpoint, recursive: true);
+        }
+    }
+
+    private static List<byte[]> Clip(int frames, int size, int seed)
+    {
+        Random random = new(seed);
+        List<byte[]> clip = [];
+        for (int i = 0; i < frames; i++)
+        {
+            byte[] frame = new byte[size * size * 3];
+            random.NextBytes(frame);
+            clip.Add(frame);
+        }
+        return clip;
+    }
+
+    private static byte[] EncodeClipBytes(MiniMaxH3VideoVaeEncoder encoder, IBackend backend, List<byte[]> clip, int size,
+        CancellationToken cancel)
+    {
+        using Tensor latent = encoder.EncodeRgbClip(backend, clip, size, size, cancel);
+        return latent.AsSpan<byte>().ToArray();
+    }
+
+    /// <summary>A video VAE encoder on random weights: four channels through four stages that halve space each and halve time
+    /// twice, as the released stack does, with 32-pixel tiles.</summary>
+    private sealed class TinyVideoEncoder : IDisposable
+    {
+        private const int Width = 4, LatentMoments = 48;
+        private readonly Dictionary<string, Tensor> _weights = [];
+
+        public TinyVideoEncoder()
+        {
+            int seed = 100;
+            Add("encoder.conv_in.weight", [Width, 3, 3, 3, 3], ref seed);
+            Add("encoder.conv_in.bias", [Width], ref seed);
+            for (int i = 0; i < 4; i++)
+            {
+                string p = $"encoder.down.{i}.block.0";
+                Add($"{p}.norm1.weight", [Width], ref seed, offset: 1f);
+                Add($"{p}.norm1.bias", [Width], ref seed);
+                Add($"{p}.norm2.weight", [Width], ref seed, offset: 1f);
+                Add($"{p}.norm2.bias", [Width], ref seed);
+                Add($"{p}.conv1.weight", [Width, Width, 3, 3, 3], ref seed);
+                Add($"{p}.conv1.bias", [Width], ref seed);
+                Add($"{p}.conv2.weight", [Width, Width, 3, 3, 3], ref seed);
+                Add($"{p}.conv2.bias", [Width], ref seed);
+                Add($"encoder.down.{i}.downsample.conv.weight", [Width, Width, 3, 3, 3], ref seed);
+                Add($"encoder.down.{i}.downsample.conv.bias", [Width], ref seed);
+            }
+            Add("encoder.norm_out.weight", [Width], ref seed, offset: 1f);
+            Add("encoder.norm_out.bias", [Width], ref seed);
+            Add("encoder.conv_out.weight", [LatentMoments, Width, 3, 3, 3], ref seed);
+            Add("encoder.conv_out.bias", [LatentMoments], ref seed);
+            Add("quant_conv.weight", [LatentMoments, LatentMoments, 1, 1, 1], ref seed);
+            Add("quant_conv.bias", [LatentMoments], ref seed);
+            Encoder = new MiniMaxH3VideoVaeEncoder(new MiniMaxH3VideoVaeConfig
+            {
+                EncoderBaseChannels = Width,
+                EncoderChannelMult = [1, 1, 1, 1],
+                EncoderSpaceDown = [2, 2, 2, 2],
+                EncoderTimeDown = [1, 2, 2, 1],
+                EncoderResBlocks = 1,
+                EncoderNormGroups = 2,
+                TileSize = 32,
+                TileOverlapMin = 16,
+            });
+            Encoder.LoadWeights(_weights);
+        }
+
+        public MiniMaxH3VideoVaeEncoder Encoder { get; }
+
+        public void Dispose()
+        {
+            Encoder.Dispose();
+            foreach (Tensor tensor in _weights.Values)
+            {
+                tensor.Dispose();
+            }
+        }
+
+        private void Add(string key, long[] shape, ref int seed, float offset = 0f)
+        {
+            TensorShape tensorShape = new(shape);
+            float[] values = MiniMaxH3DuoForwardTests.Values(seed++, (int)tensorShape.ElementCount, 0.2f);
+            for (int i = 0; i < values.Length; i++)
+            {
+                values[i] += offset;
+            }
+            _weights[key] = MiniMaxH3DuoForwardTests.MakeTensor(tensorShape, values);
         }
     }
 
@@ -453,10 +693,10 @@ public sealed class MiniMaxH3CancellationTests(ITestOutputHelper output)
 
     /// <summary>Runs <paramref name="run"/> once per cancel point over <paramref name="events"/> events; <paramref name="run"/>
     /// releases whatever it returns.</summary>
-    private static Sweep SweepCancels(int events, Action<CancellationToken> run)
+    private static Sweep SweepCancels(int events, Action<CancellationToken> run, int maxPoints = MaxCancelPoints)
     {
         Sweep sweep = new();
-        int stride = Math.Max(1, events / MaxCancelPoints);
+        int stride = Math.Max(1, events / maxPoints);
         for (int n = 1; n <= events; n += stride)
         {
             using CancellationTokenSource source = new();
@@ -548,6 +788,56 @@ public sealed class MiniMaxH3CancellationGpuTests
             $"before: {before.Describe()}; after: {after.Describe()}");
         // The cancelled request left nothing that changes the next one.
         Assert.Equal(expected, tiny.Segment(0, residency: null, keepAfter: false));
+    }
+
+    [CudaDeviceFact]
+    public void AStreamedChainCancelledMidDenoiseLeavesTheAllocatorAsACompletedChainDoes()
+    {
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using MiniMaxH3TinyPipeline tiny = new(cuda, preloadTransformer: false);
+        Tensor probeWeight = tiny.Transformer.EnumerateWeights().First();
+        List<byte[]> expected;
+        using (MiniMaxH3ChainResidency completed = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue))
+        {
+            expected = tiny.Chain(2, completed);
+        }
+        // What a completed streamed chain leaves: its end released the DiT's cached copies.
+        DeviceMemoryUsage before = Settled(cuda);
+        Assert.False(cuda.IsWeightResident(probeWeight));
+
+        using CancellationTokenSource source = new();
+        int hits = 0;
+        using (MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue))
+        {
+            tiny.Segment(0, residency, keepAfter: true);
+            Assert.True(residency.Kept);
+            using TensorFaultProbe probe = new()
+            {
+                FailWhen = (creation, _) =>
+                {
+                    if (creation && !source.IsCancellationRequested
+                        && new StackTrace(false).ToString().Contains("MiniMaxH3Transformer.ForwardNamedBlock", StringComparison.Ordinal)
+                        && ++hits == 3)
+                    {
+                        source.Cancel();
+                    }
+                    return false;
+                },
+            };
+            Assert.Throws<OperationCanceledException>(() => tiny.Segment(1, residency, keepAfter: false, cancel: source.Token));
+            List<string> leaks = probe.Leaks();
+            Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
+        }
+
+        Assert.False(cuda.IsWeightResident(probeWeight));
+        DeviceMemoryUsage after = Settled(cuda);
+        Assert.True(after.ActivationBytes == before.ActivationBytes && after.PoolUsedBytes == before.PoolUsedBytes
+            && after.FreeBytes >= before.FreeBytes - FreeVramSlackBytes,
+            $"before: {before.Describe()}; after: {after.Describe()}");
+        using (MiniMaxH3ChainResidency again = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue))
+        {
+            Assert.Equal(expected, tiny.Chain(2, again));
+        }
     }
 
     private static DeviceMemoryUsage Settled(IBackend cuda)
