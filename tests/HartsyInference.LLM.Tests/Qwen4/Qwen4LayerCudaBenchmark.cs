@@ -15,8 +15,8 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4LayerCudaBenchmark(ITestOutputHelper output)
 {
-    // 2,000 + 45 rows stays below the selection budget (2,048 tokens); 2,100 is past it, where the host indexer selects.
-    private const int Warmup = 5, Steps = 40;
+    // 2,000 + 45 rows (warm-up, profiled and unprofiled steps) stay below the selection budget (2,048 tokens); 2,100 is past it.
+    private const int Warmup = 5, Steps = 20;
 
     [Fact]
     public void CachedDecode_PerLayerTime()
