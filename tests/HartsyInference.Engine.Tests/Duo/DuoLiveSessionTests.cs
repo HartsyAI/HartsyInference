@@ -19,13 +19,17 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
     public void Dispose() => _harness.Dispose();
 
+    /// <summary>On a virtual clock, so the check does not depend on how busy the machine is: a chunk is produced at no cost in virtual time and each
+    /// wait for a slot moves the clock by exactly that wait. On the wall clock a starved worker made a chunk late enough to rebase the clock; here a
+    /// 300 ms wall-clock stall in one production leaves every slot where it was.</summary>
     [Fact]
     public async Task Outputs_AreReleasedOnePerSlot()
     {
-        FakeConversation fake = new();
-        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, LeadChunks = 1, MaxAheadChunks = 2 });
+        FakeConversation fake = new() { StallAt = 2 };
+        VirtualTime time = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, LeadChunks = 1, MaxAheadChunks = 2 }, time.Source);
         live.PushText("hi there");
-        Stopwatch clock = Stopwatch.StartNew();
+        long started = time.NowNs();
         List<DuoLiveChunk> outputs = await Read(live, 6);
 
         Assert.Equal(Enumerable.Range(0, 6).Select(i => (long)i), outputs.Select(o => o.Sequence));
@@ -34,8 +38,9 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         {
             Assert.Equal(Tick, outputs[i].Pacing!.SlotMs - outputs[i - 1].Pacing!.SlotMs, 3);
         }
-        // Five slots of 60 ms: not faster than the clock (less a timer tick).
-        Assert.True(clock.Elapsed.TotalMilliseconds >= (5 * Tick) - 20, $"{clock.Elapsed.TotalMilliseconds} ms");
+        // Five slots of 60 ms: not faster than the clock.
+        double elapsed = (time.NowNs() - started) / 1e6;
+        Assert.True(elapsed >= 5 * Tick, $"{elapsed} ms");
         Assert.All(outputs, o => Assert.False(o.Pacing!.Late));
     }
 
@@ -341,11 +346,28 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         return await live.Notices.ReadAsync(cts.Token);
     }
 
-    private static DuoLiveSession Live(IDuoConversation conversation, DuoLiveOptions options)
+    private static DuoLiveSession Live(IDuoConversation conversation, DuoLiveOptions options, DuoLiveTimeSource? time = null)
     {
-        DuoLiveSession live = new(conversation, options);
+        DuoLiveSession live = new(conversation, options, runner: null, time ?? DuoLiveTimeSource.System);
         live.Start();
         return live;
+    }
+
+    /// <summary>A clock that stands still until the session waits; a wait moves it forward by exactly its length and returns at once.</summary>
+    private sealed class VirtualTime
+    {
+        private long _now = 1_000_000_000;
+
+        public DuoLiveTimeSource Source => new(NowNs, Delay);
+
+        public long NowNs() => Interlocked.Read(ref _now);
+
+        private Task Delay(long ns, CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            Interlocked.Add(ref _now, ns);
+            return Task.CompletedTask;
+        }
     }
 
     /// <summary>Reads up to <paramref name="count"/> outputs (fewer when the output completes).</summary>
@@ -398,6 +420,9 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
         public int? FailAt { get; init; }
 
+        /// <summary>Call index whose production first sleeps 300 ms of wall time: a stall the session's own clock must not see.</summary>
+        public int? StallAt { get; init; }
+
         public string? EndAfterTurn { get; init; }
 
         public int NextChunk => Volatile.Read(ref _next);
@@ -445,7 +470,10 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
         public DuoConversationChunk? Next(Action<int>? onStep = null, CancellationToken cancel = default)
         {
-            Interlocked.Increment(ref _nextCalls);
+            if (Interlocked.Increment(ref _nextCalls) - 1 == StallAt)
+            {
+                Thread.Sleep(300);
+            }
             cancel.ThrowIfCancellationRequested();
             lock (_gate)
             {
