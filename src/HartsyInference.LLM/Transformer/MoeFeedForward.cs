@@ -88,6 +88,17 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     private int[] _offHostPlan = [];
     private int[] _offHostOffset = [];
     private readonly ExpertLease _offLease = new();
+
+    // Fused offload scratch (ForwardFusedOffload), reused from call to call: each (token, slot) pair's expert and weight as routed, the
+    // expert each pair runs on the device (-1: on the host), the experts that run on the device, the layer input on the host.
+    private int[] _fusedIds = [];
+    private float[] _fusedWeights = [];
+    private int[] _fusedRun = [];
+    private bool[] _fusedOnDevice = [];
+    private int[] _fusedHostTokens = [];
+    private float[] _fusedHostWeights = [];
+    private float[] _fusedX = [];
+    private readonly List<Tensor> _fusedStreamed = [];
     private readonly ExpertLease _offAdmitLease = new();
     private readonly List<ExpertKey> _offAdmit = [];
     private readonly List<ExpertKey> _offAdmitMissed = [];
@@ -697,6 +708,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_namedRouterW is not null && routerLogits is not null)
             throw new NotSupportedException("Named routers compute their own logits per row; the caller's router logits do not apply.");
 
+        if (_offload is not null && CanRunFusedOffload(backend, n)) return ForwardFusedOffload(backend, x, n, routerLogits);
         if (n <= IndexedMaxTokens && CanRunIndexed(backend)) return ForwardIndexed(backend, x, n, routerLogits);
         if (n > IndexedMaxTokens && CanRunGrouped(backend)) return ForwardGrouped(backend, x, n, routerLogits);
 
@@ -1279,6 +1291,186 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     internal bool CanRunFused(IBackend backend, int n) =>
         _moe.FusedDecode && n <= FusedMaxTokens && HartsyInference.Core.Configuration.EngineKnobs.MoeFused.Value && _latentDown is null
         && _moe.ExpertOutputNorm == ExpertOutputNorm.None && backend.SupportsMoeExpertsFused(FusedExperts, n, _moe.NumExpertsPerTok);
+
+    /// <summary>Decode calls that took <see cref="ForwardFusedOffload"/>.</summary>
+    internal long FusedOffloadCalls { get; private set; }
+
+    /// <summary>True when a batch of <paramref name="n"/> tokens under an attached offload can take <see cref="ForwardFusedOffload"/>: the fused
+    /// stage is allowed and covers this layer, the offload has a host runner, and no expert of so small a batch would stream.</summary>
+    internal bool CanRunFusedOffload(IBackend backend, int n)
+    {
+        if (_offload is not { Host: not null } offload || n > FusedMaxTokens || offload.StreamRowThreshold <= n) return false;
+        if (!_moe.FusedDecode || !HartsyInference.Core.Configuration.EngineKnobs.MoeFused.Value
+            || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value) return false;
+        if (_latentDown is not null || _moe.ExpertOutputNorm != ExpertOutputNorm.None || _packed is not null || UseHostExpertRuntime
+            || _namedRouterW is not null) return false;
+        _deviceShapeOk ??= DeviceRoutedShapeOk();
+        _indexedAlignOk ??= IndexedAlignmentOk();
+        return _deviceShapeOk.Value && _indexedAlignOk.Value && backend.SupportsMoeExpertsFused(FusedExperts, n, _moe.NumExpertsPerTok);
+    }
+
+    /// <summary>The routed stage under expert offload for a decode-sized batch. The router and top-k run on the device and only the
+    /// <c>[n, topK]</c> ids and weights are read back; the plan, pins, access scores and admissions are those of
+    /// <see cref="RunRoutedWithOffload"/> for the same ids. Every pair whose expert the cache holds runs in one fused stage with the shared
+    /// expert (<see cref="IBackend.MoeExpertsFusedRows"/>), and the remaining experts run on the CPU while it does, each added by its own
+    /// weighted scatter-add.</summary>
+    private Tensor ForwardFusedOffload(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    {
+        MoeExpertOffload offload = _offload!;
+        int e = _moe.NumExperts, k = _moe.NumExpertsPerTok, rows = n * k, h = _hidden;
+        if (_fusedIds.Length < rows)
+        {
+            _fusedIds = new int[rows];
+            _fusedWeights = new float[rows];
+            _fusedRun = new int[rows];
+            _fusedHostTokens = new int[rows];
+            _fusedHostWeights = new float[rows];
+        }
+        if (_fusedOnDevice.Length != e) _fusedOnDevice = new bool[e];
+        using Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
+        using Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
+        using (StageProfiler.Begin(backend, "moe", "router"))
+        {
+            Tensor? ownLogits = null;
+            Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, e), DType.F32));
+            try
+            {
+                if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
+                backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
+            }
+            finally
+            {
+                ownLogits?.Dispose();
+            }
+            topkIdx.AsReadOnlySpan<int>().CopyTo(_fusedIds);   // the layer's one device-to-host read
+            topkWeight.AsReadOnlySpan<float>().CopyTo(_fusedWeights);
+        }
+
+        ReadOnlySpan<int> ids = _fusedIds.AsSpan(0, rows);
+        int distinct;
+        using (StageProfiler.Begin(backend, "moe", "plan"))
+            distinct = ExpertScheduler.Plan(offload.Cache, ids, _offloadLayer, 0, e, offload.Policy, _offCounts, _offResident, _offKeys, _offPlan,
+                _offMisses, _offLease);
+        Tensor output = new(new TensorShape(1, n, h), DType.F32);
+        bool done = false;
+        try
+        {
+            int hostExperts = 0;
+            for (int i = 0; i < distinct; i++)
+            {
+                int ex = _offPlan[i].Key.Expert;
+                // A pinned expert runs from the cache's device copy; one whose copy is not a device weight of this backend runs on the host.
+                bool device = _offPlan[i].Placement == ExpertPlacement.Gpu && backend.IsWeightResident(_gateW[ex])
+                    && backend.IsWeightResident(_upW[ex]) && backend.IsWeightResident(_downW[ex]);
+                _fusedOnDevice[ex] = device;
+                if (!device) _offHostPlan[hostExperts++] = i;
+            }
+            // A miss is uploaded for this call and runs with the cached experts: one expert's upload costs a fraction of computing it on the
+            // CPU. The cache and its admissions do not see it.
+            _fusedStreamed.Clear();
+            int streamedExperts = 0;
+            if (hostExperts > 0 && HartsyInference.Core.Configuration.EngineKnobs.MoeFusedStreamMisses.Value)
+            {
+                for (int j = 0; j < hostExperts; j++)
+                {
+                    int ex = _offPlan[_offHostPlan[j]].Key.Expert;
+                    _fusedStreamed.Add(_gateW[ex]);
+                    _fusedStreamed.Add(_upW[ex]);
+                    _fusedStreamed.Add(_downW[ex]);
+                    _fusedOnDevice[ex] = true;
+                }
+                streamedExperts = hostExperts;
+                hostExperts = 0;
+            }
+            for (int r = 0; r < rows; r++) _fusedRun[r] = _fusedOnDevice[ids[r]] ? ids[r] : -1;
+            // The host experts read the layer input; it is read before the fused stage is queued, since a host read waits for the queue.
+            if (hostExperts > 0)
+            {
+                using StageProfiler.Scope hostGatherScope = StageProfiler.Begin(backend, "moe", "host_gather");
+                if (_fusedX.Length < n * h) _fusedX = new float[n * h];
+                x.AsReadOnlySpan<float>()[..(n * h)].CopyTo(_fusedX);
+            }
+            using (StageProfiler.Begin(backend, "moe", "device_experts"))
+            {
+                // Every miss of the call goes up in one batch on the streaming cache's upload stream (from page-locked host copies where the
+                // offload keeps them), and only the kernels wait for it; the copies are freed after the stage, ordered on the compute stream.
+                IStreamingWeightCache? streaming = backend.StreamingCache;
+                if (streamedExperts > 0)
+                {
+                    using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
+                    if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
+                    else backend.PreloadWeights(_fusedStreamed);
+                }
+                try
+                {
+                    using StageProfiler.Scope fusedScope = StageProfiler.Begin(backend, "moe", "fused");
+                    backend.MoeExpertsFusedRows(output, x, _fusedRun.AsSpan(0, rows), topkWeight, FusedExperts, k);
+                }
+                finally
+                {
+                    if (streamedExperts > 0)
+                    {
+                        if (streaming is not null) streaming.EvictAsync(_fusedStreamed);
+                        else backend.FreeWeights(_fusedStreamed);
+                    }
+                }
+            }
+            for (int i = 0; i < distinct; i++)
+            {
+                if (!_fusedOnDevice[_offPlan[i].Key.Expert]) continue;
+                bool streamed = _offPlan[i].Placement != ExpertPlacement.Gpu;
+                offload.Record(streamed ? ExpertPlacement.Cpu : ExpertPlacement.Gpu, streamed, _offPlan[i].Rows);
+            }
+            if (hostExperts > 0)
+            {
+                using StageProfiler.Scope hostExpertsScope = StageProfiler.Begin(backend, "moe", "host_experts");
+                RunHostExperts(backend, offload, output, n, k, hostExperts);
+            }
+            FusedOffloadCalls++;
+            done = true;
+            return output;
+        }
+        finally
+        {
+            _offLease.Dispose();
+            if (!done) output.Dispose();
+            using (StageProfiler.Begin(backend, "moe", "plan"))
+                offload.AfterLayer(_offMisses);
+        }
+    }
+
+    /// <summary>The host experts of <see cref="ForwardFusedOffload"/> (<see cref="_offHostPlan"/>), each over the tokens routed to it, added to
+    /// <paramref name="output"/> by its own weighted scatter-add in expert order.</summary>
+    private void RunHostExperts(IBackend backend, MoeExpertOffload offload, Tensor output, int n, int k, int hostExperts)
+    {
+        int h = _hidden, rows = n * k;
+        ExpertProgram program = HostExpertProgram(_moe.Activation);
+        IExpertHostRunner runner = offload.Host!;
+        for (int j = 0; j < hostExperts; j++)
+        {
+            ExpertAssignment a = _offPlan[_offHostPlan[j]];
+            int ex = a.Key.Expert, count = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                if (_fusedIds[r] != ex) continue;
+                _fusedHostTokens[count] = r / k;
+                _fusedHostWeights[count++] = _fusedWeights[r];
+            }
+            float[] input = ArrayPool<float>.Shared.Rent(count * h);
+            using Tensor expOut = new(new TensorShape(count, h), DType.F32);
+            try
+            {
+                for (int t = 0; t < count; t++) _fusedX.AsSpan(_fusedHostTokens[t] * h, h).CopyTo(input.AsSpan(t * h, h));
+                runner.Run(program, a.Key, input.AsSpan(0, count * h), count, expOut.AsSpan<float>());
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(input);
+            }
+            backend.ScatterAddRows(output, expOut, _fusedHostTokens.AsSpan(0, count), _fusedHostWeights.AsSpan(0, count));
+            offload.Record(ExpertPlacement.Cpu, streamed: false, count);
+        }
+    }
 
     private MoeFusedExperts FusedExperts => _fusedExperts ??=
         new MoeFusedExperts(_gateW, _upW, _downW, _shGateW, _shUpW, _shDownW, _shGateScoreW, DeviceGateIsGelu);

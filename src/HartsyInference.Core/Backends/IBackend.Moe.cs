@@ -125,6 +125,12 @@ public partial interface IBackend
         }
     }
 
+    /// <summary><see cref="MoeExpertsFused"/> for experts held one by one (an expert cache), with the routing on the host: row
+    /// <c>r = token * topk + slot</c> runs expert <c>rowExperts[r]</c>, which must be resident on the device, or adds nothing when it is -1
+    /// (its expert runs elsewhere and the caller adds that term). The shared expert is added as in <see cref="MoeExpertsFused"/>.</summary>
+    void MoeExpertsFusedRows(Tensor output, Tensor x, ReadOnlySpan<int> rowExperts, Tensor topkWeight, in MoeFusedExperts experts, int topk) =>
+        throw NotSupportedPrimitive(nameof(MoeExpertsFusedRows));
+
     /// <summary>The shared expert of <see cref="MoeExpertsFused"/>: <c>down(act(gate . x) * (up . x))</c>.</summary>
     private void SharedSwiGlu(Tensor output, Tensor x, in MoeFusedExperts experts, int tokens)
     {
