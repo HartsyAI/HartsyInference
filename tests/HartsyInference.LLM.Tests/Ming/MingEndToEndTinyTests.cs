@@ -5,27 +5,34 @@ using HartsyInference.LLM.Models.Ming;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
 using Xunit;
+using static HartsyInference.LLM.Tests.Ming.MingTestData;
 
 namespace HartsyInference.LLM.Tests.Ming;
 
-/// <summary>The whole Ming-Image conditioning on the tiny upstream-executed fixture (commit <c>041945f5c36d20cbf0fc6debc0a810a747e19644</c>):
-/// <see cref="MingConditioningEncoder.Encode"/> runs the BailingMoeV2 decoder with the query block, the bidirectional connector and the
-/// directvlm stream from the fixture's <c>input_ids</c>, and is compared with <c>connector_out</c> and <c>directvlm_out</c>. It runs on the CPU.</summary>
+/// <summary>The whole Ming-Image conditioning on the tiny fixture: <see cref="MingConditioningEncoder.Encode"/> runs the BailingMoeV2 decoder with
+/// the query block, the bidirectional connector and the directvlm stream from the fixture's <c>input_ids</c>, and is compared with the fixture
+/// references <c>connector_out</c> and <c>directvlm_out</c>. Those references are re-implementations with the upstream weights (see
+/// <c>meta.json</c>), so this is a self-consistency check on the fixture, not an upstream-executed parity. It runs on the CPU.</summary>
 public sealed class MingEndToEndTinyTests
 {
     /// <summary>The tiny config's token ids (<c>config.json</c>: <c>image_start_token</c> 101, <c>image_patch_token</c> 100, <c>image_end_token</c> 102).</summary>
     private static readonly MingTokens TinyTokens = new(101, 100, 102);
 
-    /// <summary>Connector bound for prompt 0 and every directvlm row: the fixture's own decoder difference, far below a real divergence.</summary>
+    /// <summary>Bound for prompt 0's connector and for the directvlm stream. Declared before the run: the reference is a self-consistency
+    /// check and both streams are checked against it at this bound.</summary>
     private const float Bound = 1e-3f;
 
-    /// <summary>Connector bound for prompt 1 only. PR 1's known difference sits at prompt 1's row 134, a query row (a MoE routing tie at tiny size).
-    /// The connector attends across all 256 query rows, so that row reaches every connector output of prompt 1; measured 8.8e-3 here, against
-    /// 1.5e-4 for prompt 0. The directvlm rows of prompt 1 are real prompt rows (before the block), so they are not affected and keep <see cref="Bound"/>.</summary>
-    private const float PromptOneConnectorBound = 2e-2f;
+    /// <summary>Prompt 1's connector bound: 1e-2, declared with the basis that the one measured difference of this prompt is 8.8e-3 (PR 1's known
+    /// row-134 difference, which reaches every connector output of prompt 1 through the bidirectional attention). The margin is about 14%. This is a
+    /// regression guard around a known difference, not a proof that the tie explains all of it, and it does not reach prompt 0's level (1.5e-4).
+    /// The bound was declared after the 8.8e-3 measurement, which is stated here rather than hidden.</summary>
+    private const float PromptOneConnectorBound = 1e-2f;
+
+    /// <summary>The directvlm bound, tightened to the stage test's order: the end-to-end directvlm error is the decoder's, about 8e-5 measured.</summary>
+    private const float DirectVlmBound = 1e-4f;
 
     [Fact]
-    public void EncodeMatchesUpstreamOnTheTinyFixture()
+    public void EncodeMatchesFixtureReference()
     {
         long[] inputIds = I64("input_ids");   // [2, 270]
         float[] connectorWant = Npy("connector_out");   // [2, 256, 48]
@@ -41,19 +48,31 @@ public sealed class MingEndToEndTinyTests
         using CpuBackend backend = new();
         MingConditioningStreams streams = encoder.Encode(backend, [prompt0, prompt1]);
         Assert.Equal(new[] { 12, 7 }, streams.DirectVlmLengths);
+        Assert.Equal(new[] { 2, 256, 48 }, Shape(streams.Connector));
+        Assert.Equal(new[] { 2, 12, 64 }, Shape(streams.DirectVlm));
 
+        // Connector: prompt 0 at Bound. Prompt 1 at PromptOneConnectorBound, a regression bound on PR 1's known difference at row 134 (a MoE
+        // routing tie); it does NOT reach prompt 0's level (1.5e-4), and the gap is named here and in the PR body.
         float[] connector = streams.Connector.AsReadOnlySpan<float>().ToArray();
         const int rows = 256, width = 48;
         float connector0 = MaxDifference(connector.AsSpan(0, rows * width), connectorWant.AsSpan(0, rows * width));
         float connector1 = MaxDifference(connector.AsSpan(rows * width, rows * width), connectorWant.AsSpan(rows * width, rows * width));
-        Console.WriteLine($"[e2e-tiny] connector max diff: prompt 0 {connector0:E3}, prompt 1 {connector1:E3}");
-        Assert.True(connector0 <= Bound, $"connector stream of prompt 0 differs from upstream by {connector0}");
-        Assert.True(connector1 <= PromptOneConnectorBound, $"connector stream of prompt 1 differs from upstream by {connector1}");
+        Console.WriteLine($"[e2e-tiny] connector max diff: prompt 0 {connector0:E3}; prompt 1 {connector1:E3} (bound {PromptOneConnectorBound:E1})");
+        Assert.True(connector0 <= Bound, $"connector stream of prompt 0 differs from the fixture reference by {connector0}");
+        Assert.True(connector1 <= PromptOneConnectorBound, $"connector stream of prompt 1 differs from the fixture reference by {connector1}");
 
+        // Directvlm: prompt 1's real rows are before the query block, so the known difference does not reach them.
         float[] direct = streams.DirectVlm.AsReadOnlySpan<float>().ToArray();
         float directDiff = MaxDifference(direct, directWant);
         Console.WriteLine($"[e2e-tiny] directvlm max diff over [2, 12, 64]: {directDiff:E3}");
-        Assert.True(directDiff <= Bound, $"directvlm stream differs from upstream by {directDiff}");
+        Assert.True(directDiff <= DirectVlmBound, $"directvlm stream differs from the fixture reference by {directDiff}");
+    }
+
+    private static int[] Shape(Tensor t)
+    {
+        int[] shape = new int[t.Shape.Rank];
+        for (int i = 0; i < shape.Length; i++) shape[i] = (int)t.Shape[i];
+        return shape;
     }
 
     /// <summary>The fixture's batch row <paramref name="b"/>, its first <paramref name="length"/> ids.</summary>
@@ -64,15 +83,7 @@ public sealed class MingEndToEndTinyTests
         return row;
     }
 
-    private static float MaxDifference(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
-    {
-        Assert.Equal(a.Length, b.Length);
-        float max = 0;
-        for (int i = 0; i < a.Length; i++) max = Math.Max(max, Math.Abs(a[i] - b[i]));
-        return max;
-    }
-
-    /// <summary>The loaded tiny weights and every tensor the encoder borrows or its decoders read, released together.</summary>
+    /// <summary>The loaded tiny weights and every tensor the decoders read, released together after the encoder.</summary>
     private sealed class Holder : IDisposable
     {
         public required MingConditioningWeights Weights { get; init; }
@@ -117,38 +128,5 @@ public sealed class MingEndToEndTinyTests
                 direct["proj_directvlm.0.weight"], direct["proj_directvlm.1.weight"], direct["proj_directvlm.1.bias"]);
             return new Holder { Weights = weights, Owned = owned };
         }
-    }
-
-    /// <summary>The tiny connector (<c>connector_config.json</c>): Qwen2, 2 layers, hidden 32, bidirectional.</summary>
-    private static TransformerConfig TinyConnector() => new()
-    {
-        HiddenSize = 32, NumLayers = 2, NumHeads = 4, NumKvHeads = 2, HeadDim = 8, IntermediateSize = 64, VocabSize = 16,
-        MaxPositionEmbeddings = 512, RopeTheta = 1_000_000f, RmsNormEps = 1e-6f, AttentionBias = true, TieWordEmbeddings = true,
-        Bidirectional = true,
-    };
-
-    private static string Dir(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ming", name);
-
-    private static float[] Npy(string name) => NpyReader.ReadFloat32(Dir(name + ".npy")).Data;
-
-    private static long[] I64(string name) => NpyReader.ReadInt64(Dir(name + ".npy")).Data;
-
-    private static Tensor Make(float[] data, int[] shape)
-    {
-        Tensor t = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.F32);
-        data.AsSpan().CopyTo(t.AsSpan<float>());
-        return t;
-    }
-
-    private static Dictionary<string, Tensor> Load(string file)
-    {
-        using SafeTensorFile st = SafeTensorFile.Open(Dir(file));
-        Dictionary<string, Tensor> tensors = new(StringComparer.Ordinal);
-        foreach (string key in st.Keys)
-        {
-            float[] data = st.ReadF32(key, out int[] shape);
-            tensors[key] = Make(data, shape);
-        }
-        return tensors;
     }
 }

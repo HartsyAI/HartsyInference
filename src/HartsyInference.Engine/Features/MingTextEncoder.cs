@@ -32,6 +32,7 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     private readonly CheckpointSource _source;
     private readonly List<Tensor> _owned;
     private readonly EncodedPromptCache _cache = new(Streams.Length);
+    private int[]? _lastDirectVlmLengths;
     private int _disposed;
 
     private MingTextEncoder(MingConditioningEncoder encoder, ILlmTokenizer tokenizer, CheckpointSource source, List<Tensor> owned)
@@ -44,6 +45,15 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
 
     /// <inheritdoc/>
     public IReadOnlyList<string> StreamNames => Streams;
+
+    /// <summary>Rows per prompt in the connector stream: the query rows (256).</summary>
+    public int ConnectorStreamRows => MingPrompt.QueryRows;
+
+    /// <summary>Width of the connector stream (<c>proj_out</c>'s output, 2560 for Ming-Image).</summary>
+    public int ConnectorStreamWidth => _encoder.ConditioningWidth;
+
+    /// <summary>Width of the directvlm stream (<c>proj_directvlm</c>'s output, 3840 for Ming-Image).</summary>
+    public int DirectVlmStreamWidth => _encoder.DirectVlmWidth;
 
     /// <summary>Opens the Ming-Image text encoder file at <paramref name="path"/> (a Comfy-Org <c>text_encoders/ming_image_0.2_ling_mini_2.0_*.safetensors</c>).</summary>
     /// <exception cref="FileNotFoundException">The file is missing.</exception>
@@ -103,29 +113,6 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         }
     }
 
-    /// <summary>True when <paramref name="prompt"/> is the last prompt encoded here, so <see cref="Encode"/> returns its cached
-    /// streams without running the encoder. A caller can skip staging the encoder's device weights when this is true.</summary>
-    public bool IsCached(string prompt)
-    {
-        ArgumentNullException.ThrowIfNull(prompt);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        int[] ids = MingPrompt.Build(_tokenizer, prompt);
-        int[] keyIds = KeyOf([ids]);
-        return _cache.TryGet(0, keyIds, 1, out _) && _cache.TryGet(1, keyIds, 1, out _);
-    }
-
-    /// <summary>The cache key of a batch: the ids of every prompt, each followed by a separator.</summary>
-    private static int[] KeyOf(int[][] ids)
-    {
-        List<int> key = [];
-        foreach (int[] prompt in ids)
-        {
-            key.AddRange(prompt);
-            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
-        }
-        return [.. key];
-    }
-
     /// <inheritdoc/>
     public NamedConditioning Encode(IBackend backend, IReadOnlyList<string> prompts)
     {
@@ -141,22 +128,48 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
         }
         int discriminator = prompts.Count;
         int[] keyIds = KeyOf(ids);
-        // The lengths are a function of the ids, so they are computed once here for cached and fresh results alike: the connector's is the
-        // query rows, the directvlm's is each prompt's real length (the rows the kept-row rule keeps).
-        IReadOnlyList<int> directvlmLengths = ids.Select(i => MingPrompt.RealLength(i, MingTokens.Real)).ToArray();
-        IReadOnlyList<int> connectorLengths = Enumerable.Repeat(MingPrompt.QueryRows, prompts.Count).ToArray();
-        if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm))
-            return Result(connector!, directvlm!, connectorLengths, directvlmLengths);
+        // One source for the lengths: the encoder's DirectVlmLengths. A cache hit has the same ids, so the lengths of the last store are its lengths.
+        if (_cache.TryGet(0, keyIds, discriminator, out Tensor? connector) && _cache.TryGet(1, keyIds, discriminator, out Tensor? directvlm)
+            && _lastDirectVlmLengths is not null)
+            return Result(connector!, directvlm!, _lastDirectVlmLengths);
 
         MingConditioningStreams streams = _encoder.Encode(backend, ids);
         _cache.Store(0, keyIds, discriminator, streams.Connector);
         _cache.Store(1, keyIds, discriminator, streams.DirectVlm);
-        return Result(streams.Connector, streams.DirectVlm, connectorLengths, directvlmLengths);
+        _lastDirectVlmLengths = streams.DirectVlmLengths;
+        return Result(streams.Connector, streams.DirectVlm, streams.DirectVlmLengths);
     }
 
-    private static NamedConditioning Result(Tensor connector, Tensor directvlm, IReadOnlyList<int> connectorLengths, IReadOnlyList<int> directvlmLengths) =>
+    /// <summary>True when <paramref name="prompt"/> is the last prompt encoded here, so <see cref="Encode"/> returns its cached
+    /// streams without running the encoder. A caller can skip staging the encoder's device weights when this is true.</summary>
+    public bool IsCached(string prompt)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int[] keyIds = KeyOf([MingPrompt.Build(_tokenizer, prompt)]);
+        return _cache.TryGet(0, keyIds, 1, out _) && _cache.TryGet(1, keyIds, 1, out _) && _lastDirectVlmLengths is not null;
+    }
+
+    /// <summary>The cache key of a batch: the ids of every prompt, each followed by a separator.</summary>
+    private static int[] KeyOf(int[][] ids)
+    {
+        List<int> key = [];
+        foreach (int[] prompt in ids)
+        {
+            key.AddRange(prompt);
+            key.Add(-1);   // a separator, so two batches with the same ids in another split do not share a key
+        }
+        return [.. key];
+    }
+
+    /// <summary>The result of a batch: the connector's length is the query-row count for every prompt.</summary>
+    private static NamedConditioning Result(Tensor connector, Tensor directvlm, IReadOnlyList<int> directvlmLengths) =>
         new(new Dictionary<string, Tensor>(StringComparer.Ordinal) { [ConnectorStream] = connector, [DirectVlmStream] = directvlm },
-            new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal) { [ConnectorStream] = connectorLengths, [DirectVlmStream] = directvlmLengths });
+            new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal)
+            {
+                [ConnectorStream] = Enumerable.Repeat(MingPrompt.QueryRows, directvlmLengths.Count).ToArray(),
+                [DirectVlmStream] = directvlmLengths,
+            });
 
     /// <inheritdoc/>
     public IEnumerable<Tensor> EnumerateWeights() => _encoder.EnumerateWeights();

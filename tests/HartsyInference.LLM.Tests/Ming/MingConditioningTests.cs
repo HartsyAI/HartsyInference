@@ -7,11 +7,11 @@ using HartsyInference.LLM.Tests.Bailing;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
+using static HartsyInference.LLM.Tests.Ming.MingTestData;
 
 namespace HartsyInference.LLM.Tests.Ming;
 
-/// <summary>Ming-Image text conditioning against the tiny upstream fixtures (commit <c>041945f5c36d20cbf0fc6debc0a810a747e19644</c>): the connector,
-/// the directvlm stream, the bidirectional mode, the prompt layout and the real tokenizer.</summary>
+/// <summary>Ming-Image text conditioning checked against the tiny fixture references in Fixtures/Ming. The connector and directvlm references are re-implementations with the upstream weights (meta.json), so these are self-consistency checks, not upstream-executed parity: connector, directvlm, bidirectional mode, prompt layout and the real tokenizer.</summary>
 public sealed class MingConditioningTests
 {
     private const float Bound = 1e-3f;
@@ -21,49 +21,9 @@ public sealed class MingConditioningTests
     private const string ComfyDir = @"E:\Models\Ming-Image\text_encoders";
     private const string ComfyTextEncoder = "ming_image_0.2_ling_mini_2.0_w4a8.safetensors";
 
-    private static string Dir(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ming", name);
-
-    private static float[] Npy(string name) => NpyReader.ReadFloat32(Dir(name + ".npy")).Data;
-
-    private static long[] NpyI64(string name) => NpyReader.ReadInt64(Dir(name + ".npy")).Data;
-
-    /// <summary>The tiny connector: Qwen2 with 2 layers, hidden 32, 4 query and 2 KV heads, QKV bias, bidirectional (connector_config.json).</summary>
-    private static TransformerConfig TinyConnector() => new()
-    {
-        HiddenSize = 32, NumLayers = 2, NumHeads = 4, NumKvHeads = 2, HeadDim = 8, IntermediateSize = 64, VocabSize = 16,
-        MaxPositionEmbeddings = 512, RopeTheta = 1_000_000f, RmsNormEps = 1e-6f, AttentionBias = true, TieWordEmbeddings = true,
-        Bidirectional = true,
-    };
-
-    private static Tensor Make(float[] data, int[] shape)
-    {
-        Tensor t = new(new TensorShape(shape.Select(static d => (long)d).ToArray()), DType.F32);
-        data.AsSpan().CopyTo(t.AsSpan<float>());
-        return t;
-    }
-
-    private static Dictionary<string, Tensor> Load(string file)
-    {
-        using SafeTensorFile st = SafeTensorFile.Open(Dir(file));
-        Dictionary<string, Tensor> tensors = new(StringComparer.Ordinal);
-        foreach (string key in st.Keys)
-        {
-            float[] data = st.ReadF32(key, out int[] shape);
-            tensors[key] = Make(data, shape);
-        }
-        return tensors;
-    }
-
-    private static float MaxDifference(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
-    {
-        Assert.Equal(a.Length, b.Length);
-        float max = 0;
-        for (int i = 0; i < a.Length; i++) max = Math.Max(max, Math.Abs(a[i] - b[i]));
-        return max;
-    }
 
     [Fact]
-    public void ConnectorMatchesUpstreamOnTheTinyFixture()
+    public void ConnectorMatchesFixtureReference()
     {
         float[] queryHidden = Npy("connector_query_hidden");   // [2, 256, 64]
         float[] expected = Npy("connector_out");               // [2, 256, 48]
@@ -86,7 +46,7 @@ public sealed class MingConditioningTests
             backend.Linear(output, connected, proj["proj_out.weight"], proj["proj_out.bias"]);
 
             ReadOnlySpan<float> want = expected.AsSpan(b * rows * outWidth, rows * outWidth);
-            Assert.True(MaxDifference(output.AsReadOnlySpan<float>(), want) <= Bound, $"connector stream of row {b} differs from upstream");
+            Assert.True(MaxDifference(output.AsReadOnlySpan<float>(), want) <= Bound, $"connector stream of row {b} differs from the fixture reference");
         }
     }
 
@@ -145,11 +105,11 @@ public sealed class MingConditioningTests
     }
 
     [Fact]
-    public void DirectVlmMatchesUpstreamOnTheTinyFixtureIncludingBatchPadding()
+    public void DirectVlmMatchesFixtureReferenceIncludingBatchPadding()
     {
         float[] h5 = Npy("hidden_05"), h12 = Npy("hidden_12"), h20 = Npy("hidden_20");   // [2, 270, 64]
-        long[] labels = NpyI64("labels"), attention = NpyI64("attention_mask");
-        long[] maskWant = NpyI64("directvlm_mask");   // [2, 12]
+        long[] labels = I64("labels"), attention = I64("attention_mask");
+        long[] maskWant = I64("directvlm_mask");   // [2, 12]
         float[] expected = Npy("directvlm_out");      // [2, 12, 64]
         Dictionary<string, Tensor> directW = Load("directvlm.safetensors");
         const int rows = 270, hidden = 64;
@@ -174,7 +134,7 @@ public sealed class MingConditioningTests
         using Tensor output = MingDirectVlm.Stream(backend, final, tap4, tap11, kept,
             directW["proj_directvlm.0.weight"], MingConditioningEncoder.DirectVlmRmsEps, directW["proj_directvlm.1.weight"], directW["proj_directvlm.1.bias"]);
         Assert.Equal(12, output.Shape[1]);
-        Assert.True(MaxDifference(output.AsReadOnlySpan<float>(), expected) <= DirectVlmBound, $"directvlm stream differs from upstream (max {MaxDifference(output.AsReadOnlySpan<float>(), expected)})");
+        Assert.True(MaxDifference(output.AsReadOnlySpan<float>(), expected) <= DirectVlmBound, $"directvlm stream differs from the fixture reference (max {MaxDifference(output.AsReadOnlySpan<float>(), expected)})");
     }
 
     [Fact]
@@ -282,6 +242,21 @@ public sealed class MingConditioningTests
         {
             NotSupportedException ex = Assert.Throws<NotSupportedException>(() => MingPrompt.Build(tokenizer, $"a cat {marker} on a mat"));
             Assert.Contains(marker, ex.Message, StringComparison.Ordinal);
+        }
+
+        // The text refusal is needed because the tokenizer maps the marker text to its special id: prove that mapping here.
+        int[] markerIds = tokenizer.Encode("<imagePatch>", addSpecial: true);
+        Assert.Contains(MingTokens.Real.ImagePatch, markerIds);
+    }
+
+    /// <summary>A query-block id among the real ids is refused by id (the marker-ids case), whatever produced it.</summary>
+    [Fact]
+    public void RealIdsThatCarryAQueryBlockIdAreRefusedByIdentity()
+    {
+        foreach (int id in new[] { MingTokens.Real.ImageStart, MingTokens.Real.ImagePatch, MingTokens.Real.ImageEnd })
+        {
+            NotSupportedException ex = Assert.Throws<NotSupportedException>(() => MingPrompt.WithQueryBlock([7, id, 8], MingTokens.Real));
+            Assert.Contains(id.ToString(), ex.Message, StringComparison.Ordinal);
         }
     }
 }

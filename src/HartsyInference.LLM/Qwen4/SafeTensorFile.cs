@@ -84,6 +84,16 @@ public sealed class SafeTensorFile : IDisposable, IRowTable
         }
     }
 
+    /// <summary>Reads one tensor's stored bytes unconverted (for example a <c>U8</c> embedded file such as a tokenizer's JSON).</summary>
+    public byte[] ReadBytes(string key)
+    {
+        if (!_entries.TryGetValue(key, out Entry e)) throw new KeyNotFoundException($"No tensor '{key}' in this file.");
+        byte[] raw = new byte[e.End - e.Begin];
+        _stream.Seek(_dataStart + e.Begin, SeekOrigin.Begin);
+        _stream.ReadExactly(raw);
+        return raw;
+    }
+
     /// <summary>Reads <paramref name="rowCount"/> rows of a 2-D F32 or BF16 tensor starting at <paramref name="firstRow"/>, as F32 with
     /// the row width of the tensor. Positional reads only, so a table far larger than RAM can be gathered row by row.</summary>
     /// <summary>Reads one tensor's stored bytes unconverted (for example a <c>U8</c> embedded file such as a tokenizer's JSON).</summary>
