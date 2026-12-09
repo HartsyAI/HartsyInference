@@ -39,13 +39,29 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     public MiniMaxH3Transformer(MiniMaxH3Config config)
     {
         _config = config;
+        // H3's attention contract: F32 storage, F16 refused. The residual reaches ~2.7e6 on real weights (see BodyDType) and
+        // |V| has no F16 bound, so no knob may narrow these calls to F16: numerics.sdpaF16 (the cuDNN saturating and
+        // materialized F16 rows) and INT8 v2's F16-PV form are excluded by the refusal. At default knobs no F16 row admits
+        // an F32 call, so the refusal changes no default row.
         _attention = new AttentionLayer(new AttentionLayerConfig
         {
             Heads = config.NumAttentionHeads,
             KvHeads = config.NumAttentionHeads,
             HeadDim = config.AttentionHeadDim,
             ComputeDType = DType.F32,
+            RefusedFormats = AttentionFormats.F16,
         });
+    }
+
+    private int _sdpaF16Warned;
+
+    /// <summary>Warns once per transformer when <c>numerics.sdpaF16</c> is set: the refusal keeps it from reaching H3's attention.</summary>
+    private void WarnIfSdpaF16Requested()
+    {
+        if (EngineKnobs.SdpaF16.Value && Interlocked.Exchange(ref _sdpaF16Warned, 1) == 0)
+        {
+            Logs.Warning("numerics.sdpaF16 is ignored for MiniMax-H3: its attention refuses F16 because its V overflows F16.");
+        }
     }
 
     public MiniMaxH3Config Config => _config;
@@ -995,6 +1011,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             }
 
             ProbeV(v, prefix);
+            WarnIfSdpaF16Requested();
             Tensor attn = _attention.AttendHeadMajorOperands(backend, q, k, v, new AttentionCallContext { Bias = bias },
                 OperandOwnership.None);
             try
@@ -1166,6 +1183,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                 backend.ScatterSeqHeadMajor(vFull, vc, r0);
             }
             ProbeV(vFull, prefix);
+            WarnIfSdpaF16Requested();
 
             // Each chunk's output goes straight into its rows of the result. Collecting them for a final Concat
             // instead kept a whole second [seq, hidden] alive alongside the concatenated output at the exact moment
