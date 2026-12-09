@@ -401,6 +401,17 @@ public static class SideModels
         Sha256 = "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba"
     };
 
+    /// <summary>Ovis-Image's text encoder: the Ovis2.5-2B language tower (Qwen3-1.7B, <c>model.*</c> keys; the vision tower and visual tokenizer in the same file are not read). BF16, Apache-2.0, Comfy-Org's split of AIDC-AI/Ovis2.5-2B.</summary>
+    public static readonly ModelAsset OvisTextEncoder = new ModelAsset
+    {
+        Repo = "Comfy-Org/Ovis-Image",
+        RepoPath = "split_files/text_encoders/ovis_2.5.safetensors",
+        TargetSubdir = "text_encoders",
+        TargetName = "ovis_2.5.safetensors",
+        Role = "text encoder",
+        Sha256 = "f453ee5e7a25cb23cf2adf7aae3e5b405f22097cb67f2cfcca029688cb3f740d"
+    };
+
     /// <summary>Flux.1 VAE — shared by Flux.1, Z-Image, and Chroma.</summary>
     public static readonly ModelAsset FluxAe = new ModelAsset
     {

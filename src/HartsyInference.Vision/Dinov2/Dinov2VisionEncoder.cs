@@ -92,7 +92,7 @@ public sealed unsafe class Dinov2VisionEncoder
         // 4. Final layer norm (skipped for the x_prenorm tap).
         if (!applyFinalNorm) return h;
         Tensor outp = new(h.Shape, DType.F32);
-        backend.LayerNorm(outp, h, _finalLnW!, _finalLnB!, _preset.LayerNormEps);
+        backend.LayerNorm(outp, h, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
         h.Dispose();
         return outp;
     }
@@ -109,22 +109,7 @@ public sealed unsafe class Dinov2VisionEncoder
             || pixelValues.Shape[2] % _preset.PatchSize != 0 || pixelValues.Shape[3] % _preset.PatchSize != 0)
             throw new ArgumentException($"pixelValues must be [B,3,H,W] with H,W multiples of {_preset.PatchSize}; got {pixelValues.Shape}.", nameof(pixelValues));
 
-        int batch = (int)pixelValues.Shape[0];
-        int hidden = _preset.HiddenSize;
-        int gridH = (int)pixelValues.Shape[2] / _preset.PatchSize;
-        int gridW = (int)pixelValues.Shape[3] / _preset.PatchSize;
-        int numPatches = gridH * gridW;
-
-        Tensor patch = new(new TensorShape(batch, hidden, gridH, gridW), DType.F32);
-        backend.Conv2D(patch, pixelValues, _patchW!, _patchB!, _preset.PatchSize, _preset.PatchSize, 0, 0);
-        Tensor flat = patch.Reshape(new TensorShape(batch, hidden, numPatches));
-        Tensor patches = new(new TensorShape(batch, numPatches, hidden), DType.F32);
-        backend.Transpose2D(patches, flat, hidden, numPatches);
-        patch.Dispose();
-
-        Tensor posEmb = GetPosEmbed(gridH, gridW);
-        Tensor seq = BuildSequence(batch, hidden, numPatches, patches, posEmb);
-        patches.Dispose();
+        Tensor seq = Embed(backend, pixelValues);
 
         int maxIndex = 0;
         foreach (int li in layerIndices)
@@ -146,12 +131,49 @@ public sealed unsafe class Dinov2VisionEncoder
             {
                 if (indices[t] != i) continue;
                 Tensor normed = new(h.Shape, DType.F32);
-                backend.LayerNorm(normed, h, _finalLnW!, _finalLnB!, _preset.LayerNormEps);
+                backend.LayerNorm(normed, h, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
                 taps[t] = normed;
             }
         }
         h.Dispose();
         return taps;
+    }
+
+    /// <summary>The token sequence <c>[B, 1+regs+gridH·gridW, hidden]</c> that goes into the first block: patch projection, then CLS, registers and the
+    /// position embedding (interpolated for a non-native grid). Pixels are <c>[B,3,H,W]</c> with H and W multiples of the patch size. The caller owns it.</summary>
+    internal Tensor Embed(IBackend backend, Tensor pixelValues)
+    {
+        int batch = (int)pixelValues.Shape[0];
+        int hidden = _preset.HiddenSize;
+        int gridH = (int)pixelValues.Shape[2] / _preset.PatchSize;
+        int gridW = (int)pixelValues.Shape[3] / _preset.PatchSize;
+        int numPatches = gridH * gridW;
+
+        Tensor patch = new(new TensorShape(batch, hidden, gridH, gridW), DType.F32);
+        backend.Conv2D(patch, pixelValues, _patchW!, _patchB!, _preset.PatchSize, _preset.PatchSize, 0, 0);
+        Tensor flat = patch.Reshape(new TensorShape(batch, hidden, numPatches));
+        Tensor patches = new(new TensorShape(batch, numPatches, hidden), DType.F32);
+        backend.Transpose2D(patches, flat, hidden, numPatches);
+        patch.Dispose();
+
+        Tensor posEmb = GetPosEmbed(gridH, gridW);
+        Tensor seq = BuildSequence(batch, hidden, numPatches, patches, posEmb);
+        patches.Dispose();
+        return seq;
+    }
+
+    /// <summary>The block count.</summary>
+    internal int LayerCount => _layers.Length;
+
+    /// <summary>One block, for a model that runs the blocks in its own order (Depth Anything 3's local and global attention).</summary>
+    internal Dinov2Layer Layer(int index) => _layers[index];
+
+    /// <summary>The final LayerNorm of <paramref name="x"/> (any rank, hidden last) with <see cref="Dinov2Preset.FinalNormEpsilon"/>. The caller owns the result.</summary>
+    internal Tensor FinalNorm(IBackend backend, Tensor x)
+    {
+        Tensor normed = new(x.Shape, DType.F32);
+        backend.LayerNorm(normed, x, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
+        return normed;
     }
 
     /// <summary>Native position embeddings when the grid matches the checkpoint, else the dinov2 bicubic
@@ -265,7 +287,11 @@ internal sealed unsafe class Dinov2Layer
     private Tensor? _n1W, _n1B, _qW, _qB, _kW, _kB, _vW, _vB, _oW, _oB, _ls1;
     private Tensor? _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2;
     private Tensor? _swiInW, _swiInB, _swiOutW, _swiOutB;  // SwiGLU FFN (giant variant)
+    private Tensor? _qNormW, _qNormB, _kNormW, _kNormB;    // per-head LayerNorm of Q and K (Depth Anything 3's attention blocks), [headDim]
     private AttentionLayer? _attn;
+
+    // torch's nn.LayerNorm default, which Depth Anything 3's Q/K norms use while its blocks use 1e-6.
+    private const float QkNormEps = 1e-5f;
 
     public Dinov2Layer(int hidden, int numHeads, int inter, float eps)
     {
@@ -295,27 +321,50 @@ internal sealed unsafe class Dinov2Layer
             _fc2W = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.fc2.weight"]); _fc2B = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.fc2.bias"]);
         }
         _ls2 = w.TryGetValue($"{prefix}.layer_scale2.lambda1", out Tensor? ls2) ? Dinov2VisionEncoder.F32(ls2) : null;
+        // Depth Anything 3 norms each head's Q and K with a LayerNorm(headDim) in its alternating-attention blocks; the other blocks and every other DINOv2 have none.
+        bool qkNorm = w.ContainsKey($"{prefix}.attention.q_norm.weight");
+        if (qkNorm)
+        {
+            _qNormW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.q_norm.weight"]); _qNormB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.q_norm.bias"]);
+            _kNormW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.k_norm.weight"]); _kNormB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.k_norm.bias"]);
+        }
         _attn = new AttentionLayer(
-            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32 },
+            new AttentionLayerConfig
+            {
+                Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32,
+                QkNorm = qkNorm ? AttentionQkNorm.PerHeadLayerNorm : AttentionQkNorm.None,
+            },
             new AttentionLayerWeights
             {
                 Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = _kB, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,
+                QueryNorm = _qNormW, QueryNormBias = _qNormB, KeyNorm = _kNormW, KeyNormBias = _kNormB, QueryNormEps = QkNormEps, KeyNormEps = QkNormEps,
             });
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
     {
-        Tensor?[] all = [_n1W, _n1B, _qW, _qB, _kW, _kB, _vW, _vB, _oW, _oB, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2, _swiInW, _swiInB, _swiOutW, _swiOutB];
+        Tensor?[] all = [_n1W, _n1B, _qW, _qB, _kW, _kB, _vW, _vB, _oW, _oB, _ls1, _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2, _swiInW, _swiInB, _swiOutW, _swiOutB,
+            _qNormW, _qNormB, _kNormW, _kNormB];
         foreach (Tensor? t in all) if (t is not null) yield return t;
     }
 
-    public Tensor Forward(IBackend backend, Tensor x)
+    public Tensor Forward(IBackend backend, Tensor x, Tensor? cos = null, Tensor? sin = null)
     {
+        if ((cos is null) != (sin is null)) throw new ArgumentException("Give both RoPE tables or neither.", nameof(cos));
+        // A block with a Q/K norm is one of Depth Anything 3's alternating blocks, whose Q and K are rotated too: without tables it would be run wrongly, so it is refused.
+        if (_qNormW is not null && cos is null)
+            throw new InvalidOperationException("This block has a Q/K norm and rotates Q and K by position; give it the RoPE tables.");
         int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
         TensorShape shape = new(batch, seq, _hidden);
+        AttentionCallContext context = default;
+        if (cos is not null)
+        {
+            QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin, seq);
+            context = new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation };
+        }
 
         Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        Tensor attn = LayerScale(backend, _attn!.Forward(backend, n1, n1, default), _ls1); n1.Dispose();
+        Tensor attn = LayerScale(backend, _attn!.Forward(backend, n1, n1, context), _ls1); n1.Dispose();
         Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attn); attn.Dispose();
 
         Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);

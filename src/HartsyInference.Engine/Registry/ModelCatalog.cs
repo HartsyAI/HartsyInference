@@ -1591,6 +1591,22 @@ public static class ModelCatalog
                 "f601c1e1161915fb3fea003da0c1782e374dd960fbb3978bc0e4e3fa1f2d8e6f"),
             MossImage("moss-image-sft-int8", "MOSS-Image SFT (int8 ConvRot)", "moss_image_sft_int8_convrot.safetensors",
                 "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"),
+            // Ovis-Image (AIDC-AI, 7B, Apache-2.0): Flux.1 blocks with gated MLPs over Qwen3-1.7B text rows (Ovis2.5 language tower).
+            // The ungated Comfy-Org repack of AIDC-AI/Ovis-Image-7B; hashes are its LFS object ids. ValidationPending until a
+            // real-weight image has been checked against the diffusers reference.
+            new CatalogEntry
+            {
+                Id = "ovis-image", Modality = img, DisplayName = "Ovis-Image (T2I)", Architecture = "Flux-layout DiT, gated MLPs (Qwen3-1.7B text)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Ovis-Image", RepoPath = "split_files/diffusion_models/ovis_image_bf16.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "eb3d9e1b201412b3b527472cf82a2c5add6b5a40a37e94d99f11c381f18a9e2b" },
+                    SideModels.OvisTextEncoder,
+                    SideModels.FluxAe,
+                },
+            },
             new CatalogEntry
             {
                 Id = "chroma", Modality = img, DisplayName = "Chroma", Architecture = "Flux-derivative DiT", Status = ok,
