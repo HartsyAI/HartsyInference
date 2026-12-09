@@ -90,6 +90,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <summary>Tier 3.8's <c>&lt;refcrop:&gt;</c> backend — a pipeline-owned cache (mirrors <c>ImagesService</c>'s own <c>ClipSegSegmenter</c> instance) so a prompt with no <c>&lt;refcrop:&gt;</c> tags never loads it.</summary>
     private readonly ClipSegSegmenter _clipSeg = new();
 
+    /// <summary>Recent text-encoder states by presentation, vision inputs and knob profile: a repeated request or chain
+    /// segment reuses them and skips the encoder, including its weight upload. Managed arrays only, so it needs no disposal.</summary>
+    private readonly PromptEncodingCache _promptCache =
+        new(PromptEncodingCache.DefaultMaxEntries, PromptEncodingCache.DefaultMaxBytes);
+
     /// <summary>One merged visual/audio guide after its signed anchor and both VAE streams have been resolved.</summary>
     private sealed record Keyframe
     {
@@ -417,28 +422,13 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 MiniMaxH3TextEncoder.Result? encoded = null;
                 MiniMaxH3TextEncoder.Result? negative = null;
                 MiniMaxH3Pipeline.Result result;
-                _textEncoderBackend.PreloadWeights(_textEncoder.EnumerateWeights());
                 try
                 {
-                    try
-                    {
-                        // Keyframes are presented to the vision tower exactly as reference images are — the reference
-                        // labels them <Picture 1>/<Picture 2> ahead of the prompt — so the two conditioning paths agree.
-                        encoded = _textEncoder.Encode(_textEncoderBackend, _tokenizer, request.Prompt,
-                            conditions.Count == 0 ? null : conditions, visionInputs.Count == 0 ? null : visionInputs);
-                        // Guidance's unconditional branch: the negative prompt is plain text, no reference conditions.
-                        if (inner.CfgScale != 1f)
-                        {
-                            negative = _textEncoder.Encode(_textEncoderBackend, _tokenizer, NegativePromptText(request.NegativePrompt), null, null);
-                        }
-                        // Load-bearing when the encoder sits on another device: the DiT's first read of these hidden
-                        // states faults them back from here, and a fault does not await this device's stream.
-                        _textEncoderBackend.Sync();
-                    }
-                    finally
-                    {
-                        ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights());
-                    }
+                    // Keyframes are presented to the vision tower exactly as reference images are — the reference
+                    // labels them <Picture 1>/<Picture 2> ahead of the prompt — so the two conditioning paths agree.
+                    // Guidance's unconditional branch: the negative prompt is plain text, no reference conditions.
+                    (encoded, negative) = EncodePrompts(request.Prompt, conditions, visionInputs,
+                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null);
 
                     result = _pipeline.Generate(encoded!.HiddenStates, inner, encoded.TagRuns, bridge,
                         negative?.HiddenStates, negative?.TagRuns);
@@ -631,6 +621,30 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             backend.FreeWeights(weights);
         }
+    }
+
+    /// <summary>The positive states and, when <paramref name="negativeText"/> is set, the unconditional ones. Each comes
+    /// from <see cref="_promptCache"/> when the same presentation, vision inputs and knob profile were encoded before;
+    /// the encoder is made resident only around the misses, and not at all on a full hit.</summary>
+    private (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) EncodePrompts(string prompt,
+        IReadOnlyList<MiniMaxH3TextEncoding.Condition> conditions, IReadOnlyList<Tensor> visionInputs, string? negativeText)
+    {
+        HartsyInference.Core.Configuration.KnobProfile? knobs = HartsyInference.Core.Configuration.KnobProfileScope.Current;
+        IReadOnlyList<Tensor>? vision = visionInputs.Count == 0 ? null : visionInputs;
+        MiniMaxH3TextEncoding.Encoded positive =
+            MiniMaxH3TextEncoding.Build(_tokenizer, prompt, conditions.Count == 0 ? null : conditions);
+        MiniMaxH3TextEncoding.Encoded? negative =
+            negativeText is null ? null : MiniMaxH3TextEncoding.Build(_tokenizer, negativeText);
+        return MiniMaxH3PromptEncodes.Resolve(_promptCache,
+            new MiniMaxH3PromptEncodes.Encode(PromptEncodingKey.For(positive, vision, knobs),
+                () => _textEncoder.Encode(_textEncoderBackend, positive, vision)),
+            negative is null ? null : new MiniMaxH3PromptEncodes.Encode(PromptEncodingKey.For(negative, null, knobs),
+                () => _textEncoder.Encode(_textEncoderBackend, negative, null)),
+            preload: () => _textEncoderBackend.PreloadWeights(_textEncoder.EnumerateWeights()),
+            // Load-bearing when the encoder sits on another device: the DiT's first read of these hidden states faults
+            // them back from here, and a fault does not await this device's stream.
+            sync: () => _textEncoderBackend.Sync(),
+            release: () => ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights()));
     }
 
     /// <summary>Encodes ref2va references in the order the presentation and the packed layout both expect: images, then videos, then standalone audio. Each becomes one <see cref="MiniMaxH3RefBlock"/> plus its presentation label(s). The work is phased so each VAE is made resident exactly once even though a soundtracked video needs both of them.</summary>
