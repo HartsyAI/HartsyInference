@@ -27,14 +27,15 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
     [Fact]
     public async Task APlanTheLoadedIntentSinks_IsRefusedBeforeTheIntentsFirstForward()
     {
-        // A probe on a card too small to place the decoders (so its peak is the unplaced one) gives what the Intent's weights take on the device.
-        const long Probe = 1_500_000_000;
+        // A probe on a roomy card gives what the Intent's weights take on the device; the plan's between-phases need dwarfs the tiny models, so
+        // the threshold is that need (the history, the Realization's residual and the Intent's forward) past what the Intent holds.
+        const long Probe = 16L << 30;
         long threshold;
         using (Attempt probe = await Attempt.OpenAsync(_release, Probe))
         {
             DuoDeviceNeed need = Assert.IsType<DuoConversationSession>(probe.Session).MemoryPlan.Realization;
             Assert.True(need.IntentBytes > 0, "the tiny Intent's weights are booked on the device");
-            threshold = Math.Max(need.HistoryBytes + DuoConversationMemoryPlan.IntentActivationBytes, need.RealizationBytes) + (Probe - need.AvailableBytes);
+            threshold = DuoConversationMemoryPlan.MinimumAvailableBytes(need) + (Probe - need.AvailableBytes);
         }
 
         long residentAfterClose;
@@ -51,9 +52,11 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         DuoDeviceNeed seen = Assert.IsType<DuoConversationMemoryPlan>(error.Plan).Realization;
         Assert.True(seen.IntentBytes > 0, "the refusal came after the Intent's load, with its weights in the plan");
         Assert.Equal(
-            $"The Duo conversation does not fit {seen.Device}: a Realization block needs about {Gb(seen.RealizationBytes)} (history {Gb(seen.HistoryBytes)}, "
-            + $"the rest one denoise step) and {Gb(seen.AvailableBytes)} is available with the Intent holding {Gb(seen.IntentBytes)} there. "
-            + "Put more Intent layers on the other device, quantize the Intent further, or lower the history window or the resolution.", error.Message);
+            $"The Duo Intent's forward does not fit {seen.Device} beside the Realization between its phases: once the window is full the history takes "
+            + $"{Gb(seen.HistoryBytes)}, the Realization leaves about {Gb(DuoConversationMemoryPlan.RealizationResidualBytes)}, the forward needs about "
+            + $"{Gb(DuoConversationMemoryPlan.IntentForwardBytes)} ({Gb(DuoConversationMemoryPlan.IntentActivationBytes)} of activations and a "
+            + $"{Gb(DuoConversationMemoryPlan.IntentWeightTransientBytes)} dequantized weight), and {Gb(seen.AvailableBytes)} is available. "
+            + "Lower the history window or the resolution, or put fewer Intent layers on this device.", error.Message);
         Assert.Equal(0, refused.IntentLinears);
         // The refusal releases what the Intent placed as far as a conversation that closes normally does.
         Assert.Equal(residentAfterClose, refused.Device.ResidentBytes);
@@ -65,9 +68,10 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
     public void TheRefusalTexts_AreStable()
     {
         DuoConversationMemoryPlan forward = new(new DuoDeviceNeed("NVIDIA GeForce RTX 4090", 2_100_000_000, 21_970_000_000, 6_470_000_000, 4_210_000_000), []);
-        Assert.Equal("The Duo Intent's forward does not fit NVIDIA GeForce RTX 4090 beside the Realization's history: the history takes 4.21 GB, "
-            + "the forward about 1.07 GB, and 2.10 GB is available. Lower the history window or the resolution, or put fewer Intent layers on this device.",
-            forward.Refusal());
+        Assert.Equal("The Duo Intent's forward does not fit NVIDIA GeForce RTX 4090 beside the Realization between its phases: once the window is "
+            + "full the history takes 4.21 GB, the Realization leaves about 2.15 GB, the forward needs about 1.60 GB (1.07 GB of activations and a "
+            + "0.52 GB dequantized weight), and 2.10 GB is available. Lower the history window or the resolution, or put fewer Intent layers on this "
+            + "device.", forward.Refusal());
 
         DuoConversationMemoryPlan peak = new(new DuoDeviceNeed("NVIDIA GeForce RTX 4090", 5_000_000_000, 21_970_000_000, 6_470_000_000, 1_000_000_000), []);
         Assert.Equal("The Duo conversation does not fit NVIDIA GeForce RTX 4090: a Realization block needs about 6.47 GB (history 1.00 GB, the rest one "
@@ -82,12 +86,12 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
     public async Task TheRecognisersWeights_ArePlacedAtOpenAndCountedByThePlan()
     {
         const long Recogniser = 64L << 20;
-        const long Probe = 1_500_000_000;
+        const long Probe = 16L << 30;
         long threshold;
         using (Attempt probe = await Attempt.OpenAsync(_release, Probe))
         {
             DuoDeviceNeed need = Assert.IsType<DuoConversationSession>(probe.Session).MemoryPlan.Realization;
-            threshold = Math.Max(need.HistoryBytes + DuoConversationMemoryPlan.IntentActivationBytes, need.RealizationBytes) + (Probe - need.AvailableBytes);
+            threshold = DuoConversationMemoryPlan.MinimumAvailableBytes(need) + (Probe - need.AvailableBytes);
         }
 
         using (Attempt heard = await Attempt.OpenAsync(_release, 1L << 40, Recogniser))
@@ -114,12 +118,12 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
     public async Task TheRecogniser_IsCountedOnTheDeviceItSits()
     {
         const long Recogniser = 64L << 20, Aligner = 16L << 20;
-        const long Probe = 1_500_000_000;
+        const long Probe = 16L << 30;
         long threshold;
         using (Attempt probe = await Attempt.OpenAsync(_release, Probe))
         {
             DuoDeviceNeed need = Assert.IsType<DuoConversationSession>(probe.Session).MemoryPlan.Realization;
-            threshold = Math.Max(need.HistoryBytes + DuoConversationMemoryPlan.IntentActivationBytes, need.RealizationBytes) + (Probe - need.AvailableBytes);
+            threshold = DuoConversationMemoryPlan.MinimumAvailableBytes(need) + (Probe - need.AvailableBytes);
         }
 
         using (Attempt here = await Attempt.OpenAsync(_release, threshold, Recogniser, speechDevice: null, qwen3Asr: true))

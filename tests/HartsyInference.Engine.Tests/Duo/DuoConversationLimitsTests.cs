@@ -49,6 +49,6 @@ public sealed class DuoConversationLimitsTests
 
         Assert.Null(new DuoConversationMemoryPlan(realization, [realization, second with { AvailableBytes = 2 * Gib }]).Refusal());
         string? tight = new DuoConversationMemoryPlan(realization with { AvailableBytes = 2 * Gib + (Gib / 2) }, [realization]).Refusal();
-        Assert.Contains("beside the Realization's history", tight, StringComparison.Ordinal);
+        Assert.Contains("beside the Realization between its phases", tight, StringComparison.Ordinal);
     }
 }

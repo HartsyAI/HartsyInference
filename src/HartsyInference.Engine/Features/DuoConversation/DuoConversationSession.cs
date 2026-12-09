@@ -36,6 +36,7 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
     private readonly Queue<PreparedTurn> _turns = new();
     private Pending? _pending;
     private int _lastStartChunk;
+    private int _checkedBlock = int.MinValue;
     private Request? _request;
     private bool _startInterrupted;
     private bool _closed;
@@ -191,6 +192,10 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
         using IDisposable? devices = _acquireDevices?.Invoke(cancel);
         try
         {
+            if (_pending is null && RoomForIntentForward() is { } noRoom)
+            {
+                throw new DuoMemoryPlanException(noRoom) { Plan = MemoryPlan };
+            }
             if (_pending is null && !Decide())
             {
                 return null;
@@ -259,6 +264,30 @@ public sealed class DuoConversationSession : IDuoConversation, IDisposable
 
     /// <summary>Joins the decoded audio blocks of chunks 0, 1, ... into one 32 kHz stereo track on the video clock.</summary>
     public static AudioBuffer Soundtrack(IReadOnlyList<float[]> blocks) => DuoRecipePipeline.Soundtrack(blocks);
+
+    /// <summary>Why the Intent's next forward would not fit beside the Realization on their shared device, from the device's figures now, or null.
+    /// Read once for each block the Realization has finished (and before the first), since reading trims the allocator's pool; the pull that is
+    /// refused faults the session, so the same pull cannot go on to the forward that would run out. A Realization with no such figures, or an Intent
+    /// that sits on other devices, is not checked.</summary>
+    private string? RoomForIntentForward()
+    {
+        int block = _realization.NextBlock;
+        if (block == _checkedBlock)
+        {
+            return null;
+        }
+        _checkedBlock = block;
+        if (!MemoryPlan.IntentOnRealizationDevice || _realization.Residency() is not { } now)
+        {
+            return null;
+        }
+        string? why = MemoryPlan.RefusalBeforeIntentForward(now);
+        Logs.Info($"[DuoConversation] Before block {block}'s Intent forward: {Gb(now.AvailableBytes)} available on {now.Device}, history "
+            + $"{Gb(now.HeldHistoryBytes)} of {Gb(now.HistoryBytes)}" + (why is null ? "; it fits." : "; it does not fit."));
+        return why;
+    }
+
+    private static string Gb(long bytes) => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 
     /// <summary>Takes the next Intent decision into <see cref="_pending"/>: closes or interrupts the open request and begins the next turn as needed.
     /// A turn that cannot begin is skipped before anything is closed, so it neither cuts the reply nor marks the next turn. False when there is
