@@ -21,7 +21,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Model id: clip (embed) or yolo8 / yolo11 (detect).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), or depthpro2-s / -b / -l / -h (metric depth; research-only weights).")]
+        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), or da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
@@ -124,9 +124,13 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         bool depthPro2File = !model.Contains("depthpro2", StringComparison.OrdinalIgnoreCase) && IsDepthPro2File(settings.ModelPath);
         if (depthPro2File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
+        // A Depth Anything 3 file named by --model-path alone is a depth request, found by its own tensors.
+        bool da3File = !depthPro2File && !model.Contains("da3", StringComparison.OrdinalIgnoreCase) && IsDepthAnything3File(settings.ModelPath);
+        if (da3File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
+            model = settings.ModelPath!;
         ParamState parameters = new ParamState(Modality.Vision) { Backend = settings.Backend, Model = model, OutputDir = settings.Output };
         parameters.Put("confidence", settings.Confidence.ToString(CultureInfo.InvariantCulture));
-        parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : InferMode(model)));
+        parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : da3File ? "depth" : InferMode(model)));
         if (!string.IsNullOrWhiteSpace(settings.Prompt))
         {
             parameters.Put("query", settings.Prompt);
@@ -180,6 +184,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
     internal static bool IsDepthPro2File(string? path) =>
         !string.IsNullOrWhiteSpace(path) && File.Exists(path) && DepthPro2Variants.IsDepthPro2(CheckpointProbe.Read(path));
 
+    /// <summary>True when <paramref name="path"/> is an existing file whose tensors are an any-view Depth Anything 3 network.</summary>
+    internal static bool IsDepthAnything3File(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && File.Exists(path) && Da3Checkpoints.IsAnyViewDepthAnything3(CheckpointProbe.Read(path));
+
     /// <summary>Picks the operation a model id implies: detect, segment, embed, or one of the single-image annotator modes.</summary>
     internal static string InferMode(string model)
     {
@@ -187,6 +195,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         if (id.Contains("depthpro2") || id.Contains("depth-pro-2"))
         {
             return "metric-depth";
+        }
+        if (id.StartsWith("da3", StringComparison.Ordinal) || id.Contains("depth-anything-3"))
+        {
+            return "depth";
         }
         if (id.Contains("open-vision-banana"))
         {

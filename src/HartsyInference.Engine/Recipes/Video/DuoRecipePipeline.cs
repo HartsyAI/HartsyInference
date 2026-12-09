@@ -59,6 +59,7 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
         _distilled = distilled;
         _owned = owned ?? throw new ArgumentNullException(nameof(owned));
         _dit = new ResidentWeights(_backend, _transformer.EnumerateWeights);
+        // The largest single upload of a streamed DiT: each operation uploads the one weight it reads (a fused projection is one tensor).
         _largestDitWeightBytes = _transformer.EnumerateWeights().Select(w => w.DType.ComputeByteCount(w.ElementCount)).DefaultIfEmpty().Max();
         _videoCodec = new ResidentWeights(_backend, _codecs.VideoWeights);
         _audioCodec = new ResidentWeights(_backend, _codecs.AudioWeights);
@@ -81,7 +82,7 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
         // Pooled frees of an earlier run do not count as free until the pool is trimmed.
         _backend.TrimMemoryPool();
         DeviceMemoryUsage memory = _backend.GetDeviceMemoryUsage();
-        DuoMemoryPlan plan = input.RequireMemory(_config, _codecs, settings.Width, settings.Height, _backend, memory).Plan
+        DuoMemoryPlan plan = input.RequireMemory(_config, _codecs, settings.Width, settings.Height, _backend, memory)
             with { StreamedDitUploadBytes = _largestDitWeightBytes };
         DuoDecoderDecision decoder = DecideDecoder(plan, DuoMemoryPlan.Available(memory));
         DuoDecoderPlacement placement = decoder.Placement;
@@ -96,8 +97,8 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
             DuoRun run = input.Portrait is { } portrait
                 ? input.Run with { ReferenceVideo = EncodeReference(portrait, settings, input.Sample.Reference.VideoRows) }
                 : input.Run;
-            // A DiT kept from an earlier run already takes its share of the free memory, so the fit test would turn it down.
-            if (_dit.IsResident || DitFits(plan.PeakBytes(placement)))
+            // The DiT the placement was decided with: a DiT kept from an earlier run counts as resident, since it already takes its share.
+            if (decoder.DitResident)
             {
                 TryPreload(_dit, "DiT");
             }
@@ -236,15 +237,22 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
 
     /// <summary>Where a run keeps its video decoder (<see cref="DuoMemoryPlan.Decide"/>). Resident is chosen automatically only on CUDA, whose
     /// memory figure is the driver's; <see cref="EngineKnobs.DuoDecoderPlacement"/> forces per call, or allows resident on other backends. The
-    /// DiT's residency is decided against the same peaks, so a decoder kept resident never makes a DiT that would stay resident stream.</summary>
+    /// DiT's residency is decided with it, from one free-memory reading, so a decoder kept resident never makes a DiT that would stay resident
+    /// stream, and the run preloads the DiT the decision counted.</summary>
     private DuoDecoderDecision DecideDecoder(DuoMemoryPlan plan, long? available)
     {
+        (long ditFree, _) = _backend.GetVramInfo();
         string? mode = EngineKnobs.DuoDecoderPlacement.Value;
         bool perCall = string.Equals(mode, "per-call", StringComparison.OrdinalIgnoreCase);
         bool allowed = !perCall && (_backend.Device.IsCuda || string.Equals(mode, "resident", StringComparison.OrdinalIgnoreCase));
         string why = perCall ? "vram.duoDecoderPlacement=per-call"
             : $"resident is chosen automatically only on CUDA, and this is {_backend.Device} (vram.duoDecoderPlacement=resident allows it)";
-        return plan.Decide(available, allowed, why, peak => _dit.IsResident || DitFits(peak, log: false));
+        DuoDecoderDecision decision = plan.Decide(available, allowed, why, peak => _dit.IsResident || DitFits(ditFree, peak));
+        Logs.Info(_dit.IsResident
+            ? "[Duo] DiT kept resident from an earlier run."
+            : $"[Duo] DiT {_ditResidentBytes / 1e9:F2} GB with reserve + run peak {plan.PeakBytes(decision.Placement) / 1e9:F2} GB vs "
+                + $"{ditFree / 1e9:F2} GB free: " + (decision.DitResident ? "resident" : "streaming"));
+        return decision;
     }
 
     /// <summary>Called when a block or a decode runs out of device memory: a run that holds the video decoder resident releases it and places it
@@ -339,18 +347,17 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
 
     /// <summary>Whether the DiT can stay resident beside this run's memory peak (<see cref="DuoMemoryPlan.PeakBytes"/>). A backend that reports
     /// no free figure is taken to fit.</summary>
-    private bool DitFits(long peakBytes, bool log = true)
+    private bool DitFits(long peakBytes)
     {
         (long freeBytes, _) = _backend.GetVramInfo();
-        bool fits = freeBytes <= 0 || freeBytes >= _ditResidentBytes + peakBytes;
-        if (!log)
-        {
-            return fits;
-        }
+        bool fits = DitFits(freeBytes, peakBytes);
         Logs.Info($"[Duo] DiT {_ditResidentBytes / 1e9:F2} GB with reserve + run peak {peakBytes / 1e9:F2} GB vs "
             + $"{freeBytes / 1e9:F2} GB free: " + (fits ? "resident" : "streaming"));
         return fits;
     }
+
+    /// <summary>Whether the DiT fits <paramref name="freeBytes"/> beside <paramref name="peakBytes"/>; no figure is taken to fit.</summary>
+    private bool DitFits(long freeBytes, long peakBytes) => freeBytes <= 0 || freeBytes >= _ditResidentBytes + peakBytes;
 
     /// <summary>Preloads <paramref name="weights"/>; false when they did not fit.</summary>
     private static bool TryPreload(ResidentWeights weights, string label)

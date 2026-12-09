@@ -48,6 +48,11 @@ public enum ModelArchitecture
     /// <c>proj.ffn_up_gate</c> SiTU-GLU feed-forwards, <c>video_head_modulation</c> output head).</summary>
     MossImage,
 
+    /// <summary>Ovis-Image (AIDC-AI): the Flux.1 double/single block layout with gated (SwiGLU) MLPs
+    /// (<c>img_mlp.gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>) and an RMSNorm over the text features
+    /// (<c>txt_norm</c>), and no pooled-vector or guidance embedder.</summary>
+    OvisImage,
+
     /// <summary>Z-Image NextDiT (<c>noise_refiner</c> + <c>context_refiner</c> stacks). Turbo, Base and their
     /// fine-tunes such as NitroFusion2 share this layout; the variant is chosen by the recipe, not here.</summary>
     ZImage,

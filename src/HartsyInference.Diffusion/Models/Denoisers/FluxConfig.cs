@@ -48,6 +48,45 @@ public sealed record FluxConfig
     /// <summary>QK-norm RMSNorm epsilon.</summary>
     public float QkNormEps { get; init; } = 1e-6f;
 
+    /// <summary>Whether the timestep embedding also takes a pooled CLIP vector (<c>vector_in</c>; true for Flux.1, false for text-encoder-only models such as Ovis-Image).</summary>
+    public bool PooledVector { get; init; } = true;
+
+    /// <summary>Whether every block's MLP is gated (SwiGLU: <c>down(silu(gate(x)) * up(x))</c>, and the single block's MLP half likewise) instead of Flux.1's GELU(tanh) MLP.</summary>
+    public bool GatedMlp { get; init; }
+
+    /// <summary>Whether the text features pass through an RMSNorm (<c>context_embedder_norm</c>) before the context projection.</summary>
+    public bool ContextNorm { get; init; }
+
+    /// <summary>Epsilon of the context RMSNorm (<see cref="ContextNorm"/>).</summary>
+    public float ContextNormEps { get; init; } = 1e-6f;
+
+    /// <summary>RoPE axes that carry the text token index (diffusers' <c>txt_ids</c> columns, ComfyUI's <c>txt_ids_dims</c>). Empty for Flux.1, whose text ids are all zero; <c>[1, 2]</c> for Ovis-Image.</summary>
+    public int[] TextPositionAxes { get; init; } = [];
+
+    /// <summary>Whether this is the Schnell-style 4-step distilled configuration, whose short chain amplifies 16-bit rounding so its DiT runs F32. A guidance-free model with a pooled vector is Schnell; a vector-free model is not.</summary>
+    public bool DistilledShortChain => !GuidanceEmbed && PooledVector;
+
+    /// <summary>Whether the audited F16 block loop (numerics.ditF16) may run. Off for configurations whose F16 behaviour has not been validated.</summary>
+    public bool AllowF16Loop { get; init; } = true;
+
+    /// <summary>Ovis-Image preset (7B: 6 double + 27 single blocks at Flux.1's width, gated MLPs, 2048-wide Qwen3 text features through an RMSNorm, no pooled vector, no guidance embedding, text ids on RoPE axes 1 and 2).</summary>
+    public static FluxConfig OvisImage => new()
+    {
+        HiddenSize = 3072,
+        NumHeads = 24,
+        HeadDim = 128,
+        Depth = 6,
+        DepthSingleBlocks = 27,
+        ContextInDim = 2048,
+        VecInDim = 0,
+        GuidanceEmbed = false,
+        PooledVector = false,
+        GatedMlp = true,
+        ContextNorm = true,
+        TextPositionAxes = [1, 2],
+        AllowF16Loop = false,
+    };
+
     /// <summary>Flux.1 Dev preset (12B params, guidance embedding, 19+38 blocks).</summary>
     public static FluxConfig Dev => new()
     {

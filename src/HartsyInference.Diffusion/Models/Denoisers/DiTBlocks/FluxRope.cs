@@ -220,7 +220,8 @@ public sealed unsafe class FluxRope : IDisposable, IQkRotation, IHeadMajorQkRota
     /// <param name="txtSeqLen">Number of text tokens.</param>
     /// <param name="hPacked">Packed image height (latent_h / 2).</param>
     /// <param name="wPacked">Packed image width (latent_w / 2).</param>
-    public static Tensor BuildPositionIds(int txtSeqLen, int hPacked, int wPacked)
+    /// <param name="textIndexAxes">Axes that carry the text token index instead of zero (Ovis-Image: <c>[1, 2]</c>, diffusers' <c>txt_ids[:, 1:] = arange</c>); empty for Flux.1.</param>
+    public static Tensor BuildPositionIds(int txtSeqLen, int hPacked, int wPacked, ReadOnlySpan<int> textIndexAxes = default)
     {
         int imgSeqLen = hPacked * wPacked;
         int totalSeqLen = txtSeqLen + imgSeqLen;
@@ -229,9 +230,14 @@ public sealed unsafe class FluxRope : IDisposable, IQkRotation, IHeadMajorQkRota
 
         float* ptr = (float*)posIds.DataPointer;
 
-        // Text tokens: all zeros (no spatial position)
+        // Text tokens: all zeros (no spatial position), except the axes that carry the token index
         for (int i = 0; i < txtSeqLen * 3; i++)
             ptr[i] = 0f;
+        foreach (int axis in textIndexAxes)
+        {
+            for (int t = 0; t < txtSeqLen; t++)
+                ptr[t * 3 + axis] = t;
+        }
 
         // Image tokens: [0, row, col]
         for (int row = 0; row < hPacked; row++)

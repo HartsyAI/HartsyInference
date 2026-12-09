@@ -1255,7 +1255,7 @@ public sealed unsafe class FluxPipeline : DiffusionPipelineBase
         }
     }
 
-    private static long EstimateFluxActivationReserveBytes(int txtSeqLen, int imgSeqLen, int hiddenSize, int mlpDim)
+    internal static long EstimateFluxActivationReserveBytes(int txtSeqLen, int imgSeqLen, int hiddenSize, int mlpDim)
     {
         long totalSeqLen = txtSeqLen + imgSeqLen;
         long mlpInputBytes = totalSeqLen * mlpDim * 2;             // F16
@@ -1275,7 +1275,7 @@ public sealed unsafe class FluxPipeline : DiffusionPipelineBase
         return scratchBytes + 1024L * 1024 * 1024;
     }
 
-    private static int ChooseFluxPrefetchAhead(
+    internal static int ChooseFluxPrefetchAhead(
         IStreamingWeightCache cache,
         IStreamingBlock[] blocks,
         long activationReserve)

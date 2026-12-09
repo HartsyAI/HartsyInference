@@ -41,7 +41,7 @@ public sealed class DuoConversationLimitsTests
     public void Plan_RefusesAnIntentDeviceWithoutRoom()
     {
         const long Gib = 1L << 30;
-        DuoDeviceNeed realization = new("RTX 4090", 6 * Gib, 19 * Gib, 4 * Gib, 2 * Gib) { Kind = DeviceKind.Cuda(0) };
+        DuoDeviceNeed realization = new("RTX 4090", 8 * Gib, 19 * Gib, 4 * Gib, 2 * Gib) { Kind = DeviceKind.Cuda(0) };
         DuoDeviceNeed second = new("RTX 3060", Gib / 4, 10 * Gib, 0, 0) { Kind = DeviceKind.Cuda(1) };
         string? why = new DuoConversationMemoryPlan(realization, [realization, second]).Refusal();
         Assert.Contains("does not fit RTX 3060", why, StringComparison.Ordinal);
@@ -49,6 +49,6 @@ public sealed class DuoConversationLimitsTests
 
         Assert.Null(new DuoConversationMemoryPlan(realization, [realization, second with { AvailableBytes = 2 * Gib }]).Refusal());
         string? tight = new DuoConversationMemoryPlan(realization with { AvailableBytes = 2 * Gib + (Gib / 2) }, [realization]).Refusal();
-        Assert.Contains("beside the Realization's history", tight, StringComparison.Ordinal);
+        Assert.Contains("beside the Realization between its phases", tight, StringComparison.Ordinal);
     }
 }

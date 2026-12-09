@@ -51,6 +51,15 @@ public static class RequestExtras
     /// <c>scale·(cond − skipped)</c>. Empty or a zero <see cref="SlgScale"/> runs no extra branch.</summary>
     public const string SlgLayers = "slg.layers";
 
+    /// <summary>Qwen-Image-Layered: how many RGBA layers to decompose the input image into (number, default 4, at least 1).</summary>
+    public const string LayeredLayers = "layered.layers";
+
+    /// <summary>Qwen-Image-Layered: the resolution bucket, 640 or 1024 (number, default 640), that sets the working size from the input image's aspect ratio.</summary>
+    public const string LayeredResolution = "layered.resolution";
+
+    /// <summary>Qwen-Image-Layered: diffusers' <c>cfg_normalize</c> (boolean, default false; not implemented, so true is refused).</summary>
+    public const string LayeredCfgNormalize = "layered.cfg_normalize";
+
     /// <summary>Weight of the three-pass skip-layer guidance term.</summary>
     public const string SlgScale = "slg.scale";
 

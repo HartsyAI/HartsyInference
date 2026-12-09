@@ -37,8 +37,9 @@ public sealed class DptHead
         for (int i = 0; i < 4; i++) _refinenets[i] = new FusionBlock();
     }
 
-    /// <summary>Loads the official checkpoint's <c>depth_head.*</c> tensors.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head")
+    /// <summary>Loads the official checkpoint's <c>depth_head.*</c> tensors. <paramref name="coarsestHasSkipUnit"/> false is for a checkpoint whose coarsest
+    /// fusion block has no <c>resConfUnit1</c> (Depth Anything 3 builds it without one); every other block always needs it.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head", bool coarsestHasSkipUnit = true)
     {
         string p = prefix.Length == 0 ? "" : prefix + ".";
         for (int i = 0; i < 4; i++)
@@ -46,7 +47,7 @@ public sealed class DptHead
             _projW[i] = Dinov2VisionEncoder.F32(w[$"{p}projects.{i}.weight"]);
             _projB[i] = Dinov2VisionEncoder.F32(w[$"{p}projects.{i}.bias"]);
             _layerRnW[i] = Dinov2VisionEncoder.F32(w[$"{p}scratch.layer{i + 1}_rn.weight"]);
-            _refinenets[i].LoadWeights(w, $"{p}scratch.refinenet{i + 1}");
+            _refinenets[i].LoadWeights(w, $"{p}scratch.refinenet{i + 1}", hasSkipUnit: i < 3 || coarsestHasSkipUnit);
         }
         _resize0W = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.0.weight"]);
         _resize0B = Dinov2VisionEncoder.F32(w[$"{p}resize_layers.0.bias"]);
@@ -80,12 +81,23 @@ public sealed class DptHead
     /// <paramref name="tap"/> receives named intermediates for the parity harness.</summary>
     public Tensor Forward(IBackend backend, Tensor[] patchFeatures, int gridH, int gridW, Action<string, Tensor>? tap = null)
     {
+        Tensor[] rn = Unify(backend, Reassemble(backend, patchFeatures, gridH, gridW, null, tap), tap);
+        Tensor path = Fuse(backend, rn, _refinenets, _features, tap);
+        Tensor logits = OutputConvs(backend, path, gridH * 14, gridW * 14, null);
+        Tensor relu = new(logits.Shape, DType.F32);
+        backend.LeakyRelu(relu, logits, 0f);
+        logits.Dispose();
+        return relu;
+    }
+
+    /// <summary>Reassemble: <c>[B,N,C]</c> → <c>[B,C,gridH,gridW]</c> → 1×1 project → <paramref name="afterProject"/> (in place; Depth Anything 3 adds its UV
+    /// position embedding here) → per-branch resize (4×, 2×, 1×, ½×). The caller owns the four maps.</summary>
+    internal Tensor[] Reassemble(IBackend backend, Tensor[] patchFeatures, int gridH, int gridW, Action<Tensor>? afterProject, Action<string, Tensor>? tap)
+    {
         if (patchFeatures.Length != 4)
             throw new ArgumentException($"DPT head expects 4 tapped features; got {patchFeatures.Length}.", nameof(patchFeatures));
         int batch = (int)patchFeatures[0].Shape[0];
         int numPatches = gridH * gridW;
-
-        // Reassemble: [B,N,C] → [B,C,gridH,gridW] → 1×1 project → per-branch resize (4×, 2×, 1×, ½×).
         Tensor[] layers = new Tensor[4];
         for (int i = 0; i < 4; i++)
         {
@@ -98,11 +110,17 @@ public sealed class DptHead
             Tensor proj = new(new TensorShape(batch, _outChannels[i], gridH, gridW), DType.F32);
             backend.Conv2D(proj, grid, _projW[i]!, _projB[i]!, 1, 1, 0, 0);
             chw.Dispose();
+            afterProject?.Invoke(proj);
             layers[i] = Resize(backend, proj, i, gridH, gridW);
             tap?.Invoke($"layer_{i + 1}", layers[i]);
         }
+        return layers;
+    }
 
-        // Unify channel widths (3×3, no bias) → the scratch.layerN_rn features.
+    /// <summary>Unify channel widths (3×3, no bias) → the <c>scratch.layerN_rn</c> features. Disposes <paramref name="layers"/>; the caller owns the result.</summary>
+    internal Tensor[] Unify(IBackend backend, Tensor[] layers, Action<string, Tensor>? tap)
+    {
+        int batch = (int)layers[0].Shape[0];
         Tensor[] rn = new Tensor[4];
         for (int i = 0; i < 4; i++)
         {
@@ -111,44 +129,57 @@ public sealed class DptHead
             layers[i].Dispose();
             tap?.Invoke($"layer_{i + 1}_rn", rn[i]);
         }
+        return rn;
+    }
 
-        // Coarse→fine fusion. refinenet4 has no skip input; refinenet1 upsamples by exactly 2×.
-        Tensor path = _refinenets[3].Forward(backend, rn[3], null, (int)rn[2].Shape[2], (int)rn[2].Shape[3], _features);
-        tap?.Invoke("path_4", path);
+    /// <summary>Coarse→fine fusion through <paramref name="refinenets"/>. refinenet4 has no skip input; refinenet1 upsamples by exactly 2×. Disposes
+    /// <paramref name="rn"/> unless <paramref name="ownsRn"/> is false (a second chain reads the same features); the caller owns the result (the output of refinenet1).</summary>
+    internal static Tensor Fuse(IBackend backend, Tensor[] rn, FusionBlock[] refinenets, int features, Action<string, Tensor>? tap, string tapSuffix = "",
+        bool ownsRn = true)
+    {
+        Tensor path = refinenets[3].Forward(backend, rn[3], null, (int)rn[2].Shape[2], (int)rn[2].Shape[3], features);
+        tap?.Invoke("path_4" + tapSuffix, path);
         for (int i = 2; i >= 0; i--)
         {
             int outH = i > 0 ? (int)rn[i - 1].Shape[2] : (int)rn[0].Shape[2] * 2;
             int outW = i > 0 ? (int)rn[i - 1].Shape[3] : (int)rn[0].Shape[3] * 2;
-            Tensor next = _refinenets[i].Forward(backend, path, rn[i], outH, outW, _features);
+            Tensor next = refinenets[i].Forward(backend, path, rn[i], outH, outW, features);
             path.Dispose();
-            rn[i].Dispose();
+            if (ownsRn) rn[i].Dispose();
             path = next;
-            tap?.Invoke($"path_{i + 1}", path);
+            tap?.Invoke($"path_{i + 1}{tapSuffix}", path);
         }
-        rn[3].Dispose();
+        if (ownsRn) rn[3].Dispose();
+        return path;
+    }
 
-        // Output convs: 3×3 → half features, bilinear to pixel resolution, 3×3 → 32, ReLU, 1×1 → 1, ReLU.
-        int half = _features / 2;
+    /// <summary>The main branch's output convs: 3×3 → half features, bilinear to <paramref name="height"/>×<paramref name="width"/> (<c>align_corners=True</c>),
+    /// <paramref name="beforeConv2"/> (in place), 3×3 → 32, ReLU, 1×1 → the checkpoint's output channels. Returns the raw logits <c>[B, outChannels, H, W]</c>;
+    /// disposes <paramref name="path"/>.</summary>
+    internal Tensor OutputConvs(IBackend backend, Tensor path, int height, int width, Action<Tensor>? beforeConv2)
+    {
+        int batch = (int)path.Shape[0], half = _features / 2;
         Tensor c1 = new(new TensorShape(batch, half, path.Shape[2], path.Shape[3]), DType.F32);
         backend.Conv2D(c1, path, _outConv1W!, _outConv1B!, 1, 1, 1, 1);
         path.Dispose();
-        Tensor up = new(new TensorShape(batch, half, gridH * 14, gridW * 14), DType.F32);
+        Tensor up = new(new TensorShape(batch, half, height, width), DType.F32);
         backend.InterpolateBilinear2D(up, c1, alignCorners: true);
         c1.Dispose();
+        beforeConv2?.Invoke(up);
         Tensor c2 = new(new TensorShape(batch, 32, up.Shape[2], up.Shape[3]), DType.F32);
         backend.Conv2D(c2, up, _outConv2AW!, _outConv2AB!, 1, 1, 1, 1);
         up.Dispose();
         Tensor c2r = new(c2.Shape, DType.F32);
         backend.LeakyRelu(c2r, c2, 0f);
         c2.Dispose();
-        Tensor depth = new(new TensorShape(batch, 1, c2r.Shape[2], c2r.Shape[3]), DType.F32);
-        backend.Conv2D(depth, c2r, _outConv2BW!, _outConv2BB!, 1, 1, 0, 0);
+        Tensor logits = new(new TensorShape(batch, _outConv2BW!.Shape[0], c2r.Shape[2], c2r.Shape[3]), DType.F32);
+        backend.Conv2D(logits, c2r, _outConv2BW!, _outConv2BB!, 1, 1, 0, 0);
         c2r.Dispose();
-        Tensor relu = new(depth.Shape, DType.F32);
-        backend.LeakyRelu(relu, depth, 0f);
-        depth.Dispose();
-        return relu;
+        return logits;
     }
+
+    /// <summary>The four main-branch fusion blocks.</summary>
+    internal FusionBlock[] Refinenets => _refinenets;
 
     /// <summary>Per-branch resize: ConvTranspose 4×/2× for the two fine taps, identity for the third,
     /// strided 3×3 conv (½×) for the coarsest.</summary>
@@ -200,20 +231,24 @@ public sealed class DptHead
 
     /// <summary>One DPT feature-fusion block: optional skip through a residual conv unit, a second residual
     /// conv unit, bilinear <c>align_corners=True</c> resize to the target size, then a 1×1 out conv.</summary>
-    private sealed class FusionBlock
+    internal sealed class FusionBlock
     {
         private Tensor? _outW, _outB;
         private Tensor? _rcu1C1W, _rcu1C1B, _rcu1C2W, _rcu1C2B;
         private Tensor? _rcu2C1W, _rcu2C1B, _rcu2C2W, _rcu2C2B;
 
-        public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
+        public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, bool hasSkipUnit = true)
         {
             _outW = Dinov2VisionEncoder.F32(w[$"{prefix}.out_conv.weight"]);
             _outB = Dinov2VisionEncoder.F32(w[$"{prefix}.out_conv.bias"]);
-            _rcu1C1W = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv1.weight"]);
-            _rcu1C1B = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv1.bias"]);
-            _rcu1C2W = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv2.weight"]);
-            _rcu1C2B = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv2.bias"]);
+            // The coarsest block takes no skip input, and Depth Anything 3's checkpoints leave its (unused) first unit out.
+            if (hasSkipUnit)
+            {
+                _rcu1C1W = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv1.weight"]);
+                _rcu1C1B = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv1.bias"]);
+                _rcu1C2W = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv2.weight"]);
+                _rcu1C2B = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit1.conv2.bias"]);
+            }
             _rcu2C1W = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit2.conv1.weight"]);
             _rcu2C1B = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit2.conv1.bias"]);
             _rcu2C2W = Dinov2VisionEncoder.F32(w[$"{prefix}.resConfUnit2.conv2.weight"]);
