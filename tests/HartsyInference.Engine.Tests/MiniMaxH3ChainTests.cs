@@ -233,6 +233,18 @@ public sealed class MiniMaxH3ChainTests
     }
 
     [Fact]
+    public void OnlyAChainWhoseSegmentsEncodeJustTheCarryMayKeepTheDit()
+    {
+        ImageData image = new ImageData { Rgb = [1, 2, 3], Width = 1, Height = 1 };
+        AudioClip clip = new AudioClip { Data = AudioClipCodec.EncodeWav(Ramp(100), null, AudioRate), Format = "wav" };
+        Assert.True(MiniMaxH3RecipePipeline.ChainKeepsDit(new VideoRequest { Prompt = "x" }));
+        Assert.True(MiniMaxH3RecipePipeline.ChainKeepsDit(DrivenRequest() with { InitImage = image, VideoEndFrame = image }));
+        Assert.True(MiniMaxH3RecipePipeline.ChainKeepsDit(new VideoRequest { Prompt = "x", ReferenceImages = [] }));
+        Assert.False(MiniMaxH3RecipePipeline.ChainKeepsDit(new VideoRequest { Prompt = "x", ReferenceImages = [image] }));
+        Assert.False(MiniMaxH3RecipePipeline.ChainKeepsDit(new VideoRequest { Prompt = "x", ReferenceAudios = [clip] }));
+    }
+
+    [Fact]
     public void ChainPlanLogNamesSegmentsCarryAndEndFrameLanding()
     {
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan = MiniMaxH3ChainPlanner.Plan(107, 39, 73);
