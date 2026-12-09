@@ -11,6 +11,10 @@ public sealed record QwenImageLayeredOptions(int Layers)
 {
     /// <summary>Latent frames: the composite frame plus the layers.</summary>
     public int Frames => Layers + 1;
+
+    /// <summary>Filled by the <see cref="QwenImagePipeline.GenerateFromTokens"/> call these options were passed to: the decoded layers, bottom first, each
+    /// <c>H × W × 4</c> RGBA bytes. Per call, so concurrent or repeated calls on one pipeline never share it; empty until the call returns.</summary>
+    public List<byte[]> Result { get; } = [];
 }
 
 /// <summary>The geometry rules of Qwen-Image-Layered that sit outside the DiT: output size, the schedule's shift, the reference grids the

@@ -80,13 +80,14 @@ public sealed class QwenImageLayeredRecipeTests
     }
 
     [Fact]
-    public void DefaultsAreTheModelCardsFourLayersAt640()
+    public void DefaultsAreTheModelCardsFourLayersAt640_WithCfgNormalizeOn()
     {
-        Assert.Equal((4, 640), QwenImageRecipePipeline.RefuseUnsupportedLayered(Request()));
-        Assert.Equal((8, 1024), QwenImageRecipePipeline.RefuseUnsupportedLayered(Request(extra: e =>
+        Assert.Equal((4, 640, true), QwenImageRecipePipeline.RefuseUnsupportedLayered(Request()));
+        Assert.Equal((8, 1024, false), QwenImageRecipePipeline.RefuseUnsupportedLayered(Request(extra: e =>
         {
             e["layered.layers"] = 8.0;
             e["layered.resolution"] = 1024.0;
+            e["layered.cfg_normalize"] = false;
         })));
     }
 
@@ -109,24 +110,37 @@ public sealed class QwenImageLayeredRecipeTests
     }
 
     [Fact]
-    public void CfgNormalize_IsRefusedWhenOn_AndAcceptedWhenOff()
-    {
-        QwenImageRecipePipeline.RefuseUnsupportedLayered(Request(extra: e => e["layered.cfg_normalize"] = false));
-        NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
-            QwenImageRecipePipeline.RefuseUnsupportedLayered(Request(extra: e => e["layered.cfg_normalize"] = true)));
-        Assert.Contains("layered.cfg_normalize", error.Message);
-    }
-
-    [Fact]
-    public void UnknownExtras_AndComposition_AreRefusedByName()
+    public void UnknownExtras_AreRefusedByName()
     {
         Assert.Contains("Extra['mystery']", Assert.Throws<NotSupportedException>(() =>
             QwenImageRecipePipeline.RefuseUnsupportedLayered(Request(extra: e => e["mystery"] = 1))).Message);
-        Assert.Contains("(ReferenceImages)", Assert.Throws<NotSupportedException>(() =>
-            QwenImageRecipePipeline.RefuseUnsupportedLayered(Request(edit: r => r with
-            {
-                ReferenceImages = [new ImageData { Rgb = new byte[12], Width = 2, Height = 2 }],
-            }))).Message);
+    }
+
+    [Theory]
+    [InlineData("ReferenceImages")]
+    [InlineData("Img2Img.Creativity")]
+    [InlineData("Tcfg")]
+    [InlineData("TrueCfgScale")]
+    [InlineData("CfgRescale")]
+    [InlineData("Components.Vae")]
+    [InlineData("Components.Qwen")]
+    public void FieldsThePathDoesNotApply_AreRefusedByName_NotIgnored(string field)
+    {
+        ImageData extra = new() { Rgb = new byte[12], Width = 2, Height = 2 };
+        ImageRequest request = field switch
+        {
+            "ReferenceImages" => Request(edit: r => r with { ReferenceImages = [extra] }),
+            "Img2Img.Creativity" => Request(edit: r => r with { Img2Img = r.Img2Img! with { Creativity = 0.9 } }),
+            "Tcfg" => Request(edit: r => r with { Tcfg = true }),
+            "TrueCfgScale" => Request(edit: r => r with { TrueCfgScale = 4f }),
+            "CfgRescale" => Request(edit: r => r with { CfgRescale = 0.5f }),
+            "Components.Vae" => Request(edit: r => r with { Components = new ComponentOverrides { Vae = "x.safetensors" } }),
+            "Components.Qwen" => Request(edit: r => r with { Components = new ComponentOverrides { Qwen = "x.safetensors" } }),
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
+        };
+
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => QwenImageRecipePipeline.RefuseUnsupportedLayered(request));
+        Assert.Contains($"({field})", error.Message);
     }
 
     [Fact]

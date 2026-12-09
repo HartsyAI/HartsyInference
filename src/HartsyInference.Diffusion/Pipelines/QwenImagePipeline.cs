@@ -92,22 +92,6 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         _config = config;
     }
 
-    /// <summary>The layers of the last <see cref="GenerateFromTokens"/> call that ran with <c>layered</c> options: <c>H × W × 4</c> RGBA bytes
-    /// per layer, bottom first; null after any other call.</summary>
-    public IReadOnlyList<byte[]>? LastLayers { get; private set; }
-
-    private static byte[] RgbaToRgb(byte[] rgba)
-    {
-        byte[] rgb = new byte[rgba.Length / 4 * 3];
-        for (int i = 0, o = 0; i < rgba.Length; i += 4, o += 3)
-        {
-            rgb[o] = rgba[i];
-            rgb[o + 1] = rgba[i + 1];
-            rgb[o + 2] = rgba[i + 2];
-        }
-        return rgb;
-    }
-
     /// <summary>Generates an image from pre-tokenized prompt input. The negative prompt tokens are ignored when <see cref="TextToImageRequest.CfgScale"/> ≤ 1. An <see cref="ImageToImageRequest"/> selects img2img: the source is encoded via the Qwen-Image 3D-causal VAE encoder, packed (2×2 patchify), and combined with fresh packed noise via flow-matching <c>AddNoise</c> at <c>sigma[startStep]</c> — requires a <see cref="QwenImageVaeEncoder"/> on construction. A <c>Mask</c> additionally enables blend-on-vanilla inpaint (per-step packed blend + final pixel recomposite, same as Flux). Strength=0 short-circuits to byte-identical pass-through.</summary>
     /// <param name="promptTokenIds">Conditional prompt token IDs (Qwen2.5-VL vocab).</param>
     /// <param name="negativeTokenIds">Negative-prompt token IDs (same length as <paramref name="promptTokenIds"/> recommended). Used only when <c>CfgScale &gt; 1</c>.</param>
@@ -136,10 +120,10 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         WeightedTokenSequence? promptWeights = null,
         WeightedTokenSequence? negativeWeights = null,
         ScheduledPrompt? promptSchedule = null,
-        QwenImageLayeredOptions? layered = null)
+        QwenImageLayeredOptions? layered = null,
+        bool cfgNormalize = false)
     {
         ThrowIfDisposed();
-        LastLayers = null;
         // A schedule whose branches collapse to one text is not scheduled and stays on the single-encode path.
         bool scheduled = promptSchedule is { IsScheduled: true };
         RequireMatchingWeights(promptTokenIds, promptWeights, nameof(promptWeights));
@@ -972,6 +956,15 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                                 return new DenoisePrediction(cond, cond);
                             }
                             Tensor uncond = Predict(input, uncondHidden!, uncondHiddenRank1, stepT, stepUncondCache, cnResiduals);
+                            if (cfgNormalize)
+                            {
+                                // diffusers cfg_normalize: guided = uncond + cfg·(cond − uncond), rescaled per token to the conditional's L2 norm. The pair is
+                                // combined here, so the sampler takes it as a guidance-free step (the Lumina-2 pattern).
+                                Tensor guided = CfgHelper.ApplyCfgNormalized(uncond, cond, cfgScale);
+                                cond.Dispose();
+                                uncond.Dispose();
+                                return new DenoisePrediction(guided, guided);
+                            }
                             return new DenoisePrediction(cond, uncond, cfgScale);
                         }
                         finally
@@ -994,7 +987,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                 {
                     Tensor condPred = Predict(transformerInput, condHidden, condHiddenRank1, normalizedT, stepCondCache, cnResiduals);
                     Tensor uncondPred = Predict(transformerInput, uncondHidden!, uncondHiddenRank1, normalizedT, stepUncondCache, cnResiduals);
-                    noisePred = CfgHelper.ApplyCfg(uncondPred, condPred, cfgScale);
+                    noisePred = cfgNormalize ? CfgHelper.ApplyCfgNormalized(uncondPred, condPred, cfgScale) : CfgHelper.ApplyCfg(uncondPred, condPred, cfgScale);
                     uncondPred.Dispose();
                     condPred.Dispose();
                 }
@@ -1191,10 +1184,11 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
             unpacked.Dispose();
             vaeSw.Stop();
             Logs.Info($"VAE decode of {layered.Layers} layers done in {vaeSw.ElapsedMilliseconds}ms");
-            LastLayers = layerPixels;
+            layered.Result.AddRange(layerPixels);
             sw.Stop();
             Logs.Info($"Qwen-Image {opMode} complete in {sw.ElapsedMilliseconds}ms (seed={seed})");
-            return (RgbaToRgb(layerPixels[0]), width, height, seed);
+            // The layers (layered.Result) are the result; there is no single RGB image to return.
+            return ([], width, height, seed);
         }
         Tensor image = _vaeDecoder.Decode(VaeBackend, unpacked);
         unpacked.Dispose();

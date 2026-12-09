@@ -137,6 +137,15 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
             // placeholders for unreleased weights, so there is no auto-detection into them.
             // Qwen-Image-Layered proves itself from the header (QwenImageVariants.AdditionalTCondMarker); everything else is the released V1.
             bool layered = variant.Is(QwenImageVariants.Layered);
+            // A name or hint can select the layered variant for a file that is not one (a base checkpoint saved as "layered"); say so instead of
+            // failing on a missing key inside the loader.
+            if (layered && !converted.Transformer.ContainsKey(QwenImageVariants.AdditionalTCondMarker))
+            {
+                throw new InvalidOperationException(
+                    $"'{Path.GetFileName(context.CheckpointPath)}' was selected as Qwen-Image-Layered ({variant.Source}: {variant.Evidence}) but has no "
+                    + $"'{QwenImageVariants.AdditionalTCondMarker}', which only the layered checkpoint carries. Use the Qwen-Image-Layered checkpoint, "
+                    + "or select the base model (-m qwen-image:base).");
+            }
             QwenImageConfig config = layered ? QwenImageConfig.Layered : QwenImageConfig.V1;
             QwenImageTransformer transformer = new QwenImageTransformer(config);
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
