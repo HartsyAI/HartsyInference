@@ -75,7 +75,7 @@ public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
 
         TensorShape latentShape = new(1, _config.InChannels / 4, latentH, latentW);
         TensorShape packedShape = new(1, imgSeqLen, _config.InChannels);
-        Tensor packedLatent;
+        Tensor? packedLatent;
         using (Tensor noise = TakeOrCreateNoise(request, latentShape, seed))
         {
             if (!noise.Shape.Equals(latentShape))
@@ -90,53 +90,66 @@ public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
             packedLatent = scaled;
         }
 
-        BlockStreamingController? streamer = PlaceTransformer(txtSeqLen, imgSeqLen);
-
-        // Everything that must survive the per-step activation sweeps is materialized on the host first.
-        _ = cond.DataPointer;
-        if (uncond is not null) _ = uncond.DataPointer;
-        _ = packedLatent.DataPointer;
-        Backend.FreeActivations();
-
-        ISampler sampler = FlowMatchSampling.Resolve(request.Scheduler, scheduler, seed, "Ovis-Image", startsFromNoisedInit: false);
-        ReadOnlySpan<float> timesteps = scheduler.Timesteps;
-        float[] timestepTable = timesteps.ToArray();
-        DenoisePrediction Predict(Tensor x, float s, int stepIndex)
-        {
-            // On-schedule sigmas reuse the loop's own timesteps/1000 so the F32 round trip through x1000 does not move them.
-            float t = stepIndex < steps && s == scheduler.SigmaAt(stepIndex) ? timestepTable[stepIndex] / 1000.0f : s;
-            Tensor positive = _transformer.Forward(Backend, x, cond, t, clipPooled: null, guidanceScale: 0f, txtSeqLen, hPacked, wPacked);
-            if (!useCfg)
-                return new DenoisePrediction(positive, positive);
-            Tensor negative = _transformer.Forward(Backend, x, uncond!, t, clipPooled: null, guidanceScale: 0f, txtSeqLen, hPacked, wPacked);
-            return new DenoisePrediction(positive, negative, cfgScale);
-        }
-
+        byte[] rgb;
         try
         {
-            for (int i = 0; i < steps; i++)
-            {
-                Stopwatch stepSw = Stopwatch.StartNew();
-                if (i == 0) sampler.Reset(packedLatent.Shape);
-                sampler.Step(Backend, packedLatent, new DelegateDenoisePredictor(PredictionType.FlowVelocity, Predict), i);
-                Logs.Debug($"Step {i + 1}/{steps} done in {stepSw.ElapsedMilliseconds}ms");
-                onProgress?.Invoke(new GenerationProgress(i + 1, steps, stepSw.Elapsed.TotalMilliseconds));
-            }
-        }
-        finally
-        {
-            ReleaseTransformer(streamer);
-        }
+            BlockStreamingController? streamer = PlaceTransformer(txtSeqLen, imgSeqLen);
 
-        Tensor unpacked = FluxPipeline.UnpackLatent(packedLatent, latentH, latentW);
-        packedLatent.Dispose();
-        VaeBackend.PreloadWeights(_vaeDecoder.EnumerateWeights());
-        Stopwatch vaeSw = Stopwatch.StartNew();
-        Tensor image = _vaeDecoder.DecodeTiled(VaeBackend, unpacked);
-        unpacked.Dispose();
-        Logs.Verbose($"VAE decode done in {vaeSw.ElapsedMilliseconds}ms");
-        byte[] rgb = ImagePostProcessor.TensorToRgbBytes(image);
-        image.Dispose();
+            // Everything that must survive the per-step activation sweeps is materialized on the host first.
+            _ = cond.DataPointer;
+            if (uncond is not null) _ = uncond.DataPointer;
+            _ = packedLatent.DataPointer;
+            Backend.FreeActivations();
+
+            ISampler sampler = FlowMatchSampling.Resolve(request.Scheduler, scheduler, seed, "Ovis-Image", startsFromNoisedInit: false);
+            ReadOnlySpan<float> timesteps = scheduler.Timesteps;
+            float[] timestepTable = timesteps.ToArray();
+            DenoisePrediction Predict(Tensor x, float s, int stepIndex)
+            {
+                // On-schedule sigmas reuse the loop's own timesteps/1000 so the F32 round trip through x1000 does not move them.
+                float t = stepIndex < steps && s == scheduler.SigmaAt(stepIndex) ? timestepTable[stepIndex] / 1000.0f : s;
+                Tensor positive = _transformer.Forward(Backend, x, cond, t, clipPooled: null, guidanceScale: 0f, txtSeqLen, hPacked, wPacked);
+                if (!useCfg)
+                    return new DenoisePrediction(positive, positive);
+                Tensor negative = _transformer.Forward(Backend, x, uncond!, t, clipPooled: null, guidanceScale: 0f, txtSeqLen, hPacked, wPacked);
+                return new DenoisePrediction(positive, negative, cfgScale);
+            }
+
+            try
+            {
+                for (int i = 0; i < steps; i++)
+                {
+                    Stopwatch stepSw = Stopwatch.StartNew();
+                    if (i == 0) sampler.Reset(packedLatent.Shape);
+                    sampler.Step(Backend, packedLatent, new DelegateDenoisePredictor(PredictionType.FlowVelocity, Predict), i);
+                    Logs.Debug($"Step {i + 1}/{steps} done in {stepSw.ElapsedMilliseconds}ms");
+                    onProgress?.Invoke(new GenerationProgress(i + 1, steps, stepSw.Elapsed.TotalMilliseconds));
+                }
+            }
+            finally
+            {
+                ReleaseTransformer(streamer);
+            }
+
+            Tensor unpacked = FluxPipeline.UnpackLatent(packedLatent, latentH, latentW);
+            packedLatent.Dispose();
+            packedLatent = null;
+            VaeBackend.PreloadWeights(_vaeDecoder.EnumerateWeights());
+            Stopwatch vaeSw = Stopwatch.StartNew();
+            Tensor image = _vaeDecoder.DecodeTiled(VaeBackend, unpacked);
+            unpacked.Dispose();
+            Logs.Verbose($"VAE decode done in {vaeSw.ElapsedMilliseconds}ms");
+            rgb = ImagePostProcessor.TensorToRgbBytes(image);
+            image.Dispose();
+        }
+        catch
+        {
+            // A failed step must not leave the latent, a streamer hook or the activation cache behind for the next request.
+            packedLatent?.Dispose();
+            _transformer.BeforeBlockForward = null;
+            ReclaimAfterFailure("Ovis-Image");
+            throw;
+        }
 
         Logs.Info($"Ovis-Image txt2img complete in {sw.ElapsedMilliseconds}ms (seed={seed})");
         return (rgb, width, height, seed);
