@@ -59,9 +59,15 @@ public static class TextPlacementDemandReader
         ArgumentNullException.ThrowIfNull(tensors);
         ArgumentNullException.ThrowIfNull(archValue);
         bool separateHead = tensors.Any(static t => t.Name == "output.weight");
+        // A qwen4exp file's draft (MTP) blocks are not run, uploaded or planned: llama.cpp's trunk is block_count - nextn_predict_layers.
+        bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
+            || archValue("hyper_connection.count") is not null;
+        int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
+        int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
         long dense = 0, experts = 0;
         foreach (TextTensorInfo t in tensors)
         {
+            if (draft > 0 && Qwen4MtpLayout.IsDraftTensor(t.Name, trunkLayers)) continue;
             if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")) continue;
             long bytes = DeviceBytes(t);
             if (t.Name.Contains("_exps.", StringComparison.Ordinal))
@@ -74,7 +80,7 @@ public static class TextPlacementDemandReader
         }
 
         string? hostReason = ExpertsHostReason(tensors, archValue);
-        int layers = (int)(archValue("block_count") ?? 0);
+        int layers = trunkLayers;
         long heads = archValue("attention.head_count") ?? 1;
         long kvHeads = archValue("attention.head_count_kv") ?? heads;
         long hidden = archValue("embedding_length") ?? 0;
@@ -83,8 +89,6 @@ public static class TextPlacementDemandReader
         // qwen4exp keeps every layer's carried state — attention K/V rows, indexer keys, PLE gated values, the Gated DeltaNet
         // conv and recurrent state — in host arrays, so a token adds no device KV; its prefill instead holds the gated
         // residual stream, hyper_connection.count times wider than hidden.
-        bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
-            || archValue("hyper_connection.count") is not null;
         long hcCount = archValue("hyper_connection.count") ?? 1;
         long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
         long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount,

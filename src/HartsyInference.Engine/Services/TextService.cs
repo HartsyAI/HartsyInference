@@ -1348,7 +1348,7 @@ public sealed partial class TextService : ITextService, IDisposable
         using GgufLoader header = new();
         header.Load(path);
         EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
-        int layers = header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.block_count");
+        int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
         (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);

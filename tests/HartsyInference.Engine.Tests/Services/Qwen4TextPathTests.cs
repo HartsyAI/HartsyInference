@@ -620,4 +620,29 @@ public sealed class Qwen4TextPathTests : IDisposable
         for (int i = 0; i < values.Length; i++) values[i] = (float)(rng.NextDouble() * 0.04 - 0.02);
         return wide;
     }
+
+    /// <summary>A draft (MTP) block bundled after the trunk is neither counted in the layer total nor charged as dense or expert bytes.</summary>
+    [Fact]
+    public void Demand_ExcludesTheDraftBlockFromLayersAndBytes()
+    {
+        long? Keys(string key) => key switch
+        {
+            "block_count" => 41,
+            "nextn_predict_layers" => 1,
+            "attention.head_count" => 8,
+            "embedding_length" => 256,
+            "hyper_connection.count" => 4,
+            _ => null,
+        };
+        TextTensorInfo[] trunk = [new("blk.39.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256), new("blk.39.attn_q.weight", DType.F32, 256 * 256)];
+        TextTensorInfo[] draft = [new("blk.40.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256), new("blk.40.attn_q.weight", DType.F32, 256 * 256),
+            new("blk.40.nextn.eh_proj.weight", DType.F32, 512 * 256)];
+
+        TextPlacementDemand without = TextPlacementDemandReader.FromHeader(trunk, Keys, 1024, false, false);
+        TextPlacementDemand with = TextPlacementDemandReader.FromHeader([.. trunk, .. draft], Keys, 1024, false, false);
+
+        Assert.Equal(40, with.LayerCount);
+        Assert.Equal(without.DenseBytes, with.DenseBytes);
+        Assert.Equal(without.ExpertBytes, with.ExpertBytes);
+    }
 }
