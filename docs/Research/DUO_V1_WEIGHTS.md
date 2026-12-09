@@ -263,8 +263,41 @@ two choices mean the decisions are not parity with upstream.
   Device work runs inside the engine's device slots. One call runs at a time.
 - **Memory plan.**
   - The Realization device must hold `DuoMemoryPlan`'s peak for the conversation (the history at its capacity and one cached forward, or a
-    decode with its decoder placed when that fits with the 1.5 GiB placement margin). It must also hold the history beside one Intent forward.
+    decode with its decoder placed when that fits with the 1.5 GiB placement margin). It must also, with the Intent on it, hold what the conversation needs once its
+    window is full and the Realization is between phases: the history at its capacity, `RealizationResidualBytes` (3 GB) and one Intent forward
+    (`IntentForwardBytes`: 1 GiB of activations and a 500 MiB dequantized FFN weight). An Intent listed only on other devices is not counted here.
   - Every other Intent device must keep 1 GiB past the Intent's weights and KV. This figure is estimated.
+  - Before each Intent forward (once per finished block) the session reads the Realization device's own figures: the available memory with the decoders and
+    a streamed DiT off it and the pool trimmed, and the history held against its capacity. A pull is refused with those figures when the history
+    still to come plus one forward do not fit (`RefusalBeforeIntentForward`), and the session is then faulted.
+  - **Why (box run G1, main `29eed06c7`, 2026-12-09).** An int8 causal Realization at 320x384, window 51, 2 steps, beside a Q4_K Intent split 40,24 on the
+    4090 and 3060, was accepted at open ("needs 8.36 GB (history 6.10 GB), 9.22 GB available") and ran out of memory in the Intent's forward at chunk 3: the
+    driver refused 500 MB with 508 MB free after the pool trim. The history is not allocated at open: its segments are added at each commit, 658 rows (1.89 GB) a
+    block until the 2,127-row window is full, so chunk 3 was the first Intent forward beside all 6.10 GB. The plan planned 3.12 GB free for that forward
+    (9.22 - 6.10) and checked only for 1 GiB of it; 0.51 GB was free, so at least 2.6 GB of the 4090 was held beyond the plan (it does not look like per-chunk growth, though no per-chunk figure was measured: nothing grows
+    after the window filled, and the Intent's own KV is reserved at open). The 500 MB request is a 25,600 x 5,120 F32 dequantized FFN weight (524,288,000 B).
+    The Realization alone on the same card (G2r) sat 1.1 to 1.4 GB above its baseline, the resident decoder and its history between phases. The plan
+    did not count either. Which allocation holds the rest is not identified: no per-chunk 4090 memory was recorded for G1. A two-block window (34 frames, 1,469 rows,
+    4.21 GB) holds what window 51 held before PR #1666, and passes the new plan with 0.41 GB to spare.
+  - **Calibration (box run G1w34, 2026-12-09, 1 s nvidia-smi on the 4090, window 34, ON arm).** The plan read 9.23 GB available at open, and the 4090 had
+    15,280 MiB in use then. At the end of chunks 0 to 5 it had 19,289, 21,447, 22,012, 21,532, 21,788 and 21,925 MiB in use (peak 22,268 MiB of the 24,082
+    MiB CUDA sees). Net of the history held at each (2.33 GB after block 0, 4.21 GB from block 1), the Realization held 1.88, 2.26, 2.85, 2.35, 2.61 and 2.76 GB
+    beyond the plan: `RealizationResidualBytes` is the largest, 2.85 GB, rounded up to 3 GB. It comes from this one configuration (int8 Realization, 320x384,
+    window 34, Q4_K Intent split 40,24) and is applied at every size, model and device. It is a total, not an allocation, and it moves by about 0.6 GB
+    between chunks. The same pair of runs measured the page-cache switch (`vram.dropResidentFilePages`): 11:36 on against 18:42 off, window 34, int8 causal, 6 chunks. At the end of chunk 2 the 4090 had 2,070 MiB (2.17 GB) free for the Intent's 1.60 GB forward; with window 51's 1,802 MiB more history it would have had
+    268 MiB, which is what both window-51 arms found (344 to 508 MB free). The figures are the end of each chunk's line (after decode and speak), not each
+    forward's.
+  - **Host memory.** Before the Intent loads (after the Realization is built, so a load-time merge's copies are held) the service refuses a conversation
+    whose host has too little room for it: `DuoConversationHostPlan` counts the Intent's fused gate and up copies at the packed size (Q4_K 8.8 GiB, Q5_K 10.7,
+    Q6_K 12.8, Q8_0 16.6; any other block type at its own bytes per weight), the F32 embedding, its cut copy and the vision tower (5.5 GiB) and 2 GiB left to
+    the system, against the process's anonymous room: the memory limit (the machine's total capped by the cgroup's) less the process's `RssAnon`. Anonymous
+    memory is what the cgroup's OOM killer acts on; file pages, mapped weights included whether active or inactive, are re-read from disk when the group is
+    short, so they are not counted (counting the cgroup's usage less `inactive_file` would count a mapped merged-on-disk Realization against itself). Other
+    processes in the group are not counted. Linux only: elsewhere there is no check, since Windows charges commit to a page file that grows on demand. The refusal names the merged-on-disk route (`DuoRepack merge --drop-adaln`, then
+    `DuoRepack tables`), which holds about 3 GiB against the load-time merge's 54 GiB. Box run G4 (BF16 merge-at-load, `qwen3-asr`, 58 GiB
+    cgroup) was killed during the Intent load with no refusal. A native Intent is not counted (mapped from its shards). Not measured on the box: the
+    refusal itself, and the per-quant figures against a real load's RSS. `DuoConversationMemoryAccountingTests` and `DuoConversationEarlyRefusalTests` check this
+    from the logged figures.
   - A plan that does not fit is refused at open with its figures (`DuoMemoryPlanException`).
   - The first check is at step 5, right after the Intent loads and its share is measured: it uses the system prefix's row count (from the tokenizer, no forward) for the history, so a plan the weights alone sink is refused before the prefix forward, the KV and the still (about 18 s of the first real-weight refusal's 143 s; the rest was the Intent's 125 s load). On the box since: a Q6_K 45,19 split was refused that way after 130 s with the Intent open at 115.3 s, and a 448x640 conversation was refused at open after 116 s (figures in the [run section](#conversations-on-released-weights-gpu-box-report-of-2026-12-05)). The KV is allocated lazily at the first forward, so that check is a necessary condition and step 7 keeps the whole one. Both print the plan line and refuse with the same text.
   - No check runs before the Intent loads. Its share on the Realization device is not computable from the split and the quant type alone: layers the preload cannot fit are uploaded per use, so the share is capped by the device, and the available figure after the first real-weight load (2.10 GB) sat at the 2 GiB per-device reserve the split leaves, which suggests the preload fills a card to its reserve (not verified). Predicting it needs the preload's fit logic as well as `Qwen3VlChatModel.Split`'s per-layer bytes, which that method keeps private; an uncapped estimate would refuse plans the post-load check passes. The plan line after the load is the earliest measured figure.
