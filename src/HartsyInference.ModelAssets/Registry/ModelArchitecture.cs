@@ -21,6 +21,9 @@ public enum ModelArchitecture
     /// <summary>Flux.1 dev/schnell (<c>double_blocks</c> + <c>single_blocks</c>).</summary>
     Flux1,
 
+    /// <summary>LongCat-Image (Flux blocks without a pooled-text or guidance embedder, Qwen2.5-VL context): BFL <c>time_in</c> without <c>vector_in</c>, or diffusers <c>time_embed</c>.</summary>
+    LongCatImage,
+
     /// <summary>Flux.2 (single-stream modulation keys, e.g. <c>double_stream_modulation_img</c>).</summary>
     Flux2,
 

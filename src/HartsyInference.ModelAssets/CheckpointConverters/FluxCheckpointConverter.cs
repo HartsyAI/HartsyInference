@@ -32,7 +32,8 @@ public sealed class FluxCheckpointConverter
     /// <remarks>Quantization companions are expected to be folded already — <see cref="Checkpoints.CheckpointSource"/>
     /// does it before any converter runs, because this converter renames <c>.weight</c> and splits fused projections
     /// without renaming <c>.weight_scale</c>, so folding after the rename drops the scale silently.</remarks>
-    public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights)
+    /// <param name="pooledTextEmbed">False for a model without a pooled-text branch (LongCat-Image): its timestep embedder is named <c>time_embed</c> instead of <c>time_text_embed.timestep_embedder</c>.</param>
+    public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights, bool pooledTextEmbed = true)
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(FluxCheckpointConverter));
         Dictionary<string, Tensor> transformer = new(4000);
@@ -73,7 +74,7 @@ public sealed class FluxCheckpointConverter
                     bflKey.StartsWith("guidance_in.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("final_layer.", StringComparison.Ordinal))
                 {
-                    ConvertBflTransformerKey(bflKey, tensor, transformer);
+                    ConvertBflTransformerKey(bflKey, tensor, transformer, pooledTextEmbed);
                 }
                 else if (key.StartsWith("text_encoders.clip_l.", StringComparison.Ordinal) ||
                          key.StartsWith("conditioner.embedders.0.", StringComparison.Ordinal))
@@ -98,6 +99,7 @@ public sealed class FluxCheckpointConverter
                     key.StartsWith("x_embedder.", StringComparison.Ordinal) ||
                     key.StartsWith("context_embedder.", StringComparison.Ordinal) ||
                     key.StartsWith("time_text_embed.", StringComparison.Ordinal) ||
+                    key.StartsWith("time_embed.", StringComparison.Ordinal) ||
                     key.StartsWith("norm_out.", StringComparison.Ordinal) ||
                     key.StartsWith("proj_out.", StringComparison.Ordinal))
                 {
@@ -125,7 +127,7 @@ public sealed class FluxCheckpointConverter
 
     // ── BFL Transformer Key Conversion ──────────────────────────────────────────
 
-    private static void ConvertBflTransformerKey(string bflKey, Tensor tensor, Dictionary<string, Tensor> output)
+    private static void ConvertBflTransformerKey(string bflKey, Tensor tensor, Dictionary<string, Tensor> output, bool pooledTextEmbed)
     {
         if (bflKey.StartsWith("img_in.", StringComparison.Ordinal))
         {
@@ -142,7 +144,7 @@ public sealed class FluxCheckpointConverter
         // Timestep embedder
         if (bflKey.StartsWith("time_in.", StringComparison.Ordinal))
         {
-            ConvertEmbedderKey(bflKey["time_in.".Length..], "time_text_embed.timestep_embedder", tensor, output);
+            ConvertEmbedderKey(bflKey["time_in.".Length..], pooledTextEmbed ? "time_text_embed.timestep_embedder" : "time_embed.timestep_embedder", tensor, output);
             return;
         }
 

@@ -67,6 +67,20 @@ public static class ModelArchitectureDetector
         (ModelArchitecture.Flux2, k =>
             k.HasPrefixAfterOptional("model.diffusion_model.", "double_stream_modulation_img.")),
 
+        // ── LongCat-Image before Flux.1 ──────────────────────────────────
+        // The Comfy repack is BFL-keyed Flux with no pooled-text embedder (`vector_in`) and no guidance embedder, which Flux.1 Dev
+        // and Schnell both carry one of; Chroma's own distilled guidance layer is excluded too. ComfyUI pins this signature ahead of
+        // FluxSchnell for the same reason. Meituan's file is diffusers-named, with `time_embed` where Flux has `time_text_embed`.
+        (ModelArchitecture.LongCatImage, k =>
+            (k.HasPrefixAfterOptional("model.diffusion_model.", "double_blocks.")
+                && k.HasPrefixAfterOptional("model.diffusion_model.", "single_blocks.")
+                && k.HasPrefixAfterOptional("model.diffusion_model.", "time_in.")
+                && !k.HasPrefixAfterOptional("model.diffusion_model.", "vector_in.")
+                && !k.HasPrefixAfterOptional("model.diffusion_model.", "guidance_in.")
+                && !k.HasPrefixAfterOptional("model.diffusion_model.", "distilled_guidance_layer."))
+            || (k.HasPrefix("transformer_blocks.") && k.HasPrefix("single_transformer_blocks.")
+                && k.HasPrefix("time_embed.timestep_embedder.") && k.HasPrefix("context_embedder."))),
+
         // ── Flux.1 (double + single streams) ─────────────────────────────
         (ModelArchitecture.Flux1, k =>
             k.HasPrefixAfterOptional("model.diffusion_model.", "double_blocks.") &&
