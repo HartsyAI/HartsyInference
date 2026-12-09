@@ -395,14 +395,17 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
     }
 
     /// <summary>The decoders' weights are on the device only while they decode (#1620's placement through the conversation's decode scope): block 0's
-    /// round decodes nothing and places nothing, block 1's places each decoder for its call, and neither is held after the pull.</summary>
+    /// round decodes nothing and places nothing, block 1's places each decoder for its call, and neither is held after the pull. A Realization
+    /// places the video decoder once per decode even with ample memory, where a run would keep it resident: its phases free it for the Intent.</summary>
     [Fact]
     public void CodecWeights_ArePlacedOnlyAroundDecodes()
     {
         DuoTrackingDevice device = new(_harness.Cpu);
         using Tensor videoWeight = new(new TensorShape(1024L), DType.F32);
         using Tensor audioWeight = new(new TensorShape(256L), DType.F32);
-        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), device: device, codecWeights: (videoWeight, audioWeight));
+        DuoRecipePipeline? kept = null;
+        using DuoTestConversation h = Open(_ => DuoConversationFakes.Listen(), device: device, keep: p => kept = p,
+            codecWeights: (videoWeight, audioWeight));
         h.Session.Push(DuoUserTurn.FromText(0, "hi there"));
         Assert.NotNull(h.Session.Next());
         Assert.DoesNotContain(videoWeight, device.EverPlaced);
@@ -411,6 +414,12 @@ public sealed class DuoConversationSessionTests(ITestOutputHelper output) : IDis
         Assert.Contains(videoWeight, device.EverPlaced);
         Assert.Contains(audioWeight, device.EverPlaced);
         Assert.False(device.Holds(videoWeight) || device.Holds(audioWeight));
+        Assert.Equal(1, kept!.VideoDecoderPlacements);
+        Assert.NotNull(h.Session.Next());
+        Assert.False(device.Holds(videoWeight));
+        Assert.Equal(2, kept.VideoDecoderPlacements);
+        h.Dispose();
+        kept.Dispose();
     }
 
     /// <summary>A call from inside a running call on the same thread (a progress callback) is refused, the dispose too, and the outer pull

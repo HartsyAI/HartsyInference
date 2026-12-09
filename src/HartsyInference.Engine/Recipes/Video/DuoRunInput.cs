@@ -173,14 +173,16 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         (long)rows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
 
     /// <summary>Refuses a run whose memory plan (<see cref="DuoMemoryPlan"/>) cannot fit what the backend can still hand out, and returns the plan
-    /// with whether the decoders' weights are placed for their calls.</summary>
+    /// with whether the decoders' weights are placed for their calls. <paramref name="memory"/> is the caller's reading, so its log line and the
+    /// decision read the same figures (null reads the backend).</summary>
     /// <exception cref="ArgumentException">The run does not fit.</exception>
-    public (DuoMemoryPlan Plan, bool PlacesCodecs) RequireMemory(MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend backend)
+    public (DuoMemoryPlan Plan, bool PlacesCodecs) RequireMemory(MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend backend,
+        DeviceMemoryUsage? memory = null)
     {
         ArgumentNullException.ThrowIfNull(codecs);
         ArgumentNullException.ThrowIfNull(backend);
         DuoMemoryPlan plan = DuoMemoryPlan.For(this, config, codecs, width, height, backend);
-        return (plan, plan.RequireFits(backend.GetDeviceMemoryUsage(), width, height));
+        return (plan, plan.RequireFits(memory ?? backend.GetDeviceMemoryUsage(), width, height));
     }
 
 

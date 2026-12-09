@@ -125,6 +125,17 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> NoAutopromote =
         Bool("vram.noAutopromote", false, KnobScope.Runtime, KnobDomain.Vram, "=1 disables promoting repeatedly-uploaded weights to resident device copies, restoring re-upload per use.");
 
+    /// <summary>Where a Duo run keeps its video decoder. Unset or <c>auto</c>: the memory plan keeps it resident for the run only on CUDA, where it
+    /// fits and the DiT keeps its residency, and places it per call otherwise. <c>per-call</c> places it for each decode call on any backend.
+    /// <c>resident</c> lets the plan keep it resident on any backend that reports a memory figure, under the same fit tests (other backends'
+    /// figures can overstate what is free, so auto leaves them per call).</summary>
+    public static readonly Knob<string?> DuoDecoderPlacement =
+        Choice("vram.duoDecoderPlacement", KnobScope.Runtime, KnobDomain.Vram,
+            "Where a Duo run keeps its video decoder: auto (the default: resident for the run on CUDA when the memory plan fits it beside the denoise "
+            + "without streaming the DiT, else per call), per-call (placed for each decode call), or resident (as auto, on any backend that reports "
+            + "a memory figure).",
+            "auto", "per-call", "resident");
+
     /// <summary>Advises away the host file pages of weights once they are resident on their device: unset = only for the routes that opt in (the
     /// Qwen3-VL packed-cache route, the Duo Intent's), true = every staged LLM preload and the single-device Qwen3-VL preload, false = never.</summary>
     /// <remarks>The mapping stays valid, so a weight read on the host later (a re-upload after eviction) faults its pages back from disk.</remarks>

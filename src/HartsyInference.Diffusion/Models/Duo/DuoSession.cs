@@ -33,13 +33,18 @@ public sealed class DuoSession
     private readonly MiniMaxH3Config _config;
     private readonly DuoSampleInput _sample;
     private readonly Func<DuoCodecKind, IDisposable>? _decodeScope;
+    private readonly Func<bool>? _releaseOnOutOfVram;
     private bool _ran;
 
     /// <param name="decodeScope">Opened before a call that runs a decoder and disposed after it; null runs the decoders as they are.</param>
+    /// <param name="releaseOnOutOfVram">Called when a block or a decode runs out of device memory: true when it freed what the caller held beyond
+    /// the per-call route, and the call is then retried once.</param>
     public DuoSession(MiniMaxH3Transformer transformer, IBackend backend, MiniMaxH3Config config, DuoSampleInput sample, DuoRopePolicy rope,
-        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio, Func<DuoCodecKind, IDisposable>? decodeScope = null)
+        DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio, Func<DuoCodecKind, IDisposable>? decodeScope = null,
+        Func<bool>? releaseOnOutOfVram = null)
     {
         _decodeScope = decodeScope;
+        _releaseOnOutOfVram = releaseOnOutOfVram;
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _sample = sample ?? throw new ArgumentNullException(nameof(sample));
         _video = video ?? throw new ArgumentNullException(nameof(video));
@@ -94,8 +99,10 @@ public sealed class DuoSession
         for (int block = 0; block < blocks; block++)
         {
             int done = block * run.Steps;
-            (float[] rows, float[] audioRows) = _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block],
-                run.Steps, run.Shift, onStep is null ? null : step => onStep(done + step), cancel, run.Renoise?[block]);
+            Action<int>? blockStep = DuoOutOfVramRetry.Forward(onStep is null ? null : step => onStep(done + step));
+            (float[] rows, float[] audioRows) = DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"block {block}",
+                () => _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block], run.Steps, run.Shift,
+                    blockStep, cancel, run.Renoise?[block]));
             using (Tensor chunk = Chunk(rows, block))
             {
                 video.AddRange(Decode(DuoCodecKind.Video, _video.NextChunkDecodes, () => _video.OnChunk(chunk)));
@@ -107,7 +114,8 @@ public sealed class DuoSession
         return new DuoOutput(video, audio);
     }
 
-    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call) => DuoDecodeScope.Run(_decodeScope, kind, decodes, call);
+    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call) =>
+        DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"{kind} decode", () => DuoDecodeScope.Run(_decodeScope, kind, decodes, call));
 
     /// <summary>The video rows of one block as the decoder's chunk <c>[1, 24, 5, H, W]</c>, on the backend.</summary>
     private Tensor Chunk(float[] rows, int block) => UnpackChunk(rows, _sample.Blocks[block].Video, _config, block);
