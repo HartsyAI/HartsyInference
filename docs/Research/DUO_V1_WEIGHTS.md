@@ -274,7 +274,7 @@ two choices mean the decisions are not parity with upstream.
     4090 and 3060, was accepted at open ("needs 8.36 GB (history 6.10 GB), 9.22 GB available") and ran out of memory in the Intent's forward at chunk 3: the
     driver refused 500 MB with 508 MB free after the pool trim. The history is not allocated at open: its segments are added at each commit, 658 rows (1.89 GB) a
     block until the 2,127-row window is full, so chunk 3 was the first Intent forward beside all 6.10 GB. The plan planned 3.12 GB free for that forward
-    (9.22 - 6.10) and checked only for 1 GiB of it; 0.51 GB was free, so at least 2.6 GB of the 4090 was held beyond the plan (not per chunk: nothing grew
+    (9.22 - 6.10) and checked only for 1 GiB of it; 0.51 GB was free, so at least 2.6 GB of the 4090 was held beyond the plan (it does not look like per-chunk growth, though no per-chunk figure was measured: nothing grows
     after the window filled, and the Intent's own KV is reserved at open). The 500 MB request is a 25,600 x 5,120 F32 dequantized FFN weight (524,288,000 B).
     The Realization alone on the same card (G2r) sat 1.1 to 1.4 GB above its baseline, the resident decoder and its history between phases. The plan
     did not count either. Which allocation holds the rest is not identified: no per-chunk 4090 memory was recorded for G1. A two-block window (34 frames, 1,469 rows,
