@@ -443,14 +443,15 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
     private static long BlockAdalnBytes() => DuoReleaseFixture.Layers * 18L * DuoReleaseFixture.Hidden * 6 * sizeof(ushort);
 
     [Fact]
-    public async Task AShortWindowEvictsHistoryAndStillPublishesEveryBlock()
+    public async Task TheShortestWindowHoldsTwoBlocksAndStillPublishesEveryBlock()
     {
         using DuoRecipePipeline pipeline = Build();
         VideoRequest request = Request((DuoRecipePipeline.WindowFramesKey, 34));
         VideoEffectiveSettings settings = (await Plan(request)).EffectiveSettings;
 
-        // Two blocks of history room for one: the second commit evicts the first.
-        Assert.Equal(4 + 3 + 78, DuoRunInput.Read(request, settings, Config()).CacheRows);
+        // A two-block window holds the current block beside the one before it, so the cache has room for both (the commit of block 1 sits beside
+        // block 0, as upstream's does). Eviction itself is DuoChunkSessionTests and DuoRolloutParityTests; this run has two blocks.
+        Assert.Equal(4 + 3 + (2 * 78), DuoRunInput.Read(request, settings, Config()).CacheRows);
         Assert.Equal(DuoReleaseFixture.Frames, pipeline.Generate(request, settings, null, default).Frames.Count);
     }
 

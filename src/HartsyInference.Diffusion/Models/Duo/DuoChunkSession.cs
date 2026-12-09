@@ -9,8 +9,10 @@ namespace HartsyInference.Diffusion.Models.Duo;
 /// Intent rows once; <see cref="GenerateBlock"/> then denoises the next block against the committed history and commits its clean result.
 /// Blocks must come in order from 0, and every input is length-checked against the layout before anything is computed. The denoise runs on
 /// the backend with the Euler schedule, so the cached path and a full forward over the same history take the same schedule and noise.
-/// The state stays device-resident across the Euler steps, and the clean block is read back once, before the eviction and the commit.
-/// <see cref="FullBlock"/> is the dense host reference that the tests compare against.</summary>
+/// The cache's capacity is the window: the current block's rows fit beside the clean blocks it may see. The window slides before the denoise, as
+/// upstream's MediaSession does, so a block is denoised and committed against the same history. The state stays device-resident across the
+/// steps, and the clean block is read back once, before the commit. <see cref="FullBlock"/> is the dense host reference that the tests compare
+/// against; it equals the cached path only until the first eviction, since a committed block keeps what it saw of blocks that have since gone.</summary>
 internal sealed class DuoChunkSession
 {
     private readonly MiniMaxH3Transformer _transformer;
@@ -34,6 +36,10 @@ internal sealed class DuoChunkSession
 
     /// <summary>The next block to generate, or -1 before <see cref="Prefill"/>.</summary>
     public int NextBlock => _nextBlock;
+
+    /// <summary>Observer for the upstream rollout comparison: called after every denoise forward with the block, the step and that step's
+    /// video and audio prediction read back to the host. Null (the default) reads nothing back.</summary>
+    internal Action<int, int, float[], float[]>? StepPredictions { get; set; }
 
     /// <summary>Sets the input of the next block for an open-ended conversation, whose body row count is known only once its Intent chunk is
     /// decided: block <see cref="NextBlock"/> is replaced, or appended when the sample does not hold it yet. Earlier blocks stay as committed.</summary>
@@ -123,6 +129,16 @@ internal sealed class DuoChunkSession
                 $"Block {block} commits {committedRows} rows; the reference and shared rows leave room for {_cache.CapacityRows - (_cache.Length - evictable)}.");
         }
 
+        // The window slides before the denoise, as upstream's MediaSession.current evicts before sampling: the oldest clean blocks go until
+        // this block's rows fit, and the block is then both denoised and committed against the same history. Evicting after the denoise would
+        // commit the block's keys and values against one clean block fewer than it was denoised with, which every layer past the first
+        // carries into later blocks. The blocks dropped here leave the window for this block whatever happens next, so a cancelled or refused
+        // block that is run again sees the same history.
+        while (_cache.Length + committedRows > _cache.CapacityRows)
+        {
+            _cache.EvictOldestClean();
+        }
+
         float[] text = Concat(_sharedText, bodyText);
         IReadOnlyList<DuoGroup> refiner = ChunkRefiner(block, shared, bodyRows);
         DuoLayout noisy = DuoLayoutBuilder.BuildChunk(_sample, block, _rope, clean: false);
@@ -141,13 +157,18 @@ internal sealed class DuoChunkSession
         {
             for (int index = 0; index < steps; index++)
             {
-                // A cancelled block leaves the cache as it was: nothing is evicted or committed before the loop ends.
+                // A cancelled block commits nothing; only the blocks that left its window are gone.
                 cancel.ThrowIfCancellationRequested();
                 float t = schedule[index];
                 // Euler moves to the next time; the distilled solver moves all the way to the clean estimate and re-noises after.
                 float remaining = renoise is null ? schedule[index + 1] - t : 1f - t;
                 using Forwarded predicted = ForwardTensors(_transformer, _backend, noisy, refiner, textTensor, video, audio, [1f, t], _cache,
                     commit: false);
+                if (StepPredictions is { } observe)
+                {
+                    (float[] stepVideo, float[] stepAudio) = predicted.Read();
+                    observe(block, index, stepVideo, stepAudio);
+                }
                 Tensor nextVideo = Euler(video, predicted.Video, remaining);
                 Tensor? nextAudio;
                 try
@@ -179,7 +200,7 @@ internal sealed class DuoChunkSession
                 onStep?.Invoke(index + 1);
             }
 
-            // The check comes before any change to the cache: a non-finite block is refused with the history exactly as it was.
+            // The check comes before the commit: a non-finite block is refused with nothing of it committed.
             float[] outVideo = video.AsSpan<float>().ToArray();
             float[] outAudio = audio is null ? [] : audio.AsSpan<float>().ToArray();
             if (!IsFinite(outVideo) || !IsFinite(outAudio))
@@ -187,11 +208,6 @@ internal sealed class DuoChunkSession
                 throw new InvalidOperationException("Nonfinite generated Duo latent.");
             }
 
-            // The window slides: the oldest clean blocks go, reference and shared rows stay, so this block's rows fit.
-            while (_cache.Length + committedRows > _cache.CapacityRows)
-            {
-                _cache.EvictOldestClean();
-            }
             ForwardTensors(_transformer, _backend, clean, refiner, textTensor, video, audio, [1f, 1f], _cache, commit: true).Dispose();
             _nextBlock++;
             return (outVideo, outAudio);
