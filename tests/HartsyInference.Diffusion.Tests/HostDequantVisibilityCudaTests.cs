@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The int8 host-dequant fallback in <c>CudaBackend.LinearCore</c> is visible: each forced reason (a row range, a BF16 activation, a
+/// <summary>The int8 host-dequant fallback in <c>CudaBackend.LinearCore</c> is visible: each forced reason (a misaligned row range, a BF16 activation, a
 /// rotated full-precision layer) counts every fallback call on <see cref="CudaBackend.HostDequantCount"/> and warns once per weight, naming
 /// the weight's shape, its format and the reason. The result is deterministic and within BF16 rounding of the dense BF16 linear.</summary>
 /// <remarks>The BF16 case reaches its reason only where the W8A8 kernels and the cuBLASLt int8 GEMM are present on the card;
@@ -35,11 +35,14 @@ public sealed class HostDequantVisibilityCudaTests : IDisposable
 
     public void Dispose() => Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
 
+    /// <summary>A row range the IMMA chain serves from offset pointers is no longer a fallback (see <c>Int8ResidentRowRangeCudaTests</c>); one
+    /// whose count is not a multiple of 4 still is: offset 2 (512 bytes, aligned) with 130 and 134 rows.</summary>
     [CudaDeviceFact]
     public void ARowRangeCountsEveryCallAndWarnsOncePerWeight() =>
-        AssertVisible(rows: 132, otherRows: 136, "a row range", fullPrecision: false, group: 0, DType.F32,
-            (backend, output, input, weight, bias) => backend.LinearWeightRows(output, input, weight, bias, 4, (int)output.Shape[1]),
-            rowOffset: 4);
+        AssertVisible(rows: 132, otherRows: 136, "is not aligned for the IMMA chain: the count must be a multiple of 4", fullPrecision: false,
+            group: 0, DType.F32,
+            (backend, output, input, weight, bias) => backend.LinearWeightRows(output, input, weight, bias, 2, (int)output.Shape[1]),
+            rowOffset: 2);
 
     [CudaDeviceFact]
     public void ABf16ActivationCountsEveryCallAndWarnsOncePerWeight() =>
