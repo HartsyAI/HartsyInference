@@ -58,7 +58,7 @@ public sealed class Qwen4PackedQ8CachedDecodeTests
         }
         MoeOffloadStats stats = offload.Stats;
         Assert.True(stats.ResidentRows > 0, "No routed pair ran from the cache.");
-        if (cachedShare < 1) Assert.True(stats.HostRows > 0, "No routed pair ran on the host with a partial cache.");
+        if (cachedShare < 1) Assert.True(stats.HostRows + stats.StreamedRows > 0, "No routed pair missed the cache with a partial cache.");
     }
 
     /// <summary>The engine's split load (TextService.LoadQwen4Split): two stages, each on its own backend (two on one card here), each stage's
