@@ -80,9 +80,12 @@ public sealed class MiniMaxH3ChunkedAttentionParityTests
 
     /// <summary>Runs one query chunk of H3's attention both ways on <paramref name="backend"/>: the direct head-major SDPA call
     /// <c>AttentionChunked</c> issued before (its exact arguments), and the layer call it issues now, into a caller output with
-    /// the key/value buffers borrowed. Asserts the backend plans the same row for both and the outputs are equal to the bit,
-    /// and that the layer neither replaced the output nor disposed an operand.</summary>
-    internal static string AssertLayerCallMatchesDirectCall(IBackend backend, int queryRows, bool biased)
+    /// the key/value buffers borrowed. Each real call runs under its own <see cref="AttentionEvidence"/> session, and the row
+    /// each one executed (implementation, branch, numerics, route and shape, as the backend recorded it) must be the same; the
+    /// outputs must be equal to the bit, and the layer must neither replace the output nor dispose an operand. With
+    /// <paramref name="executedIsPlanned"/> the executed row must also be the one the backend plans for the old call (on
+    /// CUDA, where the planner and the executor share row ids). Returns the executed row id.</summary>
+    internal static string AssertLayerCallMatchesDirectCall(IBackend backend, int queryRows, bool biased, bool executedIsPlanned = false)
     {
         using MiniMaxH3Transformer transformer = MiniMaxH3DuoForwardTests.Transformer(Blocks);
         AttentionLayer layer = transformer.SelfAttention;
@@ -95,23 +98,49 @@ public sealed class MiniMaxH3ChunkedAttentionParityTests
         using Tensor direct = new(new TensorShape(1, heads, queryRows, hd), DType.F32);
         using Tensor viaLayer = new(new TensorShape(1, heads, queryRows, hd), DType.F32);
 
-        AttentionCall directCall = AttentionCall.FromScaledDotProductAttention(direct, q, k, v, bias, 1f / MathF.Sqrt(hd), allowF16: false);
-        AttentionCall layerCall = AttentionCall.FromScaledDotProductAttention(viaLayer, q, k, v, bias, layer.Config.EffectiveScale,
-            allowF16: false) with { Numerics = layer.Config.Numerics };
-        Assert.Equal(directCall.Numerics, layerCall.Numerics);
-        Assert.Equal(directCall.Scale, layerCall.Scale);
-        string row = backend.PlanAttention(in directCall).RowId;
-        Assert.Equal(row, backend.PlanAttention(in layerCall).RowId);
+        // The old AttentionChunked call, verbatim.
+        AttentionEvidenceEvent directRow = ExecutedRow(backend,
+            () => backend.ScaledDotProductAttention(direct, q, k, v, bias, 1f / MathF.Sqrt(hd)));
+        Tensor? returned = null;
+        AttentionEvidenceEvent layerRow = ExecutedRow(backend, () => returned = layer.AttendHeadMajorOperands(backend, q, k, v,
+            new AttentionCallContext { Bias = bias }, OperandOwnership.None, output: viaLayer));
 
-        backend.ScaledDotProductAttention(direct, q, k, v, bias, 1f / MathF.Sqrt(hd));
-        Tensor returned = layer.AttendHeadMajorOperands(backend, q, k, v, new AttentionCallContext { Bias = bias },
-            OperandOwnership.None, output: viaLayer);
-        backend.Sync();
+        Assert.Equal(directRow.Site, layerRow.Site);
+        Assert.Equal(directRow.Implementation, layerRow.Implementation);
+        Assert.Equal(directRow.Branch, layerRow.Branch);
+        Assert.Equal(directRow.Numerics, layerRow.Numerics);
+        Assert.Equal(directRow.Route, layerRow.Route);
+        Assert.Equal(directRow.DeclaredLowering, layerRow.DeclaredLowering);
+        Assert.Equal((directRow.QueryTokens, directRow.KeyCapacity, directRow.QueryType, directRow.KvType),
+            (layerRow.QueryTokens, layerRow.KeyCapacity, layerRow.QueryType, layerRow.KvType));
+        Assert.Equal(queryRows, layerRow.QueryTokens);
+        Assert.Equal(seq, layerRow.KeyCapacity);
+        if (executedIsPlanned)
+        {
+            AttentionCall oldCall = AttentionCall.FromScaledDotProductAttention(direct, q, k, v, bias, 1f / MathF.Sqrt(hd), allowF16: false);
+            Assert.Equal(backend.PlanAttention(in oldCall).RowId, layerRow.Implementation);
+        }
 
         Assert.Same(viaLayer, returned);
         Assert.False(IsDisposed(q) || IsDisposed(k) || IsDisposed(v), "the layer disposed a borrowed operand.");
         Assert.Equal(direct.AsReadOnlySpan<byte>().ToArray(), viaLayer.AsReadOnlySpan<byte>().ToArray());
-        return row;
+        return layerRow.Implementation!;
+    }
+
+    /// <summary>The one attention row <paramref name="run"/> executed, as the backend recorded it in an evidence session opened
+    /// around that call alone. The collections these tests sit in are non-parallel, so no other test's call lands in it.</summary>
+    private static AttentionEvidenceEvent ExecutedRow(IBackend backend, Action run)
+    {
+        AttentionEvidenceEvent[] events;
+        using (AttentionEvidenceSession session = AttentionEvidence.Begin())
+        {
+            run();
+            backend.Sync();
+            events = session.Snapshot();
+        }
+        AttentionEvidenceEvent executed = Assert.Single(events, e => e.Kind == AttentionEvidenceKind.Execution);
+        Assert.False(string.IsNullOrEmpty(executed.Implementation), "the executed row recorded no implementation.");
+        return executed;
     }
 
     /// <summary>The number of <see cref="LayerScope"/> scopes one tiny forward on <paramref name="route"/> opens, with the stage
@@ -202,8 +231,9 @@ public sealed class MiniMaxH3ChunkedAttentionCudaTests
         {
             foreach (bool biased in new[] { false, true })
             {
-                string row = MiniMaxH3ChunkedAttentionParityTests.AssertLayerCallMatchesDirectCall(cuda, queryRows, biased);
-                _output.WriteLine($"query rows {queryRows}, biased {biased}: row {row}");
+                string row = MiniMaxH3ChunkedAttentionParityTests.AssertLayerCallMatchesDirectCall(cuda, queryRows, biased,
+                    executedIsPlanned: true);
+                _output.WriteLine($"query rows {queryRows}, biased {biased}: executed row {row} (direct call and layer call)");
             }
         }
     }
