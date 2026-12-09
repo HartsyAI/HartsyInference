@@ -1,0 +1,21 @@
+chunk	decision	source	interrupted	user_text	assistant_text	asr_ms	intent_ms	denoise_ms	decode_ms	wall_ms	end_to_end_ms	real_time_factor
+0	wait	forced_wait_forward	False	Hello there.	<wait>	198.0	801.7	61255.5	19.2	62143.2	62341.2	88.01
+1	wait	intent_greedy	False	<blank>	<wait>	42.5	766.3	56296.1	52556.9	109641.4	109683.9	154.85
+2	wait	intent_greedy	False	 Please	<wait>	83.4	769.0	236432.5	57622.9	294857.5	294940.8	416.39
+3	wait	intent_greedy	False	 turn the lights on	<wait>	89.8	772.9	267641.0	73870.8	342303.1	342392.9	483.38
+4	speak	intent_greedy	False	 in the kitchen.	<speak>Okay,	100.0	865.2	319041.1	24290.8	344215.3	344315.4	486.09
+5	speak	intent_greedy	False	<blank>	<speak> I'm on it.	96.6	1014.6	188953.2	54832.0	244819.2	244915.8	345.76
+6	speak	intent_greedy	False	<blank>	<speak> Is	97.8	820.8	99668.6	70109.4	170618.1	170715.9	241.01
+7	speak	intent_greedy	False		<speak> it too dark for you	0.0	1023.7	319885.1	25982.1	346909.2	346909.2	489.75
+8	speak	intent_greedy	False		<speak>?	0.0	827.2	194252.3	56696.4	251794.2	251794.2	355.47
+9	wait	intent_greedy	False		<wait>	0.0	795.4	110187.4	73770.9	184776.0	184776.0	260.86
+10	wait	intent_greedy	False		<wait>	0.0	780.2	243293.7	25457.9	269551.3	269551.3	380.54
+11	wait	intent_greedy	False		<wait>	0.0	789.6	226217.7	70132.9	297159.6	297159.6	419.52
+12	wait	forced_wait_forward	True	Thanks.	<wait>	0.0	792.8	156189.7	64096.7	221112.4	221112.4	312.16
+13	wait	forced_wait_forward	False	 Can you	<wait>	0.0	779.1	245775.5	66463.7	313048.7	313048.7	441.95
+14	wait	forced_wait_forward	False	 tell me	<wait>	0.0	778.4	291812.0	24203.2	316823.4	316823.4	447.28
+15	wait	forced_wait_forward	False	 one more	<wait>	0.0	787.6	220266.6	81201.9	302273.6	302273.6	426.74
+16	wait	forced_wait_forward	False	 thing about	<wait>	0.0	777.9	225587.8	57298.8	283681.6	283681.6	400.49
+17	wait	forced_wait_forward	False	 it?	<wait>	0.0	794.2	247725.4	73173.7	321710.2	321710.2	454.18
+18	speak	intent_greedy	False		<speak>Sure.	0.0	931.0	300685.3	28009.0	329644.5	329644.5	465.38
+19	speak	intent_greedy	False		<speak> What would you like	0.0	989.9	241495.9	86149.1	328653.3	328653.3	463.98
