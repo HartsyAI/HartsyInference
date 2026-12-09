@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Features;
@@ -33,8 +34,8 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
     private readonly IReadOnlyList<IDisposable> _loaders;
     private readonly StackedOutputHeads _heads;
     private bool _disposed;
-    private const int PromptCacheCapacity = 8;
-    private readonly PromptEncodingCache _promptCache = new(PromptCacheCapacity);
+    private readonly PromptEncodingCache _promptCache =
+        new(PromptEncodingCache.DefaultMaxEntries, PromptEncodingCache.DefaultMaxBytes);
 
     internal MiniMaxH3ImageRecipePipeline(MiniMaxH3Transformer transformer, MiniMaxH3Config config,
         MiniMaxH3VideoVaeDecoder decoder, MiniMaxH3TextEncoder encoder, Qwen2Tokenizer tokenizer,
@@ -169,25 +170,32 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
     internal static MiniMaxH3TextEncoding.Encoded PresentPrompt(Qwen2Tokenizer tokenizer, string prompt) =>
         MiniMaxH3TextEncoding.Build(tokenizer, prompt, conditions: null, weightedPrompt: false);
 
-    /// <summary>The prompt's encoder states: a cached copy when this prompt was encoded recently, otherwise a fresh encode.</summary>
+    /// <summary>The prompt's encoder states: a cached copy when this presentation was encoded recently, otherwise a fresh
+    /// encode. The key is the built presentation plus the request's knob profile (<see cref="PromptEncodingKey"/>), so
+    /// a picture label or reference added to <see cref="PresentPrompt"/> later is keyed without touching this method.</summary>
     private MiniMaxH3TextEncoder.Result EncodePromptCached(string prompt)
     {
-        // The key is the prompt alone. Add the conditioning inputs (picture label, references) to the key once they are wired.
-        MiniMaxH3TextEncoder.Result? cached = _promptCache.Get(prompt);
+        MiniMaxH3TextEncoding.Encoded presentation = PresentPrompt(_tokenizer, prompt);
+        PromptEncodingKey key = PromptEncodingKey.For(presentation, null, KnobProfileScope.Current,
+            KnobStore.Generation);
+        MiniMaxH3TextEncoder.Result? cached = _promptCache.Get(key);
         if (cached is not null)
         {
             return cached;
         }
-        MiniMaxH3TextEncoder.Result fresh = EncodePrompt(prompt);
-        _promptCache.Put(prompt, fresh);
-        return fresh;
-    }
-
-    private MiniMaxH3TextEncoder.Result EncodePrompt(string prompt)
-    {
         // TODO(gpu): the encoder's preload and release calls are not wired here; the video pipeline frees the encoder
         // weights after encoding, which matters once the image path shares a device with the DiT.
-        return _encoder.Encode(_textBackend, PresentPrompt(_tokenizer, prompt), null);
+        MiniMaxH3TextEncoder.Result fresh = _encoder.Encode(_textBackend, presentation, null);
+        try
+        {
+            _promptCache.Put(key, fresh);
+        }
+        catch
+        {
+            fresh.HiddenStates.Dispose();
+            throw;
+        }
+        return fresh;
     }
 
     /// <summary>The text-side context the body receives, for device checks against ComfyUI's preprocessed context.</summary>

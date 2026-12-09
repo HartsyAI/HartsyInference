@@ -209,6 +209,10 @@ internal static class VideoProfileResolver
             profile = sidecar is null
                 ? UnknownBaseProfile(header.Metadata, quantization, mainHash, familyDefaults, familyFeatures)
                 : ProfileFromSidecar(sidecar, header.Metadata, quantization, mainHash);
+            if (sidecar is null)
+            {
+                issues.Add(UnverifiedBuildWarning(mainHash));
+            }
             AddFilenameHintIssues(checkpointPath, profile, sidecar is not null, issues);
         }
         ValidateVsaProfileStructure(header.Descriptors, profile, issues);
@@ -286,6 +290,15 @@ internal static class VideoProfileResolver
             CacheIdentity = $"profile:{profile.Id};",
         };
     }
+
+    /// <summary>The planner warning for a checkpoint whose exact bytes match no manifest entry and no sidecar. It plans
+    /// on conservative base defaults, which says nothing about whether this build generates correctly: a repack, a
+    /// local quantization or a corrupted download all land here.</summary>
+    internal static VideoPlanIssue UnverifiedBuildWarning(string sha256) =>
+        Warning("video.profile.unverified",
+            $"This MiniMax-H3 checkpoint (sha256 {sha256[..Math.Min(12, sha256.Length)]}) matches no verified build, "
+            + "so it runs on conservative base defaults and its output is unverified. Add a hash-bound "
+            + ".hartsy-video-profile.json sidecar if you know what it is.");
 
     private static VideoModelProfile UnknownBaseProfile(IReadOnlyDictionary<string, string> metadata,
         string quantization, string? hash, VideoDefaults familyDefaults, VideoFeatures familyFeatures) =>
