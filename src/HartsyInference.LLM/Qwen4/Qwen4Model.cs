@@ -701,6 +701,34 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed")) x = HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
+            Tensor embedded = x;
+            x = null;
+            x = RunLayers(st, embedded, T, all, start, streams, positions);
+
+            if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
+            Tensor finalRows;
+            using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
+                (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
+            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+        }
+        catch
+        {
+            // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
+            st.Faulted = true;
+            throw;
+        }
+        finally
+        {
+            x?.Dispose();
+            ReleaseRopeTables();
+        }
+    }
+
+    /// <summary>The decoder layers over the stream <paramref name="x"/> (<c>[T, n, d]</c>, consumed); returns the stream after the last layer.</summary>
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions)
+    {
+        try
+        {
             for (int i = 0; i < _cfg.NumLayers; i++)
             {
                 IBackend be = _layerBackends[i];
@@ -739,25 +767,32 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
                 streams?.Add(x.AsReadOnlySpan<float>().ToArray());
             }
-
-            if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
-            Tensor finalRows;
-            using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
-                (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
-            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+            return x;
         }
         catch
         {
-            // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
-            st.Faulted = true;
+            x.Dispose();
             throw;
         }
-        finally
+    }
+
+    /// <summary>One decode step's device part for a graph capture experiment: the layers over a copy of <paramref name="x0"/> and the final
+    /// mixer read. Every layer must be one the capture can hold (no PLE, no attention).</summary>
+    internal Tensor TrunkStepForCapture(Qwen4DecodeState st, Tensor x0, int T)
+    {
+        IBackend be = _layerBackends[0];
+        Tensor x = new(new TensorShape(T, _n, _d), DType.F32);
+        be.Scale(x, x0, 1f);
+        x = RunLayers(st, x, T, [], st.Length, null, null);
+        using (x)
         {
-            x?.Dispose();
-            ReleaseRopeTables();
+            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
+            return finalRows;
         }
     }
+
+    /// <summary>The stream rows of <paramref name="ids"/> as a host tensor <c>[T, n, d]</c>.</summary>
+    internal Tensor EmbedStream(int[] ids) => HostMath.Tensor(Embed(ids, ids.Length), ids.Length, _n, _d);
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
     public float[] Project(float[] hidden, int rows)
