@@ -81,6 +81,7 @@ passed. Detail in the retired 3D build plan (git history).
 | Model | Notes |
 |---|---|
 | **TRELLIS mesh/RF decoders** (flexicubes mesh, radiance field) | Not ported — TRELLIS is GS-splat-only today (see above). |
+| **H3-Image-to-Splat** (tazmannner; a ComfyUI workflow pack over MiniMax-H3, VGGT-1B and gsplat, no weights of its own) | The splat stages are not ported: VGGT camera solve, splat rasteriser, 3DGS training, guided rings 2 to 4, Stage 2 polish. Only the ring 1 orbit runs, as a video preset (`hartsy video --preset h3-splat-orbit`, see [MODEL_STATUS_VIDEO.md](MODEL_STATUS_VIDEO.md#minimax-h3)); it produces matted orbit frames, not a splat. Facts and differences: [H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md). |
 
 ## Foundation
 

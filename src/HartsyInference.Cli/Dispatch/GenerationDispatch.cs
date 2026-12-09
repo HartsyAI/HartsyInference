@@ -6,6 +6,7 @@ using HartsyInference.Core.Diagnostics;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Services;
@@ -751,6 +752,11 @@ public static class GenerationDispatch
             Components = BuildVideoComponents(parameters),
         };
 
+        if (parameters.GetStringOrNull("preset") is not null)
+        {
+            return await H3SplatOrbitAsync(engine, spec, request, parameters, outputDir, quiet, cancel).ConfigureAwait(false);
+        }
+
         ConsoleStepProgress? progress = quiet ? null
             : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
         VideoGenerationResult generated;
@@ -810,6 +816,48 @@ public static class GenerationDispatch
             artifact.Meta["acceleration"] = execution.Acceleration.ToString();
             artifact.Meta["attention"] = execution.Attention.ToString();
             artifact.Meta["execution_path"] = execution.ExecutionPath;
+        }
+        return artifact;
+    }
+
+    /// <summary><c>hartsy video --preset h3-splat-orbit</c>: the H3 orbit of the subject still with a BiRefNet matte per frame
+    /// (<see cref="H3SplatOrbit"/>). Writes the usual frame folder and video, then <c>still.png</c>, <c>rgba/</c> and
+    /// <c>cameras.json</c> beside them.</summary>
+    private static async Task<GeneratedArtifact> H3SplatOrbitAsync(IInferenceEngine engine, ModelSpec spec, VideoRequest request,
+        ParamState parameters, string? outputDir, bool quiet, CancellationToken cancel)
+    {
+        ImageData input = request.InitImage
+            ?? throw new ArgumentException($"--preset {H3SplatOrbit.PresetId} needs --init-image: the subject still.");
+        ModelSpec matter = ModelResolver.Resolve(H3SplatOrbit.MattingModelId, null, Modality.Vision);
+        ConsoleStepProgress? progress = quiet ? null
+            : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
+        H3SplatOrbitResult result;
+        try
+        {
+            result = await H3SplatOrbit.RunAsync(engine.Video, spec, engine.Vision, matter, request, input,
+                voidPrep: !parameters.GetBool("no-void-prep", false), engine.FreeMemory, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
+        IReadOnlyList<VideoFrame> frames = result.Generated.Frames;
+        if (frames.Count == 0)
+        {
+            throw new InvalidOperationException("The orbit produced no frames.");
+        }
+        VideoOutputWriter.Written written = VideoOutputWriter.Write([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height,
+            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, result.Generated.Audio, result.Generated.Fps ?? H3SplatOrbit.Fps);
+        H3SplatOrbit.WriteExtras(result, written.Directory);
+        GeneratedArtifact artifact = DescribeFrames(frames.Count, frames[0].Width, frames[0].Height, frames[0].Rgb, written, result.Generated.Audio);
+        artifact.Meta["orbit_files"] = "rgba/, still.png, cameras.json";
+        artifact.Meta["preset"] = H3SplatOrbit.PresetId;
+        artifact.Meta["matte_model"] = matter.Catalog?.Id ?? H3SplatOrbit.MattingModelId;
+        if (result.Generated.Execution is { } execution)
+        {
+            artifact.Meta["model_profile"] = execution.ProfileId;
+            artifact.Meta["seed"] = execution.Seed.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["steps"] = execution.Steps.ToString(CultureInfo.InvariantCulture);
         }
         return artifact;
     }

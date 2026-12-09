@@ -296,6 +296,14 @@ plus a ComfyUI/diffusers disagreement on stage-1 clamping) — a numerics detail
       `HARTSY_REQUIRE_REAL_WEIGHTS=1`. The friend-test seam first asserts that the public plan is release-blocked,
       then binds a test-only execution plan unavailable to shipped callers. This proves only the underlying dense
       implementation and does not advertise or release the guide/mask surface.
+- [ ] **Orbit preset `hartsy video --preset h3-splat-orbit`** (ring 1 of tazmannner/H3-Image-to-Splat): FL2VA with the
+      subject still as first and last frame, 124 frames, 20 steps, CFG 1, shift 12/3, the upstream prompt verbatim, then a
+      BiRefNet matte per frame (`rgba/`), `still.png` and nominal `cameras.json`. Tested on the CPU without weights; the
+      matting steps ran on real BiRefNet-matting weights on the CPU with a stand-in for H3 (2026-12-09, 1024 x 1024, four
+      passes in 1079 s, alpha checked by eye). **The H3 orbit itself has not
+      run.** It differs from upstream in three places: the void still is a matte composite, not an H3-Image edit; the
+      schedule is H3's own, not beta57; the canvas is held to the area cap. See
+      [H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md).
 - [ ] Block streaming (`IStreamingBlock`) is not wired for H3's 50 blocks.
 - [ ] Sampling with very few steps is pathological at shift 12 (a 4-step schedule puts ~80% of denoising in
       the final jump). The known Turbo/PDD profiles lock their published schedules; decide whether the ordinary
