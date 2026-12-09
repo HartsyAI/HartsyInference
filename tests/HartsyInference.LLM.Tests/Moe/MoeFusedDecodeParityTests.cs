@@ -42,7 +42,7 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
         using Tensor x = Qwen4MoeLayerFixture.Input(tokens, Hidden, 5);
         TieRouter(layer.Weights[Qwen4MoeLayerFixture.Prefix + ".mlp.gate.weight"], x);
         MoeFeedForward block = layer.Load(cuda);
-        Assert.True(block.CanRunIndexed(cuda));
+        Assert.True(block.CanRunIndexed(cuda), "The layer must take the device-routed path (experts resident as stacks).");
         Assert.True(block.CanRunFused(cuda, tokens), "The fused stage must cover this layer.");
 
         float[] indexed, fused, again;
