@@ -701,6 +701,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             PrepareDecodeStep(st);
             if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+            StepGraphStats.EagerSteps++;
         }
         Tensor? x = null;
         try

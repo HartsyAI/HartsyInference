@@ -8655,6 +8655,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         GpuTransferHelper.CacheActivation(logits, pLogits, GpuTransferHelper.ByteSize(logits));
     }
 
+    /// <inheritdoc />
+    public long KernelLaunches => DriverCounters.Launches;
+
     /// <summary>Backend-agnostic graph capture (see IBackend); auto-free-on-relaunch since replays require repeated launches.</summary>
     /// <remarks>Validated on hardware (docs/Research/CUDA_GRAPH_FINDINGS.md): per-op stream-ordered activation
     /// allocations captured inside recordWork are freed before each relaunch and reuse the same virtual addresses,

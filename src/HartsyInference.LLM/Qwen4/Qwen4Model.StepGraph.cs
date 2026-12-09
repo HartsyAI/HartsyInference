@@ -27,8 +27,16 @@ public sealed partial class Qwen4Model
     /// <see cref="EngineKnobs.Qwen4StepGraph"/>. The eager step is the same device work, so the two give the same bits.</summary>
     public bool? UseStepGraph { get; set; }
 
-    /// <summary>Steps replayed from a graph since the model was built; tests read it.</summary>
+    /// <summary>Segment launches from a graph (a capture's first launch included) since the model was built; tests read it.</summary>
     internal long StepGraphReplays { get; private set; }
+
+    /// <summary>What the step graphs did since the model was built: steps run wholly from graphs, steps with at least one eager segment,
+    /// eager segment runs (warm-up, not capturable, failed capture), captures and re-captures. Probes and tests read it.</summary>
+    public StepGraphCounters StepGraphStats { get; } = new();
+
+    // The last reason each segment ran eagerly, so a reason is logged when it changes rather than every step.
+    private readonly Dictionary<int, string> _eagerReasons = [];
+    private bool _outsideLaunchesLogged, _noDevicePosLogged;
 
     /// <summary>The device position buffer of <paramref name="be"/>, or 0 when the backend keeps positions on the host.</summary>
     private ulong DevicePosFor(IBackend be)
@@ -95,31 +103,68 @@ public sealed partial class Qwen4Model
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
         if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed) return false;
-        for (int i = 0; i < _cfg.NumLayers; i++)
-            if (DevicePosFor(_layerBackends[i]) == 0) return false;
-        return DevicePosFor(_outBackend) != 0;
+        foreach (IBackend be in _layerBackends.Append(_outBackend))
+        {
+            if (DevicePosFor(be) != 0) continue;
+            if (!_noDevicePosLogged)
+            {
+                _noDevicePosLogged = true;
+                Logs.Info($"Qwen4 step graph: off, {be.Device} keeps decode positions on the host; every step runs eagerly.");
+            }
+            return false;
+        }
+        return true;
     }
 
     /// <summary>True when layers <paramref name="from"/>..<paramref name="to"/>-1 can run as captured work this step: every MoE layer takes the
     /// fused device-routed stage with no expert offload (the other routes read ids or rows back), and every attention cache still sees every
     /// key and has room for the row.</summary>
-    private bool SegmentCapturable(Qwen4DecodeState st, int from, int to)
+    private string? SegmentNotCapturable(Qwen4DecodeState st, int from, int to)
     {
         int p = st.Length - 1;
         for (int i = from; i < to; i++)
         {
             IBackend be = _layerBackends[i];
-            if (_moe[i] is { } moe && (moe.Offload is not null || !moe.CanRunFused(be, 1))) return false;
-            if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache && (!cache.AllVisible(p) || !cache.FitsOneMore)) return false;
+            if (_moe[i] is { } moe && moe.Offload is not null) return $"layer {i} has an expert offload attached";
+            if (_moe[i] is { } fused && !fused.CanRunFused(be, 1)) return $"layer {i}'s MoE is not on the fused device-routed stage";
+            if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache)
+            {
+                if (!cache.AllVisible(p)) return $"layer {i}'s attention is past the selection budget (the host indexer selects)";
+                if (!cache.FitsOneMore) return $"layer {i}'s attention cache has no room for the row";
+            }
         }
-        return true;
+        return null;
     }
 
     /// <summary>One text token through the trunk from captured segments: each segment's input row is written in place, its graph replayed (or
     /// captured and launched the first time), and the host parts between segments run as in the eager step.</summary>
     private float[] AdvanceGraphed(Qwen4DecodeState st, int id)
     {
+        long eagerBefore = StepGraphStats.EagerSegments, launchesBefore = _outBackend.KernelLaunches;
+        float[] rows = AdvanceGraphedCore(st, id, out int segments);
+        if (StepGraphStats.EagerSegments != eagerBefore)
+        {
+            StepGraphStats.PartialSteps++;
+            return rows;
+        }
+        StepGraphStats.GraphSteps++;
+        if (launchesBefore >= 0 && StepGraphStats.Captures + StepGraphStats.Recaptures > 0)
+        {
+            StepGraphStats.OutsideLaunchesPerGraphStep = _outBackend.KernelLaunches - launchesBefore;
+            if (!_outsideLaunchesLogged)
+            {
+                _outsideLaunchesLogged = true;
+                Logs.Info($"Qwen4 step graph: a step replays {segments} segment graph(s) over {_cfg.NumLayers} layers and issues "
+                    + $"{StepGraphStats.OutsideLaunchesPerGraphStep} kernel launches outside them.");
+            }
+        }
+        return rows;
+    }
+
+    private float[] AdvanceGraphedCore(Qwen4DecodeState st, int id, out int segments)
+    {
         int start = st.Length;
+        segments = 0;
         try
         {
             st.Ids.Add(id);
@@ -142,6 +187,7 @@ public sealed partial class Qwen4Model
                 while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to)) to++;
                 bool last = to == _cfg.NumLayers && ReferenceEquals(be, _outBackend);
                 output = RunSegment(st, be, from, to, last, host, out bool owned);
+                segments++;
                 if (!last || owned)
                 {
                     float[] rows = ReadSegmentOutput(be, output);
@@ -180,16 +226,27 @@ public sealed partial class Qwen4Model
     private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[] input, out bool owned)
     {
         owned = false;
-        if (!SegmentCapturable(st, from, to) || _warmSegments.Add(from))
+        string? notCapturable = SegmentNotCapturable(st, from, to);
+        if (notCapturable is not null || _warmSegments.Add(from))
         {
             // A segment that cannot be captured this step runs eagerly, and so does a segment's first step of a sequence: every weight and
             // scratch buffer it touches is then resident, so the capture on the next step records no upload or allocation outside its arena.
             owned = true;
+            StepGraphStats.EagerSegments++;
+            string reason = notCapturable ?? "warm-up before the capture";
+            if (!_eagerReasons.TryGetValue(from, out string? before) || before != reason)
+            {
+                _eagerReasons[from] = reason;
+                if (notCapturable is not null) Logs.Info($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} run eagerly: {reason}.");
+            }
             return SegmentEagerly(st, from, to, last, input);
         }
-        int key = Generations(st, from, to);
+        _eagerReasons.Remove(from);
+        (int key, int rope) = Generations(st, from, to);
+        string? recapture = null;
         if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
         {
+            recapture = segment.Rope != rope ? "the rotary table grew" : "an attention cache grew (its buffers moved)";
             segment.Dispose();
             _segments.Remove(from);
             segment = null;
@@ -197,7 +254,7 @@ public sealed partial class Qwen4Model
         bool captured = segment is null;
         if (segment is null)
         {
-            segment = new StepSegment(be, new Tensor(new TensorShape(2, _n, _d), DType.F32), key);
+            segment = new StepSegment(be, new Tensor(new TensorShape(2, _n, _d), DType.F32), key, rope);
             be.ResidentAllocateKv(segment.Input);
         }
         // The row is written in place (row 0 of two), so the captured read of it sees each step's row at the same address.
@@ -209,13 +266,14 @@ public sealed partial class Qwen4Model
             object? graph = null;
             int[] counts = new int[to - from];
             for (int i = from; i < to; i++) counts[i - from] = st.Layers[i].Attention?.Count ?? 0;
+            long launchesBefore = be.KernelLaunches;
             try
             {
                 graph = be.CaptureGraph(() => output = SegmentWork(st, be, segment.Input, from, to, last));
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                Logs.Warning($"Qwen4: the decode step did not capture ({ex.Message}); decoding eagerly from here on.");
+                Logs.Warning($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} did not capture ({ex.Message}); every step runs eagerly from here on.");
             }
             if (graph is null || output is null)
             {
@@ -224,8 +282,15 @@ public sealed partial class Qwen4Model
                 segment.Dispose();
                 for (int i = from; i < to; i++) st.Layers[i].Attention?.RollBackTo(counts[i - from]);
                 owned = true;
+                StepGraphStats.EagerSegments++;
                 return SegmentEagerly(st, from, to, last, input);
             }
+            long inside = launchesBefore < 0 ? -1 : be.KernelLaunches - launchesBefore;
+            if (recapture is null) StepGraphStats.Captures++;
+            else StepGraphStats.Recaptures++;
+            Logs.Info($"Qwen4 step graph: {(recapture is null ? "captured" : "re-captured")} layers {from}-{to - 1}{(last ? " and the final read" : "")} "
+                + $"on {be.Device}, {(inside < 0 ? "?" : inside.ToString(System.Globalization.CultureInfo.InvariantCulture))} launches in the graph"
+                + (recapture is null ? "." : $" ({recapture})."));
             segment.Graph = graph;
             segment.Output = output;
             _segments[from] = segment;
@@ -278,12 +343,12 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables.</summary>
-    private int Generations(Qwen4DecodeState st, int from, int to)
+    private (int Key, int Rope) Generations(Qwen4DecodeState st, int from, int to)
     {
         int g = _ropeGeneration;
         for (int i = from; i < to; i++)
             if (st.Layers[i].Attention is { } cache) g = g * 31 + cache.Generation;
-        return g;
+        return (g, _ropeGeneration);
     }
 
     /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>
@@ -311,11 +376,13 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>One captured stretch of layers on one backend: its input rows, its graph and the output tensor the graph writes.</summary>
-    private sealed class StepSegment(IBackend backend, Tensor input, int key) : IDisposable
+    private sealed class StepSegment(IBackend backend, Tensor input, int key, int rope) : IDisposable
     {
         internal Tensor Input { get; } = input;
 
         internal int Key { get; } = key;
+
+        internal int Rope { get; } = rope;
 
         internal object? Graph { get; set; }
 
