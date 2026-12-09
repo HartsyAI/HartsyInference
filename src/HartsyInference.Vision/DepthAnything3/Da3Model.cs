@@ -27,6 +27,10 @@ public sealed class Da3Model : IDisposable
     private readonly Da3CameraDecoder _camera = new();
     private bool _loaded;
 
+    /// <summary>The most views one request attends together. Every view's patch tokens attend to every other view's in the all-view blocks, so the cost grows with the
+    /// square of the views (8 views at the default 504 px long side are about 10,000 tokens).</summary>
+    public const int MaxViews = 8;
+
     public Da3Preset Preset { get; }
 
     public Da3Model(Da3Preset preset)

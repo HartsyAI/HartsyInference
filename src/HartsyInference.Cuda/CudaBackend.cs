@@ -743,31 +743,46 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Whether the IMMA chain can serve this resident int8 weight; false routes it through the dequant fallback.</summary>
     private bool CanRunResidentInt8(Tensor output, Tensor input, Tensor weight, QuantWeightInfo info,
         int weightRowOffset, int weightRowCount)
+        => ResidentInt8Refusal(output, input, weight, info, weightRowOffset, weightRowCount) == Int8Refusal.None;
+
+    /// <summary>The first condition of the resident int8 (IMMA) gate a call fails, in gate order; <see cref="Int8Refusal.None"/> when the chain
+    /// serves it. An enum rather than a message, so the per-call gate allocates nothing; the host-dequant warning words it.</summary>
+    private enum Int8Refusal
+    {
+        None, Format, FullPrecision, RowRange, NoKernels, NoConvRotKernels, ConvRotShared, Rank, Alignment, ConvRotGroup,
+        RowScaleDType, RowScaleCount, Input, Output,
+    }
+
+    /// <summary>The resident int8 gate itself (see <see cref="CanRunResidentInt8"/>), returning which condition refused the call.</summary>
+    private Int8Refusal ResidentInt8Refusal(Tensor output, Tensor input, Tensor weight, QuantWeightInfo info,
+        int weightRowOffset, int weightRowCount)
     {
         // A future format that also stores I8 with a per-row scale must not silently inherit this chain's
         // int8_tensorwise-specific dequant arithmetic.
-        if (info.Format != "int8_tensorwise") return false;
-        if (info.FullPrecisionMatMul || weightRowOffset != 0 || weightRowCount >= 0) return false;
-        if (_kernels is null || !_kernels.HasW8A8Kernels || !Int8Gemm.IsSupported) return false;
-        if (info.ConvRotGroupSize > 0 && !_kernels.HasConvRotKernels) return false;
+        if (info.Format != "int8_tensorwise") return Int8Refusal.Format;
+        if (info.FullPrecisionMatMul) return Int8Refusal.FullPrecision;
+        if (weightRowOffset != 0 || weightRowCount >= 0) return Int8Refusal.RowRange;
+        if (_kernels is null || !_kernels.HasW8A8Kernels || !Int8Gemm.IsSupported) return Int8Refusal.NoKernels;
+        if (info.ConvRotGroupSize > 0 && !_kernels.HasConvRotKernels) return Int8Refusal.NoConvRotKernels;
         // The rotate kernel stages a group per block; past the no-opt-in shared limit the launch fails opaquely. A weight
         // without a rotation stages nothing.
-        if (info.ConvRotGroupSize > 0 && CudaKernels.ConvRotRotateSharedBytes(info.ConvRotGroupSize) > _kernels.DefaultDynamicSharedBytes) return false;
-        if (weight.Shape.Rank != 2) return false;
+        if (info.ConvRotGroupSize > 0 && CudaKernels.ConvRotRotateSharedBytes(info.ConvRotGroupSize) > _kernels.DefaultDynamicSharedBytes)
+            return Int8Refusal.ConvRotShared;
+        if (weight.Shape.Rank != 2) return Int8Refusal.Rank;
 
         int n = (int)weight.Shape[0];
         int k = (int)weight.Shape[1];
         // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor).
-        if (k % 4 != 0 || n % 4 != 0) return false;
+        if (k % 4 != 0 || n % 4 != 0) return Int8Refusal.Alignment;
         if (info.ConvRotGroupSize > 0
             && (!Int8ConvRotCodec.IsValidGroupSize(info.ConvRotGroupSize) || k % info.ConvRotGroupSize != 0))
         {
-            return false;
+            return Int8Refusal.ConvRotGroup;
         }
-        if (info.RowScale!.DType != DType.F32) return false;
-        if (info.RowScale.ElementCount != n && info.RowScale.ElementCount != 1) return false;
-        return (input.DType == DType.F16 || input.DType == DType.F32)
-            && (output.DType == DType.F16 || output.DType == DType.F32);
+        if (info.RowScale!.DType != DType.F32) return Int8Refusal.RowScaleDType;
+        if (info.RowScale.ElementCount != n && info.RowScale.ElementCount != 1) return Int8Refusal.RowScaleCount;
+        if (input.DType != DType.F16 && input.DType != DType.F32) return Int8Refusal.Input;
+        return output.DType == DType.F16 || output.DType == DType.F32 ? Int8Refusal.None : Int8Refusal.Output;
     }
 
     /// <summary>Frees every resident-int8 device wScale buffer (mirrors FreeW8A8Cache's scope/callers).</summary>
@@ -829,10 +844,22 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// as for that dense weight. A rotated (ConvRot) weight, and a fused epilogue or prologue, stay on the fallback. A float32-forced weight
     /// takes the device unpack only with the reference rounding (its mode 2); another family's forced-float32 weight keeps the host fallback.</summary>
     private bool CanDequantInt8OnDevice(Tensor weight, QuantWeightInfo info, bool fuseGelu, Tensor? preGate)
-        => info is { Format: "int8_tensorwise", FullPrecisionMatMul: true, ConvRotGroupSize: 0, RowScale: not null }
-            && (info.ReferenceRounding || !weight.ForceF32Gemm)
-            && _kernels is { HasInt8DequantKernels: true } && weight.Shape.Rank == 2 && !fuseGelu && preGate is null
-            && weight.Fp8ScaleFactor == 1f;
+        => Int8DeviceUnpackRefusal(weight, info, fuseGelu, preGate) == Int8UnpackRefusal.None;
+
+    /// <summary>The first condition of the int8 device-unpack gate a call fails; <see cref="Int8UnpackRefusal.None"/> when it takes the call.</summary>
+    private enum Int8UnpackRefusal { None, NotFullPrecisionInt8, Rotated, ForcedF32, NoKernel, Rank, Fused, Fp8Scale }
+
+    /// <summary>The device-unpack gate itself (see <see cref="CanDequantInt8OnDevice"/>), returning which condition refused the call.</summary>
+    private Int8UnpackRefusal Int8DeviceUnpackRefusal(Tensor weight, QuantWeightInfo info, bool fuseGelu, Tensor? preGate)
+    {
+        if (info is not { Format: "int8_tensorwise", FullPrecisionMatMul: true, RowScale: not null }) return Int8UnpackRefusal.NotFullPrecisionInt8;
+        if (info.ConvRotGroupSize != 0) return Int8UnpackRefusal.Rotated;
+        if (!info.ReferenceRounding && weight.ForceF32Gemm) return Int8UnpackRefusal.ForcedF32;
+        if (_kernels is not { HasInt8DequantKernels: true }) return Int8UnpackRefusal.NoKernel;
+        if (weight.Shape.Rank != 2) return Int8UnpackRefusal.Rank;
+        if (fuseGelu || preGate is not null) return Int8UnpackRefusal.Fused;
+        return weight.Fp8ScaleFactor == 1f ? Int8UnpackRefusal.None : Int8UnpackRefusal.Fp8Scale;
+    }
 
     /// <summary>The unpack mode of an int8 weight's linear: 0 for the default truncation; for a reference-rounded weight, 2 (the exact float32
     /// product) when the layer is a float32-input one (ForceF32Gemm, set at load from the reference's dtype rule), 1 (BF16 nearest-even) otherwise.</summary>
@@ -931,7 +958,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     // Native-vs-unpack accounting for the resident block-scaled weights, reported once per model rather than per
     // layer: FreeBlockScaleCache flushes it. Calls are counted here, weights on their cached scales entry, and the first
     // refusal is kept whichever route the first dispatch took.
-    private int _blockScaledDispatchLogged, _blockScaledHostUnpackLogged, _blockScaledDeclineLogged;
+    private int _blockScaledDispatchLogged, _blockScaledDeclineLogged;
     private long _blockScaledNativeCalls, _blockScaledUnpackCalls;
     private string? _blockScaledFirstRefusal;
 
@@ -1024,22 +1051,76 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return "no gate condition refused — the dispatch and this explanation have drifted";
     }
 
-    /// <summary>Warns once when a block-scaled weight cannot even be unpacked on the device and falls back to a HOST
-    /// dequant per GEMM, which is orders of magnitude slower than either device path.</summary>
-    private void NoteBlockScaledHostUnpack(Tensor weight, QuantWeightInfo info, int weightRowOffset, int weightRowCount)
+    // Host-dequant accounting for the int8 and block-scaled fallbacks in LinearCore: every fallback GEMM is counted, and
+    // each weight is warned about once. The table holds its keys weakly, and FlushBlockScaledDispatchCounts clears it
+    // at the unload, so a reloaded model warns again.
+    private long _hostDequantCalls;
+    private readonly ConditionalWeakTable<Tensor, object> _hostDequantWarned = new();
+    private static readonly object HostDequantWarnedMark = new();
+
+    /// <summary>Linear calls that dequantized their weight on the HOST (the int8 and block-scaled fallbacks in <c>LinearCore</c>) since
+    /// the last <see cref="ResetHostDequantCount"/>. A resident quantized model whose every layer has a device route reports zero.</summary>
+    public long HostDequantCount => Interlocked.Read(ref _hostDequantCalls);
+
+    /// <summary>Resets <see cref="HostDequantCount"/>, so a caller can measure one region rather than a whole run.</summary>
+    public void ResetHostDequantCount() => Interlocked.Exchange(ref _hostDequantCalls, 0);
+
+    /// <summary>Counts a Linear that dequantizes its weight on the HOST, which is orders of magnitude slower than either device path,
+    /// and warns the first time each weight does so, naming its shape, format and the condition that refused the device routes.</summary>
+    private void NoteHostDequant(Tensor weight, QuantWeightInfo info, Tensor input, Tensor output, int weightRowOffset,
+        int weightRowCount, bool fuseGelu, Tensor? preGate)
     {
-        if (Volatile.Read(ref _blockScaledHostUnpackLogged) != 0
-            || Interlocked.Exchange(ref _blockScaledHostUnpackLogged, 1) != 0)
+        Interlocked.Increment(ref _hostDequantCalls);
+        if (!_hostDequantWarned.TryAdd(weight, HostDequantWarnedMark))
         {
             return;
         }
-        string reason = _kernels is null ? "no kernels are loaded"
+        string reason = info.BlockScale is null
+            ? Int8HostDequantReason(weight, info, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate)
+            : _kernels is null ? "no kernels are loaded"
             : weight.Shape.Rank != 2 ? $"the weight is rank-{weight.Shape.Rank}, not a matrix"
             : info.BlockScale is not { Shape.Rank: 2 } ? "the block-scale companion is not rank-2"
             : "the companion's dtype or shape does not describe this weight (see CanRunResidentBlockScaled)";
         HartsyInference.Core.Logging.Logs.Warning(
-            $"[Cuda] resident {info.Format} weight {weight.Shape} unpacks on the HOST every GEMM: {reason}. "
-            + "Further layers are not logged.");
+            $"[Cuda] resident {info.Format} weight {weight.Shape} dequantizes on the HOST every GEMM: {reason}.");
+    }
+
+    /// <summary>Why a resident int8 weight took the host fallback, read from the two gates themselves: the first condition
+    /// <see cref="ResidentInt8Refusal"/> fails, and for a full-precision layer the one <see cref="Int8DeviceUnpackRefusal"/> fails.</summary>
+    private string Int8HostDequantReason(Tensor weight, QuantWeightInfo info, Tensor input, Tensor output, int weightRowOffset,
+        int weightRowCount, bool fuseGelu, Tensor? preGate)
+    {
+        Int8Refusal imma = ResidentInt8Refusal(output, input, weight, info, weightRowOffset, weightRowCount);
+        if (imma == Int8Refusal.FullPrecision)
+        {
+            string unpack = Int8DeviceUnpackRefusal(weight, info, fuseGelu, preGate) switch
+            {
+                Int8UnpackRefusal.Rotated => $"it is rotated (ConvRot group {info.ConvRotGroupSize})",
+                Int8UnpackRefusal.ForcedF32 => "it forces a float32 GEMM without the reference rounding",
+                Int8UnpackRefusal.NoKernel => "the int8 dequant kernel is not loaded",
+                Int8UnpackRefusal.Rank => $"the weight is rank-{weight.Shape.Rank}, not a matrix",
+                Int8UnpackRefusal.Fused => "the call fuses an epilogue or prologue",
+                Int8UnpackRefusal.Fp8Scale => $"it carries an fp8 scale factor ({weight.Fp8ScaleFactor})",
+                _ => "no unpack condition refused; the dispatch and this explanation have drifted",
+            };
+            return $"the layer's full_precision_matrix_mult policy asks for a dense GEMM and the device unpack refuses it: {unpack}";
+        }
+        return imma switch
+        {
+            Int8Refusal.Format => $"the format {info.Format} is not int8_tensorwise",
+            Int8Refusal.RowRange => $"a row range (offset {weightRowOffset}, count {weightRowCount}) cannot address the IMMA chain",
+            Int8Refusal.NoKernels => "the W8A8 kernels or the cuBLASLt int8 GEMM are unavailable",
+            Int8Refusal.NoConvRotKernels => "the ConvRot kernels are not loaded",
+            Int8Refusal.ConvRotShared => $"the ConvRot group {info.ConvRotGroupSize} needs more shared memory than a block may take",
+            Int8Refusal.Rank => $"the weight is rank-{weight.Shape.Rank}, not a matrix",
+            Int8Refusal.Alignment => "k or n is not a multiple of 4",
+            Int8Refusal.ConvRotGroup => $"the ConvRot group {info.ConvRotGroupSize} does not divide k={weight.Shape[1]}",
+            Int8Refusal.RowScaleDType => $"the row scale is {info.RowScale!.DType.Name}, not F32",
+            Int8Refusal.RowScaleCount => $"the row scale has {info.RowScale!.ElementCount} entries for {weight.Shape[0]} rows",
+            Int8Refusal.Input => $"the activation is {input.DType.Name}, not F16/F32",
+            Int8Refusal.Output => $"the output is {output.DType.Name}, not F16/F32",
+            _ => "no gate condition refused; the dispatch and this explanation have drifted",
+        };
     }
 
     /// <summary>Logs how the model's block-scaled Linears were dispatched and resets the counters, at the unload that frees their scales.</summary>
@@ -1049,7 +1130,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         long unpacked = Interlocked.Exchange(ref _blockScaledUnpackCalls, 0);
         string? refusal = Interlocked.Exchange(ref _blockScaledFirstRefusal, null);
         Volatile.Write(ref _blockScaledDispatchLogged, 0);
-        Volatile.Write(ref _blockScaledHostUnpackLogged, 0);
+        _hostDequantWarned.Clear();
         Volatile.Write(ref _blockScaledDeclineLogged, 0);
         int nativeWeights = 0, unpackWeights = 0;
         lock (_blockScaleLock)
@@ -2141,6 +2222,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (!int8Unpack && weight.DType == DType.I8 && weight.QuantInfo is { RowScale: not null } int8Info
             && !CanRunResidentInt8(output, input, weight, int8Info, weightRowOffset, weightRowCount))
         {
+            NoteHostDequant(weight, int8Info, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate);
             // A reference-rounded weight on a float32-input layer keeps its exact float32 product; the other layers take BF16.
             using Tensor dequantized = Int8RoundingMode(weight) == 2
                 ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
@@ -2166,7 +2248,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             && BlockScaleFormats.FromQuantFormat(packedInfo.Format) is { } packedFormat
             && !CanRunResidentBlockScaled(weight, packedInfo, weightRowOffset, weightRowCount))
         {
-            NoteBlockScaledHostUnpack(weight, packedInfo, weightRowOffset, weightRowCount);
+            NoteHostDequant(weight, packedInfo, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate);
             using Tensor dequantized = packedFormat == BlockScaleFormat.Mxfp8
                 ? Mxfp8ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale)
                 : packedInfo.DenseDType is { } dense

@@ -29,7 +29,8 @@ public sealed class FluxCheckpointConverter
     /// <remarks>Quantization companions are expected to be folded already — <see cref="Checkpoints.CheckpointSource"/>
     /// does it before any converter runs, because this converter renames <c>.weight</c> and splits fused projections
     /// without renaming <c>.weight_scale</c>, so folding after the rename drops the scale silently.</remarks>
-    public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights)
+    /// <param name="timeEmbedKeyPrefix">Where the timestep embedder lands in the diffusers names: <c>time_text_embed</c> (Flux, Ovis-Image) or <c>time_embed</c> (LongCat-Image).</param>
+    public static ConvertedWeights Convert(IReadOnlyDictionary<string, Tensor> allWeights, string timeEmbedKeyPrefix = "time_text_embed")
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(FluxCheckpointConverter));
         Dictionary<string, Tensor> transformer = new(4000);
@@ -73,7 +74,7 @@ public sealed class FluxCheckpointConverter
                     bflKey.StartsWith("guidance_in.", StringComparison.Ordinal) ||
                     bflKey.StartsWith("final_layer.", StringComparison.Ordinal))
                 {
-                    ConvertBflTransformerKey(bflKey, tensor, hidden, transformer);
+                    ConvertBflTransformerKey(bflKey, tensor, hidden, transformer, timeEmbedKeyPrefix);
                 }
                 else if (key.StartsWith("text_encoders.clip_l.", StringComparison.Ordinal) ||
                          key.StartsWith("conditioner.embedders.0.", StringComparison.Ordinal))
@@ -101,6 +102,7 @@ public sealed class FluxCheckpointConverter
                     key.StartsWith("x_embedder.", StringComparison.Ordinal) ||
                     key.StartsWith("context_embedder.", StringComparison.Ordinal) ||
                     key.StartsWith("time_text_embed.", StringComparison.Ordinal) ||
+                    key.StartsWith("time_embed.", StringComparison.Ordinal) ||
                     key.StartsWith("norm_out.", StringComparison.Ordinal) ||
                     key.StartsWith("proj_out.", StringComparison.Ordinal))
                 {
@@ -139,7 +141,7 @@ public sealed class FluxCheckpointConverter
 
     // ── BFL Transformer Key Conversion ──────────────────────────────────────────
 
-    private static void ConvertBflTransformerKey(string bflKey, Tensor tensor, int hidden, Dictionary<string, Tensor> output)
+    private static void ConvertBflTransformerKey(string bflKey, Tensor tensor, int hidden, Dictionary<string, Tensor> output, string timeEmbedKeyPrefix)
     {
         // Ovis-Image: RMSNorm over the text features before txt_in (diffusers name context_embedder_norm).
         if (bflKey.StartsWith("txt_norm.", StringComparison.Ordinal))
@@ -163,7 +165,7 @@ public sealed class FluxCheckpointConverter
         // Timestep embedder
         if (bflKey.StartsWith("time_in.", StringComparison.Ordinal))
         {
-            ConvertEmbedderKey(bflKey["time_in.".Length..], "time_text_embed.timestep_embedder", tensor, output);
+            ConvertEmbedderKey(bflKey["time_in.".Length..], timeEmbedKeyPrefix + ".timestep_embedder", tensor, output);
             return;
         }
 
@@ -306,13 +308,13 @@ public sealed class FluxCheckpointConverter
             return;
         }
 
-        // QK-norm (two naming conventions: BFL norm_q.weight vs FP8 norm.query_norm.scale)
-        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale")
+        // QK-norm (BFL norm_q.weight, original norm.query_norm.scale, or ComfyUI repacks that name it norm.query_norm.weight, e.g. LongCat-Image)
+        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale" || rest == "norm.query_norm.weight")
         {
             output[$"{prefix}.attn.norm_q.weight"] = tensor;
             return;
         }
-        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale")
+        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale" || rest == "norm.key_norm.weight")
         {
             output[$"{prefix}.attn.norm_k.weight"] = tensor;
             return;
@@ -339,13 +341,13 @@ public sealed class FluxCheckpointConverter
             return;
         }
 
-        // QK-norm (two naming conventions: BFL norm_q.weight vs FP8 norm.query_norm.scale)
-        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale")
+        // QK-norm (BFL norm_q.weight, original norm.query_norm.scale, or ComfyUI repacks that name it norm.query_norm.weight, e.g. LongCat-Image)
+        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale" || rest == "norm.query_norm.weight")
         {
             output[$"{prefix}.attn.norm_added_q.weight"] = tensor;
             return;
         }
-        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale")
+        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale" || rest == "norm.key_norm.weight")
         {
             output[$"{prefix}.attn.norm_added_k.weight"] = tensor;
             return;
@@ -388,12 +390,12 @@ public sealed class FluxCheckpointConverter
         }
 
         // QK-norm
-        if (afterBlockIdx == "norm.query_norm.scale")
+        if (afterBlockIdx == "norm.query_norm.scale" || afterBlockIdx == "norm.query_norm.weight")
         {
             output[$"{prefix}.attn.norm_q.weight"] = tensor;
             return;
         }
-        if (afterBlockIdx == "norm.key_norm.scale")
+        if (afterBlockIdx == "norm.key_norm.scale" || afterBlockIdx == "norm.key_norm.weight")
         {
             output[$"{prefix}.attn.norm_k.weight"] = tensor;
             return;

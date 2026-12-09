@@ -106,22 +106,25 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     /// <item><see cref="ResidentPeakBytes"/>, with <see cref="StreamedDitUploadBytes"/> when the DiT streams, fits with
     /// <see cref="PlacementMarginBytes"/> to spare;</item>
     /// <item>it does not cost the DiT its residency: <paramref name="ditStays"/> says whether the DiT stays resident beside a run peak, and a DiT
-    /// that stays beside the per-call peak must stay beside the resident one.</item>
-    /// </list></summary>
+    /// that stays beside the per-call peak must stay beside the resident one with <see cref="PlacementMarginBytes"/> to spare too, since the
+    /// available figure still holds the room the DiT's preload takes.</item>
+    /// </list>
+    /// The decision's <see cref="DuoDecoderDecision.DitResident"/> is <paramref name="ditStays"/> at the chosen placement's peak.</summary>
     public DuoDecoderDecision Decide(long? available, bool residentAllowed, string notAllowed, Func<long, bool> ditStays)
     {
         ArgumentNullException.ThrowIfNull(ditStays);
+        DuoDecoderDecision Kept(DuoDecoderDecision decision) => decision with { DitResident = ditStays(PeakBytes(decision.Placement)) };
         if (!PlacesCodecs(available))
         {
-            return PerCall(available, notAllowed);
+            return Kept(PerCall(available, notAllowed));
         }
         if (available is not long free)
         {
-            return PerCall(available, "the backend reports no memory figure");
+            return Kept(PerCall(available, "the backend reports no memory figure"));
         }
         if (!residentAllowed)
         {
-            return PerCall(available, notAllowed);
+            return Kept(PerCall(available, notAllowed));
         }
         bool ditResident = ditStays(PeakBytes(DuoDecoderPlacement.PerCall));
         long need = ResidentPeakBytes + (ditResident ? 0 : StreamedDitUploadBytes);
@@ -129,13 +132,13 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
             + $"+{Gb(PlacementMarginBytes)} margin) against {Gb(free)} available";
         if (need + PlacementMarginBytes > free)
         {
-            return PerCall(available, "resident does not fit, " + figures);
+            return PerCall(available, "resident does not fit, " + figures) with { DitResident = ditResident };
         }
-        if (ditResident && !ditStays(PeakBytes(DuoDecoderPlacement.Resident)))
+        if (ditResident && !ditStays(PeakBytes(DuoDecoderPlacement.Resident) + PlacementMarginBytes))
         {
-            return PerCall(available, "keeping it would stream the DiT, " + figures);
+            return PerCall(available, "keeping it would stream the DiT, " + figures) with { DitResident = true };
         }
-        return new DuoDecoderDecision(DuoDecoderPlacement.Resident, "resident for the run: " + figures);
+        return new DuoDecoderDecision(DuoDecoderPlacement.Resident, "resident for the run: " + figures, ditResident);
     }
 
     /// <summary>The run's peak with the decoders kept as <paramref name="placement"/> says.</summary>
@@ -147,7 +150,8 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     };
 
     /// <summary>Refuses a run whose denoise, or whose decode even with its weights unplaced, passes the memory the backend can still hand out, before
-    /// any work. Returns whether the decoders' weights are placed. A backend that reports no memory figure is not checked.</summary>
+    /// any work. Returns whether the decoders' weights would be placed (<see cref="PlacesCodecs"/>). A backend that reports no memory figure is not
+    /// checked.</summary>
     /// <exception cref="ArgumentException">The run does not fit.</exception>
     public bool RequireFits(DeviceMemoryUsage memory, int width, int height)
     {

@@ -47,6 +47,17 @@ public sealed class AttentionQkLayerNormTests
         }));
     }
 
+    [Theory]
+    [InlineData(AttentionQkNorm.PerHeadLayerNorm, false)]
+    [InlineData(AttentionQkNorm.PerHead, true)]
+    public void TheNormFollowsTheConfig_AndABiasMismatchIsRefused(AttentionQkNorm kind, bool withBias)
+    {
+        using Tensor weight = Tensor1([1f, 1f, 1f, 1f]), bias = Tensor1([0f, 0f, 0f, 0f]);
+        AttentionLayerConfig config = new() { Heads = Heads, KvHeads = Heads, HeadDim = HeadDim, QkNorm = kind };
+
+        Assert.Throws<ArgumentException>(() => new AttentionLayer(config, new AttentionNormWeights(weight, weight, 1e-5f, 1e-5f, withBias ? bias : null, withBias ? bias : null)));
+    }
+
     private static Tensor Tensor1(float[] values)
     {
         Tensor tensor = new(new TensorShape(values.Length), DType.F32);
