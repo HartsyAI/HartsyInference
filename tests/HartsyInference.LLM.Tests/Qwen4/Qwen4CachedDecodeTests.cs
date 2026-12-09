@@ -49,6 +49,91 @@ public sealed class Qwen4CachedDecodeTests
         AssertClose(model.Hidden(ids[..20]), again, 20, Tolerance);
     }
 
+    /// <summary>A prefill longer than one pass runs as even passes; its rows and per-layer streams must match the one-pass run.</summary>
+    [Theory]
+    [InlineData("tiny")]
+    [InlineData("tiny_ple")]
+    [InlineData("tiny_sparse")]
+    public void Cpu_Prefill_SplitIntoPasses_MatchesOnePass(string fixture)
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, fixture);
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        float[] onePass = model.Hidden(ids);
+        float[][] onePassStreams = model.Streams(ids);
+
+        model.MaxPassRows = 7;   // 40 rows: six passes of seven rows or fewer
+        using Qwen4DecodeState st = model.NewState();
+        List<float[]> streams = [];
+        float[] split = model.Advance(st, ids, streams);
+
+        Assert.Equal(ids.Length, st.Length);
+        AssertClose(onePass, split, ids.Length, Tolerance);
+        Assert.Equal(onePassStreams.Length, streams.Count);
+        for (int i = 0; i < streams.Count; i++) AssertFiniteClose(onePassStreams[i], streams[i], $"layer {i} stream", Tolerance);
+    }
+
+    /// <summary>The pass size keeps the attention mask (pass rows times every row) inside its budget at the lengths where a one-pass
+    /// prefill overflowed the array limit (about 46,000 tokens), and leaves a prompt of up to 4,096 tokens as one pass.</summary>
+    [Theory]
+    [InlineData(0, 40)]
+    [InlineData(0, 4_096)]
+    [InlineData(0, 4_097)]
+    [InlineData(0, 48_000)]
+    [InlineData(0, 262_143)]
+    [InlineData(200_000, 60_000)]
+    public void PassRows_KeepsTheAttentionMaskWithinItsBudget(int start, int count)
+    {
+        int rows = Qwen4Model.PassRows(start, count, int.MaxValue);
+
+        Assert.True(rows >= 1);
+        Assert.True((long)rows * (start + count) <= Qwen4Model.PassMaskElements, $"{rows} rows x {start + count} rows is past the mask budget");
+        Assert.Equal(start == 0 && count <= 4_096, count <= rows);
+    }
+
+    /// <summary>A prompt past 46,340 tokens: as one pass its attention mask (prompt times prompt) wraps the array length negative and the
+    /// forward throws <see cref="OverflowException"/> (the 500 a 48,000-token API request got). In passes it runs to the end.</summary>
+    [Fact]
+    [Trait("Category", "Slow")]
+    public void Cpu_Prefill_PastTheOnePassMaskLimit_RunsToTheEnd()
+    {
+        const int Tokens = 46_400;
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] fixtureIds = Qwen4EngineParityTests.ReadIds(dir);
+        int[] ids = [.. Enumerable.Range(0, Tokens).Select(i => fixtureIds[i % fixtureIds.Length])];
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        using Qwen4DecodeState st = model.NewState();
+
+        float[] hidden = model.Advance(st, ids, null);
+
+        Assert.Equal(Tokens, st.Length);
+        Assert.Equal(Tokens * model.Config.HiddenSize, hidden.Length);
+        Assert.All(hidden[^model.Config.HiddenSize..], v => Assert.True(float.IsFinite(v)));
+    }
+
+    [Fact]
+    public void Cpu_Advance_PastTheContext_IsRefusedBeforeTheStateChanges()
+    {
+        using IBackend cpu = new CpuBackend();
+        string dir = Path.Combine(FixtureRoot, "tiny");
+        int[] ids = SequenceOf(Qwen4EngineParityTests.ReadIds(dir));
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(dir, "model"), cpu);
+        model.ContextLimit = 12;
+        using Qwen4DecodeState st = model.NewState();
+        model.Advance(st, ids[..10], null);
+
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => model.Advance(st, ids[10..13], null));
+        Assert.Contains("past this model's context of 12", ex.Message);
+
+        // The refusal came before any row ran: the state is whole and takes the rows that do fit.
+        Assert.False(st.Faulted);
+        Assert.Equal(10, st.Length);
+        model.Advance(st, ids[10..12], null);
+        Assert.Equal(12, st.Length);
+    }
+
     [Fact]
     public void Cpu_Advance_OnAFaultedState_ThrowsUntilANewState()
     {

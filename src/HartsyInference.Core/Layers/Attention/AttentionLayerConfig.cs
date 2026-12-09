@@ -34,6 +34,10 @@ public enum AttentionQkNorm
     /// <summary>RMSNorm over each head's dims: Q, K and V are declared <c>[B, S, heads, headDim]</c>.</summary>
     PerHead,
 
+    /// <summary>LayerNorm (weight and bias) over each head's dims, laid out as <see cref="PerHead"/>: Depth Anything 3's attention blocks. The weights carry the biases
+    /// (<see cref="AttentionLayerWeights.QueryNormBias"/>, <see cref="AttentionLayerWeights.KeyNormBias"/>).</summary>
+    PerHeadLayerNorm,
+
     /// <summary>RMSNorm over the full inner width, run with the rotation as one backend op (LTX-2): Q, K and V are declared
     /// <c>[.., S, heads·headDim]</c>.</summary>
     FullWidth,
@@ -200,6 +204,12 @@ public sealed record AttentionLayerWeights
     /// <summary>Key norm weight (per head or full width).</summary>
     public Tensor? KeyNorm { get; init; }
 
+    /// <summary>Query norm bias, for a <see cref="AttentionQkNorm.PerHeadLayerNorm"/> norm.</summary>
+    public Tensor? QueryNormBias { get; init; }
+
+    /// <summary>Key norm bias, for a <see cref="AttentionQkNorm.PerHeadLayerNorm"/> norm.</summary>
+    public Tensor? KeyNormBias { get; init; }
+
     /// <summary>Epsilon of a per-head query norm.</summary>
     public float QueryNormEps { get; init; }
 
@@ -208,4 +218,4 @@ public sealed record AttentionLayerWeights
 }
 
 /// <summary>The Q and K norm weights of a layer whose projections the model runs itself; a key/value-only layer has no Q norm.</summary>
-public readonly record struct AttentionNormWeights(Tensor? Query, Tensor? Key, float QueryEps, float KeyEps);
+public readonly record struct AttentionNormWeights(Tensor? Query, Tensor? Key, float QueryEps, float KeyEps, Tensor? QueryBias = null, Tensor? KeyBias = null);

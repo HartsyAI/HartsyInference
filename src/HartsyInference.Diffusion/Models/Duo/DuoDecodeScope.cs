@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Diffusion.Models.Duo;
@@ -12,6 +13,7 @@ internal static class DuoDecodeScope
     {
         IDisposable? opened = decodes ? scope?.Invoke(kind) : null;
         T result;
+        long start = Stopwatch.GetTimestamp();
         try
         {
             result = call();
@@ -27,6 +29,10 @@ internal static class DuoDecodeScope
                 Logs.Warning($"[Duo] Closing the {kind} decode scope failed after the decode failed ({error.Message}): {closing.Message}");
             }
             throw;
+        }
+        if (decodes)
+        {
+            Logs.Info($"[Duo] {kind} decode {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms.");
         }
         opened?.Dispose();
         return result;

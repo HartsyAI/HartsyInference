@@ -37,7 +37,7 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public PromptProfile? PromptFor(ResolvedModelVariant? variant) =>
         variant is null ? Prompt
-        : variant.Is(QwenImageVariants.Base) ? Prompt! with { Negative = "separate" }
+        : variant.Is(QwenImageVariants.Base) || variant.Is(QwenImageVariants.Layered) ? Prompt! with { Negative = "separate" }
         : variant.Is(QwenImageVariants.EditPlus) ? Prompt! with { Negative = "none" }
         : Prompt;
 
@@ -45,7 +45,7 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
     /// <remarks>The family-level union. The base offers classic strength-based img2img/inpaint only; the Edit variants
     /// add reference conditioning (<see cref="SupportsFor"/>), which is what makes them the only builds offering both
     /// init-image modes.</remarks>
-    public ImageFeatures Supports => ImageFeatures.Img2Img | ImageFeatures.Inpaint | ImageFeatures.RefEdit | ImageFeatures.SeamlessTiling | ImageFeatures.VariationSeed | ImageFeatures.Refiner | ImageFeatures.Lora | ImageFeatures.ControlNet
+    public ImageFeatures Supports => ImageFeatures.Img2Img | ImageFeatures.Inpaint | ImageFeatures.RefEdit | ImageFeatures.SeamlessTiling | ImageFeatures.VariationSeed | ImageFeatures.Refiner | ImageFeatures.Lora | ImageFeatures.ControlNet | ImageFeatures.LayeredOutput
         // Declared only because QwenImageRecipePipeline builds a ScheduledPrompt and QwenImagePipeline selects per
         // step. The bit is what keeps <alternate:>/<fromto[N]:> in the prompt at all, so declaring it without
         // consuming one would hand the encoder the literal tag text as prose.
@@ -76,8 +76,17 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     /// <remarks>Reference conditioning on the base would feed a text-to-image model an edit template it never saw,
     /// producing a plausible image that answers the wrong question, so the base does not declare it.</remarks>
-    public ImageFeatures SupportsFor(ResolvedModelVariant? variant) =>
-        variant is not null && QwenImageVariants.TemplateFor(variant) is null ? Supports & ~ImageFeatures.RefEdit : Supports;
+    public ImageFeatures SupportsFor(ResolvedModelVariant? variant)
+    {
+        if (variant is null)
+            return Supports;
+        // Qwen-Image-Layered reads its one input image as the condition (the init image) and returns layers; it has no other
+        // composition path. Every other build never returns layers.
+        if (variant.Is(QwenImageVariants.Layered))
+            return ImageFeatures.Img2Img | ImageFeatures.LayeredOutput;
+        ImageFeatures plain = Supports & ~ImageFeatures.LayeredOutput;
+        return QwenImageVariants.TemplateFor(variant) is null ? plain & ~ImageFeatures.RefEdit : plain;
+    }
 
     /// <inheritdoc/>
     public bool Matches(string familyId) => string.Equals(familyId, "qwen-image", StringComparison.OrdinalIgnoreCase);
@@ -126,7 +135,18 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
 
             // V1 is the released 20B Qwen-Image (depth=60, hidden=3072). The V2 presets are speculative
             // placeholders for unreleased weights, so there is no auto-detection into them.
-            QwenImageConfig config = QwenImageConfig.V1;
+            // Qwen-Image-Layered proves itself from the header (QwenImageVariants.AdditionalTCondMarker); everything else is the released V1.
+            bool layered = variant.Is(QwenImageVariants.Layered);
+            // A name or hint can select the layered variant for a file that is not one (a base checkpoint saved as "layered"); say so instead of
+            // failing on a missing key inside the loader.
+            if (layered && !converted.Transformer.ContainsKey(QwenImageVariants.AdditionalTCondMarker))
+            {
+                throw new InvalidOperationException(
+                    $"'{Path.GetFileName(context.CheckpointPath)}' was selected as Qwen-Image-Layered ({variant.Source}: {variant.Evidence}) but has no "
+                    + $"'{QwenImageVariants.AdditionalTCondMarker}', which only the layered checkpoint carries. Use the Qwen-Image-Layered checkpoint, "
+                    + "or select the base model (-m qwen-image:base).");
+            }
+            QwenImageConfig config = layered ? QwenImageConfig.Layered : QwenImageConfig.V1;
             QwenImageTransformer transformer = new QwenImageTransformer(config);
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
             // first GEMM, minutes into a generation.
@@ -265,12 +285,12 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
             }
             else
             {
-                string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.QwenImageVae, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+                string vaePath = ModelDownloader.EnsureSideModelAsync(layered ? SideModels.QwenImageLayeredVae : SideModels.QwenImageVae, onProgress: null, context.Cancel).GetAwaiter().GetResult();
                 SafeTensorsLoader vaeLoader = new SafeTensorsLoader();
                 vaeLoader.Load(vaePath);
                 loaders.Add(vaeLoader);
                 vaeWeights = VaePrecisionHelper.CastWeights(vaeLoader.GetAllTensors(), [DType.F16, DType.BF16], DType.F32);
-                Logs.Info("[QwenImageRecipe] Qwen-Image VAE resolved as side model.");
+                Logs.Info(layered ? "[QwenImageRecipe] Qwen-Image-Layered RGBA VAE resolved as side model." : "[QwenImageRecipe] Qwen-Image VAE resolved as side model.");
             }
             QwenImageVaeDecoder vae = new QwenImageVaeDecoder(VaeConfig.QwenImage);
             vae.LoadWeights(vaeWeights);

@@ -61,10 +61,13 @@ public sealed partial class DuoRecipePipeline
         private DuoVideoStreamDecoder? _video;
         private DuoAudioStreamDecoder? _audio;
         private DuoBlockStream? _stream;
-        private readonly HashSet<DuoCodecKind> _unplaceable = [];
         private int _historyRows;
         private DuoMemoryPlan? _plan;
-        private bool _placesCodecs;
+        private DecoderRun? _decoders;
+
+        /// <summary>A Realization places its video decoder per call: each phase runs one block and at most one video decode, and its end frees the
+        /// decoders so the Intent's next phase has the room, so keeping the decoder would save no placement.</summary>
+        private const string PerCallReason = "a Realization frees its decoders after each one-block phase for the Intent";
         private int _disposed;
 
         public Realization(DuoRecipePipeline owner, DuoRealizationOptions options)
@@ -86,10 +89,26 @@ public sealed partial class DuoRecipePipeline
             _owner._backend.TrimMemoryPool();
             DuoMemoryPlan plan = Plan(sharedRows);
             long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
-            long need = plan.PeakBytes(plan.PlacesCodecs(available));
+            long need = plan.PeakBytes(plan.PerCall(available, PerCallReason).Placement);
             return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, need, plan.HistoryBytes)
             {
                 Kind = _owner._backend.Device,
+            };
+        }
+
+        /// <remarks>Between phases: the decoders and a streamed DiT are off the device (<see cref="EndPhase"/>), the pool is trimmed, and the figure is
+        /// the device's own, so whatever else the Realization left there is already outside it. The history is the cache's committed rows against the
+        /// plan's capacity.</remarks>
+        public DuoDeviceNeed? Residency()
+        {
+            DuoMemoryPlan plan = _plan ?? throw new InvalidOperationException("Prefill the Realization first.");
+            DuoStreamCache cache = _cache ?? throw new InvalidOperationException("Prefill the Realization first.");
+            _owner._backend.TrimMemoryPool();
+            long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
+            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, 0, plan.HistoryBytes)
+            {
+                Kind = _owner._backend.Device,
+                HeldHistoryBytes = DuoRunInput.HistoryBytes(cache.Length, _owner._config),
             };
         }
 
@@ -105,14 +124,17 @@ public sealed partial class DuoRecipePipeline
             _owner._backend.TrimMemoryPool();
             _historyRows = HistoryRows(rows);
             _plan = Plan(rows);
-            _placesCodecs = _plan.PlacesCodecs(DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage()));
-            Logs.Info($"[DuoConversation] Realization memory plan: {_plan.Describe(_placesCodecs)}.");
+            long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
+            DuoDecoderDecision decoder = _plan.PerCall(available, PerCallReason);
+            DecoderRun decoders = new(decoder.Placement);
+            _decoders = decoders;
+            Logs.Info($"[DuoConversation] Realization memory plan: {_plan.Describe(decoder)}.");
             float[] reference = _owner.EncodeReference(_options.Portrait, _options.Width, _options.Height, _reference.VideoRows);
             _cache = new DuoStreamCache(_owner._backend, config.NumLayers, config.NumAttentionHeads * config.AttentionHeadDim, _historyRows);
             _video = _owner._codecs.Video(_owner._backend);
             _audio = _owner._codecs.Audio(_owner._backend);
             _stream = new DuoBlockStream(_owner._transformer, _owner._backend, config, _reference, rows, DuoRopePolicy.New, _cache, _video, _audio,
-                kind => _owner.DecodeScope(kind, _placesCodecs, _unplaceable));
+                kind => _owner.DecodeScope(kind, decoders));
             try
             {
                 _stream.Prefill(sharedRows, reference);
@@ -219,7 +241,8 @@ public sealed partial class DuoRecipePipeline
         private void PlacePhase()
         {
             DuoMemoryPlan plan = _plan ?? throw new InvalidOperationException("Prefill the Realization first.");
-            if (_owner._dit.IsResident || _owner.DitFits(plan.PeakBytes(_placesCodecs) - plan.HistoryBytes))
+            DuoDecoderPlacement placement = _decoders?.Placement ?? DuoDecoderPlacement.PerCall;
+            if (_owner._dit.IsResident || _owner.DitFits(plan.PeakBytes(placement) - plan.HistoryBytes))
             {
                 TryPreload(_owner._dit, "DiT");
             }

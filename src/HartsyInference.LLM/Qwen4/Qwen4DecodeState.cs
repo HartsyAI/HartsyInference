@@ -113,7 +113,8 @@ internal sealed class Qwen4Rows
         long need = (long)(Count + rows.Length / Width) * Width;
         if (need > _data.Length)
         {
-            float[] grown = new float[Math.Max(need, _data.Length * 2L)];
+            // Doubling, but never past the array limit: a table near it grows to the limit, not to twice its size.
+            float[] grown = new float[Math.Max(need, Math.Min(_data.Length * 2L, Array.MaxLength))];
             Array.Copy(_data, grown, (long)Count * Width);
             _data = grown;
         }

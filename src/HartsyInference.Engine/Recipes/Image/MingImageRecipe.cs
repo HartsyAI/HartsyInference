@@ -143,8 +143,7 @@ public sealed class MingImageRecipe : IArchitectureRecipe
         }
     }
 
-    private static NotSupportedException Refuse(string field, string what) =>
-        new($"Ming-Image does not support {what} ({field}). Remove it, or use a build and feature that implements it.");
+    private static NotSupportedException Refuse(string field, string what) => RgbaRecipeSupport.Refuse("Ming-Image", field, what);
 
     /// <summary>True when <paramref name="value"/> is a number equal to <paramref name="expected"/>, in any form a caller sends:
     /// a boxed number, a string, or a <see cref="JsonElement"/>.</summary>

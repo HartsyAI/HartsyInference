@@ -46,8 +46,24 @@ public static class QwenImageVariants
         FilenameTokenSets = [["edit", "2509"], ["edit", "2511"], ["edit", "plus"]],
     };
 
+    /// <summary>The marker of Qwen-Image-Layered: its transformer carries <c>time_text_embed.addition_t_embedding</c> (diffusers
+    /// <c>use_additional_t_cond</c>), which no other Qwen-Image build has. It proves itself from the header, so no filename or class id is needed.</summary>
+    public const string AdditionalTCondMarker = "time_text_embed.addition_t_embedding.weight";
+
+    /// <summary>Qwen-Image-Layered: image in, ordered RGBA layers out. The same blocks as the base with a layer-3D RoPE and an <c>is_rgb</c>
+    /// timestep embedding; it reads one input image as its condition and has no text-to-image or reference-edit mode.</summary>
+    public static ModelVariant Layered { get; } = new ModelVariant
+    {
+        Id = "layered",
+        DisplayName = "Qwen-Image-Layered",
+        HintAliases = ["layered", "qwen-image-layered"],
+        MetadataClassIds = ["qwen-image-layered"],
+        StructuralMatch = probe => probe.Keys.Any(key => key.EndsWith(AdditionalTCondMarker, StringComparison.Ordinal)),
+        FilenameTokenSets = [["layered"]],
+    };
+
     /// <summary>The catalog <see cref="QwenImageRecipe"/> declares.</summary>
-    public static ModelVariantCatalog Catalog { get; } = new ModelVariantCatalog("qwen-image", Base, [EditPlus, Edit, Base]);
+    public static ModelVariantCatalog Catalog { get; } = new ModelVariantCatalog("qwen-image", Base, [Layered, EditPlus, Edit, Base]);
 
     /// <summary>The reference template <paramref name="variant"/> was trained with; null for the text-to-image base.</summary>
     public static QwenImageEditTemplate? TemplateFor(ResolvedModelVariant variant)
