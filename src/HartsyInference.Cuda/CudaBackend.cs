@@ -938,6 +938,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     private void FreeBlockScaleCache(GpuTransferHelper.State? explicitState = null)
     {
         FlushBlockScaledDispatchCounts();
+        FlushFp8Bf16CastCounts();
         List<Exception>? failures = null;
         lock (_blockScaleLock)
         {
@@ -7927,18 +7928,61 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     private long _fp8Bf16InPlaceCasts, _fp8Bf16LadderCasts;
 
-    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.InPlace"/>, counted per launch piece.</summary>
-    internal long Fp8Bf16InPlaceCastCount => Interlocked.Read(ref _fp8Bf16InPlaceCasts);
+    // Route visibility: the first route of a model logs at info, a fallback to the ladder on a card that should take the in-place route
+    // warns once, and the unload logs the model's counts. The flags and baselines reset at that unload.
+    private int _fp8Bf16RouteLogged, _fp8Bf16FallbackWarned;
+    private long _fp8Bf16InPlaceAtFlush, _fp8Bf16LadderAtFlush;
 
-    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.Ladder"/>, counted per launch piece.</summary>
-    internal long Fp8Bf16LadderCastCount => Interlocked.Read(ref _fp8Bf16LadderCasts);
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.InPlace"/> on this backend, counted per launch piece.</summary>
+    public long Fp8Bf16InPlaceCastCount => Interlocked.Read(ref _fp8Bf16InPlaceCasts);
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.Ladder"/> on this backend, counted per launch piece.</summary>
+    public long Fp8Bf16LadderCastCount => Interlocked.Read(ref _fp8Bf16LadderCasts);
+
+    /// <summary>The line that names an fp8 to BF16 cast route, and whether it is a warning: a ladder on a card without native fp8, outside
+    /// the test seam, is the slower fallback the in-place route should have replaced.</summary>
+    internal static (string Line, bool Warning) DescribeFp8Bf16Cast(Fp8Bf16CastRoute route, int sm, bool nativeFp8Device, bool hasInPlaceKernel,
+        ulong destination, bool forceLadder)
+    {
+        string device = $"SM {sm / 10}.{sm % 10}";
+        if (route == Fp8Bf16CastRoute.InPlace)
+            return ($"[Cuda] fp8->BF16 weight cast: in-place ({device}).", false);
+        string reason = nativeFp8Device ? "native fp8 card" : forceLadder ? "forced by test" : !hasInPlaceKernel ? "no moe_prefill kernel"
+            : destination % 16 != 0 ? "unaligned destination" : "unknown";
+        if (nativeFp8Device || forceLadder)
+            return ($"[Cuda] fp8->BF16 weight cast: ladder ({device}; {reason}).", false);
+        return ($"[Cuda] fp8->BF16 weight cast fell back to the slower ladder ({device}; {reason}): it stages 6 bytes per element "
+            + "through F16 and F32 buffers.", true);
+    }
+
+    /// <summary>Logs the model's fp8 to BF16 cast counts by route and resets the route log, at the unload.</summary>
+    private void FlushFp8Bf16CastCounts()
+    {
+        long inPlace = Interlocked.Read(ref _fp8Bf16InPlaceCasts), ladder = Interlocked.Read(ref _fp8Bf16LadderCasts);
+        long newInPlace = inPlace - Interlocked.Exchange(ref _fp8Bf16InPlaceAtFlush, inPlace);
+        long newLadder = ladder - Interlocked.Exchange(ref _fp8Bf16LadderAtFlush, ladder);
+        Volatile.Write(ref _fp8Bf16RouteLogged, 0);
+        Volatile.Write(ref _fp8Bf16FallbackWarned, 0);
+        if (newInPlace == 0 && newLadder == 0) return;
+        HartsyInference.Core.Logging.Logs.Info($"[Cuda] fp8->BF16 weight casts this model: {newInPlace} in-place, {newLadder} ladder.");
+    }
 
     /// <summary>Casts <paramref name="count"/> fp8 values to BF16 by the route <see cref="PlanFp8Bf16Cast"/> picks.</summary>
-    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before.</remarks>
+    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before. Only the first cast of a route class formats a line.</remarks>
     private void CastFp8ToBf16(ulong output, ulong input, DType srcDtype, int count)
     {
-        Fp8Bf16CastRoute route = PlanFp8Bf16Cast(CudaArch.HasFp8TensorCores(_context.Sm), _kernels!.HasCastF16ToBf16InPlace, output,
-            ForceFp8Bf16CastLadderForTest);
+        bool nativeFp8Device = CudaArch.HasFp8TensorCores(_context.Sm);
+        bool hasKernel = _kernels!.HasCastF16ToBf16InPlace;
+        bool force = ForceFp8Bf16CastLadderForTest;
+        Fp8Bf16CastRoute route = PlanFp8Bf16Cast(nativeFp8Device, hasKernel, output, force);
+        bool fallback = route == Fp8Bf16CastRoute.Ladder && !nativeFp8Device && !force;
+        if (fallback ? Interlocked.CompareExchange(ref _fp8Bf16FallbackWarned, 1, 0) == 0
+                : Interlocked.CompareExchange(ref _fp8Bf16RouteLogged, 1, 0) == 0)
+        {
+            (string line, bool warning) = DescribeFp8Bf16Cast(route, _context.Sm, nativeFp8Device, hasKernel, output, force);
+            if (warning) HartsyInference.Core.Logging.Logs.Warning(line);
+            else HartsyInference.Core.Logging.Logs.Info(line);
+        }
         if (route == Fp8Bf16CastRoute.InPlace)
         {
             Interlocked.Increment(ref _fp8Bf16InPlaceCasts);

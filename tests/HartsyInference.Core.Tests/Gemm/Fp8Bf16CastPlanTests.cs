@@ -39,6 +39,24 @@ public sealed class Fp8Bf16CastPlanTests
     public void AnUnalignedDestinationKeepsTheLadder(ulong destination) =>
         Assert.Equal(Route.Ladder, CudaBackend.PlanFp8Bf16Cast(nativeFp8Device: false, hasInPlaceKernel: true, destination, forceLadder: false));
 
+    [Fact]
+    public void TheInPlaceRouteLogsAtInfo() =>
+        Assert.Equal(("[Cuda] fp8->BF16 weight cast: in-place (SM 8.6).", false),
+            CudaBackend.DescribeFp8Bf16Cast(Route.InPlace, 86, nativeFp8Device: false, hasInPlaceKernel: true, 0x1000, forceLadder: false));
+
+    [Fact]
+    public void TheLadderOnANativeFp8CardLogsAtInfo() =>
+        Assert.Equal(("[Cuda] fp8->BF16 weight cast: ladder (SM 8.9; native fp8 card).", false),
+            CudaBackend.DescribeFp8Bf16Cast(Route.Ladder, 89, nativeFp8Device: true, hasInPlaceKernel: true, 0x1000, forceLadder: false));
+
+    [Theory]
+    [InlineData(false, 0x1000ul, "no moe_prefill kernel")]
+    [InlineData(true, 0x1002ul, "unaligned destination")]
+    public void AFallbackToTheLadderWarnsWithItsReason(bool hasKernel, ulong destination, string reason) =>
+        Assert.Equal(($"[Cuda] fp8->BF16 weight cast fell back to the slower ladder (SM 8.6; {reason}): it stages 6 bytes per element "
+                + "through F16 and F32 buffers.", true),
+            CudaBackend.DescribeFp8Bf16Cast(Route.Ladder, 86, nativeFp8Device: false, hasKernel, destination, forceLadder: false));
+
     /// <summary>On a native-fp8 card an aligned per-tensor fp8 weight with an F32 activation passes the native GEMM gate, so its Linear
     /// never reaches the cast at all; a weight the gate refuses (marked to skip it) does, and keeps the ladder there.</summary>
     [Fact]

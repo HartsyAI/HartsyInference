@@ -34,7 +34,14 @@ public sealed class Fp8Bf16CastRouteCudaTests(ITestOutputHelper output)
     }
 
     [CudaDeviceFact]
-    public void TheFp8LinearTakesTheInPlaceCastWithoutAHostRoundTripAndMatchesTheLadderBitForBit()
+    public void TheFp8LinearTakesTheInPlaceCastWithoutAHostRoundTripAndMatchesTheLadderBitForBit() => LinearOnBothRoutes(scale: 1f);
+
+    /// <summary>The fp8_scaled case every real checkpoint uses (Flux, Z-Image, H3): the per-tensor scale rides the GEMM's alpha on both
+    /// routes, so the outputs stay bit-equal. A change that moved the scale into one route's cast would break this.</summary>
+    [CudaDeviceFact]
+    public void TheScaledFp8LinearMatchesTheLadderBitForBit() => LinearOnBothRoutes(scale: 0.0371f);
+
+    private void LinearOnBothRoutes(float scale)
     {
         using CudaBackend cuda = GpuDevices.OpenCuda();
         bool expectInPlace = ExpectsInPlace(cuda);
@@ -51,12 +58,20 @@ public sealed class Fp8Bf16CastRouteCudaTests(ITestOutputHelper output)
             byte code = (byte)rng.Next(256);
             codes[i] = (code & 0x7F) == 0x7F ? (byte)0x38 : code;   // finite codes; the decoders disagree on 0x7F
         }
+        weight.Fp8ScaleFactor = scale;
         using Tensor input = Random(rng, M, K);
         using Tensor bias = Random(rng, N);
         try
         {
             float[] fast = Linear(cuda, input, weight, bias, forceLadder: false, expectInPlace);
             float[] ladder = Linear(cuda, input, weight, bias, forceLadder: true, expectInPlace: false);
+            if (scale != 1f)
+            {
+                // The scale must reach the output: the same weight unscaled gives a different product.
+                weight.Fp8ScaleFactor = 1f;
+                float[] unscaled = Linear(cuda, input, weight, bias, forceLadder: false, expectInPlace);
+                Assert.False(unscaled.AsSpan().SequenceEqual(fast), "the fp8 scale did not change the output");
+            }
             Assert.Equal(ladder.Length, fast.Length);
             for (int i = 0; i < ladder.Length; i++)
                 Assert.True(BitConverter.SingleToInt32Bits(ladder[i]) == BitConverter.SingleToInt32Bits(fast[i]),
