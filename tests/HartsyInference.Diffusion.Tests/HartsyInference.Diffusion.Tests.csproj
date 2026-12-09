@@ -18,6 +18,7 @@
     <None Include="Fixtures\Duo\*.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Duo\duo_l3_*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Duo\duo_l1b_*.safetensors" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Duo\duo_l3b_*.safetensors" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\flux2_edit_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Fibo2\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Ming\**\*" CopyToOutputDirectory="PreserveNewest" />

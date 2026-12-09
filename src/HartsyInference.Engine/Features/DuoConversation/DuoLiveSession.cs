@@ -16,6 +16,14 @@ namespace HartsyInference.Engine.Features.DuoConversation;
 /// as the request/response routes do. The call is synchronous and may take seconds.</summary>
 public delegate Task DuoLiveRunner(Action call, CancellationToken cancel);
 
+/// <summary>Where a live session reads the time and waits: nanoseconds on a monotonic clock, and a wait of so many nanoseconds. Tests pass a
+/// virtual clock so pacing does not depend on how busy the machine is.</summary>
+internal sealed record DuoLiveTimeSource(Func<long> NowNs, Func<long, CancellationToken, Task> DelayNs)
+{
+    /// <summary>The process clock (<see cref="MonotonicClock"/>) and <see cref="Task.Delay(TimeSpan, CancellationToken)"/>.</summary>
+    public static DuoLiveTimeSource System { get; } = new(MonotonicClock.NowNs, (ns, cancel) => Task.Delay(TimeSpan.FromTicks(ns / 100), cancel));
+}
+
 /// <summary>A Duo conversation driven live: microphone audio and typed turns go in as they arrive, chunks come out on the 0.708 s clock.</summary>
 /// <remarks>
 /// <para><b>The loop.</b> One worker owns every call on the conversation (which takes one call at a time): it pushes the turns that have closed,
@@ -57,6 +65,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
     private readonly Queue<double> _endToEndWindow = new();
     private readonly Queue<bool> _lateWindow = new();
     private readonly long _startNs;
+    private readonly DuoLiveTimeSource _time;
     private Task? _worker;
     private int _endRequested, _started, _disposed;
     private readonly Channel<string> _notices = Channel.CreateBounded<string>(new BoundedChannelOptions(64)
@@ -66,6 +75,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
     });
     private long _chunks, _sent, _turnsPushed, _rejected, _micSamples, _micIgnored, _cameraIgnored, _dropped, _droppedInRow, _micDropped, _micAccepted;
     private long _busyNs, _idleNs, _micStartNs = -1, _lastMicNoticeNs = -1;
+    private long _turnWaits;
     private int _pendingTurns;
     private long _pendingSamples;
     private int _lastBlock = -1;
@@ -76,7 +86,14 @@ public sealed class DuoLiveSession : IAsyncDisposable
     /// <param name="conversation">An open conversation; the session drives it but does not dispose it.</param>
     /// <param name="runner">Where each call runs; null runs it on the thread pool.</param>
     public DuoLiveSession(IDuoConversation conversation, DuoLiveOptions? options = null, DuoLiveRunner? runner = null)
+        : this(conversation, options, runner, DuoLiveTimeSource.System)
     {
+    }
+
+    /// <param name="time">The clock the session paces and measures on.</param>
+    internal DuoLiveSession(IDuoConversation conversation, DuoLiveOptions? options, DuoLiveRunner? runner, DuoLiveTimeSource time)
+    {
+        _time = time ?? throw new ArgumentNullException(nameof(time));
         _conversation = conversation ?? throw new ArgumentNullException(nameof(conversation));
         _options = options ?? new DuoLiveOptions();
         _options.Validate();
@@ -90,8 +107,11 @@ public sealed class DuoLiveSession : IAsyncDisposable
         });
         _clock = new PacedClock((long)(_options.ChunkMilliseconds * 1e6), _options.LeadChunks);
         _stages = StageNames.ToDictionary(n => n, _ => new LatencyHistogram(StageBoundsUs));
-        _startNs = MonotonicClock.NowNs();
+        _startNs = _time.NowNs();
     }
+
+    /// <summary>Waits for a turn the worker has begun: each counts once its idle start has been read from the clock.</summary>
+    internal long TurnWaits => Interlocked.Read(ref _turnWaits);
 
     /// <summary>The options the session runs with.</summary>
     public DuoLiveOptions Options => _options;
@@ -122,7 +142,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
         }
         // A microphone runs at real time: audio further ahead than the margin is dropped, so a client cannot queue speech faster than it
         // can be spoken.
-        long now = MonotonicClock.NowNs();
+        long now = _time.NowNs();
         if (_micStartNs < 0)
         {
             _micStartNs = now;
@@ -218,10 +238,10 @@ public sealed class DuoLiveSession : IAsyncDisposable
             }
             _stages["lateness"].Record(mark.LatenessNs);
             long slot = _clock.SlotNs(seq);
-            long wait = slot - MonotonicClock.NowNs();
+            long wait = slot - _time.NowNs();
             if (wait > 0)
             {
-                await Task.Delay(TimeSpan.FromTicks(wait / 100), cancel).ConfigureAwait(false);
+                await _time.DelayNs(wait, cancel).ConfigureAwait(false);
             }
             if (item.Chunk is not null)
             {
@@ -362,7 +382,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
                 }
                 pushedLast = false;
                 DuoConversationChunk? chunk = null;
-                long started = MonotonicClock.NowNs();
+                long started = _time.NowNs();
                 await _run(() => chunk = _conversation.Next(cancel: stop), stop).ConfigureAwait(false);
                 if (chunk is null)
                 {
@@ -376,13 +396,14 @@ public sealed class DuoLiveSession : IAsyncDisposable
                         continue;
                     }
                     // Nothing to run: wait for a turn or the end without counting the wait as producing.
-                    long idle = MonotonicClock.NowNs();
+                    long idle = _time.NowNs();
+                    Interlocked.Increment(ref _turnWaits);
                     await _wake.WaitAsync(stop).ConfigureAwait(false);
-                    Interlocked.Add(ref _idleNs, MonotonicClock.NowNs() - idle);
+                    Interlocked.Add(ref _idleNs, _time.NowNs() - idle);
                     _idleBefore = true;
                     continue;
                 }
-                long finished = MonotonicClock.NowNs();
+                long finished = _time.NowNs();
                 Interlocked.Add(ref _busyNs, finished - started);
                 Record(chunk);
                 await Publish(Output(chunk, finished), stop).ConfigureAwait(false);
@@ -412,7 +433,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
     {
         // Turns go in the order they start, so the time never steps back even when the conversation has not moved since the last one.
         double at = Math.Max(_lastAt, _conversation.NextChunk * DuoChunkTimings.ChunkMilliseconds / 1000);
-        long started = MonotonicClock.NowNs();
+        long started = _time.NowNs();
         try
         {
             DuoUserTurn turn = pending.Text is { } text ? DuoUserTurn.FromText(at, text) : DuoUserTurn.FromSpeech(at, pending.Speech!);
@@ -435,7 +456,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
         }
         finally
         {
-            Interlocked.Add(ref _busyNs, MonotonicClock.NowNs() - started);
+            Interlocked.Add(ref _busyNs, _time.NowNs() - started);
         }
     }
 
@@ -474,7 +495,7 @@ public sealed class DuoLiveSession : IAsyncDisposable
         // An end after a wait for a turn follows a pause, not a stall: the clock restarts from it as from any chunk after a wait.
         bool afterIdle = _idleBefore;
         _idleBefore = false;
-        return Media(null, isEnd: true, block, end.Video, end.Audio, MonotonicClock.NowNs(), afterIdle);
+        return Media(null, isEnd: true, block, end.Video, end.Audio, _time.NowNs(), afterIdle);
     }
 
     private DuoLiveChunk Media(DuoConversationChunk? chunk, bool isEnd, int block, IReadOnlyList<DuoDecodedBlock> video, float[] decoded, long readyNs,

@@ -19,13 +19,17 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
     public void Dispose() => _harness.Dispose();
 
+    /// <summary>On a virtual clock, so the check does not depend on how busy the machine is: a chunk is produced at no cost in virtual time and each
+    /// wait for a slot moves the clock by exactly that wait. On the wall clock a starved worker made a chunk late enough to rebase the clock; here a
+    /// 300 ms wall-clock stall in one production leaves every slot where it was.</summary>
     [Fact]
     public async Task Outputs_AreReleasedOnePerSlot()
     {
-        FakeConversation fake = new();
-        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, LeadChunks = 1, MaxAheadChunks = 2 });
+        FakeConversation fake = new() { StallAt = 2 };
+        VirtualTime time = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, LeadChunks = 1, MaxAheadChunks = 2 }, time.Source);
         live.PushText("hi there");
-        Stopwatch clock = Stopwatch.StartNew();
+        long started = time.NowNs();
         List<DuoLiveChunk> outputs = await Read(live, 6);
 
         Assert.Equal(Enumerable.Range(0, 6).Select(i => (long)i), outputs.Select(o => o.Sequence));
@@ -34,30 +38,36 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         {
             Assert.Equal(Tick, outputs[i].Pacing!.SlotMs - outputs[i - 1].Pacing!.SlotMs, 3);
         }
-        // Five slots of 60 ms: not faster than the clock (less a timer tick).
-        Assert.True(clock.Elapsed.TotalMilliseconds >= (5 * Tick) - 20, $"{clock.Elapsed.TotalMilliseconds} ms");
+        // Five slots of 60 ms: not faster than the clock.
+        double elapsed = (time.NowNs() - started) / 1e6;
+        Assert.True(elapsed >= 5 * Tick, $"{elapsed} ms");
         Assert.All(outputs, o => Assert.False(o.Pacing!.Late));
     }
 
     /// <summary>With nobody reading, the loop stops after filling the queue: <c>MaxAheadChunks</c> queued and one more finished and waiting to go in.
-    /// Each output read lets exactly one more pull run.</summary>
+    /// Each output read lets exactly one more pull run. Counted in chunks produced, not calls: a pull that finds no turn yet (the worker can poll
+    /// once before the first turn arrives) produces nothing. The waits are signals; the settle after each one can only miss a loop that runs too
+    /// far ahead (the fake produces instantly), never fail one that holds.</summary>
     [Fact]
     public async Task BackPressure_HoldsTheLoopAFixedNumberOfChunksAhead()
     {
         FakeConversation fake = new();
-        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MaxAheadChunks = 2 });
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MaxAheadChunks = 2 }, new VirtualTime().Source);
         live.PushText("hi there");
-        await Task.Delay(400);
-        Assert.Equal(3, fake.NextCalls);
+        await WaitFor(() => fake.NextChunk == 3 && live.Stats().Queued == 2);
+        await Settle();
+        Assert.Equal(3, fake.NextChunk);
         Assert.Equal(2, live.Stats().Queued);
 
         await using IAsyncEnumerator<DuoLiveChunk> reader = live.ReadPacedAsync().GetAsyncEnumerator();
-        Assert.True(await reader.MoveNextAsync());
-        await Task.Delay(300);
-        Assert.Equal(4, fake.NextCalls);
-        Assert.True(await reader.MoveNextAsync());
-        await Task.Delay(300);
-        Assert.Equal(5, fake.NextCalls);
+        Assert.True(await Next(reader));
+        await WaitFor(() => fake.NextChunk == 4);
+        await Settle();
+        Assert.Equal(4, fake.NextChunk);
+        Assert.True(await Next(reader));
+        await WaitFor(() => fake.NextChunk == 5);
+        await Settle();
+        Assert.Equal(5, fake.NextChunk);
     }
 
     [Fact]
@@ -96,11 +106,12 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
     public async Task Turns_StartOnTheConversationClock()
     {
         FakeConversation fake = new(chunksPerTurn: 3);
-        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick });
+        VirtualTime time = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick }, time.Source);
         live.PushText("hi there");
         await Read(live, 3);
-        // However long the wall clock ran, the spoken turn starts where the conversation stands: chunk 3.
-        await Task.Delay(300);
+        // However long the clock ran, the spoken turn starts where the conversation stands: chunk 3.
+        time.Advance(300);
         live.PushUserAudio([.. Silence(0.3), .. Tone(1.0), .. Silence(1.0)]);
         await WaitFor(() => fake.Pushed.Count == 2);
         Assert.Equal(0, fake.Pushed[0].StartSeconds);
@@ -121,14 +132,21 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
     public async Task AWaitForATurn_RestartsTheClockWithoutALateChunk()
     {
         FakeConversation fake = new(chunksPerTurn: 2);
-        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, LeadChunks = 0 });
+        VirtualTime time = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, LeadChunks = 0 }, time.Source);
+        long waitsAtIdle = -1;
+        // Taken when a pull finds the first turn done; the worker then reads the start of its wait and counts it. (It may also have waited
+        // once before the first turn arrived, which is why this counts from here.)
+        fake.OnIdle = () => { if (fake.NextChunk == 2) Interlocked.CompareExchange(ref waitsAtIdle, live.TurnWaits, -1); };
         await using IAsyncEnumerator<DuoLiveChunk> reader = live.ReadPacedAsync().GetAsyncEnumerator();
         live.PushText("hi there");
-        Assert.True(await reader.MoveNextAsync());
-        Assert.True(await reader.MoveNextAsync());
-        await Task.Delay(500);
+        Assert.True(await Next(reader));
+        Assert.True(await Next(reader));
+        // The worker has read the start of its wait for the next turn, so the advance falls inside the wait.
+        await WaitFor(() => Interlocked.Read(ref waitsAtIdle) >= 0 && live.TurnWaits > Interlocked.Read(ref waitsAtIdle));
+        time.Advance(500);
         live.PushText("and you");
-        Assert.True(await reader.MoveNextAsync());
+        Assert.True(await Next(reader));
         DuoLivePacing pacing = reader.Current.Pacing!;
         Assert.True(pacing.AfterIdle);
         Assert.False(pacing.Late);
@@ -146,13 +164,13 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         await using IAsyncEnumerator<DuoLiveChunk> reader = live.ReadPacedAsync().GetAsyncEnumerator();
         for (int i = 0; i < 3; i++)
         {
-            Assert.True(await reader.MoveNextAsync());
+            Assert.True(await Next(reader));
         }
         live.RequestEnd();
-        Assert.True(await reader.MoveNextAsync());
+        Assert.True(await Next(reader));
         Assert.True(reader.Current.IsEnd);
         Assert.Null(reader.Current.Chunk);
-        Assert.False(await reader.MoveNextAsync());
+        Assert.False(await Next(reader));
         Assert.Equal(("client", 1), (live.Stats().EndReason, fake.Ends));
 
         FakeConversation full = new(chunksPerTurn: 2) { EndAfterTurn = "context_limit" };
@@ -195,7 +213,7 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
             Assert.Equal(1, live.Stats().Turns);
             await live.DisposeAsync();
             stoppedAt = conversation.Session.NextChunk;
-            await Task.Delay(200);
+            await Settle();
             Assert.Equal(stoppedAt, conversation.Session.NextChunk);
         }
         Assert.Contains("hello", outputs[0].Chunk!.UserText, StringComparison.Ordinal);
@@ -238,11 +256,16 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
             ChunkMilliseconds = Tick, MaxAheadChunks = 16, MaxPendingTurns = 3, DroppedTurnLimit = 10,
         });
         Task<List<DuoLiveChunk>> reading = Read(live, 10_000);
-        for (int i = 0; i < 40; i++)
+        // Before the flood: the first turn under way and the second queued inside the conversation (each runs 1,000 chunks, so no later turn
+        // can reach it); the flood then fills the session's own queue and drops.
+        live.PushText("turn 0");
+        await WaitFor(() => fake.NextChunk >= 1);
+        live.PushText("turn 1");
+        await WaitFor(() => fake.Pushed.Count == 2);
+        for (int i = 2; i < 40; i++)
         {
             live.PushText($"turn {i}");
             Assert.True(live.Stats().PendingTurns <= 3);
-            await Task.Delay(5);
         }
         List<DuoLiveChunk> outputs = await reading;
         DuoLiveStats stats = live.Stats();
@@ -274,7 +297,7 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
             live.PushText("three");
             while (live.Stats().PendingTurns > 0 || fake.QueuedTurns > 0 || live.Stats().Chunks < fake.Pushed.Count * 2L)
             {
-                Assert.True(await reader.MoveNextAsync());
+                Assert.True(await Next(reader));
             }
         }
         DuoLiveStats stats = live.Stats();
@@ -313,9 +336,10 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
     public async Task MicrophoneCredit_DoesNotBuildUpWhileSilent()
     {
         FakeConversation fake = new();
-        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MicMarginSeconds = 0.5 });
+        VirtualTime time = new();
+        await using DuoLiveSession live = Live(fake, new DuoLiveOptions { ChunkMilliseconds = Tick, MicMarginSeconds = 0.5 }, time.Source);
         live.PushUserAudio(Silence(0.1));
-        await Task.Delay(2_000);
+        time.Advance(2_000);
         live.PushUserAudio(Silence(3.0));
         DuoLiveStats stats = live.Stats();
         long accepted = stats.MicSamples - stats.MicSamplesDropped;
@@ -341,11 +365,31 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         return await live.Notices.ReadAsync(cts.Token);
     }
 
-    private static DuoLiveSession Live(IDuoConversation conversation, DuoLiveOptions options)
+    private static DuoLiveSession Live(IDuoConversation conversation, DuoLiveOptions options, DuoLiveTimeSource? time = null)
     {
-        DuoLiveSession live = new(conversation, options);
+        DuoLiveSession live = new(conversation, options, runner: null, time ?? DuoLiveTimeSource.System);
         live.Start();
         return live;
+    }
+
+    /// <summary>A clock that stands still until the session waits; a wait moves it forward by exactly its length and returns at once.</summary>
+    private sealed class VirtualTime
+    {
+        private long _now = 1_000_000_000;
+
+        public DuoLiveTimeSource Source => new(NowNs, Delay);
+
+        public long NowNs() => Interlocked.Read(ref _now);
+
+        /// <summary>Moves the clock forward by <paramref name="milliseconds"/>.</summary>
+        public void Advance(double milliseconds) => Interlocked.Add(ref _now, (long)(milliseconds * 1e6));
+
+        private Task Delay(long ns, CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            Interlocked.Add(ref _now, ns);
+            return Task.CompletedTask;
+        }
     }
 
     /// <summary>Reads up to <paramref name="count"/> outputs (fewer when the output completes).</summary>
@@ -363,6 +407,12 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         }
         return outputs;
     }
+
+    /// <summary>The next output, or fails after <see cref="Timeout"/> instead of hanging the run.</summary>
+    private static async Task<bool> Next(IAsyncEnumerator<DuoLiveChunk> reader) => await reader.MoveNextAsync().AsTask().WaitAsync(Timeout);
+
+    /// <summary>A short real-time pause before checking that something did NOT happen; it can only miss an extra event, never invent one.</summary>
+    private static Task Settle() => Task.Delay(150);
 
     private static async Task WaitFor(Func<bool> condition)
     {
@@ -397,6 +447,12 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         public double ReportedMs { get; init; } = 1;
 
         public int? FailAt { get; init; }
+
+        /// <summary>Call index whose production first sleeps 300 ms of wall time: a stall the session's own clock must not see.</summary>
+        public int? StallAt { get; init; }
+
+        /// <summary>Runs when a pull finds no turn to work on (the pull returns null).</summary>
+        public Action? OnIdle { get; set; }
 
         public string? EndAfterTurn { get; init; }
 
@@ -445,7 +501,10 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
 
         public DuoConversationChunk? Next(Action<int>? onStep = null, CancellationToken cancel = default)
         {
-            Interlocked.Increment(ref _nextCalls);
+            if (Interlocked.Increment(ref _nextCalls) - 1 == StallAt)
+            {
+                Thread.Sleep(300);
+            }
             cancel.ThrowIfCancellationRequested();
             lock (_gate)
             {
@@ -457,6 +516,7 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
                 if (_remaining <= 0)
                 {
                     EndReason ??= EndAfterTurn;
+                    OnIdle?.Invoke();
                     return null;
                 }
                 if (FailAt == _next)

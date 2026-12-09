@@ -596,7 +596,7 @@ Real bugs surfaced by the parity loop — kept here so the patterns repeat-catch
 
 | Model | Parity | What ran | Commits |
 |---|---|---|---|
-| **Duo v1** (inclusionAI) | 🔬 four tiny-geometry upstream comparisons (L0 layout and mask, L1 DiT forward, L1b cached multi-block rollout with audio, L3 reference-image encode), L3 on the released video VAE, and the Intent protocol's token flow (stand-in model) and text side (released tokenizer); neither the DiT nor the Intent model is compared on released weights, so no model parity | **Against upstream** (CPU, F32, upstream `068e357`, fixtures committed beside their oracle scripts): L0, L1, L1b, L3 and the Intent protocol below. **Synthetic, not parity:** CPU tiny-model cached-vs-dense blocks, session driver, duo_5_17 video and audio stream decoders. CUDA on an RTX 3060 with synthetic weights (JOBs T, U, AF, AG, 2026-11-26): chunk session 3.9e-6 of CPU, audio stream 1e-5, video stream bytes equal. Backbone fit check, header-only, on the released backbone and the 317 realization LoRA modules (JOB BI, 2026-11-27, head 9bf4c2ad2, Passed 1, Failed 0, Skipped 0, 343 ms; #1392 merged as aa133cb7f). | Chunk session and stream decoders on main; the session driver merged as 79ac96501 (#1338) |
+| **Duo v1** (inclusionAI) | 🔬 five tiny-geometry upstream comparisons (L0 layout and mask, L1 DiT forward, L1b cached multi-block rollout with audio, L3 reference-image encode, L3b streamed video and audio decode), L3 on the released video VAE, and the Intent protocol's token flow (stand-in model) and text side (released tokenizer); neither the DiT nor the Intent model is compared on released weights, so no model parity | **Against upstream** (CPU, F32, upstream `068e357`, fixtures committed beside their oracle scripts): L0, L1, L1b, L3, L3b and the Intent protocol below. **Synthetic, not parity:** CPU tiny-model cached-vs-dense blocks, session driver. CUDA on an RTX 3060 with synthetic weights (JOBs T, U, AF, AG, 2026-11-26): chunk session 3.9e-6 of CPU, audio stream 1e-5, video stream bytes equal. Backbone fit check, header-only, on the released backbone and the 317 realization LoRA modules (JOB BI, 2026-11-27, head 9bf4c2ad2, Passed 1, Failed 0, Skipped 0, 343 ms; #1392 merged as aa133cb7f). | Chunk session and stream decoders on main; the session driver merged as 79ac96501 (#1338) |
 
 **L0, layout and mask (`DuoLayoutParityTests`, #1108, 2026-11-24).** Upstream's own `prepare_sequence` and `build_mask` (oracle `tests/python-reference/duo_l0_oracle.py`) on five hand-built cases: groups, per-row positions (to 1e-12), tags, time ids and the causal mask rectangles equal; the flow grid (`DuoSchedule.Grid`, two grids) within 2e-7, one F32 ulp. It compares index arithmetic, not tensors.
 
@@ -679,6 +679,67 @@ None of these is covered here.
 On CUDA the wired path on a default backend equals a `numerics.noTf32` backend bit for bit at both sizes. Commands: `python -I tests/python-reference/duo_l3_reference_oracle.py portrait --src <Duo@068e357> --out portrait.png --commit 068e357…`, then `… real --src <Duo@068e357> --weights <release>/codec/video_vae/model.safetensors --image portrait.png --height 288 --width 384 --out duo_288x384.safetensors` (and `--height 576 --width 768`); then `dotnet test tests/HartsyInference.Diffusion.Tests --filter "FullyQualifiedName~DuoReferenceEncodeRealWeightParityTests"` with `DUO_L3_VAE`, `DUO_L3_IMAGE` and `DUO_L3_REFERENCE` set, the CUDA lane under the GPU lock. What it does not show: a portrait through the whole pipeline (the backbone is not on this PC), a JPEG portrait (the engine's JPEG decode is not libjpeg-turbo), or the rows after the DiT.
 
 On the 4090 box on 2026-12-04 `DuoReferenceEncodeRealWeightParityTests` was not run (`DUO_L3_IMAGE` and `DUO_L3_REFERENCE` need the python oracle with an upstream checkout there); the L3 rows above are the 3060 run.
+
+**L3b, streamed codec decode (`DuoCodecStreamParityTests`, 2026-12-08, CPU, Windows PC, F32).**
+
+How it ran:
+- Oracle: `tests/python-reference/duo_l3b_codec_stream_oracle.py`, on the host's Python 3.12 with torch 2.6.0. It runs upstream's own decode code, unmodified.
+- Upstream checkout: a git clone of github.com/inclusionAI/Duo on the Windows PC at `C:\Users\AI Overlord\Desktop\Projects\duo-upstream-068e357\src` (its `.git` is `...\src\.git`). Verified with `git -C <that folder> rev-parse HEAD`, which printed `068e357ede2bdea233b408645301e522f560da73`, with origin `https://github.com/inclusionAI/Duo.git`. The L1b row used the same checkout.
+- Video: `StreamingVideoCodec` with the `native` backend, the offline codec's default, on the L3 tiny seeded `AutoencoderKLLegacy` (ViT decoder, 16x spatial, 4x temporal, tiles of 64 with overlap at least 16).
+  - Three 5-latent chunks at 64x80 pixels, tiled across: windows of 7 and 12 latents, then the end-of-stream window with the last two latents repeated.
+  - Upstream's GPU decode runs under CUDA bf16 autocast. On the CPU that context is a no-op, so this compares F32 (the oracle answers torch's bf16 capability probe, which fails with CUDA hidden).
+- Audio: `AudioVAE.decode_block` on a tiny seeded `DacAudioVAE` (BigVGAN with the release's rates, so 800 samples per step, width 128).
+  - Three blocks, each decoded alone and cut to the clock's sample count.
+  - Its CUDA moves are redirected to the CPU.
+  - The vocoder's output gain is scaled so 4 of about 136,000 samples reach the final clamp.
+  - Parameters hold bfloat16 values and are stored as BF16; the filter buffers stay F32. The engine reads them widened to F32, as the release's F32 file is read.
+- Engine side: the recipe's own `DuoVideoStreamDecoder.ForH3`, `DuoAudioStreamDecoder.ForH3` (context 0, lookahead 0) and the conversation's per-block trim.
+- Bounds, fixed before measuring: relRMS 1e-5 for each decoder window's float pixels (after upstream's revert and clamp) and each audio block; every RGB byte within one level, at most 0.1 % of bytes apart.
+
+**Engine bug found and fixed (same PR).** `MiniMaxH3VideoVaeDecoder` clamped each spatial tile to [0, 1] before the tile blend and the temporal frame blend. Upstream blends in raw space and clamps once, after assembly.
+- The two differ wherever a tile or chunk overlap holds pixels outside [0, 1].
+- On the tiny model: window 0 at relRMS 4.9e-4 (max abs 2.1e-2 on [0, 1]); 363 of 261,120 RGB bytes of block 0 apart, by up to 9 levels.
+- The clamp now runs once, at the end of `Decode`. The pixel denormalisation is folded linearly into the projection, so the result is exact.
+- Every decode through this class is affected, only in tile and frame overlaps where values cross the clamp: Duo, the H3 video route and the H3 image route. The size of the change on released weights is not measured.
+- The clamp is a host loop over the assembled pixels, which both blends leave in host memory. It takes no backend, so it cannot upload the clip or allocate a device copy; that is verified by construction, and neither CUDA nor Vulkan ran this.
+- Four tests fail with the old clamp:
+  - the window test;
+  - the stream test;
+  - `ATiledSingleFrameDecodeClampsAfterTheBlend` (one latent frame through the tiled decode, the single-frame branch an image decode takes; 8.8e-8 after the fix);
+  - `AMultiChunkDecodeClampsAfterTheFrameBlend` (12 latents at 64x64: one spatial tile and three temporal chunks, so only the frame blend separates the two clamp orders; 9.9e-8 after the fix).
+- Before it compares, each test asserts from the fixture that upstream's own `blend` calls received overlap values outside [0, 1] after the denormalize. The oracle counts them by wrapping the model's `blend`:
+  - the frame-blend test: 3,968 in frame overlaps and no tile blend;
+  - the windows: 17,563, 35,071 and 34,951 in tile overlaps; 5,234 and 5,188 in the frame overlaps of windows 1 and 2 (window 0 is one chunk).
+- Every reference clamps once, after assembly, so the fix is unconditional:
+  - Upstream's codec (`duo/models/codecs/_vae_runtime/native_vae/video_vae/klvae.py` @068e357): tiles blend raw at lines 272 and 274 (`_assemble_tiles`), frames blend raw at 676 and 801. The only clamp is `processor.revert_tensor` (`processor.py`:248), called on the assembled decode (`video.py`:199).
+  - ComfyUI (`comfy/ldm/minimax/vae.py` at commit 4bfb6f835adb046b3759a8cf7d1049f1bd07eb66, which the H3 routes were checked against; no local checkout exists, so these lines were read from github.com/comfyanonymous/ComfyUI at that commit through the GitHub API on 2026-12-08): the canvas blend at 796 and 798 and the frame blend at 948 run on raw output. The clamp is in `_finalize_pixels` (660), applied after them (925 for video, 1008 for a still, which `H3ImageVAE` and `MiniMaxH3ImageVAE` use).
+- Unaffected: a decode with one spatial tile and one temporal chunk, where the clamp is pointwise and commutes. That covers an H3 image no larger than 256 px on either side, since stills have no frame blend.
+- Affected: any image larger than 256 px on a side (tiles of 256 with overlap at least 64), and any video decode of more than one temporal chunk.
+- H3 evidence recorded with the per-tile clamp, which stands as recorded; any number computed from decoded pixels could move slightly in overlaps:
+  - the MiniMax-H3 row's real-weight generations (2026-08-03; the 2026-08-30/31 Swarm runs) and its FL2VA canary SSIM figures (0.82688; 0.86641 against 0.61862);
+  - Duo's released-weight runs (JOB BL to B1e, JOB Q, the 2026-12 conversations, J2's pictures).
+- Not affected as comparisons: `MiniMaxH3VaeTileOrderGpuTests` (two tile orders of the same code) and the Duo stream decoders' CUDA-against-CPU checks (JOBs AF and AG). The L3 encode rows involve no decoder.
+
+After the fix:
+
+| Stream | What | relRMS | Max abs |
+|---|---|---|---|
+| Video | window 0 (7 latents, 22 frames) | 1.0e-7 | 2.7e-7 |
+| Video | window 1 (12 latents, 39 frames) | 9.9e-8 | 2.8e-7 |
+| Video | window 2 (end of stream, 39 frames) | 9.8e-8 | 3.0e-7 |
+| Video | published RGB, blocks 0 / 1 / 2 | 4 / 0 / 1 of 261,120 bytes apart, one level each | |
+| Audio | blocks 0 / 1 / 2 | 8.7e-6 / 8.8e-6 / 8.2e-6 | 1.4e-5 to 1.8e-5 |
+
+The publish schedule equals upstream's native backend: nothing on the first chunk, the previous block on each later chunk, the last block at the end.
+
+*What it does not show:*
+- upstream's live server's `solarx` video decoder (`serving/intent_codec_worker.py`): an immediate, KV-cached, bf16 decoder that the engine does not implement;
+- released codec weights or the release's sizes, and bf16;
+- CUDA;
+- spatial tiling on both axes (the frame is one tile high);
+- a portrait or DiT output as input (the latents are random).
+
+The audio bound of 1e-5 is the project's existing bound for the Duo audio stream (JOB AG, CUDA against CPU). The worst block, 8.8e-6, leaves a margin of about 12 %, measured on one CPU on net10.0. Separately, the H3 audio decoder passes biases to the vocoder uncast, so a BF16 audio-VAE file would decode wrongly. The released Duo audio VAE is F32 throughout (1,087 tensors, read 2026-12-08), so the release is not affected.
 
 **Intent protocol against upstream's own code, no model numerics (`DuoIntentProtocolTraceTests`, `DuoIntentRealTokenizerTests`, B5, PR #1614, measured at `b2746d4d7`, 2026-12-04, CPU, Windows PC).** Upstream's `StreamingIntent` (`duo/models/intent/streaming.py` at `068e357`, the path the released demo runs), its `alignment.py` and `speech_crop`, imported unmodified by `tests/python-reference/duo_intent_protocol_oracle.py` on the host's Python 3.12 (torch 2.6.0, transformers 4.41.0 for the tokenizer only) with the model replaced by a scripted stand-in whose rows are (token id, cache position). Two scenarios, 24 chunks in all (forced waits under the speech gate, speaking, a wait followed by text, an empty reply, an invalid first token, a truncated reply, a cache rebuild after a decoded reply re-tokenizes differently, the four-wait reply end, a second request): every forwarded segment (ids, start, stop, selected rows, which chunks' video), every committed and raw token list, decision source, gate, reply count and selected row equal the engine's `DuoIntentStream`, as do the system prefix ids and its 51 and 78 shared rows, and the 1,800 user-turn timestamps (Python's half-even `.1f`). With the released tokenizer (`intent_adapter/tokenizer.json` of Duo-1.0-causal-base@345945e, sha256 `08a5d3b4…`, not committed): the system prefix and its selected rows for a Chinese and an English description (16 of 74 and 26 of 82 tokens), two rendered conversation turns with video runs (228 and 375 ids, and their decoding), two decomposed-Unicode strings (NFC normalizer), and the alignment, chunk texts, crop and gate of an English and a Chinese transcript equal upstream's. The real adapter file reads (257 LoRA modules, rank 8, alpha 16, 4 trained rows) and passes the manifest's checks (`DuoIntentAdapterTests`, `DUO_INTENT_ADAPTER_DIR`). *What it does not show:* any model output. The LoRA, the vocabulary cut and the replaced rows are checked only against the engine's own F32 merge on the tiny Qwen3-VL (`Qwen3VlTextAdapterTests`, relRMS 0.8 to 4.1e-7, bound 1e-5), and the stream's rows (incremental, with rewinds and fallbacks) equal one forward over its final tokens bit for bit on a tiny random model (`DuoIntentStreamModelTests`); no transformers + PEFT tiny-model run exists (it needs transformers ≥ 4.57 and peft, not installed here), and the 32B Intent has not run on released weights. The video frames reach the Intent through the engine's bilinear resize where upstream's processor is bicubic, so frame-path token identity is not claimed. The LoRA adjuncts have run only on the CPU backend; on CUDA and Vulkan the graph-decode composed path and the low-VRAM `QuantizedMatMul` route have not been checked to apply an adjunct. **Intent fit (B8, 2026-12-04, PR #1618 head `14168acf7`, CPU, Windows PC, tiny random models, `Qwen3VlQuantizedLoadTests`, `DuoIntentModelOpenTests`):** the adapter on a Q4_K base (cut vocabulary, replaced rows, LoRA on q, k, v, o and the head) equals a hand merge into the cache's own rounded weights at relRMS 2.0 to 2.8e-7 (bound 1e-5); a CPU widening, so a packed GEMM with an adjunct is still unchecked on any device (a CUDA test is written, not run). No released-weight Intent run yet ([details](../Research/DUO_V1_WEIGHTS.md#intent-fit-b8-built-2026-12-04-not-yet-run-on-released-weights)).
 

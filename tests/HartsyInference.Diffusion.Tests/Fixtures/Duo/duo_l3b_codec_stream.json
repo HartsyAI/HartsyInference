@@ -1,0 +1,201 @@
+{
+ "source": "inclusionAI/Duo",
+ "commit": "068e357ede2bdea233b408645301e522f560da73",
+ "oracle": "tests/python-reference/duo_l3b_codec_stream_oracle.py",
+ "argv": [
+  "--src",
+  "<Duo checkout @ commit>",
+  "--out",
+  "<out dir>",
+  "--commit",
+  "068e357ede2bdea233b408645301e522f560da73"
+ ],
+ "torch": "2.6.0+cu124",
+ "seed": 20261209,
+ "video": {
+  "chunks": 3,
+  "latent_hw": [
+   4,
+   5
+  ],
+  "pixel_stride": 4,
+  "schedule": [
+   {
+    "call": 0,
+    "kind": "chunk",
+    "blocks": [],
+    "windows": []
+   },
+   {
+    "call": 1,
+    "kind": "chunk",
+    "blocks": [
+     0
+    ],
+    "windows": [
+     7
+    ]
+   },
+   {
+    "call": 2,
+    "kind": "chunk",
+    "blocks": [
+     1
+    ],
+    "windows": [
+     12
+    ]
+   },
+   {
+    "call": 3,
+    "kind": "end",
+    "blocks": [
+     2
+    ],
+    "windows": [
+     12
+    ]
+   }
+  ],
+  "windows": 3,
+  "overlap_values_outside_unit": {
+   "windows": [
+    {
+     "frames": 0,
+     "tiles": 17563
+    },
+    {
+     "frames": 5234,
+     "tiles": 35071
+    },
+    {
+     "frames": 5188,
+     "tiles": 34951
+    }
+   ],
+   "still": {
+    "frames": 0,
+    "tiles": 2469
+   },
+   "temporal": {
+    "frames": 3968,
+    "tiles": 0
+   }
+  },
+  "config": {
+   "in_channels": 3,
+   "out_ch": 3,
+   "ch": 32,
+   "embed_dim": 24,
+   "z_channels": 24,
+   "use_3d_conv": true,
+   "num_res_blocks": 1,
+   "ch_mult": [
+    1,
+    1,
+    1,
+    1,
+    2
+   ],
+   "space_down": [
+    2,
+    2,
+    2,
+    2,
+    1
+   ],
+   "space_up": [
+    1,
+    2,
+    2,
+    2,
+    2
+   ],
+   "time_down": [
+    1,
+    2,
+    2,
+    1,
+    1
+   ],
+   "padding_mode": "reflect",
+   "use_t_isolated_gn": true,
+   "causal_encoder": true,
+   "causal_decoder": false,
+   "use_vit_decoder": true,
+   "vit_decoder_kwargs": {
+    "dim_head": 8,
+    "heads": 2,
+    "num_layers": 1,
+    "ffn_activation_fn": "silu",
+    "ffn_use_gated": true,
+    "norm_affine": true,
+    "norm_type": "rms_norm",
+    "qk_norm_affine": false,
+    "qk_norm_type": "rms_norm",
+    "rope_dim_ratio": 0.75,
+    "rope_theta": 100.0
+   },
+   "pixel_norm_type": "imagenet"
+  },
+  "forward": {
+   "clip_length": 17,
+   "token_drop": 3,
+   "encoder_tiling": true,
+   "decoder_tiling": true,
+   "parallel_tiling": false,
+   "tile_size": 64,
+   "tile_overlap_min": 16
+  },
+  "precision": "float32 on the CPU; upstream's GPU decode runs under CUDA bf16 autocast"
+ },
+ "audio": {
+  "config": {
+   "encoder_dim": 4,
+   "encoder_rates": [
+    2,
+    4,
+    4,
+    5,
+    5
+   ],
+   "latent_dim": 16,
+   "decoder_dim": 128,
+   "decoder_rates": [
+    5,
+    5,
+    2,
+    2,
+    2,
+    2,
+    2
+   ],
+   "sample_rate": 32000,
+   "vae_latent_channels": 32,
+   "attn_proj": false,
+   "decoder_type": "bigvgan"
+  },
+  "conv_post_gain_scale": 0.0073573748038877245,
+  "blocks": [
+   {
+    "block": 0,
+    "samples": 22667,
+    "raw_samples": 23200,
+    "peak": 1.0
+   },
+   {
+    "block": 1,
+    "samples": 22667,
+    "raw_samples": 23200,
+    "peak": 0.949220597743988
+   },
+   {
+    "block": 2,
+    "samples": 22666,
+    "raw_samples": 23200,
+    "peak": 1.0
+   }
+  ],
+  "clamped_samples": 4
+ }
+}

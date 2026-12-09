@@ -4,7 +4,9 @@ namespace HartsyInference.Engine.Recipes;
 /// register every music family, validated when it loads.</summary>
 public static class MusicRecipeRegistry
 {
-    private static readonly List<IMusicRecipe> _recipes = Validated(BuildDefaults());
+    // Resolve walks an immutable snapshot; Register swaps in a new one under the lock, so neither sees a half-done change.
+    private static readonly object _registerLock = new();
+    private static IMusicRecipe[] _recipes = [.. Validated(BuildDefaults())];
 
     /// <summary>The families this build ships, captured before <see cref="Register"/> can add to them.</summary>
     public static IReadOnlyList<string> DefaultNames { get; } = [.. _recipes.Select(r => r.Name)];
@@ -12,7 +14,7 @@ public static class MusicRecipeRegistry
     /// <summary>The recipe that handles <paramref name="familyId"/>, or null when none is registered.</summary>
     public static IMusicRecipe? Resolve(string familyId)
     {
-        foreach (IMusicRecipe recipe in _recipes)
+        foreach (IMusicRecipe recipe in Volatile.Read(ref _recipes))
         {
             if (recipe.Matches(familyId))
                 return recipe;
@@ -29,11 +31,14 @@ public static class MusicRecipeRegistry
         {
             throw new ArgumentException($"Recipe '{recipe.Name}' is invalid: {string.Join(" ", problems)}", nameof(recipe));
         }
-        _recipes.Insert(0, recipe);
+        lock (_registerLock)
+        {
+            Volatile.Write(ref _recipes, [recipe, .. _recipes]);
+        }
     }
 
     /// <summary>The music families a recipe currently covers.</summary>
-    public static IReadOnlyCollection<string> RegisteredNames => _recipes.Select(r => r.Name).ToList();
+    public static IReadOnlyCollection<string> RegisteredNames => Volatile.Read(ref _recipes).Select(r => r.Name).ToList();
 
     /// <summary>Refuses to serve a built-in registry whose declarations break their own contract.</summary>
     private static List<IMusicRecipe> Validated(List<IMusicRecipe> recipes)

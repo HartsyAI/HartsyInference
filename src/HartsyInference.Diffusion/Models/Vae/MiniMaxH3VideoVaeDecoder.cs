@@ -111,14 +111,32 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         if (_config.Decoder2D && zt != 1)
             throw new ArgumentException($"The 2D decoder takes one latent frame; got {zt}.", nameof(latent));
         using Tensor z = Denormalize(backend, latent, zt, zh, zw);
+        Tensor pixels;
         if (zt > 1)
         {
-            return DecodeTemporal(backend, z, zt, zh, zw);
+            pixels = DecodeTemporal(backend, z, zt, zh, zw);
         }
+        else
+        {
+            int height = zh * _config.VaeRatio, width = zw * _config.VaeRatio;
+            using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor: blockMajor);
+            pixels = SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
+        }
+        // Clamped once, after the tile and frame blends, as upstream reverts and clamps the assembled decode.
+        ClampAssembled(pixels);
+        return pixels;
+    }
 
-        int height = zh * _config.VaeRatio, width = zw * _config.VaeRatio;
-        using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor: blockMajor);
-        return SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
+    /// <summary>Clamps the assembled pixels to [-1, 1] in place on the host, where the blends left them. It takes no backend, so it never uploads
+    /// the clip or allocates a device copy of it.</summary>
+    private static void ClampAssembled(Tensor pixels)
+    {
+        float* p = (float*)pixels.DataPointer;
+        long n = pixels.ElementCount;
+        for (long i = 0; i < n; i++)
+        {
+            p[i] = Math.Clamp(p[i], -1f, 1f);
+        }
     }
 
     /// <summary>Frames <see cref="Decode"/> emits for a latent of <paramref name="latentFrames"/> tokens.</summary>
@@ -538,7 +556,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         }
     }
 
-    /// <summary>The per-tile suffix: the final norm, the projection head, the clamp to [-1, 1], and the unpatchify to pixels.</summary>
+    /// <summary>The per-tile suffix: the final norm, the projection head mapped to [-1, 1] (unclamped; <see cref="Decode"/> clamps after the
+    /// blends), and the unpatchify to pixels.</summary>
     private Tensor FinishTile(IBackend backend, Tensor h, int zt, int zh, int zw)
     {
         int n = zt * zh * zw;
@@ -550,7 +569,6 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         backend.Linear(projFull, normed, _projOutW!, _projOutB);
         using Tensor patches = new Tensor(new TensorShape(n, _config.PatchDim), DType.F32);
         backend.SliceRows(patches, projFull, 0);
-        backend.Clamp(patches, patches, 0f, 1f);
         backend.Scale(patches, patches, 2f);
         backend.AddScalar(patches, patches, -1f);
         return Unpatchify(patches, zt, zh, zw);
