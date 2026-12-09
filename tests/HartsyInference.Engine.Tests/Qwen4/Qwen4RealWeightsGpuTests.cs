@@ -35,6 +35,8 @@ namespace HartsyInference.Engine.Tests.Qwen4;
 /// contexts.</item>
 /// <item><c>QWEN4_TOKENS</c>: probe steps, default 32 (at most the forced ids' count when forcing).</item>
 /// <item><c>QWEN4_DECODE</c>: <c>cached</c> (default, one new row per step) or <c>recompute</c> (the whole context each step).</item>
+/// <item><c>QWEN4_MAX_PASS_ROWS</c>: a cap on the rows of one trunk pass (<see cref="Qwen4Model.MaxPassRows"/>) for the probe and chat facts, so a
+/// prefill runs 1 row at a time (the decode route), 8 on the small-m route, or unbounded when unset.</item>
 /// <item><c>QWEN4_PROBE_OUT</c>, <c>QWEN4_LOGITS_OUT</c>, <c>QWEN4_CHAT_OUT</c>: the probe JSON, every step's logits as little-endian F32
 /// <c>[steps, vocab]</c>, and the chat report. Relative paths resolve against the repository root.</item>
 /// <item><c>QWEN4_CHAT_TOKENS</c>: the reply limit per chat prompt, default 160.</item>
@@ -70,6 +72,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
         TextDeviceSlot slot = loaded.Slot();
         Qwen4SsmModel model = (Qwen4SsmModel)slot.SsmModel!.Model;
+        using PassRowsScope passRows = new(model.Trunk);
         IBackend backend = slot.Backend!;
         IBackend[] stageBackends = StageBackends(slot);
         int vocab = model.VocabSize;
@@ -162,6 +165,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
     public async Task Chat_ThroughTextService_AnswersStreamedAndOneShot()
     {
         LoadInfo load = await loaded.EnsureLoadedAsync();
+        using PassRowsScope passRows = new(((Qwen4SsmModel)loaded.Slot().SsmModel!.Model).Trunk);
         int maxTokens = ReadPositive("QWEN4_CHAT_TOKENS", DefaultChatTokens);
         string? outPath = ResolveOutput("QWEN4_CHAT_OUT");
         StringBuilder report = new();
@@ -360,6 +364,22 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         if (string.IsNullOrWhiteSpace(raw) || raw.Equals("cached", StringComparison.OrdinalIgnoreCase)) return false;
         if (raw.Equals("recompute", StringComparison.OrdinalIgnoreCase)) return true;
         throw new InvalidOperationException($"QWEN4_DECODE must be cached or recompute, got '{raw}'.");
+    }
+
+    /// <summary>Applies <c>QWEN4_MAX_PASS_ROWS</c> to a trunk for the scope of one fact and restores the previous cap after it.</summary>
+    private sealed class PassRowsScope : IDisposable
+    {
+        private readonly Qwen4Model _trunk;
+        private readonly int _previous;
+
+        public PassRowsScope(Qwen4Model trunk)
+        {
+            _trunk = trunk;
+            _previous = trunk.MaxPassRows;
+            _trunk.MaxPassRows = ReadPositive("QWEN4_MAX_PASS_ROWS", _previous);
+        }
+
+        public void Dispose() => _trunk.MaxPassRows = _previous;
     }
 
     private static int ReadPositive(string variable, int fallback)
