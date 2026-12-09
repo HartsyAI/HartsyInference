@@ -26,6 +26,25 @@ internal static class DuoOutOfVramRetry
         return call();
     }
 
+    /// <summary>One block's step callback for a call that may be retried: the retry reports only the steps past those already reported, so progress
+    /// never goes back.</summary>
+    public static Action<int>? Forward(Action<int>? onStep)
+    {
+        if (onStep is null)
+        {
+            return null;
+        }
+        int reported = 0;
+        return step =>
+        {
+            if (step > reported)
+            {
+                reported = step;
+                onStep(step);
+            }
+        };
+    }
+
     /// <summary>A release that fails does not hide the out-of-memory error, so the engine's recovery still runs.</summary>
     private static bool Released(Func<bool>? release)
     {

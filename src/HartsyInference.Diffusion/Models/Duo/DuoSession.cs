@@ -99,9 +99,10 @@ public sealed class DuoSession
         for (int block = 0; block < blocks; block++)
         {
             int done = block * run.Steps;
+            Action<int>? blockStep = DuoOutOfVramRetry.Forward(onStep is null ? null : step => onStep(done + step));
             (float[] rows, float[] audioRows) = DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"block {block}",
                 () => _chunks.GenerateBlock(block, run.BodyText[block], run.NoiseVideo[block], run.NoiseAudio[block], run.Steps, run.Shift,
-                    onStep is null ? null : step => onStep(done + step), cancel, run.Renoise?[block]));
+                    blockStep, cancel, run.Renoise?[block]));
             using (Tensor chunk = Chunk(rows, block))
             {
                 video.AddRange(Decode(DuoCodecKind.Video, _video.NextChunkDecodes, () => _video.OnChunk(chunk)));

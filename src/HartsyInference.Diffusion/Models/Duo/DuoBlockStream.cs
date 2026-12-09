@@ -88,8 +88,9 @@ public sealed class DuoBlockStream
         }
         _chunks.PlaceBlock(block, input);
         long start = Stopwatch.GetTimestamp();
+        Action<int>? blockStep = DuoOutOfVramRetry.Forward(onStep);
         (float[] rows, float[] audioRows) = DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"block {block}",
-            () => _chunks.GenerateBlock(block, bodyText, noiseVideo, noiseAudio, steps, shift, onStep, cancel, renoise));
+            () => _chunks.GenerateBlock(block, bodyText, noiseVideo, noiseAudio, steps, shift, blockStep, cancel, renoise));
         double denoise = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         start = Stopwatch.GetTimestamp();
         IReadOnlyList<DuoDecodedBlock> video;

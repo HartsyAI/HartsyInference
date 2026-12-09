@@ -26,10 +26,15 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     /// <summary>The smaller decoder's weights, which an audio decode places beside a resident video decoder.</summary>
     public long OtherCodecBytes { get; init; }
 
+    /// <summary>The largest DiT weight: a streamed DiT uploads it for one operation, so a denoise beside a resident decoder holds it too. The forward
+    /// terms count scratch only.</summary>
+    public long StreamedDitUploadBytes { get; init; }
+
     /// <summary>The history and a cached forward.</summary>
     public long DenoisePeakBytes => HistoryBytes + ForwardBytes;
 
-    /// <summary>A run that keeps the video decoder resident: a denoise beside it, or a decode with the other decoder placed beside it.</summary>
+    /// <summary>A run that keeps the video decoder resident beside a resident DiT: a denoise beside it, or a decode with the other decoder placed
+    /// beside it. With the DiT streamed, <see cref="StreamedDitUploadBytes"/> comes on top.</summary>
     public long ResidentPeakBytes => Math.Max(DenoisePeakBytes + CodecBytes, PlacedDecodePeakBytes + OtherCodecBytes);
 
     /// <summary>A decode with its decoder's weights placed.</summary>
@@ -88,16 +93,49 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     /// <see cref="PlacementMarginBytes"/> to spare (null fits).</summary>
     public bool PlacesCodecs(long? available) => available is not long free || PlacedDecodePeakBytes + PlacementMarginBytes <= free;
 
-    /// <summary>Where the run keeps the video decoder: resident when <see cref="ResidentPeakBytes"/> fits <paramref name="available"/> with
-    /// <see cref="PlacementMarginBytes"/> to spare and <paramref name="perCall"/> does not force per-call placement; otherwise as
-    /// <see cref="PlacesCodecs"/> says. A backend that reports no memory figure keeps it resident.</summary>
-    public DuoDecoderPlacement Placement(long? available, bool perCall)
+    /// <summary>The video decoder placed for each decode call (<paramref name="why"/> says why it is not kept), or uploaded per operation when a
+    /// placed decode does not fit (<see cref="PlacesCodecs"/>).</summary>
+    public DuoDecoderDecision PerCall(long? available, string why) => PlacesCodecs(available)
+        ? new(DuoDecoderPlacement.PerCall, $"placed per call: {why}")
+        : new(DuoDecoderPlacement.Streamed, "uploaded per operation (slower): a placed decode does not fit");
+
+    /// <summary>Where a run keeps the video decoder. Resident only when all of these hold, otherwise as <see cref="PerCall"/> says:
+    /// <list type="bullet">
+    /// <item>the backend reports a memory figure (<paramref name="available"/> is not null);</item>
+    /// <item><paramref name="residentAllowed"/> (<paramref name="notAllowed"/> is the reason given when it is not);</item>
+    /// <item><see cref="ResidentPeakBytes"/>, with <see cref="StreamedDitUploadBytes"/> when the DiT streams, fits with
+    /// <see cref="PlacementMarginBytes"/> to spare;</item>
+    /// <item>it does not cost the DiT its residency: <paramref name="ditStays"/> says whether the DiT stays resident beside a run peak, and a DiT
+    /// that stays beside the per-call peak must stay beside the resident one.</item>
+    /// </list></summary>
+    public DuoDecoderDecision Decide(long? available, bool residentAllowed, string notAllowed, Func<long, bool> ditStays)
     {
-        if (!perCall && (available is not long free || ResidentPeakBytes + PlacementMarginBytes <= free))
+        ArgumentNullException.ThrowIfNull(ditStays);
+        if (!PlacesCodecs(available))
         {
-            return DuoDecoderPlacement.Resident;
+            return PerCall(available, notAllowed);
         }
-        return PlacesCodecs(available) ? DuoDecoderPlacement.PerCall : DuoDecoderPlacement.Streamed;
+        if (available is not long free)
+        {
+            return PerCall(available, "the backend reports no memory figure");
+        }
+        if (!residentAllowed)
+        {
+            return PerCall(available, notAllowed);
+        }
+        bool ditResident = ditStays(PeakBytes(DuoDecoderPlacement.PerCall));
+        long need = ResidentPeakBytes + (ditResident ? 0 : StreamedDitUploadBytes);
+        string figures = $"{Gb(need)} with it resident ({(ditResident ? "DiT resident" : $"DiT streamed, {Gb(StreamedDitUploadBytes)} per upload")}, "
+            + $"+{Gb(PlacementMarginBytes)} margin) against {Gb(free)} available";
+        if (need + PlacementMarginBytes > free)
+        {
+            return PerCall(available, "resident does not fit, " + figures);
+        }
+        if (ditResident && !ditStays(PeakBytes(DuoDecoderPlacement.Resident)))
+        {
+            return PerCall(available, "keeping it would stream the DiT, " + figures);
+        }
+        return new DuoDecoderDecision(DuoDecoderPlacement.Resident, "resident for the run: " + figures);
     }
 
     /// <summary>The run's peak with the decoders kept as <paramref name="placement"/> says.</summary>
@@ -109,14 +147,14 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     };
 
     /// <summary>Refuses a run whose denoise, or whose decode even with its weights unplaced, passes the memory the backend can still hand out, before
-    /// any work. Returns where the video decoder is kept (<see cref="Placement"/>). A backend that reports no memory figure is not checked.</summary>
+    /// any work. Returns whether the decoders' weights are placed. A backend that reports no memory figure is not checked.</summary>
     /// <exception cref="ArgumentException">The run does not fit.</exception>
-    public DuoDecoderPlacement RequireFits(DeviceMemoryUsage memory, int width, int height, bool perCall)
+    public bool RequireFits(DeviceMemoryUsage memory, int width, int height)
     {
         long? available = Available(memory);
         if (available is not long free || (DenoisePeakBytes <= free && StreamedDecodePeakBytes <= free))
         {
-            return Placement(available, perCall);
+            return PlacesCodecs(available);
         }
         bool decode = StreamedDecodePeakBytes - free >= DenoisePeakBytes - free;
         throw new ArgumentException(
@@ -127,26 +165,11 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     }
 
     /// <summary>A one-line summary for the log, in decimal GB like the rest of Duo's memory lines, ending with where the video decoder is kept and
-    /// why, against <paramref name="available"/> (null: the backend reports no figure). <paramref name="perCallReason"/> names what forced
-    /// per-call placement (default: the knob).</summary>
-    public string Describe(DuoDecoderPlacement placement, long? available, bool perCall, string? perCallReason = null) =>
+    /// why (<paramref name="decoder"/>).</summary>
+    public string Describe(DuoDecoderDecision decoder) =>
         $"history {Gb(HistoryBytes)}, denoise peak {Gb(DenoisePeakBytes)}, decode peak {Gb(PlacedDecodePeakBytes)} with the decoder weights placed "
         + $"({Gb(CodecBytes)}) or {Gb(StreamedDecodePeakBytes)} uploading them per operation (decode scratch {Gb(DecodeBytes)}, headroom "
-        + $"{Gb(DecodeHeadroomBytes)}); video decoder " + Reason(placement, available, perCall, perCallReason);
-
-    private string Reason(DuoDecoderPlacement placement, long? available, bool perCall, string? perCallReason)
-    {
-        string against = available is long free
-            ? $" {Gb(ResidentPeakBytes)} with it resident (+{Gb(PlacementMarginBytes)} margin) against {Gb(free)} available"
-            : " (the backend reports no memory figure)";
-        return placement switch
-        {
-            DuoDecoderPlacement.Resident => "resident for the run:" + against,
-            DuoDecoderPlacement.PerCall when perCall => $"placed per call ({perCallReason ?? "vram.duoDecoderPerCall"})",
-            DuoDecoderPlacement.PerCall => "placed per call: resident does not fit," + against,
-            _ => "uploaded per operation (slower): a placed decode does not fit",
-        };
-    }
+        + $"{Gb(DecodeHeadroomBytes)}); video decoder " + (decoder ?? throw new ArgumentNullException(nameof(decoder))).Reason;
 
     private static string Gb(long bytes) => string.Create(CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 }

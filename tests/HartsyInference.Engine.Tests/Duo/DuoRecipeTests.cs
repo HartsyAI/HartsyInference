@@ -712,22 +712,34 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
 
         // Short of the run with its decode unplaced is refused; the pool's unused reserve counts as available; no figure means no check.
         ArgumentException error = Assert.Throws<ArgumentException>(
-            () => plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, -1, -1, -1, -1), 64, 64, perCall: true));
+            () => plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, -1, -1, -1, -1), 64, 64));
         Assert.Contains(DuoRecipePipeline.WindowFramesKey, error.Message, StringComparison.Ordinal);
-        Assert.Equal(needed >= plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes ? DuoDecoderPlacement.PerCall : DuoDecoderPlacement.Streamed,
-            plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, 10, 9, 0, 0), 64, 64, perCall: true));
+        Assert.Equal(needed >= plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes, plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, 10, 9, 0, 0), 64, 64));
         long placed = Math.Max(needed, plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes);
-        Assert.Equal(DuoDecoderPlacement.PerCall, plan.RequireFits(new DeviceMemoryUsage(placed, 2 * placed, -1, -1, -1, -1), 64, 64, perCall: true));
-        Assert.Equal(DuoDecoderPlacement.PerCall, plan.RequireFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), 64, 64, perCall: true));
+        Assert.True(plan.RequireFits(new DeviceMemoryUsage(placed, 2 * placed, -1, -1, -1, -1), 64, 64));
+        Assert.True(plan.RequireFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), 64, 64));
 
-        // Resident for the run: the denoise beside the decoder, or a decode with the other decoder placed too, with the margin to spare.
-        long resident = plan.ResidentPeakBytes + DuoMemoryPlan.PlacementMarginBytes;
-        Assert.Equal(Math.Max(plan.DenoisePeakBytes + plan.CodecBytes, plan.PlacedDecodePeakBytes + plan.OtherCodecBytes), plan.ResidentPeakBytes);
-        Assert.Equal(DuoDecoderPlacement.Resident, plan.RequireFits(new DeviceMemoryUsage(resident, 2 * resident, -1, -1, -1, -1), 64, 64, perCall: false));
-        Assert.NotEqual(DuoDecoderPlacement.Resident,
-            plan.RequireFits(new DeviceMemoryUsage(resident - 1, 2 * resident, -1, -1, -1, -1), 64, 64, perCall: false));
-        Assert.Equal(DuoDecoderPlacement.Resident, plan.Placement(available: null, perCall: false));
-        Assert.Equal(DuoDecoderPlacement.PerCall, plan.Placement(available: null, perCall: true));
+        // The video decoder stays resident only with a memory figure, where it is allowed, when it fits with a streamed DiT's per-op upload, and
+        // when it does not cost the DiT its residency.
+        DuoMemoryPlan kept = plan with { OtherCodecBytes = 1L << 10, StreamedDitUploadBytes = 1L << 20 };
+        Assert.Equal(Math.Max(kept.DenoisePeakBytes + kept.CodecBytes, kept.PlacedDecodePeakBytes + kept.OtherCodecBytes), kept.ResidentPeakBytes);
+        static bool Streams(long peak) => false;
+        long streamedFit = kept.ResidentPeakBytes + kept.StreamedDitUploadBytes + DuoMemoryPlan.PlacementMarginBytes;
+        Assert.Equal(DuoDecoderPlacement.Resident, kept.Decide(streamedFit, true, "", Streams).Placement);
+        Assert.Contains("resident for the run", kept.Decide(streamedFit, true, "", Streams).Reason, StringComparison.Ordinal);
+        Assert.Equal(DuoDecoderPlacement.PerCall, kept.Decide(streamedFit - 1, true, "", Streams).Placement);
+        Assert.Equal(DuoDecoderPlacement.Resident, kept.Decide(streamedFit - kept.StreamedDitUploadBytes, true, "", _ => true).Placement);
+        DuoDecoderDecision noFigure = kept.Decide(null, true, "", Streams);
+        Assert.Equal(DuoDecoderPlacement.PerCall, noFigure.Placement);
+        Assert.Contains("no memory figure", noFigure.Reason, StringComparison.Ordinal);
+        DuoDecoderDecision notAllowed = kept.Decide(1L << 50, false, "not on CUDA", Streams);
+        Assert.Equal(DuoDecoderPlacement.PerCall, notAllowed.Placement);
+        Assert.Contains("not on CUDA", notAllowed.Reason, StringComparison.Ordinal);
+        // A DiT that stays resident beside the per-call peak but not beside the resident one keeps the decoder per call.
+        DuoDecoderDecision ditFirst = kept.Decide(1L << 50, true, "", peak => peak <= kept.PeakBytes(DuoDecoderPlacement.PerCall));
+        Assert.Equal(DuoDecoderPlacement.PerCall, ditFirst.Placement);
+        Assert.Contains("stream the DiT", ditFirst.Reason, StringComparison.Ordinal);
+        Assert.Equal(DuoDecoderPlacement.Streamed, kept.Decide(kept.PlacedDecodePeakBytes, true, "", Streams).Placement);
     }
 
     [Fact]

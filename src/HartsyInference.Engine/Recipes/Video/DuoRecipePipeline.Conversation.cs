@@ -89,7 +89,7 @@ public sealed partial class DuoRecipePipeline
             _owner._backend.TrimMemoryPool();
             DuoMemoryPlan plan = Plan(sharedRows);
             long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
-            long need = plan.PeakBytes(plan.Placement(available, perCall: true));
+            long need = plan.PeakBytes(plan.PerCall(available, PerCallReason).Placement);
             return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, need, plan.HistoryBytes)
             {
                 Kind = _owner._backend.Device,
@@ -109,9 +109,10 @@ public sealed partial class DuoRecipePipeline
             _historyRows = HistoryRows(rows);
             _plan = Plan(rows);
             long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
-            DecoderRun decoders = new(_plan.Placement(available, perCall: true));
+            DuoDecoderDecision decoder = _plan.PerCall(available, PerCallReason);
+            DecoderRun decoders = new(decoder.Placement);
             _decoders = decoders;
-            Logs.Info($"[DuoConversation] Realization memory plan: {_plan.Describe(decoders.Placement, available, perCall: true, PerCallReason)}.");
+            Logs.Info($"[DuoConversation] Realization memory plan: {_plan.Describe(decoder)}.");
             float[] reference = _owner.EncodeReference(_options.Portrait, _options.Width, _options.Height, _reference.VideoRows);
             _cache = new DuoStreamCache(_owner._backend, config.NumLayers, config.NumAttentionHeads * config.AttentionHeadDim, _historyRows);
             _video = _owner._codecs.Video(_owner._backend);

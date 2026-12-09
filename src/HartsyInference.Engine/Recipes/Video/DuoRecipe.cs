@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Globalization;
-using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
@@ -222,8 +221,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             return;
         }
         DuoRunInput input = DuoRunInput.Read(planned, plan.EffectiveSettings, config, distilled);
-        input.RequireMemory(config, codecs, plan.EffectiveSettings.Width, plan.EffectiveSettings.Height, context.Backend,
-            EngineKnobs.DuoDecoderPerCall.Value);
+        input.RequireMemory(config, codecs, plan.EffectiveSettings.Width, plan.EffectiveSettings.Height, context.Backend);
     }
 
     /// <summary>The flow times of this release's sampler (<see cref="DuoRunInput.StageTimes"/>), which the AdaLN tables hold.</summary>

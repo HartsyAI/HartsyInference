@@ -43,6 +43,7 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
     private readonly ResidentWeights _dit;
     private readonly ResidentWeights _videoCodec;
     private readonly ResidentWeights _audioCodec;
+    private readonly long _largestDitWeightBytes;
     private int _videoDecoderPlacements;
     private int _disposed;
 
@@ -58,6 +59,7 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
         _distilled = distilled;
         _owned = owned ?? throw new ArgumentNullException(nameof(owned));
         _dit = new ResidentWeights(_backend, _transformer.EnumerateWeights);
+        _largestDitWeightBytes = _transformer.EnumerateWeights().Select(w => w.DType.ComputeByteCount(w.ElementCount)).DefaultIfEmpty().Max();
         _videoCodec = new ResidentWeights(_backend, _codecs.VideoWeights);
         _audioCodec = new ResidentWeights(_backend, _codecs.AudioWeights);
     }
@@ -78,11 +80,12 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
         using IDisposable unpromoted = (KnobProfileScope.Current ?? KnobProfile.Create("duo")).With(EngineKnobs.NoAutopromote, true).Push();
         // Pooled frees of an earlier run do not count as free until the pool is trimmed.
         _backend.TrimMemoryPool();
-        bool perCall = EngineKnobs.DuoDecoderPerCall.Value;
         DeviceMemoryUsage memory = _backend.GetDeviceMemoryUsage();
-        (DuoMemoryPlan plan, DuoDecoderPlacement placement) = input.RequireMemory(_config, _codecs, settings.Width, settings.Height, _backend, perCall);
-        Logs.Info($"[Duo] Memory plan at {settings.Width}x{settings.Height}: {plan.Describe(placement, DuoMemoryPlan.Available(memory), perCall)}; "
-            + $"device {memory.Describe()}.");
+        DuoMemoryPlan plan = input.RequireMemory(_config, _codecs, settings.Width, settings.Height, _backend, memory).Plan
+            with { StreamedDitUploadBytes = _largestDitWeightBytes };
+        DuoDecoderDecision decoder = DecideDecoder(plan, DuoMemoryPlan.Available(memory));
+        DuoDecoderPlacement placement = decoder.Placement;
+        Logs.Info($"[Duo] Memory plan at {settings.Width}x{settings.Height}: {plan.Describe(decoder)}; device {memory.Describe()}.");
         int totalSteps = input.Sample.Blocks.Count * input.Run.Steps;
         Logs.Info($"[Duo] {input.Sample.Blocks.Count} blocks, {input.Run.Steps} steps each, {input.CacheRows} history rows; "
             + "the prompt and seed are unused (Intent rows and noise come from the run folder).");
@@ -228,21 +231,32 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
 
     /// <summary>The memory plan a run of <paramref name="request"/> makes, before the fit test (tests size a device from it).</summary>
     internal DuoMemoryPlan MemoryPlan(VideoRequest request, VideoEffectiveSettings settings) =>
-        DuoMemoryPlan.For(DuoRunInput.Read(request, settings, _config, _distilled), _config, _codecs, settings.Width, settings.Height, _backend);
+        DuoMemoryPlan.For(DuoRunInput.Read(request, settings, _config, _distilled), _config, _codecs, settings.Width, settings.Height, _backend)
+            with { StreamedDitUploadBytes = _largestDitWeightBytes };
 
-    /// <summary>Called when a block or a decode runs out of device memory: a run that keeps the video decoder resident releases it and places it
-    /// per call from then on, as a run whose plan chose per call would, and the call is retried. False when nothing was held beyond that route.</summary>
+    /// <summary>Where a run keeps its video decoder (<see cref="DuoMemoryPlan.Decide"/>). Resident is chosen automatically only on CUDA, whose
+    /// memory figure is the driver's; <see cref="EngineKnobs.DuoDecoderPlacement"/> forces per call, or allows resident on other backends. The
+    /// DiT's residency is decided against the same peaks, so a decoder kept resident never makes a DiT that would stay resident stream.</summary>
+    private DuoDecoderDecision DecideDecoder(DuoMemoryPlan plan, long? available)
+    {
+        string? mode = EngineKnobs.DuoDecoderPlacement.Value;
+        bool perCall = string.Equals(mode, "per-call", StringComparison.OrdinalIgnoreCase);
+        bool allowed = !perCall && (_backend.Device.IsCuda || string.Equals(mode, "resident", StringComparison.OrdinalIgnoreCase));
+        string why = perCall ? "vram.duoDecoderPlacement=per-call"
+            : $"resident is chosen automatically only on CUDA, and this is {_backend.Device} (vram.duoDecoderPlacement=resident allows it)";
+        return plan.Decide(available, allowed, why, peak => _dit.IsResident || DitFits(peak, log: false));
+    }
+
+    /// <summary>Called when a block or a decode runs out of device memory: a run that holds the video decoder resident releases it and places it
+    /// per call from then on, as a run whose plan chose per call would, and the call is retried. False when nothing was held beyond that route
+    /// (also before the first video decode placed it, when the decision stands).</summary>
     private bool ReleaseResidentDecoder(DecoderRun run)
     {
-        if (run.Placement != DuoDecoderPlacement.Resident)
+        if (run.Placement != DuoDecoderPlacement.Resident || !_videoCodec.IsResident)
         {
             return false;
         }
         run.Placement = DuoDecoderPlacement.PerCall;
-        if (!_videoCodec.IsResident)
-        {
-            return false;
-        }
         _backend.Sync();
         _videoCodec.Release(force: true);
         _backend.TrimMemoryPool();
@@ -325,10 +339,14 @@ public sealed partial class DuoRecipePipeline : IVideoRecipePipeline
 
     /// <summary>Whether the DiT can stay resident beside this run's memory peak (<see cref="DuoMemoryPlan.PeakBytes"/>). A backend that reports
     /// no free figure is taken to fit.</summary>
-    private bool DitFits(long peakBytes)
+    private bool DitFits(long peakBytes, bool log = true)
     {
         (long freeBytes, _) = _backend.GetVramInfo();
         bool fits = freeBytes <= 0 || freeBytes >= _ditResidentBytes + peakBytes;
+        if (!log)
+        {
+            return fits;
+        }
         Logs.Info($"[Duo] DiT {_ditResidentBytes / 1e9:F2} GB with reserve + run peak {peakBytes / 1e9:F2} GB vs "
             + $"{freeBytes / 1e9:F2} GB free: " + (fits ? "resident" : "streaming"));
         return fits;
