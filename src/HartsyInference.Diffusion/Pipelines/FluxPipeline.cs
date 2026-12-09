@@ -1275,7 +1275,7 @@ public sealed unsafe class FluxPipeline : DiffusionPipelineBase
         return scratchBytes + 1024L * 1024 * 1024;
     }
 
-    internal static int ChooseFluxPrefetchAhead(
+    private static int ChooseFluxPrefetchAhead(
         IStreamingWeightCache cache,
         IStreamingBlock[] blocks,
         long activationReserve)

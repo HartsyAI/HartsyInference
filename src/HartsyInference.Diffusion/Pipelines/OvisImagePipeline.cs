@@ -18,14 +18,13 @@ namespace HartsyInference.Diffusion.Pipelines;
 /// (<c>uncond + scale·(cond − uncond)</c>) against the empty prompt, and the 16-channel Flux.1 VAE. The text encoder is not part of this
 /// pipeline: the caller encodes the prompt and the negative into <see cref="Prompting.OvisImageTextConditioning"/> rows and passes them in,
 /// which is what lets the 3.4 GB encoder and the 14.7 GB DiT take turns on a 12 GB card.
-/// <para>Text-to-image only. The DiT is resident when it fits beside the activation reserve and block-streamed otherwise (the
-/// <see cref="FluxPipeline"/> policy, through the same <see cref="VramPlanner"/> and <see cref="BlockStreamingController"/>).</para></summary>
+/// <para>Text-to-image only. The DiT is resident when it fits beside the activation reserve and block-streamed otherwise (through
+/// <see cref="BlockStreamingScope"/>, the shared placement owner).</para></summary>
 public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
 {
     private readonly FluxTransformer _transformer;
     private readonly VaeDecoder _vaeDecoder;
     private readonly FluxConfig _config;
-    private bool _ditResident;
 
     /// <summary>Keeps the DiT resident between generations when it fits (vram.keepModels); the streamed path always evicts.</summary>
     private bool KeepModelsResident => VramLevers.KeepResident(Backend);
@@ -91,9 +90,21 @@ public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
         }
 
         byte[] rgb;
+        BlockStreamingScope? placement = null;
         try
         {
-            BlockStreamingController? streamer = PlaceTransformer(txtSeqLen, imgSeqLen);
+            // The planner parks as many whole blocks as the card has room for beside the forward's activations and streams the rest.
+            long headroom = FluxPipeline.EstimateFluxActivationReserveBytes(
+                txtSeqLen, imgSeqLen, _config.HiddenSize, (int)(_config.HiddenSize * _config.MlpRatio));
+            placement = BlockStreamingScope.Open(new BlockStreamingOptions
+            {
+                Backend = Backend,
+                Denoiser = _transformer,
+                ModelName = "Ovis-Image",
+                HeadroomBytes = headroom,
+                StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
+                TokenLoad = txtSeqLen + imgSeqLen,
+            });
 
             // Everything that must survive the per-step activation sweeps is materialized on the host first.
             _ = cond.DataPointer;
@@ -122,13 +133,17 @@ public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
                     Stopwatch stepSw = Stopwatch.StartNew();
                     if (i == 0) sampler.Reset(packedLatent.Shape);
                     sampler.Step(Backend, packedLatent, new DelegateDenoisePredictor(PredictionType.FlowVelocity, Predict), i);
+                    placement.EndStep();
                     Logs.Debug($"Step {i + 1}/{steps} done in {stepSw.ElapsedMilliseconds}ms");
                     onProgress?.Invoke(new GenerationProgress(i + 1, steps, stepSw.Elapsed.TotalMilliseconds));
                 }
             }
             finally
             {
-                ReleaseTransformer(streamer);
+                placement.Dispose();
+                if (!KeepModelsResident)
+                    FreeResidentTransformer();
+                Backend.Sync();
             }
 
             Tensor unpacked = FluxPipeline.UnpackLatent(packedLatent, latentH, latentW);
@@ -146,6 +161,7 @@ public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
         {
             // A failed step must not leave the latent, a streamer hook or the activation cache behind for the next request.
             packedLatent?.Dispose();
+            placement?.Dispose();
             _transformer.BeforeBlockForward = null;
             ReclaimAfterFailure("Ovis-Image");
             throw;
@@ -155,68 +171,9 @@ public sealed unsafe class OvisImagePipeline : DiffusionPipelineBase
         return (rgb, width, height, seed);
     }
 
-    /// <summary>Resident when the whole block set fits beside the activation reserve, block-streamed otherwise (CUDA); eager everywhere else.</summary>
-    private BlockStreamingController? PlaceTransformer(int txtSeqLen, int imgSeqLen)
-    {
-        if (Backend.StreamingCache is null)
-        {
-            Backend.PreloadWeights(_transformer.EnumerateWeights());
-            _ditResident = true;
-            return null;
-        }
-
-        IStreamingBlock[] blocks = new IStreamingBlock[_transformer.BlockCount];
-        for (int b = 0; b < blocks.Length; b++) blocks[b] = _transformer.GetBlock(b);
-        long activationReserve = FluxPipeline.EstimateFluxActivationReserveBytes(
-            txtSeqLen, imgSeqLen, _config.HiddenSize, (int)(_config.HiddenSize * _config.MlpRatio));
-        long totalBlockBytes = 0;
-        foreach (IStreamingBlock block in blocks) totalBlockBytes += block.EstimatedWeightBytes;
-
-        VramPlanner planner = new(Backend.StreamingCache, "Ovis-Image", Backend);
-        if (planner.ShouldDisplaceResident(_ditResident))
-        {
-            Backend.Sync();
-            FreeResidentTransformer();
-        }
-        PhasePlacement placement = planner.PlanPhase("denoise", totalBlockBytes, activationReserve, alreadyResident: _ditResident, canStream: true);
-        if (placement == PhasePlacement.Resident)
-        {
-            Backend.PreloadWeights(_transformer.EnumerateWeights());
-            _ditResident = true;
-            return null;
-        }
-
-        Backend.PreloadWeights(_transformer.EnumerateSharedWeights());
-        int prefetchAhead = FluxPipeline.ChooseFluxPrefetchAhead(Backend.StreamingCache, blocks, activationReserve);
-        BlockStreamingController streamer = new(Backend.StreamingCache, blocks, prefetchAhead: prefetchAhead, retainBehind: 0, backend: Backend);
-        _transformer.BeforeBlockForward = streamer.BeforeBlockForward;
-        streamer.Prime();
-        Logs.Info($"Ovis-Image streaming: {blocks.Length} blocks, prefetchAhead={prefetchAhead}, "
-            + $"per-block ~{streamer.EstimatedTotalWeightBytes / blocks.Length / (1024 * 1024)} MB, total ~{streamer.EstimatedTotalWeightBytes / (1024 * 1024)} MB");
-        return streamer;
-    }
-
-    /// <summary>Ends the denoise phase: tears the streamer down and frees the weights, or leaves a resident DiT in place under vram.keepModels.</summary>
-    private void ReleaseTransformer(BlockStreamingController? streamer)
-    {
-        _transformer.BeforeBlockForward = null;
-        if (streamer is not null)
-        {
-            streamer.EvictAll();
-            streamer.Dispose();
-            FreeResidentTransformer();
-        }
-        else if (!KeepModelsResident)
-        {
-            FreeResidentTransformer();
-        }
-        Backend.Sync();
-    }
-
     private void FreeResidentTransformer()
     {
         _transformer.InvalidateStepGraph(Backend);
         Backend.FreeWeights(_transformer.EnumerateWeights());
-        _ditResident = false;
     }
 }
