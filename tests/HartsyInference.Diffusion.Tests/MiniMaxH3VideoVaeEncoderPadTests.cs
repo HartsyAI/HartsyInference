@@ -61,6 +61,8 @@ public sealed class MiniMaxH3VideoVaeEncoderPadTests
         Assert.Equal(2, left.Length);
         Assert.Same(weights["encoder.norm_out.weight"], left[0]);
         Assert.Same(weights["encoder.norm_out.bias"], left[1]);
+        using CpuBackend backend = new();
+        Assert.Throws<ObjectDisposedException>(() => encoder.EncodeRgbFrame(backend, new byte[32 * 32 * 3], 32, 32).Dispose());
     }
 
     internal static void AssertBitEqual(IBackend backend, int channels, int frames, int height, int width)

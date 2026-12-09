@@ -167,6 +167,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
     /// the same space the DiT denoises, so the result drops straight into a keyframe or reference block.</summary>
     public Tensor Encode(IBackend backend, Tensor rgb)
     {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(rgb);
         if (rgb.Shape.Rank != 5 || rgb.Shape[0] != 1 || rgb.Shape[1] != _config.OutChannels)
@@ -181,6 +182,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
     /// owns the result.</summary>
     public Tensor EncodeUnitRgbFrame(IBackend backend, ReadOnlySpan<byte> rgb24, int width, int height)
     {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(backend);
         if (width <= 0 || height <= 0 || rgb24.Length != (long)width * height * 3)
         {
@@ -230,6 +232,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
     /// The caller owns the result.</summary>
     public Tensor EncodeRgbFrame(IBackend backend, ReadOnlySpan<byte> rgb24, int width, int height)
     {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (rgb24.Length < (long)width * height * 3)
         {
             throw new ArgumentException($"expected {(long)width * height * 3} bytes; got {rgb24.Length}.", nameof(rgb24));
@@ -250,6 +253,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
     /// <summary>Encodes a clip frame by frame from interleaved RGB24 — the ref2va reference-video entry point.</summary>
     public Tensor EncodeRgbClip(IBackend backend, IReadOnlyList<byte[]> frames, int width, int height)
     {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(frames);
         if (frames.Count == 0)
         {
@@ -433,19 +437,15 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 }
                 if (stage.Downsample is not null)
                 {
-                    Tensor padded = stage.SpaceStride == 2 ? PadRightBottomReflect(backend, cur) : cur;
-                    Tensor down;
-                    try
+                    if (stage.SpaceStride == 2)
                     {
-                        down = stage.Downsample.Forward(backend, padded);
+                        // Only the padded copy is read from here on. Releasing the source before the convolution keeps
+                        // one activation of this size on the device during the downsample, not two.
+                        Tensor padded = PadRightBottomReflect(backend, cur);
+                        cur.Dispose();
+                        cur = padded;
                     }
-                    finally
-                    {
-                        if (!ReferenceEquals(padded, cur))
-                        {
-                            padded.Dispose();
-                        }
-                    }
+                    Tensor down = stage.Downsample.Forward(backend, cur);
                     cur.Dispose();
                     cur = down;
                 }
