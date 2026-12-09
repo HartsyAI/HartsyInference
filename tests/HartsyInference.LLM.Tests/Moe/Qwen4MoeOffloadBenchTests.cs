@@ -25,10 +25,11 @@ public sealed class Qwen4MoeOffloadBenchTests(ITestOutputHelper output)
     private const int Warmup = 100, Calls = 1000;
 
     [Theory]
-    [InlineData("all cached", new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, 16)]
-    [InlineData("one miss", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 16)]
-    [InlineData("one miss, streamed", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 1)]
-    public void SingleTokenMoe_UnderOffload_MicrosecondsPerCall(string name, int[] picks, int streamRows)
+    [InlineData("all cached", new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, 16, true)]
+    [InlineData("one miss, uploaded for the call", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 16, true)]
+    [InlineData("one miss, on the CPU", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 16, false)]
+    [InlineData("one miss, loop streaming it", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 1, true)]
+    public void SingleTokenMoe_UnderOffload_MicrosecondsPerCall(string name, int[] picks, int streamRows, bool streamMisses)
     {
         if (!DeviceProbe.CudaReady) { output.WriteLine($"SKIPPED: no usable CUDA device ({DeviceProbe.CudaFailure}); benchmark did not run."); return; }
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
@@ -56,6 +57,7 @@ public sealed class Qwen4MoeOffloadBenchTests(ITestOutputHelper output)
             foreach (bool fused in streamRows > 1 ? new[] { false, true } : [false])
             {
                 KnobStore.Set(EngineKnobs.MoeFused, fused);
+                KnobStore.Set(EngineKnobs.MoeFusedStreamMisses, streamMisses);
                 long before = block.FusedOffloadCalls;
                 Time($"{name}, block.Forward, {(fused ? "fused offload stage" : "offload loop")}", cuda, () => block.Forward(cuda, x, 1).Dispose());
                 Assert.Equal(fused, block.FusedOffloadCalls > before);
@@ -68,6 +70,7 @@ public sealed class Qwen4MoeOffloadBenchTests(ITestOutputHelper output)
         finally
         {
             KnobStore.Clear(EngineKnobs.MoeFused);
+            KnobStore.Clear(EngineKnobs.MoeFusedStreamMisses);
             offload.Dispose();
         }
     }

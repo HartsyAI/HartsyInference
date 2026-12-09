@@ -360,6 +360,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeFused =
         Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops.");
 
+    /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
+    public static readonly Knob<bool> MoeFusedStreamMisses =
+        Bool("numerics.moeFusedStreamMisses", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, the fused MoE decode stage uploads each expert the device cache does not hold for that call and runs it with the cached ones (the cache and its admissions are unchanged; such rows count as streamed); =0 computes those experts on the CPU instead.");
+
     /// <summary>Readers that bring a layer's routed experts from a memory-mapped checkpoint into the page cache before the host-routed
     /// per-expert loop uploads them (<see cref="Memory.Host.MappedTensorPrefetch"/>), and a layer's weights before the ERNIE-5.5 stage preload
     /// uploads them; 0 turns the prefetch off.</summary>

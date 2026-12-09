@@ -98,6 +98,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     private int[] _fusedHostTokens = [];
     private float[] _fusedHostWeights = [];
     private float[] _fusedX = [];
+    private readonly List<Tensor> _fusedStreamed = [];
     private readonly ExpertLease _offAdmitLease = new();
     private readonly List<ExpertKey> _offAdmit = [];
     private readonly List<ExpertKey> _offAdmitMissed = [];
@@ -1364,6 +1365,23 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 _fusedOnDevice[ex] = device;
                 if (!device) _offHostPlan[hostExperts++] = i;
             }
+            // A miss is uploaded for this call and runs with the cached experts: one expert's upload costs a fraction of computing it on the
+            // CPU. The cache and its admissions do not see it; the copy is freed after the stage, ordered on the stream.
+            _fusedStreamed.Clear();
+            int streamedExperts = 0;
+            if (hostExperts > 0 && HartsyInference.Core.Configuration.EngineKnobs.MoeFusedStreamMisses.Value)
+            {
+                for (int j = 0; j < hostExperts; j++)
+                {
+                    int ex = _offPlan[_offHostPlan[j]].Key.Expert;
+                    _fusedStreamed.Add(_gateW[ex]);
+                    _fusedStreamed.Add(_upW[ex]);
+                    _fusedStreamed.Add(_downW[ex]);
+                    _fusedOnDevice[ex] = true;
+                }
+                streamedExperts = hostExperts;
+                hostExperts = 0;
+            }
             for (int r = 0; r < rows; r++) _fusedRun[r] = _fusedOnDevice[ids[r]] ? ids[r] : -1;
             // The host experts read the layer input; it is read before the fused stage is queued, since a host read waits for the queue.
             if (hostExperts > 0)
@@ -1373,10 +1391,22 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 x.AsReadOnlySpan<float>()[..(n * h)].CopyTo(_fusedX);
             }
             using (StageProfiler.Begin(backend, "moe", "device_experts"))
-                backend.MoeExpertsFusedRows(output, x, _fusedRun.AsSpan(0, rows), topkWeight, FusedExperts, k);
+            {
+                if (streamedExperts > 0) backend.PreloadWeights(_fusedStreamed);
+                try
+                {
+                    backend.MoeExpertsFusedRows(output, x, _fusedRun.AsSpan(0, rows), topkWeight, FusedExperts, k);
+                }
+                finally
+                {
+                    if (streamedExperts > 0) backend.FreeWeights(_fusedStreamed);
+                }
+            }
             for (int i = 0; i < distinct; i++)
             {
-                if (_fusedOnDevice[_offPlan[i].Key.Expert]) offload.Record(ExpertPlacement.Gpu, streamed: false, _offPlan[i].Rows);
+                if (!_fusedOnDevice[_offPlan[i].Key.Expert]) continue;
+                bool streamed = _offPlan[i].Placement != ExpertPlacement.Gpu;
+                offload.Record(streamed ? ExpertPlacement.Cpu : ExpertPlacement.Gpu, streamed, _offPlan[i].Rows);
             }
             if (hostExperts > 0)
             {
