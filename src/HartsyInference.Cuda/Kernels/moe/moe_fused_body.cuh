@@ -14,6 +14,10 @@
 // and optionally FUSED_HAS_PAIR with fused_row_partial_pair(wg, wu, xq, xd, xs, K, lane, &g, &u).
 // The Q8_0 row dot (mul_mat_vec_q8_0_q8_1.cu) must be included as well: the shared expert is the routed format (sharedFmt 0) or Q8_0 (1).
 //
+// Weights: by default expert e's rows sit at base + e * expertStride (a resident stack). With rowPtrs set (an expert cache whose experts
+// are separate allocations), row r reads its gate/up/down rows from rowPtrs[r], rowPtrs[rows + r] and rowPtrs[2 * rows + r]; a 0 entry
+// skips that (token, slot) pair, which then adds nothing (its expert runs elsewhere).
+//
 // Layout: routed act rows r = token * topk + slot (N wide), then one shared row per token (Ns wide) at act + tokens * topk * N.
 // Launch gateup: grid (ceil(max(N, Ns) / warps), tokens * (topk + hasShared)), block (32, warps), dynamic smem fused_q8_bytes(K).
 // Launch down:   grid (ceil(H / warps), tokens), block (32, warps), dynamic smem fused_q8_bytes(topk * N + Ns).
@@ -82,6 +86,7 @@ extern "C" __global__ void FUSED_NAME(moe_fused_gateup)(
     const unsigned char* __restrict__ upW,
     const int* __restrict__ ids,
     long long expertStride,
+    const unsigned long long* __restrict__ rowPtrs,
     const unsigned char* __restrict__ sharedGateW,
     const unsigned char* __restrict__ sharedUpW,
     const float* __restrict__ sharedGateScoreW,
@@ -121,14 +126,25 @@ extern "C" __global__ void FUSED_NAME(moe_fused_gateup)(
         g = FUSED_NAME(fused_dot)(sharedGateW + off, xq, xd, xs, K, q8, lane);
         u = FUSED_NAME(fused_dot)(sharedUpW + off, xq, xd, xs, K, q8, lane);
     } else {
-        const int e = ids[row];
-        if (e >= 0 && e < numExperts) {
-            const long long off = (long long)e * expertStride + (long long)n * fused_row_bytes(K);
+        const unsigned char* gw = nullptr;
+        const unsigned char* uw = nullptr;
+        if (rowPtrs != nullptr) {
+            gw = (const unsigned char*)rowPtrs[row];
+            uw = (const unsigned char*)rowPtrs[routedRows + row];
+        } else {
+            const int e = ids[row];
+            if (e >= 0 && e < numExperts) {
+                gw = gateW + (long long)e * expertStride;
+                uw = upW + (long long)e * expertStride;
+            }
+        }
+        if (gw != nullptr && uw != nullptr) {
+            const long long off = (long long)n * fused_row_bytes(K);
 #ifdef FUSED_HAS_PAIR
-            fused_row_partial_pair(gateW + off, upW + off, xq, xd, xs, K, lane, &g, &u);
+            fused_row_partial_pair(gw + off, uw + off, xq, xd, xs, K, lane, &g, &u);
 #else
-            g = fused_row_partial(gateW + off, xq, xd, xs, K, lane);
-            u = fused_row_partial(upW + off, xq, xd, xs, K, lane);
+            g = fused_row_partial(gw + off, xq, xd, xs, K, lane);
+            u = fused_row_partial(uw + off, xq, xd, xs, K, lane);
 #endif
         }
     }
@@ -148,6 +164,7 @@ extern "C" __global__ void FUSED_NAME(moe_fused_down)(
     const unsigned char* __restrict__ downW,
     const int* __restrict__ ids,
     long long expertStride,
+    const unsigned long long* __restrict__ rowPtrs,
     const unsigned char* __restrict__ sharedDownW,
     int sharedFmt, int H, int N, int Ns, int topk, int tokens, int numExperts)
 {
@@ -179,12 +196,18 @@ extern "C" __global__ void FUSED_NAME(moe_fused_down)(
         acc = s;
     }
     for (int j = 0; j < topk; ++j) {
-        const int e = ids[t * topk + j];
+        const int r = t * topk + j;
+        const unsigned char* dw = nullptr;
+        if (rowPtrs != nullptr) {
+            dw = (const unsigned char*)rowPtrs[2 * tokens * topk + r];
+        } else {
+            const int e = ids[r];
+            if (e >= 0 && e < numExperts) dw = downW + (long long)e * expertStride;
+        }
         float v = 0.0f;
-        if (e >= 0 && e < numExperts) {
+        if (dw != nullptr) {
             const int o = j * N;
-            const long long off = (long long)e * expertStride + (long long)h * fused_row_bytes(N);
-            v = fused_row_partial(downW + off, xq + o, xd + o / 32, xs + o / 32, N, lane);
+            v = fused_row_partial(dw + (long long)h * fused_row_bytes(N), xq + o, xd + o / 32, xs + o / 32, N, lane);
         }
         v = fused_warp_sum(v);
         acc += topkWeight[t * topk + j] * v;
