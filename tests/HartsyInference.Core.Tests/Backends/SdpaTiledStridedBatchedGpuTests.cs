@@ -36,46 +36,31 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
     /// in TF32 and in plain F32. About 680 MB of device memory per call at the 128-row tile: Q and the output 117 MB each, K and V
     /// 147 MB each, the score tile 147 MB.</summary>
     [CudaDeviceFact]
-    public void H3LikeShapeAgreesWithThePerHeadLoop()
-    {
-        foreach (bool exact in (bool[])[false, true])
-        {
-            Compare(new Case("h3", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.None), exact);
-            Compare(new Case("h3.keybias", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.PerHead), exact);
-        }
-    }
+    public void H3LikeShapeAgreesWithThePerHeadLoop() => CompareAll(
+        new Case("h3", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.None, Reference: false),
+        new Case("h3.keybias", 1, 56, 4096, 5120, 128, Tile: 128, BiasKind.PerHead, Reference: false));
 
     /// <summary>A small call, a tile of one query row (the most launches per call), a tile that does not divide the query rows, a tile
     /// that leaves one short last tile, and a tile clamped to the whole call.</summary>
     [CudaDeviceFact]
-    public void SmallShapesAndTileBoundariesAgreeWithThePerHeadLoop()
-    {
-        foreach (bool exact in (bool[])[false, true])
-        {
-            Compare(new Case("small", 1, 2, 64, 96, 32, Tile: 16, BiasKind.None), exact);
-            Compare(new Case("tile1", 1, 3, 37, 101, 64, Tile: 1, BiasKind.None), exact);
-            Compare(new Case("tile37", 1, 3, 1537, 1537, 64, Tile: 37, BiasKind.None), exact);
-            Compare(new Case("tile512.keybias", 1, 3, 1537, 777, 64, Tile: 512, BiasKind.PerHead), exact);
-            Compare(new Case("tile.whole", 1, 4, 300, 300, 64, Tile: 100000, BiasKind.Shared), exact);
-        }
-    }
+    public void SmallShapesAndTileBoundariesAgreeWithThePerHeadLoop() => CompareAll(
+        new Case("small", 1, 2, 64, 96, 32, Tile: 16, BiasKind.None),
+        new Case("tile1", 1, 3, 37, 101, 64, Tile: 1, BiasKind.None),
+        new Case("tile37", 1, 3, 1537, 1537, 64, Tile: 37, BiasKind.None),
+        new Case("tile512.keybias", 1, 3, 1537, 777, 64, Tile: 512, BiasKind.PerHead),
+        new Case("tile.whole", 1, 4, 300, 300, 64, Tile: 100000, BiasKind.Shared));
 
     /// <summary>Batch and head counts whose product is odd and prime-factored unevenly (2×7, 3×5), a head dim that is not a power of two,
     /// and a per-batch key bias, whose rows sit at the batch stride rather than at one stride per head.</summary>
     [CudaDeviceFact]
-    public void UnevenBatchAndHeadCountsAgreeWithThePerHeadLoop()
-    {
-        foreach (bool exact in (bool[])[false, true])
-        {
-            Compare(new Case("b2h7.perbatch", 2, 7, 129, 257, 72, Tile: 50, BiasKind.PerBatch), exact);
-            Compare(new Case("b3h5", 3, 5, 200, 333, 80, Tile: 64, BiasKind.None), exact);
-        }
-    }
+    public void UnevenBatchAndHeadCountsAgreeWithThePerHeadLoop() => CompareAll(
+        new Case("b2h7.perbatch", 2, 7, 129, 257, 72, Tile: 50, BiasKind.PerBatch),
+        new Case("b3h5", 3, 5, 200, 333, 80, Tile: 64, BiasKind.None));
 
     /// <summary>The BF16 materialized row runs the same core on its F32 casts when tiling is forced (S.11).</summary>
     [CudaDeviceFact]
     public void Bf16CastCallAgreesWithThePerHeadLoop() =>
-        Compare(new Case("bf16.cast", 1, 4, 513, 640, 64, Tile: 100, BiasKind.None, DType.BF16), exact: false);
+        CompareAll(new Case("bf16.cast", 1, 4, 513, 640, 64, Tile: 100, BiasKind.None, Reference: false, DTypeOverride: DType.BF16));
 
     /// <summary>A throw between one tile's QKᵀ and its softmax, after earlier tiles completed, releases the score tile, the bias ones
     /// vector and the uploaded operands: once settled, the pool's handed-out bytes and the activation cache are back where they were, and
@@ -111,7 +96,32 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
         Assert.True(clean.AsSpan().SequenceEqual(again), "the call after the fault differs from the clean call");
     }
 
-    private void Compare(Case shape, bool exact)
+    /// <summary>Runs every case in TF32 and in plain F32 and reports them all before failing, so one GPU run records every figure.</summary>
+    private void CompareAll(params Case[] cases)
+    {
+        List<string> failures = [];
+        foreach (bool exact in (bool[])[false, true])
+        {
+            foreach (Case shape in cases)
+            {
+                if (shape.Type != DType.F32 && exact) continue;
+                try
+                {
+                    if (Compare(shape, exact) is { } failure) failures.Add(failure);
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    failures.Add($"{shape.Name}: {error.GetType().Name}: {error.Message}");
+                }
+            }
+        }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    /// <summary>One case on one backend: null when every check holds, else what failed. Both arms are also measured against the host
+    /// reference where it is cheap, so a run can tell a summation reorder (both arms equally close) from a precision change (one arm
+    /// near TF32's 1e-3, the other far closer).</summary>
+    private string? Compare(Case shape, bool exact)
     {
         using KnobPins _ = new(shape.Tile);
         using CudaBackend backend = GpuDevices.OpenCuda();
@@ -120,22 +130,36 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
 
         Arm old = Run(backend, ops, shape, perHead: true);
         Arm batched = Run(backend, ops, shape, perHead: false);
-
         string label = $"{shape.Name} {(exact ? "F32" : "TF32")}";
-        Assert.Equal(1, old.TiledCalls);
-        Assert.Equal(1, batched.TiledCalls);
-        Assert.Equal(old.Row, batched.Row);
-        Assert.Equal(shape.ExpectedRow, batched.Row);
-
-        // The scratch the core allocates is unchanged: the score tile, totalHeads · Br · Skv F32 elements, plus Br ones for a bias.
-        long br = Math.Min(shape.Tile, shape.Sq);
-        Assert.Equal((long)shape.B * shape.H * br * shape.Skv * sizeof(float), batched.ScoreTileBytes);
-        Assert.Equal(old.ScoreTileBytes, batched.ScoreTileBytes);
-
         (double relL2, double maxAbs, bool identical) = Diff(old.Values, batched.Values);
-        log.WriteLine($"{label}: bit-identical {identical}, relative L2 {relL2:E3}, max abs {maxAbs:E3}, row {batched.Row}, "
-            + $"score tile {batched.ScoreTileBytes} bytes");
-        Assert.True(relL2 <= MaxRelativeL2 && maxAbs <= MaxAbsDiff, $"{label}: relative L2 {relL2:E3}, max abs {maxAbs:E3}");
+        string referenceText = "";
+        if (shape.Reference)
+        {
+            float[] reference = HostReference(ops);
+            referenceText = $", against the host reference: per-head {Diff(reference, old.Values).RelL2:E3}, "
+                + $"strided-batched {Diff(reference, batched.Values).RelL2:E3}";
+        }
+        log.WriteLine($"{label}: bit-identical {identical}, relative L2 {relL2:E3}, max abs {maxAbs:E3}, rows {old.Row}/{batched.Row}, "
+            + $"tiled calls {old.TiledCalls}/{batched.TiledCalls}, score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes{referenceText}");
+
+        List<string> wrong = [];
+        if (old.TiledCalls != 1 || batched.TiledCalls != 1) wrong.Add($"tiled core ran {old.TiledCalls}/{batched.TiledCalls} times, not once");
+        if (old.Row != shape.ExpectedRow || batched.Row != shape.ExpectedRow)
+            wrong.Add($"rows {old.Row}/{batched.Row}, expected {shape.ExpectedRow}");
+        // The scratch the core allocates is unchanged: the score tile, totalHeads · Br · Skv F32 elements, plus Br ones for a bias.
+        long tileBytes = (long)shape.B * shape.H * Math.Min(shape.Tile, shape.Sq) * shape.Skv * sizeof(float);
+        if (old.ScoreTileBytes != tileBytes || batched.ScoreTileBytes != tileBytes)
+            wrong.Add($"score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes, expected {tileBytes}");
+        if (relL2 > MaxRelativeL2 || maxAbs > MaxAbsDiff) wrong.Add($"relative L2 {relL2:E3}, max abs {maxAbs:E3}");
+        return wrong.Count == 0 ? null : $"{label}: {string.Join("; ", wrong)}";
+    }
+
+    private static float[] HostReference(Operands ops)
+    {
+        using Tensor expected = new(ops.Query.Shape, DType.F32);
+        AttentionCall call = AttentionCall.FromScaledDotProductAttention(expected, ops.Query, ops.Key, ops.Value, ops.Bias, ops.Scale, false);
+        AttentionHostReference.Run(in call);
+        return expected.AsReadOnlySpan<float>().ToArray();
     }
 
     private static Arm Run(CudaBackend backend, Operands ops, Case shape, bool perHead)
@@ -205,7 +229,9 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
 
     internal enum BiasKind { None, Shared, PerHead, PerBatch }
 
-    internal sealed record Case(string Name, int B, int H, int Sq, int Skv, int D, int Tile, BiasKind Mask, DType? DTypeOverride = null)
+    /// <summary>One shape; <paramref name="Reference"/> also runs the host reference (too slow at the H3-like shape).</summary>
+    internal sealed record Case(string Name, int B, int H, int Sq, int Skv, int D, int Tile, BiasKind Mask, bool Reference = true,
+        DType? DTypeOverride = null)
     {
         public DType Type => DTypeOverride ?? DType.F32;
 
@@ -281,7 +307,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
             {
                 Span<ushort> values = t.AsSpan<ushort>();
                 for (int i = 0; i < values.Length; i++)
-                    values[i] = (ushort)(BitConverter.SingleToInt32Bits((float)(rng.NextDouble() - 0.5)) >> 16);
+                    values[i] = TensorCasts.F32ToBf16Bits((float)(rng.NextDouble() - 0.5));
             }
             return t;
         }

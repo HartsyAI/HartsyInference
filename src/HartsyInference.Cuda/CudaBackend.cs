@@ -6614,7 +6614,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Smallest score tile, in bytes, <see cref="TileRows"/> sizes for however little free memory is reported. <c>cuMemGetInfo</c> can
     /// read far too low: on a Windows card a process past about 8 GiB of device allocations reports no free memory while gigabytes are free, and a
-    /// tile of one query row is one cuBLAS launch per head per row (about 800 thousand per call at 32 thousand tokens, minutes per layer).</summary>
+    /// tile of one query row is a softmax and two cuBLAS launches per row (plus one bias launch per head with a key bias), 32 thousand GEMMs too
+    /// small to fill the card for a 16-thousand-token call.</summary>
     internal const long MinTileScoreBytes = 128L << 20;
 
     /// <summary>What the tiled attention loop remembers of its allocation failures: the tile size in bytes the allocation last had to shrink to
