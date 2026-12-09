@@ -87,15 +87,18 @@ public sealed partial class Qwen4Model
         return table;
     }
 
-    /// <summary>True when this one-token step can run from captured graphs: opted in, every backend captures and has a position buffer, no
-    /// layer runs an expert offload, and every attention cache still sees every key (past the budget the host indexer selects).</summary>
+    /// <summary>True when this one-token step can run from captured graphs: opted in, every backend captures and has a position buffer, every
+    /// MoE layer runs the fused device-routed stage with no expert offload, and every attention cache still sees every key (past the budget
+    /// the host indexer selects).</summary>
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
         if (!UseStepGraph || _stepGraphFailed) return false;
         int p = st.Length;
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
-            if (DevicePosFor(_layerBackends[i]) == 0 || _moe[i]?.Offload is not null) return false;
+            IBackend be = _layerBackends[i];
+            // The MoE must take the fused device-routed stage: the other routes read ids or rows back to the host.
+            if (DevicePosFor(be) == 0 || _moe[i] is { } moe && (moe.Offload is not null || !moe.CanRunFused(be, 1))) return false;
             if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache && (!cache.AllVisible(p) || !cache.FitsOneMore)) return false;
         }
         return DevicePosFor(_outBackend) != 0;

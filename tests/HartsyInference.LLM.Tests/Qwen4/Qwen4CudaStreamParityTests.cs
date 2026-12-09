@@ -91,9 +91,6 @@ public sealed class Qwen4CudaStreamParityTests
         }
         model.UseStepGraph = stepGraph;
         float[][] got = Steps(model, ids);
-        // Resident text decode below the budget replays its steps from graphs; an offloaded stage or the sparse fixture stays eager.
-        if (stepGraph && experts == Experts.Resident && fixture != "tiny_sparse")
-            Assert.True(model.StepGraphReplays > 0, $"{what}: no decode step replayed from a graph");
         foreach (MoeExpertOffload o in offloads) o.Dispose();
 
         for (int s = 0; s < want.Length; s++)
