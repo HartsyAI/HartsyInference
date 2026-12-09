@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.468
+
+- LongCat-Image (Meituan, Apache-2.0) runs text-to-image and instruction editing (`hartsy image -m longcat-image`, `longcat-image-edit`, `longcat-image-edit-turbo`) on the engine's Flux blocks, Qwen2.5-VL encoder and Flux VAE, block-streamed on a 12 GB card (1024², 20 steps in about 6.5 minutes on an RTX 3060); the text-encoder path is not yet compared with the Python reference.
+
 ## alpha.467
 
 - Qwen-Image-Layered (Qwen, Apache-2.0) splits an input image into RGBA layers through `hartsy image -m qwen-image --init-image` with `--layers` and `--layer-resolution`, writing each layer as a `layer-NN.png` next to the composite; it ran on a 12 GB RTX 3060 for one 4-step probe only (about 330 s per step), and an empty prompt is encoded as is because the engine cannot caption the image the way upstream does.
