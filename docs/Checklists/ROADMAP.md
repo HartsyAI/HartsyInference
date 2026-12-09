@@ -208,7 +208,7 @@ with its first consumer and is removed here once it ships.
   - bounded per-frame streaming with cancellation and cleanup;
   - the OpenCV camera convention;
   - `.npy`/JSON for the CLI and base64 arrays for the API.
-- [ ] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers`.
+- [x] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers` (Qwen-Image-Layered, #1677 and #1681; run status in `MODEL_STATUS_IMAGE.md`).
   - Layers run back to front with straight alpha; `Rgb`/`Alpha` stay the composite.
   - Resize and crop apply to every layer.
   - Background removal, refiner, recomposite and crop-to-mask are refused.

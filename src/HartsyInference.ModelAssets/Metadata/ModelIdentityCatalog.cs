@@ -103,6 +103,7 @@ public static class ModelIdentityCatalog
             Image("lens", "lens", "Lens", "Lens", "other", "1440x1440"),
             Image("krea2", "krea-2", "Krea 2", "Krea AI", "other", "1024x1024"),
             Image("mage-flow", "mage-flow", "Mage-Flow", "Mage", "other", "1024x1024"),
+            Image("longcat-image", "longcat-image", "LongCat-Image", "Meituan", "apache-2.0", "1024x1024"),
             Image("kandinsky5", "kandinsky5-image-lite", "Kandinsky 5 Image Lite", "Sber AI", "apache-2.0", "1024x1024"),
             Image("f-lite", "f-lite", "F-Lite", "Freepik", "apache-2.0", "1024x1024"),
             Image("lance-image", "lance-t2i", "Lance (Image)", "Lance", "other", "1024x1024"),
