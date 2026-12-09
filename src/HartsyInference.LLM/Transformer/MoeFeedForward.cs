@@ -697,35 +697,45 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
         // 1. Router logits, read to host for top-k selection.
         float[] logits = new float[(long)n * e];
-        if (_namedRouterW is not null)
-        {
-            NamedRouterLogits(backend, x, n, rowRouter, logits);
-        }
-        else
-        {
-            Tensor? ownRouterLogits = routerLogits is null ? ComputeRouterLogits(backend, x, n) : null;
-            Tensor routerLogitsT = routerLogits ?? ownRouterLogits!;
-            fixed (float* dst = logits)
-            {
-                float* src = (float*)routerLogitsT.DataPointer;   // D2H sync on CUDA
-                Buffer.MemoryCopy(src, dst, logits.Length * 4L, logits.Length * 4L);
-            }
-            ownRouterLogits?.Dispose();
-        }
-
-        // 2. Per-token top-k routing → per-expert token groups + weights.
         List<int>[] expertTokens = new List<int>[e];
         List<float>[] expertWeights = new List<float>[e];
-        for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
-        if (_moe.ExpertGroupCount > 0)
-            RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
-        else
-            Route(logits, n, e, topK, expertTokens, expertWeights);
+        // moe.router covers steps 1 and 2: the router projection, its logits' readback and the host top-k routing. On a latent block the
+        // caller passes the logits, so this scope holds only the readback and routing and sits inside the caller's moe.routed scope.
+        using (StageProfiler.Begin(backend, "moe", "router"))
+        {
+            if (_namedRouterW is not null)
+            {
+                NamedRouterLogits(backend, x, n, rowRouter, logits);
+            }
+            else
+            {
+                Tensor? ownRouterLogits = routerLogits is null ? ComputeRouterLogits(backend, x, n) : null;
+                Tensor routerLogitsT = routerLogits ?? ownRouterLogits!;
+                fixed (float* dst = logits)
+                {
+                    float* src = (float*)routerLogitsT.DataPointer;   // D2H sync on CUDA
+                    Buffer.MemoryCopy(src, dst, logits.Length * 4L, logits.Length * 4L);
+                }
+                ownRouterLogits?.Dispose();
+            }
+
+            // 2. Per-token top-k routing → per-expert token groups + weights.
+            for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
+            if (_moe.ExpertGroupCount > 0)
+                RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
+            else
+                Route(logits, n, e, topK, expertTokens, expertWeights);
+        }
 
         // 3. Output accumulator, seeded with the shared expert (if any).
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
         backend.Fill(output, 0f);
-        if (FoldsSharedExpert) AddSharedExpert(backend, output, x, n);
+        // moe.shared covers the shared expert, its sigmoid gate (with the gate's readback) and the scatter into the accumulator.
+        if (FoldsSharedExpert)
+        {
+            using (StageProfiler.Begin(backend, "moe", "shared"))
+                AddSharedExpert(backend, output, x, n);
+        }
 
         // 4. Routed experts: gather → expert SwiGLU → weighted scatter-add.
         if (_offload is not null || UseHostExpertRuntime)
@@ -996,8 +1006,12 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         for (int ex = 0; ex < e; ex++)
             for (int j = 0; j < expertTokens[ex].Count; j++) _offIds[fill++] = ex;
 
-        int distinct = ExpertScheduler.Plan(offload.Cache, _offIds.AsSpan(0, pairs), _offloadLayer, 0, e, offload.Policy, _offCounts,
-            _offResident, _offKeys, _offPlan, _offMisses, _offLease);
+        // moe.plan covers the scheduling plan, the pre-run cache admission and the post-layer admission (AfterLayer); none of the scopes
+        // below nest with it. The expert scopes (moe.host_gather, moe.device_experts, moe.host_experts) are likewise disjoint.
+        int distinct;
+        using (StageProfiler.Begin(backend, "moe", "plan"))
+            distinct = ExpertScheduler.Plan(offload.Cache, _offIds.AsSpan(0, pairs), _offloadLayer, 0, e, offload.Policy, _offCounts,
+                _offResident, _offKeys, _offPlan, _offMisses, _offLease);
         bool admitBeforeRun = offload.Host is null;
         float[]? hostIn = null, hostOut = null;
         int[]? hostIndex = null;
@@ -1007,10 +1021,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             // and run from that copy: one read each, not a per-call copy now and a second read for admission after the layer. The second
             // lease pins them (waiting for their uploads) so nothing evicts them before they run; one that did not upload stays a per-call
             // miss. Pinning notes one more access for each, which the eviction scores count.
-            if (admitBeforeRun && offload.AdmitNow(_offMisses, _offAdmit) > 0)
+            if (admitBeforeRun)
             {
-                _offAdmitMissed.Clear();
-                offload.Cache.AcquireResident(CollectionsMarshal.AsSpan(_offAdmit), _offAdmitMissed, _offAdmitLease);
+                using (StageProfiler.Begin(backend, "moe", "plan"))
+                {
+                    if (offload.AdmitNow(_offMisses, _offAdmit) > 0)
+                    {
+                        _offAdmitMissed.Clear();
+                        offload.Cache.AcquireResident(CollectionsMarshal.AsSpan(_offAdmit), _offAdmitMissed, _offAdmitLease);
+                    }
+                }
             }
 
             // Host experts: those planned on the CPU that serve too few rows to be worth an upload.
@@ -1027,6 +1047,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             // 1. Gather every host row on the device and read it back once, before the device experts are queued.
             if (hostExperts > 0)
             {
+                using StageProfiler.Scope hostGatherScope = StageProfiler.Begin(backend, "moe", "host_gather");
                 hostIndex = ArrayPool<int>.Shared.Rent(hostRows);
                 int at = 0;
                 for (int i = 0; i < distinct; i++)
@@ -1042,25 +1063,32 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
 
             // 2. Device experts: resident ones, and misses large enough to stream.
-            for (int i = 0; i < distinct; i++)
+            // moe.device_experts covers the whole loop: gather, the expert, scatter-add and any streamed upload. Its closing sync waits for
+            // the queued work, so the host experts below no longer overlap the device when the profiler is on.
+            using (StageProfiler.Begin(backend, "moe", "device_experts"))
             {
-                ExpertAssignment assignment = _offPlan[i];
-                bool streamed = assignment.Placement == ExpertPlacement.Cpu && offload.Streams(assignment.Rows);
-                if (assignment.Placement != ExpertPlacement.Gpu && !streamed) continue;
-                int ex = assignment.Key.Expert;
-                ReadOnlySpan<int> idx = CollectionsMarshal.AsSpan(expertTokens[ex]);
-                Tensor gatheredRows = new(new TensorShape(1, idx.Length, h), DType.F32);
-                backend.GatherRows(gatheredRows, x, idx);
-                Tensor expOut = RoutedExpert(backend, gatheredRows, idx.Length, ex);
-                gatheredRows.Dispose();
-                backend.ScatterAddRows(output, expOut, idx, CollectionsMarshal.AsSpan(expertWeights[ex]));
-                expOut.Dispose();
-                offload.Record(assignment.Placement, streamed, assignment.Rows);
+                for (int i = 0; i < distinct; i++)
+                {
+                    ExpertAssignment assignment = _offPlan[i];
+                    bool streamed = assignment.Placement == ExpertPlacement.Cpu && offload.Streams(assignment.Rows);
+                    if (assignment.Placement != ExpertPlacement.Gpu && !streamed) continue;
+                    int ex = assignment.Key.Expert;
+                    ReadOnlySpan<int> idx = CollectionsMarshal.AsSpan(expertTokens[ex]);
+                    Tensor gatheredRows = new(new TensorShape(1, idx.Length, h), DType.F32);
+                    backend.GatherRows(gatheredRows, x, idx);
+                    Tensor expOut = RoutedExpert(backend, gatheredRows, idx.Length, ex);
+                    gatheredRows.Dispose();
+                    backend.ScatterAddRows(output, expOut, idx, CollectionsMarshal.AsSpan(expertWeights[ex]));
+                    expOut.Dispose();
+                    offload.Record(assignment.Placement, streamed, assignment.Rows);
+                }
             }
 
             // 3. Host experts, computed while the device runs, then combined one expert at a time.
             if (hostExperts > 0)
             {
+                // moe.host_experts covers the CPU experts, the upload of their outputs (the host tensor and its norm) and the scatter-add combine.
+                using StageProfiler.Scope hostExpertsScope = StageProfiler.Begin(backend, "moe", "host_experts");
                 ExpertProgram program = HostExpertProgram(_moe.Activation);
                 int[] hostPlan = _offHostPlan;
                 int[] hostOffset = _offHostOffset;
@@ -1106,7 +1134,11 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             if (hostIn is not null) ArrayPool<float>.Shared.Return(hostIn);
             if (hostOut is not null) ArrayPool<float>.Shared.Return(hostOut);
         }
-        if (!admitBeforeRun) offload.AfterLayer(_offMisses);
+        if (!admitBeforeRun)
+        {
+            using (StageProfiler.Begin(backend, "moe", "plan"))
+                offload.AfterLayer(_offMisses);
+        }
     }
 
 
