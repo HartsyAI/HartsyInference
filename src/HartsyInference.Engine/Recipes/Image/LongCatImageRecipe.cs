@@ -85,11 +85,36 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming | MemoryCapabilities.ComponentPlacement;
 
+
+    /// <summary>The builds share one structure, so a file name or the default is only a guess: a renamed edit file would run as text-to-image
+    /// and the reverse. One line says what was chosen and how to name the build instead.</summary>
+    private static void WarnWhenTheVariantIsAGuess(RecipeContext context, ResolvedModelVariant variant)
+    {
+        if (GuessWarning(Path.GetFileName(context.CheckpointPath), variant) is { } warning)
+        {
+            Logs.Warning(warning);
+        }
+    }
+
+    /// <summary>The warning for a variant that is only a guess, or null when the weights, metadata or the caller decided it.</summary>
+    internal static string? GuessWarning(string fileName, ResolvedModelVariant variant)
+    {
+        if (variant.Source is not (ModelVariantSource.Filename or ModelVariantSource.Default))
+        {
+            return null;
+        }
+        return $"[LongCatImageRecipe] '{fileName}' is read as {variant.Variant.DisplayName} "
+            + $"({(variant.Source == ModelVariantSource.Filename ? "from its file name" : "no variant signal found")}); the text-to-image, Dev and edit builds "
+            + "share their structure, so a renamed file is read as that name. Name the build to override: -m longcat-image:base, :dev, :edit or :edit-turbo "
+            + "(or the catalog ids longcat-image-edit and longcat-image-edit-turbo).";
+    }
+
     /// <inheritdoc/>
     public IRecipePipeline Construct(RecipeContext context)
     {
         ResolvedModelVariant variant = context.ResolveVariant(LongCatImageVariants.Catalog);
         bool edit = LongCatImageVariants.IsEdit(variant);
+        WarnWhenTheVariantIsAGuess(context, variant);
         List<IDisposable> loaders = [];
         try
         {

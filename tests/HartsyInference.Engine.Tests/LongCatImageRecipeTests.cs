@@ -199,4 +199,31 @@ public sealed class LongCatImageRecipeTests
         Assert.All(tokens.TokenIds[tokens.ValidLength..], id => Assert.Equal(tokenizer.PadTokenId, id));
         Assert.Throws<ArgumentOutOfRangeException>(() => LongCatImagePrompt.BuildEdit(tokenizer, "x", 0));
     }
+
+    [Theory]
+    [InlineData("edit-turbo", 4.5f, 1f)]
+    [InlineData("edit-turbo", 1f, 1f)]
+    [InlineData("edit", 4.5f, 4.5f)]
+    [InlineData("longcat-image", 4f, 4f)]
+    public void OnlyTheTurboClampsCfgToOne(string hint, float requested, float expected)
+    {
+        ResolvedModelVariant variant = ModelVariantResolver.Resolve(LongCatImageVariants.Catalog, new ModelVariantEvidence(null, [hint]));
+
+        Assert.Equal(expected, LongCatImageRecipePipeline.EffectiveCfg(variant, requested));
+    }
+
+    [Fact]
+    public void AVariantGuessedFromTheFileNameOrTheDefaultIsWarnedAboutAndAHintIsNot()
+    {
+        ResolvedModelVariant hinted = ModelVariantResolver.Resolve(LongCatImageVariants.Catalog, new ModelVariantEvidence(null, ["edit"]));
+        ResolvedModelVariant guessed = ModelVariantResolver.Resolve(LongCatImageVariants.Catalog, new ModelVariantEvidence(null, []));
+
+        Assert.Null(LongCatImageRecipe.GuessWarning("longcat_image_edit_bf16.safetensors", hinted));
+        string? warning = LongCatImageRecipe.GuessWarning("renamed.safetensors", guessed);
+        Assert.NotNull(warning);
+        Assert.Contains("renamed.safetensors", warning);
+        Assert.Contains("LongCat-Image", warning);
+        Assert.Contains("-m longcat-image:base", warning);
+        Assert.Contains(":edit-turbo", warning);
+    }
 }

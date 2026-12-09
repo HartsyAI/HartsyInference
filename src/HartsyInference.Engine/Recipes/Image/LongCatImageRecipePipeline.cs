@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Prompting;
@@ -26,6 +27,7 @@ public sealed class LongCatImageRecipePipeline(LongCatImagePipeline pipeline, Qw
         cancel.ThrowIfCancellationRequested();
         int steps = settings.Steps;
         float cfg = settings.CfgScale;
+        cfg = EffectiveCfg(variant, cfg);
         // An edit builds its prompts around the reference's vision tokens and takes its size from the reference; refuse a missing one by name
         // rather than run the edit build as text-to-image.
         LongCatEditInput? edit = null;
@@ -99,6 +101,18 @@ public sealed class LongCatImageRecipePipeline(LongCatImagePipeline pipeline, Qw
             edit?.ReferencePixels.Dispose();
             edit?.VisionImage.Dispose();
         }
+    }
+
+    /// <summary>The CFG scale a build samples with. The distilled Edit-Turbo was trained without CFG and takes no negative prompt, so a higher
+    /// request is run as 1 with a warning: guiding against an empty negative would be a different, unvalidated model.</summary>
+    internal static float EffectiveCfg(ResolvedModelVariant variant, float requested)
+    {
+        if (!LongCatImageVariants.IsTurbo(variant) || requested <= 1f)
+        {
+            return requested;
+        }
+        Logs.Warning($"[LongCatImageRecipe] {variant.Variant.DisplayName} samples without CFG; the requested CFG scale {requested} is run as 1.");
+        return 1f;
     }
 
     /// <inheritdoc/>
