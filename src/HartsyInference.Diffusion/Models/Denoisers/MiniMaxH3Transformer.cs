@@ -354,7 +354,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // future CUDA-graph capture of this loop.
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
-        LogRoute(backend, seq, chunkRows, freeBytes, sparseAttention is not null, attentionBias);
+        RouteDecision route = BeginRoute(backend, seq, chunkRows, freeBytes, sparseAttention is not null, attentionBias);
         if (attentionBias is not null)
         {
             CheckBiasedRoute(seq, chunkRows, freeBytes, sparse: sparseAttention is not null,
@@ -384,6 +384,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                     ApplyFunControlAtLayer(backend, ref h, tEmb, modIndex, cos, sin, i, chunkRows,
                         controlRuntimes, controlTargetAudio);
                 }
+                EndRoute(route);
                 return FinalLayer(backend, h, tEmb, layout, timestepRowOf, pddHeads,
                     videoTimestepRows, audioTimestepRows);
             }
@@ -468,8 +469,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         (long freeB, _) = backendB.GetVramInfo();
         int chunkRowsA = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeA, backendA);
         int chunkRowsB = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeB, backendB);
-        LogRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "shard A");
-        LogRoute(backendB, seq, chunkRowsB, freeB, sparseAttentionB is not null, null, "shard B");
+        RouteDecision route = BeginRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "sharded, shard A",
+            $"; shard B chunk rows {chunkRowsB} (freeBytes={freeB})");
 
         Tensor h = EmbedSegments(backendA, layout, videoRows, audioRows, textStates);
         Tensor? tEmb = null, modIndex = null;
@@ -501,6 +502,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             {
                 tEmbB.Dispose();
             }
+            EndRoute(route);
 
             // Boundary B→A: the final layer's weights live in the shared set on A.
             Tensor hBack = CopyAcross(backendA, backendB, h);

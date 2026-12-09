@@ -29,6 +29,7 @@ public static class AttentionEvidence
     public static void Executed(string backend, string implementation, string? branch, in AttentionCall call,
         AttentionLowering lowering = AttentionLowering.None)
     {
+        AttentionRowTally.Ran(implementation);
         AttentionEvidenceSession? session = Volatile.Read(ref _session);
         if (session is null) return;
         AttentionEvidenceEvent observation = new()
