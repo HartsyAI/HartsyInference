@@ -709,6 +709,23 @@ internal static unsafe class GpuTransferHelper
             }
         }
 
+        /// <summary>The part of <see cref="CachedBytes"/> that is cached dtype casts rather than weight buffers.</summary>
+        public long CachedCastBytes
+        {
+            get
+            {
+                long total = 0;
+                foreach (Dictionary<DType, (ulong Buffer, long Bytes)> casts in WeightCasts.Values)
+                {
+                    foreach ((ulong _, long bytes) in casts.Values)
+                    {
+                        total += bytes;
+                    }
+                }
+                return total;
+            }
+        }
+
         /// <summary>Device bytes held for one cached weight — its buffer plus every cached dtype cast — or -1 when the
         /// weight is not resident. Lets a caller replace a packed-size estimate with what the device actually holds.</summary>
         internal long WeightDeviceBytes(Tensor weight)
@@ -740,7 +757,7 @@ internal static unsafe class GpuTransferHelper
     }
 
     /// <summary>Per-tensor H2D upload bookkeeping for weight auto-promotion.</summary>
-    internal sealed class UploadState { public int Count; public bool Promoted; public bool Blocked; }
+    internal sealed class UploadState { public int Count; public bool Promoted; public bool Blocked; public bool RefusalTraced; }
 
     /// <summary>Auto-promotion kill switch: set <c>vram.noAutopromote=true</c> to reproduce the old always-re-upload behavior (A/B benchmarking, or if a pipeline mutates host weight data through a stashed raw pointer that bypasses <c>DataPointer</c>/<c>AsSpan</c> and so can't be seen by the demote-on-host-access hook).</summary>
     public static bool AutoPromoteWeights => !EngineKnobs.NoAutopromote.Value;
@@ -1621,13 +1638,30 @@ internal static unsafe class GpuTransferHelper
             return false;
         }
         NoteUsage(s, free, total);
+        bool trace = Logs.MinLevel <= LogLevel.Debug;
         if ((long)free - (long)byteSize < _autoPromoteHeadroomBytes || !UnderOvercommitLimit(s, (long)byteSize))
         {
+            // Once per tensor: a streamed model refuses the same weights on every call.
+            if (trace && !tracker.RefusalTraced)
+            {
+                tracker.RefusalTraced = true;
+                Logs.Debug(DescribeAutoPromote("refused", cpuTensor, byteSize, free, total));
+            }
             return false;
         }
         tracker.Promoted = true;
+        if (trace)
+        {
+            Logs.Debug(DescribeAutoPromote("promoted", cpuTensor, byteSize, free, total));
+        }
         return true;
     }
+
+    /// <summary>The auto-promotion trace line (debug level): grep <c>[Cuda] auto-promote</c>. Free is the driver's figure before the promotion,
+    /// which counts the stream-ordered pool's reservations as used.</summary>
+    internal static string DescribeAutoPromote(string outcome, Tensor tensor, nuint byteSize, nuint free, nuint total) =>
+        $"[Cuda] auto-promote {outcome}: {tensor.DType.Name} {tensor.Shape} {(ulong)byteSize >> 20} MB ({byteSize} B); free {(ulong)free >> 20} MB "
+        + $"of {(ulong)total >> 20} MB, headroom {_autoPromoteHeadroomBytes >> 20} MB";
 
     /// <summary>Marks a tensor as never to be auto-promoted into the weight cache on this backend, for tensors whose residency something else owns (the expert cache): a promoted copy would outlive the eviction that was meant to free it.</summary>
     public static void ExcludeFromAutoPromotion(Tensor tensor)

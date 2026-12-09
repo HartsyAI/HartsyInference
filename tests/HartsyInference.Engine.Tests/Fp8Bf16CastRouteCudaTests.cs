@@ -123,6 +123,71 @@ public sealed class Fp8Bf16CastRouteCudaTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>The residency cache's "weights" bytes (the figure the preload trace prints) after the same set of fp8 weights is cast by each
+    /// route, with the weights NOT preloaded, as on H3's streamed DiT: each Linear runs twice, so a weight that misses twice is auto-promoted.
+    /// On a card with room both routes must end with exactly the same resident bytes, each weight resident once at its fp8 size and no cast
+    /// cached. The real-run offset came from promotions the ladder's parked pool blocks refused under a tight card, which this test cannot
+    /// make; it pins that the in-place route itself adds no resident bytes.</summary>
+    [CudaDeviceFact]
+    public void StreamedFp8WeightsEndWithTheSameResidentBytesOnBothRoutes()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        bool expectInPlace = ExpectsInPlace(cuda);
+        cuda.EnableNativeFp8Gemm = false;
+        cuda.CacheWeightCasts = false;
+        Random rng = new(88);
+        (int Rows, int Columns)[] shapes = [(2048, 4096), (1024, 2048), (4096, 1024), (512, 3072)];
+        long fp8Bytes = shapes.Sum(shape => (long)shape.Rows * shape.Columns);
+        long ResidentAfter(bool forceLadder)
+        {
+            Tensor[] weights = shapes.Select(shape => Fp8Weight(rng, shape.Rows, shape.Columns)).ToArray();
+            Tensor[] inputs = shapes.Select(shape => Random(rng, M, shape.Columns)).ToArray();
+            try
+            {
+                cuda.FreeActivations();
+                long before = cuda.GetDeviceMemoryUsage().WeightBytes;
+                long inPlace = cuda.Fp8Bf16InPlaceCastCount, ladder = cuda.Fp8Bf16LadderCastCount;
+                cuda.ForceFp8Bf16CastLadderForTest = forceLadder;
+                try
+                {
+                    for (int pass = 0; pass < 2; pass++)
+                        for (int i = 0; i < weights.Length; i++)
+                        {
+                            using Tensor result = new(new TensorShape(M, weights[i].Shape[0]), DType.F32);
+                            cuda.Linear(result, inputs[i], weights[i], null);
+                        }
+                }
+                finally
+                {
+                    cuda.ForceFp8Bf16CastLadderForTest = false;
+                }
+                cuda.Sync();
+                long resident = cuda.GetDeviceMemoryUsage().WeightBytes - before;
+                long casts = 2L * weights.Length;
+                Assert.Equal(expectInPlace && !forceLadder ? casts : 0, cuda.Fp8Bf16InPlaceCastCount - inPlace);
+                Assert.Equal(expectInPlace && !forceLadder ? 0 : casts, cuda.Fp8Bf16LadderCastCount - ladder);
+                return resident;
+            }
+            finally
+            {
+                cuda.FreeWeights(weights);
+                cuda.FreeActivations();
+                cuda.Sync();
+                cuda.TrimMemoryPool();
+                foreach (Tensor tensor in weights.Concat(inputs)) tensor.Dispose();
+            }
+        }
+
+        long ladderResident = ResidentAfter(forceLadder: true);
+        long fastResident = ResidentAfter(forceLadder: false);
+        output.WriteLine($"resident weight bytes after the casts: ladder {ladderResident}, in-place route {fastResident}, the fp8 weights {fp8Bytes}");
+        // Both zero would pass the equality with nothing promoted: the test then shows nothing.
+        Assert.True(ladderResident > 0 && fastResident > 0,
+            $"no weight was auto-promoted (ladder {ladderResident} B, in-place {fastResident} B); is vram.noAutopromote set or the card too full?");
+        Assert.Equal(ladderResident, fastResident);
+        Assert.True(fastResident <= fp8Bytes, $"{fastResident} resident bytes is more than the {fp8Bytes} B of fp8 weights: a cast was kept");
+    }
+
     /// <summary>Runs one Linear per weight on one route and returns device bytes in use over the arm's own baseline, before and after the pool
     /// trim.</summary>
     private static (long Parked, long Kept) CastAll(CudaBackend cuda, Tensor[] weights, Tensor[] inputs, bool forceLadder, bool expectInPlace)

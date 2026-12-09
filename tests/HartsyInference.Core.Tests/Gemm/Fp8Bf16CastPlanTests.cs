@@ -68,10 +68,21 @@ public sealed class Fp8Bf16CastPlanTests
     {
         using Tensor weight = new(new TensorShape(8192, 8192), DType.F8E4M3);
         string line = CudaBackend.DescribePreloadStep("[Cuda] preload #7", weight, "uploaded",
-            new HartsyInference.Core.Backends.DeviceMemoryUsage(44L << 20, 11911L << 20, 96L << 20, 32L << 20, 9000L << 20, 0));
+            new HartsyInference.Core.Backends.DeviceMemoryUsage(44L << 20, 11911L << 20, 96L << 20, 32L << 20, 9000L << 20, 0), 3L << 20);
         Assert.StartsWith("[Cuda] preload #7 F8_E4M3 [8192, 8192] ", line);
         Assert.Contains("requested 64 MB (67108864 B), uploaded; free 44 MB of 11911 MB, pool reserved 96 MB (used 32 MB), weights 9000 MB", line);
-        Assert.EndsWith($"[free {44L << 20} B, pool reserved {96L << 20} B, pool used {32L << 20} B]", line);
+        Assert.Contains("; weights include cached casts 3 MB", line);
+        Assert.EndsWith($"[free {44L << 20} B, pool reserved {96L << 20} B, pool used {32L << 20} B, weights {9000L << 20} B, casts {3L << 20} B]",
+            line);
+    }
+
+    [Fact]
+    public void TheAutoPromoteTraceNamesTheWeightAndTheFreeFigure()
+    {
+        using Tensor weight = new(new TensorShape(14336, 5376), DType.F8E4M3);
+        long bytes = 14336L * 5376, free = 1508L << 20, total = 11911L << 20;
+        string line = GpuTransferHelper.DescribeAutoPromote("refused", weight, (nuint)bytes, (nuint)free, (nuint)total);
+        Assert.StartsWith("[Cuda] auto-promote refused: F8_E4M3 [14336, 5376] 73 MB (77070336 B); free 1508 MB of 11911 MB, headroom ", line);
     }
 
     [Fact]

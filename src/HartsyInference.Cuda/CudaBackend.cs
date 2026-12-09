@@ -9617,7 +9617,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (trace)
             {
                 HartsyInference.Core.Logging.Logs.Debug(DescribePreloadStep($"[Cuda] preload #{index}", weight,
-                    ours ? fromHost ? "uploaded" : "promoted" : "already resident", ReadDeviceMemoryForTrace()));
+                    ours ? fromHost ? "uploaded" : "promoted" : "already resident", ReadDeviceMemoryForTrace(), _transferState.CachedCastBytes));
             }
             index++;
             if (ours)
@@ -9681,10 +9681,11 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>One preload trace line: the weight (tensors carry no name, so its position in the batch, dtype and shape), the bytes it asked
     /// for, what happened, and the device reading after it: driver free, the stream-ordered pool's reserved and handed-out bytes, and the
     /// residency cache's weight and activation bytes. Grep <c>[Cuda] preload #</c>.</summary>
-    internal static string DescribePreloadStep(string prefix, Tensor weight, string outcome, DeviceMemoryUsage memory) =>
+    internal static string DescribePreloadStep(string prefix, Tensor weight, string outcome, DeviceMemoryUsage memory, long castBytes) =>
         $"{prefix} {weight.DType.Name} {weight.Shape} requested {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(weight.DType.ComputeByteCount(weight.ElementCount))}"
         + $" ({weight.DType.ComputeByteCount(weight.ElementCount)} B), {outcome}; {memory.Describe()}"
-        + $" [free {memory.FreeBytes} B, pool reserved {memory.PoolReservedBytes} B, pool used {memory.PoolUsedBytes} B]";
+        + $"; weights include cached casts {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(castBytes)}"
+        + $" [free {memory.FreeBytes} B, pool reserved {memory.PoolReservedBytes} B, pool used {memory.PoolUsedBytes} B, weights {memory.WeightBytes} B, casts {castBytes} B]";
 
     /// <summary>The device reading for the preload trace, read without entering an op (the preload may already be inside one).</summary>
     private DeviceMemoryUsage ReadDeviceMemoryForTrace()
@@ -9701,7 +9702,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         try
         {
             HartsyInference.Core.Logging.Logs.Info(DescribePreloadStep($"[Cuda] preload FAILED at #{index} after {uploadedCount} uploaded:",
-                weight, "allocation refused", ReadDeviceMemoryForTrace()));
+                weight, "allocation refused", ReadDeviceMemoryForTrace(), _transferState.CachedCastBytes));
         }
         catch
         {
