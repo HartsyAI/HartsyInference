@@ -22,12 +22,6 @@ internal sealed unsafe class MiniMaxH3ChainLatentCarry(int latentFrames) : IDisp
     /// <summary>Whether a segment has handed rows on.</summary>
     public bool HasRows => Volatile.Read(ref _rows) is not null;
 
-    /// <summary>Segments whose final latent was captured.</summary>
-    public int Captures { get; private set; }
-
-    /// <summary>Segments whose head was conditioned on the carried rows.</summary>
-    public int Uses { get; private set; }
-
     /// <summary>Copies the last <see cref="LatentFrames"/> latent frames of <paramref name="videoRows"/> (packed
     /// <c>[latentT * frameRows, width]</c>), replacing any rows held before.</summary>
     internal void Capture(Tensor videoRows, int latentT, int frameRows)
@@ -54,7 +48,6 @@ internal sealed unsafe class MiniMaxH3ChainLatentCarry(int latentFrames) : IDisp
             throw;
         }
         Interlocked.Exchange(ref _rows, tail)?.Dispose();
-        Captures++;
     }
 
     /// <summary>A copy of the held rows the caller owns, checked against the head it conditions: <paramref name="frameRows"/>
@@ -79,7 +72,6 @@ internal sealed unsafe class MiniMaxH3ChainLatentCarry(int latentFrames) : IDisp
             copy.Dispose();
             throw;
         }
-        Uses++;
         return copy;
     }
 
