@@ -665,17 +665,19 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             Logs.Verbose($"[MiniMaxH3RecipePipeline] Early sequence bound unavailable ({ex.Message}); using the "
                 + $"{MiniMaxH3SequenceBound.LegacyNonTargetAllowance}-row allowance.");
         }
-        PlaceDit(width, height, frames, bound?.UpperRows ?? target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance, residency);
+        // One reading of free memory for the whole stage: the placement and every check below use it.
+        long? free = PlaceDit(width, height, frames, bound?.UpperRows ?? target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance,
+            residency).Free;
         kept = residency?.KeptResident == true;
         MiniMaxH3SequenceBound.EarlyDecision decision = MiniMaxH3SequenceBound.DecideEarly(target, bound,
-            seq => WorstShortfall(width, height, frames, seq, kept) is null);
+            seq => WorstShortfall(width, height, frames, seq, kept, free) is null);
         if (decision.Refuse)
         {
-            CheckVramFeasibility(width, height, frames, decision.RefuseRows - target, kept);
+            CheckVramFeasibility(width, height, frames, decision.RefuseRows - target, kept, free);
         }
         int legacy = target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance;
         if (!decision.LegacyRefuses && bound is not null && bound.UpperRows > legacy
-            && WorstShortfall(width, height, frames, bound.UpperRows, kept) is Shortfall shortfall)
+            && WorstShortfall(width, height, frames, bound.UpperRows, kept, free) is Shortfall shortfall)
         {
             Logs.Warning($"[MiniMaxH3RecipePipeline] The packed sequence may reach {bound.UpperRows} rows once the "
                 + "conditioning is encoded"
@@ -694,17 +696,17 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         int width, int height, int frames, bool legacyRefuses, MiniMaxH3ChainResidency? residency)
     {
         int seq = MiniMaxH3SequenceBound.Exact(request, textLength, negativeTextLength);
-        PlaceDit(width, height, frames, seq, residency);
+        // The placement's own shortfall at this length, from the same reading of free memory that decided it.
+        (Shortfall? shortfall, long? free) = PlaceDit(width, height, frames, seq, residency);
         bool kept = residency?.KeptResident == true;
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
-        Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept);
         switch (MiniMaxH3SequenceBound.DecideExact(shortfall is null, legacyRefuses))
         {
             case MiniMaxH3SequenceBound.ExactAction.Proceed:
                 Logs.Info($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows.");
                 break;
             case MiniMaxH3SequenceBound.ExactAction.Refuse:
-                CheckVramFeasibility(width, height, frames, seq - target, kept);
+                CheckVramFeasibility(width, height, frames, seq - target, kept, free);
                 break;
             default:
                 Logs.Warning($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows, "
@@ -722,10 +724,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <summary>Refuses when the geometry's activation floor cannot fit even with the DiT streamed per-op and nothing else resident — turning the mid-generation OOM a 481-frame/1280x704 request hit into an immediate, actionable error instead. Chunking (<see cref="MiniMaxH3ChunkPolicy"/>) cannot rescue a request past this floor, so it is checked ahead of any allocation rather than left to surface as an <see cref="OutOfVramException"/> mid-denoise; see <see cref="MiniMaxH3ActivationEstimate"/> for what the floor accounts for. When DiT sharding is active, the shard backend runs the exact same full-sequence forward for its own block range (only the WEIGHT range splits, not the sequence), so it needs the identical floor and is checked too — a split that leaves the smaller card's share too thin would otherwise only surface as a mid-denoise OOM on that backend.</summary>
     /// <param name="nonTargetRows">Text, keyframe and reference rows; held fixed when naming a shorter clip.</param>
     /// <param name="kept">A chain kept the DiT resident from the previous segment (see <see cref="WorstShortfall"/>).</param>
-    private void CheckVramFeasibility(int width, int height, int frames, int nonTargetRows, bool kept)
+    /// <param name="primaryFree">The primary backend's free memory as the placement read it; null reads it here.</param>
+    private void CheckVramFeasibility(int width, int height, int frames, int nonTargetRows, bool kept, long? primaryFree = null)
     {
         int seq = SequenceLengthFor(width, height, frames, nonTargetRows);
-        if (WorstShortfall(width, height, frames, seq, kept) is not Shortfall worst)
+        if (WorstShortfall(width, height, frames, seq, kept, primaryFree) is not Shortfall worst)
         {
             return;
         }
@@ -746,12 +749,16 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// When the VRAM policy forces streaming, a DiT a chain kept resident is released first, as
     /// <see cref="VramPlanner.ShouldDisplaceResident"/> asks of its callers. A resident plan the pre-flight's own reading
     /// then finds short streams instead (<see cref="MiniMaxH3DitPlacement.ShouldStreamAfterShortfall"/>).</summary>
-    private void PlaceDit(int width, int height, int frames, int seq, MiniMaxH3ChainResidency? residency)
+    /// <returns>The shortfall of the final placement at <paramref name="seq"/> rows and the primary backend's free memory as
+    /// read for it (after a pool trim, before a kept DiT is added back), for the caller's checks to reuse; a null free means
+    /// the route did not decide here and the checks read their own.</returns>
+    private (Shortfall? Shortfall, long? Free) PlaceDit(int width, int height, int frames, int seq,
+        MiniMaxH3ChainResidency? residency)
     {
         _pipeline.StreamTransformer = false;
         if (_pipeline.DitShardBackend is not null || !_pipeline.CanPreloadTransformer)
         {
-            return;
+            return (WorstShortfall(width, height, frames, seq, residency?.KeptResident == true), null);
         }
         VramPlanner planner = new(_backend.StreamingCache, MiniMaxH3DitPlacement.ModelName, _backend);
         bool kept = residency?.KeptResident == true;
@@ -760,29 +767,29 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             residency!.Release();
             kept = false;
         }
-        // The same free count the pre-flight reads: after a pool trim, with a kept DiT's resident bytes added back.
         _backend.TrimMemoryPool();
-        (long free, _) = _backend.GetVramInfo();
-        if (free > 0 && kept)
-        {
-            free += _pipeline.ResidentTransformerBytes(shard: false);
-        }
+        (long measured, _) = _backend.GetVramInfo();
+        // The free count the floor is sized against, as the pre-flight sizes it: with a kept DiT's resident bytes added back.
+        long free = measured > 0 && kept ? measured + _pipeline.ResidentTransformerBytes(shard: false) : measured;
         (bool stream, _) = MiniMaxH3DitPlacement.Decide(planner, seq, _config, free, _pipeline.UsesSparseAttention,
             _pipeline.TransformerWeightBytes, kept, _backend);
         _pipeline.StreamTransformer = stream;
-        bool residentShort = !stream && WorstShortfall(width, height, frames, seq, kept) is not null;
-        if (MiniMaxH3DitPlacement.ShouldStreamAfterShortfall(planner, stream, residentShort, kept))
+        Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept, measured);
+        if (MiniMaxH3DitPlacement.ShouldStreamAfterShortfall(planner, stream, shortfall is not null, kept))
         {
-            Logs.Info($"[MiniMaxH3RecipePipeline] {seq} rows: the resident plan is short at the pre-flight's own reading of "
+            Logs.Info($"[MiniMaxH3RecipePipeline] {seq} rows: the resident plan is short at the pre-flight's reading of "
                 + "free memory; streaming the DiT instead.");
             _pipeline.StreamTransformer = true;
+            shortfall = WorstShortfall(width, height, frames, seq, kept, measured);
         }
+        return (shortfall, measured);
     }
 
     /// <param name="kept">A chain kept the preloaded DiT, so free VRAM already excludes the weights that are on the device:
     /// exactly those are added back before the same subtraction, which charges them once and reads the free count the
     /// forward's chunk policy saw before a preload. Weights a preload left on the host are not credited.</param>
-    private Shortfall? WorstShortfall(int width, int height, int frames, int seq, bool kept)
+    /// <param name="primaryFree">The primary backend's free memory as already read for this decision; null reads it.</param>
+    private Shortfall? WorstShortfall(int width, int height, int frames, int seq, bool kept, long? primaryFree = null)
     {
         // Every backend running block ranges needs the same per-block floor, so when sharding is on, BOTH have to
         // clear it. Report whichever is furthest short rather than whichever is checked first: the tightest one is
@@ -799,7 +806,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             if (CheckOneBackend(backend, label, _config, _pipeline.UsesSparseAttention, weights,
                     kept ? Math.Min(weights, _pipeline.ResidentTransformerBytes(shard: label == "shard")) : 0,
-                    frames, width, height, seq,
+                    frames, width, height, seq, label == "primary" ? primaryFree : null,
                     out long deficit, out long budget, out long free) is OutOfVramException failure
                 && deficit > worstDeficit)
             {
@@ -815,15 +822,23 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <see cref="MiniMaxH3Transformer.ForwardSharded"/> already makes.</remarks>
     private static OutOfVramException? CheckOneBackend(IBackend backend, string label, MiniMaxH3Config config,
         bool sparseAttention, long residentWeightBytes, long alreadyResidentBytes, int frames, int width, int height, int seq,
-        out long deficit, out long budget, out long freeForPolicy)
+        long? measuredFree, out long deficit, out long budget, out long freeForPolicy)
     {
         deficit = 0;
         budget = 0;
         freeForPolicy = 0;
-        // Pooled cuMemFreeAsync reservations don't return to cuMemGetInfo's free count until trimmed — the same
-        // staleness VramPlanner.TrimBeforeQuery exists to counteract for other families' checks.
-        backend.TrimMemoryPool();
-        (long freeBytes, _) = backend.GetVramInfo();
+        long freeBytes;
+        if (measuredFree is long measured)
+        {
+            freeBytes = measured;
+        }
+        else
+        {
+            // Pooled cuMemFreeAsync reservations don't return to cuMemGetInfo's free count until trimmed — the same
+            // staleness VramPlanner.TrimBeforeQuery exists to counteract for other families' checks.
+            backend.TrimMemoryPool();
+            (freeBytes, _) = backend.GetVramInfo();
+        }
         if (freeBytes <= 0)
         {
             // GetVramInfo() defaults to (0, 0) on backends that don't report live VRAM (e.g. CPU) — nothing to check.

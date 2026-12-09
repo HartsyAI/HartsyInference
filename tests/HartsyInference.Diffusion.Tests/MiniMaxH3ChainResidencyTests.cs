@@ -80,6 +80,26 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void TheAlwaysStreamedBuildIsChargedNothingAsBefore()
+    {
+        // The bf16 build never preloads; its pre-flight charged no resident weight before per-request placement and still
+        // charges none, so a request that passed then passes now, with or without the per-request flag.
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend, preloadTransformer: false);
+        Assert.False(tiny.Pipeline.CanPreloadTransformer);
+        Assert.Equal(0, tiny.Pipeline.EstimateResidentWeightBytes());
+        tiny.Pipeline.StreamTransformer = true;
+        try
+        {
+            Assert.Equal(0, tiny.Pipeline.EstimateResidentWeightBytes());
+        }
+        finally
+        {
+            tiny.Pipeline.StreamTransformer = false;
+        }
+    }
+
+    [Fact]
     public void AStreamedDitsCachedCopiesAreReleasedWhenTheReserveDoesNotFitAndHeldWhenItDoes()
     {
         using CpuBackend backend = new();

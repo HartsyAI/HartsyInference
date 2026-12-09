@@ -103,8 +103,9 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// <see cref="DiffusionPipelineBase.DitShardBackend"/> is set — the shard backend holds the remaining blocks (see
     /// <see cref="EstimateShardResidentWeightBytes"/>), so counting the whole set here would double-charge it. Zero
     /// when unsharded and the DiT streams per op instead (the bf16 build, or a request whose activations do not fit
-    /// beside it, <see cref="StreamTransformer"/>): then the one weight in flight, <see cref="StreamedUploadBytes"/>. A pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current
-    /// free VRAM the DiT is about to claim, on top of the activation floor it also needs.</summary>
+    /// beside it, <see cref="StreamTransformer"/>). A request-streamed DiT is charged the one weight in flight,
+    /// <see cref="StreamedUploadBytes"/>; the bf16 build, which has always streamed, is charged nothing, as before. A
+    /// pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current free VRAM the DiT is about to claim, on top of the activation floor it also needs.</summary>
     public long EstimateResidentWeightBytes()
     {
         if (DitShardBackend is not null)
@@ -112,7 +113,10 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             return SumBytes(_transformer.EnumerateSharedWeights())
                 + SumBytes(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
         }
-        return PreloadsTransformer ? SumBytes(_transformer.EnumerateWeights()) : StreamedUploadBytes;
+        // The bf16 build has always streamed and is charged as before; only a DiT that could stay resident but streams for
+        // this request is charged the weight in flight.
+        return PreloadsTransformer ? SumBytes(_transformer.EnumerateWeights())
+            : _preloadTransformer ? StreamedUploadBytes : 0;
     }
 
     /// <summary>Bytes the shard backend will hold resident — its own <c>[DitShardSplitBlock, NumLayers)</c> block
