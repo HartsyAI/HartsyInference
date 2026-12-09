@@ -886,7 +886,7 @@ public sealed partial class TextService : ITextService, IDisposable
             : slot.TpCheckpoint is not null ? slot.TpCheckpoint.Template : slot.Model!.Template;
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
-        GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt);
+        GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
@@ -2955,9 +2955,9 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Builds the engine's <see cref="GenerationRequest"/> from the native request; raw-completion feeds the last user message's plain text through <see cref="GenerationRequest.RawTokenIds"/>. With <paramref name="injectToolPrompt"/> the tools go into the conversation (see <see cref="ShouldInjectToolPrompt"/>) and the template gets none.</summary>
-    internal static GenerationRequest BuildRequest(TextRequest request, bool rawCompletion, ILlmTokenizer tokenizer, bool injectToolPrompt = false)
+    internal static GenerationRequest BuildRequest(TextRequest request, bool rawCompletion, ILlmTokenizer tokenizer, bool injectToolPrompt = false, string? architecture = null)
     {
-        SamplingOptions sampling = BuildSampling(request);
+        SamplingOptions sampling = BuildSampling(request, architecture);
         GenerationRequest genRequest = new GenerationRequest
         {
             MaxTokens = request.MaxTokens > 0 ? request.MaxTokens : 4096,
@@ -3045,22 +3045,26 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Per-request sampler: temperature/top-p/seed from the request; top-k/min-p/repetition-penalty are the request's backend-tuning knobs (null → filter off).</summary>
-    private static SamplingOptions BuildSampling(TextRequest request) => SamplingOptions.Default with
+    internal static SamplingOptions BuildSampling(TextRequest request, string? architecture = null)
     {
-        Temperature = (float)Math.Max(0, request.Temperature),
-        TopP = (float)(request.TopP > 0 ? request.TopP : 1.0),
-        TopK = Math.Max(0, request.TopK ?? 0),
-        MinP = (float)Math.Max(0, request.MinP ?? 0),
-        RepetitionPenalty = (float)(request.RepetitionPenalty is > 0 ? request.RepetitionPenalty.Value : 1.0),
-        Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
-        Greedy = request.Temperature <= 0 || request.Greedy,
-    };
+        TextSamplingDefaults.Resolved s = TextSamplingDefaults.Resolve(request, architecture);
+        return SamplingOptions.Default with
+        {
+            Temperature = (float)Math.Max(0, s.Temperature),
+            TopP = (float)(s.TopP > 0 ? s.TopP : 1.0),
+            TopK = Math.Max(0, s.TopK),
+            MinP = (float)Math.Max(0, s.MinP),
+            RepetitionPenalty = (float)(s.RepetitionPenalty > 0 ? s.RepetitionPenalty : 1.0),
+            Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
+            Greedy = s.Temperature <= 0 || request.Greedy,
+        };
+    }
 
     /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
     private static SamplingOptions BuildVisionSampling(TextRequest request) => SamplingOptions.Default with
     {
-        Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature),
-        TopP = (float)(request.TopP > 0 ? request.TopP : 0.9),
+        Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
+        TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
         TopK = 0,
         MinP = (float)Math.Max(0, request.MinP ?? 0),
         // 1.1 (not 1.0/off) matches MultimodalGenerator's own intended fallback — its doc comment says small
