@@ -201,6 +201,12 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> GraphDecode =
         Bool("numerics.graphDecode", false, KnobScope.Runtime, KnobDomain.Numerics, "Opts LLM decode into the captured CUDA-graph step (greedy, non-JSON, dense GQA only) over the eager loop.");
 
+    /// <summary>Experimental, off by default: a MiniMax-H3 chain conditions each later segment's carried head on the previous
+    /// segment's own final video latents instead of VAE-encoding the decoded tail again, which skips that encode and its encoder
+    /// upload. A numerics change (the head skips a decode and encode round trip); the soundtrack carry is unchanged.</summary>
+    public static readonly Knob<bool> H3ChainCarryLatents =
+        Bool("numerics.h3ChainCarryLatents", false, KnobScope.Runtime, KnobDomain.Numerics, "Experimental: a MiniMax-H3 chain carries the previous segment's video latents into the next segment's head instead of re-encoding the decoded tail; skips that VAE encode, changes output.");
+
     /// <summary>Kill-switch for grouped resident-int8 Linears sharing one activation rotate+quant pass across projections.</summary>
     public static readonly Knob<bool> GroupedLinear =
         Bool("numerics.groupedLinear", true, KnobScope.Runtime, KnobDomain.Numerics, "Kill-switch for grouped resident-int8 Linears sharing one activation rotate+quant pass across projections.");
