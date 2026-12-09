@@ -69,6 +69,11 @@ public sealed class DuoConversationMemoryAccountingTests
 
         DuoConversationMemoryPlan unlisted = new(alone, []);
         Assert.True(unlisted.IntentOnRealizationDevice);
+        // An Intent backend on the Realization's device counts however little it measured there, so a zero share cannot skip the checks.
+        DuoDeviceNeed zero = new("NVIDIA GeForce RTX 4090", 9_000_000_000, 0, 0, 0) { Kind = DeviceKind.Cuda(1) };
+        DuoConversationMemoryPlan measuredZero = new(alone, [zero]);
+        Assert.True(measuredZero.IntentOnRealizationDevice);
+        Assert.Contains("between its phases", Assert.IsType<string>(measuredZero.Refusal()), StringComparison.Ordinal);
         Assert.Contains("between its phases", Assert.IsType<string>(unlisted.Refusal()), StringComparison.Ordinal);
     }
 

@@ -2,7 +2,6 @@ using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
-using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Features;
@@ -29,8 +28,8 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
     /// memory-tracking device behind. The service owns what it returns.</summary>
     internal Func<DeviceKind, IBackend>? IntentBackendFactory { get; init; }
 
-    /// <summary>Reads the host memory the process can still take (<see cref="HostMemoryInfo.AvailableBytes"/>); null reads the machine's. The seam the
-    /// tests put a figure behind.</summary>
+    /// <summary>Reads the host memory the process can still take (<see cref="DuoConversationHostPlan.AnonymousRoomBytes"/>: Linux only, so no check
+    /// runs elsewhere); null reads the machine's. The seam the tests put a figure behind.</summary>
     internal Func<long?>? HostAvailableBytes { get; init; }
 
     /// <summary>Opens the resolved recogniser on its placement; null opens it on the engine (<see cref="DuoSpeechSelection"/>). The seam the tests
@@ -134,7 +133,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             }
             // The Realization is built, so a load-time merge's host copies are already held and the figure below excludes them: refused here,
             // minutes before the Intent's load would take the process past its memory cgroup's limit.
-            if (DuoConversationHostPlan.Refusal(request.IntentQuant, (HostAvailableBytes ?? HostMemoryInfo.AvailableBytes)()) is { } hostRefusal)
+            if (DuoConversationHostPlan.Refusal(request.IntentQuant, (HostAvailableBytes ?? DuoConversationHostPlan.AnonymousRoomBytes)()) is { } hostRefusal)
             {
                 throw new DuoMemoryPlanException(hostRefusal);
             }

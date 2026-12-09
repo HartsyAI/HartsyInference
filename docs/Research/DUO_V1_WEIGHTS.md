@@ -282,14 +282,18 @@ two choices mean the decisions are not parity with upstream.
   - **Calibration (box run G1w34, 2026-12-09, 1 s nvidia-smi on the 4090, window 34, ON arm).** The plan read 9.23 GB available at open, and the 4090 had
     15,280 MiB in use then. At the end of chunks 0 to 5 it had 19,289, 21,447, 22,012, 21,532, 21,788 and 21,925 MiB in use (peak 22,268 MiB of the 24,082
     MiB CUDA sees). Net of the history held at each (2.33 GB after block 0, 4.21 GB from block 1), the Realization held 1.88, 2.26, 2.85, 2.35, 2.61 and 2.76 GB
-    beyond the plan: `RealizationResidualBytes` is the largest, 2.85 GB, rounded up to 3 GB. It is a total, not an allocation, and it moves by about 0.6 GB
-    between chunks. At the end of chunk 2 the 4090 had 2,070 MiB (2.17 GB) free for the Intent's 1.60 GB forward; with window 51's 1,802 MiB more history it would have had
+    beyond the plan: `RealizationResidualBytes` is the largest, 2.85 GB, rounded up to 3 GB. It comes from this one configuration (int8 Realization, 320x384,
+    window 34, Q4_K Intent split 40,24) and is applied at every size, model and device. It is a total, not an allocation, and it moves by about 0.6 GB
+    between chunks. The same pair of runs measured the page-cache switch (`vram.dropResidentFilePages`): 11:36 on against 18:42 off, window 34, int8 causal, 6 chunks. At the end of chunk 2 the 4090 had 2,070 MiB (2.17 GB) free for the Intent's 1.60 GB forward; with window 51's 1,802 MiB more history it would have had
     268 MiB, which is what both window-51 arms found (344 to 508 MB free). The figures are the end of each chunk's line (after decode and speak), not each
     forward's.
   - **Host memory.** Before the Intent loads (after the Realization is built, so a load-time merge's copies are held) the service refuses a conversation
     whose host has too little room for it: `DuoConversationHostPlan` counts the Intent's fused gate and up copies at the packed size (Q4_K 8.8 GiB, Q5_K 10.7,
-    Q6_K 12.8, Q8_0 16.6), the F32 embedding, its cut copy and the vision tower (5.5 GiB) and 2 GiB left to the system, against `HostMemoryInfo.AvailableBytes`
-    (the smaller of MemAvailable and what the memory cgroup allows). The refusal names the merged-on-disk route (`DuoRepack merge --drop-adaln`, then
+    Q6_K 12.8, Q8_0 16.6; any other block type at its own bytes per weight), the F32 embedding, its cut copy and the vision tower (5.5 GiB) and 2 GiB left to
+    the system, against the process's anonymous room: the memory limit (the machine's total capped by the cgroup's) less the process's `RssAnon`. Anonymous
+    memory is what the cgroup's OOM killer acts on; file pages, mapped weights included whether active or inactive, are re-read from disk when the group is
+    short, so they are not counted (counting the cgroup's usage less `inactive_file` would count a mapped merged-on-disk Realization against itself). Other
+    processes in the group are not counted. Linux only: elsewhere there is no check, since Windows charges commit to a page file that grows on demand. The refusal names the merged-on-disk route (`DuoRepack merge --drop-adaln`, then
     `DuoRepack tables`), which holds about 3 GiB against the load-time merge's 54 GiB. Box run G4 (BF16 merge-at-load, `qwen3-asr`, 58 GiB
     cgroup) was killed during the Intent load with no refusal. A native Intent is not counted (mapped from its shards). Not measured on the box: the
     refusal itself, and the per-quant figures against a real load's RSS. `DuoConversationMemoryAccountingTests` and `DuoConversationEarlyRefusalTests` check this

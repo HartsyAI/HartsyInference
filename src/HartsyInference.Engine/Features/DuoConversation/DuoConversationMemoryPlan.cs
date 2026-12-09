@@ -24,7 +24,9 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     /// kernel state its first forward and decode bring in, and the pool kept warm (<c>vram.mempoolKeep</c>). Measured as a total, not per allocation, on
     /// the 4090 of a window-34 conversation (box run G1w34, 1 s nvidia-smi; the plan read 9.23 GB available at open): at the end of chunks 0 to 5 it
     /// held 1.88, 2.26, 2.85, 2.35, 2.61 and 2.76 GB beyond what was in use at open plus the history held then. The largest, 2.85 GB, is rounded up
-    /// to 3 GB. The window-51 arms of the same run (6.10 GB of history) had 344 to 508 MB free at the Intent's forward, the same shortfall. The
+    /// to 3 GB. It comes from one measured configuration (an int8 Realization at 320x384, window 34, beside a Q4_K Intent split 40,24 on the 4090
+    /// and 3060) and is applied at every size, model and device, so another configuration may leave more or less. The window-51 arms of the same
+    /// run (6.10 GB of history) had 344 to 508 MB free at the Intent's forward, the same shortfall. The
     /// check before each Intent forward (<see cref="RefusalBeforeIntentForward"/>) uses the device's own figures instead.</summary>
     public const long RealizationResidualBytes = 3_000_000_000L;
 
@@ -95,9 +97,10 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
         return recognizer.Where(s => s.Kind == device.Kind).Sum(s => s.Bytes);
     }
 
-    /// <summary>Whether the Intent's forward runs on the Realization's device: it holds memory there, or the plan lists no Intent device yet (a plan
-    /// made before the Intent loads counts it as there). An Intent listed only on other devices does not.</summary>
-    public bool IntentOnRealizationDevice => Realization.IntentBytes > 0 || IntentDevices.Count == 0;
+    /// <summary>Whether the Intent's forward runs on the Realization's device: one of the Intent's backends is on it (listed whatever it holds, so a
+    /// share measured as zero does not skip the checks), or the plan lists no Intent device yet (a plan made before the Intent loads counts it as
+    /// there). An Intent listed only on other devices does not.</summary>
+    public bool IntentOnRealizationDevice => IntentDevices.Count == 0 || IntentDevices.Any(d => d.Kind == Realization.Kind);
 
     /// <summary>Why the conversation cannot run, or null when it fits (or the devices report nothing). The Realization device must hold the
     /// Realization's peak, and the history beside one Intent forward; every other Intent device must keep room for its forward.</summary>
