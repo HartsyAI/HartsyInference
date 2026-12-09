@@ -16,7 +16,11 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4GatedResidualCudaBenchmark(ITestOutputHelper output)
 {
-    private const int N = 4, Dim = 2048, Rank = 256, D = N * Dim, Warmup = 300, Calls = 3000;
+    private const int N = 4, Dim = 2048, Rank = 256, D = N * Dim;
+
+    // HARTSY_QWEN4_GATED_CALLS shortens a run (a profiler pass); warmup is a tenth of the calls.
+    private static readonly int Calls = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_GATED_CALLS"), out int c) ? c : 3000;
+    private static readonly int Warmup = Math.Max(2, Calls / 10);
 
     [Fact]
     public void ReadAndWrite_PerCallTime()
@@ -32,6 +36,9 @@ public sealed class Qwen4GatedResidualCudaBenchmark(ITestOutputHelper output)
             using Tensor down = HostMath.Tensor(Fill(rng, Rank * D, 0.02f), Rank, D);
             using Tensor up = HostMath.Tensor(Fill(rng, D * Rank, 0.05f), D, Rank);
             using Tensor injectWeight = HostMath.Tensor(Fill(rng, N * D, 0.02f), N, D);
+            // Resident as the trunk keeps them (Qwen4Model.PlaceResidentStages): the norm and inject weights sit below the size the
+            // backend promotes on its own.
+            if (Environment.GetEnvironmentVariable("HARTSY_QWEN4_GATED_NO_PRELOAD") != "1") backend.PreloadWeights([norm, down, up, injectWeight]);
             float[] sink = new float[rows * D];
             void Read(bool fused)
             {

@@ -22,6 +22,8 @@ namespace HartsyInference.LLM.Qwen4;
 public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 {
     private const string Prefix = "model.language_model.";
+    // The CUDA backend promotes a tensor to resident after two uploads only from 1 MiB up.
+    private const long SmallParameterBytes = 1L << 20;
 
     /// <summary>The backend each decoder layer runs on: its stage's backend, one entry per layer.</summary>
     private readonly IBackend[] _layerBackends;
@@ -350,6 +352,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
     {
         List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];
+        List<(IBackend Backend, List<Tensor> Weights)> small = [];
         for (int s = 0; s < placement.Stages.Count; s++)
         {
             LlmStage stage = placement.Stages[s];
@@ -370,12 +373,31 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
             plans.Add((stage.Backend, matrices));
             _deviceWeights.Add((stage.Backend, matrices.Select(kv => kv.Value).ToList()));
+            small.Add((stage.Backend, StageSmallParameters(stage.StartLayer, stage.EndLayer, last)));
+            _deviceWeights.Add(small[^1]);
         }
         foreach ((IBackend backend, List<KeyValuePair<string, Tensor>> matrices) in plans)
         {
             if (options.PreloadExperts) backend.PreloadWeightGroups(PreloadGroups(matrices));
         }
+        foreach ((IBackend backend, List<Tensor> parameters) in small) backend.PreloadWeights(parameters);
     }
+
+    /// <summary>The parameter tensors (<see cref="_tensors"/>) of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus the final
+    /// mixer's when <paramref name="last"/>, below the size a device backend promotes to resident on its own: without a preload the gated
+    /// residual's norm and inject weights would upload on every read. Their bytes are in <see cref="StageParameterBytes"/>.</summary>
+    private List<Tensor> StageSmallParameters(int start, int end, bool last)
+    {
+        List<Tensor> parameters = [];
+        foreach (KeyValuePair<string, Tensor> kv in _tensors)
+        {
+            int layer = LayerOf(kv.Key);
+            bool mine = layer < 0 ? last : layer >= start && layer < end;
+            if (mine && Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType) < SmallParameterBytes) parameters.Add(kv.Value);
+        }
+        return parameters;
+    }
+
 
     /// <summary>Device bytes of the F32 parameter tensors (<see cref="_tensors"/>) decoder layers [<paramref name="start"/>, <paramref name="end"/>) read, plus the
     /// final mixer's when <paramref name="last"/>: the gated-residual projections, about 1.4 GB on the 35B, which upload on first use and are not in the matrices.</summary>
