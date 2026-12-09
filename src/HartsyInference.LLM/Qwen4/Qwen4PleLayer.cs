@@ -111,7 +111,7 @@ internal sealed class Qwen4PleLayer
     /// <summary>The PLE output for the <paramref name="x"/> rows <c>[n, D]</c> of the new positions <paramref name="start"/>..<c>start + n - 1</c>:
     /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
     /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
-    /// <param name="profile">When given, the table row reads are timed as their own stage (<c>qwen4.ple_rows</c>) under <c>diagnostics.stageProfile</c>.</param>
+    /// <param name="profile">When given, the layer's parts are timed under <c>diagnostics.stageProfile</c>: <c>qwen4.ple_rows</c> (index hash, hint and decode, with <c>ple_hint</c> and <c>ple_decode</c> inside), <c>ple_history</c> (the shifted id history), <c>ple_proj</c>, <c>ple_gate</c> and <c>ple_conv</c>.</param>
     public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null)
     {
         int T = x.Length / _D;
@@ -125,67 +125,82 @@ internal sealed class Qwen4PleLayer
         // Per new position, the n-gram embedding [n, E]: the head blocks of every n-gram order, looked up in the flat table.
         float[] emb = new float[T * _E];
         long[][] shifted = new long[_ngram][];
-        for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
-        using StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows");
-        long[] flat = new long[T * _heads];
-        Array.Fill(flat, -1L);
-        for (int order = 2; order <= _ngram; order++)
+        using (StageProfiler.Scope historyStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_history"))
         {
-            int headStart = (order - 2) * _headsPerNgram;
-            for (int t = 0; t < T; t++)
+            for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
+        }
+        using (StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows"))
+        {
+            long[] flat = new long[T * _heads];
+            Array.Fill(flat, -1L);
+            for (int order = 2; order <= _ngram; order++)
             {
-                int p = ctx + start + t;
-                long mixed = shifted[0][p] * _mult[0];
-                for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
-                for (int h = 0; h < _headsPerNgram; h++)
+                int headStart = (order - 2) * _headsPerNgram;
+                for (int t = 0; t < T; t++)
                 {
-                    int j = headStart + h;
-                    // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
-                    flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
+                    int p = ctx + start + t;
+                    long mixed = shifted[0][p] * _mult[0];
+                    for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
+                    for (int h = 0; h < _headsPerNgram; h++)
+                    {
+                        int j = headStart + h;
+                        // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
+                        flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
+                    }
                 }
             }
+            ReadRows(flat, emb, profile);
         }
-        ReadRows(flat, emb, profile);
 
         // Key and value from the embedding; query from the stream; gate per stream.
         float[] keyN = new float[T * _D], gv = new float[T * _D];
-        float[] key = Transformer.HostMath.Linear(emb, _keyProj, T, _E, _D);
-        float[] value = Transformer.HostMath.Linear(emb, _valueProj, T, _E, _d);
-        for (int t = 0; t < T; t++) RmsGroup(key.AsSpan(t * _D, _D), keyN.AsSpan(t * _D, _D), _normKey);
-        for (int t = 0; t < T; t++)
+        float[] value;
+        using (StageProfiler.Scope projStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_proj"))
         {
-            float[] query = new float[_D];
-            RmsGroup(x.AsSpan(t * _D, _D), query, _normQuery);
-            for (int g = 0; g < _n; g++)
+            float[] key = Transformer.HostMath.Linear(emb, _keyProj, T, _E, _D);
+            value = Transformer.HostMath.Linear(emb, _valueProj, T, _E, _d);
+            for (int t = 0; t < T; t++) RmsGroup(key.AsSpan(t * _D, _D), keyN.AsSpan(t * _D, _D), _normKey);
+        }
+        using (StageProfiler.Scope gateStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_gate"))
+        {
+            for (int t = 0; t < T; t++)
             {
-                float dot = 0;
-                for (int c = 0; c < _d; c++) dot += keyN[t * _D + g * _d + c] * query[g * _d + c];
-                float gate = dot / MathF.Sqrt(_d);
-                float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
-                gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;   // sign(gate) * sqrt(max(|gate|, 1e-6)); a zero gate stays zero
-                float sig = 1f / (1f + MathF.Exp(-gate));
-                for (int c = 0; c < _d; c++) gv[t * _D + g * _d + c] = sig * value[t * _d + c];
+                float[] query = new float[_D];
+                RmsGroup(x.AsSpan(t * _D, _D), query, _normQuery);
+                for (int g = 0; g < _n; g++)
+                {
+                    float dot = 0;
+                    for (int c = 0; c < _d; c++) dot += keyN[t * _D + g * _d + c] * query[g * _d + c];
+                    float gate = dot / MathF.Sqrt(_d);
+                    float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
+                    gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;   // sign(gate) * sqrt(max(|gate|, 1e-6)); a zero gate stays zero
+                    float sig = 1f / (1f + MathF.Exp(-gate));
+                    for (int c = 0; c < _d; c++) gv[t * _D + g * _d + c] = sig * value[t * _d + c];
+                }
             }
         }
 
-        // The normalized gated values join the history; the dilated causal conv reads back over it, SiLU, added to the gated values.
-        float[] gvn = new float[T * _D];
-        for (int t = 0; t < T; t++) RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv);
-        gated.AddRows(gvn);
         float[] output = new float[T * _D];
-        for (int t = 0; t < T; t++)
+        using (StageProfiler.Scope convStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_conv"))
         {
-            int position = start + t;
-            for (int c = 0; c < _D; c++)
+            // The normalized gated values join the history; the dilated causal conv reads back over it, SiLU, added to the gated values.
+            float[] gvn = new float[T * _D];
+            for (int t = 0; t < T; t++) RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv);
+            gated.AddRows(gvn);
+            for (int t = 0; t < T; t++)
             {
-                float s = 0;
-                for (int j = 0; j < _K; j++)
+                int position = start + t;
+                for (int c = 0; c < _D; c++)
                 {
-                    int src = position - (_K - 1 - j) * _dil;
-                    if (src >= 0) s += _conv[c * _K + j] * gated.Row(src)[c];
+                    float s = 0;
+                    for (int j = 0; j < _K; j++)
+                    {
+                        int src = position - (_K - 1 - j) * _dil;
+                        if (src >= 0) s += _conv[c * _K + j] * gated.Row(src)[c];
+                    }
+                    float silu = s / (1f + MathF.Exp(-s));
+                    output[t * _D + c] = gv[t * _D + c] + silu;
                 }
-                float silu = s / (1f + MathF.Exp(-s));
-                output[t * _D + c] = gv[t * _D + c] + silu;
             }
         }
         return output;
