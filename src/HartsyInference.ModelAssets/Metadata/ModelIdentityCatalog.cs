@@ -73,6 +73,8 @@ public static class ModelIdentityCatalog
             // Base and SFT share the architecture and every sampling default; the variant only names the build.
             Image("moss-image", "moss-image", "MOSS-Image", "OpenMOSS", "other", "1024x1024",
                 "OpenMOSS-Team/MOSS-Image-Base"),
+            // SwarmUI's class id is "ovis" (T2IModelClassSorter: double_blocks.0.img_mlp.down_proj.weight, Flux.1 VAE).
+            Image("ovis-image", "ovis", "Ovis-Image", "AIDC-AI", "apache-2.0", "1024x1024", "AIDC-AI/Ovis-Image-7B"),
             Image("chroma", "chroma", "Chroma", "lodestones", "apache-2.0", "1024x1024"),
             Image("chroma-radiance", "chroma-radiance", "Chroma Radiance", "lodestones", "apache-2.0", "1024x1024"),
             // Base, Edit and Edit-2509 are key-for-key identical, so the stamped class is what tells SwarmUI (and the
