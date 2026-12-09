@@ -2,6 +2,14 @@
 
 Read with `git fetch origin manager/gpu-box-jobs && git show origin/manager/gpu-box-jobs:jobs/h3-splat-orbit-gpu-jobs.md`.
 
+**Re-pin 2026-12-09 (second version).** The first attempt (PR head d952be62d) stopped in O1 at H3's VRAM preflight. At 39f and
+992x992 the DiT was placed resident (20.96 GB). The feasibility floor then needed 3,447 MB of activations on top of it, which
+left it 1,026 MB short. This version pins the review-fixed head below and runs every H3 step with `--vram-mode Aggressive`
+(the DiT always streams). That takes the DiT weights out of the activation budget. It also adds O3, a lower-resolution
+fallback for when 124 frames at 992x992 do not fit even when streamed. The weights the box already linked and downloaded for
+the first attempt stand; reuse them. The worktree `.claude/worktrees/h3-orbit-run` exists from the first attempt: `git -C` it to
+fetch and check out the new head, then rebuild, instead of adding it again.
+
 Nothing here has run on the box. Approved by the manager session "Impliment New Models". It queues **after the box's current jobs**. **RTX 4090 only.**
 For the GPU Agent session only; the user types any further approval in that session's own chat. Run the steps as written. Where a step says
 **the box fills in**, take the value from the place it names and report it; do not guess.
@@ -13,13 +21,13 @@ orbit for the first time. No parity is being claimed; this is a first real outpu
 
 ## Code: the pin
 
-Run the **PR head `d952be62da51964ee9838aef4a8d960f8d34cc54`** (branch `hartsy/h3-image-to-splat-a1f9b1`, PR #1720, draft, based on origin/main
+Run the **PR head `66922b8a7554fc7be474dd87fe6688be457b76ed`** (branch `hartsy/h3-image-to-splat-a1f9b1`, PR #1720, draft, based on origin/main
 `18a402e2b`). If #1720 has merged, use `origin/main` at or after its merge commit instead. Record `git rev-parse HEAD` in the report. Build in a new
 worktree under the repo (no installs, nothing on the root disk outside the repo or the worktree):
 
 ```
 git fetch origin hartsy/h3-image-to-splat-a1f9b1
-git worktree add <repo>/.claude/worktrees/h3-orbit-run d952be62da51964ee9838aef4a8d960f8d34cc54
+git worktree add <repo>/.claude/worktrees/h3-orbit-run 66922b8a7554fc7be474dd87fe6688be457b76ed
 cd <repo>/.claude/worktrees/h3-orbit-run && dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -f net10.0 -c Release
 ```
 
@@ -59,7 +67,7 @@ git show origin/manager/gpu-box-jobs:portraits/fullbody-character.png > /mnt/mod
 
 - Card: the 4090 is idle: under 3.5 GB used, util under 15%, no `HartsyInference.Cli` or other heavy GPU process. Put the `nvidia-smi` check in the same command as the launch.
 - Lock: take `mkdir <repo>/.claude/gpu-lock.d` (atomic) and write a marker file with your session name inside it (`echo "GPU Agent h3-orbit $(date)" > <repo>/.claude/gpu-lock.d/gpu-agent`); `rmdir` it when the job ends or dies. Do not clear a lock you did not create.
-- Budget: **120 min in total**. O1 (smoke) hard `timeout` 30 min, O2 (full) hard `timeout` 90 min. Log progress to a file. If a run stops making progress, kill it and report.
+- Budget: **120 min in total**. O1 (smoke) hard `timeout` 30 min; O2, and O3 if it runs, hard `timeout` 90 min together. Log progress to a file. If a run stops making progress, kill it and report.
 - Outputs under `/mnt/model-storage/outputs/h3-orbit/` (not the root disk).
 
 ## The runs
@@ -71,15 +79,19 @@ dotnet <worktree>/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cl
   --init-image /mnt/model-storage/outputs/h3-orbit/fullbody-character.png -m minimax-h3 \
   --model-path /mnt/model-storage/Models/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors -b cuda --seed 42 \
   -o /mnt/model-storage/outputs/h3-orbit/<run> --set paths.modelsRoot=/mnt/model-storage/Models \
-  --set paths.allowDownloads=false --set paths.sideModelAutofetch=false < /dev/null
+  --vram-mode Aggressive --set paths.allowDownloads=false --set paths.sideModelAutofetch=false < /dev/null
 ```
 
 | Run | Extra arguments | What it is |
 |---|---|---|
 | O1 smoke | `--frames 39 --steps 10` | Short orbit, about a third of a turn per the prompt's pacing; checks the whole path end to end |
 | O2 full | none | The preset: 124 frames, 20 steps, CFG 1, shift 12/3, 992x992 |
+| O3 fallback | `--width 640 --height 640` | Only if O2 is refused at the preflight: 124 frames at 640x640, the rest of the preset unchanged |
 
 Run O2 only if O1 finishes and its frames are coherent (a recognisable character on grey). If O1 fails, stop and report the error with the log.
+If O2 is refused at the VRAM preflight, record the refusal line, including its "longest clip that fits" figure. Then run O3. If O3 is
+refused too, stop and report both lines; do not try other sizes. Budgets: O1 30 min, O2 and O3 together 90 min (O2's own
+timeout counts against it).
 
 ## What to record and send
 
@@ -88,8 +100,8 @@ For each run: the log with per-stage timings (still matte, text encoding, each d
 should sit near 1 to 2 GB), whether the DiT ran resident or streamed, the execution summary line (profile, path, steps), the run folder listing, and
 `git rev-parse HEAD`.
 
-**Show the user** (SendUserFile, one-line caption each: run, size, frames, steps, backend, wall time): O2's `video.mp4` (or O1's if O2 did not run),
-`still.png`, and the matted frames `rgba/frame_0001.png`, `frame_0031.png`, `frame_0062.png`, `frame_0093.png`, `frame_0124.png` (O1: 1, 10, 20, 30, 39).
+**Show the user** (SendUserFile, one-line caption each: run, size, frames, steps, backend, wall time): the `video.mp4` of the largest run that finished (O2, else O3, else O1),
+`still.png`, and the matted frames `rgba/frame_0001.png`, `frame_0031.png`, `frame_0062.png`, `frame_0093.png`, `frame_0124.png` (O1: 1, 10, 20, 30, 39); for O3 the same numbers as O2.
 Then **send the numbers and the output paths to the session that messaged you this job** (reply to that message). If you cannot reach it, message
 the manager session "Impliment New Models" (id `local_6353515f-62b1-4741-90dc-94deb90bfd2e`). Results go to the branch `box/h3-splat-orbit-results`
 as one commit (the logs, `cameras.json`, the output hashes, the report; not the frames), no force.
