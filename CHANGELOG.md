@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.467
+
+- Depth Anything 3 (ByteDance-Seed, SMALL and BASE, Apache-2.0) through `hartsy vision -m da3-s` / `da3-b`: relative depth, depth confidence and camera pose for one image or the views of one scene (a folder is one scene), matching the official model on CPU and, for SMALL, on CUDA
+
 ## alpha.466
 
 - Ovis-Image (AIDC-AI, 7B, Apache-2.0) text-to-image through `hartsy image -m ovis-image`: the Flux transformer now takes gated MLPs, a text RMSNorm, no pooled vector and text position ids, with a Qwen3-1.7B text encoder and the Flux.1 VAE; one 512x512 4-step image on the RTX 3060 (block-streamed), full-size run and reference image comparison still open.
