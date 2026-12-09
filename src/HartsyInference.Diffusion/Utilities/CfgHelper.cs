@@ -86,7 +86,10 @@ public static unsafe class CfgHelper
     /// <summary>Applies classifier-free guidance with Lumina-2.0's <c>cfg_normalization</c>: combine <c>guided = uncond + scale·(cond − uncond)</c>, then rescale the guided prediction back to the conditional's per-token L2 norm over the last dimension — <c>guided ·= ‖cond‖₂ / (‖guided‖₂ + eps)</c>, where each norm reduces over the final axis and is broadcast across it.
     /// <para>VALIDATION-PENDING: verify against diffusers <c>Lumina2Pipeline</c> (<c>pipeline_lumina2.py</c> lines 750-755): <c>cond_norm = torch.norm(noise_pred_cond, dim=-1, keepdim=True)</c>; <c>noise_norm = torch.norm(noise_pred, dim=-1, keepdim=True)</c>; <c>noise_pred = noise_pred * (cond_norm / noise_norm)</c>. Diffusers uses no epsilon; the <paramref name="eps"/> here guards the division and is negligible at the default 1e-12. The reduction axis is the last tensor dim — the W axis for the unpatchified <c>[B, C, H, W]</c> velocity.</para>
     /// Both inputs must be F32 with identical shape; output is a new F32 tensor with that shape. Inputs are NOT disposed — caller owns the lifetime.</summary>
-    public static Tensor ApplyCfgNormalized(Tensor uncond, Tensor cond, float scale, float eps = 1e-12f)
+    /// <param name="ratioMin">Lower bound on each token's rescale ratio (LongCat-Image's <c>cfg_renorm_min</c>, 0 there); the default of 0 never binds.</param>
+    /// <param name="ratioMax">Upper bound on each token's rescale ratio; LongCat-Image clamps to 1 so the renorm only ever shrinks a token. Unbounded by default (Lumina-2.0).</param>
+    public static Tensor ApplyCfgNormalized(Tensor uncond, Tensor cond, float scale, float eps = 1e-12f,
+        float ratioMin = 0f, float ratioMax = float.PositiveInfinity)
     {
         if (uncond.DType != DType.F32 || cond.DType != DType.F32)
             throw new ArgumentException($"ApplyCfgNormalized requires F32 inputs; got uncond={uncond.DType}, cond={cond.DType}. Cast via DtypeCastHelper.EnsureF32 first.");
@@ -124,6 +127,7 @@ public static unsafe class CfgHelper
             // Zero denominator (eps=0, all-zero guided row) contributes nothing — ratio=0 avoids 0/0 -> NaN.
             double denom = Math.Sqrt(guidedSq) + eps;
             float ratio = denom > 0.0 ? (float)(Math.Sqrt(condSq) / denom) : 0f;
+            ratio = Math.Clamp(ratio, ratioMin, ratioMax);
             for (int d = 0; d < lastDim; d++)
                 outPtr[baseOffset + d] *= ratio;
         }
