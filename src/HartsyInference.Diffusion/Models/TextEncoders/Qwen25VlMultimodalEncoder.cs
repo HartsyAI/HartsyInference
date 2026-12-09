@@ -63,7 +63,8 @@ public sealed unsafe class Qwen25VlMultimodalEncoder
     /// <see cref="ImageTokenId"/> repeated once per merged vision token (between the vision start/end markers)
     /// for each image in <paramref name="referenceImages"/> — use <see cref="CountImageTokens"/> to size the
     /// runs; pass an empty list for text-only. Returns the LM final hidden state <c>[1, seqLen, hidden]</c>.</summary>
-    public Tensor Encode(IBackend backend, int[] tokenIds, IReadOnlyList<Tensor> referenceImages)
+    /// <param name="padding">Optional right-padding layout for a prompt padded to a fixed length (see <see cref="LlamaStyleEncoder.EncodeEmbedsMrope"/>); the padding tokens must come after every image placeholder.</param>
+    public Tensor Encode(IBackend backend, int[] tokenIds, IReadOnlyList<Tensor> referenceImages, TextEncoderPadding? padding = null)
     {
         int seqLen = tokenIds.Length;
 
@@ -98,7 +99,7 @@ public sealed unsafe class Qwen25VlMultimodalEncoder
         (int[] posT, int[] posH, int[] posW) = BuildRopeIndex(tokenIds, grids);
         (float[] cos, float[] sin) = BuildSectionedMropeTable(posT, posH, posW);
 
-        Tensor result = _language.EncodeEmbedsMrope(backend, embeds, cos, sin);
+        Tensor result = _language.EncodeEmbedsMrope(backend, embeds, cos, sin, padding: padding);
         embeds.Dispose();
         foreach (Tensor t in mergedTokens) t.Dispose();
         return result;

@@ -13,5 +13,6 @@ internal enum DuoDecoderPlacement
     Streamed,
 }
 
-/// <summary>A run's video decoder placement and the reason the plan line gives for it.</summary>
-internal sealed record DuoDecoderDecision(DuoDecoderPlacement Placement, string Reason);
+/// <summary>A run's video decoder placement, the reason the plan line gives for it, and whether the DiT stays resident beside it (the verdict the
+/// placement was decided with, so the run acts on the same one).</summary>
+internal sealed record DuoDecoderDecision(DuoDecoderPlacement Placement, string Reason, bool DitResident = false);

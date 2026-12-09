@@ -153,6 +153,9 @@ sets `RoutesToFamily`. `ResolvedModelVariant.IsDefinitive` guards anything a fil
   - `FocalLengthPx` applies to `MetricDepth` only. The focal length the model used, given or estimated, comes back in
     `VisionResult.Camera`. Depth Pro 2 views run as one unordered set through its cross-frame attention and share one
     focal length; it takes at most 16 views, and a frame window of at most 16.
+  - Depth Anything 3 takes `Depth` views and a single image: relative depth (`VisionDepthKind.Relative`, larger is farther, one scale across the
+    views), a near-bright `Image` preview, and per view a `Camera` in the source's pixels with the model's own world-to-camera. Views must share
+    one size and are at most 8. The depth confidence it also predicts has no field in `VisionResult`.
   - `FrameWindow`, `FrameOverlap` and `FrameBuffering` apply to `MetricDepth` frames only. Overlap is below the window
     and buffered only. A video without a given focal length keeps the estimate over its first window.
 - **Results.** Structured fields on `VisionResult` are init-only and nullable; existing fields keep their meaning.

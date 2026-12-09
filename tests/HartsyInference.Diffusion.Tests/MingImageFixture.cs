@@ -52,9 +52,9 @@ internal static class MingImageFixture
     }
 
     /// <summary>Reads a little-endian float32 <c>.npy</c> (v1 or v2 header) into an F32 tensor of the header's shape.</summary>
-    internal static Tensor Npy(string name)
+    internal static Tensor Npy(string name, string? directory = null)
     {
-        byte[] file = File.ReadAllBytes(Path(name));
+        byte[] file = File.ReadAllBytes(directory is null ? Path(name) : System.IO.Path.Combine(directory, name));
         int headerLen = file[6] == 1 ? BitConverter.ToUInt16(file, 8) : (int)BitConverter.ToUInt32(file, 8);
         int dataStart = (file[6] == 1 ? 10 : 12) + headerLen;
         string header = System.Text.Encoding.ASCII.GetString(file, file[6] == 1 ? 10 : 12, headerLen);

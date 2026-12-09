@@ -72,6 +72,8 @@ public static class RecipeRegistry
         new Image.Krea2Recipe(),
         new Image.MiniMaxH3ImageRecipe(),
         new Image.MageFlowRecipe(),
+        new Image.LongCatImageRecipe(),
+        new Image.OvisImageRecipe(),
         new Image.HiDreamRecipe(),
         new Image.Ideogram4Recipe(),
         new Image.ErnieImageRecipe(),

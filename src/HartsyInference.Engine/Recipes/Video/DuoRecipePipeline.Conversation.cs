@@ -96,6 +96,22 @@ public sealed partial class DuoRecipePipeline
             };
         }
 
+        /// <remarks>Between phases: the decoders and a streamed DiT are off the device (<see cref="EndPhase"/>), the pool is trimmed, and the figure is
+        /// the device's own, so whatever else the Realization left there is already outside it. The history is the cache's committed rows against the
+        /// plan's capacity.</remarks>
+        public DuoDeviceNeed? Residency()
+        {
+            DuoMemoryPlan plan = _plan ?? throw new InvalidOperationException("Prefill the Realization first.");
+            DuoStreamCache cache = _cache ?? throw new InvalidOperationException("Prefill the Realization first.");
+            _owner._backend.TrimMemoryPool();
+            long? available = DuoMemoryPlan.Available(_owner._backend.GetDeviceMemoryUsage());
+            return new DuoDeviceNeed(_owner._backend.Capabilities.Name, available ?? -1, 0, 0, plan.HistoryBytes)
+            {
+                Kind = _owner._backend.Device,
+                HeldHistoryBytes = DuoRunInput.HistoryBytes(cache.Length, _owner._config),
+            };
+        }
+
         public void Prefill(float[] sharedRows, int rows)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

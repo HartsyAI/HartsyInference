@@ -19,7 +19,7 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
         [CommandOption("-m|--model")]
-        [Description("Catalog model id (sdxl, flux1, zimage, chroma, qwen-image, krea2, boogu, lens, ...) or a local path. Optional when --model-path is given.")]
+        [Description("Catalog model id (sdxl, flux1, zimage, chroma, qwen-image, krea2, boogu, lens, longcat-image, ...) or a local path. Optional when --model-path is given.")]
         public string Model { get; init; } = "";
 
         /// <summary>Path to a diffusion checkpoint in any registered family's layout.</summary>
@@ -324,6 +324,21 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [Description("Fraction of the steps where skip-layer guidance stops, exclusive (default 1).")]
         public double? SlgStop { get; init; }
 
+        /// <summary>Qwen-Image-Layered: how many RGBA layers to decompose the --init-image into.</summary>
+        [CommandOption("--layers")]
+        [Description("Qwen-Image-Layered: number of RGBA layers to decompose --init-image into (default 4). Layers are written as layer-00.png (bottom) onward beside the composite.")]
+        public int? Layers { get; init; }
+
+        /// <summary>Qwen-Image-Layered: turn off the guided-prediction normalization.</summary>
+        [CommandOption("--no-layer-cfg-normalize")]
+        [Description("Qwen-Image-Layered: turn off cfg_normalize (on by default, as in the model card's example; it rescales the guided prediction to the conditional's per-token norm).")]
+        public bool NoLayerCfgNormalize { get; init; }
+
+        /// <summary>Qwen-Image-Layered: resolution bucket.</summary>
+        [CommandOption("--layer-resolution")]
+        [Description("Qwen-Image-Layered: working resolution bucket, 640 (default, recommended) or 1024; the size follows the input image's aspect ratio.")]
+        public int? LayerResolution { get; init; }
+
         /// <summary>Directory to save the image to.</summary>
         /// <summary>Cut the subject out of the finished image with RMBG-1.4, saving a PNG with a real alpha channel.</summary>
         [CommandOption("--remove-background")]
@@ -431,6 +446,12 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         parameters.PutIfSet("slg-scale", settings.SlgScale);
         parameters.PutIfSet("slg-start", settings.SlgStart);
         parameters.PutIfSet("slg-stop", settings.SlgStop);
+        parameters.PutIfSet("layers", settings.Layers);
+        parameters.PutIfSet("layer-resolution", settings.LayerResolution);
+        if (settings.NoLayerCfgNormalize)
+        {
+            parameters.Put("no-layer-cfg-normalize", "true");
+        }
         parameters.PutIfSet("preview-output", settings.PreviewOutput);
         if (settings.RemoveBackground || !string.IsNullOrWhiteSpace(settings.RemoveBackgroundModel))
         {
