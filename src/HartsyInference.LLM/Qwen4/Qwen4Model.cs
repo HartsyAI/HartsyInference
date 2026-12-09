@@ -60,6 +60,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     private bool _disposed;
 
+    /// <summary>The rotary tables of the running step, one pair per backend (<see cref="RopeTables"/>).</summary>
+    private readonly List<(IBackend Backend, Tensor Cos, Tensor Sin)> _stepRope = [];
+
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
         _cfg = loaded.Config;
@@ -574,10 +577,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
             else
             {
-                int kvWidth = _cfg.NumKvHeads * _cfg.HeadDim;
-                ls.Keys = new Qwen4Rows(kvWidth);
-                ls.Values = new Qwen4Rows(kvWidth);
-                ls.Indexer = new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer.");
+                ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."));
             }
             if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
         }
@@ -739,6 +739,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         finally
         {
             x?.Dispose();
+            ReleaseRopeTables();
         }
     }
 
