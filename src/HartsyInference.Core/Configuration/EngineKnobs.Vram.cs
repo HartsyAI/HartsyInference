@@ -125,6 +125,12 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> NoAutopromote =
         Bool("vram.noAutopromote", false, KnobScope.Runtime, KnobDomain.Vram, "=1 disables promoting repeatedly-uploaded weights to resident device copies, restoring re-upload per use.");
 
+    /// <summary>Places Duo's video decoder for each decode call and frees it after, even where the memory plan would keep it resident for the run
+    /// (false, the default: the plan decides).</summary>
+    public static readonly Knob<bool> DuoDecoderPerCall =
+        Bool("vram.duoDecoderPerCall", false, KnobScope.Runtime, KnobDomain.Vram, "Places Duo's video decoder for each decode call and frees it after, even "
+            + "where the memory plan would keep it resident for the run (false, the default: the plan decides).");
+
     /// <summary>Advises away the host file pages of weights once they are resident on their device: unset = only for the routes that opt in (the
     /// Qwen3-VL packed-cache route, the Duo Intent's), true = every staged LLM preload and the single-device Qwen3-VL preload, false = never.</summary>
     /// <remarks>The mapping stays valid, so a weight read on the host later (a re-upload after eviction) faults its pages back from disk.</remarks>

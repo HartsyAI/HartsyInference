@@ -42,6 +42,15 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
     /// <summary>The largest released codec weight: <c>decoder.transformer_blocks.N.ff.w1</c>, [16384, 2048] F32.</summary>
     private const long LargestCodecWeightBytes = 16384L * 2048 * sizeof(float);
 
+    /// <summary>The released audio VAE file, <c>codec/audio_vae/diffusion_pytorch_model.safetensors</c> (Hugging Face listing, 2026-12-09): an upper
+    /// bound on the audio decoder's weights.</summary>
+    private const long AudioCodecFileBytes = 605_429_340L;
+
+    /// <summary>What Duo had in hand on the G2 box run (RTX 4090, <c>adfb3a57</c>, distilled, 320x384, window 51) at a video decode with the full
+    /// history: free 5,628 MiB, pool reserved 7,584 MiB, weights 9,245 MiB (the placed video decoder), of 24,082 MiB. Everything the run held
+    /// counts, so this is the memory available when a run opens on that card.</summary>
+    private const long G2AvailableAtOpen = (5_628L + 7_584 + 9_245) << 20;
+
     private readonly DuoReleaseFixture _release = new();
     private readonly CpuBackend _cpu = new();
     private readonly Tensor _videoWeight = new(new TensorShape(1024L), DType.F32);
@@ -56,11 +65,13 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         _release.Dispose();
     }
 
-    /// <summary>Each decoder's weights are on the device only while that decoder decodes, never during a denoise step or the other decoder's call,
-    /// and a round that decodes nothing (block 0's, which only queues) places nothing. Auto-promotion is off for the whole run and back after it.</summary>
+    /// <summary>Placed per call (<see cref="EngineKnobs.DuoDecoderPerCall"/>), each decoder's weights are on the device only while that decoder
+    /// decodes, never during a denoise step or the other decoder's call, and a round that decodes nothing (block 0's, which only queues) places
+    /// nothing. Auto-promotion is off for the whole run and back after it.</summary>
     [Fact]
     public async Task EachDecodersWeightsAreOnTheDeviceOnlyWhileItDecodes()
     {
+        using IDisposable perCall = PerCall();
         Device device = new Device(_cpu, _videoWeight, _audioWeight) { FitTestFree = 1 };
         using DuoRecipePipeline pipeline = Build(device);
         VideoRequest request = Request();
@@ -129,6 +140,120 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(1, device.Events.Count(e => e.Kind == "place audio"));
         // The refused placement frees what it uploaded, and each call's end frees the weights by name.
         Assert.True(device.Events.Count(e => e.Kind == "free video") >= DuoReleaseFixture.Blocks + 1);
+        Assert.Equal(0, device.ResidentBytes);
+    }
+
+    /// <summary>A run whose plan keeps the video decoder resident places it at its first decode and keeps it through the denoise steps and the
+    /// decodes that follow: one placement for the run. The audio decoder is still placed per call, and both leave the device after the run.</summary>
+    [Fact]
+    public async Task ARunThatFitsPlacesTheVideoDecoderOnceForTheRun()
+    {
+        Device device = new Device(_cpu, _videoWeight, _audioWeight) { FitTestFree = 1 };
+        using DuoRecipePipeline pipeline = Build(device);
+        VideoRequest request = ThreeBlocks();
+        VideoEffectiveSettings settings = await Settings(request);
+        Assert.Equal(DuoDecoderPlacement.Resident, pipeline.MemoryPlan(request, settings).Placement(device.Capacity, perCall: false));
+
+        pipeline.Generate(request, settings, new Immediate(p => device.Log($"step {p.Step}")), default);
+
+        List<Event> events = device.Events;
+        Assert.Equal(1, pipeline.VideoDecoderPlacements);
+        Assert.Equal(1, events.Count(e => e.Kind == "place video"));
+        Assert.Equal(3, events.Count(e => e.Kind == "decode video"));
+        Assert.Equal(3, events.Count(e => e.Kind == "place audio"));
+        int placed = events.FindIndex(e => e.Kind == "place video");
+        int freed = events.FindIndex(placed, e => e.Kind == "free video");
+        List<Event> kept = events.GetRange(placed + 1, freed - placed - 1);
+        // Block 2's denoise steps, the audio decodes and the later video decodes all run beside the resident decoder.
+        Assert.Contains(kept, e => e.Kind.StartsWith("step", StringComparison.Ordinal));
+        Assert.All(kept, e => Assert.True(e.VideoPlaced, e.Kind));
+        Assert.Equal(3, kept.Count(e => e.Kind == "decode video"));
+        Assert.Equal(0, device.ResidentBytes);
+    }
+
+    /// <summary>Where the resident decoder does not fit but a placed decode does, or where <see cref="EngineKnobs.DuoDecoderPerCall"/> forces it,
+    /// the video decoder is placed for each decode call and freed after it.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunThatDoesNotKeepTheDecoderPlacesItOncePerDecodeCall(bool forced)
+    {
+        VideoRequest request = ThreeBlocks();
+        VideoEffectiveSettings settings = await Settings(request);
+        long capacity = 1L << 40;
+        if (!forced)
+        {
+            using DuoRecipePipeline probe = Build(new Device(_cpu, _videoWeight, _audioWeight));
+            DuoMemoryPlan plan = probe.MemoryPlan(request, settings);
+            capacity = plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes;
+            Assert.Equal(DuoDecoderPlacement.PerCall, plan.Placement(capacity, perCall: false));
+        }
+        using IDisposable? perCall = forced ? PerCall() : null;
+        Device device = new Device(_cpu, _videoWeight, _audioWeight) { FitTestFree = 1, Capacity = capacity };
+        using DuoRecipePipeline pipeline = Build(device);
+
+        pipeline.Generate(request, settings, new Immediate(p => device.Log($"step {p.Step}")), default);
+
+        int decodes = device.Events.Count(e => e.Kind == "decode video");
+        Assert.Equal(3, decodes);
+        Assert.Equal(decodes, pipeline.VideoDecoderPlacements);
+        Assert.Equal(decodes, device.Events.Count(e => e.Kind == "place video"));
+        Assert.All(device.Events.Where(e => e.Kind.StartsWith("step", StringComparison.Ordinal)), e => Assert.False(e.VideoPlaced, e.Kind));
+        Assert.Equal(0, device.ResidentBytes);
+    }
+
+    /// <summary>A block that runs out of device memory beside the resident video decoder does not end the run where the per-call route would
+    /// have gone on: the decoder is released, the block is run again, and the rest of the run places it per call. The clip is the one a run
+    /// without the failure gives, since a failed block commits nothing.</summary>
+    [Fact]
+    public async Task ABlockThatRunsOutBesideTheResidentDecoderReleasesItAndTheRunGoesOn()
+    {
+        Device device = new Device(_cpu, _videoWeight, _audioWeight) { FitTestFree = 1 };
+        using DuoRecipePipeline pipeline = Build(device);
+        VideoRequest request = ThreeBlocks();
+        VideoEffectiveSettings settings = await Settings(request);
+        VideoGenerationResult clean = pipeline.Generate(request, settings, null, default);
+        int before = pipeline.VideoDecoderPlacements;
+        device.Events.Clear();
+        bool failed = false;
+
+        // Block 2's first step: the video decoder has been resident since the decode after block 1.
+        VideoGenerationResult result = pipeline.Generate(request, settings, new Immediate(p =>
+        {
+            device.Log($"step {p.Step}");
+            if (p.Step == 2 * DuoReleaseFixture.Steps + 1 && !failed)
+            {
+                Assert.True(device.Events[^1].VideoPlaced);
+                failed = true;
+                throw new OutOfVramException("refused by the test");
+            }
+        }), default);
+
+        Assert.True(failed);
+        Assert.Equal(clean.Frames.Select(f => f.Rgb), result.Frames.Select(f => f.Rgb));
+        Assert.Equal(clean.Audio!.Channels[0], result.Audio!.Channels[0]);
+        // Once resident, then one placement for each of the two decodes after block 2.
+        Assert.Equal(3, pipeline.VideoDecoderPlacements - before);
+        int released = device.Events.FindIndex(e => e.Kind == "free video");
+        Assert.All(device.Events.Skip(released).Where(e => e.Kind.StartsWith("step", StringComparison.Ordinal)), e => Assert.False(e.VideoPlaced, e.Kind));
+        Assert.Equal(0, device.ResidentBytes);
+    }
+
+    /// <summary>A decode that runs out of device memory with the video decoder resident is retried once without it.</summary>
+    [Fact]
+    public async Task ADecodeThatRunsOutWithTheDecoderResidentIsRetriedPlacedPerCall()
+    {
+        int calls = 0;
+        Device device = new Device(_cpu, _videoWeight, _audioWeight) { FitTestFree = 1 };
+        using DuoRecipePipeline pipeline = Build(device, failVideo: () => ++calls == 2 ? new OutOfVramException("refused by the test") : null);
+        VideoRequest request = ThreeBlocks();
+        VideoEffectiveSettings settings = await Settings(request);
+
+        VideoGenerationResult result = pipeline.Generate(request, settings, null, default);
+
+        Assert.Equal(51, result.Frames.Count);
+        // Placed once for the run; the second decode ran out, released it, and it and the last decode placed it per call.
+        Assert.Equal(3, pipeline.VideoDecoderPlacements);
         Assert.Equal(0, device.ResidentBytes);
     }
 
@@ -217,7 +342,7 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
             backend: null);
         DeviceMemoryUsage reading = new(FreeWithCodecs + VideoDecoderBytes, 25_252_000_000L, -1, -1, -1, -1);
         _output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"{width}x{height}: rows {input.CacheRows}; {plan.Describe(plan.PlacesCodecs(reading.FreeBytes))}; available {reading.FreeBytes / 1e9:F2} GB, "
+            $"{width}x{height}: rows {input.CacheRows}; {plan.Describe(plan.Placement(reading.FreeBytes, perCall: true), reading.FreeBytes, perCall: true, "the decision this reading pinned")}; available {reading.FreeBytes / 1e9:F2} GB, "
             + $"placed decode margin {(reading.FreeBytes - plan.PlacedDecodePeakBytes - DuoMemoryPlan.PlacementMarginBytes) / 1e9:F2} GB after the "
             + $"placement margin, streamed decode margin {(reading.FreeBytes - plan.StreamedDecodePeakBytes) / 1e9:F2} GB, denoise margin {(reading.FreeBytes - plan.DenoisePeakBytes) / 1e9:F2} GB"));
 
@@ -225,18 +350,50 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(rows * 50L * 2 * 56 * 128 * sizeof(float), plan.HistoryBytes);
         if (decode == "refused")
         {
-            ArgumentException error = Assert.Throws<ArgumentException>(() => plan.RequireFits(reading, width, height));
+            ArgumentException error = Assert.Throws<ArgumentException>(() => plan.RequireFits(reading, width, height, perCall: true));
             Assert.Contains($"Duo at {width}x{height} needs about", error.Message, StringComparison.Ordinal);
         }
         else
         {
-            Assert.Equal(decode == "placed", plan.RequireFits(reading, width, height));
+            Assert.Equal(decode == "placed" ? DuoDecoderPlacement.PerCall : DuoDecoderPlacement.Streamed, plan.RequireFits(reading, width, height, perCall: true));
         }
+    }
+
+    /// <summary>The released model at the window G2 ran (51 frames, three blocks of history) against the memory G2 had on the 4090: 320x384 keeps
+    /// the video decoder resident for the run; at 448x640 not even a placed decode fits, so its decodes upload the weights per operation.
+    /// Computed from the code and one reading, not measured.</summary>
+    [Theory]
+    [InlineData(320, 384, 2158, "resident")]
+    [InlineData(448, 640, 4718, "uploaded")]
+    public async Task TheReleasedModelKeepsTheDecoderResidentOnlyWhereItFitsTheG2Reading(int width, int height, int rows, string expected)
+    {
+        MiniMaxH3Config config = new() { HasAudio = true };
+        using MiniMaxH3VideoVaeDecoder decoder = new(new MiniMaxH3VideoVaeConfig());
+        string folder = Path.Combine(_release.Root, $"g2-{width}x{height}");
+        WriteSizedRun(folder, width, height, config, blocks: 3);
+        VideoRequest request = new()
+        {
+            Prompt = "", Width = width, Height = height, Frames = 51, Steps = 2, Seed = 1,
+            Extra = new Dictionary<string, object> { [DuoRecipePipeline.RunFolderKey] = folder, [DuoRecipePipeline.WindowFramesKey] = 51 },
+        };
+        DuoRunInput input = DuoRunInput.Read(request, await Settings(request), config);
+
+        DuoMemoryPlan plan = DuoMemoryPlan.For(input, config, VideoDecoderBytes, LargestCodecWeightBytes, DuoRecipe.DecodeBytes(decoder, width, height),
+            backend: null) with { OtherCodecBytes = AudioCodecFileBytes };
+        DuoDecoderPlacement placement = plan.Placement(G2AvailableAtOpen, perCall: false);
+        _output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"{width}x{height}: rows {input.CacheRows}; {plan.Describe(placement, G2AvailableAtOpen, perCall: false)}; resident terms: denoise beside the "
+            + $"decoder {(plan.DenoisePeakBytes + plan.CodecBytes) / 1e9:F2} GB, decode beside the audio decoder "
+            + $"{(plan.PlacedDecodePeakBytes + plan.OtherCodecBytes) / 1e9:F2} GB; spare after the margin "
+            + $"{(G2AvailableAtOpen - plan.ResidentPeakBytes - DuoMemoryPlan.PlacementMarginBytes) / 1e9:F2} GB"));
+
+        Assert.Equal(rows, input.CacheRows);
+        Assert.Equal(expected == "resident" ? DuoDecoderPlacement.Resident : DuoDecoderPlacement.Streamed, placement);
     }
 
     /// <summary>A causal run folder of one block at the release's widths, as <c>make_duo_run.py</c> writes it: 64 shared and 16 body Intent rows,
     /// <c>(H/32)·(W/32)</c> reference rows and five times that of video noise, 58 audio rows.</summary>
-    private static void WriteSizedRun(string folder, int width, int height, MiniMaxH3Config config)
+    private static void WriteSizedRun(string folder, int width, int height, MiniMaxH3Config config, int blocks = 1)
     {
         Directory.CreateDirectory(folder);
         int tokens = (height / 32) * (width / 32);
@@ -246,18 +403,20 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         Write("body0.bin", 16L * config.TextDim);
         Write("video0.bin", 5L * tokens * config.VideoPatchDim);
         Write("audio0.bin", 58L * AudioWidth);
+        string block = """{ "bodyText": "body0.bin", "noiseVideo": "video0.bin", "noiseAudio": "audio0.bin" }""";
         File.WriteAllText(Path.Combine(folder, "manifest.json"),
-            """{ "steps": 2, "shift": 1.0, "sharedText": "shared.bin", "referenceVideo": "reference.bin", "blocks": [ { "bodyText": "body0.bin", "noiseVideo": "video0.bin", "noiseAudio": "audio0.bin" } ] }""");
+            """{ "steps": 2, "shift": 1.0, "sharedText": "shared.bin", "referenceVideo": "reference.bin", "blocks": [ """
+            + string.Join(", ", Enumerable.Repeat(block, blocks)) + " ] }");
     }
 
-    private DuoRecipePipeline Build(Device device, Func<Exception>? failVideo = null) => new DuoRecipe().Build(
+    private DuoRecipePipeline Build(Device device, Func<Exception?>? failVideo = null) => new DuoRecipe().Build(
         new RecipeContext { CheckpointPath = _release.Release, Backend = device.Backend },
         (_, _) => DuoReleaseFixture.Codecs() with
         {
             Video = backend => new DuoVideoStreamDecoder(backend, window =>
             {
                 device.Log("decode video");
-                return failVideo is null ? DuoReleaseFixture.Video(window) : throw failVideo();
+                return failVideo?.Invoke() is Exception error ? throw error : DuoReleaseFixture.Video(window);
             }),
             Audio = backend => new DuoAudioStreamDecoder(backend, window =>
                 {
@@ -274,6 +433,19 @@ public sealed class DuoDecodeMemoryTests(ITestOutputHelper output) : IDisposable
         Steps = DuoReleaseFixture.Steps, Seed = 1,
         Extra = new Dictionary<string, object> { [DuoRecipePipeline.RunFolderKey] = _release.RunFolder },
     };
+
+    /// <summary>A three-block run, so a denoise follows the first video decode.</summary>
+    private VideoRequest ThreeBlocks()
+    {
+        string folder = Path.Combine(_release.Root, "three-blocks");
+        if (!Directory.Exists(folder))
+        {
+            DuoReleaseFixture.WriteRun(folder, distilled: false, blocks: 3);
+        }
+        return Request() with { Frames = 51, Extra = new Dictionary<string, object> { [DuoRecipePipeline.RunFolderKey] = folder } };
+    }
+
+    private static IDisposable PerCall() => KnobProfile.Create("duo-per-call").With(EngineKnobs.DuoDecoderPerCall, true).Push();
 
     private static async Task<VideoEffectiveSettings> Settings(VideoRequest request)
     {

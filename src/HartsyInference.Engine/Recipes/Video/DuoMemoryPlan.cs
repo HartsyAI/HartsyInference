@@ -23,8 +23,14 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     /// placed decode, and a placement that fails costs a full read of the weights first (RTX 4090 runs in PR #1620).</summary>
     public const long PlacementMarginBytes = 1536L << 20;
 
+    /// <summary>The smaller decoder's weights, which an audio decode places beside a resident video decoder.</summary>
+    public long OtherCodecBytes { get; init; }
+
     /// <summary>The history and a cached forward.</summary>
     public long DenoisePeakBytes => HistoryBytes + ForwardBytes;
+
+    /// <summary>A run that keeps the video decoder resident: a denoise beside it, or a decode with the other decoder placed beside it.</summary>
+    public long ResidentPeakBytes => Math.Max(DenoisePeakBytes + CodecBytes, PlacedDecodePeakBytes + OtherCodecBytes);
 
     /// <summary>A decode with its decoder's weights placed.</summary>
     public long PlacedDecodePeakBytes => HistoryBytes + CodecBytes + DecodeBytes + DecodeHeadroomBytes;
@@ -37,7 +43,8 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     /// the fused qkv, the attention output and its merge (8 · seq); its feed-forward holds three rows of the FFN width per row. Three hidden-width
     /// copies of the stream and <see cref="MiniMaxH3Recipe.MinimumActivationReserveBytes"/> (one chunk's scratch and the workspace tail) come on top.</summary>
     public static DuoMemoryPlan For(DuoRunInput input, MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend? backend) =>
-        For(input, config, codecs.PlacedBytes(), codecs.LargestWeightBytes(), codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend);
+        For(input, config, codecs.PlacedBytes(), codecs.LargestWeightBytes(), codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend)
+            with { OtherCodecBytes = codecs.OtherBytes() };
 
     /// <summary><see cref="For(DuoRunInput, MiniMaxH3Config, DuoCodecs, int, int, IBackend?)"/> with the codec figures given.</summary>
     public static DuoMemoryPlan For(DuoRunInput input, MiniMaxH3Config config, long codecBytes, long largestCodecWeightBytes, long decodeBytes,
@@ -55,7 +62,7 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     public static DuoMemoryPlan For(int cacheRows, int maxBodyRows, DuoGrid blockGrid, int audioSteps, MiniMaxH3Config config, DuoCodecs codecs,
         int width, int height, IBackend? backend) =>
         For(cacheRows, maxBodyRows, blockGrid, audioSteps, config, codecs.PlacedBytes(), codecs.LargestWeightBytes(),
-            codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend);
+            codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend) with { OtherCodecBytes = codecs.OtherBytes() };
 
     private static DuoMemoryPlan For(int cacheRows, int maxBodyRows, DuoGrid blockGrid, int audioSteps, MiniMaxH3Config config, long codecBytes,
         long largestCodecWeightBytes, long decodeBytes, IBackend? backend)
@@ -81,18 +88,35 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
     /// <see cref="PlacementMarginBytes"/> to spare (null fits).</summary>
     public bool PlacesCodecs(long? available) => available is not long free || PlacedDecodePeakBytes + PlacementMarginBytes <= free;
 
-    /// <summary>The run's peak with the decode as <see cref="PlacesCodecs"/> chooses it.</summary>
-    public long PeakBytes(bool placesCodecs) => Math.Max(DenoisePeakBytes, placesCodecs ? PlacedDecodePeakBytes : StreamedDecodePeakBytes);
+    /// <summary>Where the run keeps the video decoder: resident when <see cref="ResidentPeakBytes"/> fits <paramref name="available"/> with
+    /// <see cref="PlacementMarginBytes"/> to spare and <paramref name="perCall"/> does not force per-call placement; otherwise as
+    /// <see cref="PlacesCodecs"/> says. A backend that reports no memory figure keeps it resident.</summary>
+    public DuoDecoderPlacement Placement(long? available, bool perCall)
+    {
+        if (!perCall && (available is not long free || ResidentPeakBytes + PlacementMarginBytes <= free))
+        {
+            return DuoDecoderPlacement.Resident;
+        }
+        return PlacesCodecs(available) ? DuoDecoderPlacement.PerCall : DuoDecoderPlacement.Streamed;
+    }
+
+    /// <summary>The run's peak with the decoders kept as <paramref name="placement"/> says.</summary>
+    public long PeakBytes(DuoDecoderPlacement placement) => placement switch
+    {
+        DuoDecoderPlacement.Resident => ResidentPeakBytes,
+        DuoDecoderPlacement.PerCall => Math.Max(DenoisePeakBytes, PlacedDecodePeakBytes),
+        _ => Math.Max(DenoisePeakBytes, StreamedDecodePeakBytes),
+    };
 
     /// <summary>Refuses a run whose denoise, or whose decode even with its weights unplaced, passes the memory the backend can still hand out, before
-    /// any work. Returns whether the decoders' weights are placed. A backend that reports no memory figure is not checked.</summary>
+    /// any work. Returns where the video decoder is kept (<see cref="Placement"/>). A backend that reports no memory figure is not checked.</summary>
     /// <exception cref="ArgumentException">The run does not fit.</exception>
-    public bool RequireFits(DeviceMemoryUsage memory, int width, int height)
+    public DuoDecoderPlacement RequireFits(DeviceMemoryUsage memory, int width, int height, bool perCall)
     {
         long? available = Available(memory);
         if (available is not long free || (DenoisePeakBytes <= free && StreamedDecodePeakBytes <= free))
         {
-            return PlacesCodecs(available);
+            return Placement(available, perCall);
         }
         bool decode = StreamedDecodePeakBytes - free >= DenoisePeakBytes - free;
         throw new ArgumentException(
@@ -102,11 +126,27 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
             + $"({Gb(CodecBytes)} more with them placed). Lower Extra[\"{DuoRecipePipeline.WindowFramesKey}\"] or the resolution.");
     }
 
-    /// <summary>A one-line summary for the log, in decimal GB like the rest of Duo's memory lines.</summary>
-    public string Describe(bool placesCodecs) =>
+    /// <summary>A one-line summary for the log, in decimal GB like the rest of Duo's memory lines, ending with where the video decoder is kept and
+    /// why, against <paramref name="available"/> (null: the backend reports no figure). <paramref name="perCallReason"/> names what forced
+    /// per-call placement (default: the knob).</summary>
+    public string Describe(DuoDecoderPlacement placement, long? available, bool perCall, string? perCallReason = null) =>
         $"history {Gb(HistoryBytes)}, denoise peak {Gb(DenoisePeakBytes)}, decode peak {Gb(PlacedDecodePeakBytes)} with the decoder weights placed "
         + $"({Gb(CodecBytes)}) or {Gb(StreamedDecodePeakBytes)} uploading them per operation (decode scratch {Gb(DecodeBytes)}, headroom "
-        + $"{Gb(DecodeHeadroomBytes)}); decoding with the weights " + (placesCodecs ? "placed" : "uploaded per operation (slower)");
+        + $"{Gb(DecodeHeadroomBytes)}); video decoder " + Reason(placement, available, perCall, perCallReason);
+
+    private string Reason(DuoDecoderPlacement placement, long? available, bool perCall, string? perCallReason)
+    {
+        string against = available is long free
+            ? $" {Gb(ResidentPeakBytes)} with it resident (+{Gb(PlacementMarginBytes)} margin) against {Gb(free)} available"
+            : " (the backend reports no memory figure)";
+        return placement switch
+        {
+            DuoDecoderPlacement.Resident => "resident for the run:" + against,
+            DuoDecoderPlacement.PerCall when perCall => $"placed per call ({perCallReason ?? "vram.duoDecoderPerCall"})",
+            DuoDecoderPlacement.PerCall => "placed per call: resident does not fit," + against,
+            _ => "uploaded per operation (slower): a placed decode does not fit",
+        };
+    }
 
     private static string Gb(long bytes) => string.Create(CultureInfo.InvariantCulture, $"{bytes / 1e9:F2} GB");
 }

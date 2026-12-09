@@ -712,12 +712,22 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
 
         // Short of the run with its decode unplaced is refused; the pool's unused reserve counts as available; no figure means no check.
         ArgumentException error = Assert.Throws<ArgumentException>(
-            () => plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, -1, -1, -1, -1), 64, 64));
+            () => plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, -1, -1, -1, -1), 64, 64, perCall: true));
         Assert.Contains(DuoRecipePipeline.WindowFramesKey, error.Message, StringComparison.Ordinal);
-        Assert.Equal(needed >= plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes, plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, 10, 9, 0, 0), 64, 64));
+        Assert.Equal(needed >= plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes ? DuoDecoderPlacement.PerCall : DuoDecoderPlacement.Streamed,
+            plan.RequireFits(new DeviceMemoryUsage(needed - 1, 2 * needed, 10, 9, 0, 0), 64, 64, perCall: true));
         long placed = Math.Max(needed, plan.PlacedDecodePeakBytes + DuoMemoryPlan.PlacementMarginBytes);
-        Assert.True(plan.RequireFits(new DeviceMemoryUsage(placed, 2 * placed, -1, -1, -1, -1), 64, 64));
-        Assert.True(plan.RequireFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), 64, 64));
+        Assert.Equal(DuoDecoderPlacement.PerCall, plan.RequireFits(new DeviceMemoryUsage(placed, 2 * placed, -1, -1, -1, -1), 64, 64, perCall: true));
+        Assert.Equal(DuoDecoderPlacement.PerCall, plan.RequireFits(new DeviceMemoryUsage(0, 0, -1, -1, -1, -1), 64, 64, perCall: true));
+
+        // Resident for the run: the denoise beside the decoder, or a decode with the other decoder placed too, with the margin to spare.
+        long resident = plan.ResidentPeakBytes + DuoMemoryPlan.PlacementMarginBytes;
+        Assert.Equal(Math.Max(plan.DenoisePeakBytes + plan.CodecBytes, plan.PlacedDecodePeakBytes + plan.OtherCodecBytes), plan.ResidentPeakBytes);
+        Assert.Equal(DuoDecoderPlacement.Resident, plan.RequireFits(new DeviceMemoryUsage(resident, 2 * resident, -1, -1, -1, -1), 64, 64, perCall: false));
+        Assert.NotEqual(DuoDecoderPlacement.Resident,
+            plan.RequireFits(new DeviceMemoryUsage(resident - 1, 2 * resident, -1, -1, -1, -1), 64, 64, perCall: false));
+        Assert.Equal(DuoDecoderPlacement.Resident, plan.Placement(available: null, perCall: false));
+        Assert.Equal(DuoDecoderPlacement.PerCall, plan.Placement(available: null, perCall: true));
     }
 
     [Fact]
