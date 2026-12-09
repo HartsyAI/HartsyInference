@@ -38,6 +38,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
 
     // Optional RMSNorm over the text features before txt_in (Ovis-Image: context_embedder_norm)
     private Tensor? _contextNormWeight;
+    private bool _ownsContextNormWeight;
 
     // Timestep embedding MLP: sinusoidal → Linear → SiLU → Linear
     private Tensor? _timestepLinear1Weight, _timestepLinear1Bias;
@@ -58,6 +59,11 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
     public FluxTransformer(FluxConfig config)
     {
         _config = config;
+        foreach (int axis in config.TextPositionAxes)
+        {
+            if (axis < 0 || axis >= 3)
+                throw new ArgumentOutOfRangeException(nameof(config), axis, "FluxConfig.TextPositionAxes entries must be RoPE axes 0 to 2.");
+        }
 
         int mlpDim = (int)(config.HiddenSize * config.MlpRatio);
 
@@ -115,7 +121,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         {
             // RmsNorm reads its weight as floats, so a BF16/F16 checkpoint scale is widened once here (as QkNorm does).
             Tensor norm = weights["context_embedder_norm.weight"];
-            _contextNormWeight = norm.DType != DType.F32 ? norm.CastTo(DType.F32) : norm;
+            _contextNormWeight = TensorCasts.EnsureF32(norm);
+            _ownsContextNormWeight = !ReferenceEquals(_contextNormWeight, norm);
         }
 
         if (_f16Mode)
@@ -447,6 +454,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         int imgSeqLen = (int)packedLatent.Shape[1];
         int totalSeqLen = txtSeqLen + imgSeqLen;
         int hidden = _config.HiddenSize;
+        if (controlNetResiduals is not null && _config.TextPositionAxes.Length > 0)
+            throw new NotSupportedException("Flux ControlNet residuals are built for all-zero text position ids; this configuration sets FluxConfig.TextPositionAxes.");
         // Kontext: packedLatent is [noise ; reference] concatenated along the sequence. The reference tokens
         // condition the model (channel-0=1 in RoPE) but are NOT denoised — the final output keeps only the
         // leading noise tokens. noiseSeqLen = imgSeqLen - refSeqLen.
@@ -866,6 +875,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             ^ ((long)refSeqLen << 16) ^ ((long)refHPacked << 8) ^ (long)refWPacked ^ 0x5F0F5F0F;
         if (sig == _ropeSig)
             return;
+        if (refSeqLen > 0 && _config.TextPositionAxes.Length > 0)
+            throw new NotSupportedException("Kontext reference tokens assume all-zero text position ids; this configuration sets FluxConfig.TextPositionAxes.");
         Tensor posIds = refSeqLen > 0
             ? FluxRope.BuildPositionIdsKontext(txtSeqLen, hPacked, wPacked, refHPacked, refWPacked)
             : FluxRope.BuildPositionIds(txtSeqLen, hPacked, wPacked, _config.TextPositionAxes);
@@ -889,7 +900,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             return;
         }
         Tensor normed = new Tensor(features.Shape, features.DType);
-        backend.RmsNorm(normed, features, _contextNormWeight, 1e-6f);
+        backend.RmsNorm(normed, features, _contextNormWeight, _config.ContextNormEps);
         backend.Linear(output, normed, _contextEmbedWeight!, _contextEmbedBias);
         normed.Dispose();
     }
@@ -936,6 +947,7 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
         Tensor temb;
         if (_config.PooledVector)
         {
+            ArgumentNullException.ThrowIfNull(clipPooled, "clipPooled (this configuration has PooledVector = true)");
             Tensor p1 = new Tensor(hidShape, DType.F32);
             backend.Linear(p1, clipPooled!, _textLinear1Weight!, _textLinear1Bias);
             Tensor p1Act = new Tensor(hidShape, DType.F32);
@@ -1137,6 +1149,8 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
                 _xEmbedBias = null;
                 _contextEmbedWeight = null;
                 _contextEmbedBias = null;
+                if (_ownsContextNormWeight) _contextNormWeight?.Dispose();
+                _contextNormWeight = null;
                 _timestepLinear1Weight = null;
                 _timestepLinear1Bias = null;
                 _timestepLinear2Weight = null;

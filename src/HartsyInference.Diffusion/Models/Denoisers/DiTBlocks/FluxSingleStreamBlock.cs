@@ -90,9 +90,9 @@ public sealed class FluxSingleStreamBlock
         if (_gatedMlp)
         {
             _projMlpWeight = weights[$"{prefix}.proj_mlp_up.weight"];
-            weights.TryGetValue($"{prefix}.proj_mlp_up.bias", out _projMlpBias);
+            _projMlpBias = weights[$"{prefix}.proj_mlp_up.bias"];
             _projMlpGateWeight = weights[$"{prefix}.proj_mlp_gate.weight"];
-            weights.TryGetValue($"{prefix}.proj_mlp_gate.bias", out _projMlpGateBias);
+            _projMlpGateBias = weights[$"{prefix}.proj_mlp_gate.bias"];
         }
         else
         {

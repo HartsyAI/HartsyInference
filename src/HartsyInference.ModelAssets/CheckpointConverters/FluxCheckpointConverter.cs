@@ -93,6 +93,9 @@ public sealed class FluxCheckpointConverter
             else
             {
                 // Diffusers format: keys are already in the expected naming
+                if (key.StartsWith("context_embedder_norm.", StringComparison.Ordinal))
+                    throw new NotSupportedException(
+                        "Ovis-Image checkpoints are read in the BFL / ComfyUI single-file layout (double_blocks.*, txt_norm.scale); the diffusers folder layout with its fused ff.net.0.proj is not supported.");
                 if (key.StartsWith("transformer_blocks.", StringComparison.Ordinal) ||
                     key.StartsWith("single_transformer_blocks.", StringComparison.Ordinal) ||
                     key.StartsWith("x_embedder.", StringComparison.Ordinal) ||
