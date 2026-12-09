@@ -1,0 +1,107 @@
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.LLM.Tests.Parity;
+using HartsyInference.LLM.Transformer;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.LLM.Tests.Moe;
+
+/// <summary>The fused MoE decode stage (<see cref="Core.Backends.IBackend.MoeExpertsFused"/>) against the separate expert-indexed ops on CUDA, at the
+/// Qwen4-35B-A3B layer widths (hidden 2048, top 8, expert and shared width 512) with 32 distinct experts: T = 1 and T = 8, Q4_K experts with a
+/// Q8_0 shared expert (the Qwen4 GGUF), Q4_K gate/up with Q6_K down, and Q8_0 throughout. Token 0's router logits carry exact ties across the
+/// top-8 boundary, which both paths must break the same way (lowest index), and a repeated fused call must be bit-identical.</summary>
+[Trait("Category", "GpuIntegration")]
+public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
+{
+    private const int Hidden = 2048, Experts = 32, TopK = 8, Inter = 512, SharedInter = 512;
+
+    // The fused stage runs the same dp4a dots on the same Q8_1 activations; only the shared expert's sums and the F32 shared-gate dot are
+    // ordered differently, so the outputs agree to F32 rounding.
+    private const double Tolerance = 2e-5;
+
+    public static TheoryData<string, string, string, int> Cases => new()
+    {
+        { "Q4_K", "Q4_K", "Q8_0", 1 },
+        { "Q4_K", "Q4_K", "Q8_0", 8 },
+        { "Q4_K", "Q6_K", "Q8_0", 1 },
+        { "Q4_K", "Q6_K", "Q8_0", 8 },
+        { "Q8_0", "Q8_0", "Q8_0", 8 },
+        { "Q6_K", "Q6_K", "Q6_K", 3 },
+    };
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FusedStage_MatchesIndexedOps(string gateUp, string down, string shared, int tokens)
+    {
+        if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, Type(gateUp), Type(down), Type(shared),
+            patterns: Experts, seed: 3);
+        using Tensor x = Qwen4MoeLayerFixture.Input(tokens, Hidden, 5);
+        TieRouter(layer.Weights[Qwen4MoeLayerFixture.Prefix + ".mlp.gate.weight"], x);
+        MoeFeedForward block = layer.Load(cuda);
+        Assert.True(block.CanRunIndexed(cuda));
+        Assert.True(block.CanRunFused(cuda, tokens), "The fused stage must cover this layer.");
+
+        float[] indexed, fused, again;
+        try
+        {
+            KnobStore.Set(EngineKnobs.MoeFused, false);
+            indexed = Run(block, cuda, x, tokens);
+            KnobStore.Set(EngineKnobs.MoeFused, true);
+            fused = Run(block, cuda, x, tokens);
+            again = Run(block, cuda, x, tokens);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.MoeFused);
+        }
+
+        double scale = 0, worst = 0;
+        foreach (float v in indexed) scale = Math.Max(scale, Math.Abs(v));
+        for (int i = 0; i < indexed.Length; i++) worst = Math.Max(worst, Math.Abs(indexed[i] - fused[i]));
+        output.WriteLine($"{gateUp}/{down}/{shared}, T={tokens}: max |fused - indexed| = {worst:E3}, max |indexed| = {scale:E3}, relative {worst / scale:E3}");
+        Assert.True(scale > 0, "The indexed output is all zeros.");
+        Assert.True(worst <= Tolerance * scale, $"Fused differs from indexed by {worst / scale:E3} of the output scale (bound {Tolerance:E1}).");
+        Assert.Equal(fused, again);
+    }
+
+    private static DType Type(string name) => name switch
+    {
+        "Q4_K" => DType.Q4_K,
+        "Q6_K" => DType.Q6_K,
+        "Q8_0" => DType.Q8_0,
+        _ => throw new ArgumentOutOfRangeException(nameof(name), name, "No such case type."),
+    };
+
+    private static float[] Run(MoeFeedForward block, CudaBackend cuda, Tensor x, int tokens)
+    {
+        using Tensor y = block.Forward(cuda, x, tokens);
+        return y.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>Rewrites the router so token 0's logits tie exactly: experts 0-5 at 3, experts 6-9 at 1 (two of the four make the top 8), the
+    /// rest a fifth of their random value, well below. Each tied row is the same multiple of x[0], so the tied dot products are bit-equal.</summary>
+    private static void TieRouter(Tensor router, Tensor x)
+    {
+        Span<float> w = router.AsSpan<float>();
+        ReadOnlySpan<float> x0 = x.AsReadOnlySpan<float>()[..Hidden];
+        double norm2 = 0;
+        foreach (float v in x0) norm2 += (double)v * v;
+        for (int e = 0; e < Experts; e++)
+        {
+            Span<float> row = w.Slice(e * Hidden, Hidden);
+            if (e < 10)
+            {
+                float target = e < 6 ? 3f : 1f;
+                for (int i = 0; i < Hidden; i++) row[i] = (float)(target * x0[i] / norm2);
+            }
+            else
+            {
+                for (int i = 0; i < Hidden; i++) row[i] *= 0.2f;
+            }
+        }
+    }
+}

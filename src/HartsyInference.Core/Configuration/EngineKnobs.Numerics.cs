@@ -356,6 +356,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeIndexed =
         Bool("numerics.moeIndexed", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed experts of a small MoE batch (decode) entirely on the device with expert-indexed GEMVs; =0 returns to the host-routed per-expert loop.");
 
+    /// <summary>Kill-switch for the fused MoE decode stage of the models that opt in (<c>MoeConfig.FusedDecode</c>).</summary>
+    public static readonly Knob<bool> MoeFused =
+        Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops.");
+
     /// <summary>Readers that bring a layer's routed experts from a memory-mapped checkpoint into the page cache before the host-routed
     /// per-expert loop uploads them (<see cref="Memory.Host.MappedTensorPrefetch"/>), and a layer's weights before the ERNIE-5.5 stage preload
     /// uploads them; 0 turns the prefetch off.</summary>

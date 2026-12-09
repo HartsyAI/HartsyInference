@@ -1,0 +1,91 @@
+using HartsyInference.Core.Tensors;
+
+namespace HartsyInference.Cuda;
+
+// Fused MoE decode kernels (Kernels/moe/moe_fused_*.cu): the routed experts and the shared expert of a small batch in two launches, the
+// activation quantized in shared memory, the expert ids read from device memory.
+public sealed partial class CudaKernels
+{
+    /// <summary>Warps per block of both fused kernels: each block quantizes its token's activation once for this many output rows.</summary>
+    internal const int MoeFusedWarps = 16;
+
+    private CudaModule? _moeFusedQ4kModule, _moeFusedQ6kModule, _moeFusedQ8_0Module;
+    private nint _moeFusedGateUpQ4k, _moeFusedDownQ4k, _moeFusedGateUpQ6k, _moeFusedDownQ6k, _moeFusedGateUpQ8_0, _moeFusedDownQ8_0;
+
+    /// <summary>True when the fused gate/up and down kernels exist for routed experts stored as <paramref name="dtype"/>.</summary>
+    public bool HasMoeFusedKernel(DType dtype) => FusedGateUp(dtype) != 0 && FusedDown(dtype) != 0;
+
+    private void LoadMoeFusedKernels()
+    {
+        string q4k = Ptx("moe_fused_q4k");
+        if (CanLoad(q4k))
+        {
+            _moeFusedQ4kModule = LoadOwnedModule(q4k);
+            _moeFusedGateUpQ4k = _moeFusedQ4kModule.GetFunction("moe_fused_gateup_q4k");
+            _moeFusedDownQ4k = _moeFusedQ4kModule.GetFunction("moe_fused_down_q4k");
+        }
+        string q6k = Ptx("moe_fused_q6k");
+        if (CanLoad(q6k))
+        {
+            _moeFusedQ6kModule = LoadOwnedModule(q6k);
+            _moeFusedGateUpQ6k = _moeFusedQ6kModule.GetFunction("moe_fused_gateup_q6k");
+            _moeFusedDownQ6k = _moeFusedQ6kModule.GetFunction("moe_fused_down_q6k");
+        }
+        string q8 = Ptx("moe_fused_q8_0");
+        if (CanLoad(q8))
+        {
+            _moeFusedQ8_0Module = LoadOwnedModule(q8);
+            _moeFusedGateUpQ8_0 = _moeFusedQ8_0Module.GetFunction("moe_fused_gateup_q8_0");
+            _moeFusedDownQ8_0 = _moeFusedQ8_0Module.GetFunction("moe_fused_down_q8_0");
+        }
+    }
+
+    private nint FusedGateUp(DType dtype) =>
+        dtype == DType.Q4_K ? _moeFusedGateUpQ4k : dtype == DType.Q6_K ? _moeFusedGateUpQ6k : dtype == DType.Q8_0 ? _moeFusedGateUpQ8_0 : 0;
+
+    private nint FusedDown(DType dtype) =>
+        dtype == DType.Q4_K ? _moeFusedDownQ4k : dtype == DType.Q6_K ? _moeFusedDownQ6k : dtype == DType.Q8_0 ? _moeFusedDownQ8_0 : 0;
+
+    /// <summary>Dynamic shared memory of a fused kernel that quantizes <paramref name="length"/> activation values to Q8_1.</summary>
+    internal static int MoeFusedSharedBytes(int length) => ((length + 15) & ~15) + 2 * (length / 32) * sizeof(float);
+
+    /// <summary>Gate and up of every routed (token, slot) row and of each token's shared row, with the activation, plus each token's
+    /// shared-gate logit. <paramref name="sharedQ8"/> says the shared projections are Q8_0 rather than <paramref name="format"/>; 0 pointers
+    /// mean no shared expert or no shared gate.</summary>
+    public unsafe void LaunchMoeFusedGateUp(DType format, ulong act, ulong gateLogit, ulong x, ulong gateW, ulong upW, ulong ids, long expertStride,
+        ulong sharedGateW, ulong sharedUpW, ulong sharedGateScoreW, bool sharedQ8, int n, int sharedN, int k, int topk, int tokens, int numExperts,
+        bool gelu, nint stream)
+    {
+        nint fn = FusedGateUp(format);
+        if (fn == 0) throw new InvalidOperationException($"moe_fused kernels for {format} are not present in the Ptx folder.");
+        if (format == DType.Q4_K) RequireQ4kGemvAlignment(gateW | upW, 0);
+        ulong aA = act, glA = gateLogit, xA = x, gA = gateW, uA = upW, iA = ids, sgA = sharedGateW, suA = sharedUpW, ssA = sharedGateScoreW;
+        long strideA = expertStride;
+        int fmtA = sharedQ8 ? 1 : 0, nA = n, nsA = sharedN, kA = k, tA = topk, tokA = tokens, eA = numExperts, geluA = gelu ? 1 : 0;
+        void** a = stackalloc void*[18];
+        a[0] = &aA; a[1] = &glA; a[2] = &xA; a[3] = &gA; a[4] = &uA; a[5] = &iA; a[6] = &strideA; a[7] = &sgA; a[8] = &suA; a[9] = &ssA;
+        a[10] = &fmtA; a[11] = &nA; a[12] = &nsA; a[13] = &kA; a[14] = &tA; a[15] = &tokA; a[16] = &eA; a[17] = &geluA;
+        int rows = tokens * (topk + (sharedUpW != 0 ? 1 : 0));
+        uint gridX = (uint)((Math.Max(n, sharedN) + MoeFusedWarps - 1) / MoeFusedWarps);
+        CudaDriverApi.cuLaunchKernel(fn, gridX, (uint)rows, 1, 32, MoeFusedWarps, 1, (uint)MoeFusedSharedBytes(k), stream, (nint)a, 0).ThrowOnError();
+    }
+
+    /// <summary>Down of every routed row and the shared row, summed per token as <c>sigmoid(gateLogit) * shared + sum_j w_j * routed_j</c>.</summary>
+    public unsafe void LaunchMoeFusedDown(DType format, ulong output, ulong act, ulong gateLogit, ulong topkWeight, ulong downW, ulong ids,
+        long expertStride, ulong sharedDownW, bool sharedQ8, int hidden, int n, int sharedN, int topk, int tokens, int numExperts, nint stream)
+    {
+        nint fn = FusedDown(format);
+        if (fn == 0) throw new InvalidOperationException($"moe_fused kernels for {format} are not present in the Ptx folder.");
+        if (format == DType.Q4_K) RequireQ4kGemvAlignment(downW, 0);
+        ulong oA = output, aA = act, glA = gateLogit, wA = topkWeight, dA = downW, iA = ids, sdA = sharedDownW;
+        long strideA = expertStride;
+        int fmtA = sharedQ8 ? 1 : 0, hA = hidden, nA = n, nsA = sharedN, tA = topk, tokA = tokens, eA = numExperts;
+        void** a = stackalloc void*[15];
+        a[0] = &oA; a[1] = &aA; a[2] = &glA; a[3] = &wA; a[4] = &dA; a[5] = &iA; a[6] = &strideA; a[7] = &sdA; a[8] = &fmtA;
+        a[9] = &hA; a[10] = &nA; a[11] = &nsA; a[12] = &tA; a[13] = &tokA; a[14] = &eA;
+        int length = topk * n + (sharedDownW != 0 ? sharedN : 0);
+        uint gridX = (uint)((hidden + MoeFusedWarps - 1) / MoeFusedWarps);
+        CudaDriverApi.cuLaunchKernel(fn, gridX, (uint)tokens, 1, 32, MoeFusedWarps, 1, (uint)MoeFusedSharedBytes(length), stream, (nint)a, 0)
+            .ThrowOnError();
+    }
+}

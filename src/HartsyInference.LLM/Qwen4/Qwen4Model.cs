@@ -247,6 +247,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             GatedRoutedExperts = true,
             GatedSharedExpert = true,
             Activation = ActivationKind.Silu,
+            FusedDecode = true,
         };
         for (int i = 0; i < _cfg.NumLayers; i++)
         {

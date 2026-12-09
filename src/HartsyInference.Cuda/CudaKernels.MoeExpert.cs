@@ -80,6 +80,7 @@ public sealed partial class CudaKernels
             _moeCombinePairsF32 = _moePrefillModule.GetFunction("moe_combine_pairs_f32");
             _moeCastF16Bf16InPlace = _moePrefillModule.GetFunction("moe_cast_f16_to_bf16_inplace");
         }
+        LoadMoeFusedKernels();
     }
 
     /// <summary>Gate and up projections with the activation fused, for every (token, slot) row: one warp per output row.</summary>
