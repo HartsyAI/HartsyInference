@@ -43,9 +43,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The backend matrices, by trunk key (F32, or packed quantized on CUDA).</summary>
     private readonly Dictionary<string, Tensor> _m;
 
-    /// <summary>For a GGUF checkpoint: grouped value head <c>g</c> is tiled index <c>_valueOrder[g]</c>. Null when the value heads are grouped.</summary>
-    private readonly int[]? _valueOrder;
-
     private readonly Dictionary<int, Qwen4PleLayer> _ple;
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
@@ -65,7 +62,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _outBackend = placement.LastBackend;
         _w = loaded.Weights;
         _m = loaded.Matrices;
-        _valueOrder = loaded.ValueHeadOrder;
         _ple = loaded.Ple;
         _owned = loaded.Owned;
         _d = _cfg.HiddenSize;

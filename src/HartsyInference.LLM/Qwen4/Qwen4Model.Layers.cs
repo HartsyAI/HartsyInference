@@ -99,37 +99,22 @@ public sealed partial class Qwen4Model
         int keyDim = Hk * dk, valueDim = Hv * dv, convDim = ConvDim(), K = _cfg.LinearConvKernel, d = _d;
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
-        // The query/key rows are grouped as stored; the value rows (and the z, beta and alpha rows) are in the converter's tiled head
-        // order for a GGUF checkpoint, so they are permuted to grouped order here, before the conv and the delta scan read them.
-        float[] qk = Lin(be, h, T, d, 2 * keyDim, la + "in_proj_qk.weight");
-        float[] v = Lin(be, h, T, d, valueDim, la + "in_proj_v.weight");
-        float[] z = Lin(be, h, T, d, valueDim, la + "in_proj_z.weight");
-        float[] alphaRaw = Lin(be, h, T, d, Hv, la + "in_proj_a.weight");
-        float[] betaRaw = Lin(be, h, T, d, Hv, la + "in_proj_b.weight");
-        if (_valueOrder is not null)
-        {
-            v = GroupValues(v, T, Hv, dv);
-            z = GroupValues(z, T, Hv, dv);
-            alphaRaw = GroupValues(alphaRaw, T, Hv, 1);
-            betaRaw = GroupValues(betaRaw, T, Hv, 1);
-        }
-        float[] qkvMixed = new float[T * convDim];
-        for (int t = 0; t < T; t++)
-        {
-            Array.Copy(qk, t * 2 * keyDim, qkvMixed, t * convDim, 2 * keyDim);
-            Array.Copy(v, t * valueDim, qkvMixed, t * convDim + 2 * keyDim, valueDim);
-        }
+        // Every tensor stays on the backend from the input to the scan output; only the layer's result is read on the host.
+        using Tensor xT = HostMath.Tensor(h, T, d);
+        using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
+        using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
+        using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
+        using Tensor alphaT = Project(be, xT, T, Hv, la + "in_proj_a.weight");
+        using Tensor betaT = Project(be, xT, T, Hv, la + "in_proj_b.weight");
+        using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
+        be.Concat(mixedT, [qkRaw, vRaw], 1);
 
-        using Tensor mixedT = HostMath.Tensor(qkvMixed, T, convDim);
         using Tensor qT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor kT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor vT = new(new TensorShape(T, valueDim), DType.F32);
         be.SsmConvSplitPrefill(qT, kT, vT, mixedT, history, _tensors[la + "conv1d.weight"], K, Hk, dk, Hv, dv, 1e-6f,
             1f / MathF.Sqrt(dk));
 
-        using Tensor zT = HostMath.Tensor(z, T, valueDim);
-        using Tensor alphaT = HostMath.Tensor(alphaRaw, T, Hv);
-        using Tensor betaT = HostMath.Tensor(betaRaw, T, Hv);
         using Tensor outT = new(new TensorShape(T, valueDim), DType.F32);
         if (_cfg.OutputGateSilu)
         {
@@ -141,30 +126,16 @@ public sealed partial class Qwen4Model
             be.SsmDeltaPrefillSigmoidGate(outT, state, qT, kT, vT, zT, alphaT, betaT, _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], Hv, dv, dk, Hv / Hk, _cfg.RmsNormEps);
         }
-        // ssm_out's input columns are in the tiled order: the grouped scan output is tiled back to match the stored columns.
-        float[] scan = outT.AsReadOnlySpan<float>().ToArray();
-        if (_valueOrder is not null) scan = TileValues(scan, T, Hv, dv);
-        return Lin(be, scan, T, valueDim, d, la + "out_proj.weight");
+        using Tensor yT = Project(be, outT, T, d, la + "out_proj.weight");
+        return yT.AsReadOnlySpan<float>().ToArray();
     }
 
-    /// <summary>Tiled value rows to grouped: output head <c>g</c> reads tiled head <c>_valueOrder[g]</c>. <paramref name="hd"/> values per head.</summary>
-    private float[] GroupValues(float[] x, int T, int Hv, int hd)
+    /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="be"/> from a tensor to a new tensor <c>[rows, outDim]</c>; no host copy.</summary>
+    private Tensor Project(IBackend be, Tensor x, int rows, int outDim, string key)
     {
-        float[] o = new float[x.Length];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < Hv; g++)
-                Array.Copy(x, t * Hv * hd + _valueOrder![g] * hd, o, t * Hv * hd + g * hd, hd);
-        return o;
-    }
-
-    /// <summary>Grouped value heads back to the tiled order the stored <c>ssm_out</c> columns expect (the inverse of <see cref="GroupValues"/>).</summary>
-    private float[] TileValues(float[] x, int T, int Hv, int hd)
-    {
-        float[] o = new float[x.Length];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < Hv; g++)
-                Array.Copy(x, t * Hv * hd + g * hd, o, t * Hv * hd + _valueOrder![g] * hd, hd);
-        return o;
+        Tensor y = new(new TensorShape(rows, outDim), DType.F32);
+        be.Linear(y, x, _m[key], null);
+        return y;
     }
 
     /// <summary>Sparse MoE through the layer's <see cref="MoeFeedForward"/>: softmax router with top-k and renormalized weights, gated

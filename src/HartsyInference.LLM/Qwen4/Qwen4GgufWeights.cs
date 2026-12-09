@@ -1,4 +1,5 @@
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Gguf.Codecs;
@@ -9,8 +10,8 @@ namespace HartsyInference.LLM.Qwen4;
 /// The projections stay packed: each is a row view of the mapped GGUF tensor (a row is whole quant blocks, so a row range is a byte
 /// range), the stacked experts are per-expert views, and the n-gram table is decoded one row at a time by the PLE layer. Only the
 /// small host tensors (norms, the gated-residual parameters, the indexer and the PLE projections) are widened to F32.
-/// The converter's tiled value heads are kept tiled in the matrices; <see cref="Qwen4Weights.ValueHeadOrder"/> tells the trunk how to
-/// permute them. The small GDN tensors that the trunk reads on the host (conv, A_log, dt bias, norm) are untiled here.</summary>
+/// The converter's tiled value heads are permuted to grouped order here, at load (value, z, beta and alpha rows, conv, A_log, dt bias,
+/// and the columns of out_proj, through the helpers Qwen35Model shares), so the trunk never permutes at run time.</summary>
 internal static class Qwen4GgufWeights
 {
     private const string Prefix = "model.language_model.";
@@ -27,10 +28,9 @@ internal static class Qwen4GgufWeights
             Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             Dictionary<string, Tensor> m = new(StringComparer.Ordinal);
-            int[] order = ValueHeadOrder(cfg);
             Convert(t, cfg, w, m, owned);
             Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight"), cfg);
-            return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned, order);
+            return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned);
         }
         catch
         {
@@ -46,15 +46,6 @@ internal static class Qwen4GgufWeights
     {
         Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(ggufWeights);
         return t.TryGetValue("per_layer_token_embd.weight", out Tensor? table) ? table.Shape[1] : 0;
-    }
-
-    /// <summary>The tiled value-head order: grouped head <c>g</c> is tiled index <c>(g % R) * K + g / R</c>, the inverse of the converter's tiling.</summary>
-    internal static int[] ValueHeadOrder(Qwen4Config cfg)
-    {
-        int K = cfg.LinearNumKeyHeads, Hv = cfg.LinearNumValueHeads, R = Hv / K;
-        int[] order = new int[Hv];
-        for (int g = 0; g < Hv; g++) order[g] = (g % R) * K + g / R;
-        return order;
     }
 
     private static void Convert(Dictionary<string, Tensor> t, Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, Tensor> m, List<IDisposable> owned)
@@ -90,19 +81,20 @@ internal static class Qwen4GgufWeights
 
             if (cfg.IsLinear(i))
             {
+                List<Tensor> grouped = [];
                 string la = p + "linear_attn.";
-                // attn_qkv_gate = [qk | v | z] rows; the qk rows are in grouped order, the value rows are tiled.
+                // attn_qkv_gate = [qk | v | z] rows; the value rows are tiled and permuted to grouped order here (whole rows, so exact when packed).
                 Tensor qkvGate = Raw(t, b + "attn_qkv_gate.weight");
                 int qkRows = 2 * K * dk, vRows = Hv * dv;
                 m[la + "in_proj_qk.weight"] = qkvGate.SliceRows(0, qkRows);
-                m[la + "in_proj_v.weight"] = qkvGate.SliceRows(qkRows, vRows);
-                m[la + "in_proj_z.weight"] = qkvGate.SliceRows(qkRows + vRows, vRows);
+                m[la + "in_proj_v.weight"] = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows, vRows), 0, K, R, dv, grouped);
+                m[la + "in_proj_z.weight"] = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows + vRows, vRows), 0, K, R, dv, grouped);
                 // ssm_beta_alpha = [beta | alpha] rows, both tiled, BF16 on disk: widened (small).
                 float[] betaAlpha = F(t, b + "ssm_beta_alpha.weight");
-                m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(betaAlpha[..(Hv * d)], Hv, d, owned);
-                m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(betaAlpha[(Hv * d)..], Hv, d, owned);
-                // ssm_out is [d, Hv*dv] with tiled columns: kept raw; the trunk permutes its input.
-                m[la + "out_proj.weight"] = Raw(t, b + "ssm_out.weight");
+                m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[..(Hv * d)], K, R, 1), Hv, d, owned);
+                m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[(Hv * d)..], K, R, 1), Hv, d, owned);
+                // ssm_out is [d, Hv*dv] with tiled columns; a quantized one is widened to F16 by the column permutation.
+                m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(Raw(t, b + "ssm_out.weight"), K, R, dv, grouped);
 
                 float[] conv = F(t, b + "ssm_conv1d.weight");
                 int convQk = 2 * K * dk * cfg.LinearConvKernel;
@@ -111,6 +103,7 @@ internal static class Qwen4GgufWeights
                 w[la + "A_log"] = Untile(Log(Negate(F(t, b + "ssm_a"))), K, R, 1);
                 w[la + "dt_bias"] = Untile(F(t, b + "ssm_dt.bias"), K, R, 1);
                 w[la + "norm.weight"] = F(t, b + "ssm_norm.weight");
+                owned.AddRange(grouped);
             }
             else
             {
