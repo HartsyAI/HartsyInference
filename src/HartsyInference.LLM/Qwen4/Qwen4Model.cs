@@ -526,6 +526,22 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
         }
         AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
+        foreach (int layer in _ple.Keys)
+        {
+            if (_layerBackends[layer].Device.IsCpu) continue;
+            string pp = Prefix + $"layers.{layer}.ple.";
+            _tensors[pp + "key_proj.weight"] = HostMath.Tensor(_w[pp + "key_proj.weight"], _D, _cfg.PleEmbedDim);
+            _tensors[pp + "value_proj.weight"] = HostMath.Tensor(_w[pp + "value_proj.weight"], _d, _cfg.PleEmbedDim);
+        }
+    }
+
+    /// <summary>Layer <paramref name="layer"/>'s PLE projections on <paramref name="backend"/>, or null on a host stage.</summary>
+    private Qwen4PleDevice? PleDeviceFor(int layer, IBackend backend)
+    {
+        string pp = Prefix + $"layers.{layer}.ple.";
+        return backend.Device.IsCpu || !_tensors.TryGetValue(pp + "key_proj.weight", out Tensor? key)
+            ? null : new Qwen4PleDevice(backend, key, _tensors[pp + "value_proj.weight"]);
     }
 
     private int ConvDim() => 2 * _cfg.LinearNumKeyHeads * _cfg.LinearKeyHeadDim + _cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim;
@@ -693,7 +709,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();
-                    float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be);
+                    float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be, PleDeviceFor(i, be));
                     for (int e = 0; e < host.Length; e++) host[e] += delta[e];
                     x.Dispose();
                     x = HostMath.Tensor(host, T, _n, _d);
