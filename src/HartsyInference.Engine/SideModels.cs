@@ -540,6 +540,18 @@ public static class SideModels
         Sha256 = "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
     };
 
+    /// <summary>Qwen-Image-Layered's VAE (Comfy-Org repack of Qwen/Qwen-Image-Layered, Apache-2.0): the Qwen-Image VAE with four-channel
+    /// (RGBA) encoder input and decoder output. It is not interchangeable with <see cref="QwenImageVae"/>, whose head is RGB.</summary>
+    public static readonly ModelAsset QwenImageLayeredVae = new ModelAsset
+    {
+        Repo = "Comfy-Org/Qwen-Image-Layered",
+        RepoPath = "split_files/vae/qwen_image_layered_vae.safetensors",
+        TargetSubdir = "VAE",
+        TargetName = "QwenImage/qwen_image_layered_vae.safetensors",
+        Role = "vae",
+        Sha256 = "c5320595fc61859ccdd0282184208f7b781c983b8ce4c6bc3e7723a807d3d28d"
+    };
+
     /// <summary>Qwen3-VL-8B (int8_convrot) as repackaged for Qwen-Image 2.1. The exact file SwarmUI core downloads
     /// for its ComfyUI backend (<c>GetQwenImage21TextEncoder</c>), so the two backends share one 8.6 GB copy
     /// instead of holding 8.6 + 16.4 GB of the same encoder. Distinct from <see cref="Qwen3VL_8B"/>, Ideogram 4's
