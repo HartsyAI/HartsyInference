@@ -37,8 +37,8 @@ public sealed class MoeFusedOffloadTests(ITestOutputHelper output)
         using Tensor x = Qwen4MoeLayerFixture.Input(1, Hidden, 4);
         ForceRoute(layer.Weights[Qwen4MoeLayerFixture.Prefix + ".mlp.gate.weight"], x, picks);
 
-        (float[] loop, MoeOffloadStats loopStats, ExpertCacheStats loopCache, long loopFused) = Run(layer, [x], fused: false, admit: true)[0];
-        (float[] fused, MoeOffloadStats fusedStats, ExpertCacheStats fusedCache, long fusedCalls) = Run(layer, [x], fused: true, admit: true)[0];
+        (float[] loop, MoeOffloadStats loopStats, ExpertCacheStats loopCache, long loopFused) = Run([layer], [x], fused: false, admit: true)[0];
+        (float[] fused, MoeOffloadStats fusedStats, ExpertCacheStats fusedCache, long fusedCalls) = Run([layer], [x], fused: true, admit: true)[0];
 
         Assert.Equal(0, loopFused);
         Assert.Equal(1, fusedCalls);
@@ -49,23 +49,26 @@ public sealed class MoeFusedOffloadTests(ITestOutputHelper output)
         AssertClose(name, loop, fused);
     }
 
-    /// <summary>Twelve steps of random routing over 1, 3 and 8 tokens with eager admission (every hot miss may displace a resident expert), so
-    /// the cache admits and evicts between steps: the fused path must leave the same cache behind as the loop, step by step.</summary>
+    /// <summary>Twelve steps of random routing over 1, 3 and 8 tokens through two layers sharing one cache, with eager admission (every miss
+    /// may displace a resident expert of the other layer), so the cache admits and evicts between layers: the fused path must leave the same
+    /// cache behind as the loop, layer by layer.</summary>
     [Fact]
     public void Sequence_AdmissionAndEviction_MatchTheLoop_AndRepeat()
     {
         if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
-        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q4_K, DType.Q5_K, DType.Q8_0, patterns: Experts, seed: 9);
+        using Qwen4MoeLayerFixture first = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q4_K, DType.Q5_K, DType.Q8_0, patterns: Experts, seed: 9);
+        using Qwen4MoeLayerFixture second = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q5_K, DType.Q6_K, DType.Q8_0, patterns: Experts, seed: 10);
+        Qwen4MoeLayerFixture[] layers = [first, second];
         Tensor[] inputs = [.. Enumerable.Range(0, 12).Select(i => Qwen4MoeLayerFixture.Input(i % 3 == 2 ? 8 : 1 + i % 3 * 2, Hidden, 50 + i))];
         try
         {
-            List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> loop = Run(layer, inputs, fused: false, admit: false);
-            List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> fused = Run(layer, inputs, fused: true, admit: false);
-            List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> again = Run(layer, inputs, fused: true, admit: false);
+            List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> loop = Run(layers, inputs, fused: false, admit: false);
+            List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> fused = Run(layers, inputs, fused: true, admit: false);
+            List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> again = Run(layers, inputs, fused: true, admit: false);
             Assert.True(fused[^1].Cache.Evictions > 0, "The sequence must evict.");
             Assert.True(fused[^1].Stats.HostRows > 0 && fused[^1].Stats.ResidentRows > 0, "The sequence must run experts on both sides.");
-            Assert.Equal(inputs.Length, fused[^1].FusedCalls);
-            for (int s = 0; s < inputs.Length; s++)
+            Assert.Equal(2 * inputs.Length, fused[^1].FusedCalls);
+            for (int s = 0; s < fused.Count; s++)
             {
                 Assert.Equal(loop[s].Stats, fused[s].Stats);
                 Assert.Equal(loop[s].Cache, fused[s].Cache);
@@ -81,17 +84,22 @@ public sealed class MoeFusedOffloadTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>Runs <paramref name="inputs"/> in order through a fresh block with a fresh offload (cache of <see cref="Cached"/> experts seeded
-    /// with experts 0 to 15) on its own backend, on the fused path or the loop; after each call, the output, offload and cache stats.</summary>
+    /// <summary>Runs each of <paramref name="inputs"/> in order through one fresh block per layer, layer 0 first, all sharing a fresh offload (a
+    /// cache of <see cref="Cached"/> experts seeded evenly across the layers) on their own backend, on the fused path or the loop; after each
+    /// block call, the output, offload and cache stats, and the fused calls so far.</summary>
     /// <param name="admit">The default admission (hot misses need a decayed score of 8 to displace); false admits every miss's swap.</param>
-    private static List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> Run(Qwen4MoeLayerFixture layer,
+    private static List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> Run(Qwen4MoeLayerFixture[] layers,
         Tensor[] inputs, bool fused, bool admit)
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        MoeFeedForward block = new(layer.Config, Hidden, lowVram: false);
-        block.LoadWeights(layer.Weights, Qwen4MoeLayerFixture.Prefix);
-        cuda.PreloadWeights(block.EnumerateDenseWeights());
-        List<Tensor> experts = [.. block.EnumerateExpertWeights()];
+        MoeFeedForward[] blocks = new MoeFeedForward[layers.Length];
+        for (int l = 0; l < layers.Length; l++)
+        {
+            blocks[l] = new(layers[l].Config, Hidden, lowVram: false);
+            blocks[l].LoadWeights(layers[l].Weights, Qwen4MoeLayerFixture.Prefix);
+            cuda.PreloadWeights(blocks[l].EnumerateDenseWeights());
+        }
+        List<Tensor> experts = [.. blocks.SelectMany(static b => b.EnumerateExpertWeights())];
         long expertBytes = Tensor.ComputeByteSize(experts[0].Shape, experts[0].DType) + Tensor.ComputeByteSize(experts[1].Shape, experts[1].DType)
             + Tensor.ComputeByteSize(experts[2].Shape, experts[2].DType);
         CudaExpertCache cache = new(cuda, Cached * expertBytes);
@@ -105,15 +113,18 @@ public sealed class MoeFusedOffloadTests(ITestOutputHelper output)
         List<(float[], MoeOffloadStats, ExpertCacheStats, long)> steps = [];
         try
         {
-            block.AttachOffload(offload, 0);
-            offload.Seed([(0, Experts)], Cached);
+            for (int l = 0; l < blocks.Length; l++) blocks[l].AttachOffload(offload, l);
+            offload.Seed([.. Enumerable.Range(0, blocks.Length).Select(static l => (l, Experts))], Cached / blocks.Length);
             KnobStore.Set(EngineKnobs.MoeFused, fused);
             foreach (Tensor x in inputs)
             {
                 int tokens = (int)x.Shape[1];
-                using Tensor y = block.Forward(cuda, x, tokens);
-                float[] values = y.AsReadOnlySpan<float>().ToArray();
-                steps.Add((values, offload.Stats, offload.CacheBase.Stats, block.FusedOffloadCalls));
+                foreach (MoeFeedForward block in blocks)
+                {
+                    using Tensor y = block.Forward(cuda, x, tokens);
+                    float[] values = y.AsReadOnlySpan<float>().ToArray();
+                    steps.Add((values, offload.Stats, offload.CacheBase.Stats, blocks.Sum(static b => b.FusedOffloadCalls)));
+                }
             }
         }
         finally
