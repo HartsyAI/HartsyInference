@@ -169,6 +169,37 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         return t;
     }
 
+    /// <summary>The Gated DeltaNet input projections of one layer as one matrix, rows <c>[qk | v | z | beta | alpha]</c> (<see cref="FusedInProjKey"/>):
+    /// a decode step multiplies its input once instead of five times. The parts share a dtype and a width; their rows are copied as stored (a
+    /// packed row is whole blocks), so every output is the dot product the separate matrix gives.</summary>
+    internal static Tensor ConcatRows(IReadOnlyList<Tensor> parts, List<IDisposable> owned)
+    {
+        DType dtype = parts[0].DType;
+        long cols = parts[0].Shape[1], rows = 0;
+        foreach (Tensor part in parts)
+        {
+            if (part.DType != dtype || part.Shape.Rank != 2 || part.Shape[1] != cols)
+                throw new ArgumentException($"Row concatenation needs one dtype and width; got {part.DType} {part.Shape} after {dtype} [*, {cols}].", nameof(parts));
+            rows += part.Shape[0];
+        }
+        Tensor merged = new(new TensorShape(rows, cols), dtype);
+        owned.Add(merged);
+        long at = 0;
+        foreach (Tensor part in parts)
+        {
+            long bytes = dtype.ComputeByteCount(part.Shape[0] * cols);
+            unsafe
+            {
+                Buffer.MemoryCopy((byte*)part.DataPointer, (byte*)merged.DataPointer + at, bytes, bytes);
+            }
+            at += bytes;
+        }
+        return merged;
+    }
+
+    /// <summary>The trunk key of a Gated DeltaNet layer's fused input projection (<see cref="ConcatRows"/>).</summary>
+    internal const string FusedInProjKey = "in_proj_qkvzba.weight";
+
     /// <summary>The backend matrices of layer <paramref name="i"/>, copied from its host floats: the HF names the trunk multiplies,
     /// with the input projection split into its q/k and value parts and the fused experts split per expert.</summary>
     private static void MatricesFromFloats(Dictionary<string, float[]> w, Qwen4Config cfg, int i, Dictionary<string, Tensor> m, List<IDisposable> owned)
@@ -180,11 +211,14 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
             string la = p + "linear_attn.";
             int qkRows = 2 * Hk * dk, valueRows = Hv * dv;
             float[] qkv = w[la + "in_proj_qkv.weight"];
-            m[la + "in_proj_qk.weight"] = Matrix(qkv, qkRows, d, owned);
-            m[la + "in_proj_v.weight"] = Matrix(qkv.AsSpan(qkRows * d).ToArray(), valueRows, d, owned);
-            m[la + "in_proj_z.weight"] = Matrix(w[la + "in_proj_z.weight"], valueRows, d, owned);
-            m[la + "in_proj_b.weight"] = Matrix(w[la + "in_proj_b.weight"], Hv, d, owned);
-            m[la + "in_proj_a.weight"] = Matrix(w[la + "in_proj_a.weight"], Hv, d, owned);
+            float[] fused = new float[(long)(qkRows + 2 * valueRows + 2 * Hv) * d];
+            long at = 0;
+            foreach (float[] part in new[] { qkv, w[la + "in_proj_z.weight"], w[la + "in_proj_b.weight"], w[la + "in_proj_a.weight"] })
+            {
+                part.CopyTo(fused, at);
+                at += part.Length;
+            }
+            m[la + FusedInProjKey] = Matrix(fused, qkRows + 2 * valueRows + 2 * Hv, d, owned);
             m[la + "out_proj.weight"] = Matrix(w[la + "out_proj.weight"], d, valueRows, owned);
         }
         else
