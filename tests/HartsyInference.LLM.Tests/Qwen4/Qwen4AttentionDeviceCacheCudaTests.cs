@@ -16,6 +16,10 @@ public sealed class Qwen4AttentionDeviceCacheCudaTests
 {
     private const float Tolerance = 1e-3f;
 
+    // The step-graph cases run the file's Q8_0 matrices (the fused MoE stage needs them), where a decode GEMV rounds its activation to
+    // Q8_1 and the prefill GEMM does not: the bound of the packed-Q8 cached decode (Qwen4PackedQ8Tests).
+    private const float PackedTolerance = 2e-2f;
+
     [CudaFact]
     public void Decode_BelowTheBudget_MatchesTheFullPrefill() => AssertDecodeMatchesPrefill(budget: 4096, prefill: 12, total: 24);
 
@@ -71,7 +75,8 @@ public sealed class Qwen4AttentionDeviceCacheCudaTests
             scale = MathF.Max(scale, MathF.Abs(want[i]));
             worst = MathF.Max(worst, MathF.Abs(want[i] - steps[i]));
         }
-        Assert.True(worst <= Tolerance * scale, $"worst |diff| {worst:G4} over max |hidden| {scale:G4} exceeds {Tolerance:G2} relative.");
+        float tolerance = stepGraph ? PackedTolerance : Tolerance;
+        Assert.True(worst <= tolerance * scale, $"worst |diff| {worst:G4} over max |hidden| {scale:G4} exceeds {tolerance:G2} relative.");
         if (stepGraph) Assert.True(model.StepGraphReplays > 0, "no step replayed from a graph");
     }
 
