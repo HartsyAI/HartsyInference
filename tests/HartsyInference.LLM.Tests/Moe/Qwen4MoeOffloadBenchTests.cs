@@ -25,9 +25,10 @@ public sealed class Qwen4MoeOffloadBenchTests(ITestOutputHelper output)
     private const int Warmup = 100, Calls = 1000;
 
     [Theory]
-    [InlineData("all cached", new[] { 0, 1, 2, 3, 4, 5, 6, 7 })]
-    [InlineData("one miss", new[] { 0, 1, 2, 3, 4, 5, 6, 250 })]
-    public void SingleTokenMoe_UnderOffload_MicrosecondsPerCall(string name, int[] picks)
+    [InlineData("all cached", new[] { 0, 1, 2, 3, 4, 5, 6, 7 }, 16)]
+    [InlineData("one miss", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 16)]
+    [InlineData("one miss, streamed", new[] { 0, 1, 2, 3, 4, 5, 6, 250 }, 1)]
+    public void SingleTokenMoe_UnderOffload_MicrosecondsPerCall(string name, int[] picks, int streamRows)
     {
         if (!DeviceProbe.CudaReady) { output.WriteLine($"SKIPPED: no usable CUDA device ({DeviceProbe.CudaFailure}); benchmark did not run."); return; }
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
@@ -46,12 +47,13 @@ public sealed class Qwen4MoeOffloadBenchTests(ITestOutputHelper output)
         offload = new MoeExpertOffload(cache, runner, new DecayedLfuHysteresisPolicy(CudaMoeOffload.ScoreDecayPerAccess, CudaMoeOffload.VictimHysteresis))
         {
             AdmitMinScore = double.MaxValue,
+            StreamRowThreshold = streamRows,
         };
         try
         {
             block.AttachOffload(offload, 0);
             offload.Seed([(0, Experts)], Cached);
-            foreach (bool fused in new[] { false, true })
+            foreach (bool fused in streamRows > 1 ? new[] { false, true } : [false])
             {
                 KnobStore.Set(EngineKnobs.MoeFused, fused);
                 long before = block.FusedOffloadCalls;
@@ -60,13 +62,24 @@ public sealed class Qwen4MoeOffloadBenchTests(ITestOutputHelper output)
             }
             MoeOffloadStats stats = offload.Stats;
             output.WriteLine($"{name}: {stats}");
-            Assert.Equal(picks[^1] >= Cached, stats.HostRows > 0);
+            Assert.Equal(picks[^1] >= Cached, stats.HostRows + stats.StreamedRows > 0);
+            if (picks[^1] >= Cached) TimeUpload(cuda, [.. experts.Skip(3 * picks[^1]).Take(3)]);
         }
         finally
         {
             KnobStore.Clear(EngineKnobs.MoeFused);
             offload.Dispose();
         }
+    }
+
+    /// <summary>One expert's three projections uploaded from host memory and freed again, synchronously: the cost of bringing a miss on.</summary>
+    private void TimeUpload(CudaBackend cuda, List<Tensor> expert)
+    {
+        Time("one expert upload + free (" + (expert.Sum(static t => Tensor.ComputeByteSize(t.Shape, t.DType)) >> 10) + " KiB)", cuda, () =>
+        {
+            cuda.PreloadWeights(expert);
+            cuda.FreeWeights(expert);
+        });
     }
 
     private void Time(string label, IBackend backend, Action call)
