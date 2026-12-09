@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Vision.Rmbg;
@@ -20,6 +21,8 @@ namespace HartsyInference.Engine.Features;
 /// The canvas follows upstream's 1.0 MP scaling and is then held to H3's area cap (<see cref="MiniMaxH3Geometry.ClampToMaxArea"/>).</para></summary>
 public static class H3SplatOrbit
 {
+    private const string H3FamilyId = "minimax-h3";
+
     /// <summary>The preset name the CLI takes.</summary>
     public const string PresetId = "h3-splat-orbit";
 
@@ -128,64 +131,108 @@ public static class H3SplatOrbit
         return new ImageData { Rgb = rgb, Width = input.Width, Height = input.Height };
     }
 
-    /// <summary>Runs the orbit: the still (made with <see cref="VoidStillAsync"/> unless <paramref name="voidPrep"/> is false), the
-    /// H3 generation through <paramref name="video"/>, then one matte per frame through <paramref name="vision"/>.</summary>
+    /// <summary>Why <paramref name="profile"/> cannot run the orbit, or null when it can: the preset's settings are those of the dense
+    /// MiniMax-H3 FL2VA base model, so a Ref2VA or text-only checkpoint, a distilled one with its own schedule, a sparse-attention
+    /// one, or a checkpoint the engine cannot identify is refused.</summary>
+    public static string? ProfileRefusal(VideoModelProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (!string.Equals(profile.FamilyId, H3FamilyId, StringComparison.Ordinal))
+            return $"--preset {PresetId} runs MiniMax-H3 FL2VA; '{profile.DisplayName}' is a {profile.FamilyId} model.";
+        if (profile.Task != VideoTaskFamily.Fl2Va)
+        {
+            return $"--preset {PresetId} needs a MiniMax-H3 FL2VA checkpoint (first and last frame); '{profile.DisplayName}' plans as "
+                + $"{profile.Task}. An unrecognised build can be bound to FL2VA with a profile sidecar.";
+        }
+        if (profile.Acceleration != VideoAccelerationKind.None || profile.Attention != VideoAttentionKind.Dense)
+        {
+            return $"--preset {PresetId} uses the dense base model's 20-step schedule; '{profile.DisplayName}' is a "
+                + $"{profile.Acceleration} / {profile.Attention} build with its own sampling.";
+        }
+        return null;
+    }
+
+    /// <summary>Throws unless <paramref name="matter"/> names a matting checkpoint that is on disk, so a run never generates the orbit
+    /// and then fails at its first matte.</summary>
+    /// <exception cref="FileNotFoundException">The BiRefNet-matting checkpoint is not installed.</exception>
+    public static void RequireMatter(ModelSpec matter)
+    {
+        ArgumentNullException.ThrowIfNull(matter);
+        if (matter.LocalPath is null || !File.Exists(matter.LocalPath))
+        {
+            throw new FileNotFoundException($"--preset {PresetId} mattes every frame with {MattingModelId}, which is not installed "
+                + $"('hartsy pull {MattingModelId}' fetches it).", matter.LocalPath);
+        }
+    }
+
+    /// <summary>Generates the orbit: plans the request and refuses a model that is not the dense H3 FL2VA one
+    /// (<see cref="ProfileRefusal"/>) before anything loads, makes the still (<see cref="VoidStillAsync"/> unless
+    /// <paramref name="voidPrep"/> is false), then runs H3 through <paramref name="video"/>. The frames are not matted here
+    /// (<see cref="MatteFramesAsync"/>), so a caller can write them first.</summary>
     /// <param name="releaseBetweenStages">Called after the still and after the generation, so the matter and the H3 models are
     /// never resident together (the engine's <see cref="IInferenceEngine.FreeMemory"/>); null keeps everything loaded.</param>
-    public static async Task<H3SplatOrbitResult> RunAsync(IVideoService video, ModelSpec videoModel, IVisionService vision, ModelSpec matter,
-        VideoRequest request, ImageData input, bool voidPrep = true, Action? releaseBetweenStages = null,
-        IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
+    public static async Task<H3SplatOrbitResult> GenerateAsync(IVideoPlanningService planning, IVideoService video, ModelSpec videoModel,
+        IVisionService vision, ModelSpec matter, VideoRequest request, ImageData input, bool voidPrep = true,
+        Action? releaseBetweenStages = null, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
     {
+        ArgumentNullException.ThrowIfNull(planning);
         ArgumentNullException.ThrowIfNull(video);
         ArgumentNullException.ThrowIfNull(vision);
         ArgumentNullException.ThrowIfNull(input);
+        RequireMatter(matter);
+        VideoPlan plan = await planning.PlanAsync(videoModel, Apply(request, input), cancel).ConfigureAwait(false);
+        // A plan with no hashed checkpoint failed before it could identify one (a missing file, say): that error says more.
+        if (plan.Profile.ArtifactSha256 is null)
+            plan.ThrowIfInvalid();
+        if (ProfileRefusal(plan.Profile) is { } refusal)
+            throw new NotSupportedException(refusal);
+        plan.ThrowIfInvalid();
         ImageData still = voidPrep ? await VoidStillAsync(vision, matter, input, cancel).ConfigureAwait(false)
             : new ImageData { Rgb = input.Rgb, Width = input.Width, Height = input.Height };
-        VideoRequest orbit = Apply(request, still);
         if (voidPrep)
         {
             releaseBetweenStages?.Invoke();
         }
-        VideoGenerationResult generated = await video.GenerateAsync(videoModel, orbit, progress, cancel).ConfigureAwait(false);
+        VideoGenerationResult generated = await video.GenerateAsync(videoModel, Apply(request, still), progress, cancel).ConfigureAwait(false);
         releaseBetweenStages?.Invoke();
-        List<byte[]> alphas = new(generated.Frames.Count);
-        foreach (VideoFrame frame in generated.Frames)
-        {
-            cancel.ThrowIfCancellationRequested();
-            ImageData image = new() { Rgb = frame.Rgb, Width = frame.Width, Height = frame.Height };
-            alphas.Add(RmbgBackgroundRemover.AlphaToBytes(await MatteAsync(vision, matter, image, cancel).ConfigureAwait(false)));
-        }
-        return new H3SplatOrbitResult(still, generated, alphas, Cameras(generated.Frames.Count));
+        return new H3SplatOrbitResult(still, generated, Cameras(generated.Frames.Count));
     }
 
-    /// <summary>Writes the orbit's own files into <paramref name="directory"/>, which already holds the RGB frames: <c>still.png</c>,
-    /// <c>rgba/frame_NNNN.png</c> (the frame with its matte as alpha, numbered as the RGB frames are) and <c>cameras.json</c>.
-    /// Returns the paths written.</summary>
-    public static IReadOnlyList<string> WriteExtras(H3SplatOrbitResult result, string directory)
+    /// <summary>Writes <c>still.png</c> and <c>cameras.json</c> into <paramref name="directory"/>, the run folder that holds the RGB
+    /// frames. Returns the paths written.</summary>
+    public static IReadOnlyList<string> WriteOrbitFiles(H3SplatOrbitResult result, string directory)
     {
         ArgumentNullException.ThrowIfNull(result);
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         IReadOnlyList<VideoFrame> frames = result.Generated.Frames;
-        if (result.Alphas.Count != frames.Count)
-            throw new ArgumentException($"{result.Alphas.Count} mattes for {frames.Count} frames.", nameof(result));
-        List<string> written = [];
         string stillPath = Path.Combine(directory, "still.png");
         File.WriteAllBytes(stillPath, PngEncoder.Encode(result.Still.Rgb, result.Still.Width, result.Still.Height));
-        written.Add(stillPath);
-        string rgbaDir = Path.Combine(directory, "rgba");
-        Directory.CreateDirectory(rgbaDir);
-        for (int i = 0; i < frames.Count; i++)
-        {
-            VideoFrame frame = frames[i];
-            string path = Path.Combine(directory, FramePath(i));
-            File.WriteAllBytes(path, PngEncoder.Encode(frame.Rgb, result.Alphas[i], frame.Width, frame.Height));
-            written.Add(path);
-        }
         string camerasPath = Path.Combine(directory, "cameras.json");
         (int width, int height) = frames.Count == 0 ? (0, 0) : (frames[0].Width, frames[0].Height);
         File.WriteAllText(camerasPath, CamerasJson(result.Cameras, width, height));
-        written.Add(camerasPath);
-        return written;
+        return [stillPath, camerasPath];
+    }
+
+    /// <summary>Mattes every frame and writes it with its matte as alpha to <c>rgba/frame_NNNN.png</c> under
+    /// <paramref name="directory"/>, numbered as the RGB frames are, as soon as it is matted, so a failure keeps the frames
+    /// before it. Returns the number of frames written.</summary>
+    public static async Task<int> MatteFramesAsync(IVisionService vision, ModelSpec matter, IReadOnlyList<VideoFrame> frames, string directory,
+        IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(vision);
+        ArgumentNullException.ThrowIfNull(frames);
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        Directory.CreateDirectory(Path.Combine(directory, "rgba"));
+        for (int i = 0; i < frames.Count; i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            VideoFrame frame = frames[i];
+            ImageData image = new() { Rgb = frame.Rgb, Width = frame.Width, Height = frame.Height };
+            byte[] alpha = RmbgBackgroundRemover.AlphaToBytes(await MatteAsync(vision, matter, image, cancel).ConfigureAwait(false));
+            File.WriteAllBytes(Path.Combine(directory, FramePath(i)), PngEncoder.Encode(frame.Rgb, alpha, frame.Width, frame.Height));
+            progress?.Report(new StepPreview { Step = i + 1, TotalSteps = frames.Count });
+        }
+        return frames.Count;
     }
 
     /// <summary>The camera file: the convention, the frame size, and one entry per frame naming its RGBA file.</summary>

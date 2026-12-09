@@ -52,16 +52,20 @@ public sealed class H3SplatOrbitRealMatteTests(ITestOutputHelper output)
         MirrorVideo video = new();
         System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
 
-        H3SplatOrbitResult result = await H3SplatOrbit.RunAsync(video,
-            new ModelSpec { Requested = "stand-in", Modality = Modality.Video }, engine.Vision, matter, new VideoRequest { Prompt = "" }, input);
-
-        Directory.CreateDirectory(Output!);
-        IReadOnlyList<string> written = H3SplatOrbit.WriteExtras(result, Output!);
-        output.WriteLine($"{backend}: {width}x{height}, {result.Alphas.Count} frame mattes + still in {clock.Elapsed.TotalSeconds:0.0} s; "
-            + $"wrote {written.Count} files to {Output}");
-        foreach (byte[] alpha in result.Alphas)
+        string dir = Output!;
+        Directory.CreateDirectory(dir);
+        ImageData still = await H3SplatOrbit.VoidStillAsync(engine.Vision, matter, input);
+        VideoGenerationResult generated = await video.GenerateAsync(new ModelSpec { Requested = "stand-in", Modality = Modality.Video },
+            H3SplatOrbit.Apply(new VideoRequest { Prompt = "" }, still));
+        H3SplatOrbitResult result = new(still, generated, H3SplatOrbit.Cameras(generated.Frames.Count));
+        IReadOnlyList<string> written = H3SplatOrbit.WriteOrbitFiles(result, dir);
+        int matted = await H3SplatOrbit.MatteFramesAsync(engine.Vision, matter, generated.Frames, dir);
+        output.WriteLine($"{backend}: {width}x{height}, {matted} frame mattes + still in {clock.Elapsed.TotalSeconds:0.0} s; "
+            + $"wrote {written.Count + matted} files to {dir}");
+        foreach (VideoFrame frame in generated.Frames)
         {
-            double mean = alpha.Average(b => (double)b) / 255.0;
+            DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(Path.Combine(dir, "rgba", $"frame_{frame.Index + 1:D4}.png")));
+            double mean = png.Alpha!.Average(b => (double)b) / 255.0;
             output.WriteLine($"matte coverage {mean:0.000}");
             Assert.InRange(mean, 0.02, 0.98);
         }

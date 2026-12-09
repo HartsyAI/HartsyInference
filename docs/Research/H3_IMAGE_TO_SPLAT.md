@@ -55,8 +55,23 @@ and `video.mp4`, and beside them:
   subject's right side at 90; elevation is 0. These are the angles the prompt asks for, not cameras solved from the
   frames. Upstream solves them with VGGT.
 
-Explicit flags (`--steps`, `--frames`, `--width`, a prompt) override the preset. `--no-void-prep` uses the input as the
-still, for a subject that is already on a plain grey background.
+Explicit flags (`--steps`, `--frames`, `--width` with `--height`, a prompt) override the preset. `--no-void-prep` uses the
+input as the still, for a subject that is already on a plain grey background.
+
+- **Model.** The preset runs only the dense MiniMax-H3 FL2VA model. The CLI refuses another family by name before anything
+  loads or downloads. Before the still is made, the engine plans the request and refuses a checkpoint whose profile is not
+  dense FL2VA: Ref2VA, T2VA, a Turbo/PDD/VSA build with its own schedule, or an unidentified build. An unidentified FL2VA
+  build can be bound with a profile sidecar.
+- **Refused options.** `--end-frame` (the orbit ends on its first frame), one of `--width`/`--height` alone (it would
+  change the aspect), `--chain-frames`/`--chain-seconds` (the cameras assume one orbit), and `--restore` (it would change
+  the frames after they are matted).
+- **Order on disk.** The BiRefNet checkpoint is fetched or checked before generation. The RGB frames, `video.mp4`,
+  `still.png` and `cameras.json` are written before matting, and each RGBA frame is written as soon as it is matted, so a
+  matting failure keeps the orbit and the frames matted before it.
+- **Audio.** H3 generates a soundtrack with the frames. The preset does not write it (no `audio.wav`, a silent
+  `video.mp4`), as the upstream workflow drops it.
+- **Matting needs the GPU.** BiRefNet-matting takes about 4.5 minutes per 1024 x 1024 frame on the CPU (measured below),
+  so the 124 frame mattes would take about 9 hours there.
 
 ### Differences from upstream
 

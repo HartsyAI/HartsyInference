@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Diagnostics;
@@ -752,9 +753,11 @@ public static class GenerationDispatch
             Components = BuildVideoComponents(parameters),
         };
 
-        if (parameters.GetStringOrNull("preset") is not null)
+        if (parameters.GetStringOrNull("preset") is { } preset)
         {
-            return await H3SplatOrbitAsync(engine, spec, request, parameters, outputDir, quiet, cancel).ConfigureAwait(false);
+            return VideoPresetGate.IsOrbit(preset)
+                ? await H3SplatOrbitAsync(engine, spec, request, parameters, outputDir, quiet, cancel).ConfigureAwait(false)
+                : throw new ArgumentException($"Unknown preset '{preset}'. Available: {H3SplatOrbit.PresetId}.");
         }
 
         ConsoleStepProgress? progress = quiet ? null
@@ -828,13 +831,15 @@ public static class GenerationDispatch
     {
         ImageData input = request.InitImage
             ?? throw new ArgumentException($"--preset {H3SplatOrbit.PresetId} needs --init-image: the subject still.");
-        ModelSpec matter = ModelResolver.Resolve(H3SplatOrbit.MattingModelId, null, Modality.Vision);
+        using AcquiredModel matterFiles = ModelAcquisition.EnsurePresent(
+            ModelResolver.Resolve(H3SplatOrbit.MattingModelId, null, Modality.Vision));
+        ModelSpec matter = matterFiles.Spec;
         ConsoleStepProgress? progress = quiet ? null
             : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
         H3SplatOrbitResult result;
         try
         {
-            result = await H3SplatOrbit.RunAsync(engine.Video, spec, engine.Vision, matter, request, input,
+            result = await H3SplatOrbit.GenerateAsync(engine.VideoPlanning, engine.Video, spec, engine.Vision, matter, request, input,
                 voidPrep: !parameters.GetBool("no-void-prep", false), engine.FreeMemory, progress, cancel).ConfigureAwait(false);
         }
         finally
@@ -846,10 +851,21 @@ public static class GenerationDispatch
         {
             throw new InvalidOperationException("The orbit produced no frames.");
         }
+        // The RGB frames, the video and the orbit files go to disk before matting, so a matte failure keeps the orbit. The
+        // soundtrack H3 generates with the frames is left out, as the upstream workflow leaves it out.
         VideoOutputWriter.Written written = VideoOutputWriter.Write([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height,
-            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, result.Generated.Audio, result.Generated.Fps ?? H3SplatOrbit.Fps);
-        H3SplatOrbit.WriteExtras(result, written.Directory);
-        GeneratedArtifact artifact = DescribeFrames(frames.Count, frames[0].Width, frames[0].Height, frames[0].Rgb, written, result.Generated.Audio);
+            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, audio: null, result.Generated.Fps ?? H3SplatOrbit.Fps);
+        H3SplatOrbit.WriteOrbitFiles(result, written.Directory);
+        ConsoleStepProgress? matteProgress = quiet ? null : new ConsoleStepProgress("matte");
+        try
+        {
+            await H3SplatOrbit.MatteFramesAsync(engine.Vision, matter, frames, written.Directory, matteProgress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            matteProgress?.Finish();
+        }
+        GeneratedArtifact artifact = DescribeFrames(frames.Count, frames[0].Width, frames[0].Height, frames[0].Rgb, written, audio: null);
         artifact.Meta["orbit_files"] = "rgba/, still.png, cameras.json";
         artifact.Meta["preset"] = H3SplatOrbit.PresetId;
         artifact.Meta["matte_model"] = matter.Catalog?.Id ?? H3SplatOrbit.MattingModelId;

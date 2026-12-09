@@ -19,7 +19,8 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
     {
         /// <summary>The video description.</summary>
         [CommandArgument(0, "[prompt]")]
-        [Description("The video description. Required, except for a Duo run, which takes its condition from --duo-run-folder, and a --preset run, which brings its own.")]
+        [Description("The video description. Required, except for a Duo run, which takes its condition from --duo-run-folder, "
+            + "and a --preset run, which brings its own.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
@@ -398,7 +399,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
             AnsiConsole.MarkupLine($"[red]{refusal}[/]");
             return 1;
         }
-        if (VideoPresetGate.Refusal(settings.Preset, settings.InitImage, settings.EndFrame, settings.NoVoidPrep) is { } presetRefusal)
+        if (VideoPresetGate.Refusal(settings) is { } presetRefusal)
         {
             AnsiConsole.MarkupLine($"[red]{Markup.Escape(presetRefusal)}[/]");
             return 1;
@@ -547,27 +548,53 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
     }
 }
 
-/// <summary>The checks <c>--preset</c> gets before anything loads: a known name, the subject still it needs, and no end frame (the
-/// orbit ends on its own first frame).</summary>
+/// <summary>The checks <c>--preset</c> gets before anything loads or downloads: a known name, a MiniMax-H3 model, the subject still it
+/// needs, and none of the options it cannot honour. The engine checks the checkpoint's own profile before it loads anything.</summary>
 internal static class VideoPresetGate
 {
-    /// <summary>Why the preset options do not fit, or null when they do.</summary>
-    internal static string? Refusal(string? preset, string? initImage, string? endFrame, bool noVoidPrep)
+    /// <summary>Why the preset options in <paramref name="settings"/> do not fit, or null when they do.</summary>
+    internal static string? Refusal(VideoCommand.Settings settings)
     {
-        if (preset is null)
+        ArgumentNullException.ThrowIfNull(settings);
+        if (settings.Preset is null)
         {
-            return noVoidPrep ? "--no-void-prep belongs to --preset h3-splat-orbit." : null;
+            return settings.NoVoidPrep ? "--no-void-prep belongs to --preset h3-splat-orbit." : null;
         }
-        if (!string.Equals(preset.Trim(), H3SplatOrbit.PresetId, StringComparison.OrdinalIgnoreCase))
+        string preset = $"--preset {H3SplatOrbit.PresetId}";
+        if (!IsOrbit(settings.Preset))
         {
-            return $"Unknown --preset '{preset}'. Available: {H3SplatOrbit.PresetId}.";
+            return $"Unknown --preset '{settings.Preset}'. Available: {H3SplatOrbit.PresetId}.";
         }
-        if (string.IsNullOrWhiteSpace(initImage))
+        if (!string.IsNullOrWhiteSpace(settings.Model)
+            && VideoRecipeRegistry.Resolve(ModelSelector.Parse(settings.Model).Id) is not MiniMaxH3Recipe)
         {
-            return $"--preset {H3SplatOrbit.PresetId} needs --init-image: the subject still the orbit starts and ends on.";
+            return $"{preset} runs MiniMax-H3 FL2VA (-m minimax-h3, or --model-path to an FL2VA checkpoint); '{settings.Model}' is not a "
+                + "MiniMax-H3 model.";
         }
-        return endFrame is null ? null : $"--preset {H3SplatOrbit.PresetId} ends on its own first frame; drop --end-frame.";
+        if (string.IsNullOrWhiteSpace(settings.InitImage))
+        {
+            return $"{preset} needs --init-image: the subject still the orbit starts and ends on.";
+        }
+        if (settings.EndFrame is not null)
+        {
+            return $"{preset} ends on its own first frame; drop --end-frame.";
+        }
+        if (settings.Width.HasValue != settings.Height.HasValue)
+        {
+            return $"{preset} sizes the orbit from the still's aspect; give both --width and --height or neither.";
+        }
+        if (settings.ChainFrames is not null || settings.ChainSeconds is not null)
+        {
+            return $"{preset} is one orbit and its cameras.json assumes one; it takes no --chain-frames or --chain-seconds.";
+        }
+        return settings.Restore.IsSet
+            ? $"{preset} mattes the frames it generated; --restore would change them after the mattes are taken, so it is not offered."
+            : null;
     }
+
+    /// <summary>True when <paramref name="preset"/> names the orbit preset.</summary>
+    internal static bool IsOrbit(string? preset) =>
+        preset is not null && string.Equals(preset.Trim(), H3SplatOrbit.PresetId, StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Keeps the Duo run options on the Duo recipe, so another family cannot be run without a prompt by passing one.</summary>

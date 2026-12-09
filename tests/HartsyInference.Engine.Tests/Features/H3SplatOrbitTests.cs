@@ -5,6 +5,8 @@ using System.Text.Json;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Vision.Codec;
@@ -16,7 +18,12 @@ namespace HartsyInference.Engine.Tests.Features;
 public sealed class H3SplatOrbitTests
 {
     private static readonly ModelSpec VideoModel = new() { Requested = "minimax-h3-fl2va-base-int8-convrot", Modality = Modality.Video };
-    private static readonly ModelSpec Matter = new() { Requested = H3SplatOrbit.MattingModelId, Modality = Modality.Vision };
+    private static readonly ModelSpec Matter = new()
+    {
+        Requested = H3SplatOrbit.MattingModelId,
+        Modality = Modality.Vision,
+        LocalPath = typeof(H3SplatOrbitTests).Assembly.Location,
+    };
 
     /// <summary>SHA-256 of node 28's prompt in <c>workflows/1_image_to_fullsphere_splat.json</c> at
     /// tazmannner/H3-Image-to-Splat revision 2027c974 (the same text is in the 1-click workflow).</summary>
@@ -123,62 +130,97 @@ public sealed class H3SplatOrbitTests
     }
 
     [Fact]
-    public async Task RunMattesTheInputOntoGreyThenMattesEveryFrame()
+    public async Task GenerateMattesTheInputOntoGreyAndSendsTheOrbitRequest()
     {
         FakeVision vision = new(coverage: 0.25f);
         FakeVideo video = new(frames: 3, width: 8, height: 4);
+        FakePlanner planner = new(DenseFl2Va());
         ImageData input = Solid(6, 4, 255);
-
         int releases = 0;
-        H3SplatOrbitResult result = await H3SplatOrbit.RunAsync(video, VideoModel, vision, Matter, new VideoRequest { Prompt = "" }, input,
-            releaseBetweenStages: () => releases++);
+
+        H3SplatOrbitResult result = await H3SplatOrbit.GenerateAsync(planner, video, VideoModel, vision, Matter,
+            new VideoRequest { Prompt = "" }, input, releaseBetweenStages: () => releases++);
 
         Assert.Equal(2, releases);
+        Assert.Same(VideoModel, planner.SeenModel);
         // 255 at a quarter coverage over mid-grey (127.5): 255 * 0.25 + 127.5 * 0.75 = 159.375 -> 159.
         Assert.All(result.Still.Rgb, b => Assert.Equal(159, b));
         Assert.Same(result.Still, video.Seen!.InitImage);
         Assert.Same(result.Still, video.Seen.VideoEndFrame);
         Assert.Equal(H3SplatOrbit.Prompt, video.Seen.Prompt);
         Assert.Same(VideoModel, video.SeenModel);
-        Assert.Equal(1 + 3, vision.Calls.Count);
-        Assert.All(vision.Calls, c => Assert.Equal(VisionMode.Matting, c.Mode));
-        Assert.Equal((6, 4), (vision.Calls[0].Image.Width, vision.Calls[0].Image.Height));
-        Assert.All(vision.Calls.Skip(1), c => Assert.Equal((8, 4), (c.Image.Width, c.Image.Height)));
-        Assert.Equal(3, result.Alphas.Count);
-        Assert.All(result.Alphas, a => Assert.All(a, b => Assert.Equal(64, b)));
+        VisionRequest only = Assert.Single(vision.Calls);
+        Assert.Equal(VisionMode.Matting, only.Mode);
+        Assert.Equal((6, 4), (only.Image.Width, only.Image.Height));
         Assert.Equal(3, result.Cameras.Count);
         Assert.Equal(180.0, result.Cameras[1].AzimuthDegrees, 9);
     }
 
     [Fact]
-    public async Task WithoutVoidPrepTheInputIsTheStillAndOnlyFramesAreMatted()
+    public async Task WithoutVoidPrepTheInputIsTheStillAndNothingIsMattedBeforeTheOrbit()
     {
         FakeVision vision = new(coverage: 1f);
         FakeVideo video = new(frames: 2, width: 4, height: 4);
         ImageData input = Solid(4, 4, 200);
         int releases = 0;
 
-        H3SplatOrbitResult result = await H3SplatOrbit.RunAsync(video, VideoModel, vision, Matter, new VideoRequest { Prompt = "" }, input,
-            voidPrep: false, releaseBetweenStages: () => releases++);
+        H3SplatOrbitResult result = await H3SplatOrbit.GenerateAsync(new FakePlanner(DenseFl2Va()), video, VideoModel, vision, Matter,
+            new VideoRequest { Prompt = "" }, input, voidPrep: false, releaseBetweenStages: () => releases++);
 
         Assert.Equal(1, releases);
         Assert.Equal(input.Rgb, result.Still.Rgb);
-        Assert.Equal(2, vision.Calls.Count);
+        Assert.Empty(vision.Calls);
+    }
+
+    [Theory]
+    [InlineData("minimax-h3", VideoTaskFamily.Ref2Va, VideoAccelerationKind.None, VideoAttentionKind.Dense, "FL2VA")]
+    [InlineData("minimax-h3", VideoTaskFamily.T2Va, VideoAccelerationKind.None, VideoAttentionKind.Dense, "FL2VA")]
+    [InlineData("minimax-h3", VideoTaskFamily.Unknown, VideoAccelerationKind.None, VideoAttentionKind.Dense, "sidecar")]
+    [InlineData("minimax-h3", VideoTaskFamily.Fl2Va, VideoAccelerationKind.Turbo, VideoAttentionKind.Dense, "20-step")]
+    [InlineData("minimax-h3", VideoTaskFamily.Fl2Va, VideoAccelerationKind.Vsa, VideoAttentionKind.ComfySol64V1, "20-step")]
+    [InlineData("wan", VideoTaskFamily.Fl2Va, VideoAccelerationKind.None, VideoAttentionKind.Dense, "wan")]
+    public async Task AnythingButTheDenseFl2VaModelIsRefusedBeforeAnythingLoads(string family, VideoTaskFamily task,
+        VideoAccelerationKind acceleration, VideoAttentionKind attention, string expected)
+    {
+        FakeVision vision = new(coverage: 1f);
+        FakeVideo video = new(frames: 2, width: 4, height: 4);
+        VideoModelProfile profile = Profile(family, task, acceleration, attention);
+
+        NotSupportedException refused = await Assert.ThrowsAsync<NotSupportedException>(() => H3SplatOrbit.GenerateAsync(
+            new FakePlanner(profile), video, VideoModel, vision, Matter, new VideoRequest { Prompt = "" }, Solid(4, 4, 0)));
+
+        Assert.Contains(expected, refused.Message);
+        Assert.Empty(vision.Calls);
+        Assert.Null(video.Seen);
+        Assert.Null(H3SplatOrbit.ProfileRefusal(DenseFl2Va()));
     }
 
     [Fact]
-    public async Task WriteExtrasWritesTheStillTheRgbaFramesAndTheCameras()
+    public async Task AMissingMatterIsRefusedBeforeThePlan()
+    {
+        FakePlanner planner = new(DenseFl2Va());
+        ModelSpec missing = Matter with { LocalPath = Path.Combine(Path.GetTempPath(), "no-such-birefnet.safetensors") };
+
+        await Assert.ThrowsAsync<FileNotFoundException>(() => H3SplatOrbit.GenerateAsync(planner, new FakeVideo(2, 4, 4), VideoModel,
+            new FakeVision(1f), missing, new VideoRequest { Prompt = "" }, Solid(4, 4, 0)));
+        Assert.Null(planner.SeenModel);
+    }
+
+    [Fact]
+    public async Task WriteOrbitFilesAndMatteFramesWriteTheStillTheCamerasAndTheRgbaFrames()
     {
         FakeVision vision = new(coverage: 0.5f);
         FakeVideo video = new(frames: 2, width: 4, height: 2);
-        H3SplatOrbitResult result = await H3SplatOrbit.RunAsync(video, VideoModel, vision, Matter, new VideoRequest { Prompt = "" },
-            Solid(4, 2, 0));
+        H3SplatOrbitResult result = await H3SplatOrbit.GenerateAsync(new FakePlanner(DenseFl2Va()), video, VideoModel, vision, Matter,
+            new VideoRequest { Prompt = "" }, Solid(4, 2, 0));
         string dir = Directory.CreateTempSubdirectory("h3orbit-").FullName;
         try
         {
-            IReadOnlyList<string> written = H3SplatOrbit.WriteExtras(result, dir);
+            IReadOnlyList<string> written = H3SplatOrbit.WriteOrbitFiles(result, dir);
+            int matted = await H3SplatOrbit.MatteFramesAsync(vision, Matter, result.Generated.Frames, dir);
 
-            Assert.Equal(1 + 2 + 1, written.Count);
+            Assert.Equal(2, written.Count);
+            Assert.Equal(2, matted);
             Assert.True(File.Exists(Path.Combine(dir, "still.png")));
             DecodedPng second = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(Path.Combine(dir, "rgba", "frame_0002.png")));
             Assert.Equal((4, 2), (second.Width, second.Height));
@@ -202,6 +244,43 @@ public sealed class H3SplatOrbitTests
         }
     }
 
+    [Fact]
+    public async Task AMatteFailureKeepsTheFramesMattedBeforeIt()
+    {
+        FakeVision vision = new(coverage: 1f) { FailOnCall = 2 };
+        FakeVideo video = new(frames: 3, width: 4, height: 2);
+        await video.GenerateAsync(VideoModel, new VideoRequest { Prompt = "" });
+        string dir = Directory.CreateTempSubdirectory("h3orbit-").FullName;
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => H3SplatOrbit.MatteFramesAsync(vision, Matter, video.Produced, dir));
+
+            Assert.True(File.Exists(Path.Combine(dir, "rgba", "frame_0001.png")));
+            Assert.False(File.Exists(Path.Combine(dir, "rgba", "frame_0002.png")));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static VideoModelProfile DenseFl2Va() =>
+        Profile("minimax-h3", VideoTaskFamily.Fl2Va, VideoAccelerationKind.None, VideoAttentionKind.Dense);
+
+    private static VideoModelProfile Profile(string family, VideoTaskFamily task, VideoAccelerationKind acceleration, VideoAttentionKind attention) =>
+        new()
+        {
+            Id = family + "-test",
+            DisplayName = family + " test build",
+            FamilyId = family,
+            Task = task,
+            Acceleration = acceleration,
+            Attention = attention,
+            Defaults = new VideoDefaults { Steps = 20, CfgScale = 1f, Width = 64, Height = 64, Frames = 5, Fps = 24 },
+            Features = default,
+            ArtifactSha256 = "00",
+        };
+
     private static ImageData Solid(int width, int height, byte value) =>
         new() { Rgb = Enumerable.Repeat(value, width * height * 3).ToArray(), Width = width, Height = height };
 
@@ -210,12 +289,41 @@ public sealed class H3SplatOrbitTests
     {
         public List<VisionRequest> Calls { get; } = [];
 
+        public int FailOnCall { get; init; }
+
         public Task<VisionResult> RunAsync(ModelSpec spec, VisionRequest request, CancellationToken cancel = default)
         {
             Assert.Same(Matter, spec);
             Calls.Add(request);
+            if (Calls.Count == FailOnCall)
+                throw new InvalidOperationException("matter failed");
             float[] matte = Enumerable.Repeat(coverage, request.Image.Width * request.Image.Height).ToArray();
             return Task.FromResult(new VisionResult { Matte = new VisionArray(matte, request.Image.Height, request.Image.Width) });
+        }
+    }
+
+    /// <summary>Plans every request with one fixed profile and records the model it was asked about.</summary>
+    private sealed class FakePlanner(VideoModelProfile profile) : IVideoPlanningService
+    {
+        public ModelSpec? SeenModel { get; private set; }
+
+        public Task<VideoPlan> PlanAsync(ModelSpec spec, VideoRequest request, CancellationToken cancel = default)
+        {
+            SeenModel = spec;
+            return Task.FromResult(new VideoPlan
+            {
+                Model = spec,
+                Profile = profile,
+                EffectiveSettings = new VideoEffectiveSettings
+                {
+                    Width = 64, Height = 64, Frames = 5, Fps = 24, Steps = 20, CfgScale = 1f, Seed = 0,
+                    ReferenceSizing = VideoReferenceSizing.Native, LockedFields = default,
+                },
+                Recipe = RecipeIdentity.For(profile.FamilyId, 1, null),
+                Provenance = new Dictionary<string, ResolvedParameter>(),
+                Issues = [],
+                CacheIdentity = "test",
+            });
         }
     }
 
