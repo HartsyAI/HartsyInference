@@ -32,11 +32,17 @@ public sealed class SdpaTiledStridedBatchedSpeedTests(ITestOutputHelper log)
         Time("h3 tile256", 56, 4096, 5120, 128, tile: 256, bias: false);
         Time("h3 tile32", 56, 4096, 5120, 128, tile: 32, bias: false);
         Time("h3 tile256 keybias", 56, 4096, 5120, 128, tile: 256, bias: true);
+        // An odd key count: the batched GEMMs run plain F32 there (TiledBatchedCompute), as the per-head loop effectively did.
+        Time("h3 tile256 oddkeys", 56, 4096, 5121, 128, tile: 256, bias: false);
     }
 
-    /// <summary>A small call, where launches are most of the time.</summary>
+    /// <summary>A small call, where launches are most of the time, with an aligned and an odd key count.</summary>
     [CudaDeviceFact]
-    public void SmallShapePerHeadVersusStridedBatched() => Time("small tile64", 24, 1024, 1024, 64, tile: 64, bias: false);
+    public void SmallShapePerHeadVersusStridedBatched()
+    {
+        Time("small tile64", 24, 1024, 1024, 64, tile: 64, bias: false);
+        Time("small tile64 oddkeys", 24, 1024, 1023, 64, tile: 64, bias: false);
+    }
 
     private void Time(string name, int heads, int sq, int skv, int d, int tile, bool bias)
     {

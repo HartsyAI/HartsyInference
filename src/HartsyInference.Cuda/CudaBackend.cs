@@ -6748,6 +6748,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             float alpha = scale, beta = 0f, one = 1f, zero = 0f;
             int batch = checked((int)totalHeads);
             bool perHead = SdpaTiledPerHeadGemmsForTest;
+            int compute = TiledBatchedCompute(SdpaF32Compute, skv, d);
 
             for (long q0 = 0; q0 < sq; q0 += Br)
             {
@@ -6771,7 +6772,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         &beta,
                         scoresBuf, CublasApi.CUDA_R_32F, (int)skv, tileStride,
                         batch,
-                        SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                        compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
                 SdpaTiledTileProbeForTest?.Invoke(q0);
 
                 // A key-only additive bias needs no [Sq,Skv] duplicate — one rank-1 accumulate covers a whole
@@ -6804,7 +6805,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         &zero,
                         oTile, CublasApi.CUDA_R_32F, (int)d, strideOut,
                         batch,
-                        SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                        compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
             Interlocked.Increment(ref _sdpaTiledExecutionCount);
         }
@@ -6814,6 +6815,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (pOnes != 0) CudaMemory.FreeAsync(pOnes, _stream.Handle);
         }
     }
+
+    /// <summary>The compute type of the tiled core's strided-batched GEMMs for <paramref name="requested"/>: TF32 stays permitted only when
+    /// every leading dimension and head stride is a multiple of four floats (16 bytes). A single TF32-permitted <c>cublasGemmEx</c> with an
+    /// unaligned leading dimension runs a plain F32 kernel, while the strided-batched entry still takes TF32 tensor cores, which would be
+    /// about a thousand times less accurate than the per-head loop it replaced; plain F32 there is never less accurate than that loop.</summary>
+    internal static int TiledBatchedCompute(int requested, long skv, long d) =>
+        requested == CublasApi.CUBLAS_COMPUTE_32F_FAST_TF32 && (skv % 4 != 0 || d % 4 != 0) ? CublasApi.CUBLAS_COMPUTE_32F : requested;
 
     /// <summary>Adds a key-only bias row to every row of a row-major <c>[rows, Skv]</c> F32 score block as a rank-1 GEMM (<c>ones ⊗ bias</c>) — no new kernel, and the bias stays stored once. <paramref name="beta"/> is 0 to materialize the broadcast and 1 to accumulate onto existing scores. Plain FP32 compute (k = 1, so it costs nothing) rather than TF32, so the bias value reaches the scores unrounded.</summary>
     private unsafe void AccumulateKeyBias(ulong dst, ulong bias, ulong ones, long rows, long skv, long ldc, float beta)
