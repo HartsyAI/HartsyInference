@@ -254,7 +254,7 @@ compare() {   # compare <output base> <reference> <candidate> [compare_probe.py 
     local base="$1" ref="$2" cand="$3" status=0
     shift 3
     [[ -f "$ref" && -f "$cand" ]] || { echo "  missing input for $(basename "$base"): ${ref} or ${cand}"; return 1; }
-    python3 "${PYREF}/compare_probe.py" "$ref" "$cand" "$@" --out "${base}.json" > "${base}.txt" 2>&1 || status=$?
+    python3 "${PYREF_COMPARE:-${PYREF}/compare_probe.py}" "$ref" "$cand" "$@" --out "${base}.json" > "${base}.txt" 2>&1 || status=$?
     [[ -f "${base}.json" ]] || { echo "  $(basename "$base"): compare_probe.py wrote nothing; see ${base}.txt"; return 1; }
     local line
     line="$(json_get "${base}.json" '"\t".join(str(x) for x in (d["steps_compared"], d["top1_agreement_excluding_ties"], d["flips"], d["near_ties"], d["mean_kl"], d["max_kl"], d["kl_kind"], d["first_argmax_difference"], "; ".join(d["gate_failures"]) or "ok"))')"
@@ -888,7 +888,7 @@ stage_q8() {
 # tokens and compared with it; two profiled runs give the stage tables. Every step rewrites speed/summary.txt, which collect includes.
 SPEED_SHA_A="${QWEN4_SPEED_A:-5e765da65}"
 SPEED_SHA_B="${QWEN4_SPEED_B:-c401d46a3}"
-SPEED_SHA_C="${QWEN4_SPEED_C:-06f92604b}"
+SPEED_SHA_C="${QWEN4_SPEED_C:-HEAD}"   # the checked-out branch head; its hash is in speed/C_*.commit.txt
 SPEED_STEPS="${QWEN4_SPEED_TOKENS:-160}"
 SPEED_PROFILE_FROM="${QWEN4_SPEED_PROFILE_FROM:-96}"
 SPEED_IDS="248045,8678,198,24342,286,4879,369,716,310,1496,13,248046,198,248045,846,198,7734,264,12654,709,310,10562,1330,10300,10278,11140,13,361,26003,29,248046,198,248045,74455,198,248068"
@@ -973,7 +973,9 @@ speed_tokens() {   # speed_tokens: the variable that gives a run A's tokens, or 
 speed_compare() {   # speed_compare <B|C>: the run against A, full-vocabulary KL
     local dir="${RUN_DIR}/speed" key="$1"
     [[ -f "${dir}/A_greedy.f32" ]] || fail "no run A to compare ${key} with"
-    compare "${dir}/${key}_vs_A" "${dir}/A_greedy.json" "${dir}/${key}_forced.json" \
+    # Without numpy (not installed on this pod on purpose), the stdlib script gives the same full-vocabulary result.
+    if ! python3 -c 'import numpy' 2>/dev/null; then PYREF_COMPARE="${PYREF}/compare_logits_stdlib.py"; else PYREF_COMPARE="${PYREF}/compare_probe.py"; fi
+    PYREF_COMPARE="$PYREF_COMPARE" compare "${dir}/${key}_vs_A" "${dir}/A_greedy.json" "${dir}/${key}_forced.json" \
         --ref-logits "${dir}/A_greedy.f32" --cand-logits "${dir}/${key}_forced.f32" || fail "the comparison ${key} vs A failed; see ${dir}/${key}_vs_A.txt"
     speed_summarize
 }
@@ -1008,7 +1010,7 @@ stage_speed_llama() {
 stage_speed() {
     mkdir -p "$RUN_DIR"
     local stage failed=()
-    for stage in speed-A speed-B speed-C speed-profC speed-profA speed-llama; do
+    for stage in speed-A speed-C speed-profC speed-profA speed-llama speed-B; do
         run_stage "$stage" || failed+=("$stage")
     done
     bash "$SCRIPT" collect || true
