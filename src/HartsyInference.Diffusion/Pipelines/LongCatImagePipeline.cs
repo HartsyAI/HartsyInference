@@ -50,12 +50,19 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
     /// <summary>Whether the guided velocity is renormalized per token (the text-to-image default); an edit build runs plain CFG.</summary>
     public bool CfgRenorm { get; init; } = true;
 
-    /// <summary>Generates one image. <paramref name="negative"/> is read only when the request's CFG scale is above 1.</summary>
+    /// <summary>The Qwen2.5-VL vision tower over the same language tower, required to edit (the reference image joins the prompt as vision tokens).</summary>
+    public Qwen25VlMultimodalEncoder? MultimodalEncoder { get; init; }
+
+    /// <summary>The VAE encoder half, required to edit (the reference image rides behind the target tokens as latents).</summary>
+    public VaeEncoder? VaeEncoder { get; init; }
+
+    /// <summary>Generates one image. <paramref name="negative"/> is read only when the request's CFG scale is above 1. With <paramref name="edit"/> the reference image conditions the result and sets its size (the request's width and height are not read); the prompt tokens then carry the reference's vision placeholders.</summary>
     public (byte[] rgbData, int width, int height, int seed) GenerateFromTokens(
         LongCatImagePromptTokens positive,
         LongCatImagePromptTokens? negative,
         TextToImageRequest request,
-        Action<GenerationProgress>? onProgress = null)
+        Action<GenerationProgress>? onProgress = null,
+        LongCatEditInput? edit = null)
     {
         ThrowIfDisposed();
         using IDisposable seamlessScope = BeginSeamlessTiling(request.SeamlessTiling);
@@ -67,8 +74,12 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
 
         int seed = request.Seed ?? SeedGenerator.RandomSeed();
         int steps = request.Steps;
-        int imgW = request.Width / PixelsPerToken * PixelsPerToken;
-        int imgH = request.Height / PixelsPerToken * PixelsPerToken;
+        if (edit is not null && (MultimodalEncoder is null || VaeEncoder is null))
+        {
+            throw new InvalidOperationException("LongCat-Image editing needs the vision tower and the VAE encoder; this pipeline was built without them.");
+        }
+        int imgW = (edit?.Width ?? request.Width) / PixelsPerToken * PixelsPerToken;
+        int imgH = (edit?.Height ?? request.Height) / PixelsPerToken * PixelsPerToken;
         if (imgW <= 0 || imgH <= 0)
         {
             throw new ArgumentException($"{request.Width}x{request.Height} is smaller than one {PixelsPerToken}-pixel token.");
@@ -76,7 +87,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         int hPacked = imgH / PixelsPerToken, wPacked = imgW / PixelsPerToken;
         int latH = imgH / 8, latW = imgW / 8;
         Stopwatch total = Stopwatch.StartNew();
-        Logs.Info($"LongCat-Image t2i: {imgW}x{imgH}, {steps} steps, cfg={request.CfgScale}, seed={seed}");
+        Logs.Info($"LongCat-Image {(edit is null ? "t2i" : "edit")}: {imgW}x{imgH}, {steps} steps, cfg={request.CfgScale}, seed={seed}");
 
         // 1. Conditioning. The encoder and the DiT share a card on one backend, so a resident DiT leaves first.
         if (ReferenceEquals(TextEncoderBackend, Backend))
@@ -84,10 +95,18 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
             FreeTransformer();
         }
         Stopwatch phase = Stopwatch.StartNew();
-        Tensor cond = Encode(positive);
-        Tensor? uncond = useCfg ? Encode(negative!) : null;
+        if (edit is not null)
+        {
+            TextEncoderBackend.PreloadWeights(MultimodalEncoder!.EnumerateVisionWeights());
+        }
+        Tensor cond = Encode(positive, edit);
+        Tensor? uncond = useCfg ? Encode(negative!, edit) : null;
         TextEncoderBackend.Sync();
         TextEncoderBackend.FreeWeights(_textEncoder.EnumerateWeights());
+        if (edit is not null)
+        {
+            TextEncoderBackend.FreeWeights(MultimodalEncoder!.EnumerateVisionWeights());
+        }
         TextEncoderBackend.FreeActivations();
         Logs.Info($"LongCat-Image text encode: {phase.ElapsedMilliseconds} ms");
         LogStats("cond rows", cond);
@@ -106,9 +125,22 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         Tensor packed = FluxPipeline.PackLatent(noise, latH, latW);
         noise.Dispose();
 
+        // 3b. Edit: the reference's VAE latents (posterior mean, shifted and scaled), packed like the target and appended behind it
+        // on every forward with modality 2 position ids; only the target tokens come back as velocity.
+        Tensor? refTokens = null;
+        if (edit is not null)
+        {
+            VaeBackend.PreloadWeights(VaeEncoder!.EnumerateWeights());
+            using Tensor refLatent = VaeEncoder.Encode(VaeBackend, edit.ReferencePixels);
+            refTokens = FluxPipeline.PackLatent(refLatent, latH, latW);
+            VaeBackend.FreeWeights(VaeEncoder.EnumerateWeights());
+            LogStats("reference tokens", refTokens);
+        }
+        int refSeqLen = refTokens is null ? 0 : (int)refTokens.Shape[1];
+
         // 4. Place the DiT: the planner parks as many whole blocks as the card has room for beside the forward's activations and streams
         // the rest (all of it resident when it fits).
-        long headroom = ActivationReserveBytes(TextTokens, hPacked * wPacked);
+        long headroom = ActivationReserveBytes((int)cond.Shape[1], hPacked * wPacked + refSeqLen);
         using BlockStreamingScope placement = BlockStreamingScope.Open(new BlockStreamingOptions
         {
             Backend = Backend,
@@ -116,7 +148,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
             ModelName = "LongCat-Image",
             HeadroomBytes = headroom,
             StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
-            TokenLoad = TextTokens + (long)hPacked * wPacked,
+            TokenLoad = cond.Shape[1] + (long)hPacked * wPacked + refSeqLen,
         });
 
         DenoiserProbe.Condition("cond", cond);
@@ -125,13 +157,13 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         {
             // On-schedule sigmas reuse the table's own timestep/1000 so the x1000 round trip stays bit-identical.
             float t = stepIndex < steps && s == scheduler.SigmaAt(stepIndex) ? timestepTable[stepIndex] / 1000f : s;
-            Tensor velocity = Forward(x, cond, t, hPacked, wPacked);
+            Tensor velocity = Forward(x, refTokens, cond, t, hPacked, wPacked);
             LogStats($"velocity at sigma {t:F3}", velocity);
             if (uncond is null)
             {
                 return new DenoisePrediction(velocity, velocity);
             }
-            Tensor velocityUncond = Forward(x, uncond, t, hPacked, wPacked);
+            Tensor velocityUncond = Forward(x, refTokens, uncond, t, hPacked, wPacked);
             Tensor guided = CfgRenorm
                 ? CfgHelper.ApplyCfgNormalized(velocityUncond, velocity, request.CfgScale, eps: 1e-8f, ratioMin: 0f, ratioMax: 1f)
                 : CfgHelper.ApplyCfg(velocityUncond, velocity, request.CfgScale);
@@ -175,6 +207,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
             }
             cond.Dispose();
             uncond?.Dispose();
+            refTokens?.Dispose();
         }
         Logs.Info($"LongCat-Image denoise: {denoise.ElapsedMilliseconds} ms");
 
@@ -196,20 +229,24 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
 
     /// <summary>The text rows for one prompt: the encoder's post-norm last hidden state, with the prefix rows dropped and exactly
     /// <see cref="TextTokens"/> rows kept (host F32 <c>[1, 512, 3584]</c>).</summary>
-    private Tensor Encode(LongCatImagePromptTokens tokens)
+    private Tensor Encode(LongCatImagePromptTokens tokens, LongCatEditInput? edit)
     {
-        Tensor full = _textEncoder.EncodeMultiLayer(TextEncoderBackend, [tokens.TokenIds], [_textEncoder.NumLayers],
-            interleavedLayout: false, tokens.Padding, normalizeFinalOutput: true);
+        // An edit runs the vision tower and the M-RoPE decoder; the post-norm last hidden state is what both paths return.
+        Tensor full = edit is null
+            ? _textEncoder.EncodeMultiLayer(TextEncoderBackend, [tokens.TokenIds], [_textEncoder.NumLayers],
+                interleavedLayout: false, tokens.Padding, normalizeFinalOutput: true)
+            : MultimodalEncoder!.Encode(TextEncoderBackend, tokens.TokenIds, [edit.VisionImage], tokens.Padding);
         int hidden = (int)full.Shape[2];
         int available = (int)full.Shape[1] - tokens.DropIndex;
-        if (available < TextTokens)
+        // Text-to-image keeps exactly the 512 prompt rows. An edit keeps the vision start, placeholder and end rows too, ahead of them.
+        if (edit is null ? available != TextTokens : available <= TextTokens)
         {
             full.Dispose();
-            throw new HartsyInferenceException($"LongCat-Image prompt encodes to {available} rows after the prefix; expected {TextTokens}.");
+            throw new HartsyInferenceException($"LongCat-Image prompt encodes to {available} rows after the prefix; expected {(edit is null ? TextTokens.ToString() : "more than " + TextTokens)}.");
         }
-        Tensor rows = new(new TensorShape(1, TextTokens, hidden), DType.F32);
+        Tensor rows = new(new TensorShape(1, available, hidden), DType.F32);
         Buffer.MemoryCopy((byte*)full.DataPointer + (long)tokens.DropIndex * hidden * sizeof(float), (void*)rows.DataPointer,
-            (long)TextTokens * hidden * sizeof(float), (long)TextTokens * hidden * sizeof(float));
+            (long)available * hidden * sizeof(float), (long)available * hidden * sizeof(float));
         full.Dispose();
         return rows;
     }
@@ -237,8 +274,19 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         }
         Logs.Debug($"LongCat-Image {name}: shape {tensor.Shape}, non-finite {bad}, absmax {peak:G5}, mean {sum / Math.Max(1, values.Length - bad):G5}");
     }
-    private Tensor Forward(Tensor packed, Tensor text, float sigma, int hPacked, int wPacked) =>
-        _transformer.Forward(Backend, packed, text, sigma, clipPooled: null, guidanceScale: 0f, (int)text.Shape[1], hPacked, wPacked);
+    /// <summary>One transformer forward. A reference's tokens are appended behind <paramref name="packed"/> for this forward only (a
+    /// second-order sampler's sub-step latent is not the loop's tensor) and the transformer slices them off the velocity.</summary>
+    private Tensor Forward(Tensor packed, Tensor? refTokens, Tensor text, float sigma, int hPacked, int wPacked)
+    {
+        if (refTokens is null)
+        {
+            return _transformer.Forward(Backend, packed, text, sigma, clipPooled: null, guidanceScale: 0f, (int)text.Shape[1], hPacked, wPacked);
+        }
+        using Tensor input = new(new TensorShape(1, packed.Shape[1] + refTokens.Shape[1], packed.Shape[2]), DType.F32);
+        Backend.Concat(input, [packed, refTokens], 1);
+        return _transformer.Forward(Backend, input, text, sigma, clipPooled: null, guidanceScale: 0f, (int)text.Shape[1], hPacked, wPacked,
+            attnBias: null, refSeqLen: (int)refTokens.Shape[1], refHPacked: hPacked, refWPacked: wPacked);
+    }
 
     /// <summary>Bytes the forward's activations need beside the weights, from the transformer's own width and MLP ratio:
     /// <see cref="FluxPipeline.EstimateFluxActivationReserveBytes"/> counts the MLP and concat buffers as F16, so the F32 block loop (the

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.ModelAssets.Tokenizers;
 
@@ -63,6 +64,11 @@ public static partial class LongCatImagePrompt
         prefix.Add(Qwen3Tokenizer.ImStartId);
         prefix.AddRange(tokenizer.EncodeRaw("user\n"));
 
+        return Assemble(tokenizer, prefix, prefix.Count, prompt);
+    }
+
+    private static LongCatImagePromptTokens Assemble(Qwen3Tokenizer tokenizer, List<int> prefix, int dropIndex, string prompt)
+    {
         List<int> text = [];
         foreach ((string part, bool quoted) in SplitQuotation(prompt))
         {
@@ -86,6 +92,34 @@ public static partial class LongCatImagePrompt
         prefix.CopyTo(ids, 0);
         text.CopyTo(ids, prefix.Count);
         Array.Fill(ids, tokenizer.PadTokenId, validLength, ids.Length - validLength);
-        return new LongCatImagePromptTokens(ids, validLength, prefix.Count);
+        return new LongCatImagePromptTokens(ids, validLength, dropIndex);
+    }
+
+    /// <summary>The edit system prompt (diffusers <c>LongCatImageEditPipeline.prompt_template_encode_prefix</c>, up to the user header).</summary>
+    private const string EditSystemPrompt =
+        "system\nAs an image editing expert, first analyze the content and attributes of the input image(s). Then, based on the user's "
+        + "editing instructions, clearly and precisely determine how to modify the given image(s), ensuring that only the specified parts "
+        + "are altered and all other aspects remain consistent with the original(s).";
+
+    /// <summary>The encoder input for one edit instruction: the edit prefix with <paramref name="visionTokenCount"/> image placeholders
+    /// between the vision markers, then the prompt tokens and pad ids. The prefix drop stops at <c>&lt;|vision_start|&gt;</c>, so the
+    /// vision rows stay in the conditioning ahead of the 512 prompt rows (diffusers: <c>prefix_len = prefix_tokens.index(vision_start)</c>).</summary>
+    public static LongCatImagePromptTokens BuildEdit(Qwen3Tokenizer tokenizer, string prompt, int visionTokenCount)
+    {
+        if (visionTokenCount <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(visionTokenCount), "The reference reported no merged vision tokens.");
+        }
+        List<int> prefix = [Qwen3Tokenizer.ImStartId];
+        prefix.AddRange(tokenizer.EncodeRaw(EditSystemPrompt));
+        prefix.Add(Qwen3Tokenizer.ImEndId);
+        prefix.AddRange(tokenizer.EncodeRaw("\n"));
+        prefix.Add(Qwen3Tokenizer.ImStartId);
+        prefix.AddRange(tokenizer.EncodeRaw("user\n"));
+        int dropIndex = prefix.Count;
+        prefix.Add(Qwen25VlMultimodalEncoder.VisionStartId);
+        prefix.AddRange(Enumerable.Repeat(Qwen25VlMultimodalEncoder.ImageTokenId, visionTokenCount));
+        prefix.Add(Qwen25VlMultimodalEncoder.VisionEndId);
+        return Assemble(tokenizer, prefix, dropIndex, prompt);
     }
 }

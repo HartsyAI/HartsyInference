@@ -25,7 +25,11 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
     public string Name => "longcat-image";
 
     /// <inheritdoc/>
-    public bool Matches(string familyId) => string.Equals(familyId, "longcat-image", StringComparison.OrdinalIgnoreCase);
+    /// <remarks>Also matches the edit builds' catalog ids, which resolve to this family as Flux.1 Fill's do to <c>flux1</c>.</remarks>
+    public bool Matches(string familyId) =>
+        string.Equals(familyId, "longcat-image", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, LongCatImageVariants.EditCatalogId, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, LongCatImageVariants.EditTurboCatalogId, StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc/>
     /// <remarks>Quoted text is tokenized per character, which is what the card means by character-level text rendering; the guide
@@ -36,15 +40,44 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
     };
 
     /// <inheritdoc/>
-    public ImageFeatures Supports => ImageFeatures.SeamlessTiling | ImageFeatures.VariationSeed;
+    /// <remarks>Edit-Turbo samples without CFG, so it takes no negative prompt.</remarks>
+    public PromptProfile? PromptFor(ResolvedModelVariant? variant) =>
+        LongCatImageVariants.IsTurbo(variant) ? Prompt! with { Negative = "none" } : Prompt;
+
+    /// <inheritdoc/>
+    /// <remarks>The family-level union; the edit builds add reference editing (<see cref="SupportsFor"/>). Img2img and inpaint are not wired.</remarks>
+    public ImageFeatures Supports => ImageFeatures.SeamlessTiling | ImageFeatures.VariationSeed | ImageFeatures.RefEdit;
+
+    /// <inheritdoc/>
+    /// <remarks>Reference conditioning on the text-to-image build would feed it an edit template it never saw, so only the edit builds declare it.</remarks>
+    public ImageFeatures SupportsFor(ResolvedModelVariant? variant) =>
+        variant is not null && !LongCatImageVariants.IsEdit(variant) ? Supports & ~ImageFeatures.RefEdit : Supports;
+
+    /// <inheritdoc/>
+    public ImageInputLimits InputLimits => ImageInputLimits.SingleInitImage;
+
+    /// <inheritdoc/>
+    public ImageInputLimits InputLimitsFor(ResolvedModelVariant? variant) =>
+        variant is not null && !LongCatImageVariants.IsEdit(variant) ? ImageInputLimits.DerivedFrom(SupportsFor(variant)) : InputLimits;
 
     /// <summary>SwarmUI's documented values for LongCat-Image (<c>Obscure Model Support.md</c>): CFG 4 (the official recommendation) and
     /// "normal" step counts such as 20, at 1024x1024. Upstream's own sampling defaults are 50 steps at guidance 4.5 (diffusers
     /// <c>LongCatImagePipeline.__call__</c>; the model card's snippet uses 4.0), which an explicit request can still ask for.</summary>
     public static ImageDefaults FamilyDefaults { get; } = new ImageDefaults { Steps = 20, CfgScale = 4.0f, Width = 1024, Height = 1024 };
 
+    /// <summary>LongCat-Image-Edit: SwarmUI has no edit class, so upstream's: 50 steps at guidance 4.5 (diffusers <c>LongCatImageEditPipeline.__call__</c>).
+    /// The size follows the reference image, so Width and Height are only the nominal 1 MP.</summary>
+    public static ImageDefaults EditDefaults { get; } = new ImageDefaults { Steps = 50, CfgScale = 4.5f, Width = 1024, Height = 1024 };
+
+    /// <summary>LongCat-Image-Edit-Turbo: 8 steps with no CFG (the model card: "8 NFEs", guidance 1).</summary>
+    public static ImageDefaults EditTurboDefaults { get; } = new ImageDefaults { Steps = 8, CfgScale = 1.0f, Width = 1024, Height = 1024 };
+
     /// <inheritdoc/>
     public ImageDefaults Defaults => FamilyDefaults;
+
+    /// <inheritdoc/>
+    public ImageDefaults DefaultsFor(ResolvedModelVariant? variant) =>
+        LongCatImageVariants.IsTurbo(variant) ? EditTurboDefaults : LongCatImageVariants.IsEdit(variant) ? EditDefaults : FamilyDefaults;
 
     /// <inheritdoc/>
     public ModelVariantCatalog? Variants => LongCatImageVariants.Catalog;
@@ -52,16 +85,36 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming | MemoryCapabilities.ComponentPlacement;
 
+
+    /// <summary>The builds share one structure, so a file name or the default is only a guess: a renamed edit file would run as text-to-image
+    /// and the reverse. One line says what was chosen and how to name the build instead.</summary>
+    private static void WarnWhenTheVariantIsAGuess(RecipeContext context, ResolvedModelVariant variant)
+    {
+        if (GuessWarning(Path.GetFileName(context.CheckpointPath), variant) is { } warning)
+        {
+            Logs.Warning(warning);
+        }
+    }
+
+    /// <summary>The warning for a variant that is only a guess, or null when the weights, metadata or the caller decided it.</summary>
+    internal static string? GuessWarning(string fileName, ResolvedModelVariant variant)
+    {
+        if (variant.Source is not (ModelVariantSource.Filename or ModelVariantSource.Default))
+        {
+            return null;
+        }
+        return $"[LongCatImageRecipe] '{fileName}' is read as {variant.Variant.DisplayName} "
+            + $"({(variant.Source == ModelVariantSource.Filename ? "from its file name" : "no variant signal found")}); the text-to-image, Dev and edit builds "
+            + "share their structure, so a renamed file is read as that name. Name the build to override: -m longcat-image:base, :dev, :edit or :edit-turbo "
+            + "(or the catalog ids longcat-image-edit and longcat-image-edit-turbo).";
+    }
+
     /// <inheritdoc/>
     public IRecipePipeline Construct(RecipeContext context)
     {
         ResolvedModelVariant variant = context.ResolveVariant(LongCatImageVariants.Catalog);
-        if (LongCatImageVariants.IsEdit(variant))
-        {
-            throw new NotSupportedException(
-                $"'{Path.GetFileName(context.CheckpointPath)}' is a {variant.Variant.DisplayName} checkpoint. Reference editing is not wired "
-                + "into this engine yet, and running it as text-to-image would ignore the image. Use the text-to-image LongCat-Image file.");
-        }
+        bool edit = LongCatImageVariants.IsEdit(variant);
+        WarnWhenTheVariantIsAGuess(context, variant);
         List<IDisposable> loaders = [];
         try
         {
@@ -105,6 +158,21 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
             loaders.Add(textEncoder);
             textEncoder.LoadWeights(encoderWeights);
             Logs.Info("[LongCatImageRecipe] Qwen2.5-VL-7B resolved as side model.");
+            // An edit reads its reference through the encoder's own vision tower (the same weights file Qwen-Image-Edit reads).
+            Qwen25VlMultimodalEncoder? multimodal = null;
+            if (edit)
+            {
+                if (!encoderWeights.ContainsKey("visual.patch_embed.proj.weight"))
+                {
+                    throw new InvalidOperationException("LongCat-Image editing needs the Qwen2.5-VL vision tower, which this text encoder file does not carry.");
+                }
+                Qwen25VlVisionConfig visionConfig = Qwen25VlVisionConfig.Qwen2_5_VL_7B;
+                Qwen25VlVisionEncoder vision = new(visionConfig);
+                loaders.Add(vision);
+                vision.LoadWeights(encoderWeights);
+                multimodal = new Qwen25VlMultimodalEncoder(textEncoder, vision, new Qwen25VlImageProcessor(visionConfig));
+                Logs.Info("[LongCatImageRecipe] Qwen2.5-VL vision tower loaded: reference editing available.");
+            }
             // The fp8 encoder casts per GEMM; caching those casts would double its footprint on a 12 GB card.
             if (encoderWeights.Values.Any(t => t.DType.IsFp8))
             {
@@ -117,17 +185,23 @@ public sealed class LongCatImageRecipe : IArchitectureRecipe
             vaeWeights = VaePrecisionHelper.CastVaeWeights(vaeWeights, VaePrecisionHelper.PreferredVaeDtype(context.Backend));
             VaeDecoder vae = new(VaeConfig.Flux);
             vae.LoadWeights(vaeWeights);
+            VaeEncoder? vaeEncoder = edit ? LoaderVaeUtils.BuildEncoder(VaeConfig.Flux, vaeWeights, "LongCatImageRecipe") : null;
 
             LongCatImagePipeline pipeline = new(context.Backend, textEncoder, transformer, vae)
             {
                 TextEncoderBackend = context.TextEncoderBackendOrDefault,
                 VaeBackend = context.VaeBackendOrDefault,
+                MultimodalEncoder = multimodal,
+                VaeEncoder = vaeEncoder,
+                // Edit-Turbo's scheduler config fixes mu at 1.15; the edit builds run plain CFG, only text-to-image renormalizes.
+                BaseShift = LongCatImageVariants.IsTurbo(variant) ? 1.15 : 0.5,
+                CfgRenorm = !edit,
             };
             loaders.Add(pipeline);
             Qwen3Tokenizer tokenizer = new(maxLength: LongCatImagePrompt.MaxTokens);
             loaders.Add(tokenizer);
-            Logs.Info("[LongCatImageRecipe] LongCat-Image ready (Qwen2.5-VL-7B encoder; flow-match Euler, dynamic shift).");
-            return new LongCatImageRecipePipeline(pipeline, tokenizer, loaders);
+            Logs.Info($"[LongCatImageRecipe] {variant.Variant.DisplayName} ready (Qwen2.5-VL-7B encoder; flow-match Euler, dynamic shift).");
+            return new LongCatImageRecipePipeline(pipeline, tokenizer, multimodal, variant, loaders);
         }
         catch (Exception ex)
         {
