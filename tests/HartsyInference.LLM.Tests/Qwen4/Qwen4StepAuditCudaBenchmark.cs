@@ -62,6 +62,24 @@ public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
                 + $"{c / (double)calls,16:F1}{dd / (double)calls,12:F1}");
         }
 
+        void TimeSteps(string what)
+        {
+            Step();
+            backend.Sync();
+            (long l0, long u0, long r0, long s0) = DriverCounters.Snapshot();
+            Stopwatch clock = Stopwatch.StartNew();
+            for (int i = 0; i < Steps; i++) Step();
+            backend.Sync();
+            double us = clock.Elapsed.TotalMilliseconds * 1000 / Steps;
+            (long l1, long u1, long r1, long s1) = DriverCounters.Snapshot();
+            output.WriteLine($"step {what,-32}: {us,9:F1} us; per step {(l1 - l0) / (double)Steps:F0} launches, "
+                + $"{(u1 - u0) / (double)Steps:F1} uploads, {(r1 - r0) / (double)Steps:F1} readbacks, {(s1 - s0) / (double)Steps:F1} stream waits");
+        }
+        model.UseStepGraph = true;
+        Step();   // the segments' eager warm-up
+        Step();   // the capture
+        TimeSteps("from captured graphs");
+        model.UseStepGraph = false;
         foreach (bool syncEach in (bool[])[false, true])
         {
             DriverCounters.SyncAfterLaunch = syncEach;
