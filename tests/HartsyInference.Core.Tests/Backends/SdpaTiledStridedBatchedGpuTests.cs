@@ -13,15 +13,15 @@ namespace HartsyInference.Core.Tests.Backends;
 /// replaced, on one backend through <see cref="CudaBackend.SdpaTiledPerHeadGemmsForTest"/>, at a pinned tile height so both arms run the
 /// same tiles. Both arms are measured against exact (double) attention on the same inputs, with an error bound derived per shape by
 /// <see cref="TiledAttentionErrorModel"/>.</summary>
-/// <remarks>The two arms are not bit-identical: cuBLAS picks its kernel per call, and a strided-batched launch can get a different one
-/// (tile shape, split-K, and under TF32 how operands are rounded) than a single GEMM. So each case asserts:
+/// <remarks>The strided-batched GEMMs run plain F32 in both modes; the per-head loop runs <c>SdpaF32Compute</c>, which cuBLAS takes as
+/// TF32 at some shapes and as plain F32 at others. So the arms are not bit-identical, and each case asserts:
 /// <list type="bullet">
-/// <item>TF32 (the engine default): each arm's error against the reference is within <see cref="Sigmas"/> times the model's expected
-/// error for TF32 (worst-case truncation of the 10-bit mantissa), and the strided-batched error is at most <see cref="MaxErrorRatio"/>
-/// times the per-head error plus <see cref="Sigmas"/> times the model's plain-F32 expectation (the floor: see <see cref="MaxErrorRatio"/>)
-/// times the per-head error.</item>
-/// <item>Plain F32 (<c>HighPrecisionGemm</c>): each arm within <see cref="Sigmas"/> times the model's F32 expectation, and the two arms
-/// within <see cref="Sigmas"/>·√2 times its accumulation-only expectation: they may differ in summation order and nothing else.</item>
+/// <item>Both modes: the per-head error against the reference is within <see cref="Sigmas"/> times the model's expectation for the mode
+/// (TF32 with worst-case truncation of the 10-bit mantissa, or F32), and the strided-batched error is within the F32 floor
+/// (<see cref="Sigmas"/> times the model's plain-F32 expectation) and at most max(<see cref="MaxErrorRatio"/> × per-head error, floor):
+/// never less accurate than the per-head loop beyond summation-order noise.</item>
+/// <item>Plain F32 (<c>HighPrecisionGemm</c>): the two arms within <see cref="Sigmas"/>·√2 times the accumulation-only expectation: they
+/// differ in summation order and nothing else.</item>
 /// </list>
 /// Every case prints per-head-vs-reference, strided-batched-vs-reference and per-head-vs-strided-batched before any assertion.</remarks>
 [Trait("Category", "GpuIntegration")]
@@ -33,13 +33,12 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
     /// 2¹⁴ past the F32 expectation.</summary>
     private const double Sigmas = 3;
 
-    /// <summary>Both arms round the same operands and differ in summation order, whose error is orders of magnitude below TF32's, so with
-    /// the same operand rounding their errors against the reference agree to a few percent. Truncating where the other rounds to nearest
-    /// doubles the error; 1.5 sits between, so a batched kernel that rounds worse fails here even inside the absolute bound.</summary>
-    /// <remarks>The ratio alone is noise when both arms run plain F32 (the per-head loop at an unaligned shape, about 1e-7): two
-    /// summation orders differ there by a ratio near 1 either way. So the allowance adds <see cref="Sigmas"/> times the model's F32
-    /// expectation for the shape, the error an exact-F32 GEMM is expected to reach. A batched GEMM that used TF32 where the loop did not
-    /// lands about a thousand times past that floor, so the floor cannot hide one.</remarks>
+    /// <summary>How much worse than the per-head error the strided-batched error may be when that is above the F32 floor: two kernels that
+    /// round alike agree to a few percent, and truncating where the other rounds to nearest is about 2.6×, so 1.5 sits between.</summary>
+    /// <remarks>Below the floor the ratio is summation-order noise (4.4× was measured at the H3 shape in plain F32: 2.9e-7 against
+    /// 1.3e-6), so the floor, <see cref="Sigmas"/> times the model's F32 expectation for the shape (9.1e-6 at the H3 shape, which the
+    /// model's CPU calibration puts at about twice a sequential F32 sum's error), decides there. A TF32 GEMM sits near 2.6e-4 at every
+    /// shape tested, about thirty times past the largest floor, so the floor cannot hide one.</remarks>
     private const double MaxErrorRatio = 1.5;
 
     /// <summary>Every narrow format refused, so no INT8, Sage, flash F16 or cuDNN row can take the F32 call before the tiled rows.</summary>
@@ -158,8 +157,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
         double expectedOrder = model.Expected(model.AccumulationVariance), floor = Sigmas * model.Expected(model.F32Variance);
         log.WriteLine($"{label}: per-head vs reference {oldError:E3}, strided-batched vs reference {newError:E3} "
             + $"(ratio {newError / oldError:F3}), per-head vs strided-batched {between:E3} on {model.Rows.Length} rows; model expects "
-            + $"{expected:E3} against the reference, {expectedOrder:E3} from summation order, F32 floor {floor:E3}; batched compute "
-            + $"{(CudaBackend.TiledBatchedCompute(CublasApi.CUBLAS_COMPUTE_32F_FAST_TF32, shape.Skv, shape.D) == CublasApi.CUBLAS_COMPUTE_32F || exact ? "F32" : "TF32 permitted")}; whole output: bit-identical {identical}, "
+            + $"{expected:E3} against the reference, {expectedOrder:E3} from summation order, F32 floor {floor:E3}; whole output: bit-identical {identical}, "
             + $"relative L2 {fullL2:E3}, max abs {maxAbs:E3}; rows {old.Row}/{batched.Row}, score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes");
 
         List<string> wrong = [];
@@ -171,16 +169,13 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
         if (old.ScoreTileBytes != tileBytes || batched.ScoreTileBytes != tileBytes)
             wrong.Add($"score tile {old.ScoreTileBytes}/{batched.ScoreTileBytes} bytes, expected {tileBytes}");
         if (oldError > Sigmas * expected) wrong.Add($"per-head error {oldError:E3} past {Sigmas} x the model's {expected:E3}");
-        if (newError > Sigmas * expected) wrong.Add($"strided-batched error {newError:E3} past {Sigmas} x the model's {expected:E3}");
+        if (newError > floor) wrong.Add($"strided-batched error {newError:E3} past the F32 floor {floor:E3}");
+        if (newError > Math.Max(MaxErrorRatio * oldError, floor))
+            wrong.Add($"strided-batched error {newError:E3} past max({MaxErrorRatio} x per-head {oldError:E3}, F32 floor {floor:E3})");
         if (exact)
         {
             double orderBound = Sigmas * Math.Sqrt(2) * expectedOrder;
             if (between > orderBound) wrong.Add($"arms differ by {between:E3}, past the summation-order bound {orderBound:E3}");
-        }
-        else if (newError > MaxErrorRatio * oldError + floor)
-        {
-            wrong.Add($"strided-batched error {newError:E3} is {newError / oldError:F2} x the per-head {oldError:E3}, past {MaxErrorRatio} x "
-                + $"plus the F32 floor {floor:E3}");
         }
         return wrong.Count == 0 ? null : $"{label}: {string.Join("; ", wrong)}";
     }

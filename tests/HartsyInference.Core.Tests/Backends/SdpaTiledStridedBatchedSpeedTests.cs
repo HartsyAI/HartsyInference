@@ -10,7 +10,8 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Core.Tests.Backends;
 
-/// <summary>Times the query-tiled F32 attention core with its per-head GEMM loops against its strided-batched launches, on one backend
+/// <summary>Times the query-tiled F32 attention core with its per-head GEMM loops (TF32 permitted, the engine default) against its
+/// strided-batched launches (always plain F32), on one backend
 /// with device-resident operands, alternating the arms so clock and thermal drift hit both. It asserts nothing about speed.</summary>
 [Trait("Category", "GpuBenchmark")]
 [Collection("SdpaKnobs")]
@@ -32,7 +33,7 @@ public sealed class SdpaTiledStridedBatchedSpeedTests(ITestOutputHelper log)
         Time("h3 tile256", 56, 4096, 5120, 128, tile: 256, bias: false);
         Time("h3 tile32", 56, 4096, 5120, 128, tile: 32, bias: false);
         Time("h3 tile256 keybias", 56, 4096, 5120, 128, tile: 256, bias: true);
-        // An odd key count: the batched GEMMs run plain F32 there (TiledBatchedCompute), as the per-head loop effectively did.
+        // An odd key count, where the per-head loop's TF32-permitted GEMMs can take a different kernel.
         Time("h3 tile256 oddkeys", 56, 4096, 5121, 128, tile: 256, bias: false);
     }
 
