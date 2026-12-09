@@ -138,7 +138,7 @@ the manager for it; do not use another picture.
     "-f $SPEECH/recognizer/config.json" "-f $SPEECH/forced-aligner/config.json" "-f $MR/audio/stt/openai--whisper-base/config.json" "-f $Q4"; do
     test $t && echo "ok $t" || echo "MISSING $t"; done
   test -e $R12/realization/merged && echo "R12 HAS merged/ (not merge-at-load)" || echo "ok R12 has no merged/"
-  echo "RDI8 dcp -> $(readlink -f $RDI8/realization/dcp)"; echo "RDI8 codec -> $(readlink -f $RDI8/codec)"
+  echo "RDI8 dcp -> $(readlink $RDI8/realization/dcp)"; echo "RDI8 codec -> $(readlink $RDI8/codec)"
   which ffmpeg ffprobe curl; ffmpeg -version | head -1; command -v fincore || echo "no fincore"; command -v python3
   find /mnt/model-storage/scratch -maxdepth 4 -type d \( -iname 'j2*' -o -iname 'j6*' \) 2>/dev/null
   find /mnt/model-storage/scratch -maxdepth 3 -name '*.log' \( -iname 'j2*' -o -iname 'j6*' \) 2>/dev/null
@@ -476,13 +476,13 @@ if $G/gate.sh both | tee -a $G/logs/gate.log | grep -q '^GPU free$'; then \
  cat $G/logs/g1-$ARM-before.csv; \
  ($G/sampler.sh $G/logs/g1-$ARM-samples.csv "HartsyInference.Cli.dll duo" $G/out/g1-$ARM $RI8/realization/merged $Q4 $RI8/intent & echo $! > $G/logs/sampler.pid); \
  systemd-run --user --scope --unit=duo-g1-$ARM -p MemoryMax=56G -p MemorySwapMax=0 /usr/bin/time -v -o $G/logs/g1-$ARM-time.log \
-  timeout -s INT -k 120 2700 env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
+  timeout -s INT -k 900 2700 env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
   dotnet $CLI duo $G/script-g1 -m $M1 --model-path $RI8 -b cuda --gpu 0 --width 320 --height 384 --steps 2 --window-frames 51 --seed 1 \
    --intent-quant q4_k --intent-quant-cache $Q4 --intent-devices cuda:1 --intent-split 40,24 --max-intent-tokens 4096 --max-chunks 6 \
    --speech-model whisper:base -o $G/out/g1-$ARM $KN $EXTRA > $G/logs/g1-$ARM.log 2>&1; echo "exit $?" >> $G/logs/g1-$ARM.log; \
  sleep 10; kill $(cat $G/logs/sampler.pid); \
  tail -4 $G/logs/g1-$ARM.log; cat $G/out/g1-$ARM/chunks.tsv; $G/bounds.sh $G/logs/g1-$ARM-samples.csv; \
- grep -E "advised away|Mapped the quant cache|Writing the quant cache|rebuilding it|\[mmap\]|Layer split|uploaded per use|Reading the int8|Quantized repack|Memory plan|open [0-9.]+ s|Heard|does not fit|OOM|OutOfVram" $G/logs/g1-$ARM.log; \
+ grep -E "\[preload\]|Mapped the quant cache|Writing the quant cache|rebuilding it|\[mmap\]|Layer split|uploaded per use|Reading the int8|Quantized repack|Memory plan|open [0-9.]+ s|Heard|does not fit|OOM|OutOfVram" $G/logs/g1-$ARM.log; \
  grep -E "Maximum resident|Elapsed \(wall|Exit status" $G/logs/g1-$ARM-time.log; \
 else tail -4 $G/logs/gate.log; echo "GPU busy: not launched"; fi
 ```
@@ -493,7 +493,8 @@ The arm's scope is `duo-g1-$ARM`. Before ON starts, `systemctl --user is-active 
 
 - **Both arms:** the log shows `Mapped the quant cache` and no `Writing the quant cache` or `rebuilding it` line. If an arm rebuilt the
   cache, discard the arm, run `sync`, and rerun it once.
-- **Both arms:** the log shows `Reading the int8 quantized repack` and `Quantized repack: 200 int8 block linears, 0 widened`.
+- **Both arms:** the log shows `Reading the int8 quantized repack`, and its `Quantized repack: N int8 block linears, 0 widened ...` line reads
+  `0 widened`. Report N: the Q7 repack's count is not recorded.
 - **OFF:** no `advised away` line.
 - **ON:** an `advised away` line with non-zero MiB for each stage whose `kept=` is above 0.
   - Sum the `of Y MiB mapped` figures. Expect about 16,740 MiB for the cache plus 1,481 MiB for the BF16 head, about 18,200 MiB in all.
@@ -506,12 +507,15 @@ The arm's scope is `duo-g1-$ARM`. Before ON starts, `systemctl --user is-active 
   - Intent cache residency at or below 5%;
   - `MemAvailable` within 4 GiB of each other.
 
-**Pass for the fix:** in ON, the DiT is at least 90% resident at the boundary after chunk 3, and the mean `denoise_ms` of chunks 3 to 6 is
-below OFF's. Anything else is a result: report it as measured.
+**Chunk numbering.** "Chunk 3" means the third chunk done. `bounds.sh` counts chunks done, and its line `chunks done 3` is the boundary
+after the third chunk. `chunks.tsv` numbers its rows from 0, so the third to sixth chunks are its rows 2 to 5.
+
+**Pass for the fix:** in ON, the DiT is at least 90% resident at the `chunks done 3` boundary, and the mean `denoise_ms` of `chunks.tsv`
+rows 2 to 5 is below OFF's. Anything else is a result: report it as measured.
 
 **The page-cache setting for G4 and G5 (decided here).** G4 and G5 keep the default (on), unless one of these holds:
 
-- ON's mean `denoise_ms` over chunks 3 to 6 is more than 10% above OFF's;
+- ON's mean `denoise_ms` over `chunks.tsv` rows 2 to 5 is more than 10% above OFF's;
 - ON's mean `intent_ms` is more than twice OFF's, which is a sign of re-faults.
 
 If either holds, they run with `--set vram.dropResidentFilePages=false`. Write the decision and its numbers in `SUMMARY.md`.
@@ -530,7 +534,7 @@ If either holds, they run with `--set vram.dropResidentFilePages=false`. Write t
   - `RssFile` at the chunk's end.
 - **State:** `MemFree`, `Cached`, DiT residency and Intent-cache residency at four points:
   - before the arm (`-before.csv`);
-  - after chunk 1, chunk 3 and chunk 6 (`bounds.sh`).
+  - at the `chunks done 1`, `3` and `6` boundaries (`bounds.sh`).
 - **Verdict:** ON against OFF, against the expectation above, and the setting chosen for G4 and G5.
 
 Commit `g1-*` logs, `g1-*-samples.csv`, `g1-*-before.csv`, both `chunks.tsv` (renamed `g1-off-chunks.tsv` and `g1-on-chunks.tsv`) and
@@ -724,7 +728,7 @@ if $G/gate.sh both | tee -a $G/logs/gate.log | grep -q '^GPU free$'; then \
  ($G/sampler.sh $G/logs/g4-samples.csv "HartsyInference.Cli.dll duo" $G/out/g4 $REL4/realization/merged $Q4 $REL4/intent & echo $! > $G/logs/sampler.pid); \
  (nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total --format=csv,noheader -lms 2000 > $G/logs/g4-gpu2s.log & echo $! > $G/logs/smi.pid); \
  systemd-run --user --scope --unit=duo-g4 -p MemoryMax=52G -p MemorySwapMax=0 /usr/bin/time -v -o $G/logs/g4-time.log \
-  timeout -s INT -k 120 7200 env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
+  timeout -s INT -k 900 7200 env TMPDIR=$G/tmp CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
   dotnet $CLI duo $G/script-g4 -m $MODEL4 --model-path $REL4 -b cuda --gpu 0 --width 320 --height 384 --steps $STEPS4 --window-frames $WIN4 \
    --seed 1 --intent-quant q4_k --intent-quant-cache $Q4 --intent-devices cuda:1 --intent-split $SPLIT4 --max-intent-tokens 4096 --max-chunks 20 \
    --speech-engine qwen3-asr --speech-model $SPEECH --speech-device 0,cpu -o $G/out/g4 $KN $PC4 > $G/logs/g4.log 2>&1; \
@@ -735,7 +739,22 @@ if $G/gate.sh both | tee -a $G/logs/gate.log | grep -q '^GPU free$'; then \
 else tail -4 $G/logs/gate.log; echo "GPU busy: not launched"; fi
 ```
 
-The timeout sends SIGINT, so a run that reaches it cancels cleanly and keeps the chunks it has written (exit 130).
+**What happens at the timeout.** The timeout sends SIGINT, and the CLI cancels. The conversation checks for the cancel at the start of each
+chunk, and passes it to the Realization's denoise, so the cancel lands within the current chunk. The recorder then writes `audio.wav` and
+`video.mp4` from the chunks done, and the CLI exits 130. `-k 900` kills the run only if it is still alive 15 minutes after the SIGINT.
+
+Still, a clip that ends at the timeout is shorter than asked. Hence the projection, which comes first.
+
+**Projection (before the launch).** Take G1's chosen arm: its open time (the `open N s` line), and its mean `end_to_end_ms` over
+`chunks.tsv` rows 2 to 5. Then work out G4's expected time:
+
+- **Per chunk:** for the distilled release at 4 steps (4 steps and a commit, against 2 and a commit in G1), multiply that mean by 5/3. For
+  the causal release, take it as it is.
+- **Open:** G1's open time plus 3 minutes for Qwen3-ASR.
+- **Total:** the open plus 20 times the per-chunk time.
+
+If the total passes 100 min, set `--max-chunks` to the number that fits in 100 min (at least 6). Say so in the report, and tell the manager
+before the launch. The clip then ends at exit 0 with sound.
 
 **Refusals at open are results.** An open refusal takes about 2 minutes. Allow at most two reruns, in this order, each with `-o $G/out/g4b`
 (then `g4c`), logs `g4b*` (then `g4c*`) and units `duo-g4b` (then `duo-g4c`):
@@ -857,7 +876,7 @@ Show the user `g5.mp4`. Commit to `box-results/duo-closeout/G5/` (no frames, no 
 Take G4's final command (after any rerun), with these changes:
 
 - drop `--width 320 --height 384`, so the CLI's defaults (576x768) apply;
-- `--max-chunks 6`, `timeout -s INT -k 120 3600`;
+- `--max-chunks 6`, `timeout -s INT -k 900 3600`;
 - `-o $G/out/g6`, unit `duo-g6`, logs `g6*`.
 
 G0's fourth option check covered this command line.
