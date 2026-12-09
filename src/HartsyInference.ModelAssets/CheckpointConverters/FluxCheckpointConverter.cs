@@ -308,13 +308,13 @@ public sealed class FluxCheckpointConverter
             return;
         }
 
-        // QK-norm (two naming conventions: BFL norm_q.weight vs FP8 norm.query_norm.scale)
-        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale")
+        // QK-norm (BFL norm_q.weight, original norm.query_norm.scale, or ComfyUI repacks that name it norm.query_norm.weight, e.g. LongCat-Image)
+        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale" || rest == "norm.query_norm.weight")
         {
             output[$"{prefix}.attn.norm_q.weight"] = tensor;
             return;
         }
-        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale")
+        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale" || rest == "norm.key_norm.weight")
         {
             output[$"{prefix}.attn.norm_k.weight"] = tensor;
             return;
@@ -341,13 +341,13 @@ public sealed class FluxCheckpointConverter
             return;
         }
 
-        // QK-norm (two naming conventions: BFL norm_q.weight vs FP8 norm.query_norm.scale)
-        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale")
+        // QK-norm (BFL norm_q.weight, original norm.query_norm.scale, or ComfyUI repacks that name it norm.query_norm.weight, e.g. LongCat-Image)
+        if (rest == "norm_q.weight" || rest == "norm.query_norm.scale" || rest == "norm.query_norm.weight")
         {
             output[$"{prefix}.attn.norm_added_q.weight"] = tensor;
             return;
         }
-        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale")
+        if (rest == "norm_k.weight" || rest == "norm.key_norm.scale" || rest == "norm.key_norm.weight")
         {
             output[$"{prefix}.attn.norm_added_k.weight"] = tensor;
             return;
@@ -390,12 +390,12 @@ public sealed class FluxCheckpointConverter
         }
 
         // QK-norm
-        if (afterBlockIdx == "norm.query_norm.scale")
+        if (afterBlockIdx == "norm.query_norm.scale" || afterBlockIdx == "norm.query_norm.weight")
         {
             output[$"{prefix}.attn.norm_q.weight"] = tensor;
             return;
         }
-        if (afterBlockIdx == "norm.key_norm.scale")
+        if (afterBlockIdx == "norm.key_norm.scale" || afterBlockIdx == "norm.key_norm.weight")
         {
             output[$"{prefix}.attn.norm_k.weight"] = tensor;
             return;

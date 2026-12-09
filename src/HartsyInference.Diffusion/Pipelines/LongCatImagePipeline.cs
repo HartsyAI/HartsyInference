@@ -91,6 +91,8 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         TextEncoderBackend.FreeWeights(_textEncoder.EnumerateWeights());
         TextEncoderBackend.FreeActivations();
         Logs.Info($"LongCat-Image text encode: {phase.ElapsedMilliseconds} ms");
+        LogStats("cond rows", cond);
+        if (uncond is not null) LogStats("uncond rows", uncond);
 
         // 2. Schedule: diffusers' calculate_shift over the packed token count, then the usual flow-match sigmas.
         FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler
@@ -115,6 +117,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
             // On-schedule sigmas reuse the table's own timestep/1000 so the x1000 round trip stays bit-identical.
             float t = stepIndex < steps && s == scheduler.SigmaAt(stepIndex) ? timestepTable[stepIndex] / 1000f : s;
             Tensor velocity = Forward(x, cond, t, hPacked, wPacked);
+            LogStats($"velocity at sigma {t:F3}", velocity);
             if (uncond is null)
             {
                 return new DenoisePrediction(velocity, velocity);
@@ -137,6 +140,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
                 Stopwatch step = Stopwatch.StartNew();
                 sampler.Step(Backend, packed, predictor, i);
                 Logs.Debug($"LongCat-Image step {i + 1}/{steps} {step.ElapsedMilliseconds} ms");
+                LogStats($"latent after step {i + 1}", packed);
                 if (onProgress is not null)
                 {
                     Tensor preview = LatentPreview.UnpackFluxStylePacked(packed, latH, latW, channels: 16);
@@ -169,6 +173,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
 
         // 5. Unpack and decode. A resident DiT is released first on tight cards by the VAE's own tiling, so no eviction is forced here.
         Tensor latent = FluxPipeline.UnpackLatent(packed, latH, latW);
+        LogStats("final latent", latent);
         packed.Dispose();
         VaeBackend.PreloadWeights(_vaeDecoder.EnumerateWeights());
         Stopwatch vae = Stopwatch.StartNew();
@@ -202,6 +207,29 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         return rows;
     }
 
+
+    /// <summary>One debug line of finite count, absolute maximum and mean for a host-readable tensor, so a black image can be traced to the stage that produced the first non-finite value.</summary>
+    private static void LogStats(string name, Tensor tensor)
+    {
+        if (Logs.MinLevel > LogLevel.Debug)
+        {
+            return;
+        }
+        ReadOnlySpan<float> values = tensor.AsReadOnlySpan<float>();
+        long bad = 0;
+        double sum = 0, peak = 0;
+        foreach (float v in values)
+        {
+            if (!float.IsFinite(v))
+            {
+                bad++;
+                continue;
+            }
+            sum += v;
+            peak = Math.Max(peak, Math.Abs(v));
+        }
+        Logs.Debug($"LongCat-Image {name}: shape {tensor.Shape}, non-finite {bad}, absmax {peak:G5}, mean {sum / Math.Max(1, values.Length - bad):G5}");
+    }
     private Tensor Forward(Tensor packed, Tensor text, float sigma, int hPacked, int wPacked) =>
         _transformer.Forward(Backend, packed, text, sigma, clipPooled: null, guidanceScale: 0f, (int)text.Shape[1], hPacked, wPacked);
 

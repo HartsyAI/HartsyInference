@@ -90,6 +90,8 @@ public sealed record FluxConfig
         TextPositionAxes = [1, 2],
         PositionIds = FluxPositionIdLayout.LongCat,
         TimeEmbedKeyPrefix = "time_embed",
+        // The damped F16 block loop overflows after the first step on the released weights (velocity all non-finite at sigma 0.62, finite in F32; 2026-12-09, RTX 3060).
+        AllowF16Loop = false,
     };
 
     /// <summary>Ovis-Image preset (7B: 6 double + 27 single blocks at Flux.1's width, gated MLPs, 2048-wide Qwen3 text features through an RMSNorm, no pooled vector, no guidance embedding, text ids on RoPE axes 1 and 2).</summary>
