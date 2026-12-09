@@ -130,8 +130,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long bytes = 0;
             foreach (KeyValuePair<string, Tensor> kv in _m)
             {
-                // The token embedding is read by row on the host and the per-layer table never enters _m; neither takes device bytes.
-                if (kv.Key == Prefix + "embed_tokens.weight") continue;
+                // The token embedding takes device bytes only when the first stage gathers from it; the per-layer table never enters _m.
+                if (kv.Key == Prefix + "embed_tokens.weight" && _embedBackend is null) continue;
                 if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0)
                     bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             }
@@ -384,6 +384,16 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     + $"{need >> 20} MB on {stage.Backend.Device}, but its budget is {Math.Max(budget, 0) >> 20} MB "
                     + $"({usage.FreeBytes >> 20} MB free less headroom). Spread the layers over more devices, or load without ResidentWeights.");
             }
+            // The token embedding joins the first stage when its device can gather a row of the table's type and the budget still holds it;
+            // otherwise the host decodes the row as before.
+            Tensor embed = _m[Prefix + "embed_tokens.weight"];
+            long embedBytes = Tensor.ComputeByteSize(embed.Shape, embed.DType);
+            if (s == 0 && DeviceEmbedType(embed.DType) && need + embedBytes <= budget && stage.Backend.AllocDeviceTokenId() is ulong token and not 0)
+            {
+                _embedToken = token;
+                _embedBackend = stage.Backend;
+                matrices.Add(new KeyValuePair<string, Tensor>(Prefix + "embed_tokens.weight", embed));
+            }
             plans.Add((stage.Backend, matrices));
             _deviceWeights.Add((stage.Backend, matrices.Select(kv => kv.Value).ToList()));
             small.Add((stage.Backend, StageSmallParameters(stage.StartLayer, stage.EndLayer, last)));
@@ -393,6 +403,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             if (options.PreloadExperts) backend.PreloadWeightGroups(PreloadGroups(matrices));
         }
+        if (_embedBackend is not null && !options.PreloadExperts) _embedBackend.PreloadWeights([_m[Prefix + "embed_tokens.weight"]]);
         foreach ((IBackend backend, List<Tensor> parameters) in small) backend.PreloadWeights(parameters);
     }
 
@@ -708,7 +719,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
-            using (StageProfiler.Begin(_layerBackends[0], StageName, "embed")) x = HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
+            using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
+                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
             Tensor embedded = x;
             x = null;
             x = RunLayers(st, embedded, T, all, start, streams, positions);

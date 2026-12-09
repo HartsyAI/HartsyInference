@@ -38,6 +38,35 @@ public sealed partial class Qwen4Model
     private readonly Dictionary<int, string> _eagerReasons = [];
     private bool _outsideLaunchesLogged, _noDevicePosLogged;
 
+    // The first stage's device token-id buffer and backend when the token embedding is resident there (PlaceResidentStages).
+    private ulong _embedToken;
+    private IBackend? _embedBackend;
+
+    /// <summary>Embedding table types the device gathers a row of in place: the file's Q8_0 blocks, or a float table.</summary>
+    private static bool DeviceEmbedType(DType dtype) => dtype == DType.Q8_0 || dtype == DType.F32 || dtype == DType.F16 || dtype == DType.BF16;
+
+    /// <summary>True when <paramref name="be"/> holds the token embedding and gathers the step's row itself.</summary>
+    private bool DeviceEmbedFor(IBackend be) => _embedToken != 0 && ReferenceEquals(be, _embedBackend);
+
+    /// <summary>The stream row <c>[1, n, d]</c> of <paramref name="id"/> from the resident table: the id is uploaded, the row gathered on the device.</summary>
+    private Tensor EmbedOnDevice(int id)
+    {
+        _embedBackend!.WriteDeviceTokenId(_embedToken, id);
+        return EmbedGatheredOnDevice();
+    }
+
+    /// <summary>The stream row of the id already in the token buffer, replicated into each group; the device work a captured segment records.</summary>
+    private Tensor EmbedGatheredOnDevice()
+    {
+        IBackend be = _embedBackend!;
+        using Tensor row = new(new TensorShape(1, 1, _d), DType.F32);
+        be.EmbedGatherDecodeStep(row, _m[Prefix + "embed_tokens.weight"], _embedToken);
+        Tensor x = new(new TensorShape(1, _n, _d), DType.F32);
+        // Every group reads the one row: a stride-0 group axis.
+        be.CopyStrided(x, row, new StridedCopySpec(StridedView.Of(x.Shape), new StridedView([1, _n, _d], [0, 0, 1])));
+        return x;
+    }
+
     /// <summary>The device position buffer of <paramref name="be"/>, or 0 when the backend keeps positions on the host.</summary>
     private ulong DevicePosFor(IBackend be)
     {
@@ -173,7 +202,10 @@ public sealed partial class Qwen4Model
             int[] all = st.Ids.ToArray();
             if (!ReferenceEquals(_segmentState, st)) ReleaseStepGraphs();
             _segmentState = st;
-            float[] host = Embed([id], 1);
+            // The first stage gathers the row on the device when it holds the table and no n-gram layer needs the stream first.
+            bool deviceEmbed = DeviceEmbedFor(_layerBackends[0]) && !_ple.ContainsKey(0);
+            if (deviceEmbed) _embedBackend!.WriteDeviceTokenId(_embedToken, id);
+            float[]? host = deviceEmbed ? null : Embed([id], 1);
             Tensor? output = null;
             int from = 0;
             while (from < _cfg.NumLayers)
@@ -182,8 +214,8 @@ public sealed partial class Qwen4Model
                 if (_ple.TryGetValue(from, out Qwen4PleLayer? ple))
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
-                    float[] delta = ple.Forward(host, all, start, st.Layers[from].PleGated!, be, PleDeviceFor(from, be));
-                    for (int e = 0; e < host.Length; e++) host[e] += delta[e];
+                    float[] delta = ple.Forward(host!, all, start, st.Layers[from].PleGated!, be, PleDeviceFor(from, be));
+                    for (int e = 0; e < host!.Length; e++) host[e] += delta[e];
                 }
                 int to = from + 1;
                 while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to)) to++;
@@ -203,7 +235,7 @@ public sealed partial class Qwen4Model
             if (output is null)
             {
                 // The last layer's stage is not the output stage: the final read runs eagerly there.
-                using Tensor x = HostMath.Tensor(host, 1, _n, _d);
+                using Tensor x = HostMath.Tensor(host!, 1, _n, _d);
                 (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
                 using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
             }
@@ -225,7 +257,7 @@ public sealed partial class Qwen4Model
     /// <summary>Runs layers <paramref name="from"/>..<paramref name="to"/>-1 (and the final read when <paramref name="last"/>) from the host row
     /// <paramref name="input"/>: replays the segment's graph, or captures it and launches it. Returns the segment's output tensor, owned by
     /// the segment.</summary>
-    private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[] input, out bool owned)
+    private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[]? input, out bool owned)
     {
         owned = false;
         string? notCapturable = SegmentNotCapturable(st, from, to);
@@ -259,9 +291,13 @@ public sealed partial class Qwen4Model
             segment = new StepSegment(be, new Tensor(new TensorShape(2, _n, _d), DType.F32), key, rope);
             be.ResidentAllocateKv(segment.Input);
         }
-        // The row is written in place (row 0 of two), so the captured read of it sees each step's row at the same address.
-        using (Tensor row = HostMath.Tensor(input, 1, _n, _d))
+        // The row is written in place (row 0 of two), so the captured read of it sees each step's row at the same address; without a host row
+        // the segment gathers its row from the device embedding.
+        if (input is not null)
+        {
+            using Tensor row = HostMath.Tensor(input, 1, _n, _d);
             be.CopyStrided(segment.Input, row, StridedCopySpec.Scatter(StridedView.Of(segment.Input.Shape).Slice(0, 0, 1)));
+        }
         if (captured)
         {
             Tensor? output = null;
@@ -271,7 +307,7 @@ public sealed partial class Qwen4Model
             long launchesBefore = be.KernelLaunches;
             try
             {
-                graph = be.CaptureGraph(() => output = SegmentWork(st, be, segment.Input, from, to, last));
+                graph = be.CaptureGraph(() => output = SegmentWork(st, be, input is null ? null : segment.Input, from, to, last));
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -309,9 +345,9 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>A segment run eagerly from its host input row; the caller owns the result.</summary>
-    private Tensor SegmentEagerly(Qwen4DecodeState st, int from, int to, bool last, float[] input)
+    private Tensor SegmentEagerly(Qwen4DecodeState st, int from, int to, bool last, float[]? input)
     {
-        Tensor x = HostMath.Tensor(input, 1, _n, _d);
+        Tensor x = input is null ? EmbedGatheredOnDevice() : HostMath.Tensor(input, 1, _n, _d);
         x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
         if (!last) return x;
         using (x)
@@ -322,10 +358,18 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>The device work of one segment: the row read from <paramref name="input"/>, the layers and, for the last, the final mixer read.</summary>
-    private Tensor SegmentWork(Qwen4DecodeState st, IBackend be, Tensor input, int from, int to, bool last)
+    private Tensor SegmentWork(Qwen4DecodeState st, IBackend be, Tensor? input, int from, int to, bool last)
     {
-        Tensor x = new(new TensorShape(1, _n, _d), DType.F32);
-        be.CopyStrided(x, input, StridedCopySpec.Gather(StridedView.Of(input.Shape).Slice(0, 0, 1)));
+        Tensor x;
+        if (input is null)
+        {
+            x = EmbedGatheredOnDevice();
+        }
+        else
+        {
+            x = new(new TensorShape(1, _n, _d), DType.F32);
+            be.CopyStrided(x, input, StridedCopySpec.Gather(StridedView.Of(input.Shape).Slice(0, 0, 1)));
+        }
         x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
         if (!last) return x;
         using (x)
@@ -375,6 +419,9 @@ public sealed partial class Qwen4Model
         foreach ((IBackend be, ulong handle) in _devicePos)
             if (handle != 0) be.FreeDevicePos(handle);
         _devicePos.Clear();
+        if (_embedToken != 0) _embedBackend!.FreeDeviceTokenId(_embedToken);
+        _embedToken = 0;
+        _embedBackend = null;
     }
 
     /// <summary>One captured stretch of layers on one backend: its input rows, its graph and the output tensor the graph writes.</summary>

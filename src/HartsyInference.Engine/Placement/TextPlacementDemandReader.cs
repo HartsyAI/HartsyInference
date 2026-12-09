@@ -68,7 +68,8 @@ public static class TextPlacementDemandReader
         foreach (TextTensorInfo t in tensors)
         {
             if (draft > 0 && Qwen4MtpLayout.IsDraftTensor(t.Name, trunkLayers)) continue;
-            if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")) continue;
+            // qwen4exp keeps its token embedding on the first stage's device when it fits (the one-token step gathers its row there).
+            if (t.Name is "per_layer_token_embd.weight" || (separateHead && !qwen4 && t.Name == "token_embd.weight")) continue;
             long bytes = DeviceBytes(t);
             if (t.Name.Contains("_exps.", StringComparison.Ordinal))
             {
