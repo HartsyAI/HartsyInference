@@ -131,6 +131,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0)
                     bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             }
+            // The gated-residual projections are F32 tensors that upload on first use (about 1.4 GB on the 35B).
+            foreach (KeyValuePair<string, Tensor> kv in _tensors)
+            {
+                if (kv.Key.Contains("hyper_connection", StringComparison.Ordinal))
+                    bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            }
             _nonExpertDeviceBytes = bytes;
         }
         return _nonExpertDeviceBytes;
@@ -453,6 +459,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             string p = Prefix + $"layers.{i}.";
+            AddGatedResidualTensors(p + "attn_hyper_connection.", true);
+            AddGatedResidualTensors(p + "mlp_hyper_connection.", true);
             if (_cfg.IsLinear(i))
             {
                 string la = p + "linear_attn.";
@@ -471,6 +479,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 _tensors[sa + "k_norm.weight"] = Folded(_w[sa + "k_norm.weight"], _cfg.HeadDim);
             }
         }
+        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
     }
 
     private int ConvDim() => 2 * _cfg.LinearNumKeyHeads * _cfg.LinearKeyHeadDim + _cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim;
@@ -644,14 +653,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
                 // Attention (or Gated DeltaNet) behind the attention gated residual.
                 float[] attnIn = new float[T * _d], attnInject = new float[T * _n], sub;
-                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
+                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(be, x, T, p + "attn_hyper_connection.", attnIn, attnInject);
                 using (StageProfiler.Begin(be, StageName, _cfg.IsLinear(i) ? "delta_net" : "attention"))
                     sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
                 using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, attnInject, sub, T);
 
                 // MoE behind the MLP gated residual.
                 float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n], ffn;
-                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
+                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(be, x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
                 using (StageProfiler.Begin(be, StageName, "moe")) ffn = MoeLayer(mlpIn, T, i);
                 using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, mlpInject, ffn, T);
 
@@ -659,7 +668,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
 
             float[] final = new float[T * _d];
-            using (StageProfiler.Begin(_outBackend, StageName, "gated_read")) ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
+            using (StageProfiler.Begin(_outBackend, StageName, "gated_read")) ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.", final, null);
             return final;
         }
         catch
@@ -761,12 +770,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>The gated residual read side for every row: the sublayer input and, with <paramref name="inject"/>, the write weights.</summary>
-    private void ReadGatedResidual(float[] x, int T, string hc, float[] mixed, float[]? inject)
+    private void ReadGatedResidual(IBackend backend, float[] x, int T, string hc, float[] mixed, float[]? inject)
     {
-        float[] hcNorm = _w[hc + "hc_norm.weight"], down = _w[hc + "input_mix_weight_down.weight"], up = _w[hc + "input_mix_weight_up.weight"];
-        float[] injectWeight = inject is null ? [] : _w[hc + "block_inject_weight.weight"];
-        GatedResidualHost.ReadRows(x.AsSpan(0, T * _D), T, _n, _d, _r, _cfg.RmsNormEps, hcNorm, down, up, injectWeight,
+        Tensor? injectWeight = inject is null ? null : _tensors[hc + "block_inject_weight.weight"];
+        Qwen4GatedRead.Read(backend, x.AsSpan(0, T * _D), T, _n, _d, _r, _cfg.RmsNormEps, _w[hc + "hc_norm.weight"],
+            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight,
             mixed.AsSpan(0, T * _d), inject is null ? Span<float>.Empty : inject.AsSpan(0, T * _n));
+    }
+
+    /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
+    private void AddGatedResidualTensors(string hc, bool withInject)
+    {
+        _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
+        _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
+        if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
     }
 
     /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.</summary>
