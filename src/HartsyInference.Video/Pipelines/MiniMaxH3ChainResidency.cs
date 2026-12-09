@@ -39,8 +39,14 @@ public sealed class MiniMaxH3ChainResidency : IDisposable
     /// <summary>The current segment's needs, set by the caller before each <see cref="MiniMaxH3Pipeline.Generate"/>.</summary>
     public MiniMaxH3SegmentNeeds Needs { get; set; }
 
-    /// <summary>The DiT's device copies are held across the segment boundary.</summary>
+    /// <summary>The DiT's device copies are held across the segment boundary: a preloaded DiT, or a streamed DiT's cached copies.</summary>
     public bool Kept { get; private set; }
+
+    /// <summary>A preloaded DiT is held whole, so free memory already excludes every DiT weight. False for a streamed DiT's cached
+    /// copies, which are some unknown part of it.</summary>
+    public bool KeptResident => Kept && _keptPreloaded;
+
+    private bool _keptPreloaded;
 
     /// <summary>Preloads that started from a DiT not already on the device: one for a chain that kept it throughout.</summary>
     public int TransformerUploads { get; private set; }
@@ -73,7 +79,8 @@ public sealed class MiniMaxH3ChainResidency : IDisposable
                 Kept = false;
                 return false;
             }
-            if (need > needs.DenoiseFloorBytes)
+            // When the decodes and encodes run on a device that holds no part of the DiT, they add nothing beside it.
+            if (Contended && need > needs.DenoiseFloorBytes)
             {
                 Log($"freeing the DiT: the next work needs {Mb(need)} beside it, more than this denoise's floor of "
                     + $"{Mb(needs.DenoiseFloorBytes)}, so keeping it would raise the peak.");
@@ -85,6 +92,7 @@ public sealed class MiniMaxH3ChainResidency : IDisposable
         if (free >= need)
         {
             Kept = true;
+            _keptPreloaded = preloaded;
             Keeps++;
             Log($"keeping the DiT {(preloaded ? "resident" : "cached copies")}: {Mb(free)} free beside it covers the "
                 + $"next {Mb(need)}.");
@@ -142,14 +150,17 @@ public sealed class MiniMaxH3ChainResidency : IDisposable
     /// no part of the DiT (nothing competes) or reports no free count (the CPU).</summary>
     private long FreeBeside()
     {
-        IBackend vae = _pipeline.VaeBackend;
-        if (!ReferenceEquals(vae, _pipeline.PrimaryBackend) &&!ReferenceEquals(vae, _pipeline.DitShardBackend))
+        if (!Contended)
         {
             return long.MaxValue;
         }
-        long free = _freeBytes(vae);
+        long free = _freeBytes(_pipeline.VaeBackend);
         return free <= 0 ? long.MaxValue : free;
     }
+
+    /// <summary>The decodes and encodes run on a device that holds part of the DiT.</summary>
+    private bool Contended => ReferenceEquals(_pipeline.VaeBackend, _pipeline.PrimaryBackend)
+        || ReferenceEquals(_pipeline.VaeBackend, _pipeline.DitShardBackend);
 
     private static long MeasureFree(IBackend backend)
     {

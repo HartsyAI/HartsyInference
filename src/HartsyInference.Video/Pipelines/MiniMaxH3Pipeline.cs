@@ -787,7 +787,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             return null;
         }
         Tensor mask = new Tensor(new TensorShape(rows.Count), DType.F32);
-        float* destination = (float*)mask.DataPointer;
+        float* destination = HostPointerOrDispose(mask);
         for (int i = 0; i < rows.Count; i++)
         {
             destination[i] = rows[i];
@@ -795,11 +795,25 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         return mask;
     }
 
+    /// <summary>A new tensor's host buffer; the tensor is disposed when the buffer cannot be had, so the caller never owns it.</summary>
+    private static unsafe float* HostPointerOrDispose(Tensor tensor)
+    {
+        try
+        {
+            return (float*)tensor.DataPointer;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
+
     private static unsafe Tensor FeatureMaskTensor(
         IReadOnlyList<float> values, int rows, int patchArea)
     {
         Tensor mask = new Tensor(new TensorShape(rows, patchArea), DType.F32);
-        float* destination = (float*)mask.DataPointer;
+        float* destination = HostPointerOrDispose(mask);
         for (int i = 0; i < values.Count; i++)
         {
             destination[i] = values[i];

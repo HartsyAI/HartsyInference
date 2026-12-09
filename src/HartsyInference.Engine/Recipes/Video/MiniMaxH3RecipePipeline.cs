@@ -510,7 +510,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private bool CheckEarlyVramFeasibility(VideoRequest request, VideoEffectiveSettings settings, int width, int height,
         int frames, MiniMaxH3ChainResidency? residency)
     {
-        bool kept = residency?.Kept == true;
+        bool kept = residency?.KeptResident == true;
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
         MiniMaxH3SequenceBound.EarlyBound? bound = null;
         try
@@ -552,7 +552,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private void CheckExactVramFeasibility(MiniMaxH3GenerationRequest request, int textLength, int? negativeTextLength,
         int width, int height, int frames, bool legacyRefuses, MiniMaxH3ChainResidency? residency)
     {
-        bool kept = residency?.Kept == true;
+        bool kept = residency?.KeptResident == true;
         int seq = MiniMaxH3SequenceBound.Exact(request, textLength, negativeTextLength);
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
         Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept);
@@ -1154,7 +1154,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
 
     /// <summary>Device bytes a chain segment's conditioning needs beside a kept DiT: both encoders' weights and the
     /// video encode of one temporal chunk at full frame, counted as six live activations of the encoder's widest
-    /// (first-stage) width, without crediting its spatial tiling. Deliberately an over-estimate: an under-estimate keeps
+    /// (first-stage) width over its largest spatial tile (<see cref="EstimateEncodeActivationBytes"/>). Deliberately an over-estimate: an under-estimate keeps
     /// the DiT where the encode then has less room than it had before.</summary>
     internal long EstimateConditioningReserveBytes(int width, int height)
     {
@@ -1163,14 +1163,22 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         if (_videoVaeEncoder is not null)
         {
             weights += _videoVaeEncoder.EnumerateWeights().Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
-            MiniMaxH3VideoVaeConfig vae = _videoVaeEncoder.Config;
-            activations = 6L * vae.EncoderBaseChannels * vae.ClipLength * width * height * sizeof(float);
+            activations = EstimateEncodeActivationBytes(_videoVaeEncoder.Config, width, height);
         }
         if (_audioVaeEncoder is not null)
         {
             weights += _audioVaeEncoder.EnumerateWeights().Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
         }
         return weights + activations + ConditioningMarginBytes;
+    }
+
+    /// <summary>The video encode's live activations for one temporal chunk: six of the first stage's width over the
+    /// largest spatial tile the encoder cuts (the whole frame when tiling is off or the frame fits one tile).</summary>
+    internal static long EstimateEncodeActivationBytes(MiniMaxH3VideoVaeConfig vae, int width, int height)
+    {
+        long tileW = vae.DecoderTiling ? Math.Min(width, vae.TileSize) : width;
+        long tileH = vae.DecoderTiling ? Math.Min(height, vae.TileSize) : height;
+        return 6L * vae.EncoderBaseChannels * vae.ClipLength * tileW * tileH * sizeof(float);
     }
 
     /// <summary>Headroom on top of the conditioning estimate for the audio encode, staging and the allocator.</summary>

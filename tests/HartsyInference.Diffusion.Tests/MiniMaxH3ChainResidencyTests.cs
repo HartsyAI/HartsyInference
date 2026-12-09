@@ -51,6 +51,39 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void AStreamedDitsCachedCopiesAreReleasedWhenTheReserveDoesNotFitAndHeldWhenItDoes()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend, preloadTransformer: false);
+        List<byte[]> today = tiny.Chain(3, residency: null);
+
+        // Tight: today the cached copies would stay into the next segment uncounted; now every denoise releases them.
+        MiniMaxH3ChainResidency tight = tiny.Pipeline.BeginChainResidency(_ => 1);
+        using (tight)
+        {
+            Assert.Equal(today, tiny.Chain(3, tight));
+            Assert.Equal(0, tight.TransformerUploads);
+            Assert.Equal(0, tight.Keeps);
+            Assert.Equal(3, tight.Releases);
+            Assert.False(tight.Kept);
+        }
+        Assert.Equal(4, tight.Releases);
+
+        // Roomy: held as today across each boundary, never counted as resident, and released when the chain ends.
+        MiniMaxH3ChainResidency roomy = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+        using (roomy)
+        {
+            Assert.Equal(today, tiny.Chain(3, roomy));
+            Assert.Equal(3, roomy.Keeps);
+            Assert.Equal(0, roomy.Releases);
+            Assert.True(roomy.Kept);
+            Assert.False(roomy.KeptResident);
+        }
+        Assert.False(roomy.Kept);
+        Assert.Equal(1, roomy.Releases);
+    }
+
+    [Fact]
     public void AReserveAboveTheDenoiseFloorFreesTheDitAsToday()
     {
         using CpuBackend backend = new();
@@ -72,7 +105,7 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
         long free = long.MaxValue;
         using MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => free);
         tiny.Segment(0, residency, keepAfter: true);
-        Assert.True(residency.Kept);
+        Assert.True(residency.KeptResident);
 
         residency.EnsureRoom(1L << 20);
         Assert.True(residency.Kept);
@@ -240,7 +273,8 @@ public sealed class MiniMaxH3ChainResidencyGpuTests
 }
 
 /// <summary>A real <see cref="MiniMaxH3Pipeline"/> on tiny synthetic weights: the two-block test DiT and the Duo fixture's tiny
-/// video VAE decoder, no audio decoder, a 64x64 five-frame clip and two steps.</summary>
+/// video VAE decoder, no audio decoder, a 64x64 five-frame clip and two steps. Every segment after the first carries what a chain
+/// segment carries: video and audio denoise masks that preserve a head, with source rows (the carried tail's encode).</summary>
 internal sealed class MiniMaxH3TinyPipeline : IDisposable
 {
     private const int Size = 64, Frames = 5, Steps = 2, BaseSeed = 17;
@@ -248,9 +282,14 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
     /// <summary>The needs a test sets beside the DiT unless it passes its own: above the tight tests' one free byte.</summary>
     public const long Reserve = 1L << 20;
     private readonly SafeTensorsLoader _vaeWeights = new();
+    private const int MaxSegments = 3;
     private readonly Tensor _text;
 
-    public MiniMaxH3TinyPipeline(IBackend backend)
+    /// <summary>Each later segment's carried-tail source rows, made before any test probe so a fault sweep sees only the pipeline's tensors.</summary>
+    private readonly List<(Tensor Video, Tensor Audio)> _sources = [];
+
+    /// <param name="preloadTransformer">False builds the streamed-DiT pipeline, whose denoise leaves whatever the backend cached.</param>
+    public MiniMaxH3TinyPipeline(IBackend backend, bool preloadTransformer = true)
     {
         // The forward tests pass their own RoPE tables; the pipeline builds them from the checkpoint's inverse frequencies.
         float[] invFreq = MiniMaxH3Rope.DefaultInvFreq(16);
@@ -261,10 +300,23 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
         decoder.LoadWeights(_vaeWeights.GetAllTensors()
             .Where(kv => kv.Key.StartsWith("video.w.", StringComparison.Ordinal))
             .ToDictionary(kv => kv.Key["video.w.".Length..], kv => kv.Value));
-        Pipeline = new MiniMaxH3Pipeline(backend, Transformer, decoder, audioVae: null, preloadTransformer: true);
+        Pipeline = new MiniMaxH3Pipeline(backend, Transformer, decoder, audioVae: null, preloadTransformer);
         _text = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(5, MiniMaxH3DuoForwardTests.TextDim),
             MiniMaxH3DuoForwardTests.Values(2, 5 * MiniMaxH3DuoForwardTests.TextDim));
+        MiniMaxH3Config config = Transformer.Config;
+        for (int index = 1; index < MaxSegments; index++)
+        {
+            _sources.Add((
+                MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(VideoRows, config.VideoPatchDim),
+                    MiniMaxH3DuoForwardTests.Values(40 + index, VideoRows * config.VideoPatchDim)),
+                MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(AudioRows, config.AudioChannels),
+                    MiniMaxH3DuoForwardTests.Values(50 + index, AudioRows * config.AudioChannels))));
+        }
     }
+
+    private static int VideoRows => MiniMaxH3Geometry.VideoLatentFrames(Frames) * (Size / 32) * (Size / 32);
+
+    private static int AudioRows => MiniMaxH3Geometry.AudioLatentFrames(Frames) * 2;
 
     public MiniMaxH3Transformer Transformer { get; }
 
@@ -290,6 +342,14 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
         {
             residency.Needs = new MiniMaxH3SegmentNeeds(decodeReserve, keepAfter ? decodeReserve : 0, floor, keepAfter);
         }
+        int videoRows = VideoRows, audioRows = AudioRows;
+        MiniMaxH3Config config = Transformer.Config;
+        int patchArea = config.PatchT * config.PatchH * config.PatchW;
+        // A carried head: the first half of each stream's rows is preserved, the rest denoised.
+        float[] videoFeatures = Head(videoRows * patchArea, videoRows / 2 * patchArea);
+        float[] audioFeatures = Head(audioRows, audioRows / 2);
+        Tensor? videoSource = index == 0 ? null : _sources[index - 1].Video;
+        Tensor? audioSource = index == 0 ? null : _sources[index - 1].Audio;
         MiniMaxH3GenerationRequest request = new()
         {
             Width = Size,
@@ -299,16 +359,36 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
             FrameCount = Frames,
             Steps = Steps,
             Seed = BaseSeed + index,
+            VideoDenoiseMaskRows = index == 0 ? null : Pool(videoFeatures, patchArea),
+            VideoDenoiseFeatureMaskValues = index == 0 ? null : videoFeatures,
+            VideoDenoiseSourceRows = videoSource,
+            AudioDenoiseMaskRows = index == 0 ? null : Pool(audioFeatures, 1),
+            AudioDenoiseFeatureMaskRows = index == 0 ? null : audioFeatures,
+            AudioDenoiseSourceRows = audioSource,
         };
         MiniMaxH3Pipeline.Result result = Pipeline.Generate(_text, request, onProgress: onProgress, chainResidency: residency);
         Assert.True(result.Frames.Length > 0);
         return [.. result.Frames.SelectMany(static frame => frame)];
     }
 
+    /// <summary>Zero (preserved) for the first <paramref name="preserved"/> values, one (denoised) after.</summary>
+    private static float[] Head(int count, int preserved) =>
+        [.. Enumerable.Range(0, count).Select(i => i < preserved ? 0f : 1f)];
+
+    /// <summary>The pooled token row of each patch, as the recipe's mask preparation derives it.</summary>
+    private static float[] Pool(float[] features, int patchArea) =>
+        [.. Enumerable.Range(0, features.Length / patchArea)
+            .Select(row => MiniMaxH3Masking.QuantizeTokenMask(features.AsSpan(row * patchArea, patchArea).ToArray().Max()))];
+
     public void Dispose()
     {
         Pipeline.Dispose();
         _text.Dispose();
+        foreach ((Tensor video, Tensor audio) in _sources)
+        {
+            video.Dispose();
+            audio.Dispose();
+        }
         _vaeWeights.Dispose();
     }
 }
