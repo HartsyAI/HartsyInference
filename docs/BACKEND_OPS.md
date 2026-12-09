@@ -231,6 +231,23 @@ headDim)` are the two forms the models use. The default (`IBackend.ComposeLinear
 the input, the GEMM and the activation; CUDA folds the GELU into its resident int8 dequant epilogue and the F16 head gate
 into the activation quantize that precedes the GEMM, and composes everything else.
 
+## HcGatedRead, HcGatedWrite
+
+```
+xn[t, g, c]  = x[t, g, c] / sqrt(mean_c x[t, g, ·]² + eps) · (1 + hcNorm[g, c])
+low[t]       = silu(down · xn[t] / n)                          down [r, n·d]
+mixed[t, c]  = Σ_g sigmoid(up · low[t])[g·d + c] · xn[t, g, c] / n   up [n·d, r]
+inject[t, g] = 2 · sigmoid(injectWeight · xn[t] / n)[g]         injectWeight [n, n·d], optional
+out[t, g, c] = residual[t, g, c] + inject[t, g] · sub[t, c]      (the write)
+```
+
+The gated residual of a stream of `n` groups of `d` values (Qwen4's `GatedResidual`), F32. Reference and default:
+`HcGatedCompose.Read` and `Write`, which run the group norm on the host and the products as `Linear`, `Scale`, `Silu`,
+`Sigmoid`, `Mul` and `HcPreMix` (the write as `HcPostMix` with an identity comb); `GatedResidualHost` is the per-row host
+form. CUDA runs up to 8 rows as two launches of `hc_gated.ptx` (the down and inject partial dots per group with the group
+sums of squares, then the gate, up product and group mean), and the write as one; more rows, a `d` or `r` that is not a
+multiple of 4, or a missing module take the composed ops.
+
 ## MoeRoute dense table
 
 `MoeRoute` takes an optional `dense` output `[T, E]` that receives every token's weights at its expert ids and zeros

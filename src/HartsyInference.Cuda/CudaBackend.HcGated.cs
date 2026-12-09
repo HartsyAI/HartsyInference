@@ -7,15 +7,21 @@ namespace HartsyInference.Cuda;
 
 public sealed partial class CudaBackend
 {
+    /// <summary>True when a gated residual read of <paramref name="rows"/> rows at this shape runs the fused kernels.</summary>
+    internal bool HcGatedReadIsFused(int rows, int n, int d, int r)
+    {
+        EnsureKernels();
+        return _kernels!.HasHcGatedKernels && CudaKernels.HcGatedReadFits(rows, n, d, r);
+    }
+
     /// <inheritdoc />
     /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows, a group or rank
-    /// width that is not a multiple of 4, or a missing module take the composed ops.</remarks>
+    /// width that is not a multiple of 4, a low-rank row block past the shared-memory budget, or a missing module take the composed ops.</remarks>
     public void HcGatedRead(Tensor mixed, Tensor? inject, Tensor x, Tensor hcNorm, Tensor down, Tensor up, Tensor? injectWeight, float eps)
     {
         using NvtxRange _nvtx = NvtxRange.Push("HcGatedRead");
         (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, hcNorm, down, up, injectWeight);
-        EnsureKernels();
-        if (rows > CudaKernels.HcGatedMaxRows || d % 4 != 0 || r % 4 != 0 || !_kernels!.HasHcGatedKernels)
+        if (!HcGatedReadIsFused(rows, n, d, r))
         {
             HcGatedCompose.Read(this, mixed, inject, x, hcNorm, down, up, injectWeight, eps);
             return;
@@ -38,7 +44,7 @@ public sealed partial class CudaBackend
             pMixed = GpuTransferHelper.AllocateDevice(mixedBytes);
             nuint injectBytes = inject is null ? 0 : GpuTransferHelper.ByteSize(inject);
             if (inject is not null) pInject = GpuTransferHelper.AllocateDevice(injectBytes);
-            _kernels.LaunchHcGatedRead(pMixed, pInject, pX, pNorm, pDown, pUp, pInjW, persistent != 0 ? persistent : pScratch, rows, n, d, r,
+            _kernels!.LaunchHcGatedRead(pMixed, pInject, pX, pNorm, pDown, pUp, pInjW, persistent != 0 ? persistent : pScratch, rows, n, d, r,
                 eps, _stream.Handle);
             GpuTransferHelper.CacheActivation(mixed, pMixed, mixedBytes);
             cachedMixed = true;

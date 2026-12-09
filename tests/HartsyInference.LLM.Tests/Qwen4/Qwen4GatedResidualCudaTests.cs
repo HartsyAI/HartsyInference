@@ -19,23 +19,23 @@ public sealed class Qwen4GatedResidualCudaTests
     private const float Tolerance = 1e-5f;
 
     [CudaFact]
-    public void Read_OneRowWithInject() => AssertRead(1, true, Dim, Rank);
+    public void Read_OneRowWithInject() => AssertRead(1, true, Dim, Rank, fused: true);
 
     [CudaFact]
-    public void Read_EightRowsWithInject() => AssertRead(8, true, Dim, Rank);
+    public void Read_EightRowsWithInject() => AssertRead(8, true, Dim, Rank, fused: true);
 
     [CudaFact]
-    public void Read_OneRowWithoutInject() => AssertRead(1, false, Dim, Rank);
+    public void Read_OneRowWithoutInject() => AssertRead(1, false, Dim, Rank, fused: true);
 
     [CudaFact]
-    public void Read_EightRowsWithoutInject() => AssertRead(8, false, Dim, Rank);
+    public void Read_EightRowsWithoutInject() => AssertRead(8, false, Dim, Rank, fused: true);
 
     // More rows than the fused kernels hold, and a group width that is not a multiple of 4: the composed path.
     [CudaFact]
     public void Read_ComposedFallbacks()
     {
-        AssertRead(9, true, Dim, Rank);
-        AssertRead(2, true, 37, 9);
+        AssertRead(9, true, Dim, Rank, fused: false);
+        AssertRead(2, true, 37, 9, fused: false);
     }
 
     [CudaFact]
@@ -48,9 +48,11 @@ public sealed class Qwen4GatedResidualCudaTests
             float[] want = new float[rows * D];
             for (int t = 0; t < rows; t++)
                 GatedResidualHost.Write(res.AsSpan(t * D, D), inject.AsSpan(t * N, N), sub.AsSpan(t * Dim, Dim), N, Dim, want.AsSpan(t * D, D));
-            IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
+            CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+            IBackend backend = cuda;
             try
             {
+                Assert.True(cuda.HcGatedReadIsFused(1, N, Dim, Rank), "hc_gated.ptx did not load.");
                 using Tensor resT = HostMath.Tensor(res, rows, N, Dim);
                 using Tensor subT = HostMath.Tensor(sub, rows, Dim);
                 using Tensor injT = HostMath.Tensor(inject, rows, N);
@@ -68,7 +70,7 @@ public sealed class Qwen4GatedResidualCudaTests
         }
     }
 
-    private static void AssertRead(int rows, bool withInject, int dim, int rank)
+    private static void AssertRead(int rows, bool withInject, int dim, int rank, bool fused)
     {
         int width = N * dim;
         Random rng = new(rows * 31 + (withInject ? 1 : 0));
@@ -77,24 +79,30 @@ public sealed class Qwen4GatedResidualCudaTests
         float[] wantMixed = new float[rows * dim], wantInject = new float[withInject ? rows * N : 0];
         GatedResidualHost.ReadRows(x, rows, N, dim, rank, 1e-6f, norm, down, up, injectWeight, wantMixed, wantInject);
 
-        IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
+        CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        IBackend backend = cuda;
         try
         {
+            // The route under test: a missing module would otherwise pass this test on the composed ops.
+            Assert.Equal(fused, cuda.HcGatedReadIsFused(rows, N, dim, rank));
+            float[][] results = new float[2][];
             using Tensor xT = HostMath.Tensor(x, rows, N, dim);
             using Tensor normT = HostMath.Tensor(norm, width);
             using Tensor downT = HostMath.Tensor(down, rank, width);
             using Tensor upT = HostMath.Tensor(up, width, rank);
             using Tensor? injectWT = withInject ? HostMath.Tensor(injectWeight, N, width) : null;
-            foreach (bool fused in (bool[])[true, false])
+            foreach (bool op in (bool[])[true, false])
             {
                 using Tensor mixed = new(new TensorShape(rows, dim), DType.F32);
                 using Tensor? inject = withInject ? new Tensor(new TensorShape(rows, N), DType.F32) : null;
-                if (fused) backend.HcGatedRead(mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
+                if (op) backend.HcGatedRead(mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
                 else HcGatedCompose.Read(backend, mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
-                string label = (fused ? "fused" : "composed") + $" read, {rows} rows";
+                string label = (op ? "op" : "composed") + $" read, {rows} rows";
                 AssertClose(wantMixed, mixed.AsReadOnlySpan<float>().ToArray(), label + ", mixed");
                 if (inject is not null) AssertClose(wantInject, inject.AsReadOnlySpan<float>().ToArray(), label + ", inject");
+                results[op ? 0 : 1] = mixed.AsReadOnlySpan<float>().ToArray();
             }
+            AssertClose(results[1], results[0], $"op against composed, {rows} rows");
         }
         finally
         {

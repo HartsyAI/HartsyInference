@@ -27,6 +27,15 @@ public sealed partial class CudaKernels
         _hcGatedWrite = _hcGatedModule.GetFunction("hc_gated_write_f32");
     }
 
+    // Dynamic shared memory the up kernel may take for the low-rank rows and the group scales.
+    private const int HcGatedSharedBudget = 32 * 1024;
+
+    /// <summary>True when the fused read serves <paramref name="rows"/> rows of <paramref name="n"/> groups of <paramref name="d"/> at rank
+    /// <paramref name="r"/>: at most <see cref="HcGatedMaxRows"/> rows, <paramref name="d"/> and <paramref name="r"/> multiples of 4 (float4
+    /// loads), and the low-rank rows within the shared-memory budget.</summary>
+    public static bool HcGatedReadFits(int rows, int n, int d, int r)
+        => rows <= HcGatedMaxRows && d % 4 == 0 && r % 4 == 0 && (long)rows * (r + n) * sizeof(float) <= HcGatedSharedBudget;
+
     /// <summary>Bytes of the partial-dot and sum-of-squares scratch the read needs between its two launches.</summary>
     public static nuint HcGatedReadScratchBytes(int rows, int n, int projRows) => (nuint)((long)rows * n * (projRows + 1) * sizeof(float));
 
