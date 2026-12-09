@@ -9,7 +9,8 @@ public sealed partial class CudaKernels
     /// <summary>Warps per block of both fused kernels: each block quantizes its token's activation once for this many output rows.</summary>
     internal const int MoeFusedWarps = 16;
 
-    private CudaModule? _moeFusedQ4kModule, _moeFusedQ6kModule, _moeFusedQ8_0Module;
+    private CudaModule? _moeFusedQ4kModule, _moeFusedQ5kModule, _moeFusedQ6kModule, _moeFusedQ8_0Module;
+    private nint _moeFusedGateUpQ5k, _moeFusedDownQ5k;
     private nint _moeFusedGateUpQ4k, _moeFusedDownQ4k, _moeFusedGateUpQ6k, _moeFusedDownQ6k, _moeFusedGateUpQ8_0, _moeFusedDownQ8_0;
 
     /// <summary>True when the fused gate/up and down kernels exist for routed experts stored as <paramref name="dtype"/>.</summary>
@@ -23,6 +24,13 @@ public sealed partial class CudaKernels
             _moeFusedQ4kModule = LoadOwnedModule(q4k);
             _moeFusedGateUpQ4k = _moeFusedQ4kModule.GetFunction("moe_fused_gateup_q4k");
             _moeFusedDownQ4k = _moeFusedQ4kModule.GetFunction("moe_fused_down_q4k");
+        }
+        string q5k = Ptx("moe_fused_q5k");
+        if (CanLoad(q5k))
+        {
+            _moeFusedQ5kModule = LoadOwnedModule(q5k);
+            _moeFusedGateUpQ5k = _moeFusedQ5kModule.GetFunction("moe_fused_gateup_q5k");
+            _moeFusedDownQ5k = _moeFusedQ5kModule.GetFunction("moe_fused_down_q5k");
         }
         string q6k = Ptx("moe_fused_q6k");
         if (CanLoad(q6k))
@@ -41,10 +49,10 @@ public sealed partial class CudaKernels
     }
 
     private nint FusedGateUp(DType dtype) =>
-        dtype == DType.Q4_K ? _moeFusedGateUpQ4k : dtype == DType.Q6_K ? _moeFusedGateUpQ6k : dtype == DType.Q8_0 ? _moeFusedGateUpQ8_0 : 0;
+        dtype == DType.Q4_K ? _moeFusedGateUpQ4k : dtype == DType.Q5_K ? _moeFusedGateUpQ5k : dtype == DType.Q6_K ? _moeFusedGateUpQ6k : dtype == DType.Q8_0 ? _moeFusedGateUpQ8_0 : 0;
 
     private nint FusedDown(DType dtype) =>
-        dtype == DType.Q4_K ? _moeFusedDownQ4k : dtype == DType.Q6_K ? _moeFusedDownQ6k : dtype == DType.Q8_0 ? _moeFusedDownQ8_0 : 0;
+        dtype == DType.Q4_K ? _moeFusedDownQ4k : dtype == DType.Q5_K ? _moeFusedDownQ5k : dtype == DType.Q6_K ? _moeFusedDownQ6k : dtype == DType.Q8_0 ? _moeFusedDownQ8_0 : 0;
 
     /// <summary>Dynamic shared memory of a fused kernel that quantizes <paramref name="length"/> activation values to Q8_1.</summary>
     internal static int MoeFusedSharedBytes(int length) => ((length + 15) & ~15) + 2 * (length / 32) * sizeof(float);
