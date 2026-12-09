@@ -80,7 +80,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
 
         /// <summary>Frames carried between chain segments as fixed context.</summary>
         [CommandOption("--chain-context-frames")]
-        [Description("Frames carried between chain segments as fixed context; on the 17k+5 grid (default 39).")]
+        [Description("Frames carried between chain segments as fixed context; 39, 90, 141, ... (default 39).")]
         public int? ChainContextFrames { get; init; }
 
         /// <summary>Denoising steps; unset uses the family's officially recommended count.</summary>

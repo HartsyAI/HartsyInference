@@ -112,7 +112,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>Canonical guide media before VAE encoding. Legacy and arbitrary inputs have already been merged.</summary>
-    private sealed record PreparedGuide
+    internal sealed record PreparedGuide
     {
         public required int FrameIndex { get; init; }
         public IReadOnlyList<byte[]>? VisualFrames { get; init; }
@@ -245,6 +245,22 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         return GenerateOnce(ApplyDrivingAudio(request, settings.Frames), settings, progress, cancel);
     }
 
+    /// <summary>Refuses what driving audio cannot run with, single or chained: a caller's own audio mask, which the
+    /// driving mask would replace, and the timing edits that break lip sync. No-op without driving audio.</summary>
+    internal static void RejectDrivingAudioConflicts(VideoRequest request)
+    {
+        if (request.VideoAudioReference is null)
+        {
+            return;
+        }
+        if (request.AudioDenoiseMask is not null)
+        {
+            throw new ArgumentException(
+                "MiniMax-H3 driving audio builds its own audio mask; supplying both is ambiguous.", nameof(request));
+        }
+        RejectTimingEditsThatBreakLipSync(request);
+    }
+
     /// <summary>Locks the audio stream to a supplied track so the video denoises against it instead of inventing its
     /// own soundtrack — H3 has no audio-driven mode, and its reference audio is a soft exhibit that the generated
     /// audio can drift away from. Built here rather than on the request for the same reason chaining builds its
@@ -255,12 +271,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             return request;
         }
-        if (request.AudioDenoiseMask is not null)
-        {
-            throw new ArgumentException(
-                "MiniMax-H3 driving audio builds its own audio mask; supplying both is ambiguous.", nameof(request));
-        }
-        RejectTimingEditsThatBreakLipSync(request);
+        RejectDrivingAudioConflicts(request);
         // All-zero: every audio row is preserved from the track, so the source is the output and video follows it.
         float[] locked = new float[MiniMaxH3Geometry.AudioLatentFrames(frames)];
         Logs.Info($"[MiniMaxH3RecipePipeline] Driving audio: locking {locked.Length} audio latent rows to the "
@@ -1066,10 +1077,51 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan =
             MiniMaxH3ChainPlanner.Plan(totalFrames, request.ChainContextFrames, perSegment);
         int steps = settings.Steps;
-        Logs.Info($"[MiniMaxH3RecipePipeline] Long-form chain: {MiniMaxH3ChainPlanner.TotalFrames(plan)} frames as "
-            + $"{plan.Count} segment(s) of up to {perSegment}f with a {request.ChainContextFrames}-frame carry.");
+        Logs.Info("[MiniMaxH3RecipePipeline] " + DescribeChainPlan(plan, perSegment, request.VideoEndFrame is not null));
 
         int baseSeed = RecipeRequestMapper.MapSeed(request.Seed) ?? SeedGenerator.RandomSeed();
+        int drivingSampleRate = request.VideoAudioReference is null ? 0
+            : _audioVaeEncoder?.Config.SampleRate ?? throw new InvalidOperationException(
+                "MiniMax-H3 driving audio requires an audio VAE that carries its encoder half.");
+        return RunChain(request, plan, baseSeed, drivingSampleRate,
+            (segmentRequest, segment) =>
+            {
+                if (segment.Index > 0)
+                {
+                    ReleaseBetweenSegments();
+                }
+                return GenerateOnce(segmentRequest, settings with { Frames = segment.FrameCount }, progress, cancel,
+                    stepOffset: segment.Index * steps, totalSteps: plan.Count * steps);
+            },
+            cancel);
+    }
+
+    /// <summary>One line naming the chain plan: every segment length, the carry, and where a pinned end frame lands
+    /// (its segment, its index in that segment, and its index in the delivered assembly).</summary>
+    internal static string DescribeChainPlan(IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int segmentLimit,
+        bool hasEndFrame)
+    {
+        MiniMaxH3ChainPlanner.Segment last = plan[^1];
+        int total = MiniMaxH3ChainPlanner.TotalFrames(plan);
+        string text = $"Long-form chain: {total} frames as {plan.Count} segment(s) of up to {segmentLimit}f "
+            + $"[{string.Join(", ", plan.Select(static segment => segment.FrameCount))}] with a "
+            + $"{last.ContextFrames}-frame carry";
+        return hasEndFrame
+            ? text + $"; end frame on segment {last.Index} at frame {last.FrameCount - 1} (output frame {total - 1})."
+            : text + ".";
+    }
+
+    /// <summary>Runs <paramref name="plan"/> through <paramref name="generateSegment"/> and assembles the new frames
+    /// and soundtrack, after refusing driving-audio conflicts before any segment runs. Nothing is cropped, so the
+    /// last segment's final frame is the delivered final frame.</summary>
+    /// <param name="drivingSampleRate">Rate the driving track is sliced at: the audio VAE encoder's own, so the slice
+    /// is resampled once. Unused without driving audio.</param>
+    internal static VideoGenerationResult RunChain(VideoRequest request,
+        IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed, int drivingSampleRate,
+        Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, VideoGenerationResult> generateSegment,
+        CancellationToken cancel)
+    {
+        RejectDrivingAudioConflicts(request);
         List<byte[]> assembled = [];
         List<float[]> assembledAudio = [];
         int sampleRate = 0, width = 0, height = 0;
@@ -1077,15 +1129,10 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         foreach (MiniMaxH3ChainPlanner.Segment segment in plan)
         {
             cancel.ThrowIfCancellationRequested();
-            if (segment.Index > 0)
-            {
-                ReleaseBetweenSegments();
-            }
-            VideoRequest segmentRequest = BuildSegmentRequest(request, segment, baseSeed,
+            bool isFinal = segment.Index == plan.Count - 1;
+            VideoRequest segmentRequest = BuildSegmentRequest(request, segment, isFinal, baseSeed, drivingSampleRate,
                 assembled, width, height, sampleRate, assembledAudio);
-            VideoGenerationResult result = GenerateOnce(segmentRequest, settings with { Frames = segment.FrameCount },
-                progress, cancel,
-                stepOffset: segment.Index * steps, totalSteps: plan.Count * steps);
+            VideoGenerationResult result = generateSegment(segmentRequest, segment);
             if (result.Frames.Count == 0)
             {
                 throw new InvalidOperationException(
@@ -1098,7 +1145,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             {
                 assembled.Add(result.Frames[i].Rgb);
             }
-            AppendSegmentAudio(assembledAudio, ref sampleRate, result.Audio, segment);
+            AppendSegmentAudio(assembledAudio, ref sampleRate, result.Audio, segment, isFinal);
         }
 
         AudioBuffer? audio = BuildChainAudio(assembledAudio, sampleRate);
@@ -1123,18 +1170,24 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         Logs.Info("[MiniMaxH3RecipePipeline] Chain phase unload: released cached weights before the next segment.");
     }
 
+    /// <summary>Seed of chain segment <paramref name="index"/>: the base seed offset by the index, kept in the
+    /// non-negative 31-bit range so a wrap past <see cref="int.MaxValue"/> still gives distinct seeds.</summary>
+    internal static long SegmentSeed(int baseSeed, int index) => ((long)baseSeed + index) & 0x7FFFFFFF;
+
     /// <summary>Derives one segment's request: its own length and seed, the previous tail as preserved source, and
-    /// the masks that pin it. Trim and boomerang are cleared so they apply once, to the assembly.</summary>
-    private static VideoRequest BuildSegmentRequest(VideoRequest request,
-        in MiniMaxH3ChainPlanner.Segment segment, int baseSeed, IReadOnlyList<byte[]> assembled,
-        int width, int height, int sampleRate, IReadOnlyList<float[]> assembledAudio)
+    /// the masks that pin it. Trim and boomerang are cleared so they apply once, to the assembly. The end frame is
+    /// pinned on the final segment only, whose last frame is the assembly's last.</summary>
+    internal static VideoRequest BuildSegmentRequest(VideoRequest request,
+        in MiniMaxH3ChainPlanner.Segment segment, bool isFinal, int baseSeed, int drivingSampleRate,
+        IReadOnlyList<byte[]> assembled, int width, int height, int sampleRate, IReadOnlyList<float[]> assembledAudio)
     {
         // Upstream draws fresh noise per segment; offsetting by the index keeps that independence deterministic.
         VideoRequest segmentRequest = request with
         {
             Frames = segment.FrameCount,
             ChainTotalFrames = null,
-            Seed = baseSeed + segment.Index,
+            Seed = SegmentSeed(baseSeed, segment.Index),
+            VideoEndFrame = isFinal ? request.VideoEndFrame : null,
             TrimVideoStartFrames = 0,
             TrimVideoEndFrames = 0,
             VideoBoomerang = false,
@@ -1149,8 +1202,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             {
                 Values = new float[MiniMaxH3Geometry.AudioLatentFrames(segment.FrameCount)],
                 Rate = MiniMaxH3Geometry.AudioLatentFps,
-                Source = SliceDrivingAudio(
-                    request.VideoAudioReference, assembled.Count - segment.ContextFrames, segment.FrameCount),
+                Source = SliceDrivingAudio(request.VideoAudioReference,
+                    assembled.Count - segment.ContextFrames, segment.FrameCount, drivingSampleRate),
             };
         }
         if (segment.Index == 0)
@@ -1158,12 +1211,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             return drivingMask is null ? segmentRequest : segmentRequest with { AudioDenoiseMask = drivingMask };
         }
 
-        // A guide or end frame belongs to the opening shot; re-applying it would fight the carried tail.
+        // A start image or guide belongs to the opening shot; re-applying it would fight the carried tail.
         IReadOnlyList<ImageData> tail = TailFrames(assembled, segment.ContextFrames, width, height);
         return segmentRequest with
         {
             InitImage = null,
-            VideoEndFrame = null,
             Guides = null,
             VideoDenoiseMask = new VideoDenoiseMask
             {
@@ -1179,11 +1231,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         };
     }
 
-    /// <summary>The stretch of the driving track this segment occupies, zero-filled past the end so a track shorter
-    /// than the video still lands on whole rows rather than failing the encoder's exact-length check.</summary>
-    private static AudioClip SliceDrivingAudio(AudioClip track, int startFrame, int frameCount)
+    /// <summary>The stretch of the driving track this segment occupies at <paramref name="rate"/>, zero-filled past the
+    /// track's own end so a track shorter than the video still lands on whole rows rather than failing the encoder's
+    /// exact-length check.</summary>
+    internal static AudioClip SliceDrivingAudio(AudioClip track, int startFrame, int frameCount, int rate)
     {
-        const int rate = 48_000;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rate);
         (float[] left, float[] right) = AudioClipCodec.DecodeStereo(track, rate);
         int start = (int)Math.Round(startFrame / (double)MiniMaxH3Geometry.Fps * rate);
         int count = (int)Math.Round(frameCount / (double)MiniMaxH3Geometry.Fps * rate);
@@ -1218,17 +1271,21 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         return tail;
     }
 
-    /// <summary>The last <paramref name="frameCount"/> frames of assembled audio, as a WAV clip the mask source reads.</summary>
-    private static AudioClip TailAudio(IReadOnlyList<float[]> assembledAudio, int sampleRate, int frameCount)
+    /// <summary>The last <paramref name="frameCount"/> frames of assembled audio, as a WAV clip the mask source reads.
+    /// Every segment that hands audio on covers its frames, so a short assembly is a broken invariant.</summary>
+    internal static AudioClip TailAudio(IReadOnlyList<float[]> assembledAudio, int sampleRate, int frameCount)
     {
         int wanted = (int)Math.Round(frameCount / (double)MiniMaxH3Geometry.Fps * sampleRate);
         int available = assembledAudio.Count == 0 ? 0 : assembledAudio[0].Length;
-        int take = Math.Min(wanted, available);
+        if (available < wanted)
+        {
+            throw new InvalidOperationException(
+                $"MiniMax-H3 chain needs {wanted} carried audio samples but only {available} have been assembled.");
+        }
         float[][] channels = new float[assembledAudio.Count][];
         for (int c = 0; c < assembledAudio.Count; c++)
         {
-            channels[c] = new float[wanted];
-            Array.Copy(assembledAudio[c], available - take, channels[c], 0, take);
+            channels[c] = assembledAudio[c][(available - wanted)..];
         }
         return new AudioClip
         {
@@ -1246,8 +1303,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// hands over across the protected head rather than butt-joining. A hard join puts the previous segment's own
     /// samples against audio that continues from the round trip of them instead, which is a step the waveform hears
     /// as a click even though the frames either side are the right content.</summary>
-    private static void AppendSegmentAudio(List<float[]> assembledAudio, ref int sampleRate,
-        AudioBuffer? segmentAudio, in MiniMaxH3ChainPlanner.Segment segment)
+    /// <remarks>Only the final segment may end short of its frames (a deficit length, at most 267 samples at 32 kHz),
+    /// and it is padded with silence at the very end. A short non-final segment would carry that gap into the next
+    /// segment's locked head, so it throws.</remarks>
+    internal static void AppendSegmentAudio(List<float[]> assembledAudio, ref int sampleRate,
+        AudioBuffer? segmentAudio, in MiniMaxH3ChainPlanner.Segment segment, bool isFinal)
     {
         if (segmentAudio is null || segmentAudio.IsEmpty)
         {
@@ -1267,6 +1327,13 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         int join = segment.ContextFrames == 0 ? 0
             : Math.Min((int)Math.Round(AudioJoinSeconds * sampleRate),
                 Math.Min(start, assembledAudio[0].Length));
+        int decoded = segmentAudio.FrameCount;
+        if (!isFinal && decoded < end)
+        {
+            throw new InvalidOperationException(
+                $"MiniMax-H3 chain segment {segment.Index} decoded {decoded} audio samples, short of the {end} its "
+                + $"{segment.FrameCount} frames need; a non-final segment must cover its frames.");
+        }
         for (int c = 0; c < assembledAudio.Count && c < segmentAudio.ChannelCount; c++)
         {
             float[] source = segmentAudio.Channels[c];
@@ -1750,7 +1817,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             + string.Join(", ", into.Select(static guide => guide.FrameIndex)) + ".");
     }
 
-    private static IReadOnlyList<PreparedGuide> PrepareGuides(VideoRequest request, int width, int height,
+    /// <summary>Merges the start image, end frame and arbitrary guides into one anchor per frame index, before any
+    /// VAE encode.</summary>
+    internal static IReadOnlyList<PreparedGuide> PrepareGuides(VideoRequest request, int width, int height,
         int frames, CancellationToken cancel)
     {
         SortedDictionary<int, GuideBuilder> merged = new SortedDictionary<int, GuideBuilder>();
