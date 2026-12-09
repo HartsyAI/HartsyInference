@@ -19,7 +19,8 @@ namespace HartsyInference.Diffusion.Models.Duo;
 /// <para>Each publish decodes <c>contextSteps + blockSteps + lookaheadSteps</c> steps to keep <c>blockSteps</c>. The cost relative to a decode
 /// of the block alone is therefore <c>(contextSteps + blockSteps + lookaheadSteps) / blockSteps</c>: about 4.7x at 32 context, 12 block and
 /// 12 lookahead steps.</para>
-/// <para>Upstream's audio chunk policy is not checked against upstream: parity is not run.</para></remarks>
+/// <para>Upstream decodes each block alone; the recipe's context and lookahead of zero are checked against it on a tiny decoder
+/// (<c>DuoCodecStreamParityTests</c>).</para></remarks>
 public sealed class DuoAudioStreamDecoder : IDisposable
 {
     private const int Channels = 2;
