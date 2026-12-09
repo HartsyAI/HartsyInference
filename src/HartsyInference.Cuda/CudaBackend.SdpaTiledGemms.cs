@@ -1,18 +1,30 @@
 namespace HartsyInference.Cuda;
 
-// Query-tiled F32 attention test and benchmark hooks: the per-head GEMM loops the strided-batched launches replaced, kept so a test can
-// run both on one backend and compare, and a probe between a tile's GEMMs so a test can throw mid-loop.
+// The query-tiled F32 attention core's two GEMM forms per tile: one strided-batched launch over every head in plain F32, or one
+// cublasGemmEx per head in SdpaF32Compute (the form the core had before the batched one), and the rule between them.
 public sealed partial class CudaBackend
 {
-    /// <summary>Test and benchmark hook: <see cref="SdpaTiledF32Core"/> issues one <c>cublasGemmEx</c> per head for QKᵀ and for PV,
-    /// as it did before the strided-batched launches, instead of one launch per tile for each.</summary>
-    internal bool SdpaTiledPerHeadGemmsForTest { get; set; }
+    /// <summary>Which GEMM form the tiled core runs: chosen per tile by <see cref="UsesBatchedGemms"/>, or forced by a test or benchmark.</summary>
+    internal enum TiledGemmForm { Auto, PerHead, Batched }
+
+    /// <summary>The smallest tile height, in query rows, at which the strided-batched form runs. Measured on an RTX 3060 at the H3 shape
+    /// (56 heads × 128, 5,120 keys): faster at 256 rows (1.37×), slower at 32 (0.88×), because the plain-F32 batched kernel loses to the
+    /// per-head TF32-permitted calls at small tile heights. Rows between are unmeasured, so they keep the per-head form until the
+    /// <c>SdpaTiledStridedBatchedSpeedTests</c> sweep places the crossover.</summary>
+    internal const long BatchedMinTileRows = 256;
+
+    /// <summary>Test and benchmark hook: forces one GEMM form for every tile; <see cref="TiledGemmForm.Auto"/> follows the rule.</summary>
+    internal TiledGemmForm SdpaTiledGemmFormForTest { get; set; }
 
     /// <summary>Test hook: called with the tile's first query row after each tile's QKᵀ, before its softmax.</summary>
     internal Action<long>? SdpaTiledTileProbeForTest { get; set; }
 
+    /// <summary>Whether a tile of <paramref name="tileRows"/> query rows runs the strided-batched form. The per-head form below it is the
+    /// core's form before the batched one, so a tile that falls back is neither slower nor less accurate than it was.</summary>
+    internal static bool UsesBatchedGemms(long tileRows) => tileRows >= BatchedMinTileRows;
+
     /// <summary>The per-head QKᵀ loop: <paramref name="qTile"/> is head 0's first query row of the tile.</summary>
-    private unsafe void TiledQkPerHeadForTest(ulong qTile, ulong pK, ulong scores, int heads, long rows, long skv, long d,
+    private unsafe void TiledQkPerHead(ulong qTile, ulong pK, ulong scores, int heads, long rows, long skv, long d,
         long strideQ, long strideK, long tileStride, float alpha)
     {
         float beta = 0f;
@@ -32,7 +44,7 @@ public sealed partial class CudaBackend
     }
 
     /// <summary>The per-head PV loop: <paramref name="oTile"/> is head 0's first output row of the tile.</summary>
-    private unsafe void TiledPvPerHeadForTest(ulong pV, ulong scores, ulong oTile, int heads, long rows, long skv, long d,
+    private unsafe void TiledPvPerHead(ulong pV, ulong scores, ulong oTile, int heads, long rows, long skv, long d,
         long strideV, long tileStride, long strideOut)
     {
         float one = 1f, zero = 0f;

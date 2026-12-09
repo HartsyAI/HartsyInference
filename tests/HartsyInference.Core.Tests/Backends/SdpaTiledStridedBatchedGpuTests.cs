@@ -10,7 +10,7 @@ using Xunit.Abstractions;
 namespace HartsyInference.Core.Tests.Backends;
 
 /// <summary>The query-tiled F32 attention core's strided-batched QKᵀ and PV launches against the per-head <c>cublasGemmEx</c> loops they
-/// replaced, on one backend through <see cref="CudaBackend.SdpaTiledPerHeadGemmsForTest"/>, at a pinned tile height so both arms run the
+/// replaced, on one backend through <see cref="CudaBackend.SdpaTiledGemmFormForTest"/>, each form forced for every tile whatever its height,, at a pinned tile height so both arms run the
 /// same tiles. Both arms are measured against exact (double) attention on the same inputs, with an error bound derived per shape by
 /// <see cref="TiledAttentionErrorModel"/>.</summary>
 /// <remarks>The strided-batched GEMMs run plain F32 in both modes; the per-head loop runs <c>SdpaF32Compute</c>, which cuBLAS takes as
@@ -192,7 +192,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
 
     private static Arm Run(CudaBackend backend, Operands ops, Case shape, bool perHead)
     {
-        backend.SdpaTiledPerHeadGemmsForTest = perHead;
+        backend.SdpaTiledGemmFormForTest = perHead ? CudaBackend.TiledGemmForm.PerHead : CudaBackend.TiledGemmForm.Batched;
         using Tensor output = new(ops.Query.Shape, ops.Query.DType);
         AttentionNumerics numerics = shape.Type == DType.F32 ? F32Only : F32Only with { Refused = F32Only.Refused & ~AttentionFormats.Bf16 };
         AttentionCall call = AttentionCall.FromScaledDotProductAttention(output, ops.Query, ops.Key, ops.Value, ops.Bias, ops.Scale, false)
@@ -211,7 +211,7 @@ public sealed class SdpaTiledStridedBatchedGpuTests(ITestOutputHelper log)
             finally
             {
                 rows = AttentionRowTally.End();
-                backend.SdpaTiledPerHeadGemmsForTest = false;
+                backend.SdpaTiledGemmFormForTest = CudaBackend.TiledGemmForm.Auto;
             }
             events = evidence.Snapshot();
         }

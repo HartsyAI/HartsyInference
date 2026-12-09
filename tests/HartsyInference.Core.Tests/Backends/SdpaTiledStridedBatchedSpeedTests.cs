@@ -10,8 +10,8 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Core.Tests.Backends;
 
-/// <summary>Times the query-tiled F32 attention core with its per-head GEMM loops (TF32 permitted, the engine default) against its
-/// strided-batched launches (always plain F32), on one backend
+/// <summary>Times the query-tiled F32 attention core with each GEMM form forced, per-head (TF32 permitted, the engine default) against
+/// strided-batched (always plain F32), over tile heights, so the box places <c>CudaBackend.BatchedMinTileRows</c>; on one backend
 /// with device-resident operands, alternating the arms so clock and thermal drift hit both. It asserts nothing about speed.</summary>
 [Trait("Category", "GpuBenchmark")]
 [Collection("SdpaKnobs")]
@@ -25,24 +25,32 @@ public sealed class SdpaTiledStridedBatchedSpeedTests(ITestOutputHelper log)
         Refused = AttentionFormats.F16 | AttentionFormats.Bf16 | AttentionFormats.Int8 | AttentionFormats.Fp8,
     };
 
-    /// <summary>MiniMax-H3-like: 56 heads of 128, a 4,096-row query chunk against 5,120 keys, at the 256-row identity tile, at a 32-row
-    /// tile (eight times the launches; where launch overhead shows), and with a per-head key bias, which still accumulates head by head.</summary>
+    /// <summary>The tile heights the sweep times, which bracket what <c>TileRows</c> picks for H3 on 12 GB and 24 GB cards.</summary>
+    private static readonly int[] Tiles = [16, 32, 64, 128, 256, 512];
+
+    /// <summary>MiniMax-H3-like: 56 heads of 128, a 4,096-row query chunk against 5,120 keys, at every tile height of the sweep.</summary>
     [CudaDeviceFact]
-    public void H3LikeShapePerHeadVersusStridedBatched()
-    {
-        Time("h3 tile256", 56, 4096, 5120, 128, tile: 256, bias: false);
-        Time("h3 tile32", 56, 4096, 5120, 128, tile: 32, bias: false);
-        Time("h3 tile256 keybias", 56, 4096, 5120, 128, tile: 256, bias: true);
-        // An odd key count, where the per-head loop's TF32-permitted GEMMs can take a different kernel.
-        Time("h3 tile256 oddkeys", 56, 4096, 5121, 128, tile: 256, bias: false);
-    }
+    public void H3LikeShapeTileSweep() => Sweep("h3", 56, 4096, 5120, 128, bias: false);
+
+    /// <summary>The H3-like shape with a per-head key bias, which still accumulates head by head.</summary>
+    [CudaDeviceFact]
+    public void H3LikeShapeKeyBiasTileSweep() => Sweep("h3 keybias", 56, 4096, 5120, 128, bias: true);
+
+    /// <summary>The H3-like shape with an odd key count, where the per-head calls' TF32-permitted GEMMs can take another kernel.</summary>
+    [CudaDeviceFact]
+    public void H3LikeShapeOddKeysTileSweep() => Sweep("h3 oddkeys", 56, 4096, 5121, 128, bias: false);
 
     /// <summary>A small call, where launches are most of the time, with an aligned and an odd key count.</summary>
     [CudaDeviceFact]
-    public void SmallShapePerHeadVersusStridedBatched()
+    public void SmallShapeTileSweep()
     {
-        Time("small tile64", 24, 1024, 1024, 64, tile: 64, bias: false);
-        Time("small tile64 oddkeys", 24, 1024, 1023, 64, tile: 64, bias: false);
+        Sweep("small", 24, 1024, 1024, 64, bias: false);
+        Sweep("small oddkeys", 24, 1024, 1023, 64, bias: false);
+    }
+
+    private void Sweep(string name, int heads, int sq, int skv, int d, bool bias)
+    {
+        foreach (int tile in Tiles) Time($"{name} tile{tile}", heads, sq, skv, d, tile, bias);
     }
 
     private void Time(string name, int heads, int sq, int skv, int d, int tile, bool bias)
@@ -75,8 +83,9 @@ public sealed class SdpaTiledStridedBatchedSpeedTests(ITestOutputHelper log)
             Assert.Equal(2L * (Rounds + 1), backend.SdpaTiledExecutionCount - tiledBefore);
 
             double old = Median(perHead), now = Median(batched);
+            string rule = CudaBackend.UsesBatchedGemms(Math.Min(tile, sq)) ? "batched" : "per-head";
             log.WriteLine($"{name} ({heads} heads x {d}, {sq} x {skv}): per-head {old:F2} ms, strided-batched {now:F2} ms (median of {Rounds}), "
-                + $"speedup {old / now:F2}x; per-head [{string.Join(", ", perHead.Select(t => t.ToString("F2")))}], "
+                + $"speedup {old / now:F2}x, the rule runs {rule}; per-head [{string.Join(", ", perHead.Select(t => t.ToString("F2")))}], "
                 + $"strided-batched [{string.Join(", ", batched.Select(t => t.ToString("F2")))}]");
         }
         finally
@@ -89,7 +98,7 @@ public sealed class SdpaTiledStridedBatchedSpeedTests(ITestOutputHelper log)
 
     private static double Once(CudaBackend backend, bool perHead, Tensor output, Tensor q, Tensor k, Tensor v, Tensor? mask, float scale)
     {
-        backend.SdpaTiledPerHeadGemmsForTest = perHead;
+        backend.SdpaTiledGemmFormForTest = perHead ? CudaBackend.TiledGemmForm.PerHead : CudaBackend.TiledGemmForm.Batched;
         try
         {
             backend.Sync();
@@ -100,7 +109,7 @@ public sealed class SdpaTiledStridedBatchedSpeedTests(ITestOutputHelper log)
         }
         finally
         {
-            backend.SdpaTiledPerHeadGemmsForTest = false;
+            backend.SdpaTiledGemmFormForTest = CudaBackend.TiledGemmForm.Auto;
         }
     }
 
