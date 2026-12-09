@@ -78,6 +78,7 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         int steps = input.Forced is null ? input.Tokens : Math.Min(input.Tokens, input.Forced.Count);
         long[] peakUsed = new long[stageBackends.Length];
 
+        int profileFrom = ReadPositive("QWEN4_PROFILE_FROM", 1);
         List<ProbeStep> records = new(steps);
         List<int> decoded = new(steps);
         List<int> fed = new(steps);
@@ -89,8 +90,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
             int[] next = input.Prompt;
             for (int step = 0; step < steps; step++)
             {
-                // With diagnostics.stageProfile on, the table covers the steps after the first (the prefill), reported below.
-                if (step == 1) StageProfiler.Reset();
+                // With diagnostics.stageProfile on, the table covers the steps from QWEN4_PROFILE_FROM (default 1, the first after the prefill).
+                if (step == profileFrom) StageProfiler.Reset();
                 long started = Stopwatch.GetTimestamp();
                 float[] logits;
                 if (recompute)
@@ -146,9 +147,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         output.WriteLine($"Qwen4 probe on {load.Device} ({record.Decode}): load {load.LoadMs / 1000:F1} s, prefill {prefillMs:F0} ms, "
             + $"{(msPerToken is double t ? $"{t:F1} ms/token" : "one step")}; decoded {string.Join(',', decoded)}");
         foreach (OffloadReport offload in record.Offload) output.WriteLine($"offload: {offload.Description}");
-        if (StageProfiler.Enabled && steps > 1)
+        if (StageProfiler.Enabled && steps > profileFrom)
         {
-            string stages = $"stage profile over {steps - 1} step(s) after the prefill (the scopes sync, so totals run slower than unprofiled):"
+            string stages = $"stage profile over the {steps - profileFrom} step(s) from step {profileFrom} (the scopes sync, so totals run slower than unprofiled):"
                 + Environment.NewLine + StageProfiler.Report();
             output.WriteLine(stages);
             if (outPath is not null) File.WriteAllText(Path.ChangeExtension(outPath, ".stages.tsv"), stages);

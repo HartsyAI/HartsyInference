@@ -254,6 +254,56 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(3 * layers * 128 * 16 * 4, Prefill(256) - Prefill(128));
     }
 
+    /// <summary>The trunk runs a long prompt in bounded passes and computes its per-layer embedding on the host, so the device prefill
+    /// charge stops growing with the context: past the pass bound it is flat, and the planner's 8,192-token floor costs under 2 GiB.</summary>
+    [Fact]
+    public void DemandReader_Qwen4_PrefillChargeIsBoundedByThePassSize()
+    {
+        long? Keys(string key) => key switch
+        {
+            "block_count" => 40,
+            "embedding_length" => 2048,
+            "attention.head_count" => 16,
+            "attention.head_count_kv" => 2,
+            "attention.key_length" => 256,
+            "attention.value_length" => 256,
+            "expert_count" => 256,
+            "expert_used_count" => 8,
+            "expert_feed_forward_length" => 768,
+            "hyper_connection.count" => 4,
+            "ple.ngram_size" => 3,
+            "ple.heads_per_ngram" => 8,
+            _ => null,
+        };
+        TextTensorInfo[] tensors =
+        [
+            new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 256L * 768 * 2048),
+            new("per_layer_token_embd.weight", DType.Q8_0, 128L * 1000, Width: 128),
+        ];
+
+        TextPlacementDemand small = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 64, includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand floor = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 8192, includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand huge = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 262_143, includeRedundantSplits: false, kvF16: false);
+
+        // A context under the bound pays per token; past it the charge is flat.
+        Assert.Equal(64 * small.PrefillBytesPerToken, small.PrefillBytes);
+        Assert.Equal(8192 * floor.PrefillBytesPerToken, floor.PrefillBytes);
+        Assert.Equal(huge.PrefillBytesBound, huge.PrefillBytes);
+        Assert.True(huge.PrefillBytes < 262_143 * huge.PrefillBytesPerToken);
+        Assert.InRange(floor.PrefillBytes, 1L << 30, 2L << 30);
+        Assert.InRange(huge.PrefillBytes, 1L << 30, 2L << 30);
+        // The host-side per-layer embedding adds nothing: 3 x layers x width per token would be 245,760 floats here.
+        Assert.True(floor.PrefillBytesPerToken < 100_000 * sizeof(float));
+    }
+
+    [Theory]
+    [InlineData(9_593_852_416L, 9_395_240_960L)]
+    [InlineData(9_607_811_584L, 9_395_240_960L)]
+    [InlineData(100L << 20, 100L << 20)]
+    [InlineData(1, 1)]
+    public void StableExpertBudget_RoundsDownTo256Mib_SoLoadsAgree(long bytes, long expected) =>
+        Assert.Equal(expected, TextService.StableExpertBudget(bytes));
+
     [Fact]
     public void HostRam_PerLayerTableStaysPacked_AndEveryShardCounts()
     {

@@ -1392,7 +1392,7 @@ public sealed partial class TextService : ITextService, IDisposable
                         + $"{denseGb} GB dense resident.");
                     slot.ExpertOffloads.Add(ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
                         trunk.EnumerateStageDenseGroups(stagePlan.StartLayer, stagePlan.EndLayer, s == plan.Count - 1),
-                        Math.Max(HostOnlyExpertCacheBytes, expertBudgets[s]), stagePlan.StartLayer, stagePlan.EndLayer,
+                        Math.Max(HostOnlyExpertCacheBytes, StableExpertBudget(expertBudgets[s])), stagePlan.StartLayer, stagePlan.EndLayer,
                         $"[TextService] Qwen4 stage {stagePlan.Device}"));
                 }
                 slot.CacheWeightCastsApplied = false;
@@ -2056,6 +2056,16 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
     /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
     /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
+    /// <summary>An expert cache size that two loads of one model agree on: <paramref name="bytes"/> rounded down to a multiple of 256 MiB.
+    /// The size read from free VRAM moves by a few MiB between loads, and with it which experts run on the device and which on the
+    /// host, whose kernels round differently: greedy output then differed between identical runs. Measured on a 24 GB card: ten loads
+    /// spread over 14 MiB, and two runs at one fixed size gave byte-identical logits.</summary>
+    internal static long StableExpertBudget(long bytes)
+    {
+        const long Step = 256L << 20;
+        return bytes < Step ? bytes : bytes - bytes % Step;
+    }
+
     private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
@@ -2066,6 +2076,10 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             budget = (long)fixedMb << 20;
             Logs.Info($"[TextService] Qwen4 expert cache fixed at {fixedMb} MiB (vram.qwen4ExpertCacheMb).");
+        }
+        else
+        {
+            budget = StableExpertBudget(budget);
         }
         if (budget <= 0)
         {

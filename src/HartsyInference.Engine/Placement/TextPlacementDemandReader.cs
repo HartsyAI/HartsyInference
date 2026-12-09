@@ -87,13 +87,24 @@ public static class TextPlacementDemandReader
             || archValue("hyper_connection.count") is not null;
         long hcCount = archValue("hyper_connection.count") ?? 1;
         long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
-        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount);
+        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount,
+            hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
         {
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
             SplitExpertOffload = qwen4 && experts > 0,
+            PrefillBytesBound = qwen4 ? Qwen4PrefillBound(heads, prefillPerToken) : long.MaxValue,
         };
+    }
+
+    /// <summary>The most device bytes a qwen4exp prefill holds. The trunk runs a long prompt in passes
+    /// (<see cref="Qwen4Model.PassRows"/>): a pass's attention scores are at most <see cref="Qwen4Model.PassMaskElements"/> per head, and
+    /// a pass is at most the square root of that many rows, each holding <paramref name="perRowBytes"/> of activations.</summary>
+    private static long Qwen4PrefillBound(long heads, long perRowBytes)
+    {
+        long maxPassRows = (long)Math.Sqrt(Qwen4Model.PassMaskElements);
+        return heads * Qwen4Model.PassMaskElements * sizeof(float) + maxPassRows * perRowBytes;
     }
 
     /// <summary>F32 activation bytes one prompt token holds during prefill, which runs the whole prompt in one pass
@@ -103,8 +114,9 @@ public static class TextPlacementDemandReader
     /// MoE token's experts. The widest FFN comes from the tensor headers, since a model may vary it by layer (Gemma-4). Gemma-4's
     /// per-layer embeddings are built for the whole prompt before the first layer and held across the layers: the direct gather,
     /// the projection and the per-layer results, each a token by per-layer-width by layer count, so three of them at the peak.</summary>
+    /// <param name="hostPle">The per-layer embedding is computed on the host and never reaches the device (qwen4exp), so it adds nothing here.</param>
     private static long PrefillBytesPerToken(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength, long residualGroups = 1)
+        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength, long residualGroups = 1, bool hostPle = false)
     {
         bool mla = archValue("attention.key_length_mla") is not null;
         long keyWidth = archValue("attention.key_length_mla") ?? keyLength;
@@ -125,7 +137,7 @@ public static class TextPlacementDemandReader
                     ffnWidth = Math.Max(ffnWidth, t.Elements / hidden);
             }
         }
-        long pleWidth = PleEmbedDim(tensors, archValue);
+        long pleWidth = hostPle ? 0 : PleEmbedDim(tensors, archValue);
         // The residual stream is one hidden-wide buffer per hyper-connection group (qwen4exp); other models keep one.
         return (residualGroups * hidden + hidden * 3 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
     }

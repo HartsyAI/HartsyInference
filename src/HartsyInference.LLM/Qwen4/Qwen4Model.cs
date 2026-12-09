@@ -608,13 +608,13 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     internal int ContextLimit { get; set; } = int.MaxValue;
 
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
-    internal const long PassMaskElements = 16L << 20;
+    public const long PassMaskElements = 16L << 20;
 
     /// <summary>Rows one pass may run when <paramref name="count"/> new rows follow <paramref name="start"/> carried ones: at most
     /// <paramref name="maxRows"/>, and few enough that the attention mask of the last pass (its rows times every row before it) stays within
     /// <see cref="PassMaskElements"/>. A one-pass prefill builds a mask of prompt times prompt elements, which passes the array limit near
     /// 46,000 tokens.</summary>
-    internal static int PassRows(int start, int count, int maxRows)
+    public static int PassRows(int start, int count, int maxRows)
     {
         long total = (long)start + count;
         return (int)Math.Max(1, Math.Min(maxRows, PassMaskElements / Math.Max(1, total)));
@@ -637,7 +637,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
-                    float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!);
+                    float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!, be);
                     for (int e = 0; e < x.Length; e++) x[e] += delta[e];
                 }
                 string p = Prefix + $"layers.{i}.";
