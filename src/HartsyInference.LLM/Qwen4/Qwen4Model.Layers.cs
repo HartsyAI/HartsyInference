@@ -165,28 +165,13 @@ public sealed partial class Qwen4Model
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
         using Tensor xT = h;
+        using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
+        using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
+        using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
+        using Tensor alphaT = Project(be, xT, T, Hv, la + "in_proj_a.weight");
+        using Tensor betaT = Project(be, xT, T, Hv, la + "in_proj_b.weight");
         using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
-        using Tensor zT = new(new TensorShape(T, valueDim), DType.F32);
-        using Tensor alphaT = new(new TensorShape(T, Hv), DType.F32);
-        using Tensor betaT = new(new TensorShape(T, Hv), DType.F32);
-        if (_m.ContainsKey(la + Qwen4ReferenceModel.FusedInProjKey))
-        {
-            // One product for the five input projections, rows [qk | v | z | beta | alpha]; the parts are cut from its columns.
-            using Tensor all = Project(be, xT, T, convDim + valueDim + 2 * Hv, la + Qwen4ReferenceModel.FusedInProjKey);
-            be.SliceLastDim(mixedT, all, 0);
-            be.SliceLastDim(zT, all, convDim);
-            be.SliceLastDim(betaT, all, convDim + valueDim);
-            be.SliceLastDim(alphaT, all, convDim + valueDim + Hv);
-        }
-        else
-        {
-            using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
-            using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
-            be.Linear(zT, xT, _m[la + "in_proj_z.weight"], null);
-            be.Linear(alphaT, xT, _m[la + "in_proj_a.weight"], null);
-            be.Linear(betaT, xT, _m[la + "in_proj_b.weight"], null);
-            be.Concat(mixedT, [qkRaw, vRaw], 1);
-        }
+        be.Concat(mixedT, [qkRaw, vRaw], 1);
 
         using Tensor qT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor kT = new(new TensorShape(T, keyDim), DType.F32);

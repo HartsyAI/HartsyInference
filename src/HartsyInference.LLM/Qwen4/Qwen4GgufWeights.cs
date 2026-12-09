@@ -90,30 +90,13 @@ internal static class Qwen4GgufWeights
                 // attn_qkv_gate = [qk | v | z] rows; the value rows are tiled and permuted to grouped order here (whole rows, so exact when packed).
                 Tensor qkvGate = Raw(t, b + "attn_qkv_gate.weight");
                 int qkRows = 2 * K * dk, vRows = Hv * dv;
-                Tensor qk = qkvGate.SliceRows(0, qkRows);
-                List<Tensor> untiled = [];
-                Tensor v = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows, vRows), 0, K, R, dv, untiled);
-                Tensor z = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows + vRows, vRows), 0, K, R, dv, untiled);
-                // ssm_beta_alpha = [beta | alpha] rows, both tiled. Stored like attn_qkv_gate, the five go into one matrix (whole rows moved, so
-                // exact); otherwise beta and alpha are widened (small) and kept apart.
-                Tensor betaAlphaRaw = Raw(t, b + "ssm_beta_alpha.weight");
-                if (betaAlphaRaw.DType == qkvGate.DType)
-                {
-                    Tensor beta = Qwen35Model.UntileRows(betaAlphaRaw.SliceRows(0, Hv), 0, K, R, 1, untiled);
-                    Tensor alpha = Qwen35Model.UntileRows(betaAlphaRaw.SliceRows(Hv, Hv), 0, K, R, 1, untiled);
-                    m[la + Qwen4ReferenceModel.FusedInProjKey] = Qwen4ReferenceModel.ConcatRows([qk, v, z, beta, alpha], owned);
-                    foreach (Tensor temporary in untiled) temporary.Dispose();
-                }
-                else
-                {
-                    m[la + "in_proj_qk.weight"] = qk;
-                    m[la + "in_proj_v.weight"] = v;
-                    m[la + "in_proj_z.weight"] = z;
-                    grouped.AddRange(untiled);
-                    float[] betaAlpha = F(t, b + "ssm_beta_alpha.weight");
-                    m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[..(Hv * d)], K, R, 1), Hv, d, owned);
-                    m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[(Hv * d)..], K, R, 1), Hv, d, owned);
-                }
+                m[la + "in_proj_qk.weight"] = qkvGate.SliceRows(0, qkRows);
+                m[la + "in_proj_v.weight"] = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows, vRows), 0, K, R, dv, grouped);
+                m[la + "in_proj_z.weight"] = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows + vRows, vRows), 0, K, R, dv, grouped);
+                // ssm_beta_alpha = [beta | alpha] rows, both tiled, BF16 on disk: widened (small).
+                float[] betaAlpha = F(t, b + "ssm_beta_alpha.weight");
+                m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[..(Hv * d)], K, R, 1), Hv, d, owned);
+                m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[(Hv * d)..], K, R, 1), Hv, d, owned);
                 // ssm_out is [d, Hv*dv] with tiled columns; a quantized one is widened to F16 by the column permutation.
                 m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(Raw(t, b + "ssm_out.weight"), K, R, dv, grouped);
 
