@@ -361,6 +361,8 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             Tensor input = referenceImages![i];
             (Tensor pix, int gt, int gh, int gw) = input.Shape.Rank == 4 ? processor.Preprocess(FrameViews(input))
                 : processor.Preprocess(input);
+            // ImageGrids gives every block a temporal extent of 1; the processor's frame-count check guarantees it.
+            System.Diagnostics.Debug.Assert(gt == 1, $"Vision block {i} preprocessed to {gt} temporal patches; M-RoPE assumes 1.");
             outputs[i] = new VisionResult(_vision.Forward(backend, pix, gt, gh, gw), gh, gw);
             pix.Dispose();
             if (outputs[i].Output.NumMergedTokens != presentation.VisionBlockTokenCounts[i])
@@ -451,9 +453,9 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         }
     }
 
-    /// <summary>The merged grid of each vision block, in sequence order. A block is one still or one temporal patch of
-    /// frames (the reserved-count check in <see cref="RunVisionTower"/> refuses anything longer), so its temporal
-    /// extent is 1.</summary>
+    /// <summary>The merged grid of each vision block, in sequence order. Its temporal extent is 1: a still preprocesses
+    /// to <c>gt = 1</c>, and <see cref="Qwen3VlImageProcessor"/> refuses a frame stack that is not exactly one temporal
+    /// patch, so a stack is <c>gt = 1</c> too (asserted in <see cref="RunVisionTower"/>).</summary>
     private MRopeImageGrid[] ImageGrids(VisionResult[] visionOut)
     {
         int merge = _visionConfig?.SpatialMergeSize ?? 2;

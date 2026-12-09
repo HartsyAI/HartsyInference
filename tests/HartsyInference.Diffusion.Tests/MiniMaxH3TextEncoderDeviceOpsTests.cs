@@ -12,20 +12,16 @@ namespace HartsyInference.Diffusion.Tests;
 /// below as the oracle), and a tiny encoder matches the output the host loops produced before the change.</summary>
 public sealed class MiniMaxH3TextEncoderDeviceOpsTests
 {
-    private const int ImageToken = 99;
-    private const int Vocab = 32;
-    private const int Hidden = 32;
-    private const int HeadDim = 16;
-    private const int QueryHeads = 4;
-    private const int KvHeads = 2;
-    private const int Mlp = 48;
-    private const int Layers = 2;
-    private static readonly int[] Section = [2, 3, 3];
-    private static readonly int[] TokenIds = [3, 17, 5, 29, 0, 11, 8, 23, 14];
+    private const int ImageToken = MiniMaxH3TinyTextEncoder.ImageToken;
+    private const int Hidden = MiniMaxH3TinyTextEncoder.Hidden;
+    private const int HeadDim = MiniMaxH3TinyTextEncoder.HeadDim;
 
-    /// <summary>Output of the tiny encoder below on the pre-change host path (<c>FlatToHeads</c>,
-    /// <c>ApplyRopeSplitHalf</c>, <c>HeadsToFlat</c>) on <see cref="CpuBackend"/>, as F32 bit patterns,
-    /// <c>[9, 32]</c> row-major.</summary>
+    /// <summary>Output of <see cref="MiniMaxH3TinyTextEncoder"/> on <see cref="CpuBackend"/> through the pre-change host
+    /// path (<c>FlatToHeads</c>, <c>ApplyRopeSplitHalf</c>, <c>HeadsToFlat</c> and the private M-RoPE builders), as F32
+    /// bit patterns, <c>[9, 32]</c> row-major. Captured at <c>29eed06c7</c>, the commit before the change, and
+    /// re-checked there: <see cref="TinyEncoder_MatchesTheHostPathOutput"/> uses only public API, so it compiles and
+    /// passes on that commit unchanged (with <see cref="RopeTables_BitEqualToTheHostBuilder"/> removed, which needs
+    /// the new internal builder).</summary>
     private const string HostPathOutput =
         "c003ed15bc6508a03e4b07983fa8f08cc03c951ec063c1d940586df1c041d41e3fb9a7cb3f9190f7bfae314340a874df" +
         "40981a37bfc88fcb3f8f8b0bbedf8d10bd9ab4a03ed1cd603f29d563bfbda1743fc89434bf5ee8a43f787e74bf671846" +
@@ -83,21 +79,22 @@ public sealed class MiniMaxH3TextEncoderDeviceOpsTests
     public void TinyEncoder_MatchesTheHostPathOutput()
     {
         using IBackend cpu = new CpuBackend();
-        Dictionary<string, Tensor> weights = TinyWeights();
+        Dictionary<string, Tensor> weights = MiniMaxH3TinyTextEncoder.Weights();
         try
         {
-            using MiniMaxH3TextEncoder encoder = new(ropeTheta: 10_000f, mropeSection: Section, imageTokenId: ImageToken);
-            encoder.LoadWeights(weights);
-            MiniMaxH3TextEncoder.Result result = encoder.Encode(cpu, Presentation());
+            using MiniMaxH3TextEncoder encoder = MiniMaxH3TinyTextEncoder.Create(weights);
+            MiniMaxH3TextEncoder.Result result = encoder.Encode(cpu, MiniMaxH3TinyTextEncoder.Presentation());
             using Tensor states = result.HiddenStates;
 
-            Assert.Equal(new TensorShape(TokenIds.Length, Hidden), states.Shape);
+            Assert.Equal(new TensorShape(MiniMaxH3TinyTextEncoder.TokenIds.Length, Hidden), states.Shape);
             ReadOnlySpan<float> got = states.AsSpan<float>();
             Assert.Equal(HostPathOutput.Length / 8, got.Length);
+            // Exact bits, stricter than the plan's 1e-6: on CPU the backend ops do the same float arithmetic as the host loops.
             for (int i = 0; i < got.Length; i++)
             {
-                float expected = BitConverter.Int32BitsToSingle(Convert.ToInt32(HostPathOutput.Substring(i * 8, 8), 16));
-                Assert.True(Math.Abs(got[i] - expected) <= 1e-6f, $"element {i}: {got[i]} vs host path {expected}");
+                int expected = Convert.ToInt32(HostPathOutput.Substring(i * 8, 8), 16);
+                Assert.True(expected == BitConverter.SingleToInt32Bits(got[i]),
+                    $"element {i}: {got[i]} vs host path {BitConverter.Int32BitsToSingle(expected)}");
             }
         }
         finally
@@ -107,8 +104,9 @@ public sealed class MiniMaxH3TextEncoderDeviceOpsTests
     }
 
     /// <summary>The host builder the encoder used before Core/Rope (<c>BuildRopeIndex</c> plus
-    /// <c>BuildInterleavedMropeTable</c>), verbatim apart from taking its inputs as arguments: a split-half table of
-    /// <c>seqLen · headDim/2</c> entries.</summary>
+    /// <c>BuildInterleavedMropeTable</c>), taking its inputs as arguments: a split-half table of <c>seqLen Â· headDim/2</c>
+    /// entries. An image run's length is <c>llmH Â· llmW</c> where the old code read the tower's merged-token count;
+    /// the two are equal for the <c>T = 1</c> blocks H3 produces.</summary>
     private static (float[] Cos, float[] Sin) HostTable(int[] tokenIds, (int H, int W)[] grids, int headDim, float ropeTheta,
         int[] mropeSection)
     {
@@ -175,55 +173,5 @@ public sealed class MiniMaxH3TextEncoderDeviceOpsTests
                 Assert.True(expected == BitConverter.SingleToInt32Bits(full[s * headDim + h + i]), $"row {s} pair {i} (second half)");
             }
         }
-    }
-
-    private static MiniMaxH3TextEncoding.Encoded Presentation() => new()
-    {
-        TokenIds = TokenIds,
-        ModalityTags = new int[TokenIds.Length],
-        TagRuns = [new MiniMaxH3TextEncoding.TagRun(0, TokenIds.Length, 0)],
-        VisionBlockTokenCounts = [],
-        TextSegments = ["tiny"],
-    };
-
-    private static Dictionary<string, Tensor> TinyWeights()
-    {
-        Random rng = new(1234);
-        Dictionary<string, Tensor> weights = new()
-        {
-            ["model.embed_tokens.weight"] = Uniform(rng, 1f, Vocab, Hidden),
-        };
-        for (int i = 0; i < Layers; i++)
-        {
-            string p = $"model.layers.{i}";
-            weights[$"{p}.input_layernorm.weight"] = Norm(rng, Hidden);
-            weights[$"{p}.post_attention_layernorm.weight"] = Norm(rng, Hidden);
-            weights[$"{p}.self_attn.q_norm.weight"] = Norm(rng, HeadDim);
-            weights[$"{p}.self_attn.k_norm.weight"] = Norm(rng, HeadDim);
-            weights[$"{p}.self_attn.q_proj.weight"] = Uniform(rng, 0.3f, QueryHeads * HeadDim, Hidden);
-            weights[$"{p}.self_attn.k_proj.weight"] = Uniform(rng, 0.3f, KvHeads * HeadDim, Hidden);
-            weights[$"{p}.self_attn.v_proj.weight"] = Uniform(rng, 0.3f, KvHeads * HeadDim, Hidden);
-            weights[$"{p}.self_attn.o_proj.weight"] = Uniform(rng, 0.3f, Hidden, QueryHeads * HeadDim);
-            weights[$"{p}.mlp.gate_proj.weight"] = Uniform(rng, 0.3f, Mlp, Hidden);
-            weights[$"{p}.mlp.up_proj.weight"] = Uniform(rng, 0.3f, Mlp, Hidden);
-            weights[$"{p}.mlp.down_proj.weight"] = Uniform(rng, 0.3f, Hidden, Mlp);
-        }
-        return weights;
-    }
-
-    private static Tensor Uniform(Random rng, float scale, long rows, long cols)
-    {
-        Tensor t = new(new TensorShape(rows, cols), DType.F32);
-        Span<float> s = t.AsSpan<float>();
-        for (int i = 0; i < s.Length; i++) s[i] = (float)(rng.NextDouble() * 2 - 1) * scale;
-        return t;
-    }
-
-    private static Tensor Norm(Random rng, int length)
-    {
-        Tensor t = new(new TensorShape(length), DType.F32);
-        Span<float> s = t.AsSpan<float>();
-        for (int i = 0; i < s.Length; i++) s[i] = 1f + (float)(rng.NextDouble() * 2 - 1) * 0.2f;
-        return t;
     }
 }
