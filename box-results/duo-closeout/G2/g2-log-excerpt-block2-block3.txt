@@ -1,0 +1,6 @@
+# G2 log excerpt: block 2 last step (8/80) through block 3 second step (10/80), lines 26..29 of g2.log.
+# The CLI log has no timestamps, so the timeline is in g2-samples.csv (epoch seconds, 5 s samples, full file committed beside this).
+  denoise [1/80]  denoise [2/80] 4588 ms  denoise [3/80] 4622 ms  denoise [4/80] 4528 ms  denoise [5/80] 9235 ms  denoise [6/80] 4581 ms  denoise [7/80] 4577 ms  denoise [8/80] 4601 ms[INF] [Duo] Device memory at a Video decode (weights placed in 33826 ms): free 7774 MB of 24082 MB, pool reserved 5440 MB (used 4101 MB), weights 9245 MB, activations 4101 MB.
+[INF] [Duo] Device memory at a Audio decode (weights placed in 38 ms): free 16744 MB of 24082 MB, pool reserved 5440 MB (used 4102 MB), weights 247 MB, activations 4102 MB.
+[INF] [CudnnPlanSearch] conv [ConvTranspose1d Cin=1024 Cout=512 kernel=9 stride=5 dtype=f32]: engine 25 is CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC -- skipped (numerics.cudnnDeterministic on), trying the next candidate.
+  denoise [9/80] 44690 ms  denoise [10/80] 4633 ms  denoise [11/80] 4638 ms  denoise [12/80] 4618 ms[INF] [Duo] Device memory at a Video decode (weights placed in 33475 ms): free 5628 MB of 24082 MB, pool reserved 7584 MB (used 5901 MB), weights 9245 MB, activations 5901 MB.
