@@ -16,11 +16,11 @@ public static unsafe class VaeTiling
     {
         int srcH = (int)source.Shape[2];
         int srcW = (int)source.Shape[3];
+        // The source is read first, so its own failure leaves nothing to release.
+        float* srcPtr = (float*)source.DataPointer;
         TensorShape tileShape = new TensorShape(batch, channels, tileH, tileW);
         Tensor tile = new Tensor(tileShape, DType.F32);
-
-        float* srcPtr = (float*)source.DataPointer;
-        float* dstPtr = (float*)tile.DataPointer;
+        float* dstPtr = HostPointerOrDispose(tile);
 
         for (int b = 0; b < batch; b++)
         {
@@ -41,6 +41,21 @@ public static unsafe class VaeTiling
         }
 
         return tile;
+    }
+
+    /// <summary>A new output's host buffer; the output is disposed when the buffer cannot be had, so a failed copy never
+    /// leaves its caller a tensor it does not know it owns.</summary>
+    private static float* HostPointerOrDispose(Tensor output)
+    {
+        try
+        {
+            return (float*)output.DataPointer;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Pads a tile to targetH x targetW with zeros (top-left aligned).</summary>
@@ -75,10 +90,9 @@ public static unsafe class VaeTiling
     public static Tensor CropTile(Tensor tile, int batch, int channels, int cropH, int cropW)
     {
         TensorShape croppedShape = new TensorShape(batch, channels, cropH, cropW);
-        Tensor cropped = new Tensor(croppedShape, DType.F32);
-
         float* srcPtr = (float*)tile.DataPointer;
-        float* dstPtr = (float*)cropped.DataPointer;
+        Tensor cropped = new Tensor(croppedShape, DType.F32);
+        float* dstPtr = HostPointerOrDispose(cropped);
         int srcW = (int)tile.Shape[3];
         int srcH = (int)tile.Shape[2];
 
