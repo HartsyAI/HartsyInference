@@ -17,7 +17,10 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 [Trait("Category", "GpuBenchmark")]
 public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
 {
-    private const int Context = 200, Warmup = 5, Steps = 20, LongRun = 200;
+    private const int Warmup = 5, Steps = 20, LongRun = 200;
+
+    // HARTSY_QWEN4_STEP_CONTEXT sets the prefill length (default 200); a short one makes the long run grow the caches and re-capture.
+    private static readonly int Context = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_STEP_CONTEXT"), out int c) ? c : 200;
 
     [Fact]
     public void DecodeStep_Audit()
