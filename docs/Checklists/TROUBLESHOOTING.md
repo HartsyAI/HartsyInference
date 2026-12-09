@@ -1552,7 +1552,7 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   limiter. Then `MemFree` and `Cached` (0.4 GiB and 40.8 GB: the host itself was full), the resident share of each DiT shard (8.0 to 8.3 GiB of
   20.0 GiB, the latest-read shards whole and the others at 2 to 4 percent), and the disk's read rate against the refault rate (220 to 270 MB/s against
   56,000 to 66,000 pages/s: every page read from disk refaulted). The Intent's GGUF cache stayed mapped and fully resident after its upload (16.7 GB; the process's
-  `RssFile` 19.8 GiB). A fix that gives those pages back is a draft (PR #1647) with no result for its on arm yet. This reading is of that one run; the
+  `RssFile` 19.8 GiB). A fix that gives those pages back is merged (PR #1647, 2026-12-07) with no result for its on arm yet. This reading is of that one run; the
   other slow runs (S1, J3, 416 to 537 s per chunk, cold DiT) were not diagnosed this way, and JOB B1c's 40G against 54G question stays open
   ([run](../Research/DUO_V1_WEIGHTS.md#conversations-on-released-weights-gpu-box-report-of-2026-12-05)).
 - **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
