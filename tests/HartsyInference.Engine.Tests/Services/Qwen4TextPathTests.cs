@@ -304,6 +304,16 @@ public sealed class Qwen4TextPathTests : IDisposable
     public void StableExpertBudget_RoundsDownTo256Mib_SoLoadsAgree(long bytes, long expected) =>
         Assert.Equal(expected, TextService.StableExpertBudget(bytes));
 
+    [Theory]
+    [InlineData(TextPlacementMode.Gpu, -1, true, true)]       // the whole model fits: resident experts, device-routed MoE
+    [InlineData(TextPlacementMode.Gpu, 0, true, false)]       // a fixed cache size (even zero) asks for the offload
+    [InlineData(TextPlacementMode.Gpu, 4096, true, false)]
+    [InlineData(TextPlacementMode.Offload, -1, true, false)]  // the planner chose offload
+    [InlineData(TextPlacementMode.Gpu, -1, false, false)]     // no CUDA backend: nothing to keep resident
+    [InlineData(null, -1, true, false)]                       // no plan: keep the offload
+    public void ResidentExperts_OnlyWhenTheWholeModelFitsAndNoCacheSizeIsFixed(TextPlacementMode? mode, int cacheMb, bool cuda, bool expected) =>
+        Assert.Equal(expected, TextService.UsesResidentQwen4Experts(mode, cacheMb, cuda));
+
     [Fact]
     public void HostRam_PerLayerTableStaysPacked_AndEveryShardCounts()
     {

@@ -1857,14 +1857,16 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ssm)
         {
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
-            slot.SsmModel = SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
+            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement) : null;
+            bool qwen4Resident = residentQwen4 is not null;
+            slot.SsmModel = residentQwen4 ?? SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
             // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
             if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
-            if (qwen4) AttachQwen4ExpertOffload(slot, backend, placement);
+            if (qwen4 && !qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
             slot.PlannedPlacement = placement;
@@ -2060,12 +2062,39 @@ public sealed partial class TextService : ITextService, IDisposable
         return bytes < Step ? bytes : bytes - bytes % Step;
     }
 
+    /// <summary>Whether a single-device qwen4exp load keeps every weight, routed experts included, resident on the device with no expert offload: the planner
+    /// chose <see cref="TextPlacementMode.Gpu"/> (the whole model fits) on a CUDA device and <c>vram.qwen4ExpertCacheMb</c> is unset (negative). Without an offload the
+    /// MoE layers route on the device and run the expert-indexed kernels. A null placement, <see cref="TextPlacementMode.Offload"/> and a fixed cache size keep the offload.</summary>
+    internal static bool UsesResidentQwen4Experts(TextPlacementMode? mode, int fixedCacheMb, bool cuda) =>
+        cuda && mode == TextPlacementMode.Gpu && fixedCacheMb < 0;
+
+    /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
+    /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
+    /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
+    /// model when the resident load took.</summary>
+    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement)
+    {
+        if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
+        try
+        {
+            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true });
+            Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
+            return model;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logs.Warning($"[TextService] Qwen4 resident load refused ({ex.Message}); loading with the expert offload instead.");
+            return null;
+        }
+    }
+
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
     /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
     /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
     private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
+        Logs.Info("[TextService] Qwen4 load: expert offload (dense weights resident, routed experts cached on the device with host fallback).");
         Qwen4Model trunk = qwen4Model.Trunk;
         long budget = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
         // vram.qwen4ExpertCacheMb fixes the size: the one read from free VRAM moves between loads, and the card/host split of experts with it.

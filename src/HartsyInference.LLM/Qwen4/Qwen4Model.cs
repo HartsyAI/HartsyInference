@@ -359,6 +359,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             List<KeyValuePair<string, Tensor>> matrices = StageMatrices(stage.StartLayer, stage.EndLayer, last, includeExperts: !expertsOffloaded);
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)
@@ -374,6 +375,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             if (options.PreloadExperts) backend.PreloadWeightGroups(PreloadGroups(matrices));
         }
+    }
+
+    /// <summary>Device bytes of the F32 parameter tensors (<see cref="_tensors"/>) decoder layers [<paramref name="start"/>, <paramref name="end"/>) read, plus the
+    /// final mixer's when <paramref name="last"/>: the gated-residual projections, about 1.4 GB on the 35B, which upload on first use and are not in the matrices.</summary>
+    private long StageParameterBytes(int start, int end, bool last)
+    {
+        long bytes = 0;
+        foreach (KeyValuePair<string, Tensor> kv in _tensors)
+        {
+            int layer = LayerOf(kv.Key);
+            bool mine = layer < 0 ? last : layer >= start && layer < end;
+            if (mine) bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+        }
+        return bytes;
     }
 
     /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.
