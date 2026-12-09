@@ -629,34 +629,37 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
-            float[] x = Embed(ids, T, imageTokenId, imageRows);
+            float[] x;
+            using (StageProfiler.Begin(_layerBackends[0], StageName, "embed")) x = Embed(ids, T, imageTokenId, imageRows);
             for (int i = 0; i < _cfg.NumLayers; i++)
             {
                 IBackend be = _layerBackends[i];
                 if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
                 {
+                    using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!);
                     for (int e = 0; e < x.Length; e++) x[e] += delta[e];
                 }
                 string p = Prefix + $"layers.{i}.";
 
                 // Attention (or Gated DeltaNet) behind the attention gated residual.
-                float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
-                ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
-                float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
-                x = Mix(be, x, attnInject, sub, T);
+                float[] attnIn = new float[T * _d], attnInject = new float[T * _n], sub;
+                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
+                using (StageProfiler.Begin(be, StageName, _cfg.IsLinear(i) ? "delta_net" : "attention"))
+                    sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
+                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, attnInject, sub, T);
 
                 // MoE behind the MLP gated residual.
-                float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
-                ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
-                float[] ffn = MoeLayer(mlpIn, T, i);
-                x = Mix(be, x, mlpInject, ffn, T);
+                float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n], ffn;
+                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
+                using (StageProfiler.Begin(be, StageName, "moe")) ffn = MoeLayer(mlpIn, T, i);
+                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, mlpInject, ffn, T);
 
                 streams?.Add((float[])x.Clone());
             }
 
             float[] final = new float[T * _d];
-            ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
+            using (StageProfiler.Begin(_outBackend, StageName, "gated_read")) ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
             return final;
         }
         catch
@@ -671,8 +674,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public float[] Project(float[] hidden, int rows)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
         return Lin(_outBackend, hidden, rows, _d, _V, "lm_head.weight");
     }
+
+    /// <summary>The <see cref="StageProfiler"/> prefix of this trunk's stages (<c>diagnostics.stageProfile</c>).</summary>
+    private const string StageName = "qwen4";
 
     /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="backend"/>: <paramref name="x"/> is <c>[rows, inDim]</c> host F32, the result
     /// <c>[rows, outDim]</c>. The weight is the matrix <paramref name="key"/> of the checkpoint, as held (packed or F32).</summary>
