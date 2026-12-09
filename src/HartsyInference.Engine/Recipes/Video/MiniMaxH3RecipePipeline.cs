@@ -206,7 +206,48 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private sealed record PreparedVideo(IReadOnlyList<byte[]> Frames, int Width, int Height, AudioClip? Soundtrack);
 
     /// <inheritdoc/>
+    /// <remarks>A cancel surfaces as <see cref="OperationCanceledException"/> once every exit path has released what the
+    /// request held (a chain's residency included) and the devices have finished the work it enqueued.</remarks>
     public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings,
+        IProgress<StepPreview>? progress, CancellationToken cancel)
+    {
+        try
+        {
+            return GenerateCore(request, settings, progress, cancel);
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            SyncAfterCancel();
+            Logs.Info("[MiniMaxH3RecipePipeline] Generation cancelled; its device work has finished and the request's "
+                + "tensors and chain residency are released. The loaded model stays as after a completed request.");
+            throw;
+        }
+    }
+
+    /// <summary>Waits for each device this pipeline uses, so a cancelled request's queued work is done before it is
+    /// reported. Best effort: a failure here is logged and must not replace the cancellation.</summary>
+    private void SyncAfterCancel()
+    {
+        List<IBackend> synced = new List<IBackend>(4);
+        foreach (IBackend? backend in (IBackend?[])[_backend, _pipeline.DitShardBackend, _vaeBackend, _textEncoderBackend])
+        {
+            if (backend is null || synced.Exists(seen => ReferenceEquals(seen, backend)))
+            {
+                continue;
+            }
+            synced.Add(backend);
+            try
+            {
+                backend.Sync();
+            }
+            catch (Exception ex)
+            {
+                Logs.Warning($"[MiniMaxH3RecipePipeline] A device sync after the cancel failed: {ex.Message}");
+            }
+        }
+    }
+
+    private VideoGenerationResult GenerateCore(VideoRequest request, VideoEffectiveSettings settings,
         IProgress<StepPreview>? progress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -450,7 +491,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     // labels them <Picture 1>/<Picture 2> ahead of the prompt — so the two conditioning paths agree.
                     // Guidance's unconditional branch: the negative prompt is plain text, no reference conditions.
                     (encoded, negative) = EncodePrompts(request.Prompt, conditions, visionInputs,
-                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency);
+                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel);
 
                     int textLength = (int)encoded!.HiddenStates.Shape[0];
                     int? negativeTextLength = negative is null ? null : (int)negative.HiddenStates.Shape[0];
@@ -461,7 +502,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                         residency.Needs = SegmentNeeds(inner, textLength, negativeTextLength, keepAfter, residency);
                     }
                     result = _pipeline.Generate(encoded.HiddenStates, inner, encoded.TagRuns, bridge,
-                        negative?.HiddenStates, negative?.TagRuns, residency);
+                        negative?.HiddenStates, negative?.TagRuns, residency, cancel);
                 }
                 finally
                 {
@@ -476,7 +517,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 condAudioRows?.Dispose();
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancel.IsCancellationRequested)
         {
             Logs.Error("[MiniMaxH3RecipePipeline] Generation failed.", ex);
             throw;
@@ -761,7 +802,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// the encoder is made resident only around the misses, and not at all on a full hit.</summary>
     private (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) EncodePrompts(string prompt,
         IReadOnlyList<MiniMaxH3TextEncoding.Condition> conditions, IReadOnlyList<Tensor> visionInputs, string? negativeText,
-        MiniMaxH3ChainResidency? residency = null)
+        MiniMaxH3ChainResidency? residency, CancellationToken cancel)
     {
         // A cache miss makes the encoder resident; a DiT a chain kept on that device goes first, as it would have been
         // freed after the previous denoise without the chain residency. A full hit keeps it.
@@ -773,9 +814,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 HartsyInference.Core.Configuration.KnobStore.Generation);
         return MiniMaxH3PromptEncodes.Resolve(_promptCache,
             new MiniMaxH3PromptEncodes.Encode(positive.Key,
-                () => _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision)),
+                () => _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision, cancel)),
             negative is null ? null : new MiniMaxH3PromptEncodes.Encode(negative.Key,
-                () => _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision)),
+                () => _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision, cancel)),
             preload: () =>
             {
                 if (sharesDitDevice)
@@ -848,12 +889,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 weights.EnsureVideo();
                 foreach (ImageData image in images)
                 {
-                    assembled.Add(EncodeReferenceImage(image, width, height, referenceSizing));
+                    assembled.Add(EncodeReferenceImage(image, width, height, referenceSizing, cancel));
                 }
                 for (int i = 0; i < prepared.Count; i++)
                 {
                     using Tensor latent = _videoVaeEncoder!.EncodeRgbClip(
-                        _vaeBackend, prepared[i].Frames, prepared[i].Width, prepared[i].Height);
+                        _vaeBackend, prepared[i].Frames, prepared[i].Width, prepared[i].Height, cancel);
                     videoRows[i] = MiniMaxH3Latents.PackVideo(latent, _config);
                     videoLatentT[i] = (int)latent.Shape[2];
                 }
@@ -870,13 +911,13 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     {
                         continue;
                     }
-                    (Tensor rows, int refAudioT) = EncodeAudioRows(prepared[i].Soundtrack!);
+                    (Tensor rows, int refAudioT) = EncodeAudioRows(prepared[i].Soundtrack!, cancel);
                     soundtrackRows[i] = rows;
                     soundtrackT[i] = refAudioT;
                 }
                 foreach (AudioClip clip in audios)
                 {
-                    audioRefs.Add(EncodeReferenceAudio(clip));
+                    audioRefs.Add(EncodeReferenceAudio(clip, cancel));
                 }
                 _vaeBackend.Sync();
             }
@@ -1061,11 +1102,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>VAE-encodes one reference image at the profile-controlled canvas while preserving its aspect.</summary>
-    private Reference EncodeReferenceImage(ImageData image, int width, int height, VideoReferenceSizing sizing)
+    private Reference EncodeReferenceImage(ImageData image, int width, int height, VideoReferenceSizing sizing,
+        CancellationToken cancel)
     {
         (int tw, int th) = ReferenceCanvas(image.Width, image.Height, width, height, sizing);
         byte[] rgb = VideoRecipeUtils.ResizeRgb24(image, tw, th);
-        Tensor latent = _videoVaeEncoder!.EncodeRgbFrame(_vaeBackend, rgb, tw, th);
+        Tensor latent = _videoVaeEncoder!.EncodeRgbFrame(_vaeBackend, rgb, tw, th, cancel);
         try
         {
             return new Reference(
@@ -1083,8 +1125,10 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>VAE-encodes a clip to packed audio rows plus its latent length. Shared by standalone reference audio and by a reference video's soundtrack, which folds into that video's block instead of becoming its own.</summary>
-    private (Tensor Rows, int RefAudioT) EncodeAudioRows(AudioClip clip)
+    /// <remarks>The audio encode does not observe <paramref name="cancel"/>; it is checked once before it.</remarks>
+    private (Tensor Rows, int RefAudioT) EncodeAudioRows(AudioClip clip, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         (float[] left, float[] right) = AudioClipCodec.DecodeStereo(clip, _audioVaeEncoder!.Config.SampleRate);
         using Tensor wave = new Tensor(new TensorShape(1, 2, left.Length), DType.F32);
         float* wp = (float*)wave.DataPointer;
@@ -1098,9 +1142,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>Encodes a standalone reference clip. It carries no vision block — the presentation is the <c>&lt;Audio j&gt;</c> label alone.</summary>
-    private Reference EncodeReferenceAudio(AudioClip clip)
+    private Reference EncodeReferenceAudio(AudioClip clip, CancellationToken cancel)
     {
-        (Tensor rows, int refAudioT) = EncodeAudioRows(clip);
+        (Tensor rows, int refAudioT) = EncodeAudioRows(clip, cancel);
         return new Reference(
             new MiniMaxH3RefBlock { Kind = "audio", RefAudioT = refAudioT },
             [MiniMaxH3TextEncoding.Audio()])
@@ -1587,7 +1631,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 IReadOnlyList<byte[]> sourceFrames = PrepareVideoMaskSource(mask, width, height, frames, cancel);
                 weights.EnsureVideo();
                 using Tensor latent = _videoVaeEncoder.EncodeRgbClip(
-                    _vaeBackend, sourceFrames, width, height);
+                    _vaeBackend, sourceFrames, width, height, cancel);
                 videoSourceRows = MiniMaxH3Latents.PackVideo(latent, _config);
                 _vaeBackend.Sync();
                 if (videoSourceRows.Shape[0] != videoMaskRows.Length)
@@ -1613,7 +1657,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                         "MiniMax-H3 audio denoise masks require an audio VAE that carries its encoder half.");
                 }
                 weights.EnsureAudio();
-                audioSourceRows = EncodeAudioMaskSource(mask.Source, audioT);
+                audioSourceRows = EncodeAudioMaskSource(mask.Source, audioT, cancel);
                 _vaeBackend.Sync();
                 if (audioSourceRows.Shape[0] != audioMaskRows.Length)
                 {
@@ -1806,8 +1850,9 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         return sourceFrames;
     }
 
-    private unsafe Tensor EncodeAudioMaskSource(AudioClip source, int targetAudioT)
+    private unsafe Tensor EncodeAudioMaskSource(AudioClip source, int targetAudioT, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         (float[] left, float[] right) = AudioClipCodec.DecodeStereo(source, _audioVaeEncoder!.Config.SampleRate);
         int samples = checked(targetAudioT * _audioVaeEncoder.SamplesPerLatentFrame);
         using Tensor waveform = new Tensor(new TensorShape(1, 2, samples), DType.F32);
@@ -1878,8 +1923,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                         continue;
                     }
                     using Tensor latent = visual.Count == 1
-                        ? _videoVaeEncoder!.EncodeRgbFrame(_vaeBackend, visual[0], width, height)
-                        : _videoVaeEncoder!.EncodeRgbClip(_vaeBackend, visual, width, height);
+                        ? _videoVaeEncoder!.EncodeRgbFrame(_vaeBackend, visual[0], width, height, cancel)
+                        : _videoVaeEncoder!.EncodeRgbClip(_vaeBackend, visual, width, height, cancel);
                     videoRows[i] = MiniMaxH3Latents.PackVideo(latent, _config);
                     videoLatentFrames[i] = checked(((int)latent.Shape[2] + _config.PatchT - 1) / _config.PatchT);
                     if (guides[i].PresentToVisionEncoder)
@@ -1900,7 +1945,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     {
                         continue;
                     }
-                    (Tensor encodedRows, int encodedT) = EncodeAudioRows(guides[i].Audio!);
+                    (Tensor encodedRows, int encodedT) = EncodeAudioRows(guides[i].Audio!, cancel);
                     int remaining = MiniMaxH3Masking.GuideAudioLatentFrames(
                         targetAudioT, guides[i].FrameIndex);
                     int keep = Math.Min(encodedT, remaining);
@@ -2125,7 +2170,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             IReadOnlyList<byte[]> controlFrames = DecodeControlFrames(
                 control.Video, width, height, frames, cancel);
             using Tensor controlLatent = _videoVaeEncoder.EncodeRgbClip(
-                _vaeBackend, controlFrames, width, height);
+                _vaeBackend, controlFrames, width, height, cancel);
             ValidateControlLatent(controlLatent, targetLatentT, targetLatentH, targetLatentW, "control");
 
             Tensor? visibility = null;
@@ -2140,7 +2185,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     IReadOnlyList<byte[]> sourceFrames = DecodeControlFrames(
                         control.MaskedSource!, width, height, frames, cancel);
                     sourceLatent = _videoVaeEncoder.EncodeRgbClip(
-                        _vaeBackend, sourceFrames, width, height);
+                        _vaeBackend, sourceFrames, width, height, cancel);
                     ValidateControlLatent(sourceLatent, targetLatentT, targetLatentH, targetLatentW,
                         "masked source");
                 }

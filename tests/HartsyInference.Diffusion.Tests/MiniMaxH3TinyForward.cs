@@ -36,7 +36,7 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
     /// <summary>The chunk height the chunked route forces; 15 rows give three full chunks and a 3-row tail.</summary>
     public const int ChunkRows = 4;
 
-    private const int Layers = 2, CurveGrid = 5;
+    private const int CurveGrid = 5;
     private readonly MiniMaxH3PackedLayout _layout = new(textLen: 5, latentT: 1, latentH: 4, latentW: 4, audioT: 3);
     private readonly Tensor _text, _video, _audio, _cos, _sin;
     private readonly float[] _timesteps = [0.7f, 0.2f];
@@ -47,10 +47,11 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
         [MiniMaxH3SegmentKind.Video] = 1,
     };
 
-    public MiniMaxH3TinyForward(MiniMaxH3TinyRoute route)
+    /// <param name="layers">DiT blocks; the sharded route splits after the first.</param>
+    public MiniMaxH3TinyForward(MiniMaxH3TinyRoute route, int layers = 2)
     {
         Route = route;
-        Transformer = Build(route);
+        Transformer = Build(route, layers);
         int textWidth = route == MiniMaxH3TinyRoute.TextAtHidden ? MiniMaxH3DuoForwardTests.Hidden : MiniMaxH3DuoForwardTests.TextDim;
         _text = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(5, textWidth), MiniMaxH3DuoForwardTests.Values(2, 5 * textWidth));
         _video = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(4, MiniMaxH3DuoForwardTests.VideoIn),
@@ -73,8 +74,10 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
     public (Tensor Video, Tensor Audio) Run() => Run(Primary, Route == MiniMaxH3TinyRoute.Sharded ? Shard : null);
 
     /// <summary>Runs one forward on the given backends: <paramref name="shard"/> takes blocks 1 and later when it is not null.
-    /// <paramref name="videoTimestepRows"/> replaces the route's per-token video timestep rows (4 rows, one per video token).</summary>
-    public (Tensor Video, Tensor Audio) Run(IBackend primary, IBackend? shard, int[]? videoTimestepRows = null)
+    /// <paramref name="videoTimestepRows"/> replaces the route's per-token video timestep rows (4 rows, one per video token).
+    /// <paramref name="cancel"/> goes to the planned forwards, which the released entry points run with the default token.</summary>
+    public (Tensor Video, Tensor Audio) Run(IBackend primary, IBackend? shard, int[]? videoTimestepRows = null,
+        CancellationToken cancel = default)
     {
         bool chunked = Route == MiniMaxH3TinyRoute.Chunked;
         if (chunked)
@@ -85,6 +88,14 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
         {
             int[]? videoRows = videoTimestepRows ?? (Route == MiniMaxH3TinyRoute.DenseTimestepRows ? [0, 1, 1, 0] : null);
             int[]? audioRows = Route == MiniMaxH3TinyRoute.DenseTimestepRows ? [1, 1, 0, 0, 1, 0] : null;
+            if (cancel.CanBeCanceled)
+            {
+                return shard is null
+                    ? Transformer.ForwardPlanned(primary, _layout, _video, _audio, _text, _cos, _sin, _timesteps, _timestepRowOf,
+                        videoTimestepRows: videoRows, audioTimestepRows: audioRows, cancel: cancel)
+                    : Transformer.ForwardShardedPlanned(primary, shard, _layout, _video, _audio, _text, _cos, _sin, _timesteps,
+                        _timestepRowOf, splitBlock: 1, videoTimestepRows: videoRows, audioTimestepRows: audioRows, cancel: cancel);
+            }
             return shard is null
                 ? Transformer.Forward(primary, _layout, _video, _audio, _text, _cos, _sin, _timesteps, _timestepRowOf,
                     videoTimestepRows: videoRows, audioTimestepRows: audioRows)
@@ -107,16 +118,16 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
         return [.. v, .. a];
     }
 
-    private static MiniMaxH3Transformer Build(MiniMaxH3TinyRoute route)
+    private static MiniMaxH3Transformer Build(MiniMaxH3TinyRoute route, int layers)
     {
         if (route != MiniMaxH3TinyRoute.CurveTable)
         {
-            return MiniMaxH3DuoForwardTests.Transformer(Layers);
+            return MiniMaxH3DuoForwardTests.Transformer(layers);
         }
         MiniMaxH3Transformer transformer = new(new MiniMaxH3Config
         {
             HiddenSize = MiniMaxH3DuoForwardTests.Hidden,
-            NumLayers = Layers,
+            NumLayers = layers,
             TokenRefinerNumLayers = 1,
             NumAttentionHeads = MiniMaxH3DuoForwardTests.Heads,
             AttentionHeadDim = MiniMaxH3DuoForwardTests.HeadDim,
@@ -129,7 +140,7 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
             TimeEmbedDim = MiniMaxH3DuoForwardTests.TimeEmbedDim,
             AdalnCurveGrid = CurveGrid,
         });
-        Dictionary<string, Tensor> weights = MiniMaxH3DuoForwardTests.Weights(Layers);
+        Dictionary<string, Tensor> weights = MiniMaxH3DuoForwardTests.Weights(layers);
         weights["adaln_t_table"] = MiniMaxH3DuoForwardTests.MakeTensor(
             new TensorShape(CurveGrid, MiniMaxH3DuoForwardTests.TimeEmbedDim),
             MiniMaxH3DuoForwardTests.Values(30, CurveGrid * MiniMaxH3DuoForwardTests.TimeEmbedDim));

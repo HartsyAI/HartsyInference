@@ -1,0 +1,95 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Tests.Duo;
+using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Video.Pipelines;
+
+namespace HartsyInference.Diffusion.Tests;
+
+/// <summary>The MiniMax-H3 recipe on tiny synthetic weights, registrable under a test family so a request goes through the
+/// engine's video service as the CLI and the server send it: a three-layer F32 Qwen3-VL text tower over the full Qwen vocabulary
+/// (width 5, the test DiT's text width), the two-block test DiT and the Duo fixture's tiny video VAE decoder. No encoders and no
+/// audio VAE, so it takes text-to-video requests only.</summary>
+internal sealed class MiniMaxH3TinyRecipe(string family) : IVideoRecipe
+{
+    /// <summary>Text tower layers: enough that a cancel can land between two of them.</summary>
+    public const int TextLayers = 3;
+
+    private const int TextHeadDim = 4, TextInner = 4, Vocab = 151_936;
+    private readonly MiniMaxH3Recipe _metadata = new();
+
+    public string Name => family;
+
+    public VideoDefaults Defaults => _metadata.Defaults;
+
+    public VideoConstraints Constraints => _metadata.Constraints;
+
+    public VideoFeatures Supports => _metadata.Supports;
+
+    public bool Matches(string familyId) => string.Equals(familyId, family, StringComparison.OrdinalIgnoreCase);
+
+    public IVideoRecipePipeline Construct(RecipeContext context) => BuildPipeline(context.Backend);
+
+    /// <summary>The tiny recipe pipeline on <paramref name="backend"/>; it owns every component it is built from.</summary>
+    public static MiniMaxH3RecipePipeline BuildPipeline(IBackend backend)
+    {
+        SafeTensorsLoader vaeWeights = new();
+        vaeWeights.Load(Path.Combine("Fixtures/Duo", "duo_l3b_codec_stream.safetensors"));
+        MiniMaxH3Transformer transformer = MiniMaxH3TinyPipeline.BuildTransformer();
+        MiniMaxH3Pipeline pipeline = new(backend, transformer, MiniMaxH3TinyPipeline.BuildDecoder(vaeWeights, tileSize: 32),
+            audioVae: null);
+        TextTower text = BuildTextEncoder();
+        return new MiniMaxH3RecipePipeline(backend, pipeline, transformer.Config, text.Encoder, new Qwen2Tokenizer(),
+            [vaeWeights, text]);
+    }
+
+    /// <summary>A loaded tiny text tower and the tensors it borrows; dispose the tower first, then this.</summary>
+    public static TextTower BuildTextEncoder()
+    {
+        Dictionary<string, Tensor> weights = new()
+        {
+            ["model.embed_tokens.weight"] = Make(new TensorShape(Vocab, MiniMaxH3DuoForwardTests.TextDim), 60),
+        };
+        int width = MiniMaxH3DuoForwardTests.TextDim;
+        for (int i = 0; i < TextLayers; i++)
+        {
+            string p = $"model.layers.{i}";
+            weights[$"{p}.input_layernorm.weight"] = Make(new TensorShape(width), 61 + i);
+            weights[$"{p}.post_attention_layernorm.weight"] = Make(new TensorShape(width), 64 + i);
+            weights[$"{p}.self_attn.q_norm.weight"] = Make(new TensorShape(TextHeadDim), 67 + i);
+            weights[$"{p}.self_attn.k_norm.weight"] = Make(new TensorShape(TextHeadDim), 70 + i);
+            weights[$"{p}.self_attn.q_proj.weight"] = Make(new TensorShape(TextHeadDim, width), 73 + i);
+            weights[$"{p}.self_attn.k_proj.weight"] = Make(new TensorShape(TextHeadDim, width), 76 + i);
+            weights[$"{p}.self_attn.v_proj.weight"] = Make(new TensorShape(TextHeadDim, width), 79 + i);
+            weights[$"{p}.self_attn.o_proj.weight"] = Make(new TensorShape(width, TextHeadDim), 82 + i);
+            weights[$"{p}.mlp.gate_proj.weight"] = Make(new TensorShape(TextInner, width), 85 + i);
+            weights[$"{p}.mlp.up_proj.weight"] = Make(new TensorShape(TextInner, width), 88 + i);
+            weights[$"{p}.mlp.down_proj.weight"] = Make(new TensorShape(width, TextInner), 91 + i);
+        }
+        MiniMaxH3TextEncoder encoder = new(mropeSection: [1, 1, 0]);
+        encoder.LoadWeights(weights);
+        return new TextTower(encoder, weights);
+    }
+
+    private static Tensor Make(TensorShape shape, int seed) =>
+        MiniMaxH3DuoForwardTests.MakeTensor(shape, MiniMaxH3DuoForwardTests.Values(seed, (int)shape.ElementCount, 0.5f));
+
+    /// <summary>A tiny text tower and the weight tensors it reads.</summary>
+    internal sealed class TextTower(MiniMaxH3TextEncoder encoder, Dictionary<string, Tensor> weights) : IDisposable
+    {
+        public MiniMaxH3TextEncoder Encoder { get; } = encoder;
+
+        public void Dispose()
+        {
+            foreach (Tensor tensor in weights.Values)
+            {
+                tensor.Dispose();
+            }
+        }
+    }
+}

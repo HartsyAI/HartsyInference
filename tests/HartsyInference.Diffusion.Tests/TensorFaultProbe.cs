@@ -11,18 +11,27 @@ internal sealed class InjectedTensorFault(string message) : Exception(message);
 /// at <see cref="FailAtEvent"/> or wherever <see cref="FailWhen"/> says, and counts each tensor's <see cref="Tensor.Dispose"/>
 /// calls so a test can check that every tensor created before the fault was disposed exactly once.</summary>
 /// <remarks>Other threads' tensors are ignored: the static seam sees every test in the process. Use it from a test in a
-/// non-parallel collection anyway, so another test cannot install a probe of its own meanwhile.</remarks>
+/// non-parallel collection anyway, so another test cannot install a probe of its own meanwhile. With
+/// <c>followAsyncFlow</c> it watches the installing execution context instead of the thread, so a call the code under test
+/// moves to the thread pool (<c>Task.Run</c>) is watched too; that call must not run alongside other watched work.</remarks>
 internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
 {
+    private static readonly AsyncLocal<TensorFaultProbe?> Flow = new();
     private readonly int _thread = Environment.CurrentManagedThreadId;
+    private readonly bool _followAsyncFlow;
     private readonly Dictionary<Tensor, Record> _records = new(ReferenceEqualityComparer.Instance);
     private readonly List<Record> _order = [];
 
-    public TensorFaultProbe()
+    public TensorFaultProbe(bool followAsyncFlow = false)
     {
         if (Tensor.LifetimeProbe is not null)
         {
             throw new InvalidOperationException("Another tensor lifetime probe is installed.");
+        }
+        _followAsyncFlow = followAsyncFlow;
+        if (followAsyncFlow)
+        {
+            Flow.Value = this;
         }
         Tensor.LifetimeProbe = this;
     }
@@ -51,7 +60,7 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
 
     public override void OnCreated(Tensor tensor)
     {
-        if (Environment.CurrentManagedThreadId != _thread)
+        if (!Watches())
         {
             return;
         }
@@ -63,7 +72,7 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
 
     public override void OnMaterializing(Tensor tensor)
     {
-        if (Environment.CurrentManagedThreadId == _thread)
+        if (Watches())
         {
             Tick(creation: false, tensor);
         }
@@ -71,7 +80,7 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
 
     public override void OnDisposed(Tensor tensor, bool alreadyDisposed)
     {
-        if (Environment.CurrentManagedThreadId == _thread && _records.TryGetValue(tensor, out Record? record))
+        if (Watches() && _records.TryGetValue(tensor, out Record? record))
         {
             record.Disposals++;
         }
@@ -100,7 +109,13 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
         {
             Tensor.LifetimeProbe = null;
         }
+        if (ReferenceEquals(Flow.Value, this))
+        {
+            Flow.Value = null;
+        }
     }
+
+    private bool Watches() => _followAsyncFlow ? ReferenceEquals(Flow.Value, this) : Environment.CurrentManagedThreadId == _thread;
 
     private void Tick(bool creation, Tensor tensor)
     {

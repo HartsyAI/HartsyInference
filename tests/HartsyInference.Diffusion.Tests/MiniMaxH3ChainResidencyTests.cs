@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Music;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Tests.Duo;
@@ -458,23 +459,19 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
     private readonly SafeTensorsLoader _vaeWeights = new();
     private const int MaxSegments = 3;
     private readonly Tensor _text;
+    private readonly List<Tensor> _widened = [];
 
     /// <summary>Each later segment's carried-tail source rows, made before any test probe so a fault sweep sees only the pipeline's tensors.</summary>
     private readonly List<(Tensor Video, Tensor Audio)> _sources = [];
 
     /// <param name="preloadTransformer">False builds the streamed-DiT pipeline, whose denoise leaves whatever the backend cached.</param>
-    public MiniMaxH3TinyPipeline(IBackend backend, bool preloadTransformer = true)
+    /// <param name="withAudio">Also decode the soundtrack, with the Duo fixture's tiny audio VAE decoder.</param>
+    public MiniMaxH3TinyPipeline(IBackend backend, bool preloadTransformer = true, bool withAudio = false)
     {
-        // The forward tests pass their own RoPE tables; the pipeline builds them from the checkpoint's inverse frequencies.
-        float[] invFreq = MiniMaxH3Rope.DefaultInvFreq(16);
-        Transformer = MiniMaxH3DuoForwardTests.Transformer(2,
-            edit: weights => weights["rope.inv_freq"] = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(invFreq.Length), invFreq));
+        Transformer = BuildTransformer();
         _vaeWeights.Load(Path.Combine("Fixtures/Duo", "duo_l3b_codec_stream.safetensors"));
-        MiniMaxH3VideoVaeDecoder decoder = new(new MiniMaxH3VideoVaeConfig { Heads = 2, DimHead = 8, NumLayers = 1, TileSize = 64, TileOverlapMin = 16 });
-        decoder.LoadWeights(_vaeWeights.GetAllTensors()
-            .Where(kv => kv.Key.StartsWith("video.w.", StringComparison.Ordinal))
-            .ToDictionary(kv => kv.Key["video.w.".Length..], kv => kv.Value));
-        Pipeline = new MiniMaxH3Pipeline(backend, Transformer, decoder, audioVae: null, preloadTransformer);
+        MiniMaxH3VideoVaeDecoder decoder = BuildDecoder(_vaeWeights, tileSize: 64);
+        Pipeline = new MiniMaxH3Pipeline(backend, Transformer, decoder, withAudio ? BuildAudioDecoder() : null, preloadTransformer);
         _text = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(5, MiniMaxH3DuoForwardTests.TextDim),
             MiniMaxH3DuoForwardTests.Values(2, 5 * MiniMaxH3DuoForwardTests.TextDim));
         MiniMaxH3Config config = Transformer.Config;
@@ -486,6 +483,49 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
                 MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(AudioRows, config.AudioChannels),
                     MiniMaxH3DuoForwardTests.Values(50 + index, AudioRows * config.AudioChannels))));
         }
+    }
+
+    /// <summary>The two-block test DiT with the checkpoint's RoPE inverse frequencies, which the pipeline builds its tables from.</summary>
+    public static MiniMaxH3Transformer BuildTransformer()
+    {
+        float[] invFreq = MiniMaxH3Rope.DefaultInvFreq(16);
+        return MiniMaxH3DuoForwardTests.Transformer(2,
+            edit: weights => weights["rope.inv_freq"] = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(invFreq.Length), invFreq));
+    }
+
+    /// <summary>The Duo fixture's tiny video VAE decoder from <paramref name="weights"/> (the fixture, loaded), cutting
+    /// <paramref name="tileSize"/>-pixel tiles.</summary>
+    public static MiniMaxH3VideoVaeDecoder BuildDecoder(SafeTensorsLoader weights, int tileSize)
+    {
+        MiniMaxH3VideoVaeDecoder decoder = new(new MiniMaxH3VideoVaeConfig
+        {
+            Heads = 2, DimHead = 8, NumLayers = 1, TileSize = tileSize, TileOverlapMin = 16,
+        });
+        decoder.LoadWeights(weights.GetAllTensors()
+            .Where(kv => kv.Key.StartsWith("video.w.", StringComparison.Ordinal))
+            .ToDictionary(kv => kv.Key["video.w.".Length..], kv => kv.Value));
+        return decoder;
+    }
+
+    /// <summary>The fixture's audio decoder. Its parameters are stored as BF16 and read widened, as the parity test reads them;
+    /// the decoder borrows the widened copies, so they live as long as this pipeline.</summary>
+    private MiniMaxH3AudioVaeDecoder BuildAudioDecoder()
+    {
+        Dictionary<string, Tensor> weights = _vaeWeights.GetAllTensors()
+            .Where(kv => kv.Key.StartsWith("audio.w.", StringComparison.Ordinal))
+            .ToDictionary(kv => kv.Key["audio.w.".Length..], kv => kv.Value);
+        foreach (string key in weights.Keys.ToList())
+        {
+            if (weights[key].DType != DType.F32)
+            {
+                Tensor wide = weights[key].CastTo(DType.F32);
+                _widened.Add(wide);
+                weights[key] = wide;
+            }
+        }
+        MiniMaxH3AudioVaeDecoder audio = new(new MiniMaxH3AudioVaeConfig { DecoderInputChannels = 16, DecoderDim = 128 });
+        audio.LoadWeights(weights);
+        return audio;
     }
 
     private static int VideoRows => MiniMaxH3Geometry.VideoLatentFrames(Frames) * (Size / 32) * (Size / 32);
@@ -519,7 +559,7 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
 
     /// <summary>One segment's frames, concatenated.</summary>
     public byte[] Segment(int index, MiniMaxH3ChainResidency? residency, bool keepAfter, long decodeReserve = Reserve,
-        long floor = long.MaxValue, Action<GenerationProgress>? onProgress = null)
+        long floor = long.MaxValue, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         if (residency is not null)
         {
@@ -549,7 +589,8 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
             AudioDenoiseFeatureMaskRows = index == 0 ? null : audioFeatures,
             AudioDenoiseSourceRows = audioSource,
         };
-        MiniMaxH3Pipeline.Result result = Pipeline.Generate(_text, request, onProgress: onProgress, chainResidency: residency);
+        MiniMaxH3Pipeline.Result result = Pipeline.Generate(_text, request, onProgress: onProgress, chainResidency: residency,
+            cancel: cancel);
         Assert.True(result.Frames.Length > 0);
         return [.. result.Frames.SelectMany(static frame => frame)];
     }
@@ -572,6 +613,7 @@ internal sealed class MiniMaxH3TinyPipeline : IDisposable
             video.Dispose();
             audio.Dispose();
         }
+        _widened.ForEach(static tensor => tensor.Dispose());
         _vaeWeights.Dispose();
     }
 }

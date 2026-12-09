@@ -73,8 +73,17 @@ public sealed class MiniMaxH3ChainResidency : IDisposable
         }
     }
 
-    /// <summary>Notes that a failed denoise freed the DiT on today's path, so the flags never contradict the device.</summary>
-    internal void NoteFreed() => Kept = false;
+    /// <summary>A denoise that failed or was cancelled leaves the device as a completed chain would: the caller frees a
+    /// preloaded DiT, and a streamed DiT's cached copies (whether a previous segment kept them or this denoise made them) are
+    /// released here.</summary>
+    internal void NoteFailedDenoise(bool preloaded)
+    {
+        Kept = false;
+        if (!preloaded)
+        {
+            ReleaseNow();
+        }
+    }
 
     /// <summary>The decision after a denoise. Returns true when the DiT stays; false when the caller frees a preloaded DiT
     /// as today. A streamed DiT's cached copies are released here when the reserve does not fit, or always after a

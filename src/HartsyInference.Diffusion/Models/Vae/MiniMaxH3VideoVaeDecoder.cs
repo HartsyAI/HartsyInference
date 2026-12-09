@@ -96,7 +96,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     /// <summary>Decodes a normalized latent <c>[1, 24, T, H, W]</c> to RGB <c>[1, 3, F, H·16, W·16]</c> in [-1, 1],
     /// denormalizing with <c>latent · std + mean</c> first. Spatial tiling and temporal chunking both run internally,
     /// so 2K clips never materialize a whole-frame token sequence.</summary>
-    public Tensor Decode(IBackend backend, Tensor latent, bool blockMajor = false)
+    /// <param name="cancel">Checked before each temporal chunk and each row of tiles.</param>
+    public Tensor Decode(IBackend backend, Tensor latent, bool blockMajor = false, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(latent);
@@ -114,12 +115,12 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         Tensor pixels;
         if (zt > 1)
         {
-            pixels = DecodeTemporal(backend, z, zt, zh, zw);
+            pixels = DecodeTemporal(backend, z, zt, zh, zw, cancel);
         }
         else
         {
             int height = zh * _config.VaeRatio, width = zw * _config.VaeRatio;
-            using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor: blockMajor);
+            using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor, cancel);
             pixels = SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
         }
         // Clamped once, after the tile and frame blends, as upstream reverts and clamps the assembled decode.
@@ -208,7 +209,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     /// <c>tokens_chunk_size</c> 5, <c>token_overlap</c> 2, <c>frame_pre_padding</c> 3, <c>frame_overlap</c> 5 — each
     /// chunk reads 7 tokens, decodes 28 frames, emits frames 3..20 and carries frames 23..28 forward as the overlap
     /// that the next chunk's leading 5 frames are ramp-blended against.</summary>
-    private Tensor DecodeTemporal(IBackend backend, Tensor z, int zt, int zh, int zw)
+    private Tensor DecodeTemporal(IBackend backend, Tensor z, int zt, int zh, int zw, CancellationToken cancel)
     {
         int ratioT = _config.VaeRatioT, chunkTokens = _config.TokensChunkSize;
         int chunkDec = chunkTokens * ratioT;
@@ -227,10 +228,11 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         {
             for (int i = 0; i < numChunks; i++)
             {
+                cancel.ThrowIfCancellationRequested();
                 int start = Math.Min(i * chunkTokens, zLen);
                 int stop = Math.Min(start + chunkTokens + _config.TokenOverlap, zLen);
                 using Tensor clipZ = SliceTokens(padded, zh, zw, start, stop - start);
-                using Tensor clipDec = AdaptiveDecode(backend, clipZ, stop - start, zh, zw);
+                using Tensor clipDec = AdaptiveDecode(backend, clipZ, stop - start, zh, zw, cancel: cancel);
                 int clipFrames = (stop - start) * ratioT;
 
                 for (int j = 0; j < splitCount; j++)
@@ -355,12 +357,16 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
     // ── Spatial tiling ──────────────────────────────────────────────────
 
-    private Tensor AdaptiveDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor = false) =>
-        _config.DecoderTiling ? TiledDecode(backend, z, zt, zh, zw, blockMajor && EngineKnobs.VaeBlockMajorTiles.Value) : DecodePixels(backend, z, zt, zh, zw);
+    private Tensor AdaptiveDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor = false,
+        CancellationToken cancel = default) =>
+        _config.DecoderTiling
+            ? TiledDecode(backend, z, zt, zh, zw, blockMajor && EngineKnobs.VaeBlockMajorTiles.Value, cancel)
+            : DecodePixels(backend, z, zt, zh, zw);
 
     /// <summary>Decodes tile by tile into one canvas, ramp-blending each tile against the RAW (unblended) overlap of
     /// its top and left neighbours, then cropping the overlap away — matching the reference's tile bookkeeping.</summary>
-    private Tensor TiledDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor)
+    private Tensor TiledDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor,
+        CancellationToken cancel)
     {
         int ratio = _config.VaeRatio;
         int height = zh * ratio, width = zw * ratio;
@@ -389,6 +395,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
             for (int i = 0; i < ys.Length; i++)
             {
+                // At a row boundary only: within a row the carried tails are not yet owned by the cleanup below.
+                cancel.ThrowIfCancellationRequested();
                 Tensor?[] newTails = new Tensor?[xs.Length];
                 Tensor? leftTail = null;
                 int outX = 0, cropH = 0;
