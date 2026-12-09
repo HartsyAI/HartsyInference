@@ -6,26 +6,37 @@ Nothing here has run. These jobs are for the GPU Tester session only. The user t
 exactly as written. Where a step says **the box fills in**, take the value from the place it names, write it into the job's log, and report it.
 Do not guess a value.
 
-**Code: one pin.** Build `origin/main` at **`adfb3a57d588671270b1a31270fbf02e71472b2b`** (`PIN`) for every job, G0 to G6. Record
+**Code: the pin.** G1, and every job from G3 on, runs `origin/main` at **`e05092b3baf812a6cfc2cc1833b90679c4371b77`** (`PIN`). Record
 `git rev-parse HEAD` in every report.
 
-That commit is #1666, the Duo history eviction-order fix: it evicts before the denoise, so a block commits beside its own history. It
-contains the earlier pin `e5be4757117759ba5429376fa934525e8948de62`, checked with `git merge-base --is-ancestor`, and so every Duo PR
-before it:
+`PIN` is #1667, the video-decoder clamp fix. It contains `adfb3a57d588671270b1a31270fbf02e71472b2b` (#1666, the history eviction-order
+fix), checked with `git merge-base --is-ancestor`. That commit in turn contains `e5be4757117759ba5429376fa934525e8948de62`, and so every
+earlier Duo PR:
 
 - #1640, the early memory refusal;
 - #1645, Qwen3-ASR in BF16 towers and `--speech-device`;
 - #1647, the Intent cache's host file pages given back after upload. It is behind `vram.dropResidentFilePages`, which is on by default for a
   quant cache.
 
+**What the box has run.** G0 ran at `adfb3a57d`, and G2 is running at `adfb3a57d`. Their results stand under that SHA: do not rerun them.
+Next, in this order:
+
+1. G0b rebuilds at `PIN` in a new worktree, and reruns the option checks.
+2. G3, G1, G4, G4b, G5 and G6 run that build, under the usual card and cut-line rules.
+
+**What changed since `adfb3a57d`:**
+
+- **#1667 changes pixels only where tiles or frames overlap.** It moved the video VAE's clamp to after the tile and frame blends. So G2
+  (`adfb3a57d`) and G3 (`PIN`) can differ at tile seams for that reason alone. G3's report must say whether its frames differ from G2's at
+  the tile seams.
+- **The live route lags upstream's demo by one block.** Upstream's live demo uses a different video decoder, SolarX, which the engine has
+  not ported. So the live route (G5) carries one block (0.708 s) of extra video latency against upstream's demo. Say so beside G5's
+  latency figures.
+
 The page-cache job on `origin/page-cache-jobs` pinned the #1647 PR head. G1 replaces it on main.
 
-**History, for the record only.** An earlier version of this job split the work over two pins: PIN-1 `e5be475…` for G0 and G1, and PIN-2,
-then unset, for G2 on. If the box already ran G0 or G1 at `e5be475…`:
-
-- keep G1's results, since its page-cache timing does not depend on the fix, and say which SHA it ran at;
-- run G0b, which rebuilds at `PIN`;
-- run everything after that at `PIN`.
+**History, for the record only.** Earlier versions of this job pinned `e5be475…` (G0 and G1) and then `adfb3a57d` (every job). A G1 already
+run at either SHA stands, since its page-cache timing depends on neither fix. If so, say which SHA it ran at, and do not run it again.
 
 **What these jobs answer (plan C.3).**
 
@@ -61,8 +72,12 @@ was computed for. Its first rerun rule (a smaller window) is likely to be needed
 Record the new figures as measured, from the `[Duo] ... history rows` and `Memory plan` lines. Report them beside the PR's figures. Do not
 compare them with the 12-05 figures as if nothing had changed; where an old figure is quoted in this job, it is from before the fix.
 
-**Order.** Run the jobs one at a time, in the order G0, G1, G2, G3, G4. One exception: while the SwarmUI instance holds the 3060, the
-both-card jobs (G1, G4) wait, and G2 and G3, which use the 4090 only, run in the meantime. G4 needs the results of G1, G2 and G3.
+**Order.** G0 is done and G2 is running. Run the rest one at a time, in this order: G0b, G3, G1, G4, then G4b, G5 and G6 below the cut line.
+
+- G3 runs after G2 has ended, because G3's branch is chosen from G2's result.
+- While the SwarmUI instance holds the 3060, the both-card jobs (G1, G4) wait, and the 4090-only job (G3) runs in the meantime.
+- G4 needs the results of G1, G2 and G3.
+
 **Nothing here is parity.** The jobs have:
 
 - a stand-in portrait: a generated face of no real person, made with FLUX.2 Klein 4B at 768x1024 with seed 2222. It is
@@ -110,8 +125,8 @@ Report every number as a measurement of this setup only.
 Set these once per shell (the session knows `$REPO`, the box's HartsyInference checkout):
 
 ```
-export PIN=adfb3a57d588671270b1a31270fbf02e71472b2b G=/mnt/model-storage/scratch/duo-closeout MR=/mnt/model-storage/Models
-export WT=$REPO/.claude/worktrees/duo-closeout-adfb3a5 RW=$REPO/.claude/worktrees/duo-closeout-results
+export PIN=e05092b3baf812a6cfc2cc1833b90679c4371b77 G=/mnt/model-storage/scratch/duo-closeout MR=/mnt/model-storage/Models
+export WT=$REPO/.claude/worktrees/duo-closeout-e05092b RW=$REPO/.claude/worktrees/duo-closeout-results
 export CLI=$WT/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll
 export API=$WT/src/HartsyInference.API/bin/Release/net10.0/HartsyInference.API.dll
 export LIVE=$WT/tools/DuoLiveClient/bin/Release/net10.0/DuoLiveClient.dll
@@ -131,9 +146,13 @@ The folders these jobs use:
 - `R12` is the BF16 1.2 causal release on the merge-at-load route (JOB B1d), which is J2's route.
 - `RDI8` is the distilled int8 release (JOB Q5, every linear ConvRot).
 
-The box fills in three more variables in G0: `RD`, `J2OUT` and `M1`. Every job runs the one build at `PIN`: `$CLI`, `$API` and `$LIVE`.
+The box fills in three more variables in G0: `RD`, `J2OUT` and `M1`. From G0b on, every job runs the build at `PIN`: `$CLI`, `$API` and
+`$LIVE`. G0 and G2 ran the `adfb3a57d` build, in the worktree `.claude/worktrees/duo-closeout-adfb3a5`.
 
-## G0 Build, inputs, scripts and option checks at PIN (no GPU; budget 45 min)
+## G0 Build, inputs, scripts and option checks (no GPU; budget 45 min; done at `adfb3a57d`)
+
+**G0 has run at `adfb3a57d`, and its results stand: do not run it again.** It is kept here as the record of what it did. Its inputs, fill
+values, release folders, scripts and run folders are the ones every later job uses. Only the build moves to `PIN`, in G0b.
 
 **Build.**
 
@@ -501,18 +520,21 @@ The cases file is written with the variables expanded, so `M1` must be set befor
 
 Then commit `g0-*.log` to `box-results/duo-closeout/G0/` and push. The first push is `git push -u origin box/duo-closeout-results`.
 
-## G0b Rebuild at PIN (no GPU; budget 30 min; only if G0 already ran at `e5be475…`)
+## G0b Rebuild at PIN `e05092b3b` (no GPU; budget 30 min; run it next)
 
-Skip G0b if G0 ran at `PIN`. If an earlier version of this job already ran G0 at `e5be4757…`:
+G0 ran at `adfb3a57d`. Its inputs, fill values (`RD`, `J2OUT`, `M1`), release folders, scripts and run folders stand. Only the build moves
+to `PIN`.
 
-- its inputs, release folders, scripts and run folders stand;
-- only the build moves to `PIN`.
+1. Set the variables again from "Set these once per shell". `WT` now names a new worktree, `duo-closeout-e05092b`. The `adfb3a57d`
+   worktree stays in place, because G2 may still be running from it.
+2. Export the fill values `RD`, `J2OUT` and `M1` again, from `$G/logs/g0-fill.log`.
+3. Run the block below.
 
-First set the variables again from "Set these once per shell". `WT` now names a new worktree, `duo-closeout-adfb3a5`, and the old worktree
-is left in place. Then:
+The block only builds, on the CPU, so it may run while G2 runs. If it overlaps G2, note the overlap in G2's report, since the build's CPU
+load can slow G2's timings.
 
 ```
-cd $REPO && git fetch origin && git merge-base --is-ancestor e5be4757117759ba5429376fa934525e8948de62 $PIN && echo "PIN contains e5be475" \
+cd $REPO && git fetch origin && git merge-base --is-ancestor adfb3a57d588671270b1a31270fbf02e71472b2b $PIN && echo "PIN contains adfb3a57d" \
  && git worktree add --detach $WT $PIN && cd $WT && git rev-parse HEAD | tee $G/logs/g0b-sha.log && git log -1 --format='%H %s' | tee -a $G/logs/g0b-sha.log
 timeout 1500 dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -c Release -f net10.0 > $G/logs/g0b-build.log 2>&1; echo "cli exit $?" >> $G/logs/g0b-build.log
 timeout 1500 dotnet build src/HartsyInference.API/HartsyInference.API.csproj -c Release -f net10.0 >> $G/logs/g0b-build.log 2>&1; echo "api exit $?" >> $G/logs/g0b-build.log
@@ -523,7 +545,8 @@ $G/options.sh $CLI > $G/logs/g0b-options.log 2>&1; cat $G/logs/g0b-options.log
 
 Stop and report if any of these hold:
 
-- `PIN` does not contain `e5be475…`;
+- `PIN` does not contain `adfb3a57d`;
+- `git -C $WT rev-parse HEAD` does not print `e05092b3baf812a6cfc2cc1833b90679c4371b77`;
 - a build exit is not 0;
 - an option check prints anything but the ffmpeg refusal.
 
@@ -633,8 +656,11 @@ Commit `g1-*` logs, `g1-*-samples.csv`, `g1-*-before.csv`, both `chunks.tsv` (re
 
 ## G2 Realization only: distilled at its own 4 steps, 20 chunks, the stand-in face (4090 only; budget 2 h)
 
-**The pin.** G2 to G6 run at `PIN`, `adfb3a57d588671270b1a31270fbf02e71472b2b`, which holds the eviction-order fix (#1666). If an earlier
-`e5be475…` build exists on the box, G0b must have rebuilt at `PIN` before G2 starts. `git -C $WT rev-parse HEAD` must print `PIN`.
+**The pin.** G2 runs at `adfb3a57d588671270b1a31270fbf02e71472b2b`, which holds the eviction-order fix (#1666). It is running there
+now, and its results stand under that SHA: do not restart it at `PIN`. Report that SHA in every G2 result.
+
+G3 and every job after it run at `PIN` (`e05092b3b`), the G0b build. #1667 changes pixels only in tile and frame overlaps, so G2's frames
+compare with G3's everywhere except at those seams.
 
 **Memory figures after the fix are new.** Record from each log:
 
@@ -777,6 +803,9 @@ If every window is refused, report the five refusal lines. G3 has then answered 
 **Report G3:** as for G2, plus:
 
 - the branch and the one setting changed;
+- the build: G3 runs at `PIN` (`e05092b3b`) and G2 ran at `adfb3a57d`. #1667 moved the video VAE's clamp to after the tile and frame blends,
+  so pixels can change in overlap regions only. Say whether G3's frames differ from G2's at the tile seams (the overlap bands of the
+  decoder's tiles, and the first frames of each block). A difference only there is #1667's, not the one setting's;
 - for branch A, every refusal line with its figures (history, denoise peak, available);
 - the frames beside G2's at the same chunks, made with
   `ffmpeg -nostdin -loglevel error -y -i $G/frames/g2-chunkK.png -i $G/frames/g3-chunkK.png -filter_complex hstack=inputs=2 $G/frames/g2-vs-g3-chunkK.png`
@@ -954,6 +983,9 @@ results to `box-results/duo-closeout/G4b/` and push.
 
 ## G5 Live route, distilled int8 at 4 steps, 12-chunk cap (both cards; budget 90 min)
 
+**Against upstream's demo.** Upstream's live demo uses a different video decoder, SolarX, which the engine has not ported. So this route
+carries one block (0.708 s) of extra video latency against upstream's demo. State that beside every latency figure in the G5 report.
+
 This runs `GET /v1/native/duo/ws` as `jobs/duo-live-gpu-jobs.md` (L1 and L2) does, with this job's paths:
 
 - the distilled int8 release at its own 4 steps (`duo-v1-distill`), as L1 ran. The folder is `$G/rel4-distill`: the JOB Q5 repack, with the
@@ -1062,7 +1094,7 @@ Add the results branch's last commit SHA.
 
 ## Filled in by the box, and not verified from source
 
-In G0 (and G0b if it ran), report one line of evidence for each item below: the command output, the log line or the file that
+In G0 (and G0b for the build items), report one line of evidence for each item below: the command output, the log line or the file that
 settles it, or "not settled" with what was seen. An item that turns out wrong is a stop-and-report, not a guess.
 
 **Filled in by the box:**
@@ -1073,7 +1105,9 @@ settles it, or "not settled" with what was seen. An item that turns out wrong is
 3. `M1` and J6's whole command line: J6's `-m`, Q4_K cache and flags.
 4. `RI8`: that it is J6's folder and holds the Q7 repack. Settled from the manifest's `full_precision` and `lora_sha256`, and J6's
    `--model-path`.
-5. `PIN` (`adfb3a5…`): `git rev-parse HEAD` in `$WT`, and the `PIN contains e5be475` line.
+5. The pins:
+   - G0 and G2: `adfb3a57d`, from `g0-sha.log`;
+   - G0b and every later job: `PIN` (`e05092b3b`), from `git rev-parse HEAD` in `$WT` and the `PIN contains adfb3a57d` line.
 
 **Not verified from source, or a choice made in this job:**
 
