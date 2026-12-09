@@ -370,10 +370,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // future CUDA-graph capture of this loop.
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
-        if (chunkRows != int.MaxValue)
-        {
-            Logs.Info($"[MiniMaxH3] chunked attention/MLP: seq={seq} chunkRows={chunkRows} freeBytes={freeBytes}.");
-        }
+        RouteDecision route = BeginRoute(backend, seq, chunkRows, freeBytes, sparseAttention is not null, attentionBias);
         if (attentionBias is not null)
         {
             CheckBiasedRoute(seq, chunkRows, freeBytes, sparse: sparseAttention is not null,
@@ -403,6 +400,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                     ApplyFunControlAtLayer(backend, ref h, tEmb, modIndex, cos, sin, i, chunkRows,
                         controlRuntimes, controlTargetAudio);
                 }
+                EndRoute(route);
                 return FinalLayer(backend, h, tEmb, layout, timestepRowOf, pddHeads,
                     videoTimestepRows, audioTimestepRows);
             }
@@ -487,11 +485,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         (long freeB, _) = backendB.GetVramInfo();
         int chunkRowsA = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeA, backendA);
         int chunkRowsB = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeB, backendB);
-        if (chunkRowsA != int.MaxValue || chunkRowsB != int.MaxValue)
-        {
-            Logs.Info($"[MiniMaxH3] chunked attention/MLP (sharded): seq={seq} chunkRowsA={chunkRowsA} "
-                + $"freeBytesA={freeA} chunkRowsB={chunkRowsB} freeBytesB={freeB}.");
-        }
+        RouteDecision route = BeginRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "shard A");
 
         Tensor h = EmbedSegments(backendA, layout, videoRows, audioRows, textStates);
         Tensor? tEmb = null, modIndex = null;
@@ -504,6 +498,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             {
                 ForwardBlock(backendA, ref h, tEmb, modIndex, cos, sin, i, chunkRowsA, sparseAttentionA);
             }
+            EndRoute(route);
+            route = BeginRoute(backendB, seq, chunkRowsB, freeB, sparseAttentionB is not null, null, "shard B");
 
             // Boundary A→B: the residual stream MOVES; tEmb is only COPIED (the final layer on A reads it after
             // B's range). The curve-table tEmb variant is host-built, but the sinusoidal variant is device-built
@@ -523,6 +519,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             {
                 tEmbB.Dispose();
             }
+            EndRoute(route);
 
             // Boundary B→A: the final layer's weights live in the shared set on A.
             Tensor hBack = CopyAcross(backendA, backendB, h);

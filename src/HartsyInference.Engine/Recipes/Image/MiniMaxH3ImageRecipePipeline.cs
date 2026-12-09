@@ -100,6 +100,7 @@ internal sealed class MiniMaxH3ImageRecipePipeline : IRecipePipeline
             try
             {
                 (Tensor stackedWeight, Tensor stackedBias) = StackedHead();
+                _transformer.ResetRouteLog();
                 // x is passed by ref so this frame always holds the live latent, even if a later step is cancelled.
                 RunSteps(ref x, sigmas, (current, sigma, sigmaNext) => DenoiseStep(current, layout, encoded, cos, sin,
                     stackedWeight, stackedBias, sigma, sigmaNext), progress, cancel);
