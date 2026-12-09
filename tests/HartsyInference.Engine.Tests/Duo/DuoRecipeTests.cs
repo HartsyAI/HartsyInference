@@ -739,6 +739,13 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
         DuoDecoderDecision ditFirst = kept.Decide(1L << 50, true, "", peak => peak <= kept.PeakBytes(DuoDecoderPlacement.PerCall));
         Assert.Equal(DuoDecoderPlacement.PerCall, ditFirst.Placement);
         Assert.Contains("stream the DiT", ditFirst.Reason, StringComparison.Ordinal);
+        Assert.True(ditFirst.DitResident);
+        // That DiT check keeps the margin too: a DiT that fits beside the resident peak with nothing to spare keeps the decoder per call.
+        Assert.Equal(DuoDecoderPlacement.PerCall, kept.Decide(1L << 50, true, "", peak => peak <= kept.ResidentPeakBytes).Placement);
+        DuoDecoderDecision withMargin = kept.Decide(1L << 50, true, "", peak => peak <= kept.ResidentPeakBytes + DuoMemoryPlan.PlacementMarginBytes);
+        Assert.Equal(DuoDecoderPlacement.Resident, withMargin.Placement);
+        Assert.True(withMargin.DitResident);
+        Assert.False(kept.Decide(streamedFit, true, "", Streams).DitResident);
         Assert.Equal(DuoDecoderPlacement.Streamed, kept.Decide(kept.PlacedDecodePeakBytes, true, "", Streams).Placement);
     }
 

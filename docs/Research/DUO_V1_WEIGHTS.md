@@ -64,7 +64,7 @@ Device memory (DiT streamed): a run turns auto-promotion off for itself (`vram.n
   - the backend is CUDA, whose memory figure is the driver's (other backends' figures can overstate what is free, for example Vulkan without the memory-budget extension; `vram.duoDecoderPlacement=resident` allows them);
   - the backend reports a memory figure at all;
   - the denoise beside the decoder (history at the full window, one cached forward and the decoder's weights) and a decode with the audio decoder placed beside it both fit with the 1.5 GiB margin to spare. When the DiT streams, its largest weight, which each operation uploads, counts on top, so only real slack and not the margin absorbs it;
-  - keeping the decoder does not cost the DiT its residency: a DiT that would stay resident beside the per-call peak must stay resident beside this one.
+  - keeping the decoder does not cost the DiT its residency: a DiT that would stay resident beside the per-call peak must stay resident beside this one, with the 1.5 GiB margin to spare (the free figure still holds the room its preload takes). The run then preloads or streams the DiT as this decision counted it, from the same reading.
 
   The decoder is placed at the first video decode and kept until the run ends, so a run places it once.
 - **Per call**, as before, otherwise, or when `vram.duoDecoderPlacement=per-call` forces it (unset or `auto`: the plan decides).
