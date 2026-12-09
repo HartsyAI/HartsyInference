@@ -160,10 +160,9 @@ public sealed class MoeExpertOffload : IDisposable
     private void SelectAdmissions(List<ExpertKey> misses, List<ExpertKey> into)
     {
         into.Clear();
-        ExpertCacheStats stats = CacheBase.Stats;
         // Free room is whole experts that fit without evicting anything; past that, only a hot miss may displace a resident one.
         long expertBytes = ExpertBytes(misses[0]);
-        long free = stats.BudgetBytes - stats.ResidentBytes;
+        long free = CacheBase.BudgetBytes - CacheBase.ResidentBytes;
         int fills = expertBytes > 0 ? (int)Math.Min(MaxFillsPerLayer, Math.Max(0, free / expertBytes)) : 0;
         int swaps = MaxSwapsPerLayer;
         foreach (ExpertKey key in misses)

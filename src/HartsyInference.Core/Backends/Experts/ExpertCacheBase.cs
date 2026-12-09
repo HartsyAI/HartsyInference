@@ -21,9 +21,26 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     private readonly List<ExpertKey> _scratchResident = [];
     private readonly List<ExpertKey> _scratchAbsent = [];
     private readonly List<ExpertKey> _scratchPolicyKeys = [];
+    private readonly List<(ExpertCacheEntry Entry, double Rank)> _scratchNear = [];
+    private readonly Dictionary<ExpertCacheEntry, bool> _scratchFenced = new(ReferenceEqualityComparer.Instance);
+    // With a ranked policy: the resident experts routed at least once, by rank, and per layer the ones never routed, by last use. Ranks
+    // change only when an expert is routed, so the weakest candidates are found from the front of these without a pass over every entry.
+    private readonly SortedSet<ExpertCacheEntry> _byRank = new(Comparer<ExpertCacheEntry>.Create(static (a, b) =>
+    {
+        int order = a.Rank.CompareTo(b.Rank);
+        if (order != 0) return order;
+        order = a.Key.Layer.CompareTo(b.Key.Layer);
+        if (order != 0) return order;
+        order = a.Key.Bank.CompareTo(b.Key.Bank);
+        return order != 0 ? order : a.Key.Expert.CompareTo(b.Key.Expert);
+    }));
+    private readonly Dictionary<ExpertLayerKey, SortedSet<ExpertCacheEntry>> _neverRouted = [];
+    private IRankedResidencyPolicy? _rankedPolicy;
     private readonly Dictionary<ExpertLayerKey, ExpertBank> _banks = [];
     private readonly Dictionary<ExpertKey, ExpertCacheEntry> _entries = [];
     private readonly Dictionary<ExpertLayerKey, long> _layerFrequency = [];
+    // The protected entries by last use (ticks are unique), so demoting the oldest is a lookup rather than a scan of every entry.
+    private readonly SortedSet<ExpertCacheEntry> _protectedByTick = new(Comparer<ExpertCacheEntry>.Create(static (a, b) => a.LastTick.CompareTo(b.LastTick)));
     private readonly HashSet<ExpertLease> _live = [];
     private readonly Stack<ExpertFence> _freeFences = [];
     private long _tick;
@@ -46,6 +63,16 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
 
     /// <inheritdoc/>
     public long BudgetBytes { get; }
+
+    /// <inheritdoc/>
+    /// <summary>Bytes of the resident experts, without the pass over every entry <see cref="Stats"/> makes.</summary>
+    public long ResidentBytes
+    {
+        get
+        {
+            lock (_gate) return _residentBytes;
+        }
+    }
 
     /// <inheritdoc/>
     public ExpertCacheStats Stats
@@ -123,6 +150,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
             if (_tick != 0 || _entries.Count != 0)
                 throw new InvalidOperationException("A residency policy must be attached before the cache is used.");
             _residencyPolicy = policy;
+            _rankedPolicy = policy as IRankedResidencyPolicy;
         }
     }
 
@@ -141,7 +169,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
             if (unique.Count > 0) _currentLayer = unique[0].LayerKey;
             foreach (ExpertKey key in unique)
             {
-                _residencyPolicy?.NoteAccess(key);
+                NoteAccess(key);
                 if (_entries.TryGetValue(key, out ExpertCacheEntry? entry))
                 {
                     hits++;
@@ -204,7 +232,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
             int inFlight = 0;
             foreach (ExpertKey key in _scratchUnique)
             {
-                _residencyPolicy?.NoteAccess(key);
+                NoteAccess(key);
                 if (_entries.TryGetValue(key, out ExpertCacheEntry? entry))
                 {
                     _scratchResident.Add(key);
@@ -350,6 +378,9 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
                 catch (Exception error) { (failures ??= []).Add(error); }
             }
             _entries.Clear();
+            _protectedByTick.Clear();
+            _byRank.Clear();
+            _neverRouted.Clear();
             _residentBytes = 0;
             _protectedBytes = 0;
             try { Drain(); }
@@ -408,21 +439,22 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
 
     private void Touch(ExpertCacheEntry entry, bool resident)
     {
+        // A protected entry is keyed by its last use, so it leaves the index while that changes.
+        if (entry.Protected) _protectedByTick.Remove(entry);
         entry.LastTick = ++_tick;
+        if (entry.Protected) _protectedByTick.Add(entry);
         _layerFrequency[entry.Key.LayerKey] = _layerFrequency.GetValueOrDefault(entry.Key.LayerKey) + 1;
         if (!resident || entry.Protected) return;
         entry.Protected = true;
+        _protectedByTick.Add(entry);
         _protectedBytes += entry.Bytes;
         long limit = (long)(BudgetBytes * ProtectedFraction);
         while (_protectedBytes > limit)
         {
-            ExpertCacheEntry? oldest = null;
-            foreach (ExpertCacheEntry candidate in _entries.Values)
-            {
-                if (!candidate.Protected || ReferenceEquals(candidate, entry)) continue;
-                if (oldest is null || candidate.LastTick < oldest.LastTick) oldest = candidate;
-            }
-            if (oldest is null) break;
+            // The oldest protected entry other than this one; this one holds the newest tick, so it is the minimum only when alone.
+            ExpertCacheEntry? oldest = _protectedByTick.Min;
+            if (oldest is null || ReferenceEquals(oldest, entry)) break;
+            _protectedByTick.Remove(oldest);
             oldest.Protected = false;
             _protectedBytes -= oldest.Bytes;
         }
@@ -509,7 +541,9 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         }
         else
         {
-            freed = ChoosePolicyVictims(over, requested, protectedLayers, victims);
+            freed = _residencyPolicy is IRankedResidencyPolicy ranked
+                ? ChooseRankedVictims(over, requested, protectedLayers, victims, ranked)
+                : ChoosePolicyVictims(over, requested, protectedLayers, victims);
         }
         if (freed < over)
         {
@@ -545,6 +579,195 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         return freed;
     }
 
+    /// <summary>
+    /// <see cref="ChoosePolicyVictims"/> for a ranked policy, with the same picks: each pick is one pass over the entries that keeps only the
+    /// candidates near the least rank, then compares those by exact score and, among equal scores, by the built-in order, so the policy sees
+    /// the weakest candidate first and its incumbent, which is all its choice reads. No candidate list is built or sorted. Caller holds the gate.
+    /// </summary>
+    private long ChooseRankedVictims(long over, HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen,
+        IRankedResidencyPolicy ranked)
+    {
+        _scratchFenced.Clear();
+        long freed = 0;
+        while (freed < over)
+        {
+            ExpertCacheEntry? victim = PickRankedVictim(requested, protectedLayers, chosen, ranked);
+            if (victim is null) break;
+            chosen.Add(victim);
+            freed += victim.Bytes;
+        }
+        return freed;
+    }
+
+    /// <summary>Reports a routed access to the policy, re-ranking the expert in the index when it is resident.</summary>
+    private void NoteAccess(ExpertKey key)
+    {
+        if (_residencyPolicy is null) return;
+        ExpertCacheEntry? entry = null;
+        bool indexed = _rankedPolicy is not null && _entries.TryGetValue(key, out entry);
+        if (indexed) Unindex(entry!);
+        _residencyPolicy.NoteAccess(key);
+        if (indexed) Index(entry!);
+    }
+
+    private void Index(ExpertCacheEntry entry)
+    {
+        if (_rankedPolicy is null) return;
+        entry.Rank = _rankedPolicy.RankOf(entry.Key);
+        if (!double.IsNegativeInfinity(entry.Rank))
+        {
+            _byRank.Add(entry);
+            return;
+        }
+        if (!_neverRouted.TryGetValue(entry.Key.LayerKey, out SortedSet<ExpertCacheEntry>? layer))
+            _neverRouted[entry.Key.LayerKey] = layer = new(Comparer<ExpertCacheEntry>.Create(static (a, b) => a.LastTick.CompareTo(b.LastTick)));
+        layer.Add(entry);
+    }
+
+    private void Unindex(ExpertCacheEntry entry)
+    {
+        if (_rankedPolicy is null) return;
+        if (!double.IsNegativeInfinity(entry.Rank)) _byRank.Remove(entry);
+        else if (_neverRouted.TryGetValue(entry.Key.LayerKey, out SortedSet<ExpertCacheEntry>? layer)) layer.Remove(entry);
+    }
+
+    /// <summary>One pick of <see cref="ChooseRankedVictims"/> from the rank index. While no routed expert can score exactly zero
+    /// (<see cref="IRankedResidencyPolicy.ZeroScoreRank"/> below every rank), the experts never routed score zero and tie, and among them the
+    /// built-in order is colder layer, then older use (they hold no fence and are not protected); otherwise the candidates within the rank
+    /// slack of the least are compared exactly. Falls back to the scan when ranks could underflow to zero.</summary>
+    private ExpertCacheEntry? PickRankedVictim(HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen,
+        IRankedResidencyPolicy ranked)
+    {
+        if (ranked.ZeroScoreRank >= 0) return PickRankedVictimByScan(requested, protectedLayers, chosen, ranked);
+        ExpertCacheEntry? weakest = null;
+        long weakestFrequency = 0;
+        foreach (KeyValuePair<ExpertLayerKey, SortedSet<ExpertCacheEntry>> layer in _neverRouted)
+        {
+            if (protectedLayers is not null && protectedLayers.Contains(layer.Key)) continue;
+            foreach (ExpertCacheEntry entry in layer.Value)
+            {
+                if (entry.Pending is not null || !IsCandidate(entry, requested, protectedLayers, chosen)) continue;
+                long frequency = _layerFrequency.GetValueOrDefault(layer.Key);
+                if (weakest is null || frequency < weakestFrequency || (frequency == weakestFrequency && entry.LastTick < weakest.LastTick))
+                {
+                    weakest = entry;
+                    weakestFrequency = frequency;
+                }
+                break;
+            }
+        }
+        if (weakest is null)
+        {
+            double least = double.NaN;
+            double weakestScore = 0;
+            foreach (ExpertCacheEntry entry in _byRank)
+            {
+                if (!double.IsNaN(least) && entry.Rank > least + ranked.RankSlack) break;
+                if (entry.Pending is not null || !IsCandidate(entry, requested, protectedLayers, chosen)) continue;
+                if (double.IsNaN(least)) least = entry.Rank;
+                double score = ranked.ScoreOf(entry.Key);
+                if (weakest is null || score < weakestScore || (score == weakestScore && CompareOrder(entry, weakest) < 0))
+                {
+                    weakest = entry;
+                    weakestScore = score;
+                }
+            }
+        }
+        // Every candidate is still loading (or there is none): as the scan does.
+        if (weakest is null) return FirstInOrder(requested, protectedLayers, chosen);
+        ExpertCacheEntry? incumbent = ranked.Incumbent is { } key && _entries.TryGetValue(key, out ExpertCacheEntry? held) && held.Pending is null
+            && IsCandidate(held, requested, protectedLayers, chosen) ? held : null;
+        return NameVictim(ranked, weakest, incumbent);
+    }
+
+    /// <summary>The policy's choice between the weakest candidate and its incumbent, which is all its choice reads.</summary>
+    private static ExpertCacheEntry NameVictim(IRankedResidencyPolicy ranked, ExpertCacheEntry weakest, ExpertCacheEntry? incumbent)
+    {
+        Span<ExpertKey> pair = [weakest.Key, incumbent?.Key ?? weakest.Key];
+        ExpertKey named = ranked.ChooseVictim(incumbent is null || ReferenceEquals(incumbent, weakest) ? pair[..1] : pair);
+        return incumbent is null || named != incumbent.Key ? weakest : incumbent;
+    }
+
+    private ExpertCacheEntry? PickRankedVictimByScan(HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen,
+        IRankedResidencyPolicy ranked)
+    {
+        _scratchNear.Clear();
+        double least = double.PositiveInfinity, slack = ranked.RankSlack, zero = ranked.ZeroScoreRank;
+        bool anyCandidate = false;
+        ExpertKey? incumbentKey = ranked.Incumbent;
+        ExpertCacheEntry? incumbent = null;
+        foreach (ExpertCacheEntry entry in _entries.Values)
+        {
+            if (!IsCandidate(entry, requested, protectedLayers, chosen)) continue;
+            anyCandidate = true;
+            if (entry.Pending is not null) continue;
+            if (incumbentKey == entry.Key) incumbent = entry;
+            double rank = ranked.RankOf(entry.Key);
+            if (rank > least + slack && rank > zero) continue;
+            if (rank < least)
+            {
+                least = rank;
+                _scratchNear.RemoveAll(near => near.Rank > least + slack && near.Rank > zero);
+            }
+            _scratchNear.Add((entry, rank));
+        }
+        if (!anyCandidate) return null;
+        // Every candidate is still loading: the policy is not asked, and the first candidate in the built-in order is taken.
+        if (_scratchNear.Count == 0) return FirstInOrder(requested, protectedLayers, chosen);
+
+        ExpertCacheEntry weakest = _scratchNear[0].Entry;
+        double weakestScore = ranked.ScoreOf(weakest.Key);
+        for (int i = 1; i < _scratchNear.Count; i++)
+        {
+            ExpertCacheEntry entry = _scratchNear[i].Entry;
+            double score = ranked.ScoreOf(entry.Key);
+            if (score < weakestScore || (score == weakestScore && CompareOrder(entry, weakest) < 0))
+            {
+                weakest = entry;
+                weakestScore = score;
+            }
+        }
+        // The policy's choice reads only the weakest candidate (the first least score in the built-in order) and its incumbent.
+        return NameVictim(ranked, weakest, incumbent);
+    }
+
+    private static bool IsCandidate(ExpertCacheEntry entry, HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers,
+        List<ExpertCacheEntry> chosen) =>
+        entry.PinCount == 0 && (requested is null || !requested.Contains(entry.Key))
+        && (protectedLayers is null || !protectedLayers.Contains(entry.Key.LayerKey)) && !chosen.Contains(entry);
+
+    /// <summary>The first candidate in the built-in order (<see cref="Candidates"/>), found in one pass.</summary>
+    private ExpertCacheEntry? FirstInOrder(HashSet<ExpertKey>? requested, HashSet<ExpertLayerKey>? protectedLayers, List<ExpertCacheEntry> chosen)
+    {
+        ExpertCacheEntry? first = null;
+        foreach (ExpertCacheEntry entry in _entries.Values)
+        {
+            if (!IsCandidate(entry, requested, protectedLayers, chosen)) continue;
+            if (first is null || CompareOrder(entry, first) < 0) first = entry;
+        }
+        return first;
+    }
+
+    /// <summary>The built-in replacement order of <see cref="Candidates"/>: unfenced first, then probation before protected, colder layers before
+    /// hotter, older use first. A candidate's fence state is read once per eviction pass, as the sort reads it once.</summary>
+    private int CompareOrder(ExpertCacheEntry a, ExpertCacheEntry b)
+    {
+        int order = Fenced(a).CompareTo(Fenced(b));
+        if (order != 0) return order;
+        order = a.Protected.CompareTo(b.Protected);
+        if (order != 0) return order;
+        order = _layerFrequency.GetValueOrDefault(a.Key.LayerKey).CompareTo(_layerFrequency.GetValueOrDefault(b.Key.LayerKey));
+        return order != 0 ? order : a.LastTick.CompareTo(b.LastTick);
+    }
+
+    private bool Fenced(ExpertCacheEntry entry)
+    {
+        if (_scratchFenced.TryGetValue(entry, out bool fenced)) return fenced;
+        fenced = PurgeFences(entry);
+        _scratchFenced[entry] = fenced;
+        return fenced;
+    }
+
     /// <summary>Asks the policy for one victim among <paramref name="remaining"/>; never returns an entry outside that list.</summary>
     private ExpertCacheEntry PickPolicyVictim(List<ExpertCacheEntry> remaining)
     {
@@ -576,6 +799,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
                 object? pending = BeginUpload(weights);
                 ExpertCacheEntry entry = new(weights, pending) { LastTick = ++_tick };
                 _entries[weights.Key] = entry;
+                Index(entry);
                 _residencyPolicy?.NoteInsert(weights.Key);
                 _residentBytes += weights.Bytes;
                 created.Add(entry);
@@ -610,10 +834,15 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         }
         entry.Fences.Clear();
         Evict(entry.Weights);
+        Unindex(entry);
         _entries.Remove(entry.Key);
         _residencyPolicy?.NoteEvict(entry.Key);
         _residentBytes -= entry.Bytes;
-        if (entry.Protected) _protectedBytes -= entry.Bytes;
+        if (entry.Protected)
+        {
+            _protectedByTick.Remove(entry);
+            _protectedBytes -= entry.Bytes;
+        }
         if (countEviction) _evictions++;
     }
 }
