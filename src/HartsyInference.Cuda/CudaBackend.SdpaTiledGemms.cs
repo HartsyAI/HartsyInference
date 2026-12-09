@@ -1,3 +1,5 @@
+using HartsyInference.Core.Configuration;
+
 namespace HartsyInference.Cuda;
 
 // The query-tiled F32 attention core's two GEMM forms per tile: one strided-batched launch over every head in plain F32, or one
@@ -15,6 +17,15 @@ public sealed partial class CudaBackend
 
     /// <summary>Test and benchmark hook: forces one GEMM form for every tile; <see cref="TiledGemmForm.Auto"/> follows the rule.</summary>
     internal TiledGemmForm SdpaTiledGemmFormForTest { get; set; }
+
+    /// <summary>The form this call forces: the test hook when set, else <c>numerics.sdpaTiledGemmForm</c>; Auto follows the rule.</summary>
+    private TiledGemmForm ForcedTiledGemmForm() => SdpaTiledGemmFormForTest != TiledGemmForm.Auto ? SdpaTiledGemmFormForTest
+        : EngineKnobs.SdpaTiledGemmForm.Value switch
+        {
+            "perhead" => TiledGemmForm.PerHead,
+            "batched" => TiledGemmForm.Batched,
+            _ => TiledGemmForm.Auto,
+        };
 
     /// <summary>Test hook: called with the tile's first query row after each tile's QKᵀ, before its softmax.</summary>
     internal Action<long>? SdpaTiledTileProbeForTest { get; set; }

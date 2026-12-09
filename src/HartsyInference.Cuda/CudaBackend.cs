@@ -6749,7 +6749,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             long strideQ = sq * d, strideK = skv * d, strideV = skv * d, strideOut = sq * d;
             float alpha = scale, beta = 0f, one = 1f, zero = 0f;
             int batch = checked((int)totalHeads);
-            TiledGemmForm form = SdpaTiledGemmFormForTest;
+            TiledGemmForm form = ForcedTiledGemmForm();
             // Plain F32 whatever SdpaF32Compute permits: cuBLAS takes TF32 for a TF32-permitted batched launch at shapes where the per-head
             // GEMMs it replaced ran plain F32, and which shapes those are cannot be predicted, so plain F32 is the only choice never less
             // accurate than the per-head loop.
