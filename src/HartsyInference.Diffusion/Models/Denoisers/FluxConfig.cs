@@ -57,6 +57,9 @@ public sealed record FluxConfig
     /// <summary>Whether the text features pass through an RMSNorm (<c>context_embedder_norm</c>) before the context projection.</summary>
     public bool ContextNorm { get; init; }
 
+    /// <summary>Epsilon of the context RMSNorm (<see cref="ContextNorm"/>).</summary>
+    public float ContextNormEps { get; init; } = 1e-6f;
+
     /// <summary>RoPE axes that carry the text token index (diffusers' <c>txt_ids</c> columns, ComfyUI's <c>txt_ids_dims</c>). Empty for Flux.1, whose text ids are all zero; <c>[1, 2]</c> for Ovis-Image.</summary>
     public int[] TextPositionAxes { get; init; } = [];
 

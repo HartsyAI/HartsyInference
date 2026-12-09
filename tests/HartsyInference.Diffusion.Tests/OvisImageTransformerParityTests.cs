@@ -80,6 +80,21 @@ public sealed class OvisImageTransformerParityTests
         AssertRelRms("velocity", velocity, expected, ForwardTolerance);
     }
 
+    [Fact]
+    public void TextPositionAxesOutsideTheThreeRopeAxesAreRefused()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FluxTransformer(Tiny with { TextPositionAxes = [1, 3] }));
+    }
+
+    [Fact]
+    public void TheDiffusersFolderLayoutIsRefusedByName()
+    {
+        using Tensor norm = new(new TensorShape(ContextDim), DType.F32);
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => FluxCheckpointConverter.Convert(
+            new Dictionary<string, Tensor> { ["transformer_blocks.0.attn.to_q.weight"] = norm, ["context_embedder_norm.weight"] = norm }));
+        Assert.Contains("BFL", error.Message);
+    }
+
     private static void AssertRelRms(string what, Tensor actual, Tensor expected, double tolerance)
     {
         Assert.Equal(expected.Shape, actual.Shape);
