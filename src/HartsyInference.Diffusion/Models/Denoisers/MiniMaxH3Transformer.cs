@@ -1147,6 +1147,9 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // resident weight is shared rather than sliced into a second copy. q is re-projected per chunk in pass 2
         // from rows [0, inner): the SAME total GEMM work, just split across the passes, which is what drops the
         // peak from 3x to 2x seq*inner*F32 — a full-sequence q no longer stays resident while k/v are built.
+        // On CUDA a resident int8 qkv weight serves both ranges on its IMMA chain from offset pointers; a range whose count is not a
+        // multiple of 4 or whose first row is not 256-byte aligned would dequantize the whole weight on the host instead (counted
+        // on CudaBackend.HostDequantCount). The default inner = 56 x 128 meets both.
         // Allocated inside the try: a throw while allocating vFull must still release kFull.
         Tensor? kFull = null, vFull = null;
         try
