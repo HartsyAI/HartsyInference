@@ -4,20 +4,31 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Tests.Shared;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>The int8 host-dequant fallback in <c>CudaBackend.LinearCore</c> is visible: each forced reason (a row range, a BF16 activation, a
 /// rotated full-precision layer) counts every fallback call on <see cref="CudaBackend.HostDequantCount"/> and warns once per weight, naming
-/// the weight's shape, its format and the reason. The result is the dense BF16 linear's, bit for bit, as before the counter existed.</summary>
+/// the weight's shape, its format and the reason. The result is deterministic and within BF16 rounding of the dense BF16 linear.</summary>
+/// <remarks>The BF16 case reaches its reason only where the W8A8 kernels and the cuBLASLt int8 GEMM are present on the card;
+/// without them the gate refuses earlier, with "the W8A8 kernels or the cuBLASLt int8 GEMM are unavailable".</remarks>
 [Trait("Category", "GpuIntegration")]
+[Collection(DiffusionLogSinkCollection.Name)]
 public sealed class HostDequantVisibilityCudaTests : IDisposable
 {
     private const int Columns = 256;
-    private readonly ConcurrentQueue<string> _warnings = new();
 
-    public HostDequantVisibilityCudaTests()
+    /// <summary>The fallback against the dense BF16 weight through the public entry, relative RMS. The two take different cast routes (the
+    /// fallback's transient dequant is never cached), so their GEMMs may differ at BF16 rounding level; a misplaced row would be order one.</summary>
+    private const double DenseBound = 1e-2;
+
+    private readonly ConcurrentQueue<string> _warnings = new();
+    private readonly ITestOutputHelper output;
+
+    public HostDequantVisibilityCudaTests(ITestOutputHelper output)
     {
+        this.output = output;
         // Tests in other classes may log through the same sink in parallel, so only this class's weight shapes are asserted.
         Logs.SetLogger((level, message) => { if (level == LogLevel.Warning) _warnings.Enqueue(message); });
     }
@@ -56,15 +67,32 @@ public sealed class HostDequantVisibilityCudaTests : IDisposable
             using Tensor rowScale = scale;
             using Tensor dense = Int8ConvRotCodec.DequantToBf16(weight, scale, group);
             int outRows = weightRows - rowOffset;
-            using Tensor bias = Random(new TensorShape(outRows), 44, activations);
+            // The whole weight's bias: a row range indexes it from the same offset as the weight (H3 passes qkv_proj.bias whole).
+            using Tensor bias = Random(new TensorShape(weightRows), 44, activations);
             using Tensor expected = new(new TensorShape(16, outRows), activations);
             call(backend, expected, input, dense, bias);
+            float[] cpu;
+            using (HartsyInference.Core.Backends.Cpu.CpuBackend reference = new())
+            using (Tensor wide = dense.CastTo(DType.F32))
+            using (Tensor inWide = input.CastTo(DType.F32))
+            using (Tensor biasWide = bias.CastTo(DType.F32))
+            using (Tensor cpuOut = new(new TensorShape(16, outRows), DType.F32))
+            {
+                ((HartsyInference.Core.Backends.IBackend)reference).LinearWeightRows(cpuOut, inWide, wide, biasWide, rowOffset, outRows);
+                cpu = cpuOut.AsReadOnlySpan<float>().ToArray();
+            }
+            output.WriteLine(FormattableString.Invariant($"{reason}, {weight.Shape}: dense CUDA against CPU {LongCatTestData.RelRms(Values(expected), cpu):E3}"));
+            float[]? first = null;
             for (int i = 0; i < 2; i++)
             {
                 using Tensor actual = new(new TensorShape(16, outRows), activations);
                 call(backend, actual, input, weight, bias);
-                Assert.True(expected.AsReadOnlySpan<byte>().SequenceEqual(actual.AsReadOnlySpan<byte>()),
-                    $"{reason}: the fallback differs from the dense BF16 linear");
+                float[] values = Values(actual);
+                double rel = LongCatTestData.RelRms(values, Values(expected));
+                output.WriteLine(FormattableString.Invariant($"{reason}, {weight.Shape}, call {i + 1}: against the dense BF16 linear {rel:E3}, against the CPU {LongCatTestData.RelRms(values, cpu):E3}"));
+                Assert.True(rel <= DenseBound, $"{reason}: the fallback differs from the dense BF16 linear by {rel:E3}");
+                if (first is null) first = values;
+                else Assert.True(first.AsSpan().SequenceEqual(values), $"{reason}: two fallback calls differ");
             }
             string[] mine = _warnings.Where(m => m.Contains($"int8_tensorwise weight {weight.Shape} ", StringComparison.Ordinal)).ToArray();
             Assert.True(mine.Length == 1, $"{reason}: expected one warning for {weight.Shape}, got {mine.Length}: {string.Join(" | ", mine)}");
@@ -93,6 +121,14 @@ public sealed class HostDequantVisibilityCudaTests : IDisposable
             Format = "int8_tensorwise", RowScale = scale, FullPrecisionMatMul = fullPrecision, ConvRotGroupSize = group,
         };
         return weight;
+    }
+
+    private static float[] Values(Tensor tensor)
+    {
+        if (tensor.DType == DType.F32)
+            return tensor.AsReadOnlySpan<float>().ToArray();
+        using Tensor wide = tensor.CastTo(DType.F32);
+        return wide.AsReadOnlySpan<float>().ToArray();
     }
 
     private static Tensor Random(TensorShape shape, int seed, DType dtype)

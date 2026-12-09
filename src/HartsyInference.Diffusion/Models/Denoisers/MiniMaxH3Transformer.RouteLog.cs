@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Logging;
@@ -5,24 +6,37 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
-// Route visibility: the chunk decision and the attention row a forward will plan, logged once per route.
+// Route visibility: the chunk decision and the attention row a forward will plan, logged once per route and generation.
 public sealed unsafe partial class MiniMaxH3Transformer
 {
-    /// <summary>The routes already logged. A generation runs many forwards (steps, and the unconditional pass at its own length), so the
-    /// first forward of each distinct route logs and the rest are silent. A later generation on the same route does not log again.</summary>
-    private readonly HashSet<(IBackend Backend, string Shard, int Seq, int ChunkRows, bool Sparse, bool Biased)> _loggedRoutes = [];
+    /// <summary>The routes already logged in this generation. A generation runs many forwards (steps, and the unconditional pass at its
+    /// own length), so the first forward of each distinct route logs and the rest are silent; <see cref="ResetRouteLog"/> starts a new
+    /// generation. The backend is keyed by its identity hash, so a disposed backend is not kept alive.</summary>
+    private readonly HashSet<(int Backend, string Shard, int Seq, int ChunkRows, bool Sparse, bool Biased)> _loggedRoutes = [];
 
-    /// <summary>Logs the chunk decision and the attention row this forward's attention plans, the first time each route is seen.
-    /// Planning launches nothing and reads no operand data, so this changes no result; a planning failure is logged, never thrown.</summary>
-    private void LogRoute(IBackend backend, int seq, int chunkRows, long freeBytes, bool sparse, Tensor? bias, string shard = "")
+    /// <summary>Starts a generation: the next forward of every route logs again. Pipelines call it before their denoise loop.</summary>
+    internal void ResetRouteLog()
     {
         lock (_loggedRoutes)
         {
-            if (_loggedRoutes.Count >= 64) _loggedRoutes.Clear();
-            if (!_loggedRoutes.Add((backend, shard, seq, chunkRows, sparse, bias is not null))) return;
+            _loggedRoutes.Clear();
         }
-        bool chunked = !sparse && seq > chunkRows;
-        string chunk = seq > chunkRows ? $"chunked at {chunkRows} rows" : "dense (unchunked)";
+    }
+
+    /// <summary>Logs the chunk decision and the attention row this forward's attention plans, the first time each route is seen in a
+    /// generation. Planning launches nothing and reads no operand data, so this changes no result; a planning failure is logged, never thrown.</summary>
+    internal void LogRoute(IBackend backend, int seq, int chunkRows, long freeBytes, bool sparse, Tensor? bias, string shard = "")
+    {
+        lock (_loggedRoutes)
+        {
+            // A backstop for a caller that never resets: the set stays small.
+            if (_loggedRoutes.Count >= 64) _loggedRoutes.Clear();
+            if (!_loggedRoutes.Add((RuntimeHelpers.GetHashCode(backend), shard, seq, chunkRows, sparse, bias is not null))) return;
+        }
+        bool chunked = seq > chunkRows;
+        string chunk = !chunked ? "attention/MLP dense (unchunked)"
+            : sparse ? $"MLP chunked at {chunkRows} rows; attention via the sparse session"
+            : $"attention/MLP chunked at {chunkRows} rows";
         string row;
         if (sparse)
         {
@@ -33,7 +47,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
             try
             {
                 row = chunked
-                    ? PlannedRow(backend, Math.Min(chunkRows, seq), seq, null, layerNumerics: false)
+                    ? PlannedRow(backend, chunkRows, seq, null, layerNumerics: false)
                         + (seq % chunkRows is int tail and > 0
                             ? $", tail chunk of {tail} rows: {PlannedRow(backend, tail, seq, null, layerNumerics: false)}" : "")
                     : PlannedRow(backend, seq, seq, bias, layerNumerics: true);
@@ -44,7 +58,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
             }
         }
         string prefix = shard.Length > 0 ? $"[MiniMaxH3] {shard}: " : "[MiniMaxH3] ";
-        Logs.Info($"{prefix}seq={seq} attention/MLP {chunk} (freeBytes={freeBytes}); attention row {row}.");
+        Logs.Info($"{prefix}seq={seq} {chunk} (freeBytes={freeBytes}); attention row {row}.");
     }
 
     /// <summary>The row the backend plans for one head-major F32 attention call of <paramref name="queryRows"/> queries over
