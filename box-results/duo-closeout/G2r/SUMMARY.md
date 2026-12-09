@@ -9,7 +9,7 @@ Build: CLI at 29eed06c7 (worktree duo-g2r-29eed06), build exit 0. Command as G2 
 - Plan line: "Memory plan at 320x384: history 6.19 GB, denoise peak 8.41 GB, decode peak 17.01 GB with the decoder weights placed (9.69 GB) or 7.45 GB uploading them per operation".
 - Decoder placements: 1 placed (34,053 ms, the first decode), then 19 "weights kept resident" decodes. So the decoder stays resident after the first placement, as PR #1672 intends.
 - Timing lines (new): "Block N: 4 denoise steps in X ms, commit Y ms". Block 0: 18,764 ms, commit 4,693 ms; block 2: 19,091 ms, commit 4,763 ms; block 18: 19,053 ms, commit 4,776 ms. 20 block lines.
-- Denoise steps: 79 logged, slowest 45379 79. The 45 s block-start steps seen in G2 and G3b are gone: every block is about 19 s of denoise plus about 4.7 s commit.
+- Denoise lines: 79 logged. Only one is slow: [9/80] at 45,379 ms (G2 had 18 slow block-start steps of about 45 s). But the Block 2 line, which covers the same steps, reports 19,091 ms. The denoise-line timing is buffered and does not agree with the Block lines, so I can't say which is right here. Use the Block lines for per-block timing.
 
 ## Frames against G2
 - Byte compare: all 340 frames differ at the byte level (340 of 340). So the byte test does not show "only at tile seams".
