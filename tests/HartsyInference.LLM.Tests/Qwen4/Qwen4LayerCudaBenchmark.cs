@@ -25,7 +25,9 @@ public sealed class Qwen4LayerCudaBenchmark(ITestOutputHelper output)
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         bool[] layers = [true, false];
         Qwen4Config cfg = Qwen4RealShapeModel.Config(layers);
-        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, layers);
+        bool fileTypes = Environment.GetEnvironmentVariable("HARTSY_QWEN4_LAYER_F32") != "1";
+        using Qwen4Model model = Qwen4RealShapeModel.Build(backend, layers, fileTypes: fileTypes);
+        output.WriteLine(fileTypes ? "weights: the GGUF file types (Q8_0 projections, F16 DeltaNet output)" : "weights: F32");
         Random rng = new(3);
         foreach (int context in (int[])[200, 2000, 2100])
         {

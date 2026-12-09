@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
 
@@ -18,8 +19,10 @@ internal static class Qwen4RealShapeModel
             NumLayers = linear.Length, LinearLayers = linear, NumExperts = 4, NumExpertsPerTok = 2, PleLayers = [],
         };
 
-    /// <summary>The trunk on <paramref name="backend"/>; <paramref name="budget"/> overrides the indexer's token budget when above zero.</summary>
-    internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7, int budget = 0)
+    /// <summary>The trunk on <paramref name="backend"/>; <paramref name="budget"/> overrides the indexer's token budget when above zero. With
+    /// <paramref name="fileTypes"/> the matrices take the types the GGUF loader leaves them in for a Q8_0 file: every projection Q8_0 packed,
+    /// the Gated DeltaNet output projection F16 (widened by its column permutation) and its beta/alpha projections F32.</summary>
+    internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7, int budget = 0, bool fileTypes = false)
     {
         Qwen4Config cfg = Config(linear);
         if (budget > 0) cfg = cfg with { IndexerBudget = budget };
@@ -88,6 +91,21 @@ internal static class Qwen4RealShapeModel
         }
         List<IDisposable> owned = [];
         Qwen4Weights weights = Qwen4ReferenceModel.Finish(cfg, w, new Dictionary<string, IRowTable>(StringComparer.Ordinal), owned);
+        if (fileTypes)
+        {
+            Qwen4PackedQ8Tests.PackMatrices(weights, key => !key.Contains("linear_attn.out_proj", StringComparison.Ordinal)
+                && !key.Contains("linear_attn.in_proj_a", StringComparison.Ordinal) && !key.Contains("linear_attn.in_proj_b", StringComparison.Ordinal));
+            foreach (string key in weights.Matrices.Keys.Where(k => k.Contains("linear_attn.out_proj", StringComparison.Ordinal)).ToList())
+            {
+                Tensor f32 = weights.Matrices[key];
+                Tensor f16 = new(f32.Shape, DType.F16);
+                ReadOnlySpan<float> src = f32.AsReadOnlySpan<float>();
+                Span<Half> dst = f16.AsSpan<Half>();
+                for (int i = 0; i < src.Length; i++) dst[i] = (Half)src[i];
+                weights.Owned.Add(f16);
+                weights.Matrices[key] = f16;
+            }
+        }
         // Resident as the engine loads a device stage.
         return Qwen4Model.FromWeights(LlmPlacement.Single(backend, cfg.NumLayers), weights,
             new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true });
