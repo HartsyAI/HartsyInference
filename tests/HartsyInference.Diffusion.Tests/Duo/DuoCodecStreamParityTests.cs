@@ -56,7 +56,8 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
             using Tensor latent = Batched(io.GetTensor($"video.window{k}.latent"));
             using Tensor pixels = decoder.Decode(backend, latent);
             using Tensor raw = io.GetTensor($"video.window{k}.pixels");
-            RequireOutOfRangeOverlap(raw, stride, $"window {k}");
+            Overlaps(meta.RootElement, "windows", k, out int frames, out int tiles);
+            Assert.True(tiles > 0, $"window {k}: no tile overlap holds a value outside [0, 1]");
             float[] got = Strided(pixels, stride);
             float[] wanted = Unit(raw.AsSpan<float>());
             (double rel, float max) = Compare(got, wanted);
@@ -80,11 +81,32 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
         using Tensor latent = Batched(io.GetTensor("video.still.latent"));
         using Tensor pixels = decoder.Decode(TestBackends.Cpu, latent);
         using Tensor raw = io.GetTensor("video.still.pixels");
-        RequireOutOfRangeOverlap(raw, stride, "still");
+        Overlaps(meta.RootElement, "still", -1, out _, out int tiles);
+        Assert.True(tiles > 0, "still: no tile overlap holds a value outside [0, 1]");
         Assert.Equal(1, pixels.Shape[2]);
         (double rel, float max) = Compare(Strided(pixels, stride), Unit(raw.AsSpan<float>()));
         output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"still frame, tiled across: relRMS {rel:0.0e0}, max abs {max:0.0e0}"));
         Assert.True(rel <= Bound, $"still frame: relRMS {rel:0.00e0}");
+    }
+
+    /// <summary>Twelve latents at one spatial tile through three temporal chunks against upstream's <c>decode_temporal</c>: only the frame blend
+    /// separates a clamp before it from one after it. With the clamp before the blend this fails.</summary>
+    [Fact]
+    public void AMultiChunkDecodeClampsAfterTheFrameBlend()
+    {
+        using JsonDocument meta = Meta();
+        using SafeTensorsLoader io = Open();
+        using MiniMaxH3VideoVaeDecoder decoder = VideoDecoder(io);
+        int stride = meta.RootElement.GetProperty("video").GetProperty("pixel_stride").GetInt32();
+        Overlaps(meta.RootElement, "temporal", -1, out int frames, out int tiles);
+        Assert.True(frames > 0 && tiles == 0, $"temporal: frame overlaps outside [0, 1] {frames}, tile blends {tiles}; need some and none");
+        using Tensor latent = Batched(io.GetTensor("video.temporal.latent"));
+        using Tensor pixels = decoder.Decode(TestBackends.Cpu, latent);
+        using Tensor raw = io.GetTensor("video.temporal.pixels");
+        (double rel, float max) = Compare(Strided(pixels, stride), Unit(raw.AsSpan<float>()));
+        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"12 latents, one tile ({pixels.Shape[2]} frames): relRMS {rel:0.0e0}, max abs {max:0.0e0}; {frames} frame-overlap values outside [0, 1]"));
+        Assert.True(rel <= Bound, $"temporal: relRMS {rel:0.00e0}");
     }
 
     /// <summary>The stream's publish schedule and its RGB against upstream's packets: nothing for the first chunk, each later chunk publishes the
@@ -140,7 +162,9 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
     {
         using JsonDocument meta = Meta();
         using SafeTensorsLoader io = Open();
-        using MiniMaxH3AudioVaeDecoder decoder = AudioDecoder(meta.RootElement, io);
+        List<Tensor> widened = [];
+        using Disposer release = new(widened);
+        using MiniMaxH3AudioVaeDecoder decoder = AudioDecoder(meta.RootElement, io, widened);
         IBackend backend = TestBackends.Cpu;
         DuoCodecSpec spec = DuoCodecSpec.Get("duo_5_17");
         using DuoAudioStreamDecoder stream = DuoAudioStreamDecoder.ForH3(decoder, backend, spec, lookaheadSteps: 0, contextSteps: 0);
@@ -240,25 +264,14 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
         return [.. picked];
     }
 
-    /// <summary>Refuses a fixture whose tile overlap (pixel columns 16 to 63 of the 80: tiles of 64 at 0 and 16) holds no value outside [0, 1]
-    /// after upstream's denormalize; such a fixture could not tell a clamp before the blend from one after it.</summary>
-    private static void RequireOutOfRangeOverlap(Tensor raw, int stride, string what)
+    /// <summary>How many values of the frame and tile overlaps upstream's own <c>blend</c> received lie outside [0, 1] after the denormalize, for
+    /// one decode of the fixture (recorded by the oracle). A clamp before the blend and one after it differ only there.</summary>
+    private static void Overlaps(JsonElement meta, string decode, int index, out int frames, out int tiles)
     {
-        int c = (int)raw.Shape[0], f = (int)raw.Shape[1], h = (int)raw.Shape[2], w = (int)raw.Shape[3];
-        ReadOnlySpan<float> src = raw.AsSpan<float>();
-        int outside = 0;
-        for (int ci = 0; ci < c; ci++)
-        {
-            for (int i = 0; i < f * h; i++)
-            {
-                for (int x = 16 / stride; x < 64 / stride; x++)
-                {
-                    float v = (src[(((ci * f * h) + i) * w) + x] * PixelStd[ci]) + PixelMean[ci];
-                    outside += v is < 0f or > 1f ? 1 : 0;
-                }
-            }
-        }
-        Assert.True(outside > 0, $"{what}: the tile overlap holds no value outside [0, 1]");
+        JsonElement counts = meta.GetProperty("video").GetProperty("overlap_values_outside_unit").GetProperty(decode);
+        JsonElement one = index < 0 ? counts : counts[index];
+        frames = one.GetProperty("frames").GetInt32();
+        tiles = one.GetProperty("tiles").GetInt32();
     }
 
     /// <summary>Upstream's raw decoder pixels <c>[3, F, h, w]</c> through its own revert: the ImageNet denormalize, then the clamp to [0, 1].</summary>
@@ -292,7 +305,7 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
         return decoder;
     }
 
-    private static MiniMaxH3AudioVaeDecoder AudioDecoder(JsonElement meta, SafeTensorsLoader io)
+    private static MiniMaxH3AudioVaeDecoder AudioDecoder(JsonElement meta, SafeTensorsLoader io, List<Tensor> widened)
     {
         JsonElement config = meta.GetProperty("audio").GetProperty("config");
         MiniMaxH3AudioVaeDecoder decoder = new(new MiniMaxH3AudioVaeConfig
@@ -301,7 +314,18 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
             DecoderDim = config.GetProperty("decoder_dim").GetInt32(),
         });
         // The fixture stores the parameters as BF16 to stay small; the released file is F32, so the engine reads them widened, as it reads the release.
-        decoder.LoadWeights(Weights(io, "audio.w.").ToDictionary(kv => kv.Key, kv => kv.Value.DType == DType.F32 ? kv.Value : kv.Value.CastTo(DType.F32)));
+        // The decoder borrows some of them, so the widened copies live as long as the test's decoder.
+        Dictionary<string, Tensor> weights = Weights(io, "audio.w.");
+        foreach (string key in weights.Keys.ToList())
+        {
+            if (weights[key].DType != DType.F32)
+            {
+                Tensor wide = weights[key].CastTo(DType.F32);
+                widened.Add(wide);
+                weights[key] = wide;
+            }
+        }
+        decoder.LoadWeights(weights);
         return decoder;
     }
 
@@ -321,6 +345,12 @@ public sealed class DuoCodecStreamParityTests(ITestOutputHelper output)
             maxAbs = MathF.Max(maxAbs, MathF.Abs((float)d));
         }
         return (Math.Sqrt(diff / norm), maxAbs);
+    }
+
+    /// <summary>Disposes the widened weights after the decoder that borrows them (declared before it, so disposed after it).</summary>
+    private sealed class Disposer(List<Tensor> tensors) : IDisposable
+    {
+        public void Dispose() => tensors.ForEach(t => t.Dispose());
     }
 
     private static JsonDocument Meta() => JsonDocument.Parse(File.ReadAllText(Path.Combine(Folder, "duo_l3b_codec_stream.json")));

@@ -66,12 +66,33 @@ def video(src, generator, tensors):
         if name.startswith("decoder.") or name.startswith("post_quant_conv."):
             tensors[f"video.w.{name}"] = value.contiguous()
 
+    # Upstream's own blend, observed: how many values of each overlap lie outside [0, 1] after the ImageNet denormalize, per blend axis.
+    # A clamp before the blend and one after it differ only there, so each test case asserts a nonzero count before it compares.
+    overlaps = {"frames": 0, "tiles": 0}
+    original_blend = model.blend
+    pixel_mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1, 1)
+    pixel_std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1, 1)
+
+    def counted(a, b, blend_extent, dim):
+        extent = min(a.shape[dim], b.shape[dim], blend_extent)
+        for part in (a.narrow(dim, a.shape[dim] - extent, extent), b.narrow(dim, 0, extent)):
+            unit = part.float() * pixel_std + pixel_mean
+            overlaps["frames" if dim in (-3, 2) else "tiles"] += int(((unit < 0) | (unit > 1)).sum())
+        return original_blend(a, b, blend_extent, dim)
+
+    model.blend = counted  # instance attribute, as decode_temporal below
+
+    def taken():
+        result = dict(overlaps)
+        overlaps.update(frames=0, tiles=0)
+        return result
+
     windows = []
     original = model.decode_temporal
 
     def recorded(z):
         pixels = original(z)
-        windows.append((z.detach().clone(), pixels.detach().clone()))
+        windows.append((z.detach().clone(), pixels.detach().clone(), taken()))
         return pixels
 
     model.decode_temporal = recorded  # instance attribute: the class and its file are untouched
@@ -94,7 +115,7 @@ def video(src, generator, tensors):
         for p in packets:
             tensors[f"video.rgb{p['block']}"] = torch.from_numpy(p["frames"].copy()).contiguous()
     vae = codec._native()
-    for k, (z, pixels) in enumerate(windows):
+    for k, (z, pixels, _) in enumerate(windows):
         # The window the decoder received, normalized back as the stream holds it, and its raw float pixels (ImageNet space).
         normalized = (z[0] - vae.latents_mean[:, None, None, None]) / vae.latents_std[:, None, None, None]
         tensors[f"video.window{k}.latent"] = normalized.contiguous()
@@ -107,7 +128,18 @@ def video(src, generator, tensors):
         raw = vae._adaptive_decode(z)  # [1, 3, 4, H, W]; the engine keeps the last of the four frames
     tensors["video.still.latent"] = still.contiguous()
     tensors["video.still.pixels"] = raw[0, :, -1:, ::PIXEL_STRIDE, ::PIXEL_STRIDE].contiguous()
+    still_overlaps = taken()
+    # Twelve latents at 64x64: one spatial tile, three temporal chunks, so only the frame blend separates the two clamp orders.
+    temporal = torch.randn(24, 12, 4, 4, generator=torch.Generator().manual_seed(SEED + 6))
+    with torch.no_grad():
+        z = temporal[None] * vae.latents_std[None, :, None, None, None] + vae.latents_mean[None, :, None, None, None]
+        raw = original(z)
+    tensors["video.temporal.latent"] = temporal.contiguous()
+    tensors["video.temporal.pixels"] = raw[0, :, :, ::PIXEL_STRIDE, ::PIXEL_STRIDE].contiguous()
+    temporal_overlaps = taken()
+    overlap_counts = dict(windows=[w[2] for w in windows], still=still_overlaps, temporal=temporal_overlaps)
     return dict(chunks=CHUNKS, latent_hw=list(LATENT_HW), pixel_stride=PIXEL_STRIDE, schedule=schedule, windows=len(windows),
+                overlap_values_outside_unit=overlap_counts,
                 config=TINY_CONFIG, forward=TINY_FORWARD, precision="float32 on the CPU; upstream's GPU decode runs under CUDA bf16 autocast")
 
 

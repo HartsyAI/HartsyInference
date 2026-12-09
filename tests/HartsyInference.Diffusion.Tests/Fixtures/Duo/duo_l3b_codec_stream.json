@@ -58,6 +58,30 @@
    }
   ],
   "windows": 3,
+  "overlap_values_outside_unit": {
+   "windows": [
+    {
+     "frames": 0,
+     "tiles": 17563
+    },
+    {
+     "frames": 5234,
+     "tiles": 35071
+    },
+    {
+     "frames": 5188,
+     "tiles": 34951
+    }
+   ],
+   "still": {
+    "frames": 0,
+    "tiles": 2469
+   },
+   "temporal": {
+    "frames": 3968,
+    "tiles": 0
+   }
+  },
   "config": {
    "in_channels": 3,
    "out_ch": 3,

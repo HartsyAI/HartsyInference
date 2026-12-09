@@ -123,8 +123,20 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
             pixels = SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
         }
         // Clamped once, after the tile and frame blends, as upstream reverts and clamps the assembled decode.
-        backend.Clamp(pixels, pixels, -1f, 1f);
+        ClampAssembled(pixels);
         return pixels;
+    }
+
+    /// <summary>Clamps the assembled pixels to [-1, 1] in place on the host, where the blends left them. It takes no backend, so it never uploads
+    /// the clip or allocates a device copy of it.</summary>
+    private static void ClampAssembled(Tensor pixels)
+    {
+        float* p = (float*)pixels.DataPointer;
+        long n = pixels.ElementCount;
+        for (long i = 0; i < n; i++)
+        {
+            p[i] = Math.Clamp(p[i], -1f, 1f);
+        }
     }
 
     /// <summary>Frames <see cref="Decode"/> emits for a latent of <paramref name="latentFrames"/> tokens.</summary>
