@@ -35,6 +35,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     private Tensor? _finalNorm;
     private Tensor? _finalNormBias;   // zero bias for the LayerNorm path (Cohere)
     private Tensor? _lmHead;   // null when tied — reuse _embed.
+
+    /// <summary>The host gather table of the embedding; with tied embeddings also the head a stage may make resident.</summary>
+    internal Tensor? EmbeddingTable => _embed;
+
+    /// <summary>Decoder layers actually built — the stack the preload ranges must cover.</summary>
+    internal int LayerCount => _layers.Length;
     // Tied models: the original QUANTIZED embed, kept for the lm_head GEMV. The F32 _embed is host-only (gather);
     // this quantized copy is what goes to the GPU + the fused decode GEMV — 4-5× less HBM/token than the F32 head,
     // and ~0.5 GB less VRAM (we preload this instead of the F32 table).

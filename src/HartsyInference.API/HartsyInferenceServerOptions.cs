@@ -39,6 +39,31 @@ public sealed class HartsyInferenceServerOptions
     /// <summary>How long an interactive world session may sit with no action/stream activity before the server evicts it and releases its backend resources.</summary>
     public int WorldSessionIdleTimeoutMinutes { get; set; } = 10;
 
+    /// <summary>How long a Duo conversation may sit with no call before the server closes it and frees what it holds on the devices.</summary>
+    public int DuoSessionIdleTimeoutMinutes { get; set; } = 10;
+
+    /// <summary>Most Duo conversations open at once. Each holds an Intent and a Realization history on the devices, so the default is one.</summary>
+    public int MaxDuoSessions { get; set; } = DefaultMaxDuoSessions;
+
+    /// <summary>The default of <see cref="MaxDuoSessions"/>.</summary>
+    public const int DefaultMaxDuoSessions = 1;
+
+    /// <summary>On <c>/v1/native/duo/ws</c>, closed turns (spoken or typed) that may wait for the conversation; more are dropped with a warning.</summary>
+    public int DuoLiveMaxPendingTurns { get; set; } = Engine.Features.DuoConversation.DuoLiveOptions.DefaultMaxPendingTurns;
+
+    /// <summary>On <c>/v1/native/duo/ws</c>, seconds of spoken turns that may wait for the conversation; more are dropped with a warning.</summary>
+    public double DuoLiveMaxPendingSeconds { get; set; } = Engine.Features.DuoConversation.DuoLiveOptions.DefaultMaxPendingSeconds;
+
+    /// <summary>On <c>/v1/native/duo/ws</c>, how far ahead of real time a client's microphone may run before its audio is dropped.</summary>
+    public double DuoLiveMicMarginSeconds { get; set; } = Engine.Features.DuoConversation.DuoLiveOptions.DefaultMicMarginSeconds;
+
+    /// <summary>On <c>/v1/native/duo/ws</c>, seconds a client has after the upgrade to send the open message.</summary>
+    public double DuoLiveOpenTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>On <c>/v1/native/duo/ws</c>, dropped turns in a row (none accepted between them) after which the server ends the conversation
+    /// (<c>input_flood</c>) and closes.</summary>
+    public int DuoLiveDroppedTurnLimit { get; set; } = Engine.Features.DuoConversation.DuoLiveOptions.DefaultDroppedTurnLimit;
+
     /// <summary>How long a live vision session may go with no frame, prompt or connected stream before the server closes it and frees its
     /// device slot.</summary>
     public int RealtimeSessionIdleTimeoutMinutes { get; set; } = 10;

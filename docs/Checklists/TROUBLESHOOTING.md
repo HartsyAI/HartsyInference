@@ -770,6 +770,11 @@ run-by-run history is in git and in `ROADMAP.md` §3.
 - **Slab granularity matters more than allocation count near VRAM limit.** 256MB slabs OOM'd mid-load on a
   12GB 3060 (Flux ~12GB); 64MB/8MB slabs fit into post-deferred-free gaps. Add an `OnOutOfMemory`
   drain+retry.
+- **Vulkan streams no weights, whatever the recipe declares.** It has no `StreamingCache`, so
+  `BlockStreamingScope.Open` preloads every block; "model supports BlockStreaming" in the memory line is the
+  recipe's capability, not the backend's. A DiT bigger than the card fills it and fails on some later
+  `vkAllocateMemory` (MovieRoll's 33 GB F32 file on a 4090, 2026-12-05). Size fits from the header, and size
+  files with `LinkedFileLength`: a symbolic link's `FileInfo.Length` is its own (83 bytes on that box). Resolve links segment by segment (`FileSystemPathIdentity.Canonicalize`), not by joining a relative target to the path as written: a Hugging Face snapshot shard (`../../blobs/<sha>`) under a linked model folder otherwise points outside the cache.
 - **Cache-miss upload buffers must be tracked and drained** or each step leaks one `VkBuffer` per miss
   (Mesa validation catches it, the NVIDIA blob doesn't).
 - **`VkAccessFlags2` sync2 constants are easy to get wrong** and NVIDIA over-flushes so tests pass anyway:
@@ -1233,6 +1238,51 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   `GgufRealFileCorrelationTests` dequantizes every tensor of a lower-bit file and correlates it with the Q8_0
   copy of the same model. Near 0.2 is a layout bug (a permuted scale read, a wrong sign table); 0.95–0.99 is
   the quantization's own loss. A model that loads and generates fluent garbage in one quant only is this.
+- **A load-time quant cache that converts from spinning disks at a few MB/s is likely faulting its source page by page** (cause read from
+  the code; the new reader's conversions on the box ran about 24 to 30 times faster, but the two causes were not separated, see the
+  [Duo page](../Research/DUO_V1_WEIGHTS.md#quant-cache-converter-read-order-pr-1634-2026-12-04)). `ShardedSafeTensorSet` advised every mapped shard `MADV_RANDOM` (opt-in since, next entry)
+  (`ShardSetOptions.AdviseRandom`, Linux only), which turns off readahead, so a CPU conversion that touches a whole tensor through the mapping
+  reads it one page per fault. On the GPU box's RAID0 of two disks the Qwen3-VL-32B Q6_K conversion read 4.8 MB/s against 288 MB/s for
+  `dd bs=16M`; NVMe serves the same faults fast, so PCs never showed it. `HfQuantWeightCache` now registers and converts weights in shard
+  file order: one reader copies each weight and its scale companions into owned memory with 16 MiB positional reads
+  (`HfQuantCheckpoint.ReadSource`, `ShardedSafeTensorSet.ReadCopy`), at most `ProduceAhead` weights ahead of the write, and the cache is
+  written front to back in that order. Other code that touches a whole mapped tensor on the CPU needs the same treatment. `MappedUploadStaging` reads a registered mapped tensor by `pread` before its upload; whether every device upload
+  goes through it was not checked.
+- **CPU code that walks a whole mapped safetensors tensor at a few MB/s on spinning disks is likely faulting it page by page** (the cause is
+  read from the code; one Linux run has isolated the advice, for LongCat's INT8 widening: see the measurement below the table). A shard mapped with `ShardSetOptions.AdviseRandom` gets `MADV_RANDOM` (Linux
+  only), which turns off readahead. The GPU box's RAID0 of two disks served the old Qwen3-VL-32B Q6_K cache conversion (name order, four
+  conversions at once, all through the mapping) at 4.8 MB/s against 288 MB/s for `dd bs=16M`. NVMe serves the same faults fast, so PCs never
+  show it. `AdviseRandom` is now opt-in, for checkpoints too large to page in whose mapped tensors are touched sparsely. Code that converts a
+  whole weight reads it into owned memory with 16 MiB positional reads instead of touching the mapping, each weight front to back:
+  `HfQuantCheckpoint.ReadSource` (`ShardedSafeTensorSet.ReadCopy`) for the quant cache and the MiniMax-M3 loader, which also take the weights in file order, and
+  `ShardedSafeTensorSet.ReadOwnedCopy` for every `QuantizedWeightPolicy` widening of a weight borrowed from a mapped safetensors file (a
+  shard set or `SafeTensorsLoader`; LongCat's INT8 release on a CPU shard among them), which takes them in dictionary order. Per caller:
+
+  | Caller | What touches the mapping | `AdviseRandom` |
+  |---|---|---|
+  | `HfQuantCheckpoint.cs:69`, `:92`: Qwen3-VL `Qwen3VlTextDecoder.cs:154`, MOSS-VL `MossVlTextDecoder.cs:135`, Haru `HaruPipeline.cs:66`, Drama 3 `FishAudioDrama3Model.cs:84` | quant cache converts through `ReadSource`; weights kept as stored stay views (Drama 3's expert offload reads a whole expert per miss); uses of the other views not traced | off |
+  | `MossVlVisionTower.cs:87`, `CheckpointRepacker/Program.cs:919` | every tower weight borrowed or decoded; whole-file NF4 conversion | off |
+  | `MiniMaxM3HfLoader.cs:41` | every text weight produced; converted ones through `ReadSource` in file order, stored-as-is ones stay views | off |
+  | `LongCatCheckpoint.cs:89` | every tensor mapped; F32 to BF16 hold, FP8 FFN conversion, INT8 widening (`QuantizedWeightPolicy.cs:121`) | off |
+  | `LongCatWeightFit.cs:37`, `KimiVisionInput.cs:81`, `ErgoLayerBytes.cs:21` | headers only | off |
+  | `DeepSeekV41Checkpoint.cs:81` | routed experts mapped and touched sparsely, 475 GiB (the reason the advice was added) | on |
+  | `KimiK31CheckpointWeights.cs:21` | packed routed experts stay views; dense weights widened once at load | on |
+  | `BlockFp8CheckpointWeights.cs:31` (ERNIE-5.5, Sage S2.1 Flash, Maxwell) | FP8 weights stay views; Maxwell streams experts per forward; ERNIE and Sage not traced | on |
+  | `ErgoHfLoader.cs:70`, `:109` | MXFP4 experts stay views of a 1.1T mapping; shared projections transposed once at load | on |
+  | `Hy4FlashCheckpoint.cs:40`, `:41` | only the embedding and Engram tables are mapped, read by row; the rest is pread | on |
+
+  **Measured once (JOB R, 2026-12-04, the GPU box: i7-6900K, RAID0 of two spinning disks; engine main `e77f456dc`).** `LongCatInt8WideningLoadTimeTests`, LongCat's INT8 CPU widening of `base_model_int8` (15.88 GB: 633 MiB of other weights and 15,113 MiB of INT8), page cache cold before each run, `MemoryMax 52G`. One run per arm is recorded, no repeat:
+
+  | Arm | Time | Rate | Max RSS | `md0` read rate |
+  |---|---|---|---|---|
+  | A1, mapped with `MADV_RANDOM` (the old behaviour) | 416.3 s | 38.1 MB/s | 15.8 GB | median 38 MB/s (peak 47) |
+  | A2, the policy path of PR #1637 (owned 16 MiB reads) | 79.6 s, includes Open | 199.0 MB/s | 33.4 GB | median 204 MB/s |
+  | A3, mapped, readahead (no advice) | 85.2 s | 185.9 MB/s | 16.0 GB | not given |
+
+  A2 passes the rule fixed before the run (at least 100 MB/s). A1 and A3 read the same bytes through the mapping and differ in the advice alone: 4.9 times, so the advice by itself costs the time. The two fast arms reach 186 to 199 MB/s, below the 290 MB/s raw sequential rate; a cause such as the smaller reads of the widening was **not tested**. A2's max RSS is about twice the mapped arms' (cause not examined). **Not measured:** the other loader folders on the box (`maxwell-v1-flash`, `deepseek-v4.1-flash`). The Diffusion test project is VSTest, so run it as `dotnet test <csproj> -o <dir> --filter LongCatInt8WideningLoadTimeTests`.
+
+  Load-time walks that still go through an advised mapping, and fault page by page on Linux: Kimi widening its dense weights to F32, Ergo transposing its shared projections, and `DeepSeekV41HostModelLoader.cs:152-160` (`Reader.Matrix` and `Reader.Vector` dequantize whole dense projections to F32). They need `ReadCopy` before they run from spinning disks. Whether every device
+  upload of a borrowed weight reads by `pread` (`MappedUploadStaging`) was not checked.
 
 ---
 
@@ -1497,6 +1547,14 @@ writeup is `docs/Checklists/ROADMAP.md` §3 plus `benchmarks/scoreboards/VULKAN.
   commit, not the VAE decode. That commit held every transformer block's full keys and values and then sliced them all, beside about 10 GB of codec weights
   placed before the denoise (derived from the code and the log; after the fix 640x832, 640x1024 and 640x1280 completed on the 4090, JOB B1e). Slice each block as it finishes, place codecs only around their decodes, and plan
   both peaks before the load (`DuoMemoryPlan`).
+- **A slow Duo conversation on a host that is full: what separated the cgroup cap from global reclaim (one run, the INT8 release's J6 under a 56 GiB cap on the GPU box).**
+  The counters read were `memory.max` against the user slice, `pgsteal_direct` (0) against `pgsteal_kswapd` (118 million): no direct reclaim, so the cap was not the
+  limiter. Then `MemFree` and `Cached` (0.4 GiB and 40.8 GB: the host itself was full), the resident share of each DiT shard (8.0 to 8.3 GiB of
+  20.0 GiB, the latest-read shards whole and the others at 2 to 4 percent), and the disk's read rate against the refault rate (220 to 270 MB/s against
+  56,000 to 66,000 pages/s: every page read from disk refaulted). The Intent's GGUF cache stayed mapped and fully resident after its upload (16.7 GB; the process's
+  `RssFile` 19.8 GiB). A fix that gives those pages back is a draft (PR #1647) with no result for its on arm yet. This reading is of that one run; the
+  other slow runs (S1, J3, 416 to 537 s per chunk, cold DiT) were not diagnosed this way, and JOB B1c's 40G against 54G question stays open
+  ([run](../Research/DUO_V1_WEIGHTS.md#conversations-on-released-weights-gpu-box-report-of-2026-12-05)).
 - **A reference that draws its noise from one generator is not matched by reseeding per draw.** MovieRoll's rolling loop draws a chunk's noise and the context
   noise from one `torch.Generator`; seeding each draw with `seed + i` reproduces only the first. Keep the stream (`TorchCompatibleNoise.Stream`) and replay the
   reference's draws in call order when comparing.

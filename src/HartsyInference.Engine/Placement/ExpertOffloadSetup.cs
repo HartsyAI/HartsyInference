@@ -29,19 +29,50 @@ public static class ExpertOffloadSetup
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(denseGroups);
-        if (backend is not CudaBackend cuda)
+        if (backend is not CudaBackend)
         {
             throw new HartsyInferenceException($"Expert offload needs a CUDA backend; this model runs on {backend.Capabilities.Name}.");
         }
         backend.CacheWeightCasts = false;
         backend.PreloadWeightGroups(denseGroups);
-        List<Tensor> experts = [.. model.EnumerateExpertWeights()];
-        MoeExpertOffload offload = CudaMoeOffload.Create(cuda, budgetBytes, model.ExpertHiddenSize, model.ExpertIntermediateSize, experts);
+        return AttachCore(backend, model, model.EnumerateExpertWeights(), budgetBytes, logTag, model.AttachExpertOffload);
+    }
+
+    /// <summary>As <see cref="Attach"/>, for one stage of a layer-split model: only the MoE layers in
+    /// <c>[startLayer, endLayer)</c> are routed through the offload and only their expert weights seed the cache. Dense
+    /// weight groups must be this stage's, not the whole model's.</summary>
+    /// <exception cref="HartsyInferenceException">The backend is not CUDA.</exception>
+    public static MoeExpertOffload AttachStage(IBackend backend, IExpertOffloadTarget model, IEnumerable<IReadOnlyList<Tensor>> denseGroups,
+        long budgetBytes, int startLayer, int endLayer, string logTag)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(denseGroups);
+        if (backend is not CudaBackend)
+        {
+            throw new HartsyInferenceException($"Expert offload needs a CUDA backend; this model runs on {backend.Capabilities.Name}.");
+        }
+        backend.CacheWeightCasts = false;
+        backend.PreloadWeightGroups(denseGroups);
+        return AttachCore(backend, model, model.EnumerateStageExpertWeights(startLayer, endLayer), budgetBytes, logTag,
+            offload => model.AttachStageExpertOffload(offload, startLayer, endLayer));
+    }
+
+    private static MoeExpertOffload AttachCore(IBackend backend, IExpertOffloadTarget model, IEnumerable<Tensor> experts,
+        long budgetBytes, string logTag, Func<MoeExpertOffload, IReadOnlyList<(int Layer, int ExpertCount)>> attach)
+    {
+        if (backend is not CudaBackend cuda)
+        {
+            throw new HartsyInferenceException($"Expert offload needs a CUDA backend; this model runs on {backend.Capabilities.Name}.");
+        }
+        // Materialize once: Create, the byte sum and a re-run-safe attach all read the same tensors.
+        List<Tensor> expertList = [.. experts];
+        MoeExpertOffload offload = CudaMoeOffload.Create(cuda, budgetBytes, model.ExpertHiddenSize, model.ExpertIntermediateSize, expertList);
         try
         {
-            IReadOnlyList<(int Layer, int ExpertCount)> layers = model.AttachExpertOffload(offload);
+            IReadOnlyList<(int Layer, int ExpertCount)> layers = attach(offload);
             int numExperts = layers.Count == 0 ? 0 : layers.Max(static l => l.ExpertCount);
-            long expertBytes = experts.Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
+            long expertBytes = expertList.Sum(static t => t.DType.ComputeByteCount(t.ElementCount));
             int totalExperts = layers.Sum(static l => l.ExpertCount);
             long perExpert = Math.Max(1, expertBytes / Math.Max(1, totalExperts));
             int perLayer = (int)Math.Min(numExperts, budgetBytes / perExpert / Math.Max(1, layers.Count));

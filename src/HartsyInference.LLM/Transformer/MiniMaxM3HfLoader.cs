@@ -29,7 +29,12 @@ public sealed class MiniMaxM3HfLoader : IDisposable
     /// <summary>Reads <paramref name="directory"/>'s config and weights; matrices are produced as <paramref name="weightType"/> (F32 when a row is not whole blocks), norms, the router and its bias as F32.</summary>
     /// <exception cref="HartsyInferenceException">The directory is not a supported MiniMax-M3 checkpoint.</exception>
     /// <param name="memoryBudgetBytes">The host memory the weights may take, or 0 for no limit; a checkpoint that would take more is refused before any matrix is read. It counts the weights only: the KV cache and tokenizer are small beside them.</param>
-    public static MiniMaxM3HfLoader Load(string directory, DType weightType, long memoryBudgetBytes = 0)
+    public static MiniMaxM3HfLoader Load(string directory, DType weightType, long memoryBudgetBytes = 0) =>
+        Load(directory, weightType, memoryBudgetBytes, null);
+
+    /// <summary>As <see cref="Load(string, DType, long)"/>; <paramref name="opened"/> sees the checkpoint before any weight is read (a test
+    /// seam).</summary>
+    internal static MiniMaxM3HfLoader Load(string directory, DType weightType, long memoryBudgetBytes, Action<HfQuantCheckpoint>? opened)
     {
         using JsonDocument document = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "config.json")));
         TransformerConfig config = MiniMaxM3HfConfigReader.FromHuggingFace(document.RootElement);
@@ -37,6 +42,7 @@ public sealed class MiniMaxM3HfLoader : IDisposable
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
         try
         {
+            opened?.Invoke(checkpoint);
             List<(string Name, string EngineName, DType Type)> plan = [];
             long required = 0;
             foreach ((string name, HfQuantWeight weight) in checkpoint.Weights)
@@ -55,7 +61,15 @@ public sealed class MiniMaxM3HfLoader : IDisposable
                 throw new HartsyInferenceException(
                     $"MiniMax-M3 '{directory}' needs {required >> 20} MiB as {weightType.Name} and {memoryBudgetBytes >> 20} MiB is available. Free memory, or run it on a backend that keeps quantized weights.");
             }
-            foreach ((string name, string engineName, DType type) in plan) weights[engineName] = checkpoint.Produce(name, type);
+            // In shard file order, each converted weight read into owned memory first, so the disks stream; a weight kept as stored stays
+            // a view of the mapping and reads nothing here.
+            foreach ((string name, string engineName, DType type) in plan.OrderBy(p => checkpoint.SourcePosition(p.Name)))
+            {
+                HfQuantWeight weight = checkpoint.Weights[name];
+                weights[engineName] = weight.Storage == HfWeightStorage.Plain && weight.StoredDType == type
+                    ? checkpoint.Produce(name, type)
+                    : checkpoint.Produce(checkpoint.ReadSource(name), type);
+            }
         }
         catch
         {

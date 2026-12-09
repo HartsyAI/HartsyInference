@@ -1,3 +1,5 @@
+using HartsyInference.LLM.Transformer;
+using HartsyInference.Core.Tensors;
 using System.Text.Json;
 using HartsyInference.LLM.Transformer.Mhc;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
@@ -14,7 +16,7 @@ namespace HartsyInference.LLM.Qwen4;
 /// </summary>
 public sealed partial class Qwen4ReferenceModel : IDisposable
 {
-    private const string Prefix = "model.language_model.";
+    internal const string Prefix = "model.language_model.";
 
     private readonly Qwen4Config _cfg;
     private readonly Dictionary<string, float[]> _w;
@@ -39,26 +41,41 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     /// <summary>Loads a Qwen4 checkpoint directory (<c>config.json</c> plus shards and an index), converting every tensor to F32.</summary>
     /// <exception cref="InvalidDataException">The config asks for a feature this reference does not build, or a needed tensor is missing.</exception>
     /// <param name="adjust">Optional change to the parsed config, for negative controls that flip one formula; production callers pass null.</param>
-    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null)
+    /// <param name="loraAdapters">LoRA adapters requested on top of the checkpoint. Refused by name: the Qwen4 route has no adapter path.</param>
+    public static Qwen4ReferenceModel Load(string dir, Func<Qwen4Config, Qwen4Config>? adjust = null, IReadOnlyCollection<string>? loraAdapters = null)
     {
+        RefuseLora(loraAdapters);
         Qwen4Weights loaded = LoadWeights(dir, adjust);
         return new Qwen4ReferenceModel(loaded.Config, loaded.Weights, loaded.Ple, loaded.Owned);
     }
 
+    /// <summary>Refuses a LoRA request by name. The Qwen4 trunk has no PEFT application (see docs/Checklists/MODEL_STATUS_LLM.md, Qwen4 LoRA scope).</summary>
+    /// <exception cref="NotSupportedException">One or more adapters were requested.</exception>
+    internal static void RefuseLora(IReadOnlyCollection<string>? loraAdapters)
+    {
+        if (loraAdapters is { Count: > 0 })
+            throw new NotSupportedException($"LoRA is not built for Qwen4 (qwen4_moe): the trunk has no adapter path. Requested: {string.Join(", ", loraAdapters)}. "
+                + "Load the base checkpoint without adapters.");
+    }
+
     /// <summary>Reads a checkpoint into F32 tensors and the PLE layers, shared by the reference and the engine model. The returned
-    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller.</summary>
+    /// <see cref="Qwen4Weights.Owned"/> files are disposed by the caller. A block-FP8 or ModelOpt NVFP4 weight is decoded to F32 here
+    /// (see <see cref="Qwen4QuantizedWeights"/>); the trunk reads F32 only.</summary>
     internal static Qwen4Weights LoadWeights(string dir, Func<Qwen4Config, Qwen4Config>? adjust)
     {
         ArgumentException.ThrowIfNullOrEmpty(dir);
-        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        string json = File.ReadAllText(Path.Combine(dir, "config.json"));
+        Qwen4Config cfg = Qwen4Config.FromJson(json);
         if (adjust is not null) cfg = adjust(cfg);
+        (int blockRows, int blockCols) = Qwen4Config.Fp8WeightBlock(json);
         Dictionary<string, string> weightMap = ReadWeightMap(dir);
         List<IDisposable> owned = [];
         try
         {
             // Files stay open: the n-gram table is read by row on demand, so its shards must outlive Load.
-            Dictionary<string, SafeTensorFile> fileOf = new(StringComparer.Ordinal);
-            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            Dictionary<string, IRowTable> fileOf = new(StringComparer.Ordinal);
+            Dictionary<string, SafeTensorFile> tensorFile = new(StringComparer.Ordinal);
+            List<(string Key, string Dtype)> plain = [];
             foreach (IGrouping<string, KeyValuePair<string, string>> byFile in weightMap.GroupBy(kv => kv.Value))
             {
                 SafeTensorFile file = SafeTensorFile.Open(Path.Combine(dir, byFile.Key));
@@ -67,29 +84,133 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
                 {
                     if (!IsUsed(kv.Key, cfg)) continue;
                     fileOf[kv.Key] = file;
+                    tensorFile[kv.Key] = file;
                     if (IsLazy(kv.Key)) continue;
-                    w[kv.Key] = file.ReadF32(kv.Key, out _);
+                    plain.Add((kv.Key, file.DtypeOf(kv.Key)));
                 }
             }
-            foreach (string key in RequiredKeys(cfg))
+
+            // A quantized weight reads its companions with it, so they are not tensors of their own: the ModelOpt NVFP4 scales of a packed
+            // weight, then the FP8 scale grid of every F8 tensor that is not one of those.
+            HashSet<string> companions = new(StringComparer.Ordinal);
+            foreach ((string key, string dtype) in plain)
             {
-                if (!w.ContainsKey(key)) throw new InvalidDataException($"The Qwen4 checkpoint has no tensor '{key}'.");
+                if (dtype != Qwen4QuantizedWeights.Nvfp4PackedDtype || !key.EndsWith(".weight", StringComparison.Ordinal)) continue;
+                companions.Add(key + Qwen4QuantizedWeights.Nvfp4ScaleSuffix);
+                companions.Add(key + Qwen4QuantizedWeights.Nvfp4GlobalSuffix);
             }
-            for (int i = 0; i < cfg.NumLayers; i++)
+            foreach ((string key, string dtype) in plain)
             {
-                FuseExperts(w, cfg, i);
+                if (dtype == Qwen4QuantizedWeights.Fp8Dtype && !companions.Contains(key)) companions.Add(key + Qwen4QuantizedWeights.Fp8ScaleSuffix);
             }
-            Dictionary<int, Qwen4PleLayer> ple = [];
-            foreach (int layer in cfg.PleLayers)
+
+            Dictionary<string, float[]> w = new(StringComparer.Ordinal);
+            foreach ((string key, string dtype) in plain)
             {
-                ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
+                if (companions.Contains(key)) continue;
+                if (dtype == Qwen4QuantizedWeights.Fp8Dtype)
+                    w[key] = Qwen4QuantizedWeights.ReadFp8(tensorFile, key, blockRows, blockCols);
+                else if (dtype == Qwen4QuantizedWeights.Nvfp4PackedDtype && key.EndsWith(".weight", StringComparison.Ordinal))
+                    w[key] = Qwen4QuantizedWeights.ReadNvfp4(tensorFile, key);
+                else
+                    w[key] = tensorFile[key].ReadF32(key, out _);
             }
-            return new Qwen4Weights(cfg, w, ple, owned);
+            return Finish(cfg, w, fileOf, owned);
         }
         catch
         {
-            foreach (IDisposable d in owned) d.Dispose();
+            // LIFO: tensors built from the safetensors files must die before the files they read.
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Checks the HF-named F32 tensors a Qwen4 trunk reads, fuses the experts and builds the PLE layers. Shared by the safetensors
+    /// reader and the GGUF reader (<see cref="Qwen4GgufWeights"/>), so both feed the trunk through one path.</summary>
+    internal static Qwen4Weights Finish(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, IRowTable> fileOf, List<IDisposable> owned)
+    {
+        foreach (string key in RequiredKeys(cfg))
+        {
+            if (!w.ContainsKey(key)) throw new InvalidDataException($"The Qwen4 checkpoint has no tensor '{key}'.");
+        }
+        for (int i = 0; i < cfg.NumLayers; i++)
+        {
+            FuseExperts(w, cfg, i);
+        }
+        Dictionary<string, Tensor> matrices = new(StringComparer.Ordinal);
+        int vocab = cfg.VocabSize, d = cfg.HiddenSize;
+        matrices[Prefix + "embed_tokens.weight"] = Matrix(w[Prefix + "embed_tokens.weight"], vocab, d, owned);
+        matrices["lm_head.weight"] = Matrix(w["lm_head.weight"], vocab, d, owned);
+        for (int i = 0; i < cfg.NumLayers; i++)
+        {
+            MatricesFromFloats(w, cfg, i, matrices, owned);
+        }
+        return Assemble(cfg, w, matrices, fileOf, owned, null);
+    }
+
+    /// <summary>Builds the trunk's weights from the host floats and the matrices already prepared: the PLE layers, which read their
+    /// projections from <paramref name="w"/> and the n-gram table from <paramref name="fileOf"/>.</summary>
+    internal static Qwen4Weights Assemble(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, Tensor> matrices,
+        Dictionary<string, IRowTable> fileOf, List<IDisposable> owned, int[]? valueHeadOrder)
+    {
+        Dictionary<int, Qwen4PleLayer> ple = [];
+        foreach (int layer in cfg.PleLayers)
+        {
+            ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
+        }
+        return new Qwen4Weights(cfg, w, matrices, ple, owned, valueHeadOrder);
+    }
+
+    /// <summary>An F32 matrix copied from <paramref name="values"/>, owned by <paramref name="owned"/>.</summary>
+    internal static Tensor Matrix(float[] values, int rows, int cols, List<IDisposable> owned)
+    {
+        Tensor t = HostMath.Tensor(values.AsSpan(0, rows * cols), rows, cols);
+        owned.Add(t);
+        return t;
+    }
+
+    /// <summary>The backend matrices of layer <paramref name="i"/>, copied from its host floats: the HF names the trunk multiplies,
+    /// with the input projection split into its q/k and value parts and the fused experts split per expert.</summary>
+    private static void MatricesFromFloats(Dictionary<string, float[]> w, Qwen4Config cfg, int i, Dictionary<string, Tensor> m, List<IDisposable> owned)
+    {
+        int d = cfg.HiddenSize, Hv = cfg.LinearNumValueHeads, dv = cfg.LinearValueHeadDim, Hk = cfg.LinearNumKeyHeads, dk = cfg.LinearKeyHeadDim;
+        string p = Prefix + $"layers.{i}.";
+        if (cfg.IsLinear(i))
+        {
+            string la = p + "linear_attn.";
+            int qkRows = 2 * Hk * dk, valueRows = Hv * dv;
+            float[] qkv = w[la + "in_proj_qkv.weight"];
+            m[la + "in_proj_qk.weight"] = Matrix(qkv, qkRows, d, owned);
+            m[la + "in_proj_v.weight"] = Matrix(qkv.AsSpan(qkRows * d).ToArray(), valueRows, d, owned);
+            m[la + "in_proj_z.weight"] = Matrix(w[la + "in_proj_z.weight"], valueRows, d, owned);
+            m[la + "in_proj_b.weight"] = Matrix(w[la + "in_proj_b.weight"], Hv, d, owned);
+            m[la + "in_proj_a.weight"] = Matrix(w[la + "in_proj_a.weight"], Hv, d, owned);
+            m[la + "out_proj.weight"] = Matrix(w[la + "out_proj.weight"], d, valueRows, owned);
+        }
+        else
+        {
+            string sa = p + "self_attn.";
+            m[sa + "q_proj.weight"] = Matrix(w[sa + "q_proj.weight"], cfg.NumHeads * 2 * cfg.HeadDim, d, owned);
+            m[sa + "k_proj.weight"] = Matrix(w[sa + "k_proj.weight"], cfg.NumKvHeads * cfg.HeadDim, d, owned);
+            m[sa + "v_proj.weight"] = Matrix(w[sa + "v_proj.weight"], cfg.NumKvHeads * cfg.HeadDim, d, owned);
+            m[sa + "o_proj.weight"] = Matrix(w[sa + "o_proj.weight"], d, cfg.NumHeads * cfg.HeadDim, owned);
+        }
+        string mp = p + "mlp.";
+        int E = cfg.NumExperts, I = cfg.MoeIntermediateSize, Is = cfg.SharedExpertIntermediateSize;
+        m[mp + "gate.weight"] = Matrix(w[mp + "gate.weight"], E, d, owned);
+        if (Is > 0)
+        {
+            m[mp + "shared_expert.gate_proj.weight"] = Matrix(w[mp + "shared_expert.gate_proj.weight"], Is, d, owned);
+            m[mp + "shared_expert.up_proj.weight"] = Matrix(w[mp + "shared_expert.up_proj.weight"], Is, d, owned);
+            m[mp + "shared_expert.down_proj.weight"] = Matrix(w[mp + "shared_expert.down_proj.weight"], d, Is, owned);
+            m[mp + "shared_expert_gate.weight"] = Matrix(w[mp + "shared_expert_gate.weight"], 1, d, owned);
+        }
+        float[] gateUp = w[mp + "experts.gate_up_proj"], down = w[mp + "experts.down_proj"];
+        for (int e = 0; e < E; e++)
+        {
+            m[mp + $"experts.{e}.gate_proj.weight"] = Matrix(gateUp.AsSpan(e * 2 * I * d, I * d).ToArray(), I, d, owned);
+            m[mp + $"experts.{e}.up_proj.weight"] = Matrix(gateUp.AsSpan(e * 2 * I * d + I * d, I * d).ToArray(), I, d, owned);
+            m[mp + $"experts.{e}.down_proj.weight"] = Matrix(down.AsSpan(e * d * I, d * I).ToArray(), d, I, owned);
         }
     }
 
@@ -101,7 +222,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
     }
 
     /// <summary>The n-gram table shards and the I64 hash buffers: read by <see cref="Qwen4PleLayer"/> on demand, never eagerly as F32.</summary>
-    private static bool IsLazy(string key) => key.Contains(".ple.ple_embedding.", StringComparison.Ordinal);
+    internal static bool IsLazy(string key) => key.Contains(".ple.ple_embedding.", StringComparison.Ordinal);
 
     /// <summary>Runs the trunk over <paramref name="ids"/> and returns the logits, <c>[seq, vocab]</c> row-major.</summary>
     public float[] Logits(int[] ids) => Run(ids, null);
@@ -442,10 +563,29 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
 
     private void RmsNormHeads(float[] x, int rows, int hd, float[] weight) => Qwen4Host.RmsNormHeads(x, rows, hd, weight, _cfg.RmsNormEps);
 
-    private static bool IsUsed(string key, Qwen4Config cfg)
+    internal static bool IsUsed(string key, Qwen4Config cfg)
     {
         if (!key.StartsWith(Prefix, StringComparison.Ordinal) && !key.StartsWith("lm_head", StringComparison.Ordinal)) return false;
         return true;
+    }
+
+    /// <summary>The host bytes <see cref="LoadWeights"/> would hold for a checkpoint: every trunk tensor as F32 (the PLE tables stay on disk).
+    /// Quantized weights and their scales are counted at F32 too, which is the size the host reference allocates.</summary>
+    internal static long DecodedHostBytes(string dir, Qwen4Config cfg)
+    {
+        long total = 0;
+        foreach (string file in Directory.GetFiles(dir, "*.safetensors"))
+        {
+            using SafeTensorFile f = SafeTensorFile.Open(file);
+            foreach (string key in f.Keys)
+            {
+                if (!IsUsed(key, cfg) || IsLazy(key)) continue;
+                long elements = 1;
+                foreach (int d in f.ShapeOf(key)) elements *= d;
+                total += elements * sizeof(float);
+            }
+        }
+        return total;
     }
 
     /// <summary>The tensor keys a checkpoint needs in its shipped layout for this config: the loader's keys, the routed experts
@@ -536,7 +676,7 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         w[mp + "down_proj"] = down;
     }
 
-    private static Dictionary<string, string> ReadWeightMap(string dir)
+    internal static Dictionary<string, string> ReadWeightMap(string dir)
     {
         string indexPath = Path.Combine(dir, "model.safetensors.index.json");
         Dictionary<string, string> map = new(StringComparer.Ordinal);

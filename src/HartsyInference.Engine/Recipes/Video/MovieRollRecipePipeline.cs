@@ -137,8 +137,8 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
     /// <summary>The glyph text's ByT5 features, or null when the prompt quotes nothing (the DiT then sees no byT5 rows, as the reference).</summary>
     private Tensor? EncodeGlyphText(string prompt, CancellationToken cancel)
     {
-        string? glyphText = HunyuanVideo15Prompt.FormatGlyphText(prompt);
-        if (glyphText is null) return null;
+        int[]? tokens = HunyuanVideo15Prompt.GlyphTokenIds(prompt);
+        if (tokens is null) return null;
         lock (_glyphLock)
         {
             if (_glyph is null)
@@ -148,12 +148,6 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
                 _glyphResidency = new ResidentWeights(backend, () => encoder.EnumerateWeights());
                 _glyphLoader = loader;
             }
-        }
-        int[] tokens = ByT5Tokenizer.Encode(glyphText);
-        if (tokens.Length > HunyuanVideo15Prompt.ByT5MaxTokens)
-        {
-            // Truncate the glyph text, then end on the end-of-sequence token as ByT5Tokenizer.Encode does, so the window keeps its EOS.
-            tokens = [.. tokens[..(HunyuanVideo15Prompt.ByT5MaxTokens - 1)], ByT5Tokenizer.EosId];
         }
         _glyphResidency!.Preload();
         try

@@ -17,12 +17,15 @@ internal static class ZImageTinyFixture
     internal const int CapFeat = 64;
     internal const int PatchDim = 16 * 2 * 2;
 
-    internal static ZImageConfig Config() => new()
+    /// <summary>The tiny config. <paramref name="headDim"/> 128 (the default, two heads) or 32 (eight heads, with the RoPE axes
+    /// scaled to sum to 32). The 32 case reaches the attention rows that need a head dim of at least 32.</summary>
+    internal static ZImageConfig Config(int headDim = 128) => new()
     {
         IsBase = true,
         HiddenSize = Hidden,
-        NumHeads = Heads,
-        HeadDim = 128,
+        NumHeads = Hidden / headDim,
+        HeadDim = headDim,
+        AxesDims = headDim == 128 ? [32, 48, 48] : [8, 12, 12],
         NumLayers = Layers,
         NumRefinerLayers = Refiners,
         FfnDim = FfnDim,
@@ -30,7 +33,7 @@ internal static class ZImageTinyFixture
     };
 
     /// <summary>Every transformer weight the tiny config loads, with small seeded values. Norm scales are near 1.</summary>
-    internal static Dictionary<string, Tensor> Weights(int seed)
+    internal static Dictionary<string, Tensor> Weights(int seed, int headDim = 128)
     {
         Dictionary<string, Tensor> w = new();
         Random rng = new(seed);
@@ -50,15 +53,15 @@ internal static class ZImageTinyFixture
 
         for (int i = 0; i < Refiners; i++)
         {
-            AddBlock(w, rng, $"context_refiner.{i}", adaLN: false);
-            AddBlock(w, rng, $"noise_refiner.{i}", adaLN: true);
+            AddBlock(w, rng, $"context_refiner.{i}", adaLN: false, headDim);
+            AddBlock(w, rng, $"noise_refiner.{i}", adaLN: true, headDim);
         }
         for (int i = 0; i < Layers; i++)
-            AddBlock(w, rng, $"layers.{i}", adaLN: true);
+            AddBlock(w, rng, $"layers.{i}", adaLN: true, headDim);
         return w;
     }
 
-    private static void AddBlock(Dictionary<string, Tensor> w, Random rng, string p, bool adaLN)
+    private static void AddBlock(Dictionary<string, Tensor> w, Random rng, string p, bool adaLN, int headDim)
     {
         if (adaLN)
         {
@@ -67,8 +70,8 @@ internal static class ZImageTinyFixture
         }
         w[$"{p}.attention.qkv.weight"] = Fill([3 * Hidden, Hidden], rng, 0.05f);
         w[$"{p}.attention.out.weight"] = Fill([Hidden, Hidden], rng, 0.05f);
-        w[$"{p}.attention.q_norm.weight"] = Fill([128], rng, 0.05f, offset: 1f);
-        w[$"{p}.attention.k_norm.weight"] = Fill([128], rng, 0.05f, offset: 1f);
+        w[$"{p}.attention.q_norm.weight"] = Fill([headDim], rng, 0.05f, offset: 1f);
+        w[$"{p}.attention.k_norm.weight"] = Fill([headDim], rng, 0.05f, offset: 1f);
         w[$"{p}.attention_norm1.weight"] = Fill([Hidden], rng, 0.05f, offset: 1f);
         w[$"{p}.attention_norm2.weight"] = Fill([Hidden], rng, 0.05f, offset: 1f);
         w[$"{p}.ffn_norm1.weight"] = Fill([Hidden], rng, 0.05f, offset: 1f);

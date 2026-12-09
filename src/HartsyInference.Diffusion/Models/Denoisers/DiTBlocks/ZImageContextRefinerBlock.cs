@@ -93,8 +93,8 @@ public sealed unsafe class ZImageContextRefinerBlock
     }
 
     /// <summary>Forward pass on caption tokens (no AdaLN). x: [B, capLen, hidden]. <paramref name="rope"/> is the caption-token RoPE — diffusers' ZImageTransformerBlock always applies the freqs_cis it receives, even with modulation=False, so context_refiner DOES apply RoPE to caption tokens. Caption pos IDs run frame=1..capPaddedLen on axis 0 (h=w=0).</summary>
-    /// <param name="attnBias">Optional additive key bias <c>[B, 1, 1, capLen]</c> (F32): masked caption keys get −10000 and
-    /// are excluded from attention. Null for the learned-pad route, which is byte-identical to before.</param>
+    /// <param name="attnBias">Optional additive key bias <c>[B, 1, 1, capLen]</c> (F32): masked caption keys get −∞ and
+    /// are excluded from attention (docs/ATTENTION_CONTRACT.md §4). Null for the learned-pad route, which is byte-identical to before.</param>
     public Tensor Forward(IBackend backend, Tensor x, ZImageRope? rope, Tensor? attnBias = null)
     {
         int batch = (int)x.Shape[0];

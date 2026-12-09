@@ -35,8 +35,9 @@ public sealed unsafe class Qwen3AsrThinker : IDisposable
     public Qwen3AsrAudioEncoder Tower => _tower;
 
     /// <summary>Loads <c>{prefix}.audio_tower.*</c>, <c>{prefix}.model.*</c> and <c>{prefix}.lm_head.weight</c>; the dictionary's
-    /// owner must outlive the thinker.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "thinker")
+    /// owner must outlive the thinker. The audio tower holds its matrices in <paramref name="towerMatrixDType"/> (see
+    /// <see cref="Qwen3AsrAudioEncoder.LoadWeights"/>; null: F32); the decoder keeps the stored dtype.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "thinker", DType? towerMatrixDType = null)
     {
         ArgumentNullException.ThrowIfNull(weights);
         ThrowIfDisposed();
@@ -44,13 +45,16 @@ public sealed unsafe class Qwen3AsrThinker : IDisposable
         string embed = $"{prefix}.model.embed_tokens.weight";
         RequireShape(weights, head, _cfg.Text.VocabSize, _cfg.Text.HiddenSize);
         RequireShape(weights, embed, _cfg.EmbeddingRows, _cfg.Text.HiddenSize);
-        _tower.LoadWeights(weights, $"{prefix}.audio_tower");
+        _tower.LoadWeights(weights, $"{prefix}.audio_tower", towerMatrixDType);
         _text.LoadWeights(weights, $"{prefix}.model", head);
         _loaded = true;
     }
 
-    /// <summary>Every weight the thinker reads on the device.</summary>
-    public IEnumerable<Tensor> EnumerateWeights() => _tower.EnumerateWeights().Concat(_text.EnumerateWeights());
+    /// <summary>Every weight the thinker reads on the device. The decoder's split q/k/v and gate/up originals are left out unless
+    /// <paramref name="includeRedundantSplits"/>: its fused copies serve every forward here, and placing both would hold those
+    /// projections twice. A release frees with them included.</summary>
+    public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits = false) =>
+        _tower.EnumerateWeights().Concat(_text.EnumerateWeights(includeRedundantSplits));
 
     /// <summary>The audio rows for the first <paramref name="frames"/> columns of <paramref name="mel"/>: <c>[1, N, hidden]</c>.</summary>
     public Tensor EncodeAudio(IBackend backend, Tensor mel, int frames, Qwen3AsrAttentionSpan span)

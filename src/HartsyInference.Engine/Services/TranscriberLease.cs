@@ -27,6 +27,16 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     }
 
     /// <inheritdoc/>
+    public void PlaceWeights()
+    {
+        lock (CallLock)
+        {
+            ThrowIfClosed();
+            _backend.PreloadWeights(_runner.Weights);
+        }
+    }
+
+    /// <inheritdoc/>
     public string Transcribe(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
     {
         ThrowIfClosed();

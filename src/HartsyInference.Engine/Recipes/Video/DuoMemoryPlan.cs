@@ -44,17 +44,32 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
         IBackend? backend)
     {
         ArgumentNullException.ThrowIfNull(input);
-        ArgumentNullException.ThrowIfNull(config);
         DuoBlockInput first = input.Sample.Blocks[0];
+        return For(input.CacheRows, input.Sample.Blocks.Max(b => b.BodyTextRows), first.Video, first.AudioSteps, config, codecBytes,
+            largestCodecWeightBytes, decodeBytes, backend);
+    }
+
+    /// <summary>The plan of a run whose history holds <paramref name="cacheRows"/> rows and whose blocks are <paramref name="blockGrid"/> with
+    /// <paramref name="audioSteps"/> audio steps per channel and at most <paramref name="maxBodyRows"/> Intent rows (a conversation, whose blocks are
+    /// not known up front).</summary>
+    public static DuoMemoryPlan For(int cacheRows, int maxBodyRows, DuoGrid blockGrid, int audioSteps, MiniMaxH3Config config, DuoCodecs codecs,
+        int width, int height, IBackend? backend) =>
+        For(cacheRows, maxBodyRows, blockGrid, audioSteps, config, codecs.PlacedBytes(), codecs.LargestWeightBytes(),
+            codecs.DecodeBytes?.Invoke(width, height) ?? 0, backend);
+
+    private static DuoMemoryPlan For(int cacheRows, int maxBodyRows, DuoGrid blockGrid, int audioSteps, MiniMaxH3Config config, long codecBytes,
+        long largestCodecWeightBytes, long decodeBytes, IBackend? backend)
+    {
+        ArgumentNullException.ThrowIfNull(config);
         int multiple = DuoLayoutBuilder.Multiple;
-        long seq = (input.Sample.Blocks.Max(b => b.BodyTextRows) + first.Video.VideoRows + (2L * first.AudioSteps) + multiple - 1) / multiple * multiple;
-        long past = input.CacheRows;
+        long seq = ((long)maxBodyRows + blockGrid.VideoRows + (2L * audioSteps) + multiple - 1) / multiple * multiple;
+        long past = cacheRows;
         long width = (long)config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
         long attention = ((2 * past) + (2 * (past + seq)) + (8 * seq)) * width;
         long feedForward = 3L * seq * config.FfnHiddenSize * sizeof(float);
         long stream = 3L * seq * config.HiddenSize * sizeof(float);
         long forward = Math.Max(attention, feedForward) + stream + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, backend);
-        return new DuoMemoryPlan(input.HistoryBytes(config), forward, codecBytes, largestCodecWeightBytes, decodeBytes);
+        return new DuoMemoryPlan(DuoRunInput.HistoryBytes(cacheRows, config), forward, codecBytes, largestCodecWeightBytes, decodeBytes);
     }
 
     /// <summary>The memory the backend can still hand out (free plus its pool's unused reserve), or null when it reports none.</summary>

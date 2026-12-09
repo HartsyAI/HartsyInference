@@ -4,8 +4,8 @@ using HartsyInference.LLM.Generation;
 namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>Adapts a loaded Qwen4 model to <see cref="IGenerationModel"/> for the shared pipeline.</summary>
-/// <remarks>Full recompute: the trunk has no key/value cache here, so each append reruns it over the committed ids and keeps the new rows.
-/// The replay state holds only the ids. Text only; image input is refused by name. Not thread-safe: run one sequence at a time.</remarks>
+/// <remarks>Cached decode: each sequence carries its per-layer state (keys and values, the indexer's keys, the Gated DeltaNet conv and recurrent
+/// state, the PLE history), so an append costs its new rows only. Text only; image input is refused by name. Not thread-safe: run one sequence at a time.</remarks>
 public sealed class Qwen4GenerationModel : HostReplayGenerationModel
 {
     private readonly Qwen4Model _model;
@@ -28,28 +28,32 @@ public sealed class Qwen4GenerationModel : HostReplayGenerationModel
         return model;
     }
 
-    /// <summary>The ids the sequence holds. Full recompute keeps no per-layer state, so the size is the id list.</summary>
-    public override long EstimateSequenceBytes(int contextTokens) => (long)contextTokens * sizeof(int);
+    /// <summary>The carried state of a sequence of <paramref name="contextTokens"/> tokens (see <see cref="Qwen4Model.EstimateStateBytes"/>).</summary>
+    public override long EstimateSequenceBytes(int contextTokens) => _model.EstimateStateBytes(contextTokens);
 
     /// <inheritdoc />
     protected override HostReplaySequenceState CreateReplayState(int capacity)
     {
-        List<int> history = [];
+        Qwen4DecodeState state = _model.NewState();
         int width = _cfg.HiddenSize;
         return new HostReplaySequenceState(capacity, width,
-            (tokens, hidden) =>
+            (tokens, hidden) => _model.Advance(state, tokens.ToArray(), null).AsSpan().CopyTo(hidden),
+            () =>
             {
-                int start = history.Count;
-                history.AddRange(tokens.ToArray());
-                float[] rows = _model.Hidden(history.ToArray());
-                rows.AsSpan(start * width, tokens.Length * width).CopyTo(hidden);
+                state.Dispose();
+                state = _model.NewState();
             },
-            history.Clear);
+            () => state.Dispose());
     }
 
     /// <inheritdoc />
     protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits) =>
         _model.Project(hidden.ToArray(), rows).AsSpan().CopyTo(logits);
+
+    /// <summary>Greedy continuation of an image prompt: the placeholder rows take <paramref name="imageRows"/> and the M-RoPE positions of
+    /// <paramref name="grids"/> (see <see cref="Qwen4VisionDecode"/>). The shared pipeline's prefill still refuses embeddings, so this is the image path's entry point.</summary>
+    public int[] GreedyWithImages(int[] prompt, int imageTokenId, float[] imageRows, Core.Rope.MRopeImageGrid[] grids, int maxNewTokens) =>
+        Qwen4VisionDecode.Greedy(_model, prompt, imageTokenId, imageRows, grids, maxNewTokens);
 
     /// <inheritdoc />
     protected override void DisposeModel() => _model.Dispose();

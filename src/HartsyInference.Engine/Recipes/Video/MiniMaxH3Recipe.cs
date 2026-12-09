@@ -19,6 +19,7 @@ using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Video.Pipelines;
 using HartsyInference.Core.Backends.Attention;
+using HartsyInference.Core.Runtime;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.ModelAssets.Metadata;
 
@@ -141,7 +142,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             // this is a fixed structural fact of the build, not something live free VRAM changes. The 21 GB fp8
             // build CAN fit resident, but whether it actually should on THIS box right now is a separate, live
             // question — see fitsResidentSingleBackend below.
-            bool ditIsHugeBf16Build = new FileInfo(assets.Dit).Length >= 40L << 30;
+            bool ditIsHugeBf16Build = LinkedFileLength.Of(assets.Dit) >= 40L << 30;
             if (ditIsHugeBf16Build)
             {
                 // Caching its F16 casts grows without bound and OOMs the host; the fp8 build must keep the cache ON

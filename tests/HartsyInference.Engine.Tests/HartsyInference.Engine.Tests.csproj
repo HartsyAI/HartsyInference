@@ -25,6 +25,8 @@
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The tiny Qwen4 vision checkpoint and its transformers dump (tests/python-reference/qwen4/dump_tiny_vision.py). -->
+    <None Include="Fixtures\Qwen4\tiny_vision\**" CopyToOutputDirectory="PreserveNewest" />
     <!-- One spoken sentence (16 kHz mono) and Whisper-base's word times for it; the user-speech stand-in tests stream it. -->
     <None Include="Fixtures\Duo\user_speech_16k.*" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Duo\duo_intent_*.json" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
@@ -67,7 +69,9 @@
 
   <ItemGroup>
     <!-- The emitted forwarder that lets a CPU backend stand in for a device whose memory books a test keeps (the Duo decode memory tests). -->
-    <Compile Include="..\HartsyInference.Diffusion.Tests\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <!-- The one-class word-time bound the Qwen3-ASR real-weight check shares with the Audio tests. -->
+    <Compile Include="..\HartsyInference.Audio.Tests\Qwen3Asr\WordTimeBound.cs" Link="Shared\WordTimeBound.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -76,6 +80,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
+    <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
     <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
   </ItemGroup>
 

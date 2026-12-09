@@ -102,6 +102,16 @@ public static partial class HunyuanVideo15Prompt
         return text.ToString();
     }
 
+    /// <summary>The ByT5 token ids of <paramref name="prompt"/>'s glyph text (<see cref="FormatGlyphText"/>), or null when it quotes nothing. Like the reference's
+    /// <c>truncation=True</c> at <see cref="ByT5MaxTokens"/>, a longer glyph text is cut and still ends on the end-of-sequence token.</summary>
+    public static int[]? GlyphTokenIds(string? prompt)
+    {
+        string? glyphText = FormatGlyphText(prompt);
+        if (glyphText is null) return null;
+        int[] tokens = ByT5Tokenizer.Encode(glyphText);
+        return tokens.Length <= ByT5MaxTokens ? tokens : [.. tokens[..(ByT5MaxTokens - 1)], ByT5Tokenizer.EosId];
+    }
+
     // Python's re: '.' stops at a newline and '*?' is lazy; findall returns group 1 or group 2 depending on the alternative that matched.
     [GeneratedRegex("\"(.*?)\"|“(.*?)”")]
     private static partial Regex QuotedSpan();

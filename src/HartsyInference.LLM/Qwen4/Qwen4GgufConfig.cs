@@ -1,0 +1,95 @@
+using HartsyInference.ModelAssets.Gguf;
+
+namespace HartsyInference.LLM.Qwen4;
+
+/// <summary>Reads the <see cref="Qwen4Config"/> a <c>qwen4exp</c> GGUF declares in its metadata, for a load that has no <c>config.json</c>.</summary>
+internal static class Qwen4GgufConfig
+{
+    private const string Arch = "qwen4exp";
+
+    /// <param name="m">The file's metadata.</param>
+    /// <param name="vocabSize">The vocabulary size, the row count of the token embedding.</param>
+    /// <param name="pleTableWidth">The row width of <c>per_layer_token_embd.weight</c> (<see cref="Qwen4GgufWeights.PleTableWidth"/>), 0 when the checkpoint has no PLE table.</param>
+    /// <exception cref="InvalidDataException">A key the reader needs is missing, or the PLE layers have no table width.</exception>
+    internal static Qwen4Config Read(GgufMetadata m, int vocabSize, long pleTableWidth)
+    {
+        bool[] linear = m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers");
+        int[] compress = m.GetIntArray($"{Arch}.attention.compress_ratios") ?? [];
+        int valueHeads = (int)Required(m, "ssm.time_step_rank");
+        int innerSize = (int)Required(m, "ssm.inner_size");
+        int[] pleLayers = m.GetIntArray($"{Arch}.ple.layers") ?? [];
+        int ngramSize = (int)Required(m, "ple.ngram_size");
+        int headsPerNgram = (int)Required(m, "ple.heads_per_ngram");
+        return new Qwen4Config
+        {
+            HiddenSize = (int)Required(m, "embedding_length"),
+            NumLayers = (int)Required(m, "block_count"),
+            VocabSize = vocabSize,
+            NumHeads = (int)Required(m, "attention.head_count"),
+            NumKvHeads = (int)Required(m, "attention.head_count_kv"),
+            HeadDim = (int)Required(m, "attention.key_length"),
+            RotaryDim = (int)Required(m, "rope.dimension_count"),
+            RopeTheta = Required(m, "rope.freq_base"),
+            RmsNormEps = m.GetFloat32($"{Arch}.attention.layer_norm_rms_epsilon", 1e-6f),
+            LinearLayers = linear,
+            LinearConvKernel = (int)Required(m, "ssm.conv_kernel"),
+            LinearKeyHeadDim = (int)Required(m, "ssm.state_size"),
+            LinearValueHeadDim = innerSize / valueHeads,
+            LinearNumKeyHeads = (int)Required(m, "ssm.group_count"),
+            LinearNumValueHeads = valueHeads,
+            NumExperts = (int)Required(m, "expert_count"),
+            NumExpertsPerTok = (int)Required(m, "expert_used_count"),
+            MoeIntermediateSize = (int)Required(m, "expert_feed_forward_length"),
+            SharedExpertIntermediateSize = (int)Required(m, "expert_shared_feed_forward_length"),
+            HcCount = (int)Required(m, "hyper_connection.count"),
+            HcLowRank = (int)Required(m, "hyper_connection.low_rank"),
+            IndexerBudget = (int)Required(m, "attention.indexer.top_k"),
+            IndexerHeads = (int)Required(m, "attention.indexer.head_count"),
+            IndexerKvHeads = 1,
+            IndexerHeadDim = (int)Required(m, "attention.indexer.key_length"),
+            IndexerCompressRatio = CompressRatio(compress, linear),
+            // qwen4exp is sigmoid-gated; the GGUF carries no flag for the output gate, so the reader fixes it here.
+            OutputGateSilu = false,
+            PleLayers = pleLayers,
+            PleEmbedDim = PleEmbedDimOf(m, pleLayers, pleTableWidth, Qwen4Config.PleHeadsOf(ngramSize, headsPerNgram)),
+            PleConvKernel = (int)Required(m, "ple.conv_kernel"),
+            NgramSize = ngramSize,
+            HeadsPerNgram = headsPerNgram,
+            // The trunk reads the per-head vocabulary sizes from the table metadata; the base is not used, so the GGUF carries none.
+            NgramVocabSizeBase = 0,
+            EosTokenId = (int)Required(m, "ple.eos_token_id"),
+        };
+    }
+
+    /// <summary>The PLE layer's total embedding width, which is the one owner of that value. The layer writes each head's block into one
+    /// embedding of <c>heads x row width</c>, so the total is taken from the table. The qwen4exp GGUF stores the per-head row width under
+    /// <c>embedding_length_per_layer_input</c> (128 for the 35B-A3B; its config says <c>ple_embed_dim</c> 2048 = 128 x 16), so that key is
+    /// read only for a checkpoint without PLE layers.</summary>
+    internal static int PleEmbedDimOf(GgufMetadata m, int[] pleLayers, long pleTableWidth, int pleHeads)
+    {
+        if (pleLayers.Length == 0) return (int)Required(m, "embedding_length_per_layer_input");
+        if (pleTableWidth <= 0) throw new InvalidDataException("The qwen4exp GGUF has PLE layers but no per-layer token table width was given.");
+        return checked((int)(pleTableWidth * pleHeads));
+    }
+
+    /// <summary>The indexer's pooling group size. The GGUF stores one ratio per layer (0 on the linear-attention layers, the group size on the
+    /// full-attention ones); the trunk reads one value, so every full-attention layer must agree. No array means the config default.</summary>
+    internal static int CompressRatio(int[] compress, bool[] linear)
+    {
+        if (compress.Length == 0) return Qwen4Config.DefaultIndexerCompressRatio;
+        int[] full = [.. compress.Where((_, i) => i < linear.Length && !linear[i])];
+        if (full.Length == 0) return Qwen4Config.DefaultIndexerCompressRatio;
+        if (full[0] < 1) throw new InvalidDataException($"The qwen4exp GGUF's full-attention compress ratio is {full[0]}; it must be at least 1.");
+        if (full.Any(r => r != full[0]))
+            throw new InvalidDataException("The qwen4exp GGUF's full-attention compress ratios differ between layers; the trunk reads one indexer_compress_ratio.");
+        return full[0];
+    }
+
+    private static double Required(GgufMetadata m, string key)
+    {
+        if (!m.TryGetValue($"{Arch}.{key}", out object? value) || value is null) throw Missing(key);
+        return System.Convert.ToDouble(value);
+    }
+
+    private static InvalidDataException Missing(string key) => new($"The qwen4exp GGUF has no '{Arch}.{key}'.");
+}

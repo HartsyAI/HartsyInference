@@ -65,11 +65,28 @@ public sealed class WhisperDuoUserSpeechRealWeightsTests(ITestOutputHelper outpu
         await RunClipAsync(engine);
     }
 
+    /// <summary>The model folder opened as a Duo conversation selects it (<c>--speech-model</c> naming the folder): read from disk, never through
+    /// the registry by id, which refused a folder with "No transcription model ... is registered" (GPU box, job J2).</summary>
+    [WhisperBaseCachedFact]
+    [Trait("Category", "Integration")]
+    public async Task Cpu_OpensFromTheModelFolder_AsADuoConversationSelectsIt()
+    {
+        using InferenceEngine engine = new InferenceEngine("cpu");
+        DuoSpeechSelection selection = DuoSpeechSelection.Resolve(null, Path.GetDirectoryName(WeightsPath)!);
+        Assert.Null(selection.WhisperRepo);
+        using IDuoUserSpeechTranscriber transcriber = await selection.OpenAsync(engine, CancellationToken.None);
+        RunClip(transcriber);
+    }
+
     private async Task RunClipAsync(InferenceEngine engine)
     {
-        float[] stream = DuoUserSpeechFixture.Stream(LeadSeconds, TailSeconds);
         using WhisperDuoUserSpeechTranscriber transcriber = await WhisperDuoUserSpeechTranscriber.OpenAsync(engine);
+        RunClip(transcriber);
+    }
 
+    private void RunClip(IDuoUserSpeechTranscriber transcriber)
+    {
+        float[] stream = DuoUserSpeechFixture.Stream(LeadSeconds, TailSeconds);
         List<DuoUserSpeechWord> finals = [];
         List<double> latencies = [];
         int chunks = 0;

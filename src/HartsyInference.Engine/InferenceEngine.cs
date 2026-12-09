@@ -192,6 +192,9 @@ public sealed class InferenceEngine : IInferenceEngine
     public IVideoPlanningService VideoPlanning => _video.Value;
 
     /// <inheritdoc/>
+    public IDuoConversationService DuoConversations => new DuoConversationService(this);
+
+    /// <inheritdoc/>
     public IMemoryEstimationService MemoryEstimation => _memoryEstimation.Value;
 
     /// <inheritdoc/>
@@ -205,6 +208,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public ITranscribeService Transcribe => _transcribe.Value;
+
+    /// <summary>The concrete transcription service, for engine-internal steps that need more than <see cref="ITranscribeService"/>.</summary>
+    internal TranscribeService TranscribeInternal => _transcribe.Value;
 
     /// <inheritdoc/>
     public IVoiceConversionService VoiceConversion => _voiceConversion.Value;
@@ -1091,7 +1097,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Whether the free device memory is too small to keep another variant of this checkpoint cached.</summary>
     private bool SameCheckpointBudgetTight(string checkpointPath, long measuredResidentBytes)
     {
-        long checkpointBytes = File.Exists(checkpointPath) ? new FileInfo(checkpointPath).Length : 0;
+        long checkpointBytes = LinkedFileLength.OrZero(checkpointPath);
         long estimatedBytes = PipelineEvictionPolicy.EstimateVariantBytes(measuredResidentBytes, checkpointBytes);
         long freeBytes = FreeAfterTrim(EnsureBackend());
         bool fits = PipelineEvictionPolicy.FitsBesideCached(freeBytes, estimatedBytes);

@@ -82,11 +82,14 @@ public sealed class DuoIntentModel : IDisposable
     }
 
     /// <summary>A protocol stream for <paramref name="description"/> on a new session of this model; dispose the returned forward with it.</summary>
-    public (DuoIntentStream Stream, Qwen3VlDuoIntentForward Forward) OpenStream(string description, DuoIntentStreamOptions? options = null)
+    /// <param name="reserveContext">Allocate the session's KV cache for <see cref="DuoIntentStreamOptions.MaxIntentTokens"/> at once, so it never
+    /// grows during the conversation.</param>
+    public (DuoIntentStream Stream, Qwen3VlDuoIntentForward Forward) OpenStream(string description, DuoIntentStreamOptions? options = null,
+        bool reserveContext = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         options ??= new DuoIntentStreamOptions();
-        Qwen3VlDuoIntentForward forward = new(Chat, Manifest.HiddenStateLayer ?? 50, options.MaxIntentTokens);
+        Qwen3VlDuoIntentForward forward = new(Chat, Manifest.HiddenStateLayer ?? 50, options.MaxIntentTokens, reserveContext);
         try
         {
             return (new DuoIntentStream(forward, Tokens, Manifest.ChunkToken, description, options), forward);

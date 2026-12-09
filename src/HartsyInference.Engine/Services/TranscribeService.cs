@@ -1,4 +1,5 @@
 using HartsyInference.Audio.Dsp.Windowing;
+using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
@@ -137,6 +138,21 @@ public sealed class TranscribeService : ITranscribeService
         return await runtime.OpenLeaseAsync(backend, runtime.Stt, repo, token => descriptor.LoadAsync(repo, token),
             runner => new TranscriberLease(runtime, repo, runner, backend, descriptor.InputSampleRate), cancel,
             estimateWeightBytes: EstimateWeightBytes(repo)).ConfigureAwait(false);
+    }
+
+    /// <summary>Opens a lease on the Whisper checkpoint in <paramref name="folder"/>, read from disk only (nothing is fetched, optional
+    /// files included). It shares the STT cache under <paramref name="key"/>: a repo id when the folder is that repo's place under the
+    /// models root, so a runner the service already loaded for it is reused, else the folder's full path.</summary>
+    internal async Task<ITranscriberLease> OpenWhisperFolderAsync(string folder, string key, string? modelName, CancellationToken cancel = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(folder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        IBackend backend = _engine.Backend;
+        AudioRuntime runtime = _engine.AudioRuntime;
+        return await runtime.OpenLeaseAsync(backend, runtime.Stt, key,
+            token => Task.Run(() => SttCatalog.WhisperRunner(WhisperPipeline.LoadFromDirectory(folder, modelName)), token),
+            runner => new TranscriberLease(runtime, key, runner, backend, IDuoUserSpeechTranscriber.SampleRate), cancel,
+            estimateWeightBytes: () => AudioWeightFootprint.Estimate(Path.GetFullPath(folder), "stt")).ConfigureAwait(false);
     }
 
     /// <summary>Warns that word timestamps were asked for but <paramref name="segments"/> carries none: null when the model
