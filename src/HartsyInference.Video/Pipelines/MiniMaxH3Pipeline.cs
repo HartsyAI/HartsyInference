@@ -92,6 +92,24 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     public long EstimateShardResidentWeightBytes() => DitShardBackend is not null
         ? SumBytes(_transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers)) : 0;
 
+    /// <summary>The packed layout <see cref="Generate"/> builds for one branch whose text runs
+    /// <paramref name="textLength"/> rows. The single place that maps a request onto a layout, so a pre-flight that
+    /// sizes the sequence ahead of the DiT measures exactly what the forward will run.</summary>
+    public static MiniMaxH3PackedLayout BuildLayout(int textLength, MiniMaxH3GenerationRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return new MiniMaxH3PackedLayout(textLength, request.LatentFrames, request.Height / 16, request.Width / 16,
+            request.AudioLatentFrames, request.Keyframes, request.Refs, request.FrameCount);
+    }
+
+    /// <summary>The longest packed sequence <see cref="Generate"/> will run for this request: the conditional layout,
+    /// or the unconditional one when guidance supplies a longer negative text.</summary>
+    public static int PackedSequenceLength(MiniMaxH3GenerationRequest request, int textLength, int? negativeTextLength)
+    {
+        int seq = BuildLayout(textLength, request).SequenceLength;
+        return negativeTextLength is int negative ? Math.Max(seq, BuildLayout(negative, request).SequenceLength) : seq;
+    }
+
     private static long SumBytes(IEnumerable<Tensor> weights) =>
         weights.Sum(t => t.DType.ComputeByteCount(t.ElementCount));
 
@@ -122,8 +140,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         int textLen = (int)textStates.Shape[0];
         int seed = request.Seed;
 
-        MiniMaxH3PackedLayout layout = new MiniMaxH3PackedLayout(textLen, latentT, latentH, latentW, audioT,
-            request.Keyframes, request.Refs, request.FrameCount);
+        MiniMaxH3PackedLayout layout = BuildLayout(textLen, request);
         VideoSparseAttentionPlan? sparsePlan = ResolveSparseAttentionPlan(layout, request);
         int frameRows = (latentH / _config.PatchH) * (latentW / _config.PatchW);
         int videoRowCount = latentT * frameRows;
@@ -220,8 +237,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         {
             if (guided)
             {
-                uncondLayout = new MiniMaxH3PackedLayout((int)negativeTextStates!.Shape[0], latentT, latentH, latentW, audioT,
-                    request.Keyframes, request.Refs, request.FrameCount);
+                uncondLayout = BuildLayout((int)negativeTextStates!.Shape[0], request);
                 (uncondCos, uncondSin) = MiniMaxH3Rope.BuildTables(uncondLayout.PositionIds, _transformer.RopeInvFreq(), _config.AttentionHeadDim);
             }
             try
