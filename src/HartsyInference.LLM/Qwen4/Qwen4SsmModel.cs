@@ -59,7 +59,9 @@ public sealed class Qwen4SsmModel : ISsmModel
         Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
         try
         {
-            return new Qwen4SsmModel(Qwen4Model.FromWeights(placement, loaded, options), metadata);
+            Qwen4Model model = Qwen4Model.FromWeights(placement, loaded, options);
+            model.ContextLimit = Qwen4GgufConfig.ContextLength(metadata);
+            return new Qwen4SsmModel(model, metadata);
         }
         catch
         {

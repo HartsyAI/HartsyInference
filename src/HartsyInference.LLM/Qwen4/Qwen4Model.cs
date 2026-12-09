@@ -555,6 +555,75 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             if (id < 0 || id >= _V) throw new ArgumentOutOfRangeException(nameof(ids), $"token {id} is outside the vocabulary.");
         }
+        long sequence = (long)st.Length + ids.Length;
+        if (sequence > MaxSequenceTokens)
+        {
+            string limit = MaxSequenceTokens == ContextLimit
+                ? $"past this model's context of {ContextLimit:N0}"
+                : $"past the {MaxSequenceTokens:N0} tokens the engine's per-token state holds for this model";
+            throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, {limit}. Shorten the prompt or the reply limit (max tokens).");
+        }
+        int rows = PassRows(st.Length, ids.Length, MaxPassRows);
+        if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
+        if (imageRows is not null || positions is not null)
+        {
+            // An image call runs as one pass: its feature rows and M-RoPE positions are not cut per pass.
+            if (sequence * ids.Length > Array.MaxLength)
+            {
+                throw new NotSupportedException($"A Qwen4 image call of {ids.Length:N0} new tokens on a {sequence:N0}-token sequence is past what "
+                    + "one pass holds; the image path does not split its rows yet.");
+            }
+            return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
+        }
+
+        // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result.
+        int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
+        float[] hidden = new float[checked(ids.Length * _d)];
+        float[][]? layerStreams = null;
+        if (streams is not null)
+        {
+            layerStreams = new float[_cfg.NumLayers][];
+            for (int i = 0; i < layerStreams.Length; i++) layerStreams[i] = new float[checked(ids.Length * _D)];
+        }
+        for (int at = 0; at < ids.Length; at += size)
+        {
+            int count = Math.Min(size, ids.Length - at);
+            List<float[]>? part = streams is null ? null : [];
+            AdvancePass(st, ids[at..(at + count)], part).CopyTo(hidden, at * _d);
+            for (int i = 0; part is not null && i < part.Count; i++) part[i].CopyTo(layerStreams![i], at * _D);
+        }
+        if (layerStreams is not null) streams!.AddRange(layerStreams);
+        return hidden;
+    }
+
+    /// <summary>A cap on the rows of one pass, on top of the mask budget. Unlimited by default, so a prompt of up to 4,096 tokens is one
+    /// pass as before; tests lower it to split a short sequence.</summary>
+    internal int MaxPassRows { get; set; } = int.MaxValue;
+
+    /// <summary>The longest sequence a state holds: the context length the checkpoint declares (<see cref="ContextLimit"/>), and never more
+    /// rows than the widest per-token row table fits in one array.</summary>
+    internal int MaxSequenceTokens => Math.Min(ContextLimit, Array.MaxLength / _D);
+
+    /// <summary>The context length the checkpoint declares; <see cref="int.MaxValue"/> when it declares none.</summary>
+    internal int ContextLimit { get; set; } = int.MaxValue;
+
+    /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
+    internal const long PassMaskElements = 16L << 20;
+
+    /// <summary>Rows one pass may run when <paramref name="count"/> new rows follow <paramref name="start"/> carried ones: at most
+    /// <paramref name="maxRows"/>, and few enough that the attention mask of the last pass (its rows times every row before it) stays within
+    /// <see cref="PassMaskElements"/>. A one-pass prefill builds a mask of prompt times prompt elements, which passes the array limit near
+    /// 46,000 tokens.</summary>
+    internal static int PassRows(int start, int count, int maxRows)
+    {
+        long total = (long)start + count;
+        return (int)Math.Max(1, Math.Min(maxRows, PassMaskElements / Math.Max(1, total)));
+    }
+
+    /// <summary>One pass of <see cref="Advance"/>: every row of <paramref name="ids"/> through every layer, on top of the state.</summary>
+    private float[] AdvancePass(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null,
+        int[]? positions = null)
+    {
         int T = ids.Length, start = st.Length;
         try
         {

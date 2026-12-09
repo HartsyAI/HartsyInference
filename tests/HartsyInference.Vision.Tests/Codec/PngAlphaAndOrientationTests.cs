@@ -33,6 +33,49 @@ public sealed class PngAlphaAndOrientationTests
     }
 
     [Fact]
+    public void Decode_WritesAGreySampleToAllThreeChannels()
+    {
+        byte[] png = Png(width: 2, height: 1, colorType: 0, pixels: [128, 7]);
+
+        (byte[] rgb, int width, int height) = PngDecoder.Decode(png);
+
+        Assert.Equal([128, 128, 128, 7, 7, 7], rgb);
+        Assert.Equal((2, 1), (width, height));
+        Assert.Null(PngDecoder.DecodeWithAlpha(png).Alpha);
+    }
+
+    [Fact]
+    public void DecodeWithAlpha_ReturnsTheAlphaPlaneOfAGreyAlphaFile()
+    {
+        byte[] png = Png(width: 2, height: 1, colorType: 4, pixels: [10, 200, 20, 7]);
+
+        DecodedPng decoded = PngDecoder.DecodeWithAlpha(png);
+
+        Assert.Equal([10, 10, 10, 20, 20, 20], decoded.Rgb);
+        Assert.Equal([200, 7], decoded.Alpha);
+    }
+
+    [Fact]
+    public void DecodeWithAlpha_TurnsAGreyKeyIntoTransparency()
+    {
+        // tRNS of a grey file: one 16-bit level (10); only the first pixel matches it
+        byte[] png = Png(width: 2, height: 1, colorType: 0, pixels: [10, 40], Chunk("tRNS", [0, 10]));
+
+        DecodedPng decoded = PngDecoder.DecodeWithAlpha(png);
+
+        Assert.Equal([0, 255], decoded.Alpha);
+    }
+
+    [Fact]
+    public void Decode_RefusesAPaletteFileByName()
+    {
+        byte[] png = Png(width: 1, height: 1, colorType: 3, pixels: [0]);
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => PngDecoder.Decode(png));
+        Assert.Contains("color type 3", ex.Message);
+    }
+
+    [Fact]
     public void DecodeWithAlpha_HasNoAlphaPlaneForAPlainRgbFile()
     {
         byte[] png = Png(width: 1, height: 1, colorType: 2, pixels: [1, 2, 3]);
@@ -122,7 +165,7 @@ public sealed class PngAlphaAndOrientationTests
     /// <summary>A minimal PNG with 8-bit samples and filter 0; the CRCs are not checked by the decoder, so they are zero.</summary>
     private static byte[] Png(int width, int height, int colorType, byte[] pixels, params byte[][] extraChunks)
     {
-        int channels = colorType == 6 ? 4 : 3;
+        int channels = colorType switch { 0 or 3 => 1, 4 => 2, 6 => 4, _ => 3 };
         int stride = width * channels;
         byte[] filtered = new byte[height * (stride + 1)];
         for (int y = 0; y < height; y++)

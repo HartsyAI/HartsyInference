@@ -1865,6 +1865,10 @@ public sealed partial class TextService : ITextService, IDisposable
             // qwen35 ships a Qwen3.5-VL mmproj sidecar; qwen4exp's image input is refused, so its sidecar is never loaded.
             if (!qwen4) LoadVisionInto(slot, path, ssmBackbone: true);
             if (qwen4) AttachQwen4ExpertOffload(slot, backend, placement);
+            // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
+            // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
+            slot.PlannedPlacement = placement;
+            slot.PlacementRequested = placement is null ? null : request.Placement;
             Logs.Info($"[TextService] Loaded GGUF SSM model '{Path.GetFileName(path)}' ({architecture}) on {deviceKey}."
                 + (slot.VisionPath is not null ? $" + vision '{Path.GetFileName(slot.VisionPath)}'." : "."));
             return;

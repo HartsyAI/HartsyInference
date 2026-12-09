@@ -7,6 +7,9 @@ internal static class Qwen4GgufConfig
 {
     private const string Arch = "qwen4exp";
 
+    /// <summary>The context length the GGUF declares (<c>context_length</c>), or <see cref="int.MaxValue"/> when it declares none.</summary>
+    public static int ContextLength(GgufMetadata m) => (int)Math.Min(int.MaxValue, m.GetUInt32($"{Arch}.context_length", uint.MaxValue));
+
     /// <param name="m">The file's metadata.</param>
     /// <param name="vocabSize">The vocabulary size, the row count of the token embedding.</param>
     /// <param name="pleTableWidth">The row width of <c>per_layer_token_embd.weight</c> (<see cref="Qwen4GgufWeights.PleTableWidth"/>), 0 when the checkpoint has no PLE table.</param>
