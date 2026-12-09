@@ -11,6 +11,7 @@ public sealed class Qwen4GatedResidualRowsTests
     [InlineData(1, true)]
     [InlineData(5, true)]
     [InlineData(5, false)]
+    [InlineData(150, true)]
     public void ReadRows_EqualsReadPerRow_BitForBit(int rows, bool withInject)
     {
         // Wide enough that the vector loop and the scalar tail of the dot product both run.

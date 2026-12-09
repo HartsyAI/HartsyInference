@@ -161,6 +161,15 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> ErnieExpertCache =
         Bool("vram.ernieExpertCache", false, KnobScope.Construction, KnobDomain.Vram, "=1 keeps ERNIE-5.5's hottest routed experts in a device cache of the leftover VRAM on a single CUDA device; the rest stream from the checkpoint per use. Off by default.");
 
+    /// <summary>Fixes the routed-expert device cache of a single-device qwen4exp load, in MiB, in place of the size read from the free
+    /// VRAM at load. That size moves by a few MiB between loads, and with it which experts run on the card and which on the host, so two
+    /// runs of one prompt differ; a fixed size makes a comparison repeatable. 0 runs every routed expert on the host; -1 (the default)
+    /// keeps the size from free VRAM.</summary>
+    public static readonly Knob<int> Qwen4ExpertCacheMb =
+        Int("vram.qwen4ExpertCacheMb", -1, KnobScope.Construction, KnobDomain.Vram,
+            "Fixes a single-device qwen4exp load's expert device cache in MiB (0 = every routed expert on the host); -1 sizes it from free VRAM.",
+            v => Math.Max(-1, v));
+
     /// <summary>Forces the query-tiled F32 SDPA path on CUDA and Vulkan (CUDA BF16 calls run it on their F32 casts)
     /// instead of materializing the full score matrix.</summary>
     public static readonly Knob<bool> SdpaForceTiled =

@@ -2061,6 +2061,12 @@ public sealed partial class TextService : ITextService, IDisposable
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
         Qwen4Model trunk = qwen4Model.Trunk;
         long budget = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
+        // vram.qwen4ExpertCacheMb fixes the size: the one read from free VRAM moves between loads, and the card/host split of experts with it.
+        if (EngineKnobs.Qwen4ExpertCacheMb.Value is >= 0 and int fixedMb)
+        {
+            budget = (long)fixedMb << 20;
+            Logs.Info($"[TextService] Qwen4 expert cache fixed at {fixedMb} MiB (vram.qwen4ExpertCacheMb).");
+        }
         if (budget <= 0)
         {
             // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an
