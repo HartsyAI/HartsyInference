@@ -59,10 +59,15 @@ public sealed partial class Qwen4Model
         float scale = 1f / MathF.Sqrt(hd);
         if (allVisible && T <= DecodeAttentionRows)
         {
-            // Every key at or before each query is visible: the causal decode over the cache, which writes the token-major context.
+            // Every key at or before each query is visible: the causal decode over the cache, which writes the token-major context. A
+            // backend with no kernel for it (a head dim below its rows' range) takes the compact path below; the CPU runs it by reference.
             using Tensor ctx = new(new TensorShape(1, T, Hq * hd), DType.F32);
-            be.Attention(AttentionCall.FromDecodeWithLengths(ctx, qT, cache.Keys, cache.Values, [total], causal: true, scale));
-            return GateAndProject(be, ctx.IntoShape(new TensorShape(T, Hq * hd)), gateRows, T, Hq * hd, sa);
+            AttentionCall decode = AttentionCall.FromDecodeWithLengths(ctx, qT, cache.Keys, cache.Values, [total], causal: true, scale);
+            if (be.Device.IsCpu || be.PlanAttention(in decode).Row is not null)
+            {
+                be.Attention(in decode);
+                return GateAndProject(be, ctx.IntoShape(new TensorShape(T, Hq * hd)), gateRows, T, Hq * hd, sa);
+            }
         }
 
         // The additive mask: query t (absolute P + t) sees the keys the selection keeps among 0..P+t, and no later key.

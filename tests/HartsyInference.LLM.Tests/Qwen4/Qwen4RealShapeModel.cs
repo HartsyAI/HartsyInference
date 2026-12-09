@@ -18,10 +18,11 @@ internal static class Qwen4RealShapeModel
             NumLayers = linear.Length, LinearLayers = linear, NumExperts = 4, NumExpertsPerTok = 2, PleLayers = [],
         };
 
-    /// <summary>The trunk on <paramref name="backend"/>.</summary>
-    internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7)
+    /// <summary>The trunk on <paramref name="backend"/>; <paramref name="budget"/> overrides the indexer's token budget when above zero.</summary>
+    internal static Qwen4Model Build(IBackend backend, bool[] linear, int seed = 7, int budget = 0)
     {
         Qwen4Config cfg = Config(linear);
+        if (budget > 0) cfg = cfg with { IndexerBudget = budget };
         Random rng = new(seed);
         Dictionary<string, float[]> w = new(StringComparer.Ordinal);
         int d = cfg.HiddenSize, V = cfg.VocabSize, n = cfg.HcCount, r = cfg.HcLowRank, D = n * d;
