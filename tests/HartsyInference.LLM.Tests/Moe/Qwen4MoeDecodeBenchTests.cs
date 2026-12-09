@@ -13,9 +13,9 @@ using Xunit.Abstractions;
 namespace HartsyInference.LLM.Tests.Moe;
 
 /// <summary>Microseconds per single-token MoE call at the Qwen4-35B-A3B shape (hidden 2048, 256 experts, top 8, expert width 512, shared
-/// width 512; Q4_K gate/up with Q4_K or Q5_K down, or Q5_K gate/up with Q6_K down (the GGUF mixes); Q8_0 shared expert, F32 router), one layer resident on CUDA, warm, averaged over thousands of calls: the
-/// whole block on each route it can take, and each backend op of the device-routed route on its own. A measurement, not a gate. Run under
-/// the GPU lock with nothing else on the card.</summary>
+/// width 512; Q4_K gate/up with Q4_K or Q5_K down, or Q5_K gate/up with Q6_K down, the GGUF mixes; Q8_0 shared expert, F32 router), one
+/// layer resident on CUDA, warm, averaged over thousands of calls: the whole block on each route it can take, and each backend op of the
+/// device-routed route on its own. A measurement, not a gate. Run under the GPU lock with nothing else on the card.</summary>
 [Trait("Category", "GpuBenchmark")]
 [Collection(MoeKnobCollection.Name)]
 public sealed class Qwen4MoeDecodeBenchTests(ITestOutputHelper output)
