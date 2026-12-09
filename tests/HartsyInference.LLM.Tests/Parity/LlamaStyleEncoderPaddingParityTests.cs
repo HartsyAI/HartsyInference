@@ -119,6 +119,38 @@ public sealed unsafe class LlamaStyleEncoderPaddingParityTests
         return (float)Math.Sqrt(error / scale);
     }
 
+
+    /// <summary>The padded M-RoPE entry (<see cref="LlamaStyleEncoder.EncodeEmbedsMrope"/> with a <see cref="TextEncoderPadding"/>, what
+    /// LongCat-Image's edit prompt takes) against the padded plain path whose rows are checked against transformers above: with an M-RoPE
+    /// table whose three axes all count the token index (a text-only prompt), the two entries are one computation.</summary>
+    [Fact]
+    public void PaddedMropeEntryEqualsThePaddedPlainPathForATextOnlyPrompt()
+    {
+        using Fixture fixture = new();
+        using CpuBackend backend = new();
+        const int half = HeadDim / 2;
+        float[] cos = new float[SeqLen * half], sin = new float[SeqLen * half];
+        for (int s = 0; s < SeqLen; s++)
+        {
+            for (int j = 0; j < half; j++)
+            {
+                double angle = s * Math.Pow(1_000_000.0, -2.0 * j / HeadDim);
+                cos[s * half + j] = (float)Math.Cos(angle);
+                sin[s * half + j] = (float)Math.Sin(angle);
+            }
+        }
+        for (int c = 0; c < Cases; c++)
+        {
+            (int[] ids, int valid) = fixture.Case(c);
+            using Tensor plain = fixture.Encoder.EncodeMultiLayer(backend, [ids], [Layers], interleavedLayout: false,
+                TextEncoderPadding.MaskDerivedPositions(valid), normalizeFinalOutput: true);
+            using Tensor embeds = fixture.Encoder.LookupEmbeddings(ids);
+            using Tensor mrope = fixture.Encoder.EncodeEmbedsMrope(backend, embeds, cos, sin, padding: TextEncoderPadding.MaskDerivedPositions(valid));
+
+            float relative = RelativeRms(mrope.AsSpan<float>().ToArray(), plain.AsSpan<float>().ToArray());
+            Assert.True(relative <= RowRelativeRmsGate, $"valid {valid}: padded M-RoPE entry is {relative} from the padded plain path.");
+        }
+    }
     /// <summary>The tiny Qwen3 encoder and the reference outputs; owns the loaders its weights point into.</summary>
     private sealed class Fixture : IDisposable
     {
