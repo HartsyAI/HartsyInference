@@ -29,8 +29,9 @@ public sealed class OvisImageRecipePipeline(OvisImagePipeline pipeline, LlamaSty
         float cfg = settings.CfgScale;
         bool useCfg = cfg > 1.0f;
 
-        Tensor cond = Rows(ref _cachedPrompt, ref _cachedCond, prompt);
-        Tensor? uncond = useCfg ? Rows(ref _cachedNegative, ref _cachedUncond, negative) : null;
+        EncodeMissing(prompt, useCfg ? negative : null);
+        Tensor cond = _cachedCond!;
+        Tensor? uncond = useCfg ? _cachedUncond : null;
 
         // Ovis-Image's VAE factor is 8 and the DiT packs 2x2, so sizes are multiples of 16.
         int width = Math.Max(16, settings.Width / 16 * 16);
@@ -70,27 +71,44 @@ public sealed class OvisImageRecipePipeline(OvisImagePipeline pipeline, LlamaSty
         };
     }
 
-    /// <summary>The text rows of <paramref name="text"/>: the cached ones when it is the last text encoded in this slot, otherwise a fresh encode with the encoder resident only for its duration (the DiT needs the card next).</summary>
-    private Tensor Rows(ref string? cachedText, ref Tensor? cachedRows, string text)
+    /// <summary>Makes the cached rows current for the prompt and, when guidance needs it, the negative. The encoder is placed on the device once for whatever is missing and evicted after both encodes (the DiT needs the card next); a text already cached costs nothing.</summary>
+    private void EncodeMissing(string prompt, string? negative)
     {
-        if (cachedRows is not null && string.Equals(cachedText, text, StringComparison.Ordinal))
-            return cachedRows;
+        bool needPrompt = _cachedCond is null || !string.Equals(_cachedPrompt, prompt, StringComparison.Ordinal);
+        bool needNegative = negative is not null && (_cachedUncond is null || !string.Equals(_cachedNegative, negative, StringComparison.Ordinal));
+        if (!needPrompt && !needNegative)
+            return;
 
+        Tensor? newCond = null, newUncond = null;
         textBackend.PreloadWeights(encoder.EnumerateWeights());
-        Tensor rows;
         try
         {
-            rows = OvisImageTextConditioning.Encode(textBackend, encoder, tokenizer, text);
+            if (needPrompt) newCond = OvisImageTextConditioning.Encode(textBackend, encoder, tokenizer, prompt);
+            if (needNegative) newUncond = OvisImageTextConditioning.Encode(textBackend, encoder, tokenizer, negative!);
+        }
+        catch
+        {
+            newCond?.Dispose();
+            newUncond?.Dispose();
+            throw;
         }
         finally
         {
             textBackend.FreeWeights(encoder.EnumerateWeights());
             textBackend.Sync();
         }
-        cachedRows?.Dispose();
-        cachedRows = rows;
-        cachedText = text;
-        return rows;
+        if (newCond is not null)
+        {
+            _cachedCond?.Dispose();
+            _cachedCond = newCond;
+            _cachedPrompt = prompt;
+        }
+        if (newUncond is not null)
+        {
+            _cachedUncond?.Dispose();
+            _cachedUncond = newUncond;
+            _cachedNegative = negative;
+        }
     }
 
     /// <inheritdoc/>

@@ -14,6 +14,10 @@ public sealed record DuoDeviceNeed(string Device, long AvailableBytes, long Inte
     /// <summary>What the speech recogniser holds on this device, placed at open (reported, already outside the available figure).</summary>
     public long RecognizerBytes { get; init; }
 
+    /// <summary>The history the Realization holds on this device now, in bytes. <see cref="HistoryBytes"/> is its capacity: the segments are added at
+    /// each commit, so a conversation holds less than that until its window is full.</summary>
+    public long HeldHistoryBytes { get; init; }
+
     /// <summary>True when the device reports no memory figure, so nothing can be checked.</summary>
     public bool Unknown => AvailableBytes < 0;
 
