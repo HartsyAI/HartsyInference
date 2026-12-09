@@ -28,6 +28,7 @@ collectives are described in [MULTI_GPU.md](../MULTI_GPU.md). Remaining work:
 Benchmark infrastructure already exists in [benchmarks](../../benchmarks/README.md).
 
 - [ ] Refresh matched baselines across consumer, Ada, A100, and Hopper hardware.
+- [ ] Flux-family presets without a pooled vector (LongCat-Image, Ovis-Image) run the F32 block loop because the damped F16 loop goes non-finite on the released LongCat weights at sigma 0.85 and below (finite at 0.9 and above, deterministic, about 1.6x faster per forward when it works); the overflowing tensor is not found ([TROUBLESHOOTING](TROUBLESHOOTING.md)).
 - [ ] General/packed variable-length attention; audit existing attention paths before designing another kernel.
 - [ ] `flash_attn_f16` at head dim 256 runs 122 TFLOPS on a 4090 (2.93 ms at Ideogram 4's 18×4400² shape) against
   FlashAttention-2's 143: every warp stalls through its softmax phase at once. Next rung is a warp ping-pong (FA3-style)
@@ -208,7 +209,7 @@ with its first consumer and is removed here once it ships.
   - bounded per-frame streaming with cancellation and cleanup;
   - the OpenCV camera convention;
   - `.npy`/JSON for the CLI and base64 arrays for the API.
-- [ ] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers`.
+- [x] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers` (Qwen-Image-Layered, #1677 and #1681; run status in `MODEL_STATUS_IMAGE.md`).
   - Layers run back to front with straight alpha; `Rgb`/`Alpha` stay the composite.
   - Resize and crop apply to every layer.
   - Background removal, refiner, recomposite and crop-to-mask are refused.

@@ -285,7 +285,11 @@ public sealed unsafe class Tensor : IDisposable
         Device = device;
         _byteSize = dtype.ComputeByteCount(shape.ElementCount);
         _ownsLazy = true;
+        LifetimeProbe?.OnCreated(this);
     }
+
+    /// <summary>Test seam, null in production; see <see cref="TensorLifetimeProbe"/>. A plain static field: reading it is one load.</summary>
+    internal static TensorLifetimeProbe? LifetimeProbe;
 
     /// <summary>Creates a tensor that borrows memory from an external pointer (e.g., mmap'd weights).</summary>
     public Tensor(void* dataPointer, TensorShape shape, DType dtype, DeviceKind device = default)
@@ -429,6 +433,7 @@ public sealed unsafe class Tensor : IDisposable
             return (void*)ptr;
         if (_disposed || !_ownsLazy)
             throw new ObjectDisposedException(nameof(Tensor));
+        LifetimeProbe?.OnMaterializing(this);
         NativeBuffer buffer = new NativeBuffer((nuint)_byteSize);
         _ownedBuffer = buffer;
         ptr = (nint)buffer.Pointer;
@@ -619,6 +624,7 @@ public sealed unsafe class Tensor : IDisposable
             _dataPointer = 0;
             _keepAlive = result;
         }
+        LifetimeProbe?.OnDisposed(this, alreadyDisposed: false);
     }
 
     /// <summary>Creates a view over the same bytes under a different dtype and shape — no copy, no reinterpretation of the bytes themselves, only of what they are declared to mean.</summary>
@@ -1076,6 +1082,7 @@ public sealed unsafe class Tensor : IDisposable
     /// <summary>Frees owned memory via atomic pointer exchange; frees cached GPU data (on every owning backend) without D2H copy. Borrowed tensors are no-ops. Every independent owner is attempted even if an earlier backend callback fails; the first cleanup error is rethrown only after the host buffer is released.</summary>
     public void Dispose()
     {
+        LifetimeProbe?.OnDisposed(this, _disposed);
         Action? gpuDispose;
         GpuBinding[]? extras;
         lock (this)
