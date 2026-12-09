@@ -25,6 +25,8 @@ public sealed unsafe class QwenImageRope : IDisposable
     // false → text tokens get NO positional embedding (identity rotation): Mage-Flow's apply_text_rotary_emb=false.
     // Achieved by putting text at position 0 on all axes (angle 0 → cos 1 / sin 0). Qwen-Image ropes text (=true).
     private readonly bool _ropeText;
+    // true → Qwen-Image-Layered's layer-3D layout: the last reference grid is the condition image at frame -1.
+    private readonly bool _layer3d;
     private readonly RopeFrequencyPlan _plan;
     private readonly RopeTableCache _deviceTables;
 
@@ -33,8 +35,9 @@ public sealed unsafe class QwenImageRope : IDisposable
     // tables, so one rank's build never frees tables another rank still reads.
     private readonly RopeHeldTables<JointKey> _jointTables;
 
-    public QwenImageRope(int[]? axesDim = null, int theta = 10000, bool ropeText = true)
+    public QwenImageRope(int[]? axesDim = null, int theta = 10000, bool ropeText = true, bool layer3d = false)
     {
+        _layer3d = layer3d;
         _axesDim = axesDim ?? [16, 56, 56];
         if (_axesDim.Length != 3)
             throw new ArgumentException("QwenImageRope requires exactly 3 axes (frame, height, width).", nameof(axesDim));
@@ -80,7 +83,7 @@ public sealed unsafe class QwenImageRope : IDisposable
     {
         ApplyPositions(q, k, batch, numHeads,
             QwenImagePosEmbed.JointRows(imgPackedH, imgPackedW, txtSeqLen, txtPositionStart, _ropeText, refGrids,
-                imgTokenStart: 0, imgTokenCount: -1));
+                imgTokenStart: 0, imgTokenCount: -1, _layer3d));
     }
 
     /// <summary>Builds (or returns the cached) joint cos/sin tables for the device rope path, <c>[S, headDim]</c>
@@ -114,7 +117,7 @@ public sealed unsafe class QwenImageRope : IDisposable
     /// <summary>The miss path of <see cref="GetOrBuildJointTables"/>, kept apart so a hit allocates no closure.</summary>
     private (Tensor Cos, Tensor Sin) BuildJointTables(IBackend backend, JointKey key, (int H, int W)[] refs) =>
         _jointTables.GetOrBuild(backend, key, k => QwenImagePosEmbed.JointRows(k.ImgH, k.ImgW, k.Txt, k.TxtStart, _ropeText, refs,
-            k.TokenStart, k.TokenCount));
+            k.TokenStart, k.TokenCount, _layer3d));
 
     /// <summary>Computes the position offset to use when calling <see cref="ApplyText"/>. Matches diffusers'
     /// <c>scale_rope=True</c> mode where text starts at <c>max_vid_index = max(height//2, width//2)</c>

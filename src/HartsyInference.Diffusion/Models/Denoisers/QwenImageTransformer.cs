@@ -24,6 +24,8 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
 
     private Tensor? _timestepLinear1Weight, _timestepLinear1Bias;
     private Tensor? _timestepLinear2Weight, _timestepLinear2Bias;
+    // true when _timestepLinear2Bias is the load-time fold of addition_t_embedding (see FoldAdditionalTCond), which this class owns.
+    private bool _foldedTimestepBias;
 
     private Tensor? _normOutLinearWeight, _normOutLinearBias;
     private Tensor? _projOutWeight, _projOutBias;
@@ -45,7 +47,31 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
                 config.QkNormEps);
         }
 
-        _rope = new QwenImageRope(theta: config.RopeTheta, ropeText: config.RopeText);
+        _rope = new QwenImageRope(theta: config.RopeTheta, ropeText: config.RopeText, layer3d: config.UseLayer3dRope);
+    }
+
+    /// <summary>The text start position: <c>max(H//2, W//2)</c> of the main grid, or for Qwen-Image-Layered's layer-3D RoPE the
+    /// larger of that over every grid and the reference count (<see cref="QwenImagePosEmbed.Layer3dTextPositionStart"/>).</summary>
+    private int TextPositionStart(int hPacked, int wPacked, (int H, int W)[] refGrids) => _config.UseLayer3dRope
+        ? QwenImagePosEmbed.Layer3dTextPositionStart(hPacked, wPacked, refGrids)
+        : QwenImageRope.ComputeTextPositionStart(hPacked, wPacked);
+
+    /// <summary>The rows the head drops and keeps. Qwen-Image-Edit drops every reference grid; Qwen-Image-Layered keeps the layer
+    /// frames and drops only its condition image, the last reference grid.</summary>
+    private (int Dropped, int Kept) OutputRows(int imgSeqLen, (int H, int W)[] refGrids, int refSeqLen, int mainSeqLen)
+    {
+        if (!_config.UseLayer3dRope)
+            return (refSeqLen, mainSeqLen);
+        int condition = refGrids[^1].H * refGrids[^1].W;
+        return (condition, imgSeqLen - condition);
+    }
+
+    /// <summary>Qwen-Image-Layered's token sequence ends with the condition image, so the reference grids are required.</summary>
+    private void RequireConditionGrid((int H, int W)[] refGrids)
+    {
+        if (_config.UseLayer3dRope && refGrids.Length == 0)
+            throw new HartsyInference.Core.Exceptions.HartsyInferenceException(
+                "Qwen-Image-Layered needs its condition image's grid as the last reference grid (after the layer frames).");
     }
 
     /// <summary>Loads all transformer weights from named tensors using diffusers naming.</summary>
@@ -66,6 +92,11 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
         _timestepLinear1Bias = weights["time_text_embed.timestep_embedder.linear_1.bias"];
         _timestepLinear2Weight = weights["time_text_embed.timestep_embedder.linear_2.weight"];
         _timestepLinear2Bias = weights["time_text_embed.timestep_embedder.linear_2.bias"];
+        if (_config.UseAdditionalTCond)
+        {
+            _timestepLinear2Bias = FoldAdditionalTCond(_timestepLinear2Bias, weights["time_text_embed.addition_t_embedding.weight"]);
+            _foldedTimestepBias = true;
+        }
 
         for (int i = 0; i < _config.Depth; i++)
             _blocks[i].LoadWeights(weights, $"transformer_blocks.{i}");
@@ -74,6 +105,28 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
         _normOutLinearBias = weights["norm_out.linear.bias"];
         _projOutWeight = weights["proj_out.weight"];
         _projOutBias = weights["proj_out.bias"];
+    }
+
+    /// <summary>Qwen-Image-Layered adds <c>addition_t_embedding(is_rgb)</c> to the timestep embedding, and the pipeline always passes
+    /// <c>is_rgb = 0</c>, so row 0 of the embedding is a constant. The embedding is the output of the timestep MLP's last linear plus that
+    /// constant, so it folds into that linear's bias once at load: <c>Linear(x, W, b) + e0 == Linear(x, W, b + e0)</c>.</summary>
+    private static unsafe Tensor FoldAdditionalTCond(Tensor bias, Tensor additionalTEmbedding)
+    {
+        Tensor biasF32 = TensorCasts.EnsureF32(bias);
+        Tensor tableF32 = TensorCasts.EnsureF32(additionalTEmbedding);
+        int hidden = (int)biasF32.Shape[0];
+        if (tableF32.Shape.Rank != 2 || (int)tableF32.Shape[1] != hidden)
+            throw new HartsyInference.Core.Exceptions.HartsyInferenceException(
+                $"addition_t_embedding must be [2, {hidden}], got {tableF32.Shape}.");
+        Tensor folded = new Tensor(new TensorShape(hidden), DType.F32);
+        float* b = (float*)biasF32.DataPointer;
+        float* e = (float*)tableF32.DataPointer;
+        float* o = (float*)folded.DataPointer;
+        for (int i = 0; i < hidden; i++)
+            o[i] = b[i] + e[i];
+        if (!ReferenceEquals(biasF32, bias)) biasF32.Dispose();
+        if (!ReferenceEquals(tableF32, additionalTEmbedding)) tableF32.Dispose();
+        return folded;
     }
 
     /// <summary>The number of streamable transformer blocks.</summary>
@@ -193,6 +246,7 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
         int imgSeqLen = (int)packedLatent.Shape[1];
         int txtSeqLen = (int)encoderHidden.Shape[1];
         refGrids ??= [];
+        RequireConditionGrid(refGrids);
         int refSeqLen = 0;
         foreach ((int rh, int rw) in refGrids) refSeqLen += rh * rw;
         int mainSeqLen = imgSeqLen - refSeqLen;
@@ -239,7 +293,7 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
         // (identical to upstream's batch-2 `cat([timestep, timestep*0])` — separate embedding call, same math).
         Tensor? tembZero = refSeqLen > 0 && refTimestepZero ? ComputeTimestepEmbedding(backend, 0.0f, batch) : null;
 
-        int txtPositionStart = QwenImageRope.ComputeTextPositionStart(hPacked, wPacked);
+        int txtPositionStart = TextPositionStart(hPacked, wPacked, refGrids);
 
         Tensor currentImg = imgTokens;
         Tensor currentTxt = txtTokens;
@@ -293,7 +347,8 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
 
         currentTxt.Dispose();
 
-        Tensor output = ForwardHeadOut(backend, currentImg, temb, batch, imgSeqLen, refSeqLen, mainSeqLen);
+        (int dropRows, int keepRows) = OutputRows(imgSeqLen, refGrids, refSeqLen, mainSeqLen);
+        Tensor output = ForwardHeadOut(backend, currentImg, temb, batch, imgSeqLen, dropRows, keepRows);
         temb.Dispose();
         tembZero?.Dispose();
         return output;
@@ -358,6 +413,7 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
         int imgSeqLen = (int)packedLatent.Shape[1];
         int txtSeqLen = (int)encoderHidden.Shape[1];
         refGrids ??= [];
+        RequireConditionGrid(refGrids);
         int refSeqLen = 0;
         foreach ((int rh, int rw) in refGrids) refSeqLen += rh * rw;
         int mainSeqLen = imgSeqLen - refSeqLen;
@@ -372,7 +428,7 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
         Tensor temb = ComputeTimestepEmbedding(firstBackend, timestep, batch);
         Tensor? tembZero = refSeqLen > 0 && refTimestepZero ? ComputeTimestepEmbedding(firstBackend, 0.0f, batch)
             : null;
-        int txtPositionStart = QwenImageRope.ComputeTextPositionStart(hPacked, wPacked);
+        int txtPositionStart = TextPositionStart(hPacked, wPacked, refGrids);
 
         for (int s = 0; s < stages.Count; s++)
         {
@@ -410,7 +466,8 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
             currentImg = MoveAcross(firstBackend, lastBackend, currentImg);
         }
 
-        Tensor output = ForwardHeadOut(firstBackend, currentImg, temb, batch, imgSeqLen, refSeqLen, mainSeqLen);
+        (int dropRows, int keepRows) = OutputRows(imgSeqLen, refGrids, refSeqLen, mainSeqLen);
+        Tensor output = ForwardHeadOut(firstBackend, currentImg, temb, batch, imgSeqLen, dropRows, keepRows);
         temb.Dispose();
         tembZero?.Dispose();
         return output;
@@ -605,6 +662,7 @@ public sealed unsafe class QwenImageTransformer : IDisposable, IStreamableDenois
             _txtNormWeight = null;
             _txtInWeight = null; _txtInBias = null;
             _timestepLinear1Weight = null; _timestepLinear1Bias = null;
+            if (_foldedTimestepBias) _timestepLinear2Bias?.Dispose();
             _timestepLinear2Weight = null; _timestepLinear2Bias = null;
             _normOutLinearWeight = null; _normOutLinearBias = null;
             _projOutWeight = null; _projOutBias = null;

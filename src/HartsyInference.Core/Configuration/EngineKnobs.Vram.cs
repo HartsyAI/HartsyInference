@@ -132,7 +132,7 @@ public static partial class EngineKnobs
     public static readonly Knob<string?> DuoDecoderPlacement =
         Choice("vram.duoDecoderPlacement", KnobScope.Runtime, KnobDomain.Vram,
             "Where a Duo run keeps its video decoder: auto (the default: resident for the run on CUDA when the memory plan fits it beside the denoise "
-            + "without streaming the DiT, else per call), per-call (placed for each decode call), or resident (as auto, on any backend that reports "
+            + "without making a DiT that would stay resident stream, else per call), per-call (placed for each decode call), or resident (as auto, on any backend that reports "
             + "a memory figure).",
             "auto", "per-call", "resident");
 
