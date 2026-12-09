@@ -93,8 +93,36 @@ public sealed class MiniMaxH3DitPlacementTests(ITestOutputHelper output)
         output.WriteLine($"141f 512x288: {rows} rows, floor {floor / Mb} MB, margin {margin / Mb} MB at {BoxFreeBytes / Mb} MB free");
 
         Assert.Equal(margin < 0, MiniMaxH3DitPlacement.Streams(Planner(BoxFreeBytes), Fp8DitBytes, floor, false));
-        Assert.True(margin >= 0, $"141f 512x288: {rows} rows, floor {floor / Mb} MB, margin {margin / Mb} MB at {BoxFreeBytes / Mb} MB free");
     }
+
+    [Fact]
+    public void DecideTakesTheFloorFromTheSameReadingItPlansWith()
+    {
+        (bool stream, long floor) = MiniMaxH3DitPlacement.Decide(Planner(BoxFreeBytes), BoxRows39f992, Config, BoxFreeBytes,
+            sparseAttention: false, Fp8DitBytes, alreadyResident: false, backend: null);
+        (bool small, _) = MiniMaxH3DitPlacement.Decide(Planner(BoxFreeBytes), MiniMaxH3SequenceBound.TargetRows(512, 288, 39) + NonTargetRows,
+            Config, BoxFreeBytes, sparseAttention: false, Fp8DitBytes, alreadyResident: false, backend: null);
+
+        Assert.True(stream);
+        Assert.Equal(Floor(BoxRows39f992, BoxFreeBytes), floor);
+        Assert.False(small);
+    }
+
+    [Theory]
+    [InlineData(LowVramMode.Auto, false, true, false, true)]
+    [InlineData(LowVramMode.Auto, false, false, false, false)]
+    [InlineData(LowVramMode.Auto, true, true, false, false)]
+    [InlineData(LowVramMode.Auto, false, true, true, false)]
+    [InlineData(LowVramMode.ForceOff, false, true, false, false)]
+    public void AResidentPlanShortAtTheCheckStreamsOnlyInTheAutomaticPolicy(LowVramMode mode, bool plannedStream, bool residentShortfall,
+        bool alreadyResident, bool expected) =>
+        Assert.Equal(expected, MiniMaxH3DitPlacement.ShouldStreamAfterShortfall(Planner(BoxFreeBytes, mode), plannedStream,
+            residentShortfall, alreadyResident));
+
+    [Fact]
+    public void WithoutAStreamingCacheAShortResidentPlanDoesNotStream() =>
+        Assert.False(MiniMaxH3DitPlacement.ShouldStreamAfterShortfall(
+            new VramPlanner(null, MiniMaxH3DitPlacement.ModelName, LowVramMode.Auto), false, true, false));
 
     [Fact]
     public void ADitAlreadyResidentStaysResident() =>

@@ -66,7 +66,9 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
         tiny.Pipeline.StreamTransformer = true;
         try
         {
-            Assert.Equal(0, tiny.Pipeline.EstimateResidentWeightBytes());
+            // Streamed, the pre-flight charges only the weight in flight: the largest upload plus its uncached cast.
+            Assert.Equal(tiny.Pipeline.StreamedUploadBytes, tiny.Pipeline.EstimateResidentWeightBytes());
+            Assert.InRange(tiny.Pipeline.StreamedUploadBytes, 1, tiny.Pipeline.TransformerWeightBytes * 5);
             using MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
             Assert.Equal(resident, tiny.Chain(2, residency));
             Assert.Equal(0, residency.TransformerUploads);

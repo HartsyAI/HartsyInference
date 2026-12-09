@@ -665,8 +665,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             Logs.Verbose($"[MiniMaxH3RecipePipeline] Early sequence bound unavailable ({ex.Message}); using the "
                 + $"{MiniMaxH3SequenceBound.LegacyNonTargetAllowance}-row allowance.");
         }
-        _pipeline.StreamTransformer = DecideDitStreaming(bound?.UpperRows ?? target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance,
-            residency);
+        PlaceDit(width, height, frames, bound?.UpperRows ?? target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance, residency);
         kept = residency?.KeptResident == true;
         MiniMaxH3SequenceBound.EarlyDecision decision = MiniMaxH3SequenceBound.DecideEarly(target, bound,
             seq => WorstShortfall(width, height, frames, seq, kept) is null);
@@ -695,7 +694,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         int width, int height, int frames, bool legacyRefuses, MiniMaxH3ChainResidency? residency)
     {
         int seq = MiniMaxH3SequenceBound.Exact(request, textLength, negativeTextLength);
-        _pipeline.StreamTransformer = DecideDitStreaming(seq, residency);
+        PlaceDit(width, height, frames, seq, residency);
         bool kept = residency?.KeptResident == true;
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
         Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept);
@@ -742,15 +741,17 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         throw new OutOfVramException(worst.Failure.Message + advice);
     }
 
-    /// <summary>Whether this request streams its DiT (<see cref="MiniMaxH3DitPlacement"/>), for a packed sequence of
-    /// <paramref name="seq"/> rows. Sharded and too-large-to-preload DiTs keep the placement their route already has.
+    /// <summary>Sets <see cref="MiniMaxH3Pipeline.StreamTransformer"/> for a packed sequence of <paramref name="seq"/> rows
+    /// (<see cref="MiniMaxH3DitPlacement"/>). Sharded and too-large-to-preload DiTs keep the placement their route already has.
     /// When the VRAM policy forces streaming, a DiT a chain kept resident is released first, as
-    /// <see cref="VramPlanner.ShouldDisplaceResident"/> asks of its callers.</summary>
-    private bool DecideDitStreaming(int seq, MiniMaxH3ChainResidency? residency)
+    /// <see cref="VramPlanner.ShouldDisplaceResident"/> asks of its callers. A resident plan the pre-flight's own reading
+    /// then finds short streams instead (<see cref="MiniMaxH3DitPlacement.ShouldStreamAfterShortfall"/>).</summary>
+    private void PlaceDit(int width, int height, int frames, int seq, MiniMaxH3ChainResidency? residency)
     {
+        _pipeline.StreamTransformer = false;
         if (_pipeline.DitShardBackend is not null || !_pipeline.CanPreloadTransformer)
         {
-            return false;
+            return;
         }
         VramPlanner planner = new(_backend.StreamingCache, MiniMaxH3DitPlacement.ModelName, _backend);
         bool kept = residency?.KeptResident == true;
@@ -766,8 +767,16 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             free += _pipeline.ResidentTransformerBytes(shard: false);
         }
-        long floor = MiniMaxH3DitPlacement.FloorBytes(seq, _config, free, _pipeline.UsesSparseAttention, _backend);
-        return MiniMaxH3DitPlacement.Streams(planner, _pipeline.TransformerWeightBytes, floor, kept);
+        (bool stream, _) = MiniMaxH3DitPlacement.Decide(planner, seq, _config, free, _pipeline.UsesSparseAttention,
+            _pipeline.TransformerWeightBytes, kept, _backend);
+        _pipeline.StreamTransformer = stream;
+        bool residentShort = !stream && WorstShortfall(width, height, frames, seq, kept) is not null;
+        if (MiniMaxH3DitPlacement.ShouldStreamAfterShortfall(planner, stream, residentShort, kept))
+        {
+            Logs.Info($"[MiniMaxH3RecipePipeline] {seq} rows: the resident plan is short at the pre-flight's own reading of "
+                + "free memory; streaming the DiT instead.");
+            _pipeline.StreamTransformer = true;
+        }
     }
 
     /// <param name="kept">A chain kept the preloaded DiT, so free VRAM already excludes the weights that are on the device:

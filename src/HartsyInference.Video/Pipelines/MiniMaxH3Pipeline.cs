@@ -77,6 +77,21 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// <summary>Bytes of the whole DiT, wherever it lives.</summary>
     public long TransformerWeightBytes => SumBytes(_transformer.EnumerateWeights());
 
+    /// <summary>Bytes one streamed call holds beside the activations: the largest DiT weight's upload plus an F32 cast of it
+    /// (the widest the GEMM takes), which is not cached while the weights stream.</summary>
+    public long StreamedUploadBytes
+    {
+        get
+        {
+            long largest = 0;
+            foreach (Tensor weight in _transformer.EnumerateWeights())
+            {
+                largest = Math.Max(largest, weight.DType.ComputeByteCount(weight.ElementCount) + weight.ElementCount * DType.F32.SizeInBytes);
+            }
+            return largest;
+        }
+    }
+
     private bool PreloadsTransformer => _preloadTransformer && !StreamTransformer;
 
     /// <summary>Decoded output: RGB frames plus the jointly generated stereo soundtrack.</summary>
@@ -87,8 +102,8 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// unsharded, or only the shared weights plus its own <c>[0, DitShardSplitBlock)</c> block range when
     /// <see cref="DiffusionPipelineBase.DitShardBackend"/> is set — the shard backend holds the remaining blocks (see
     /// <see cref="EstimateShardResidentWeightBytes"/>), so counting the whole set here would double-charge it. Zero
-    /// when unsharded and the DiT streams per op instead: the bf16 build, or a request whose activations do not fit
-    /// beside it (<see cref="StreamTransformer"/>). A pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current
+    /// when unsharded and the DiT streams per op instead (the bf16 build, or a request whose activations do not fit
+    /// beside it, <see cref="StreamTransformer"/>): then the one weight in flight, <see cref="StreamedUploadBytes"/>. A pre-flight VRAM check run before <see cref="Generate"/> needs this to know how much of current
     /// free VRAM the DiT is about to claim, on top of the activation floor it also needs.</summary>
     public long EstimateResidentWeightBytes()
     {
@@ -97,7 +112,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             return SumBytes(_transformer.EnumerateSharedWeights())
                 + SumBytes(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
         }
-        return PreloadsTransformer ? SumBytes(_transformer.EnumerateWeights()) : 0;
+        return PreloadsTransformer ? SumBytes(_transformer.EnumerateWeights()) : StreamedUploadBytes;
     }
 
     /// <summary>Bytes the shard backend will hold resident — its own <c>[DitShardSplitBlock, NumLayers)</c> block
