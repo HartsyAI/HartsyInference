@@ -484,6 +484,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         // The host tensors and owned files are released even when a backend is already gone.
         try
         {
+            ReleaseStepGraphs();
+            ReleaseDecodeResources();
             foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
             _deviceWeights.Clear();
             foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
@@ -695,6 +697,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        if (T == 1 && streams is null && imageRows is null && positions is null)
+        {
+            PrepareDecodeStep(st);
+            if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+        }
         Tensor? x = null;
         try
         {
@@ -724,16 +731,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
     }
 
-    /// <summary>The decoder layers over the stream <paramref name="x"/> (<c>[T, n, d]</c>, consumed); returns the stream after the last layer.</summary>
-    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions)
+    /// <summary>The decoder layers <paramref name="from"/>..<paramref name="to"/>-1 over the stream <paramref name="x"/> (<c>[T, n, d]</c>,
+    /// consumed); returns the stream after the last of them. With <paramref name="pleDone"/> the first layer's PLE delta is already in
+    /// <paramref name="x"/> (a captured segment starts after it).</summary>
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions, int from = 0,
+        int to = -1, bool pleDone = false)
     {
+        if (to < 0) to = _cfg.NumLayers;
         try
         {
-            for (int i = 0; i < _cfg.NumLayers; i++)
+            for (int i = from; i < to; i++)
             {
                 IBackend be = _layerBackends[i];
-                bool boundary = i > 0 && !ReferenceEquals(be, _layerBackends[i - 1]);
-                if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
+                if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
                     float[] host = x.AsReadOnlySpan<float>().ToArray();

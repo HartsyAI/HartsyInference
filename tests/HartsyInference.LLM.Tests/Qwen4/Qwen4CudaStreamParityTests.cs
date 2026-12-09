@@ -40,7 +40,13 @@ public sealed class Qwen4CudaStreamParityTests
     [InlineData("tiny", 1, Experts.DeviceCache)]
     [InlineData("tiny_ple", 1, Experts.DeviceCache)]
     [InlineData("tiny", 2, Experts.DeviceCache)]
-    public void Cuda_PrefillAndDecode_MatchCpu(string fixture, int stages, Experts experts)
+    [InlineData("tiny", 1, Experts.Resident, true)]
+    [InlineData("tiny_ple", 1, Experts.Resident, true)]
+    [InlineData("tiny_sparse", 1, Experts.Resident, true)]
+    [InlineData("tiny", 2, Experts.Resident, true)]
+    [InlineData("tiny_ple", 2, Experts.Resident, true)]
+    [InlineData("tiny", 1, Experts.HostCache, true)]
+    public void Cuda_PrefillAndDecode_MatchCpu(string fixture, int stages, Experts experts, bool stepGraph = false)
     {
         string dir = Path.Combine(Root, fixture);
         string modelDir = Path.Combine(dir, "model");
@@ -82,7 +88,11 @@ public sealed class Qwen4CudaStreamParityTests
             offloads.Add(current);
             model.AttachStageExpertOffload(current, start, end);
         }
+        model.UseStepGraph = stepGraph;
         float[][] got = Steps(model, ids);
+        // Resident text decode below the budget replays its steps from graphs; an offloaded stage or the sparse fixture stays eager.
+        if (stepGraph && experts == Experts.Resident && fixture != "tiny_sparse")
+            Assert.True(model.StepGraphReplays > 0, $"{what}: no decode step replayed from a graph");
         foreach (MoeExpertOffload o in offloads) o.Dispose();
 
         for (int s = 0; s < want.Length; s++)

@@ -1,0 +1,283 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Transformer;
+
+namespace HartsyInference.LLM.Qwen4;
+
+// The decode step (one text token) as captured device work. Every attention layer reads its position from a device buffer and appends at it,
+// and rotates by a resident table, so a step's device work is the same whatever the position; the stream between the host parts (the
+// embedding, the n-gram layer, a stage boundary, the final rows) is split into segments, each captured once into a graph and replayed.
+public sealed partial class Qwen4Model
+{
+    // Rows of the first resident rotary table; it doubles when a step passes it.
+    private const int InitialRopeRows = 4096;
+
+    private readonly Dictionary<IBackend, ulong> _devicePos = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<IBackend, (Tensor Cos, Tensor Sin)> _ropeFull = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<int, StepSegment> _segments = [];
+    private Qwen4DecodeState? _segmentState;
+    private int _ropeGeneration;
+    private bool _stepGraphFailed;
+
+    /// <summary>Replays the decode step from captured graphs where the backend captures (CUDA). Off by default; the eager step is the same
+    /// device work, so the two give the same bits.</summary>
+    public bool UseStepGraph { get; set; }
+
+    /// <summary>Steps replayed from a graph since the model was built; tests read it.</summary>
+    internal long StepGraphReplays { get; private set; }
+
+    /// <summary>The device position buffer of <paramref name="be"/>, or 0 when the backend keeps positions on the host.</summary>
+    private ulong DevicePosFor(IBackend be)
+    {
+        if (!_devicePos.TryGetValue(be, out ulong handle)) _devicePos[be] = handle = be.AllocDevicePos();
+        return handle;
+    }
+
+    /// <summary>Before a one-token text step at position <c>st.Length</c>: the position buffers say it, the rotary tables cover it and every
+    /// attention cache that still sees every key has room for the row, so nothing moves while the step runs.</summary>
+    private void PrepareDecodeStep(Qwen4DecodeState st)
+    {
+        int p = st.Length;
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            if (_cfg.IsLinear(i)) continue;
+            IBackend be = _layerBackends[i];
+            ulong handle = DevicePosFor(be);
+            if (handle == 0) continue;
+            Qwen4AttentionCache cache = st.Layers[i].Attention!;
+            if (!cache.AllVisible(p)) continue;
+            cache.EnsureRoomForOne(be);
+            EnsureRopeTable(be, p + 1);
+        }
+        foreach ((IBackend be, ulong handle) in _devicePos)
+            if (handle != 0) be.WriteDevicePos(handle, p + 1, p);
+    }
+
+    /// <summary>The resident <c>[rows, head dim]</c> cos and sin tables of text positions on <paramref name="be"/>, at least
+    /// <paramref name="rows"/> long.</summary>
+    private (Tensor Cos, Tensor Sin) EnsureRopeTable(IBackend be, int rows)
+    {
+        if (_ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) have) && have.Cos.Shape[0] >= rows) return have;
+        int capacity = InitialRopeRows;
+        while (capacity < rows) capacity *= 2;
+        int hd = _cfg.HeadDim, R = _cfg.RotaryDim, half = R / 2;
+        float[] cos = new float[(long)capacity * hd], sin = new float[(long)capacity * hd];
+        for (int j = 0; j < half; j++)
+        {
+            float invFreq = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
+            for (int t = 0; t < capacity; t++)
+            {
+                float ang = t * invFreq;
+                cos[(long)t * hd + j] = cos[(long)t * hd + j + half] = MathF.Cos(ang);
+                sin[(long)t * hd + j] = sin[(long)t * hd + j + half] = MathF.Sin(ang);
+            }
+        }
+        if (have.Cos is not null)
+        {
+            be.FreeWeights([have.Cos, have.Sin]);
+            have.Cos.Dispose();
+            have.Sin.Dispose();
+        }
+        (Tensor Cos, Tensor Sin) table = (HostMath.Tensor(cos, capacity, hd), HostMath.Tensor(sin, capacity, hd));
+        be.PreloadWeights([table.Cos, table.Sin]);
+        _ropeFull[be] = table;
+        _ropeGeneration++;
+        return table;
+    }
+
+    /// <summary>True when this one-token step can run from captured graphs: opted in, every backend captures and has a position buffer, no
+    /// layer runs an expert offload, and every attention cache still sees every key (past the budget the host indexer selects).</summary>
+    private bool StepGraphEligible(Qwen4DecodeState st)
+    {
+        if (!UseStepGraph || _stepGraphFailed) return false;
+        int p = st.Length;
+        for (int i = 0; i < _cfg.NumLayers; i++)
+        {
+            if (DevicePosFor(_layerBackends[i]) == 0 || _moe[i]?.Offload is not null) return false;
+            if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache && (!cache.AllVisible(p) || !cache.FitsOneMore)) return false;
+        }
+        return DevicePosFor(_outBackend) != 0;
+    }
+
+    /// <summary>One text token through the trunk from captured segments: each segment's input row is written in place, its graph replayed (or
+    /// captured and launched the first time), and the host parts between segments run as in the eager step.</summary>
+    private float[] AdvanceGraphed(Qwen4DecodeState st, int id)
+    {
+        int start = st.Length;
+        try
+        {
+            st.Ids.Add(id);
+            int[] all = st.Ids.ToArray();
+            if (!ReferenceEquals(_segmentState, st)) ReleaseStepGraphs();
+            _segmentState = st;
+            float[] host = Embed([id], 1);
+            Tensor? output = null;
+            int from = 0;
+            while (from < _cfg.NumLayers)
+            {
+                IBackend be = _layerBackends[from];
+                if (_ple.TryGetValue(from, out Qwen4PleLayer? ple))
+                {
+                    using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
+                    float[] delta = ple.Forward(host, all, start, st.Layers[from].PleGated!, be, PleDeviceFor(from, be));
+                    for (int e = 0; e < host.Length; e++) host[e] += delta[e];
+                }
+                int to = from + 1;
+                while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to)) to++;
+                bool last = to == _cfg.NumLayers && ReferenceEquals(be, _outBackend);
+                output = RunSegment(st, be, from, to, last, host);
+                if (!last)
+                {
+                    host = ReadSegmentOutput(be, output);
+                    output = null;
+                }
+                from = to;
+            }
+            if (output is null)
+            {
+                // The last layer's stage is not the output stage: the final read runs eagerly there.
+                using Tensor x = HostMath.Tensor(host, 1, _n, _d);
+                (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
+                using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
+            }
+            StepGraphReplays++;
+            // The output belongs to the captured segment: read it, never dispose it.
+            return ReadSegmentOutput(_outBackend, output);
+        }
+        catch
+        {
+            st.Faulted = true;
+            throw;
+        }
+    }
+
+    /// <summary>Runs layers <paramref name="from"/>..<paramref name="to"/>-1 (and the final read when <paramref name="last"/>) from the host row
+    /// <paramref name="input"/>: replays the segment's graph, or captures it and launches it. Returns the segment's output tensor, owned by
+    /// the segment.</summary>
+    private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[] input)
+    {
+        int key = Generations(st, from, to);
+        if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
+        {
+            segment.Dispose();
+            _segments.Remove(from);
+            segment = null;
+        }
+        bool captured = segment is null;
+        if (segment is null)
+        {
+            segment = new StepSegment(be, new Tensor(new TensorShape(2, _n, _d), DType.F32), key);
+            be.ResidentAllocateKv(segment.Input);
+        }
+        // The row is written in place (row 0 of two), so the captured read of it sees each step's row at the same address.
+        using (Tensor row = HostMath.Tensor(input, 1, _n, _d))
+            be.CopyStrided(segment.Input, row, StridedCopySpec.Scatter(StridedView.Of(segment.Input.Shape).Slice(0, 0, 1)));
+        if (captured)
+        {
+            Tensor? output = null;
+            object? graph;
+            try
+            {
+                graph = be.CaptureGraph(() => output = SegmentWork(st, be, segment.Input, from, to, last));
+            }
+            catch
+            {
+                _stepGraphFailed = true;
+                segment.Dispose();
+                throw;
+            }
+            if (graph is null || output is null)
+            {
+                _stepGraphFailed = true;
+                segment.Dispose();
+                throw new InvalidOperationException("The backend did not capture the Qwen4 decode step.");
+            }
+            segment.Graph = graph;
+            segment.Output = output;
+            _segments[from] = segment;
+            // The capture ran the host bookkeeping (the attention rows); the launch runs the device work of this step.
+            be.LaunchGraph(graph);
+            return output;
+        }
+        be.LaunchGraph(segment.Graph!);
+        for (int i = from; i < to; i++)
+            if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow();
+        return segment.Output!;
+    }
+
+    /// <summary>The device work of one segment: the row read from <paramref name="input"/>, the layers and, for the last, the final mixer read.</summary>
+    private Tensor SegmentWork(Qwen4DecodeState st, IBackend be, Tensor input, int from, int to, bool last)
+    {
+        Tensor x = new(new TensorShape(1, _n, _d), DType.F32);
+        be.CopyStrided(x, input, StridedCopySpec.Gather(StridedView.Of(input.Shape).Slice(0, 0, 1)));
+        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
+        if (!last) return x;
+        using (x)
+        {
+            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
+            return finalRows;
+        }
+    }
+
+    /// <summary>The captured output's contents after the last launch, without giving up its device buffer.</summary>
+    private static float[] ReadSegmentOutput(IBackend be, Tensor output)
+    {
+        // A host read of the captured tensor would move its buffer to the host; a copy is read instead.
+        using Tensor copy = new(output.Shape, DType.F32);
+        be.Scale(copy, output, 1f);
+        return copy.AsReadOnlySpan<float>().ToArray();
+    }
+
+    /// <summary>What a captured segment depends on that can move: the attention caches of its layers and the rotary tables.</summary>
+    private int Generations(Qwen4DecodeState st, int from, int to)
+    {
+        int g = _ropeGeneration;
+        for (int i = from; i < to; i++)
+            if (st.Layers[i].Attention is { } cache) g = g * 31 + cache.Generation;
+        return g;
+    }
+
+    /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>
+    private void ReleaseStepGraphs()
+    {
+        foreach (StepSegment segment in _segments.Values) segment.Dispose();
+        _segments.Clear();
+        _segmentState = null;
+    }
+
+    /// <summary>The rotary tables and position buffers the step uses on <paramref name="be"/>.</summary>
+    private void ReleaseDecodeResources()
+    {
+        foreach ((IBackend be, (Tensor Cos, Tensor Sin) table) in _ropeFull)
+        {
+            be.FreeWeights([table.Cos, table.Sin]);
+            table.Cos.Dispose();
+            table.Sin.Dispose();
+        }
+        _ropeFull.Clear();
+        foreach ((IBackend be, ulong handle) in _devicePos)
+            if (handle != 0) be.FreeDevicePos(handle);
+        _devicePos.Clear();
+    }
+
+    /// <summary>One captured stretch of layers on one backend: its input rows, its graph and the output tensor the graph writes.</summary>
+    private sealed class StepSegment(IBackend backend, Tensor input, int key) : IDisposable
+    {
+        internal Tensor Input { get; } = input;
+
+        internal int Key { get; } = key;
+
+        internal object? Graph { get; set; }
+
+        internal Tensor? Output { get; set; }
+
+        public void Dispose()
+        {
+            if (Graph is not null) backend.DisposeGraph(Graph);
+            Graph = null;
+            Output = null;
+            Input.Dispose();
+        }
+    }
+}

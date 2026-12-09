@@ -1,0 +1,40 @@
+using HartsyInference.Cuda;
+using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Tests.Parity;
+using Xunit;
+
+namespace HartsyInference.LLM.Tests.Qwen4;
+
+/// <summary>The captured decode step against the eager one at the real shapes (<see cref="Qwen4RealShapeModel"/>, three Gated DeltaNet layers and
+/// one attention layer, the file's weight types, experts resident): the same weights and prompt give the same hidden rows bit for bit, step by
+/// step, because the graph replays the eager step's kernels; across the selection budget the steps fall back to eager and still agree.</summary>
+[Trait("Category", "GpuIntegration")]
+public sealed class Qwen4StepGraphCudaTests
+{
+    [CudaFact]
+    public void GraphSteps_MatchEagerSteps_BitForBit() => AssertGraphMatchesEager(budget: 0, prompt: 12, steps: 10, expectReplays: true);
+
+    // Budget 16 with groups of 4: from position 20 on the attention selects on the host, so the graph stops and the step runs eagerly.
+    [CudaFact]
+    public void GraphSteps_AcrossTheBudget_MatchEagerSteps() => AssertGraphMatchesEager(budget: 16, prompt: 10, steps: 16, expectReplays: true);
+
+    private static void AssertGraphMatchesEager(int budget, int prompt, int steps, bool expectReplays)
+    {
+        bool[] layers = [true, true, true, false];
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
+        using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
+        graphed.UseStepGraph = true;
+        Random rng = new(4);
+        int[] ids = new int[prompt + steps];
+        for (int i = 0; i < ids.Length; i++) ids[i] = rng.Next(eager.Config.VocabSize);
+        using Qwen4DecodeState se = eager.NewState(), sg = graphed.NewState();
+        Assert.Equal(eager.Advance(se, ids[..prompt], null), graphed.Advance(sg, ids[..prompt], null));
+        for (int t = prompt; t < ids.Length; t++)
+        {
+            float[] want = eager.Advance(se, [ids[t]], null), got = graphed.Advance(sg, [ids[t]], null);
+            Assert.True(want.AsSpan().SequenceEqual(got), $"step at position {t} differs between the graph and the eager step");
+        }
+        if (expectReplays) Assert.True(graphed.StepGraphReplays > 0, "no step replayed from a graph");
+    }
+}
