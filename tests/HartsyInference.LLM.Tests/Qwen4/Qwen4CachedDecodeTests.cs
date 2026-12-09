@@ -75,19 +75,21 @@ public sealed class Qwen4CachedDecodeTests
     }
 
     /// <summary>The pass size keeps the attention mask (pass rows times every row) inside its budget at the lengths where a one-pass
-    /// prefill overflowed the array limit (about 46,000 tokens), and leaves a short sequence as one pass.</summary>
+    /// prefill overflowed the array limit (about 46,000 tokens), and leaves a prompt of up to 4,096 tokens as one pass.</summary>
     [Theory]
     [InlineData(0, 40)]
+    [InlineData(0, 4_096)]
+    [InlineData(0, 4_097)]
     [InlineData(0, 48_000)]
     [InlineData(0, 262_143)]
     [InlineData(200_000, 60_000)]
     public void PassRows_KeepsTheAttentionMaskWithinItsBudget(int start, int count)
     {
-        int rows = Qwen4Model.PassRows(start, count, 512);
+        int rows = Qwen4Model.PassRows(start, count, int.MaxValue);
 
-        Assert.InRange(rows, 1, 512);
+        Assert.True(rows >= 1);
         Assert.True((long)rows * (start + count) <= Qwen4Model.PassMaskElements, $"{rows} rows x {start + count} rows is past the mask budget");
-        if (count <= 512) Assert.True(count <= rows, "a short sequence is one pass");
+        Assert.Equal(start == 0 && count <= 4_096, count <= rows);
     }
 
     /// <summary>A prompt past 46,340 tokens: as one pass its attention mask (prompt times prompt) wraps the array length negative and the

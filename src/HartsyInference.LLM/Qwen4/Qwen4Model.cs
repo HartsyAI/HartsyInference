@@ -558,8 +558,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         long sequence = (long)st.Length + ids.Length;
         if (sequence > MaxSequenceTokens)
         {
-            throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, past this model's context of {MaxSequenceTokens:N0}. "
-                + "Shorten the prompt or the reply limit (max tokens).");
+            string limit = MaxSequenceTokens == ContextLimit
+                ? $"past this model's context of {ContextLimit:N0}"
+                : $"past the {MaxSequenceTokens:N0} tokens the engine's per-token state holds for this model";
+            throw new InvalidOperationException($"The conversation is {sequence:N0} tokens, {limit}. Shorten the prompt or the reply limit (max tokens).");
         }
         int rows = PassRows(st.Length, ids.Length, MaxPassRows);
         if (ids.Length <= rows) return AdvancePass(st, ids, streams, imageTokenId, imageRows, positions);
@@ -594,8 +596,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return hidden;
     }
 
-    /// <summary>The most rows one pass runs, before the mask budget lowers it for a long sequence. Tests lower it to split a short sequence.</summary>
-    internal int MaxPassRows { get; set; } = 512;
+    /// <summary>A cap on the rows of one pass, on top of the mask budget. Unlimited by default, so a prompt of up to 4,096 tokens is one
+    /// pass as before; tests lower it to split a short sequence.</summary>
+    internal int MaxPassRows { get; set; } = int.MaxValue;
 
     /// <summary>The longest sequence a state holds: the context length the checkpoint declares (<see cref="ContextLimit"/>), and never more
     /// rows than the widest per-token row table fits in one array.</summary>
