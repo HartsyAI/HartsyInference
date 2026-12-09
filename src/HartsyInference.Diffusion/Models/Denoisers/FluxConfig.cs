@@ -90,7 +90,8 @@ public sealed record FluxConfig
         TextPositionAxes = [1, 2],
         PositionIds = FluxPositionIdLayout.LongCat,
         TimeEmbedKeyPrefix = "time_embed",
-        // The damped F16 block loop overflows after the first step on the released weights (velocity all non-finite at sigma 0.62, finite in F32; 2026-12-09, RTX 3060).
+        // The damped F16 block loop overflows at low sigma on the released weights: with the same input the velocity is finite at sigma 0.9 and above and
+        // entirely non-finite at 0.85 and below (2026-12-09, RTX 3060; finite in F32). Which tensor overflows is not found; F16 is about 1.6x faster per forward.
         AllowF16Loop = false,
     };
 
