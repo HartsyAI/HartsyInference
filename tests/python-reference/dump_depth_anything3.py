@@ -1,4 +1,4 @@
-"""Reference ("oracle") dump for Depth Anything 3 (DA3-SMALL, any-view DualDPT + camera decoder), fp32 on CPU.
+"""Reference ("oracle") dump for Depth Anything 3 (DA3-SMALL or DA3-BASE, any-view DualDPT + camera decoder), fp32 on CPU.
 
 Runs the OFFICIAL model code (ByteDance-Seed/Depth-Anything-3, pinned commit below) and writes one .npy per array (a folder) with every stage a
 C# parity test needs: normalized inputs, embeddings, block outputs, q/k after qk-norm and RoPE, reference-view selection
@@ -527,7 +527,7 @@ def main():
 
     # README
     lines = [
-        "Depth Anything 3 (DA3-SMALL) reference dump, fp32 CPU, official code.",
+        f"Depth Anything 3 ({weights.parent.name}) reference dump, fp32 CPU, official code.",
         f"Official repo: github.com/ByteDance-Seed/Depth-Anything-3 @ {COMMIT}",
         f"Weights: {weights.name} sha256={sha256(weights)}; shared-tensor aliases resolved: {info['aliased']}",
         f"torch {torch.__version__}, python {sys.version.split()[0]}, threads={args.threads}, default dtype float32, no autocast",
@@ -545,7 +545,7 @@ def main():
         "are in PROCESSED order (<case>_perm[p] = original view index at processed position p). Taps (tap*_feat/_cam), embed, blk0,",
         "blk2, outputs and heads are in ORIGINAL view order. The camera token (replaces the cls slot at block 4) is token 0 for the",
         "reference view and token 1 for the others (processed order).",
-        "Key meanings (S views, N=540 patches, C=384, h=160 w=216 aux map):",
+        "Key meanings (S views, N=540 patches, h=160 w=216 aux map; widths shown for SMALL, C=384 and taps 768 wide; BASE has C=768 and taps 1536 wide):",
         "  <case>_input [S,3,H,W]; embed [S,541,384] (pos-embed added); blk{0,2,3,4,5,6,11} [S,541,384]; blk4_in [S,541,384]",
         "  blk{4,5}_{q,k}_norm and _{q,k}_rope: after qk-norm / after RoPE, [S,6,541,64] for block 4 (local) and [1,6,S*541,64] for block 5 (global)",
         "  ref_in_cls [S,384] (cls at input of block 3), ref_{sim,sim_score,feat_norm,feat_var,*_norm,balance_score}, b_idx, perm, ref_selection_ran",

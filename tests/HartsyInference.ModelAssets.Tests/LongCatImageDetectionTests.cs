@@ -1,23 +1,29 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Registry;
+using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 
 namespace HartsyInference.ModelAssets.Tests;
 
-/// <summary>LongCat-Image is BFL-keyed Flux without a pooled-text or guidance embedder, so it must be told from Flux.1 (both builds
-/// carry one of those) and from Chroma's distilled guidance layer before the Flux.1 rule claims it.</summary>
-public sealed class LongCatImageDetectionTests
+/// <summary>LongCat-Image is Flux blocks without a pooled-text or guidance embedder, which other families' key sets share, so it is
+/// recognised only from a header that gives its 3584-wide text input together with the layout. Each case writes a small safetensors file
+/// with the real shapes of the tensors that decide it (the rest are one-element stand-ins).</summary>
+public sealed class LongCatImageDetectionTests : IDisposable
 {
+    private readonly string _dir = Directory.CreateTempSubdirectory("longcat-detect-").FullName;
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
     private static readonly string[] BflBlocks =
-        ["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "img_in.weight", "txt_in.weight", "final_layer.linear.weight"];
+        ["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "img_in.weight", "final_layer.linear.weight", "time_in.in_layer.weight"];
 
     [Theory]
     [InlineData("")]
     [InlineData("model.diffusion_model.")]
     public void TheComfyRepackIsLongCat(string prefix)
     {
-        Assert.Equal(ModelArchitecture.LongCatImage, ModelArchitectureDetector.Detect(With(prefix, BflBlocks, "time_in.in_layer.weight")));
+        Assert.Equal(ModelArchitecture.LongCatImage, Detect(prefix, BflBlocks, (prefix + "txt_in.weight", 3584)));
     }
 
     [Fact]
@@ -26,56 +32,81 @@ public sealed class LongCatImageDetectionTests
         string[] keys =
         [
             "transformer_blocks.0.attn.to_q.weight", "single_transformer_blocks.0.proj_mlp.weight", "x_embedder.weight",
-            "context_embedder.weight", "time_embed.timestep_embedder.linear_1.weight", "norm_out.linear.weight", "proj_out.weight",
+            "time_embed.timestep_embedder.linear_1.weight", "norm_out.linear.weight", "proj_out.weight",
         ];
 
-        Assert.Equal(ModelArchitecture.LongCatImage, ModelArchitectureDetector.Detect(keys));
+        Assert.Equal(ModelArchitecture.LongCatImage, Detect("", keys, ("context_embedder.weight", 3584)));
     }
 
     [Fact]
-    public void FluxDevAndSchnellStayFlux1()
+    public void ABflFileWithAnotherTextWidthIsNotLongCat()
     {
-        Assert.Equal(ModelArchitecture.Flux1,
-            ModelArchitectureDetector.Detect(With("", BflBlocks, "time_in.in_layer.weight", "vector_in.in_layer.weight", "guidance_in.in_layer.weight")));
-        Assert.Equal(ModelArchitecture.Flux1,
-            ModelArchitectureDetector.Detect(With("", BflBlocks, "time_in.in_layer.weight", "vector_in.in_layer.weight")));
+        Assert.NotEqual(ModelArchitecture.LongCatImage, Detect("", BflBlocks, ("txt_in.weight", 4096)));
     }
 
     [Fact]
-    public void ChromasDistilledGuidanceLayerIsNotLongCat()
+    public void HunyuanImageKeepsItsOwnKeySets()
     {
-        ModelArchitecture arch = ModelArchitectureDetector.Detect(With("", BflBlocks, "distilled_guidance_layer.in_proj.weight"));
-
-        Assert.NotEqual(ModelArchitecture.LongCatImage, arch);
+        // HunyuanImage 2.1's BFL layout has no vector_in or guidance_in either; its byt5 input and token refiner mark it.
+        Assert.NotEqual(ModelArchitecture.LongCatImage,
+            Detect("", [.. BflBlocks, "byt5_in.fc1.weight"], ("txt_in.weight", 3584)));
+        Assert.NotEqual(ModelArchitecture.LongCatImage,
+            Detect("", [.. BflBlocks, "txt_in.individual_token_refiner.blocks.0.norm1.weight"], ("txt_in.input_embedder.weight", 3584)));
     }
 
     [Fact]
-    public void AFluxDiffusersFileIsNotLongCat()
+    public void ADiffusersFileWithTimeEmbedAndAnotherContextWidthIsNotLongCat()
     {
+        // Bria 3.2 and FIBO name their timestep embedder time_embed too, with their own text widths.
         string[] keys =
         [
             "transformer_blocks.0.attn.to_q.weight", "single_transformer_blocks.0.proj_mlp.weight", "x_embedder.weight",
-            "context_embedder.weight", "time_text_embed.timestep_embedder.linear_1.weight", "time_text_embed.text_embedder.linear_1.weight",
+            "time_embed.timestep_embedder.linear_1.weight",
         ];
 
-        Assert.NotEqual(ModelArchitecture.LongCatImage, ModelArchitectureDetector.Detect(keys));
+        Assert.NotEqual(ModelArchitecture.LongCatImage, Detect("", keys, ("context_embedder.weight", 4096)));
     }
 
-    /// <summary>The real Comfy-Org file's header, when it is on this machine (sha256 7c83c314… in the catalog); skipped elsewhere.</summary>
     [Fact]
+    public void FluxDevSchnellChromaAndOvisAreNotLongCat()
+    {
+        Assert.Equal(ModelArchitecture.Flux1, Detect("", BflBlocks, ("txt_in.weight", 4096), ("vector_in.in_layer.weight", 768), ("guidance_in.in_layer.weight", 256)));
+        Assert.Equal(ModelArchitecture.Flux1, Detect("", BflBlocks, ("txt_in.weight", 4096), ("vector_in.in_layer.weight", 768)));
+        Assert.NotEqual(ModelArchitecture.LongCatImage, Detect("", BflBlocks, ("txt_in.weight", 3584), ("distilled_guidance_layer.in_proj.weight", 64)));
+        // Ovis-Image is BFL-keyed without vector_in too, and carries an RMSNorm on its text input.
+        Assert.NotEqual(ModelArchitecture.LongCatImage, Detect("", BflBlocks, ("txt_in.weight", 3584), ("txt_norm.scale", 3584)));
+    }
+
+    /// <summary>The real Comfy-Org file's header (sha256 7c83c314… in the catalog), when <c>HARTSYINFERENCE_MODELS_DIR</c> points at a
+    /// models root that holds it; reported as skipped otherwise, never as passed.</summary>
+    [LocalLongCatImageBuildFact("Stable-Diffusion/LongCat-Image/longcat_image_bf16.safetensors")]
+    [Trait("Category", "Integration")]
     public void TheRealComfyHeaderIsLongCat()
     {
-        const string path = @"E:\Models\HartsyInference\Stable-Diffusion\LongCat-Image\longcat_image_bf16.safetensors";
-        if (!File.Exists(path))
-        {
-            return;
-        }
+        string path = Path.Combine(Environment.GetEnvironmentVariable("HARTSYINFERENCE_MODELS_DIR")!, "Stable-Diffusion/LongCat-Image/longcat_image_bf16.safetensors");
 
         Assert.Equal(ModelArchitecture.LongCatImage, ModelArchitectureDetector.DetectFromFile(path));
     }
 
-    private static string[] With(string prefix, string[] keys, params string[] extra) =>
-        [.. keys.Concat(extra).Select(key => prefix + key)];
+    private ModelArchitecture Detect(string prefix, string[] keys, params (string Name, int Width)[] shaped)
+    {
+        Dictionary<string, Tensor> tensors = new();
+        foreach (string key in keys)
+        {
+            tensors[prefix + key] = new Tensor(new TensorShape(1), DType.F32);
+        }
+        foreach ((string name, int width) in shaped)
+        {
+            tensors[name] = new Tensor(new TensorShape(2, width), DType.F32);
+        }
+        string path = Path.Combine(_dir, $"{Guid.NewGuid():N}.safetensors");
+        SafeTensorsWriter.Save(path, tensors);
+        foreach (Tensor tensor in tensors.Values)
+        {
+            tensor.Dispose();
+        }
+        return ModelArchitectureDetector.DetectFromFile(path);
+    }
 
     /// <summary>The Comfy repack's own key names (read from the real file's header, 412 tensors): RMSNorm weights are
     /// <c>norm.query_norm.weight</c> where BFL's original files say <c>.scale</c>. The converter must split the fused projections and
@@ -148,4 +179,17 @@ public sealed class LongCatImageDetectionTests
     }
 
     private static Tensor T(params int[] shape) => new(new TensorShape(shape.Select(d => (long)d).ToArray()), DType.F32);
+}
+
+/// <summary>A fact that is skipped, and says so, when the file is not under <c>HARTSYINFERENCE_MODELS_DIR</c>.</summary>
+public sealed class LocalLongCatImageBuildFactAttribute : FactAttribute
+{
+    public LocalLongCatImageBuildFactAttribute(string relativePath)
+    {
+        string? root = Environment.GetEnvironmentVariable("HARTSYINFERENCE_MODELS_DIR");
+        if (string.IsNullOrWhiteSpace(root) || !File.Exists(Path.Combine(root, relativePath)))
+        {
+            Skip = $"SKIPPED: {relativePath} is not under HARTSYINFERENCE_MODELS_DIR; this header was not checked.";
+        }
+    }
 }

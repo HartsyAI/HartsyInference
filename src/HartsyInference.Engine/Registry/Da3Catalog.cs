@@ -19,9 +19,11 @@ internal static class Da3Catalog
     /// <summary>Every row's id.</summary>
     internal static readonly string[] Ids = [SmallId, BaseId];
 
+    // SMALL is Verified: the CPU F32 lane matches the official model and the CUDA F32 lane (RTX 3060) matches the CPU lane. BASE has CPU parity only, so it stays ValidationPending.
+
     /// <summary>The SMALL row (ViT-S/14, 34.3M parameters).</summary>
     internal static CatalogEntry Small() =>
-        Row(SmallId, "S", "ViT-S/14", "SMALL", "364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf", ModelStatus.ValidationPending);
+        Row(SmallId, "S", "ViT-S/14", "SMALL", "364492e38a3a06d221ac75da7f6621ada3f2361cd24fde11ba79091e9f40efcf", ModelStatus.Verified);
 
     /// <summary>The BASE row (ViT-B/14, 135M parameters).</summary>
     internal static CatalogEntry Base() =>

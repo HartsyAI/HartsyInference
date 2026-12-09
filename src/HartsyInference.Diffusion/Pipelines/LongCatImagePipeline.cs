@@ -31,7 +31,6 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
     private readonly LlamaStyleEncoder _textEncoder;
     private readonly FluxTransformer _transformer;
     private readonly VaeDecoder _vaeDecoder;
-    private bool _ditResident;
 
     /// <summary>Creates the pipeline; the caller keeps the components' lifetimes.</summary>
     public LongCatImagePipeline(IBackend backend, LlamaStyleEncoder textEncoder, FluxTransformer transformer, VaeDecoder vaeDecoder)
@@ -91,9 +90,9 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         Logs.Info($"LongCat-Image {(edit is null ? "t2i" : "edit")}: {imgW}x{imgH}, {steps} steps, cfg={request.CfgScale}, seed={seed}");
 
         // 1. Conditioning. The encoder and the DiT share a card on one backend, so a resident DiT leaves first.
-        if (_ditResident && ReferenceEquals(TextEncoderBackend, Backend))
+        if (ReferenceEquals(TextEncoderBackend, Backend))
         {
-            FreeResidentTransformer();
+            FreeTransformer();
         }
         Stopwatch phase = Stopwatch.StartNew();
         if (edit is not null)
@@ -139,8 +138,18 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         }
         int refSeqLen = refTokens is null ? 0 : (int)refTokens.Shape[1];
 
-        // 4. Place the DiT, resident when it fits beside the activations and block-streamed when it does not.
-        BlockStreamingController? streamer = PlaceTransformer((int)cond.Shape[1], hPacked * wPacked + refSeqLen);
+        // 4. Place the DiT: the planner parks as many whole blocks as the card has room for beside the forward's activations and streams
+        // the rest (all of it resident when it fits).
+        long headroom = ActivationReserveBytes((int)cond.Shape[1], hPacked * wPacked + refSeqLen);
+        using BlockStreamingScope placement = BlockStreamingScope.Open(new BlockStreamingOptions
+        {
+            Backend = Backend,
+            Denoiser = _transformer,
+            ModelName = "LongCat-Image",
+            HeadroomBytes = headroom,
+            StreamingWindowBytes = StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead),
+            TokenLoad = cond.Shape[1] + (long)hPacked * wPacked + refSeqLen,
+        });
 
         DenoiserProbe.Condition("cond", cond);
         DenoiserProbe.Condition("uncond", uncond);
@@ -171,6 +180,7 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
             {
                 Stopwatch step = Stopwatch.StartNew();
                 sampler.Step(Backend, packed, predictor, i);
+                placement.EndStep();
                 Logs.Debug($"LongCat-Image step {i + 1}/{steps} {step.ElapsedMilliseconds} ms");
                 LogStats($"latent after step {i + 1}", packed);
                 if (onProgress is not null)
@@ -190,13 +200,10 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
         }
         finally
         {
-            _transformer.BeforeBlockForward = null;
-            if (streamer is not null)
+            placement.Dispose();
+            if (!KeepModelsResident)
             {
-                streamer.EvictAll();
-                streamer.Dispose();
-                Backend.FreeWeights(_transformer.EnumerateWeights());
-                _ditResident = false;
+                FreeTransformer();
             }
             cond.Dispose();
             uncond?.Dispose();
@@ -281,52 +288,27 @@ public sealed unsafe class LongCatImagePipeline : DiffusionPipelineBase
             attnBias: null, refSeqLen: (int)refTokens.Shape[1], refHPacked: hPacked, refWPacked: wPacked);
     }
 
-    /// <summary>Preloads the DiT when the planner says it fits, otherwise wires block streaming (the Flux.1 recipe, sized from the
-    /// LongCat blocks). Returns the streamer to dispose after the loop, or null when resident.</summary>
-    private BlockStreamingController? PlaceTransformer(int txtSeqLen, int imgSeqLen)
+    /// <summary>Bytes the forward's activations need beside the weights, from the transformer's own width and MLP ratio:
+    /// <see cref="FluxPipeline.EstimateFluxActivationReserveBytes"/> counts the MLP and concat buffers as F16, so the F32 block loop (the
+    /// one this family runs) adds them again at the wider size.</summary>
+    private long ActivationReserveBytes(int txtSeqLen, int imgSeqLen)
     {
-        if (Backend.StreamingCache is null)
+        FluxConfig config = _transformer.Config;
+        int mlpDim = (int)(config.HiddenSize * config.MlpRatio);
+        long reserve = FluxPipeline.EstimateFluxActivationReserveBytes(txtSeqLen, imgSeqLen, config.HiddenSize, mlpDim);
+        if (!_transformer.F16BlockLoop)
         {
-            Backend.PreloadWeights(_transformer.EnumerateWeights());
-            _ditResident = true;
-            return null;
+            long tokens = (long)txtSeqLen + imgSeqLen;
+            reserve += tokens * (3L * mlpDim + config.HiddenSize) * 2;
         }
-        IStreamingBlock[] blocks = new IStreamingBlock[_transformer.BlockCount];
-        long totalBlockBytes = 0;
-        for (int b = 0; b < blocks.Length; b++)
-        {
-            blocks[b] = _transformer.GetBlock(b);
-            totalBlockBytes += blocks[b].EstimatedWeightBytes;
-        }
-        FluxConfig config = FluxConfig.LongCatImage;
-        long reserve = FluxPipeline.EstimateFluxActivationReserveBytes(txtSeqLen, imgSeqLen, config.HiddenSize,
-            (int)(config.HiddenSize * config.MlpRatio));
-        VramPlanner planner = new(Backend.StreamingCache, "LongCat-Image", Backend);
-        if (planner.ShouldDisplaceResident(_ditResident))
-        {
-            Backend.Sync();
-            FreeResidentTransformer();
-        }
-        if (planner.PlanPhase("denoise", totalBlockBytes, reserve, alreadyResident: _ditResident, canStream: true) == PhasePlacement.Resident)
-        {
-            Backend.PreloadWeights(_transformer.EnumerateWeights());
-            _ditResident = true;
-            return null;
-        }
-        Backend.PreloadWeights(_transformer.EnumerateSharedWeights());
-        int prefetchAhead = FluxPipeline.ChooseFluxPrefetchAhead(Backend.StreamingCache, blocks, reserve);
-        BlockStreamingController streamer = new(Backend.StreamingCache, blocks, prefetchAhead: prefetchAhead, retainBehind: 0, backend: Backend);
-        _transformer.BeforeBlockForward = streamer.BeforeBlockForward;
-        streamer.Prime();
-        _ditResident = false;
-        Logs.Info($"LongCat-Image streaming: {blocks.Length} blocks, prefetchAhead={prefetchAhead}, total ~{totalBlockBytes / (1024 * 1024)} MB");
-        return streamer;
+        return reserve;
     }
 
-    private void FreeResidentTransformer()
+    private bool KeepModelsResident => VramLevers.KeepResident(Backend);
+
+    private void FreeTransformer()
     {
         _transformer.InvalidateStepGraph(Backend);
         Backend.FreeWeights(_transformer.EnumerateWeights());
-        _ditResident = false;
     }
 }

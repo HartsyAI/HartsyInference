@@ -3,9 +3,16 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.468
+## alpha.470
 
 - LongCat-Image (Meituan, Apache-2.0) runs text-to-image and instruction editing (`hartsy image -m longcat-image`, `longcat-image-edit`, `longcat-image-edit-turbo`) on the engine's Flux blocks, Qwen2.5-VL encoder and Flux VAE, block-streamed on a 12 GB card (1024², 20 steps in about 6.5 minutes on an RTX 3060); the text-encoder path is not yet compared with the Python reference.
+## alpha.469
+
+- Duo v1 conversations now run end to end on the released weights on a 24 GB + 12 GB pair of cards, not in real time (about 267 s per 0.708 s chunk in the demo run); history eviction and video decode now match upstream, the video decoder stays resident when it fits (a 20-block clip in 13:47 instead of 24:16), and conversations that cannot fit are refused with the memory figures.
+
+## alpha.468
+
+- Depth Anything 3 (ByteDance-Seed, SMALL and BASE, Apache-2.0) through `hartsy vision -m da3-s` / `da3-b`: relative depth and a camera (intrinsics and pose) for one image or the views of one scene (a folder is one scene), matching the official model on CPU and, for SMALL, on CUDA
 
 ## alpha.467
 
