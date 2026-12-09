@@ -13,6 +13,7 @@ public sealed class FluxDoubleStreamBlock
     private readonly int _headDim;
     private readonly int _mlpDim;
     private readonly bool _qkvBias;
+    private readonly bool _gatedMlp;
 
     // Image modulation: SiLU + Linear → 6 params (shift_attn, scale_attn, gate_attn, shift_mlp, scale_mlp, gate_mlp)
     private readonly AdaLNModulation _imgModulation;
@@ -55,8 +56,10 @@ public sealed class FluxDoubleStreamBlock
     /// <param name="mlpDim">MLP inner dimension (4 * hiddenSize = 12288).</param>
     /// <param name="qkvBias">Whether Q/K/V projections have bias (true for Flux.1).</param>
     /// <param name="qkNormEps">QK-norm RMSNorm epsilon.</param>
-    public FluxDoubleStreamBlock(int hiddenSize, int numHeads, int mlpDim, bool qkvBias = true, float qkNormEps = 1e-6f)
+    /// <param name="gatedMlp">True for SwiGLU MLPs (Ovis-Image: <c>ff.gate_proj</c> / <c>ff.up_proj</c> / <c>ff.down_proj</c>), false for Flux.1's GELU(tanh) MLP.</param>
+    public FluxDoubleStreamBlock(int hiddenSize, int numHeads, int mlpDim, bool qkvBias = true, float qkNormEps = 1e-6f, bool gatedMlp = false)
     {
+        _gatedMlp = gatedMlp;
         _hiddenSize = hiddenSize;
         _numHeads = numHeads;
         _headDim = hiddenSize / numHeads;
@@ -122,10 +125,11 @@ public sealed class FluxDoubleStreamBlock
         _normAddedQ.LoadWeights(weights[$"{prefix}.attn.norm_added_q.weight"]);
         _normAddedK.LoadWeights(weights[$"{prefix}.attn.norm_added_k.weight"]);
 
-        Tensor imgFfnOutWeight = weights[$"{prefix}.ff.net.2.weight"];
-        Tensor imgFfnOutBias = weights[$"{prefix}.ff.net.2.bias"];
-        Tensor txtFfnOutWeight = weights[$"{prefix}.ff_context.net.2.weight"];
-        Tensor txtFfnOutBias = weights[$"{prefix}.ff_context.net.2.bias"];
+        string ffOut = _gatedMlp ? "down_proj" : "net.2";
+        Tensor imgFfnOutWeight = weights[$"{prefix}.ff.{ffOut}.weight"];
+        Tensor imgFfnOutBias = weights[$"{prefix}.ff.{ffOut}.bias"];
+        Tensor txtFfnOutWeight = weights[$"{prefix}.ff_context.{ffOut}.weight"];
+        Tensor txtFfnOutBias = weights[$"{prefix}.ff_context.{ffOut}.bias"];
         if (branchDamp != 1.0f)
         {
             // Weight damp rides the GEMM alpha (any dtype); biases need value-scaled copies (the epilogue
@@ -140,19 +144,34 @@ public sealed class FluxDoubleStreamBlock
             txtFfnOutBias = ChromaF16.DampBias(txtFfnOutBias, branchDamp);
         }
 
-        // Image MLP (GELU mode): net.0.proj → projection, net.2 → output
-        _imgFfn.LoadGeluWeights(
-            weights[$"{prefix}.ff.net.0.proj.weight"],
-            weights[$"{prefix}.ff.net.0.proj.bias"],
-            imgFfnOutWeight,
-            imgFfnOutBias);
+        if (_gatedMlp)
+        {
+            // SwiGLU: down(silu(gate(x)) * up(x)); w1 = gate, w3 = up, w2 = down.
+            _imgFfn.LoadSwiGluWeights(
+                weights[$"{prefix}.ff.gate_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff.gate_proj.bias"),
+                weights[$"{prefix}.ff.up_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff.up_proj.bias"),
+                imgFfnOutWeight, imgFfnOutBias);
+            _txtFfn.LoadSwiGluWeights(
+                weights[$"{prefix}.ff_context.gate_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff_context.gate_proj.bias"),
+                weights[$"{prefix}.ff_context.up_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff_context.up_proj.bias"),
+                txtFfnOutWeight, txtFfnOutBias);
+        }
+        else
+        {
+            // Image MLP (GELU mode): net.0.proj → projection, net.2 → output
+            _imgFfn.LoadGeluWeights(
+                weights[$"{prefix}.ff.net.0.proj.weight"],
+                weights[$"{prefix}.ff.net.0.proj.bias"],
+                imgFfnOutWeight,
+                imgFfnOutBias);
 
-        // Text MLP (GELU mode)
-        _txtFfn.LoadGeluWeights(
-            weights[$"{prefix}.ff_context.net.0.proj.weight"],
-            weights[$"{prefix}.ff_context.net.0.proj.bias"],
-            txtFfnOutWeight,
-            txtFfnOutBias);
+            // Text MLP (GELU mode)
+            _txtFfn.LoadGeluWeights(
+                weights[$"{prefix}.ff_context.net.0.proj.weight"],
+                weights[$"{prefix}.ff_context.net.0.proj.bias"],
+                txtFfnOutWeight,
+                txtFfnOutBias);
+        }
 
         // Built after the damp, which replaces the output biases. QK RMS-norm bounds the scores, so the call may narrow to F16.
         _attention = new JointAttention(
