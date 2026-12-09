@@ -1,0 +1,28 @@
+{
+  "source_file": "src/diffusers/models/transformers/transformer_ovis_image.py",
+  "source_sha256": "47613f3b75813020e67b1e14bf115892758fb6a6355abe4f8132a4fbe7ccd549",
+  "diffusers_commit_of_source": "0905b667fe3f37f43b6ef9c6e05ad20636206938",
+  "diffusers_version_used": "0.35.1",
+  "torch_version": "2.6.0+cu124",
+  "config": {
+    "hidden": 64,
+    "heads": 2,
+    "head_dim": 32,
+    "double": 2,
+    "single": 2,
+    "axes": [
+      8,
+      12,
+      12
+    ],
+    "in_channels": 16,
+    "context_dim": 24,
+    "text_len": 5,
+    "grid": [
+      2,
+      3
+    ],
+    "sigma": 0.6
+  },
+  "weights_dtype": "bfloat16 (reference ran on these exact values, float32, CPU)"
+}
