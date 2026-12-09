@@ -754,8 +754,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <summary>The byte alignment a row range's first weight row must keep for the IMMA chain. <see cref="Int8GemmExecutor"/> sets no
-    /// <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c>, so the cuBLASLt heuristic assumes its default of 256 bytes for the weight operand;
-    /// every resident weight starts on a 256-byte boundary (a whole driver allocation, or <c>GroupMemberAlignment</c> inside a weight group),
+    /// <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c>, so the cuBLASLt heuristic assumes its default of 256 bytes for the weight operand
+    /// (CUDA 13.0 <c>cublasLt.h</c>, the <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c> doc: "uint32_t, default: 256"; an algorithm
+    /// picked under that assumption "will fail if e.g. buffers are not correctly aligned"); every resident weight starts on a 256-byte boundary (a whole driver allocation, or <c>GroupMemberAlignment</c> inside a weight group),
     /// so an offset of a multiple of 256 bytes keeps that promise. The other consumers are looser: the fused mma kernel's 16-byte
     /// <c>cp.async</c> needs k % 64, which it already requires, and both dequant epilogues read the row scale and the bias as scalars.</summary>
     private const int Int8RowRangeByteAlignment = 256;
@@ -1079,6 +1080,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Resets <see cref="HostDequantCount"/>, so a caller can measure one region rather than a whole run.</summary>
     public void ResetHostDequantCount() => Interlocked.Exchange(ref _hostDequantCalls, 0);
+
+    private long _fusedInt8MmaLaunches;
+
+    /// <summary>Launches of the fused int8 mma GEMM+dequant kernel by the resident int8 chain (one per target per row chunk) since the last
+    /// <see cref="ResetFusedInt8MmaCount"/>, so a caller can tell that route from the cuBLASLt GEMM plus dequant pair.</summary>
+    public long FusedInt8MmaCount => Interlocked.Read(ref _fusedInt8MmaLaunches);
+
+    /// <summary>Resets <see cref="FusedInt8MmaCount"/>.</summary>
+    public void ResetFusedInt8MmaCount() => Interlocked.Exchange(ref _fusedInt8MmaLaunches, 0);
 
     /// <summary>Counts a Linear that dequantizes its weight on the HOST, which is orders of magnitude slower than either device path,
     /// and warns the first time each weight does so, naming its shape, format and the condition that refused the device routes.</summary>
@@ -2001,6 +2011,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                             using (NvtxRange.PushFine("Int8.GemmDequant"))
                                 _kernels!.LaunchInt8MmaGemmDequant(outputChunk, pAct8, t.Weight, pRowScale,
                                     t.RowScaleDev, t.BiasF32, rows, n, k, actMode, _stream.Handle);
+                            Interlocked.Increment(ref _fusedInt8MmaLaunches);
                             continue;
                         }
                         using (NvtxRange.PushFine("Int8.Gemm"))

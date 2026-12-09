@@ -138,6 +138,125 @@ public sealed class Int8ResidentRowRangeCudaTests(ITestOutputHelper output)
         backend.FreeWeights(w.All);
     }
 
+    /// <summary>H3's real fused qkv shape: <c>[3·7168, 5376]</c> (inner = 56 x 128, hidden = 5376), ConvRot group 64, F32 in and out with an F32
+    /// bias, over AttentionChunked's two ranges (7168, 14336) and (0, 7168). The k/v range's weight pointer sits 7168 x 5376 = 38,535,168 bytes
+    /// (150,528 x 256) into the buffer, and the cuBLASLt heuristic picks its algorithm for N = 14336, K = 5376. The weight is 115 MB of random
+    /// levels with per-row scales that spread over 11x and differ between neighbours, so a slice off by one row, a wrong lda or a mis-offset scale
+    /// or bias moves the result by order one. Device memory stays near 200 MB (weight, a 256-token activation, the whole 22 MB output and the
+    /// int32 accumulator). Range against whole: bit-equal. Range against the exact host product on sampled rows: <see cref="DuoInt8DriftTests.BlockBound"/>
+    /// (the activation's int8 rounding, about 1% here).</summary>
+    [CudaDeviceFact]
+    public void H3sFusedQkvShapeRunsBothRangesOnTheResidentChain()
+    {
+        const int Hidden = 5376, H3Inner = 56 * 128, QkvRows = 3 * H3Inner, H3Tokens = 256, Group = 64;
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        using Tensor weight = SpreadInt8Weight(QkvRows, Hidden, Group, seed: 61, out Tensor scale);
+        using Tensor rowScale = scale;
+        using Tensor input = Random(new TensorShape(H3Tokens, Hidden), 62, DType.F32);
+        using Tensor bias = Random(new TensorShape(QkvRows), 63, DType.F32);
+
+        backend.ResetHostDequantCount();
+        float[] whole = Linear(backend, input, weight, bias, DType.F32);
+        Assert.Equal(0, backend.HostDequantCount);
+        List<string> failures = [];
+        foreach ((int offset, int count) in new[] { (H3Inner, 2 * H3Inner), (0, H3Inner) })
+        {
+            backend.ResetHostDequantCount();
+            float[] range = Window(backend, input, weight, bias, offset, count, DType.F32);
+            string what = $"[{QkvRows}, {Hidden}] rows [{offset}, {offset + count})";
+            if (backend.HostDequantCount != 0) failures.Add($"{what}: dequantized on the host {backend.HostDequantCount} time(s)");
+            AssertSameBits(Slice(whole, QkvRows, offset, count), range, $"{what}: range against whole");
+            double rel = AgainstExactRows(range, input, weight, bias, Group, offset, count, out int sampled);
+            output.WriteLine(FormattableString.Invariant(
+                $"{what}: against the exact host product over {sampled} sampled rows {rel:E3} (bound {DuoInt8DriftTests.BlockBound:E0})"));
+            if (rel > DuoInt8DriftTests.BlockBound) failures.Add($"{what}: differs from the exact host product by {rel:E3}");
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+        backend.FreeWeights([weight, bias]);
+    }
+
+    /// <summary>The fused int8 mma GEMM+dequant kernel on a range: an F16 output at the kernel's 1024-row floor, with N and K whole tiles and
+    /// k ≤ 2n ≤ 4k for both the whole <c>[1024, 512]</c> weight and the range (512, 512), so both calls take it
+    /// (<see cref="CudaBackend.FusedInt8MmaCount"/> counts one launch each) and the range reads the offset weight through the kernel's 16-byte
+    /// <c>cp.async</c> and the offset row scale and bias (cast whole to F32) through its epilogue. Range against whole: bit-equal (exact int32 accumulation, the same per-element epilogue). Against
+    /// the exact host product on sampled rows: <see cref="DuoInt8DriftTests.BlockBound"/>.</summary>
+    [CudaDeviceFact]
+    public void AnF16RangeAtTheFusedKernelFloorTakesTheFusedKernel()
+    {
+        const int Width = 512, Height = 1024, LongTokens = 1024, Group = 64, Offset = 512, Count = 512;
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        using Tensor weight = SpreadInt8Weight(Height, Width, Group, seed: 71, out Tensor scale);
+        using Tensor rowScale = scale;
+        using Tensor input = Random(new TensorShape(LongTokens, Width), 72, DType.F16);
+        using Tensor bias = Random(new TensorShape(Height), 73, DType.F16);
+
+        backend.ResetHostDequantCount();
+        backend.ResetFusedInt8MmaCount();
+        float[] whole = Linear(backend, input, weight, bias, DType.F16);
+        Assert.True(backend.FusedInt8MmaCount == 1,
+            $"the whole [{Height}, {Width}] call launched the fused mma kernel {backend.FusedInt8MmaCount} time(s), expected 1 (is int8_mma_gemm.ptx loaded?)");
+
+        backend.ResetFusedInt8MmaCount();
+        float[] range = Window(backend, input, weight, bias, Offset, Count, DType.F16);
+        Assert.True(backend.FusedInt8MmaCount == 1,
+            $"the range ({Offset}, {Count}) launched the fused mma kernel {backend.FusedInt8MmaCount} time(s), expected 1");
+        Assert.Equal(0, backend.HostDequantCount);
+        AssertSameBits(Slice(whole, Height, Offset, Count), range, $"F16 range ({Offset}, {Count}) on the fused kernel against whole");
+        double rel = AgainstExactRows(range, input, weight, bias, Group, Offset, Count, out int sampled);
+        output.WriteLine(FormattableString.Invariant(
+            $"F16 range on the fused kernel: against the exact host product over {sampled} sampled rows {rel:E3} (bound {DuoInt8DriftTests.BlockBound:E0})"));
+        Assert.True(rel <= DuoInt8DriftTests.BlockBound, $"the fused-kernel range differs from the exact host product by {rel:E3}");
+        backend.FreeWeights([weight, bias]);
+    }
+
+    /// <summary>A rotated int8 weight of random levels whose per-row scales spread over 11x and differ between neighbours (a row-shifted scale
+    /// moves its row's output by order one).</summary>
+    private static Tensor SpreadInt8Weight(int rows, int columns, int group, int seed, out Tensor scale)
+    {
+        Tensor weight = new(new TensorShape(rows, columns), DType.I8);
+        Span<byte> levels = weight.AsSpan<byte>();
+        new Random(seed).NextBytes(levels);
+        for (int i = 0; i < levels.Length; i++)
+            if (levels[i] == 0x80) levels[i] = 0x81; // -128 is outside the symmetric int8 range the quantizer writes
+        scale = new Tensor(new TensorShape(rows), DType.F32);
+        Span<float> scales = scale.AsSpan<float>();
+        for (int r = 0; r < rows; r++)
+            scales[r] = 2e-4f * (1f + ((r * 7919) % 1009) / 100f);
+        weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
+        return weight;
+    }
+
+    /// <summary>Relative RMS of a range output against the exact product on sampled rows, computed on the host in double: the stored weight is
+    /// <c>levels·scale</c> in the rotated basis, so <c>x·Wᵀ = (x·H)·(levels·scale)ᵀ + bias</c> with H the ConvRot group rotation. The sample is
+    /// the first three rows, the last two and every 64th row of the range.</summary>
+    private static double AgainstExactRows(float[] range, Tensor input, Tensor weight, Tensor bias, int group, int offset, int count, out int sampled)
+    {
+        int tokens = (int)input.Shape[0], k = (int)input.Shape[1];
+        float[] x = Values(input);
+        for (int t = 0; t < tokens; t++)
+            Int8ConvRotCodec.ApplyRotationInPlace(x.AsSpan(t * k, k), group);
+        ReadOnlySpan<sbyte> levels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, sbyte>(weight.AsReadOnlySpan<byte>());
+        ReadOnlySpan<float> scales = weight.QuantInfo!.RowScale!.AsReadOnlySpan<float>();
+        float[] b = Values(bias);
+        SortedSet<int> rows = [0, 1, 2, count - 2, count - 1];
+        for (int j = 0; j < count; j += 64) rows.Add(j);
+        sampled = rows.Count;
+        List<float> got = [], want = [];
+        foreach (int j in rows)
+        {
+            int r = offset + j;
+            ReadOnlySpan<sbyte> row = levels.Slice(r * k, k);
+            for (int t = 0; t < tokens; t++)
+            {
+                double sum = 0;
+                for (int c = 0; c < k; c++) sum += (double)x[t * k + c] * row[c];
+                want.Add((float)(sum * scales[r] + b[r]));
+                got.Add(range[t * count + j]);
+            }
+        }
+        return LongCatTestData.RelRms(got.ToArray(), want.ToArray());
+    }
+
     /// <summary>The packed int8 weight (optionally a view carrying a rank-4 LoRA adjunct) and its host dequant to BF16, the operand the old
     /// fallback built, carrying the same adjunct so the fallback reference applies it the same way.</summary>
     private sealed class Weights : IDisposable
