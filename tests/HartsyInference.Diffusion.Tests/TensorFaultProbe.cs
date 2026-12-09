@@ -33,6 +33,10 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
     /// <summary>Fails the event for which this returns true: (true for a creation and false for a host-buffer allocation, the tensor).</summary>
     public Func<bool, Tensor, bool>? FailWhen { get; init; }
 
+    /// <summary>Makes the exception the fault raises from its message; null raises <see cref="InjectedTensorFault"/>. A test
+    /// that needs the engine's own failure (an <c>OutOfVramException</c>) supplies it here.</summary>
+    public Func<string, Exception>? MakeFault { get; init; }
+
     /// <summary>Events seen so far.</summary>
     public int Events { get; private set; }
 
@@ -106,7 +110,8 @@ internal sealed class TensorFaultProbe : TensorLifetimeProbe, IDisposable
             StackFrame? caller = new StackTrace(3, false).GetFrame(0);
             FaultSite = $"{(creation ? "creation" : "host buffer")} of {tensor.Shape} in {caller?.GetMethod()?.Name}";
             FaultTensor = tensor;
-            throw new InjectedTensorFault($"Injected tensor fault at event {Events}: {FaultSite}.");
+            string message = $"Injected tensor fault at event {Events}: {FaultSite}.";
+            throw MakeFault?.Invoke(message) ?? new InjectedTensorFault(message);
         }
     }
 

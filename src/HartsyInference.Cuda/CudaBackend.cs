@@ -749,9 +749,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// serves it. An enum rather than a message, so the per-call gate allocates nothing; the host-dequant warning words it.</summary>
     private enum Int8Refusal
     {
-        None, Format, FullPrecision, RowRange, NoKernels, NoConvRotKernels, ConvRotShared, Rank, Alignment, ConvRotGroup,
+        None, Format, FullPrecision, NoKernels, NoConvRotKernels, ConvRotShared, Rank, Alignment, RowRangeAlignment, ConvRotGroup,
         RowScaleDType, RowScaleCount, Input, Output,
     }
+
+    /// <summary>The byte alignment a row range's first weight row must keep for the IMMA chain. <see cref="Int8GemmExecutor"/> sets no
+    /// <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c>, so the cuBLASLt heuristic assumes its default of 256 bytes for the weight operand
+    /// (CUDA 13.0 <c>cublasLt.h</c>, the <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c> doc: "uint32_t, default: 256"; an algorithm
+    /// picked under that assumption "will fail if e.g. buffers are not correctly aligned"); every resident weight starts on a 256-byte boundary (a whole driver allocation, or <c>GroupMemberAlignment</c> inside a weight group),
+    /// so an offset of a multiple of 256 bytes keeps that promise. The other consumers are looser: the fused mma kernel's 16-byte
+    /// <c>cp.async</c> needs k % 64, which it already requires, and both dequant epilogues read the row scale and the bias as scalars.</summary>
+    private const int Int8RowRangeByteAlignment = 256;
 
     /// <summary>The resident int8 gate itself (see <see cref="CanRunResidentInt8"/>), returning which condition refused the call.</summary>
     private Int8Refusal ResidentInt8Refusal(Tensor output, Tensor input, Tensor weight, QuantWeightInfo info,
@@ -761,7 +769,6 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // int8_tensorwise-specific dequant arithmetic.
         if (info.Format != "int8_tensorwise") return Int8Refusal.Format;
         if (info.FullPrecisionMatMul) return Int8Refusal.FullPrecision;
-        if (weightRowOffset != 0 || weightRowCount >= 0) return Int8Refusal.RowRange;
         if (_kernels is null || !_kernels.HasW8A8Kernels || !Int8Gemm.IsSupported) return Int8Refusal.NoKernels;
         if (info.ConvRotGroupSize > 0 && !_kernels.HasConvRotKernels) return Int8Refusal.NoConvRotKernels;
         // The rotate kernel stages a group per block; past the no-opt-in shared limit the launch fails opaquely. A weight
@@ -772,8 +779,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
         int n = (int)weight.Shape[0];
         int k = (int)weight.Shape[1];
-        // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor).
-        if (k % 4 != 0 || n % 4 != 0) return Int8Refusal.Alignment;
+        // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor). For a row range the GEMM's N is
+        // the range count, checked below, not the whole weight's.
+        bool rowRange = weightRowOffset != 0 || weightRowCount >= 0;
+        if (k % 4 != 0 || (!rowRange && n % 4 != 0)) return Int8Refusal.Alignment;
+        // A row range is the same chain on offset pointers: the rows are contiguous in the [N, K] weight and the row scale and bias are
+        // indexed from the same row. Its count is the GEMM's N (the same multiple-of-4 rule) and its first row must keep the weight
+        // operand's alignment (see Int8RowRangeByteAlignment). Anything else takes the host fallback rather than a misaligned operand.
+        if (rowRange && (weightRowCount % 4 != 0 || (long)weightRowOffset * k % Int8RowRangeByteAlignment != 0))
+        {
+            return Int8Refusal.RowRangeAlignment;
+        }
         if (info.ConvRotGroupSize > 0
             && (!Int8ConvRotCodec.IsValidGroupSize(info.ConvRotGroupSize) || k % info.ConvRotGroupSize != 0))
         {
@@ -1066,6 +1082,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Resets <see cref="HostDequantCount"/>, so a caller can measure one region rather than a whole run.</summary>
     public void ResetHostDequantCount() => Interlocked.Exchange(ref _hostDequantCalls, 0);
 
+    private long _fusedInt8MmaLaunches;
+
+    /// <summary>Launches of the fused int8 mma GEMM+dequant kernel by the resident int8 chain (one per target per row chunk) since the last
+    /// <see cref="ResetFusedInt8MmaCount"/>, so a caller can tell that route from the cuBLASLt GEMM plus dequant pair.</summary>
+    public long FusedInt8MmaCount => Interlocked.Read(ref _fusedInt8MmaLaunches);
+
+    /// <summary>Resets <see cref="FusedInt8MmaCount"/>.</summary>
+    public void ResetFusedInt8MmaCount() => Interlocked.Exchange(ref _fusedInt8MmaLaunches, 0);
+
     /// <summary>Counts a Linear that dequantizes its weight on the HOST, which is orders of magnitude slower than either device path,
     /// and warns the first time each weight does so, naming its shape, format and the condition that refused the device routes.</summary>
     private void NoteHostDequant(Tensor weight, QuantWeightInfo info, Tensor input, Tensor output, int weightRowOffset,
@@ -1109,7 +1134,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return imma switch
         {
             Int8Refusal.Format => $"the format {info.Format} is not int8_tensorwise",
-            Int8Refusal.RowRange => $"a row range (offset {weightRowOffset}, count {weightRowCount}) cannot address the IMMA chain",
+            Int8Refusal.RowRangeAlignment => $"a row range (offset {weightRowOffset}, count {weightRowCount}) is not aligned for the IMMA chain: "
+                + $"the count must be a multiple of 4 and the first row's byte offset (offset x k = {(long)weightRowOffset * weight.Shape[1]}) "
+                + $"a multiple of {Int8RowRangeByteAlignment}",
             Int8Refusal.NoKernels => "the W8A8 kernels or the cuBLASLt int8 GEMM are unavailable",
             Int8Refusal.NoConvRotKernels => "the ConvRot kernels are not loaded",
             Int8Refusal.ConvRotShared => $"the ConvRot group {info.ConvRotGroupSize} needs more shared memory than a block may take",
@@ -1986,6 +2013,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                             using (NvtxRange.PushFine("Int8.GemmDequant"))
                                 _kernels!.LaunchInt8MmaGemmDequant(outputChunk, pAct8, t.Weight, pRowScale,
                                     t.RowScaleDev, t.BiasF32, rows, n, k, actMode, _stream.Handle);
+                            Interlocked.Increment(ref _fusedInt8MmaLaunches);
                             continue;
                         }
                         using (NvtxRange.PushFine("Int8.Gemm"))
@@ -2217,7 +2245,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
         // A resident int8 weight has no dtype cast the generic path below could take — CastOnGpu has no I8 source. A
         // full_precision_matrix_mult layer is unpacked on the device into the float GEMM below; any other layer the IMMA
-        // chain cannot serve (a shape the cuBLASLt int8 TN config rejects, a row range), and a full-precision one the
+        // chain cannot serve (a shape the cuBLASLt int8 TN config rejects, a misaligned row range), and a full-precision one the
         // device unpack does not take, has to be un-rotated and dequantized here or it cannot run at all.
         bool int8Unpack = weight.DType == DType.I8 && weight.QuantInfo is { RowScale: not null } unpackInfo
             && CanDequantInt8OnDevice(weight, unpackInfo, fuseGelu, preGate);
@@ -2272,8 +2300,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // A row range is applied as a byte offset after cast resolution (see the offset below), so a block-quantized
         // weight is served by the ordinary dequant-then-GEMM path: the whole weight materializes to gemmDtype and the
         // range indexes that, never the packed bytes. What a range still cannot do is address the packed layout
-        // directly, so every branch that does — the W8A8 int8 cache keyed on the whole weight, the resident int8 and
-        // nvfp4 chains, the fused quantized GEMVs — excludes itself on rowRange rather than silently mis-slicing.
+        // directly, so every branch that does — the W8A8 int8 cache keyed on the whole weight, the nvfp4 chain, the fused
+        // quantized GEMVs — excludes itself on rowRange rather than silently mis-slicing. The resident int8 chain is the
+        // exception: its weight is one byte per element in whole rows, so the branch below offsets its own pointers.
         bool rowRange = weightRowOffset != 0 || weightRowCount >= 0;
         if (rowRange)
         {
@@ -2723,9 +2752,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // back out as x·Wᵀ — H is its own inverse. See RunResidentInt8 for the chain itself.
             if (int8Resident)
             {
-                Int8ResidentTarget target = new(pWeight, pOutput, bias is null ? 0
-                        : CastIfNeeded(pBias, bias!.DType, DType.F32, bias.ElementCount, out pBiasCast),
-                    int8RowScaleDev, n, output.DType == DType.F16, fuseGelu);
+                // A row range (gated in ResidentInt8Refusal) is the same chain on offset pointers into the resident buffers: rows
+                // [off, off + n) of the [N, K] weight are contiguous, and the per-row scale and the whole-weight bias index from the same
+                // row. Nothing is copied; n is already the range count. The bias, when not F32, is cast whole, then offset.
+                ulong firstRow = rowRange ? (ulong)weightRowOffset : 0;
+                ulong biasF32 = bias is null ? 0
+                    : CastIfNeeded(pBias, bias!.DType, DType.F32, bias.ElementCount, out pBiasCast) + firstRow * sizeof(float);
+                Int8ResidentTarget target = new(pWeight + firstRow * (ulong)k, pOutput, biasF32,
+                    int8RowScaleDev + firstRow * sizeof(float), n, output.DType == DType.F16, fuseGelu);
                 Int8PreGate gate = preGate is null ? default
                     : new(GpuTransferHelper.CopyToDevice(preGate), preGateHeads, preGateHeadDim);
                 try

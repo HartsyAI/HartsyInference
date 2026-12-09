@@ -113,12 +113,54 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     private static long SumBytes(IEnumerable<Tensor> weights) =>
         weights.Sum(t => t.DType.ComputeByteCount(t.ElementCount));
 
+    /// <summary>The backend the DiT's shared weights and first block range run on.</summary>
+    internal IBackend PrimaryBackend => Backend;
+
+    /// <summary>Bytes of this backend's share of the DiT (<see cref="EstimateResidentWeightBytes"/> on the primary,
+    /// <see cref="EstimateShardResidentWeightBytes"/> on the shard) that are on the device now. A preload can leave
+    /// weights on the host without failing, so a kept DiT is credited with what it actually holds.</summary>
+    public long ResidentTransformerBytes(bool shard)
+    {
+        IBackend? backend = shard ? DitShardBackend : Backend;
+        if (backend is null)
+        {
+            return 0;
+        }
+        IEnumerable<Tensor> share = DitShardBackend is null ? _transformer.EnumerateWeights()
+            : shard ? _transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers)
+            : _transformer.EnumerateSharedWeights().Concat(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
+        return SumBytes(share.Where(backend.IsWeightResident));
+    }
+
+    /// <summary>Opens the DiT residency for one chain; pass it to every segment's <see cref="Generate"/> and dispose it when
+    /// the chain ends, however it ends.</summary>
+    public MiniMaxH3ChainResidency BeginChainResidency() => new(this, null);
+
+    /// <summary>As <see cref="BeginChainResidency()"/>, reading free memory through <paramref name="freeBytes"/> (a test
+    /// seam; the default trims the pool and asks the device).</summary>
+    internal MiniMaxH3ChainResidency BeginChainResidency(Func<IBackend, long>? freeBytes) => new(this, freeBytes);
+
+    /// <summary>Device bytes this pipeline's decodes need for a <paramref name="latentFrames"/> x
+    /// <paramref name="latentHeight"/> x <paramref name="latentWidth"/> latent, beside whatever else is resident: the
+    /// decoder weights that are not kept warm on their own device, and the video decode's estimated peak. The audio
+    /// decode runs after the video decode has released its activations and is far smaller, so its weights are the only
+    /// audio term.</summary>
+    public long EstimateDecodeReserveBytes(int latentFrames, int latentHeight, int latentWidth)
+    {
+        long weights = VaeIsWarmPlaced ? 0
+            : SumBytes(_videoVae.EnumerateWeights()) + (_audioVae is null ? 0 : SumBytes(_audioVae.EnumerateWeights()));
+        return weights + _videoVae.EstimateDecodeBytes(latentFrames, latentHeight, latentWidth);
+    }
+
     /// <summary>Runs the denoise loop and both decodes. <paramref name="textStates"/> is the Qwen3-VL hidden state;
     /// <paramref name="textTagRuns"/> carries the per-token modality tags so vision pads inside the text span
     /// modulate as video.</summary>
+    /// <param name="chainResidency">A chain's DiT residency (<see cref="BeginChainResidency()"/>); null runs the single
+    /// generation lifecycle: preload before the denoise, free after it.</param>
     public Result Generate(Tensor textStates, MiniMaxH3GenerationRequest request,
         IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns = null, Action<GenerationProgress>? onProgress = null,
-        Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null)
+        Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null,
+        MiniMaxH3ChainResidency? chainResidency = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(textStates);
@@ -183,8 +225,9 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         {
             throw new NotSupportedException("MiniMax-H3 PDD is distilled to CFG 1; use CFG 1 with the PDD adapter.");
         }
-        Tensor videoLat = SeedGenerator.CreateNoise(new TensorShape(videoRowCount, _config.VideoPatchDim), seed);
-        Tensor audioLat = SeedGenerator.CreateNoise(new TensorShape(audioRowCount, _config.AudioChannels), seed ^ 0x5D2B);
+        // Assigned inside the try below, so a fault in any of the setup allocations releases the ones before it.
+        Tensor videoLat = null!, audioLat = null!, cos = null!, sin = null!;
+        Tensor? condVideo = null, condAudio = null;
         Tensor? videoFixedNoise = null;
         Tensor? videoInjection = null;
         Tensor? videoTokenMask = null;
@@ -199,42 +242,46 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         // so it gets its own packed layout and RoPE tables (text length differs). CFG 1 never builds it.
         MiniMaxH3PackedLayout? uncondLayout = null;
         Tensor? uncondCos = null, uncondSin = null;
-        (Tensor cos, Tensor sin) = MiniMaxH3Rope.BuildTables(layout.PositionIds, _transformer.RopeInvFreq(), _config.AttentionHeadDim);
-        // The reference re-derives augmented conditioning from the same seeded stream on every forward, so hoisting it
-        // out of the loop is the same values for a fraction of the work.
-        Tensor? condVideo = NoiseAugment(request.CondVideoRows, request.VisualCondNoiseAug, seed);
-        Tensor? condAudio = NoiseAugment(request.CondAudioRows, request.AudioCondNoiseAug, seed + 1);
-
-        double shiftV = request.SigmaShiftVideo, shiftA = request.SigmaShiftAudio;
-        MiniMaxH3PddSchedule? pddSchedule = _pddAdapter is null ? null : MiniMaxH3PddSchedule.Create(
-            new MiniMaxH3PddExecutionSettings
-            {
-                Nfe = request.Steps,
-                Sampler = request.Sampler,
-                CfgScale = request.CfgScale,
-                VideoFlowShift = shiftV,
-                AudioFlowShift = shiftA,
-                Strength = _pddAdapterStrength,
-                HasHybrid = request.HybridProfile,
-            });
-        double[] sigmas = pddSchedule is null
-            ? MiniMaxH3Schedule.VideoSigmas(request.Steps, shiftV)
-            : pddSchedule.Sigmas.ToArray();
-        IReadOnlyList<MiniMaxH3FunControlCondition>?[] controlSchedule = BuildControlSchedule(
-            request.Controls, request.Steps);
-
-        using IVideoSparseAttentionSession? sparseAttentionPrimary = sparsePlan is null
-            ? null : Backend.CreateVideoSparseAttentionSession(sparsePlan);
-        using IVideoSparseAttentionSession? sparseAttentionShard = sparsePlan is null || DitShardBackend is null
-            ? null : DitShardBackend.CreateVideoSparseAttentionSession(sparsePlan);
-        // Park the DiT on device up front. Without this its weights land in the cache lazily per op and get evicted
-        // by whatever else is resident, so every Linear pays a fresh host->device upload. Gated on it actually
-        // fitting: the 66 GB bf16 build is larger than the card and must stay on the per-call streaming path.
-        bool preloaded = TryPreloadTransformer();
-        using PddHeadFusionSession? pddFusion = _pddAdapter is null
-            ? null : new PddHeadFusionSession(Backend, _pddAdapter.HeadBank);
         try
         {
+            videoLat = SeedGenerator.CreateNoise(new TensorShape(videoRowCount, _config.VideoPatchDim), seed);
+            audioLat = SeedGenerator.CreateNoise(new TensorShape(audioRowCount, _config.AudioChannels), seed ^ 0x5D2B);
+            (cos, sin) = MiniMaxH3Rope.BuildTables(layout.PositionIds, _transformer.RopeInvFreq(), _config.AttentionHeadDim);
+            // The reference re-derives augmented conditioning from the same seeded stream on every forward, so hoisting it
+            // out of the loop is the same values for a fraction of the work.
+            condVideo = NoiseAugment(request.CondVideoRows, request.VisualCondNoiseAug, seed);
+            condAudio = NoiseAugment(request.CondAudioRows, request.AudioCondNoiseAug, seed + 1);
+
+            double shiftV = request.SigmaShiftVideo, shiftA = request.SigmaShiftAudio;
+            MiniMaxH3PddSchedule? pddSchedule = _pddAdapter is null ? null : MiniMaxH3PddSchedule.Create(
+                new MiniMaxH3PddExecutionSettings
+                {
+                    Nfe = request.Steps,
+                    Sampler = request.Sampler,
+                    CfgScale = request.CfgScale,
+                    VideoFlowShift = shiftV,
+                    AudioFlowShift = shiftA,
+                    Strength = _pddAdapterStrength,
+                    HasHybrid = request.HybridProfile,
+                });
+            double[] sigmas = pddSchedule is null
+                ? MiniMaxH3Schedule.VideoSigmas(request.Steps, shiftV)
+                : pddSchedule.Sigmas.ToArray();
+            IReadOnlyList<MiniMaxH3FunControlCondition>?[] controlSchedule = BuildControlSchedule(
+                request.Controls, request.Steps);
+
+            using IVideoSparseAttentionSession? sparseAttentionPrimary = sparsePlan is null
+                ? null : Backend.CreateVideoSparseAttentionSession(sparsePlan);
+            using IVideoSparseAttentionSession? sparseAttentionShard = sparsePlan is null || DitShardBackend is null
+                ? null : DitShardBackend.CreateVideoSparseAttentionSession(sparsePlan);
+            // Park the DiT on device up front. Without this its weights land in the cache lazily per op and get evicted
+            // by whatever else is resident, so every Linear pays a fresh host->device upload. Gated on it actually
+            // fitting: the 66 GB bf16 build is larger than the card and must stay on the per-call streaming path.
+            bool preloaded = TryPreloadTransformer();
+            chainResidency?.NotePreload(preloaded);
+            bool denoised = false;
+            using PddHeadFusionSession? pddFusion = _pddAdapter is null
+                ? null : new PddHeadFusionSession(Backend, _pddAdapter.HeadBank);
             if (guided)
             {
                 uncondLayout = BuildLayout((int)negativeTextStates!.Shape[0], request);
@@ -410,7 +457,9 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                     Logs.Info($"[minimax-h3] step {step + 1}/{request.Steps}: {sw.ElapsedMilliseconds} ms");
                     if (onProgress is not null)
                     {
-                        Tensor previewLatent = MiniMaxH3Latents.UnpackVideo(
+                        // A using, not a trailing Dispose: the recipe's progress bridge throws to cancel, and the preview
+                        // must not outlive that.
+                        using Tensor previewLatent = MiniMaxH3Latents.UnpackVideo(
                             videoLat, latentT, latentH, latentW, _config);
                         onProgress.Invoke(new GenerationProgress(
                             step + 1, request.Steps, sw.Elapsed.TotalMilliseconds)
@@ -418,7 +467,6 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                             Latent = previewLatent,
                             LatentArch = LatentArchitecture.MiniMaxH3,
                         });
-                        previewLatent.Dispose();
                     }
                     // Window the op profiler onto the steady-state steps: step 0 carries the weight-residency
                     // warm-up, and everything before the loop is text encode. Both are one-time and vary enough
@@ -434,6 +482,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 Probe("audio latent (final)", audioLat);
                 Dump("video_latent_final", videoLat);
                 Dump("audio_latent_final", audioLat);
+                denoised = true;
             }
             finally
             {
@@ -446,8 +495,14 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 // load-bearing for CheckVramFeasibility, which assumes weights are resident only while a Generate
                 // call is actually using them. Sharded, the free mirrors the asymmetric preload — the whole-set free
                 // would silently no-op on the shard backend's range (frees are per-backend) and leak it; this also
-                // returns the second card's share pre-decode.
-                if (preloaded)
+                // returns the second card's share pre-decode. A chain may keep it instead, counted against the decode and
+                // the next segment's encodes (MiniMaxH3ChainResidency); a failed denoise always takes the free.
+                bool kept = denoised && chainResidency is not null && chainResidency.DecideAfterDenoise(preloaded);
+                if (!denoised)
+                {
+                    chainResidency?.NoteFreed();
+                }
+                if (preloaded && !kept)
                 {
                     if (DitShardBackend is not null)
                     {
@@ -463,20 +518,24 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             }
 
             IBackend vaeBackend = VaeBackend;
-            Tensor videoLatent = MiniMaxH3Latents.UnpackVideo(videoLat, latentT, latentH, latentW, _config);
-            Tensor rgb;
-            bool videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
-            try
+            // Beside a DiT a chain kept, an out-of-memory decode releases the DiT and runs once more.
+            Tensor rgb = MiniMaxH3ChainResidency.RunBeside(chainResidency, "video VAE decode", () =>
             {
-                rgb = _videoVae.Decode(vaeBackend, videoLatent);
-            }
-            finally
-            {
-                videoLatent.Dispose();
-                // The preload flag still gates the free — it is false when PreloadWeights rolled back on OOM and the
-                // lazy per-op path ran instead, where there is nothing resident to free.
-                if (videoVaePreloaded && !VaeIsWarmPlaced) vaeBackend.FreeWeights(_videoVae.EnumerateWeights());
-            }
+                Tensor videoLatent = MiniMaxH3Latents.UnpackVideo(videoLat, latentT, latentH, latentW, _config);
+                bool videoVaePreloaded = false;
+                try
+                {
+                    videoVaePreloaded = TryPreloadWeights(vaeBackend, "video VAE decoder", _videoVae.EnumerateWeights());
+                    return _videoVae.Decode(vaeBackend, videoLatent);
+                }
+                finally
+                {
+                    videoLatent.Dispose();
+                    // The preload flag still gates the free — it is false when PreloadWeights rolled back on OOM and the
+                    // lazy per-op path ran instead, where there is nothing resident to free.
+                    if (videoVaePreloaded && !VaeIsWarmPlaced) vaeBackend.FreeWeights(_videoVae.EnumerateWeights());
+                }
+            });
 
             byte[][] frames;
             int outW, outH;
@@ -500,22 +559,25 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             int sampleRate = 0;
             if (_audioVae is not null)
             {
-                Tensor audioLatent = MiniMaxH3Latents.UnpackAudio(audioLat, audioT, _config);
-                bool audioVaePreloaded = false;
-                Tensor wave = DecodeAudioWithCleanup(audioLatent,
-                    () =>
-                    {
-                        audioVaePreloaded = TryPreloadWeights(
-                            vaeBackend, "audio VAE decoder", _audioVae.EnumerateWeights());
-                        return _audioVae.Decode(vaeBackend, audioLatent);
-                    },
-                    () =>
-                    {
-                        if (audioVaePreloaded && !VaeIsWarmPlaced)
+                Tensor wave = MiniMaxH3ChainResidency.RunBeside(chainResidency, "audio VAE decode", () =>
+                {
+                    Tensor audioLatent = MiniMaxH3Latents.UnpackAudio(audioLat, audioT, _config);
+                    bool audioVaePreloaded = false;
+                    return DecodeAudioWithCleanup(audioLatent,
+                        () =>
                         {
-                            vaeBackend.FreeWeights(_audioVae.EnumerateWeights());
-                        }
-                    });
+                            audioVaePreloaded = TryPreloadWeights(
+                                vaeBackend, "audio VAE decoder", _audioVae.EnumerateWeights());
+                            return _audioVae.Decode(vaeBackend, audioLatent);
+                        },
+                        () =>
+                        {
+                            if (audioVaePreloaded && !VaeIsWarmPlaced)
+                            {
+                                vaeBackend.FreeWeights(_audioVae.EnumerateWeights());
+                            }
+                        });
+                });
                 try
                 {
                     sampleRate = _audioVae.SampleRate;
@@ -537,14 +599,14 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         }
         finally
         {
-            videoLat.Dispose();
-            audioLat.Dispose();
+            videoLat?.Dispose();
+            audioLat?.Dispose();
             videoModelScratch?.Dispose();
             videoDenoisedScratch?.Dispose();
             audioModelScratch?.Dispose();
             audioDenoisedScratch?.Dispose();
-            cos.Dispose();
-            sin.Dispose();
+            cos?.Dispose();
+            sin?.Dispose();
             uncondCos?.Dispose();
             uncondSin?.Dispose();
             if (!ReferenceEquals(condVideo, request.CondVideoRows)) { condVideo?.Dispose(); }
@@ -752,7 +814,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             return null;
         }
         Tensor mask = new Tensor(new TensorShape(rows.Count), DType.F32);
-        float* destination = (float*)mask.DataPointer;
+        float* destination = HostPointerOrDispose(mask);
         for (int i = 0; i < rows.Count; i++)
         {
             destination[i] = rows[i];
@@ -760,11 +822,25 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         return mask;
     }
 
+    /// <summary>A new tensor's host buffer; the tensor is disposed when the buffer cannot be had, so the caller never owns it.</summary>
+    private static unsafe float* HostPointerOrDispose(Tensor tensor)
+    {
+        try
+        {
+            return (float*)tensor.DataPointer;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
+
     private static unsafe Tensor FeatureMaskTensor(
         IReadOnlyList<float> values, int rows, int patchArea)
     {
         Tensor mask = new Tensor(new TensorShape(rows, patchArea), DType.F32);
-        float* destination = (float*)mask.DataPointer;
+        float* destination = HostPointerOrDispose(mask);
         for (int i = 0; i < values.Count; i++)
         {
             destination[i] = values[i];
