@@ -1,0 +1,28 @@
+{
+ "upstream": {
+  "repo": "huggingface/diffusers",
+  "sha": "aa974d5c837e748b8b75ed6192088db3910c489e",
+  "file": "src/diffusers/models/transformers/transformer_qwenimage.py",
+  "sha256_of_fetched_source": "df956f9c910c559388ecac05f2e7c3b08f592c68ae362f90e4fcd369c15acb69"
+ },
+ "reference_status": "upstream-executed (QwenImageTransformer2DModel and QwenEmbedLayer3DRope; shims for lru_cache_unless_export, apply_lora_scale and the context-parallel plan only)",
+ "case": {
+  "layers": 2,
+  "h_packed": 4,
+  "w_packed": 6,
+  "txt_len": 7,
+  "tokens": 96,
+  "timestep": 0.6,
+  "additional_t_cond": 0
+ },
+ "versions": {
+  "torch": "2.6.0+cu124",
+  "diffusers": "0.35.1",
+  "numpy": "2.5.4"
+ },
+ "out_shape": [
+  1,
+  96,
+  64
+ ]
+}

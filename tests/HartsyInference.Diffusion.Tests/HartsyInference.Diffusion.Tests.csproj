@@ -22,6 +22,7 @@
     <None Include="Fixtures\flux2_edit_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Fibo2\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Ming\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\QwenImageLayered\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\fastframes_tiny\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\LtxVideo2VaeEncoder\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\sana_wm_s4_*.safetensors" CopyToOutputDirectory="PreserveNewest" />
