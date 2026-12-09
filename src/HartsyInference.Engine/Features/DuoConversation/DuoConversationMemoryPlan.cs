@@ -21,11 +21,12 @@ public sealed record DuoConversationMemoryPlan(DuoDeviceNeed Realization, IReadO
     public const long IntentForwardBytes = IntentActivationBytes + IntentWeightTransientBytes;
 
     /// <summary>What a Realization leaves on its device between its phases beyond its history, which the open-time plan cannot measure: library and
-    /// kernel state its first forward and decode bring in, and the pool kept warm (<c>vram.mempoolKeep</c>). Calibrated, not measured per
-    /// allocation: the 4090 held about 1.1 to 1.4 GB above its baseline, the decoder and its history between the phases of a Realization alone (G2r,
-    /// <c>g2r-gpu.csv</c>), and G1's conversation had at least 2.6 GB of its 4090 beyond the plan when the Intent's forward ran out. The check
-    /// before each Intent forward (<see cref="RefusalBeforeIntentForward"/>) uses the device's own figures instead.</summary>
-    public const long RealizationResidualBytes = 2L << 30;
+    /// kernel state its first forward and decode bring in, and the pool kept warm (<c>vram.mempoolKeep</c>). Measured as a total, not per allocation, on
+    /// the 4090 of a window-34 conversation (box run G1w34, 1 s nvidia-smi; the plan read 9.23 GB available at open): at the end of chunks 0 to 5 it
+    /// held 1.88, 2.26, 2.85, 2.35, 2.61 and 2.76 GB beyond what was in use at open plus the history held then. The largest, 2.85 GB, is rounded up
+    /// to 3 GB. The window-51 arms of the same run (6.10 GB of history) had 344 to 508 MB free at the Intent's forward, the same shortfall. The
+    /// check before each Intent forward (<see cref="RefusalBeforeIntentForward"/>) uses the device's own figures instead.</summary>
+    public const long RealizationResidualBytes = 3_000_000_000L;
 
     /// <summary>What the Realization's device must have free once its window is full and the Intent loaded, for the Intent's forward to run beside
     /// it: the history at its capacity, <see cref="RealizationResidualBytes"/> and <see cref="IntentForwardBytes"/>.</summary>

@@ -43,7 +43,7 @@ public sealed class DuoConversationMemoryAccountingTests
 
         string why = Assert.IsType<string>(new DuoConversationMemoryPlan(window51, [window51]).Refusal());
         Assert.Contains("once the window is full the history takes 6.10 GB", why, StringComparison.Ordinal);
-        Assert.Contains("the Realization leaves about 2.15 GB", why, StringComparison.Ordinal);
+        Assert.Contains("the Realization leaves about 3.00 GB", why, StringComparison.Ordinal);
         Assert.Contains("the forward needs about 1.60 GB (1.07 GB of activations and a 0.52 GB dequantized weight)", why, StringComparison.Ordinal);
         Assert.Contains("9.22 GB is available with the speech recogniser holding 0.29 GB", why, StringComparison.Ordinal);
         Assert.Equal(window51.HistoryBytes + DuoConversationMemoryPlan.RealizationResidualBytes + DuoConversationMemoryPlan.IntentForwardBytes,

@@ -62,6 +62,49 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         Assert.Equal(residentAfterClose, refused.Device.ResidentBytes);
     }
 
+    /// <summary>The host memory the Intent needs is checked once the Realization is built, before the Intent loads: a host with too little room
+    /// (the process's memory cgroup, after a load-time merge's copies) is refused with the figures and the merged-on-disk route named, no Intent
+    /// forward ran and nothing was placed on the device. A host with room, or a native Intent, opens.</summary>
+    [Fact]
+    public async Task TheIntentsHostMemory_IsCheckedBeforeItLoads()
+    {
+        const long Gb = 1_000_000_000;
+        long need = DuoConversationHostPlan.IntentHostBytes(DType.Q4_K);
+        Assert.InRange(need, 15 * Gb, 16 * Gb);
+
+        using Attempt tight = await Attempt.OpenAsync(_release, 16L << 30, hostAvailable: need + DuoConversationHostPlan.ReserveBytes - 1,
+            intentQuant: DType.Q4_K);
+        DuoMemoryPlanException error = Assert.IsType<DuoMemoryPlanException>(tight.Refusal);
+        Assert.Contains($"needs about {need / 1e9:F2} GB of host memory once loaded (Q4_K gate and up copies", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"the host has {(need + DuoConversationHostPlan.ReserveBytes - 1) / 1e9:F2} GB available", error.Message, StringComparison.Ordinal);
+        Assert.Contains("the merged-on-disk route (DuoRepack merge --drop-adaln, then DuoRepack tables)", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, tight.IntentLinears);
+        Assert.Equal(0, tight.Device.ResidentBytes);
+
+        // One byte more room and the check passes (the tiny CPU test device has no packed kernel to load the Intent with, so only the check is run).
+        Assert.Null(DuoConversationHostPlan.Refusal(DType.Q4_K, need + DuoConversationHostPlan.ReserveBytes));
+        Assert.NotNull(DuoConversationHostPlan.Refusal(DType.Q4_K, need + DuoConversationHostPlan.ReserveBytes - 1));
+        // No quantized Intent, nothing counted: a host with no room at all still opens (a native Intent is mapped from its shards).
+        using Attempt native = await Attempt.OpenAsync(_release, 16L << 30, hostAvailable: 0);
+        Assert.NotNull(native.Session);
+    }
+
+    /// <summary>The Intent's host bytes follow the packed size of its gate and up copies: Q4_K, Q5_K, Q6_K and Q8_0 are the 8.8, 10.7, 12.8 and 16.6 GiB
+    /// the plan's host column gives, beside the embedding, its cut copy and the vision tower (5.5 GiB).</summary>
+    [Fact]
+    public void TheIntentsHostBytes_FollowTheQuantType()
+    {
+        const double Gib = 1L << 30;
+        double fixedBytes = DuoConversationHostPlan.IntentHostBytes(DType.Q8_0) - (16_777_216_000d * 34 / 32);
+        Assert.Equal(5.5, fixedBytes / Gib, 1);
+        Assert.Equal(8.8, (DuoConversationHostPlan.IntentHostBytes(DType.Q4_K) - fixedBytes) / Gib, 1);
+        Assert.Equal(10.7, (DuoConversationHostPlan.IntentHostBytes(DType.Q5_K) - fixedBytes) / Gib, 1);
+        Assert.Equal(12.8, (DuoConversationHostPlan.IntentHostBytes(DType.Q6_K) - fixedBytes) / Gib, 1);
+        Assert.Equal(16.6, (DuoConversationHostPlan.IntentHostBytes(DType.Q8_0) - fixedBytes) / Gib, 1);
+        Assert.Equal(0, DuoConversationHostPlan.IntentHostBytes(null));
+        Assert.Null(DuoConversationHostPlan.Refusal(DType.Q4_K, null));
+    }
+
     /// <summary>The text of the refusal the first real-weight run printed stays as it was, figures included, and the Realization's own refusal
     /// likewise.</summary>
     [Fact]
@@ -69,13 +112,13 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
     {
         DuoConversationMemoryPlan forward = new(new DuoDeviceNeed("NVIDIA GeForce RTX 4090", 2_100_000_000, 21_970_000_000, 6_470_000_000, 4_210_000_000), []);
         Assert.Equal("The Duo Intent's forward does not fit NVIDIA GeForce RTX 4090 beside the Realization between its phases: once the window is "
-            + "full the history takes 4.21 GB, the Realization leaves about 2.15 GB, the forward needs about 1.60 GB (1.07 GB of activations and a "
+            + "full the history takes 4.21 GB, the Realization leaves about 3.00 GB, the forward needs about 1.60 GB (1.07 GB of activations and a "
             + "0.52 GB dequantized weight), and 2.10 GB is available. Lower the history window or the resolution, or put fewer Intent layers on this "
             + "device.", forward.Refusal());
 
-        DuoConversationMemoryPlan peak = new(new DuoDeviceNeed("NVIDIA GeForce RTX 4090", 5_000_000_000, 21_970_000_000, 6_470_000_000, 1_000_000_000), []);
-        Assert.Equal("The Duo conversation does not fit NVIDIA GeForce RTX 4090: a Realization block needs about 6.47 GB (history 1.00 GB, the rest one "
-            + "denoise step) and 5.00 GB is available with the Intent holding 21.97 GB there. Put more Intent layers on the other device, quantize the "
+        DuoConversationMemoryPlan peak = new(new DuoDeviceNeed("NVIDIA GeForce RTX 4090", 7_000_000_000, 21_970_000_000, 8_000_000_000, 1_000_000_000), []);
+        Assert.Equal("The Duo conversation does not fit NVIDIA GeForce RTX 4090: a Realization block needs about 8.00 GB (history 1.00 GB, the rest one "
+            + "denoise step) and 7.00 GB is available with the Intent holding 21.97 GB there. Put more Intent layers on the other device, quantize the "
             + "Intent further, or lower the history window or the resolution.", peak.Refusal());
     }
 
@@ -236,7 +279,8 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
         /// <summary>Opens with a recogniser when <paramref name="recognizerBytes"/> is positive: a Whisper stand-in, or Qwen3-ASR when
         /// <paramref name="qwen3Asr"/> (which takes <paramref name="speechDevice"/>). <paramref name="expectArgument"/> keeps an argument refusal.</summary>
         public static async Task<Attempt> OpenAsync(DuoConversationRelease release, long capacity, long recognizerBytes = 0, string? speechDevice = null,
-            bool qwen3Asr = false, long alignerBytes = 0, bool expectArgument = false, bool outOfVram = false)
+            bool qwen3Asr = false, long alignerBytes = 0, bool expectArgument = false, bool outOfVram = false, long? hostAvailable = null,
+            DType? intentQuant = null)
         {
             CpuBackend engineCpu = new(), intentCpu = new();
             DuoTrackingDevice device = new(engineCpu) { Capacity = capacity };
@@ -244,6 +288,7 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
             DuoConversationService service = new(attempt._engine)
             {
                 IntentBackendFactory = _ => device.Attach(intentCpu, () => Interlocked.Increment(ref attempt._linears)),
+                HostAvailableBytes = hostAvailable is { } host ? () => host : null,
                 TranscriberFactory = (_, placement, _) => Task.FromResult<IDuoUserSpeechTranscriber>(
                     attempt.Recogniser = new PlacingTranscriber(placement, recognizerBytes, alignerBytes) { OutOfVram = outOfVram }),
                 SpeechBackendFactory = selector =>
@@ -258,6 +303,10 @@ public sealed class DuoConversationEarlyRefusalTests : IDisposable
                 },
             };
             DuoConversationRequest request = Request(release);
+            if (intentQuant is { } quant)
+            {
+                request = request with { IntentQuant = quant, IntentQuantCache = Path.Combine(release.Fixture.Root, "intent-quant.gguf") };
+            }
             if (recognizerBytes > 0)
             {
                 request = qwen3Asr
