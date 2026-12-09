@@ -28,6 +28,30 @@ public sealed class OvisImageTextConditioningTests
     }
 
     [Fact]
+    public void TheTokenizerPadsOnTheRightAndTruncatesOnTheRight()
+    {
+        // The Ovis tokenizer_config.json names neither side, so transformers' defaults apply: right padding (the engine pads
+        // with <|endoftext|> after the real tokens and the rows are taken from the front) and right truncation.
+        JsonElement fixture = Fixture();
+        Assert.True(fixture.GetProperty("padding_side_in_tokenizer_config").ValueKind is JsonValueKind.Null
+            || fixture.GetProperty("padding_side_in_tokenizer_config").GetString() == "right");
+        Assert.True(fixture.GetProperty("truncation_side_in_tokenizer_config").ValueKind is JsonValueKind.Null
+            || fixture.GetProperty("truncation_side_in_tokenizer_config").GetString() == "right");
+        using Qwen3Tokenizer tokenizer = OvisImageTextConditioning.CreateTokenizer();
+        (int[] ids, int realLength) = OvisImageTextConditioning.Tokenize(tokenizer, "A red apple");
+        Assert.All(ids[realLength..], id => Assert.Equal(Qwen3Tokenizer.BosTokenId, id));
+        Assert.Equal(Qwen3Tokenizer.ImStartId, ids[0]);
+    }
+
+    [Fact]
+    public void MoreThanTheWindowOfTokensIsRefused()
+    {
+        using CpuBackend backend = new();
+        using LlamaStyleEncoder encoder = TinyEncoder(out _);
+        Assert.Throws<ArgumentException>(() => OvisImageTextConditioning.EncodeTokens(backend, encoder, new int[OvisImageTextConditioning.WindowTokens + 1]));
+    }
+
+    [Fact]
     public void TheTokensMatchTheHuggingFaceTokenizer()
     {
         using Qwen3Tokenizer tokenizer = OvisImageTextConditioning.CreateTokenizer();

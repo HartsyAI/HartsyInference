@@ -148,12 +148,12 @@ public sealed class FluxDoubleStreamBlock
         {
             // SwiGLU: down(silu(gate(x)) * up(x)); w1 = gate, w3 = up, w2 = down.
             _imgFfn.LoadSwiGluWeights(
-                weights[$"{prefix}.ff.gate_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff.gate_proj.bias"),
-                weights[$"{prefix}.ff.up_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff.up_proj.bias"),
+                weights[$"{prefix}.ff.gate_proj.weight"], weights[$"{prefix}.ff.gate_proj.bias"],
+                weights[$"{prefix}.ff.up_proj.weight"], weights[$"{prefix}.ff.up_proj.bias"],
                 imgFfnOutWeight, imgFfnOutBias);
             _txtFfn.LoadSwiGluWeights(
-                weights[$"{prefix}.ff_context.gate_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff_context.gate_proj.bias"),
-                weights[$"{prefix}.ff_context.up_proj.weight"], weights.GetValueOrDefault($"{prefix}.ff_context.up_proj.bias"),
+                weights[$"{prefix}.ff_context.gate_proj.weight"], weights[$"{prefix}.ff_context.gate_proj.bias"],
+                weights[$"{prefix}.ff_context.up_proj.weight"], weights[$"{prefix}.ff_context.up_proj.bias"],
                 txtFfnOutWeight, txtFfnOutBias);
         }
         else

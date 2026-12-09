@@ -52,6 +52,8 @@ public static class OvisImageTextConditioning
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(encoder);
         ArgumentNullException.ThrowIfNull(realTokenIds);
+        if (realTokenIds.Length > WindowTokens)
+            throw new ArgumentException($"Ovis-Image encodes at most {WindowTokens} tokens (the template plus {PromptRows} of prompt); got {realTokenIds.Length}.", nameof(realTokenIds));
         if (realTokenIds.Length <= SkippedRows)
             throw new InvalidOperationException($"Ovis-Image's template produced {realTokenIds.Length} tokens; at least {SkippedRows + 1} are needed.");
 
