@@ -2073,6 +2073,43 @@ public static class ModelCatalog
                 },
             },
 
+            // LongCat-Image-Edit and Edit-Turbo: the same DiT with reference editing (the image's VAE latents behind the target tokens and its
+            // Qwen2.5-VL vision tokens in the prompt). Apache-2.0 like the base. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "8e65ba6ab2f6b323c1619347cd681e4ff78a017b608c82c7bf30f1d125925fab" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit-turbo",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit-Turbo",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing, 8-step distilled",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_turbo_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "985119e16854831d1f75d9d141ab4e5af4a643b35abc396593a95654e0b4cd3d" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+
             // Transcription — repos/files below are exactly what SttCatalog's descriptors (src/HartsyInference.Engine/
             // Audio/Stt/SttCatalog.cs) already resolve; Assets here only drive the CLI's pre-download confirm prompt
             // (see ModelAcquisition.EnsureAudioAssetsPresent) — the real fetch always goes through the engine's own
