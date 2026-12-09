@@ -287,8 +287,7 @@ public static class DuoLayoutBuilder
                 return;
             }
             int start = Cursor;
-            // Upstream adds a Python float to an integer arange, which torch computes in float32: the clock is rounded to F32 and each step's
-            // time is an F32 sum, then stored in the float64 position table.
+            // Upstream's float + integer arange is a float32 sum in torch.
             float baseT = (float)(startMs * DuoLayoutBuilder.ClockPerMs);
             for (int channel = 0; channel < 2; channel++)
             {

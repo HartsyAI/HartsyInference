@@ -129,11 +129,7 @@ internal sealed class DuoChunkSession
                 $"Block {block} commits {committedRows} rows; the reference and shared rows leave room for {_cache.CapacityRows - (_cache.Length - evictable)}.");
         }
 
-        // The window slides before the denoise, as upstream's MediaSession.current evicts before sampling: the oldest clean blocks go until
-        // this block's rows fit, and the block is then both denoised and committed against the same history. Evicting after the denoise would
-        // commit the block's keys and values against one clean block fewer than it was denoised with, which every layer past the first
-        // carries into later blocks. The blocks dropped here leave the window for this block whatever happens next, so a cancelled or refused
-        // block that is run again sees the same history.
+        // Evict before the denoise, as upstream does, so the block is denoised and committed beside the same history.
         while (_cache.Length + committedRows > _cache.CapacityRows)
         {
             _cache.EvictOldestClean();

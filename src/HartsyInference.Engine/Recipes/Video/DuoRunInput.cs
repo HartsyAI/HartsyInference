@@ -192,8 +192,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
     {
         DuoCodecSpec codec = DuoCodecSpec.Get("duo_5_17");
         int window = windowFrames == -1 ? runBlocks : Math.Min(windowFrames / codec.Frames, runBlocks);
-        // A forward reads at most window - 1 clean blocks beside the current one (the row limit is checked on that); the capacity adds the
-        // room the current block's commit takes.
+        // A forward reads at most window - 1 clean blocks; the capacity adds room for the current block's commit.
         return HistoryRows(sample, Math.Max(0, window - 1)) + BlockRows(sample);
     }
 

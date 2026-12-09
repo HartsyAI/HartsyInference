@@ -4,9 +4,9 @@
  "oracle": "tests/python-reference/duo_l1b_rollout_oracle.py",
  "argv": [
   "--src",
-  "C:/Users/AI Overlord/Desktop/Projects/duo-upstream-068e357/src",
+  "<Duo checkout @ commit>",
   "--out-dir",
-  "C:/Users/AIOVER~1/AppData/Local/Temp/claude/ad77cd67ec6b5cdd/42a2fdef-b207-4a96-b9e5-aa722ea9a5db/scratchpad/l1b",
+  "<out dir>",
   "--commit",
   "068e357ede2bdea233b408645301e522f560da73"
  ],

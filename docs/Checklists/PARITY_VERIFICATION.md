@@ -615,7 +615,8 @@ How it ran:
 - Model: seeded, hidden 8, **two** blocks (so a committed block's keys and values carry what it saw), one refiner block, two heads of 96, text width 5120 (upstream's `prepare_sequence` requires it).
 - Inputs: a 2x4 latent reference; shared description and cue spans of 3 and 2 rows; body spans of 1 to 3 rows; `new` RoPE; the `duo_5_17` clock. That gives 10 video and 58 audio rows per block.
 - Rollouts: 8 blocks under a 51-frame window (two clean blocks behind the current one, J2's setting), with five evictions. The Euler sampler ran 3 steps at shift 1; the consistency re-noise sampler ran 4 steps at shift 5.
-- Engine side: upstream's seeded draws are replayed through the product's `DuoChunkSession` (prefill, place, generate) over a cache sized by `DuoRunInput.WindowCacheRows`.
+- Engine side: upstream's seeded draws are replayed through the product's `DuoChunkSession` (`Prefill`, then `GenerateBlock` per block, with all eight blocks in the sample as the run-folder route gives them) over a cache sized by `DuoRunInput.WindowCacheRows`. The conversation route places each block with `PlaceBlock` first; that path is not driven here, and that its eviction is the same code is verified by reading only. `DuoRecipeTests.AWindowShorterThanTheRunEvictsBeforeTheLastBlock` runs eviction through the recipe (three blocks, window 34): block 0's frames equal the keep-all run, later frames differ.
+- Upstream checkout: a git clone of `github.com/inclusionAI/Duo`, `git rev-parse HEAD` = `068e357ede2bdea233b408645301e522f560da73`.
 - Measured: each step's video and audio prediction, each block's clean latents, the cache's blocks at every denoise step and after every commit, and each block's denoise and commit layout (groups, tags, time ids, positions).
 - Bound: relRMS at most 1e-5, fixed before the run (the L3 bound; F32 summation order gives about 1e-7). The oracle records that dropping the window alone moves the clean video by 0.9 to 6 % past the first eviction.
 
@@ -630,6 +631,8 @@ How it ran:
     - 320x384, window 51: 4.34 GB before, 6.23 GB now (+1.89 GB);
     - 576x768, window 144: 45.98 GB before, 52.34 GB now (+6.36 GB).
   - A forward still reads at most W-1 clean blocks, so its scratch and the row limit are unchanged.
+  - The history grows by one block in every run with at least as many blocks as the window holds. Two examples: JOB BL B (34 frames at window 34) goes from 842 history rows to about 1,500, about 1.9 GB more, and still fits; so do 136-frame runs at window 144. A run with fewer blocks than its window is unchanged.
+  - Pictures are unchanged in every run that never evicts. In a run with exactly as many blocks as its window, the extra block serves only the last block's commit, whose keys and values are never read. Skipping that final commit is a possible later saving; it is not done here.
   - Effect on recorded box runs:
     - No recorded run flips from fitting to refused.
     - J2's plan (Realization 6.47 GB, history 4.21 GB, 9.34 GB available) becomes about 8.36 GB, so it fits with 0.98 GB to spare.
@@ -649,7 +652,7 @@ After the fix (`ChunkLayoutsMatchUpstream` passes for all 16 layouts; the cache 
 
 The test prints the full per-block, per-step table.
 
-*Interruptions and turn ends.* Upstream's Realization does nothing to its history when the user interrupts or a turn ends: `MediaSession` keeps one clock and one cache across requests. The engine's conversation service does the same: an interrupting turn changes only the Intent rows of the next block.
+*Interruptions and turn ends.* Upstream's Realization does nothing to its history when the user interrupts or a turn ends: `MediaSession` keeps one clock and one cache across requests. The engine's conversation service does the same: an interrupting turn changes only the Intent rows of the next block. `MediaSession.replay` (re-commit saved clean latents into a fresh cache) has no caller anywhere in upstream's `duo/` at that commit, so no pending tail or replay runs in the released runtime.
 
 Upstream's demo server also has operator controls that change the history. The engine has none of them:
 - `reset`, user-triggered over HTTP. Mode `all` starts a new stream at chunk 0. The other mode drops the whole KV cache, re-runs the prefill and keeps the clock.

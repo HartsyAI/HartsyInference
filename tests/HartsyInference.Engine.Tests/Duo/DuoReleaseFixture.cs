@@ -264,14 +264,15 @@ internal sealed class DuoReleaseFixture : IDisposable
 
     public const int DistilledSteps = 4;
 
-    /// <summary>A causal run of <see cref="Steps"/> steps at shift 1, or a distilled run of four steps at shift 5 with re-noise.</summary>
-    public static void WriteRun(string folder, bool distilled)
+    /// <summary>A causal run of <see cref="Steps"/> steps at shift 1, or a distilled run of four steps at shift 5 with re-noise, of
+    /// <paramref name="blocks"/> blocks.</summary>
+    public static void WriteRun(string folder, bool distilled, int blocks = Blocks)
     {
         Directory.CreateDirectory(folder);
         WriteFloats(folder, "shared.bin", Values(2, SharedRows * TextDim));
         WriteFloats(folder, "reference.bin", Values(30, RefRows * VideoIn));
-        List<string> blocks = [];
-        for (int block = 0; block < Blocks; block++)
+        List<string> entries = [];
+        for (int block = 0; block < blocks; block++)
         {
             WriteFloats(folder, $"body{block}.bin", Values(40 + block, BodyRows * TextDim));
             WriteFloats(folder, $"video{block}.bin", Values(50 + block, VideoRows * VideoIn));
@@ -283,10 +284,10 @@ internal sealed class DuoReleaseFixture : IDisposable
                 WriteFloats(folder, $"raudio{block}.bin", Values(80 + block, (DistilledSteps - 1) * AudioRows * AudioIn));
                 renoise = $$""", "renoiseVideo": "rvideo{{block}}.bin", "renoiseAudio": "raudio{{block}}.bin" """;
             }
-            blocks.Add($$"""{ "bodyText": "body{{block}}.bin", "noiseVideo": "video{{block}}.bin", "noiseAudio": "audio{{block}}.bin"{{renoise}} }""");
+            entries.Add($$"""{ "bodyText": "body{{block}}.bin", "noiseVideo": "video{{block}}.bin", "noiseAudio": "audio{{block}}.bin"{{renoise}} }""");
         }
         File.WriteAllText(Path.Combine(folder, "manifest.json"),
-            $$"""{ "steps": {{(distilled ? DistilledSteps : Steps)}}, "shift": {{(distilled ? "5.0" : "1.0")}}, "sharedText": "shared.bin", "referenceVideo": "reference.bin", "blocks": [ {{string.Join(", ", blocks)}} ] }""");
+            $$"""{ "steps": {{(distilled ? DistilledSteps : Steps)}}, "shift": {{(distilled ? "5.0" : "1.0")}}, "sharedText": "shared.bin", "referenceVideo": "reference.bin", "blocks": [ {{string.Join(", ", entries)}} ] }""");
     }
 
     private static void WriteFloats(string folder, string name, float[] values)

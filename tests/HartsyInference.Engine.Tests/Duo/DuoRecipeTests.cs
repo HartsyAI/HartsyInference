@@ -455,6 +455,32 @@ public sealed class DuoRecipeTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(DuoReleaseFixture.Frames, pipeline.Generate(request, settings, null, default).Frames.Count);
     }
 
+    /// <summary>A three-block run under a two-block window evicts block 0 before block 2 is denoised, so the window reaches the recipe's output:
+    /// block 0's frames equal the run that keeps all history (the decoder reads one block ahead, so they see blocks 0 and 1 only), later ones differ.</summary>
+    [Fact]
+    public async Task AWindowShorterThanTheRunEvictsBeforeTheLastBlock()
+    {
+        string folder = Path.Combine(_release.Root, "three-blocks");
+        DuoReleaseFixture.WriteRun(folder, distilled: false, blocks: 3);
+        using DuoRecipePipeline pipeline = Build();
+        VideoRequest Three(int window) => Request((DuoRecipePipeline.WindowFramesKey, window)) with
+        {
+            Frames = 51, Extra = new Dictionary<string, object> { [DuoRecipePipeline.RunFolderKey] = folder, [DuoRecipePipeline.WindowFramesKey] = window },
+        };
+        VideoEffectiveSettings settings = (await Plan(Three(34))).EffectiveSettings;
+        Assert.Equal(4 + 3 + (2 * 78), DuoRunInput.Read(Three(34), settings, Config()).CacheRows);
+        Assert.Equal(4 + 3 + (3 * 78), DuoRunInput.Read(Three(-1), settings, Config()).CacheRows);
+
+        IReadOnlyList<VideoFrame> windowed = pipeline.Generate(Three(34), settings, null, default).Frames;
+        IReadOnlyList<VideoFrame> kept = pipeline.Generate(Three(-1), settings, null, default).Frames;
+        Assert.Equal(51, windowed.Count);
+        for (int frame = 0; frame < 17; frame++)
+        {
+            Assert.Equal(kept[frame].Rgb, windowed[frame].Rgb);
+        }
+        Assert.Contains(Enumerable.Range(17, 34), frame => !kept[frame].Rgb.AsSpan().SequenceEqual(windowed[frame].Rgb));
+    }
+
     [Fact]
     public async Task ACancelledGenerationThrowsAndThePipelineStillRuns()
     {

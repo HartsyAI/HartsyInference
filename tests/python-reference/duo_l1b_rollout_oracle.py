@@ -277,7 +277,7 @@ def main():
         source="inclusionAI/Duo",
         commit=args.commit,
         oracle="tests/python-reference/duo_l1b_rollout_oracle.py",
-        argv=sys.argv[1:],
+        argv=["--src", "<Duo checkout @ commit>", "--out-dir", "<out dir>", "--commit", args.commit],  # paths are local, not recorded
         torch=torch.__version__,
         diffusers=diffusers.__version__,
         diffusers_shimmed=shimmed,

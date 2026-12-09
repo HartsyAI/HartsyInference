@@ -116,7 +116,6 @@ public sealed class DuoRolloutParityTests(ITestOutputHelper output)
     public void ChunkLayoutsMatchUpstream(string name)
     {
         using JsonDocument meta = Meta();
-        Run run = Run.Of(meta.RootElement, name);
         DuoSampleInput sample = Sample(meta.RootElement);
         JsonElement blocks = meta.RootElement.GetProperty("runs").GetProperty(name).GetProperty("blocks");
         for (int block = 0; block < sample.Blocks.Count; block++)
@@ -126,7 +125,12 @@ public sealed class DuoRolloutParityTests(ITestOutputHelper output)
                 JsonElement want = blocks[block].GetProperty(key);
                 DuoLayout layout = DuoLayoutBuilder.BuildChunk(sample, block, DuoRopePolicy.New, clean);
                 string what = $"{name} block {block} {key}";
-                Assert.Equal(Ints(want.GetProperty("tags")).Select(t => Math.Max(t, 0)), layout.Tags.Select(t => Math.Max(t, 0)));
+                // Live rows compare raw. Padding is tagged 0 upstream (materialize_media clamps) and -1 here; AdalnRow reads both as row 0.
+                int[] tags = Ints(want.GetProperty("tags"));
+                Assert.Equal(tags.Length, layout.Tags.Length);
+                Assert.Equal(tags[..layout.LiveRows], layout.Tags[..layout.LiveRows]);
+                Assert.All(tags[layout.LiveRows..], t => Assert.Equal(0, t));
+                Assert.All(layout.Tags[layout.LiveRows..], t => Assert.Equal(-1, t));
                 Assert.Equal(Ints(want.GetProperty("time_ids")), layout.TimeIds);
                 double[] positions = want.GetProperty("positions").EnumerateArray().Select(e => e.GetDouble()).ToArray();
                 Assert.Equal(positions.Length, layout.Positions.Length);
@@ -137,7 +141,6 @@ public sealed class DuoRolloutParityTests(ITestOutputHelper output)
                 Assert.Equal(Groups(want.GetProperty("groups")), layout.Groups.Select(Describe).ToArray());
             }
         }
-        _ = run;
     }
 
     /// <summary>The clean blocks the cache holds, as <c>block ids</c>, with the reference and shared rows the prefill committed.</summary>

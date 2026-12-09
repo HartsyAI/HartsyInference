@@ -63,7 +63,7 @@ internal sealed record DuoMemoryPlan(long HistoryBytes, long ForwardBytes, long 
         ArgumentNullException.ThrowIfNull(config);
         int multiple = DuoLayoutBuilder.Multiple;
         long seq = ((long)maxBodyRows + blockGrid.VideoRows + (2L * audioSteps) + multiple - 1) / multiple * multiple;
-        // A forward runs with the window's older blocks only: the cache keeps room for the current block's commit, which it takes after.
+        // A forward reads only the window's older blocks; the last block of capacity is the commit's room.
         long past = Math.Max(0, cacheRows - (blockGrid.VideoRows + (2L * audioSteps)));
         long width = (long)config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
         long attention = ((2 * past) + (2 * (past + seq)) + (8 * seq)) * width;
