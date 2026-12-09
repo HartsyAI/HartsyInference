@@ -55,10 +55,13 @@ public sealed partial class CudaBackend
         && CudaKernels.GridYzFits(heads, batch) && (long)batch * heads <= Int8AttentionV2Layout.CounterSlots;
 
     /// <summary>The checks the INT8 v2 rows and the grouped row's yield share: <see cref="Int8V2ShapeEligible"/>, a call that
-    /// does not refuse INT8 (Wan's F16 layers do), no bias, host positions, one dtype throughout and a finite positive scale.</summary>
+    /// does not refuse INT8 (Wan's F16 layers do), nor F16 while <c>numerics.int8AttnV2F16Pv</c> stores V in F16 (H3 does), no
+    /// bias, host positions, one dtype throughout and a finite positive scale. The F16-PV row's declaration already excludes such a
+    /// call; this keeps the grouped row's yield and <c>widen.preferred</c> from widening a call no INT8 v2 row would then take.</summary>
     private static bool Int8V2Eligible(in AttentionCall c) =>
         Int8V2ShapeEligible(c.Batch, c.Heads, c.QueryTokens, c.ValidKvLength, c.QkHeadDim, c.ValueHeadDim, c.Query.DType)
-        && (c.Numerics.Refused & AttentionFormats.Int8) == 0 && c.Mask.Bias is null && !c.Positions.OnDevice && c.Key.DType == c.Query.DType && c.Value.DType == c.Query.DType
+        && (c.Numerics.Refused & AttentionFormats.Int8) == 0
+        && !(EngineKnobs.Int8AttnV2F16Pv.Value && (c.Numerics.Refused & AttentionFormats.F16) != 0) && c.Mask.Bias is null && !c.Positions.OnDevice && c.Key.DType == c.Query.DType && c.Value.DType == c.Query.DType
         && c.Output.DType == c.Query.DType && c.Scale > 0f && float.IsFinite(c.Scale);
 
     /// <summary>Whether the kernels of the PV format <c>numerics.int8AttnV2F16Pv</c> picks are loaded, and with
