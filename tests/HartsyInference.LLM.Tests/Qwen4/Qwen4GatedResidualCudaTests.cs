@@ -12,12 +12,13 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// <summary>The fused CUDA gated residual (<see cref="IBackend.HcGatedRead"/>, <see cref="IBackend.HcGatedWrite"/>) against the composed
 /// ops on the same device and against <see cref="GatedResidualHost"/>, at Qwen4's stream shape (4 groups of 2048, rank 256). Tolerance:
 /// every element of the fused result within 1e-5 of the largest magnitude of the host result (F32 dots of 8,192 and 256 terms summed in
-/// another order); the composed ops, whose GEMMs reduce in the library's order, within 3e-5.</summary>
+/// another order). The composed ops are held to 2e-4: their multi-row projections run the library GEMM, which lands up to about 1.1e-4
+/// from the host on the inject weights.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class Qwen4GatedResidualCudaTests
 {
     private const int N = 4, Dim = 2048, Rank = 256, D = N * Dim;
-    private const float Tolerance = 1e-5f, ComposedTolerance = 3e-5f;
+    private const float Tolerance = 1e-5f, ComposedTolerance = 2e-4f;
 
     [CudaFact]
     public void Read_OneRowWithInject() => AssertRead(1, true, Dim, Rank, fused: true);
