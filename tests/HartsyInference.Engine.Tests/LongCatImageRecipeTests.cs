@@ -1,4 +1,5 @@
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
@@ -136,5 +137,66 @@ public sealed class LongCatImageRecipeTests
         {
             Directory.Delete(folder, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("longcat-image", false)]
+    [InlineData("dev", false)]
+    [InlineData("edit", true)]
+    [InlineData("edit-turbo", true)]
+    public void OnlyTheEditBuildsDeclareReferenceEditing(string hint, bool refEdit)
+    {
+        LongCatImageRecipe recipe = new();
+        ResolvedModelVariant variant = ModelVariantResolver.Resolve(LongCatImageVariants.Catalog, new ModelVariantEvidence(null, [hint]));
+
+        Assert.Equal(refEdit, recipe.SupportsFor(variant).HasFlag(ImageFeatures.RefEdit));
+        Assert.Equal(refEdit, LongCatImageVariants.IsEdit(variant));
+    }
+
+    [Fact]
+    public void TheEditBuildsCarryUpstreamDefaultsAndTheTurboHasNoNegative()
+    {
+        LongCatImageRecipe recipe = new();
+        ResolvedModelVariant edit = ModelVariantResolver.Resolve(LongCatImageVariants.Catalog, new ModelVariantEvidence(null, ["edit"]));
+        ResolvedModelVariant turbo = ModelVariantResolver.Resolve(LongCatImageVariants.Catalog, new ModelVariantEvidence(null, ["edit-turbo"]));
+
+        Assert.Equal((50, 4.5f), (recipe.DefaultsFor(edit).Steps, recipe.DefaultsFor(edit).CfgScale));
+        Assert.Equal((8, 1.0f), (recipe.DefaultsFor(turbo).Steps, recipe.DefaultsFor(turbo).CfgScale));
+        Assert.Equal("none", recipe.PromptFor(turbo)!.Negative);
+        Assert.Equal("separate", recipe.PromptFor(edit)!.Negative);
+        Assert.True(LongCatImageVariants.IsTurbo(turbo));
+        Assert.True(recipe.Matches("longcat-image-edit") && recipe.Matches("longcat-image-edit-turbo"));
+    }
+
+    // Expected sizes from diffusers' calculate_dimensions (area 1024*1024, each side rounded up to a multiple of 16), computed in Python.
+    [Theory]
+    [InlineData(1024, 1024, 1024, 1024)]
+    [InlineData(1920, 1080, 1376, 768)]
+    [InlineData(1080, 1920, 768, 1376)]
+    [InlineData(640, 480, 1184, 896)]
+    [InlineData(512, 768, 848, 1264)]
+    [InlineData(333, 777, 672, 1568)]
+    public void TheEditSizeIsDiffusersCalculateDimensions(int sourceW, int sourceH, int width, int height)
+    {
+        Assert.Equal((width, height), LongCatImageEditReference.Dimensions(sourceW, sourceH));
+    }
+
+    [Fact]
+    public void BuildEdit_KeepsTheVisionRowsAheadOfThePromptRows()
+    {
+        using Qwen3Tokenizer tokenizer = new(maxLength: LongCatImagePrompt.MaxTokens);
+        LongCatImagePromptTokens tokens = LongCatImagePrompt.BuildEdit(tokenizer, "Make the cat a dog", visionTokenCount: 6);
+
+        int start = tokens.DropIndex;
+        Assert.Equal(Qwen25VlMultimodalEncoder.VisionStartId, tokens.TokenIds[start]);
+        Assert.Equal(Enumerable.Repeat(Qwen25VlMultimodalEncoder.ImageTokenId, 6), tokens.TokenIds[(start + 1)..(start + 7)]);
+        Assert.Equal(Qwen25VlMultimodalEncoder.VisionEndId, tokens.TokenIds[start + 7]);
+        // The drop stops at the vision start, so the kept rows are start, 6 placeholders, end and then the 512 prompt rows.
+        Assert.Equal(start + 8 + LongCatImagePrompt.MaxTokens, tokens.TokenIds.Length);
+        int[] prompt = [.. tokenizer.EncodeRaw("Make the cat a dog")];
+        Assert.Equal(prompt, tokens.TokenIds[(start + 8)..(start + 8 + prompt.Length)]);
+        Assert.Equal(start + 8 + prompt.Length, tokens.ValidLength);
+        Assert.All(tokens.TokenIds[tokens.ValidLength..], id => Assert.Equal(tokenizer.PadTokenId, id));
+        Assert.Throws<ArgumentOutOfRangeException>(() => LongCatImagePrompt.BuildEdit(tokenizer, "x", 0));
     }
 }
