@@ -24,6 +24,9 @@ public enum MiniMaxH3TinyRoute
 
     /// <summary>The pruned checkpoint form: the time embedding is a lerp of the <c>adaln_t_table</c> curve.</summary>
     CurveTable,
+
+    /// <summary>Text states already at hidden width, which skip condition_proj and the token refiner (the passthrough).</summary>
+    TextAtHidden,
 }
 
 /// <summary>One tiny MiniMax-H3 forward on the CPU per <see cref="MiniMaxH3TinyRoute"/>: 5 text rows, 6 audio rows and 4 video rows
@@ -48,8 +51,8 @@ internal sealed class MiniMaxH3TinyForward : IDisposable
     {
         Route = route;
         Transformer = Build(route);
-        _text = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(5, MiniMaxH3DuoForwardTests.TextDim),
-            MiniMaxH3DuoForwardTests.Values(2, 5 * MiniMaxH3DuoForwardTests.TextDim));
+        int textWidth = route == MiniMaxH3TinyRoute.TextAtHidden ? MiniMaxH3DuoForwardTests.Hidden : MiniMaxH3DuoForwardTests.TextDim;
+        _text = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(5, textWidth), MiniMaxH3DuoForwardTests.Values(2, 5 * textWidth));
         _video = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(4, MiniMaxH3DuoForwardTests.VideoIn),
             MiniMaxH3DuoForwardTests.Values(3, 4 * MiniMaxH3DuoForwardTests.VideoIn));
         _audio = MiniMaxH3DuoForwardTests.MakeTensor(new TensorShape(6, MiniMaxH3DuoForwardTests.AudioIn),

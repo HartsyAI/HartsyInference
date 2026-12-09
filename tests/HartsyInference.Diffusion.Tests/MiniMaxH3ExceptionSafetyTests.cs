@@ -21,6 +21,7 @@ public sealed class MiniMaxH3ExceptionSafetyTests
         MiniMaxH3TinyRoute.Chunked,
         MiniMaxH3TinyRoute.Sharded,
         MiniMaxH3TinyRoute.CurveTable,
+        MiniMaxH3TinyRoute.TextAtHidden,
     ];
 
     [Theory]
@@ -153,14 +154,17 @@ internal static class MiniMaxH3Tiny
 }
 
 /// <summary>The same sweep on a CUDA device, where an allocation fault leaves device memory behind rather than host memory:
-/// after a fault mid-forward, a sync and a drain of the pending frees, the residency cache's activation bytes and the pool's
-/// handed-out bytes are back at their pre-forward values.</summary>
+/// after a fault mid-forward, a sync, a drain of the pending frees and a pool trim, the residency cache's activation bytes and
+/// the pool's handed-out bytes are back at their pre-forward values, and free VRAM is within a slack of it.</summary>
 [Trait("Category", "GpuIntegration")]
 [Collection(GlobalKnobStore.Name)]
 public sealed class MiniMaxH3ExceptionSafetyGpuTests
 {
     /// <summary>At most this many faulted forwards per route, spread evenly over the events.</summary>
     private const int MaxFaultPoints = 64;
+
+    /// <summary>How far free VRAM may fall between the pre-forward snapshot and a settled faulted forward.</summary>
+    private const long FreeVramSlackBytes = 64L << 20;
 
     [CudaDeviceFact]
     public void DenseFaultMidForwardReturnsTheAllocatorToItsPreForwardState() => SweepOnCuda(MiniMaxH3TinyRoute.Dense);
@@ -196,10 +200,15 @@ public sealed class MiniMaxH3ExceptionSafetyGpuTests
                 failures.AddRange(probe.Leaks().Select(leak => $"event {n} ({probe.FaultSite}): {leak}"));
             }
             DeviceMemoryUsage after = Settled(cuda);
-            if (after.ActivationBytes != before.ActivationBytes || after.PoolUsedBytes != before.PoolUsedBytes)
+            // The cache and pool counts are this backend's own and must match exactly. Free VRAM is the whole card's, so it
+            // gets a slack for other processes on a shared card; a leaked activation of the tiny model is far smaller, which
+            // is why the exact counts above are the real check and free VRAM only catches a gross leak outside them.
+            if (after.ActivationBytes != before.ActivationBytes || after.PoolUsedBytes != before.PoolUsedBytes
+                || after.FreeBytes < before.FreeBytes - FreeVramSlackBytes)
             {
                 failures.Add($"event {n}: activations {before.ActivationBytes} -> {after.ActivationBytes} bytes, "
-                    + $"pool used {before.PoolUsedBytes} -> {after.PoolUsedBytes} bytes; after: {after.Describe()}");
+                    + $"pool used {before.PoolUsedBytes} -> {after.PoolUsedBytes} bytes, free {before.FreeBytes} -> {after.FreeBytes} bytes; "
+                    + $"after: {after.Describe()}");
             }
         }
 
@@ -213,12 +222,13 @@ public sealed class MiniMaxH3ExceptionSafetyGpuTests
         audio.Dispose();
     }
 
-    /// <summary>The allocator once the stream has drained and every queued free has run.</summary>
+    /// <summary>The allocator once the stream has drained, every queued free has run and the pool has returned its idle blocks.</summary>
     private static DeviceMemoryUsage Settled(IBackend cuda)
     {
         cuda.Sync();
         Tensor.DrainPendingFinalizerGpuCleanup();
         cuda.Sync();
+        cuda.TrimMemoryPool();
         return cuda.GetDeviceMemoryUsage();
     }
 }
