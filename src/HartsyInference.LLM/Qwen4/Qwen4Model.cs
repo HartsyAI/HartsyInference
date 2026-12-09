@@ -14,19 +14,22 @@ namespace HartsyInference.LLM.Qwen4;
 /// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/>. Every projection and expert multiply runs through
 /// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, a plain-float safetensors view in its stored dtype
 /// (BF16, F16 or F32, on the mapped route), or a quantized GGUF block format kept packed (CUDA only).
-/// The gated residual read is host code over the host floats; its write, attention, the Gated DeltaNet conv and delta scan, and the norms
-/// and activations go through the backend. The router's softmax and top-k are host code. Each layer's MoE is a
+/// The residual stream and every hand-off between pieces are tensors on the layer's backend; the gated residual read and write,
+/// attention, the Gated DeltaNet conv and delta scan, and the norms and activations go through the backend. The router's softmax and
+/// top-k are host code. Each layer's MoE is a
 /// <see cref="MoeFeedForward"/>, so a stage's routed experts can be governed by a <see cref="MoeExpertOffload"/> that keeps what fits
 /// on the device and runs the rest on the host.
 /// </summary>
 public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 {
     private const string Prefix = "model.language_model.";
+    private const string HcFoldedNormKey = "hc_norm.folded";
+    private const string HcOnesKey = "hc_norm.ones";
 
     /// <summary>The backend each decoder layer runs on: its stage's backend, one entry per layer.</summary>
     private readonly IBackend[] _layerBackends;
 
-    /// <summary>The backend lm_head runs on: the last stage's. The final gated read is host code.</summary>
+    /// <summary>The backend lm_head runs on: the last stage's, which also runs the final gated read.</summary>
     private readonly IBackend _outBackend;
 
     /// <summary>Device copies of resident stage weights, with the backend that holds each, so <see cref="Dispose"/> frees them by name.</summary>
@@ -53,6 +56,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Device-byte estimate of every non-expert matrix, computed once; -1 until first needed.</summary>
     private long _nonExpertDeviceBytes = -1;
+
+    /// <summary>The constants every one-row (decode) pass shares; built once, released by <see cref="Dispose"/>.</summary>
+    private Qwen4RowConstants? _decodeConstants;
     private bool _disposed;
 
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
@@ -449,6 +455,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         // The host tensors and owned files are released even when a backend is already gone.
         try
         {
+            _decodeConstants?.Dispose();
+            _decodeConstants?.Dispose();
             foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
             _deviceWeights.Clear();
             foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
@@ -491,6 +499,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
         }
         AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        _tensors[HcOnesKey] = Folded(new float[_d], _d);
     }
 
     private int ConvDim() => 2 * _cfg.LinearNumKeyHeads * _cfg.LinearKeyHeadDim + _cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim;
@@ -640,53 +649,75 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return (int)Math.Max(1, Math.Min(maxRows, PassMaskElements / Math.Max(1, total)));
     }
 
-    /// <summary>One pass of <see cref="Advance"/>: every row of <paramref name="ids"/> through every layer, on top of the state.</summary>
+    /// <summary>One pass of <see cref="Advance"/>: every row of <paramref name="ids"/> through every layer, on top of the state. The residual
+    /// stream and every hand-off between the pieces are tensors on the layer's backend; the host sees the stream only at the PLE layer, at a
+    /// stage boundary (a fresh tensor for the next backend), for the <paramref name="streams"/> diagnostic and for the final rows.</summary>
     private float[] AdvancePass(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null,
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        Tensor? x = null;
+        Qwen4RowConstants rowConstants = T == 1 ? (_decodeConstants ??= new Qwen4RowConstants(1, _n)) : new Qwen4RowConstants(T, _n);
         try
         {
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
-            float[] x;
-            using (StageProfiler.Begin(_layerBackends[0], StageName, "embed")) x = Embed(ids, T, imageTokenId, imageRows);
+            using (StageProfiler.Begin(_layerBackends[0], StageName, "embed")) x = HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
             for (int i = 0; i < _cfg.NumLayers; i++)
             {
                 IBackend be = _layerBackends[i];
+                bool boundary = i > 0 && !ReferenceEquals(be, _layerBackends[i - 1]);
                 if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
                 {
                     using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
-                    float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!, be);
-                    for (int e = 0; e < x.Length; e++) x[e] += delta[e];
+                    float[] host = x.AsReadOnlySpan<float>().ToArray();
+                    float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be);
+                    for (int e = 0; e < host.Length; e++) host[e] += delta[e];
+                    x.Dispose();
+                    x = HostMath.Tensor(host, T, _n, _d);
+                }
+                else if (boundary)
+                {
+                    x = MoveStream(x, T);
                 }
                 string p = Prefix + $"layers.{i}.";
 
                 // Attention (or Gated DeltaNet) behind the attention gated residual.
-                float[] attnIn = new float[T * _d], attnInject = new float[T * _n], sub;
-                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(be, x, T, p + "attn_hyper_connection.", attnIn, attnInject);
+                Tensor attnIn, sub;
+                Tensor? attnInject;
+                using (StageProfiler.Begin(be, StageName, "gated_read"))
+                    (attnIn, attnInject) = ReadGatedResidual(be, ref x, T, rowConstants, p + "attn_hyper_connection.");
                 using (StageProfiler.Begin(be, StageName, _cfg.IsLinear(i) ? "delta_net" : "attention"))
                     sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
-                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, attnInject, sub, T);
+                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, rowConstants, attnInject!, sub, T);
 
                 // MoE behind the MLP gated residual.
-                float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n], ffn;
-                using (StageProfiler.Begin(be, StageName, "gated_read")) ReadGatedResidual(be, x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
+                Tensor mlpIn, ffn;
+                Tensor? mlpInject;
+                using (StageProfiler.Begin(be, StageName, "gated_read"))
+                    (mlpIn, mlpInject) = ReadGatedResidual(be, ref x, T, rowConstants, p + "mlp_hyper_connection.");
                 using (StageProfiler.Begin(be, StageName, "moe")) ffn = MoeLayer(mlpIn, T, i);
-                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, mlpInject, ffn, T);
+                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, rowConstants, mlpInject!, ffn, T);
 
-                streams?.Add((float[])x.Clone());
+                streams?.Add(x.AsReadOnlySpan<float>().ToArray());
             }
 
-            float[] final = new float[T * _d];
-            using (StageProfiler.Begin(_outBackend, StageName, "gated_read")) ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.", final, null);
-            return final;
+            if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
+            Tensor finalRows;
+            using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
+                (finalRows, _) = ReadGatedResidual(_outBackend, ref x, T, rowConstants, Prefix + "hyper_connection_mixer.");
+            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
         }
         catch
         {
             // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
             st.Faulted = true;
             throw;
+        }
+        finally
+        {
+            x?.Dispose();
+            if (T != 1) rowConstants.Dispose();
         }
     }
 
@@ -780,13 +811,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         fixed (float* p = dst) GgufCodecRegistry.Get(table.DType).DequantizeToF32((byte*)table.DataPointer + id * rowBytes, p, dst.Length);
     }
 
-    /// <summary>The gated residual read side for every row: the sublayer input and, with <paramref name="inject"/>, the write weights.</summary>
-    private void ReadGatedResidual(IBackend backend, float[] x, int T, string hc, float[] mixed, float[]? inject)
+    /// <summary>The gated residual read side for every row, on the backend: the sublayer input <c>[T, d]</c> and, except for the final mixer,
+    /// the write weights <c>[T, n]</c>. <paramref name="x"/> is replaced by the same stream under its own shape.</summary>
+    private (Tensor Mixed, Tensor? Inject) ReadGatedResidual(IBackend backend, ref Tensor x, int T, Qwen4RowConstants rowConstants, string hc)
     {
-        Tensor? injectWeight = inject is null ? null : _tensors[hc + "block_inject_weight.weight"];
-        Qwen4GatedRead.Read(backend, x.AsSpan(0, T * _D), T, _n, _d, _r, _cfg.RmsNormEps, _w[hc + "hc_norm.weight"],
-            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight,
-            mixed.AsSpan(0, T * _d), inject is null ? Span<float>.Empty : inject.AsSpan(0, T * _n));
+        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight");
+        Tensor mean = rowConstants.For(backend).Mean;
+        return Qwen4GatedRead.Read(backend, ref x, T, _n, _d, _r, _cfg.RmsNormEps, _tensors[hc + HcOnesKey], _tensors[hc + HcFoldedNormKey],
+            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight, mean);
     }
 
     /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
@@ -795,20 +827,29 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
         _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
         if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
+        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
+        _tensors[hc + HcOnesKey] = Folded(new float[_d], _d);
     }
 
-    /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.</summary>
-    private float[] Mix(IBackend backend, float[] residual, float[] inject, float[] sub, int T)
+    /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.
+    /// Consumes <paramref name="residual"/>, <paramref name="inject"/> and <paramref name="sub"/>; the result is a new <c>[T, n, d]</c> stream,
+    /// never aliasing the residual.</summary>
+    private Tensor Mix(IBackend backend, Tensor residual, Qwen4RowConstants rowConstants, Tensor inject, Tensor sub, int T)
     {
-        float[] identity = new float[T * _n * _n];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < _n; g++) identity[(t * _n + g) * _n + g] = 1f;
-        using Tensor resT = HostMath.Tensor(residual, T, _n, _d);
-        using Tensor subT = HostMath.Tensor(sub, T, _d);
-        using Tensor postT = HostMath.Tensor(inject, T, _n);
-        using Tensor combT = HostMath.Tensor(identity, T, _n, _n);
-        using Tensor outT = new(new TensorShape(T, _n, _d), DType.F32);
+        using Tensor resT = residual;
+        using Tensor postT = inject;
+        using Tensor subT = sub;
+        Tensor combT = rowConstants.For(backend).Identity;
+        Tensor outT = new(new TensorShape(T, _n, _d), DType.F32);
         backend.HcPostMix(outT, subT, resT, postT, combT);
-        return outT.AsReadOnlySpan<float>().ToArray();
+        return outT;
+    }
+
+    /// <summary>A stream on another backend's stage: one host readback and a fresh tensor, since tensors are not handed between backends.
+    /// Consumes <paramref name="x"/>.</summary>
+    private Tensor MoveStream(Tensor x, int T)
+    {
+        using Tensor spent = x;
+        return HostMath.Tensor(spent.AsReadOnlySpan<float>(), T, _n, _d);
     }
 }
