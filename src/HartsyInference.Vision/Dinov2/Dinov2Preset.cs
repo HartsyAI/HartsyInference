@@ -67,6 +67,13 @@ public sealed record Dinov2Preset
     /// <summary>LayerNorm epsilon (1e-6 for DINOv2; 1e-5 for the DINOv3 ViT-S/B/L checkpoints).</summary>
     public float LayerNormEps { get; init; } = 1e-6f;
 
+    /// <summary>Epsilon of the encoder's final LayerNorm when it differs from the blocks' <see cref="LayerNormEps"/>: Depth Anything 3 builds its
+    /// blocks with 1e-6 and its final <c>nn.LayerNorm</c> with torch's default 1e-5. Null keeps <see cref="LayerNormEps"/>.</summary>
+    public float? FinalNormEps { get; init; }
+
+    /// <summary>The epsilon the final LayerNorm uses.</summary>
+    public float FinalNormEpsilon => FinalNormEps ?? LayerNormEps;
+
     /// <summary>Patches along one side.</summary>
     public int PatchGrid => ImageSize / PatchSize;
 
