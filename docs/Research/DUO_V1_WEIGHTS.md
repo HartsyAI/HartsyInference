@@ -290,10 +290,11 @@ two choices mean the decisions are not parity with upstream.
   - **Host memory.** Before the Intent loads (after the Realization is built, so a load-time merge's copies are held) the service refuses a conversation
     whose host has too little room for it: `DuoConversationHostPlan` counts the Intent's fused gate and up copies at the packed size (Q4_K 8.8 GiB, Q5_K 10.7,
     Q6_K 12.8, Q8_0 16.6; any other block type at its own bytes per weight), the F32 embedding, its cut copy and the vision tower (5.5 GiB) and 2 GiB left to
-    the system, against the process's anonymous room: the memory limit (the machine's total capped by the cgroup's) less the process's `RssAnon`. Anonymous
-    memory is what the cgroup's OOM killer acts on; file pages, mapped weights included whether active or inactive, are re-read from disk when the group is
-    short, so they are not counted (counting the cgroup's usage less `inactive_file` would count a mapped merged-on-disk Realization against itself). Other
-    processes in the group are not counted. Linux only: elsewhere there is no check, since Windows charges commit to a page file that grows on demand. The refusal names the merged-on-disk route (`DuoRepack merge --drop-adaln`, then
+    the system, against the host's room for memory that dropping file pages cannot free (`HostMemoryInfo.AnonymousRoomBytes`): the cgroup's limit less the
+    group's anonymous and shared memory (`anon` and `shmem` of `memory.stat`; `total_rss` and `total_shmem` on v1), every process in the group counted,
+    capped by `MemAvailable` for the machine's other processes. File pages, mapped weights included whether active or inactive, are re-read from disk when
+    the group is short, so they are not counted (the working-set reading, usage less `inactive_file`, would charge a mapped merged-on-disk Realization
+    against itself). Linux only: elsewhere there is no check, since Windows charges commit to a page file that grows on demand. The refusal names the merged-on-disk route (`DuoRepack merge --drop-adaln`, then
     `DuoRepack tables`), which holds about 3 GiB against the load-time merge's 54 GiB. Box run G4 (BF16 merge-at-load, `qwen3-asr`, 58 GiB
     cgroup) was killed during the Intent load with no refusal. A native Intent is not counted (mapped from its shards). Not measured on the box: the
     refusal itself, and the per-quant figures against a real load's RSS. `DuoConversationMemoryAccountingTests` and `DuoConversationEarlyRefusalTests` check this
