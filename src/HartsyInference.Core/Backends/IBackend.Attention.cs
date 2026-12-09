@@ -149,6 +149,18 @@ public partial interface IBackend
     void HcPostMix(Tensor output, Tensor x, Tensor residual, Tensor post, Tensor comb) =>
         throw NotSupportedPrimitive(nameof(HcPostMix));
 
+    /// <summary>The read side of a gated residual over <c>x[rows, n, d]</c> (Qwen4's <c>GatedResidual</c>): the group RMSNorm with
+    /// <c>(1 + hcNorm)</c> gives <c>xn</c>; <c>mixed[rows, d]</c> is the mean over groups of <c>sigmoid(up · silu(down · xn / n)) · xn</c>,
+    /// and with <paramref name="injectWeight"/> <c>[n, n·d]</c>, <c>inject[rows, n] = 2 · sigmoid(injectWeight · xn / n)</c>. F32;
+    /// <paramref name="down"/> is <c>[r, n·d]</c> and <paramref name="up"/> <c>[n·d, r]</c>. Reference: <see cref="HcGatedCompose.Read"/>.</summary>
+    void HcGatedRead(Tensor mixed, Tensor? inject, Tensor x, Tensor hcNorm, Tensor down, Tensor up, Tensor? injectWeight, float eps)
+        => HcGatedCompose.Read(this, mixed, inject, x, hcNorm, down, up, injectWeight, eps);
+
+    /// <summary>The write side of the gated residual: <c>output[t, g, c] = residual[t, g, c] + inject[t, g] · sub[t, c]</c> over
+    /// <c>residual[rows, n, d]</c>. F32; the output must not alias the residual.</summary>
+    void HcGatedWrite(Tensor output, Tensor residual, Tensor sub, Tensor inject)
+        => HcGatedCompose.Write(this, output, residual, sub, inject);
+
     /// <summary>Replaces F32 values with their quantize-dequantize round trip in <paramref name="encoding"/>,
     /// per group along the last dimension.</summary>
     void ActQuantDequantInPlace(Tensor x, LatentEncoding encoding) =>

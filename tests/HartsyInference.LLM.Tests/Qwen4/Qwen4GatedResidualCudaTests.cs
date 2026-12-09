@@ -1,0 +1,120 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.LLM.Tests.Parity;
+using HartsyInference.LLM.Transformer;
+using HartsyInference.LLM.Transformer.Mhc;
+using Xunit;
+
+namespace HartsyInference.LLM.Tests.Qwen4;
+
+/// <summary>The fused CUDA gated residual (<see cref="IBackend.HcGatedRead"/>, <see cref="IBackend.HcGatedWrite"/>) against the composed
+/// ops on the same device and against <see cref="GatedResidualHost"/>, at Qwen4's stream shape (4 groups of 2048, rank 256). Tolerance:
+/// every element within 1e-5 of the largest magnitude of the host result (F32 dots of 8,192 and 256 terms summed in another order).</summary>
+[Trait("Category", "GpuIntegration")]
+public sealed class Qwen4GatedResidualCudaTests
+{
+    private const int N = 4, Dim = 2048, Rank = 256, D = N * Dim;
+    private const float Tolerance = 1e-5f;
+
+    [CudaFact]
+    public void Read_OneRowWithInject() => AssertRead(1, true, Dim, Rank);
+
+    [CudaFact]
+    public void Read_EightRowsWithInject() => AssertRead(8, true, Dim, Rank);
+
+    [CudaFact]
+    public void Read_OneRowWithoutInject() => AssertRead(1, false, Dim, Rank);
+
+    [CudaFact]
+    public void Read_EightRowsWithoutInject() => AssertRead(8, false, Dim, Rank);
+
+    // More rows than the fused kernels hold, and a group width that is not a multiple of 4: the composed path.
+    [CudaFact]
+    public void Read_ComposedFallbacks()
+    {
+        AssertRead(9, true, Dim, Rank);
+        AssertRead(2, true, 37, 9);
+    }
+
+    [CudaFact]
+    public void Write_OneAndEightRows()
+    {
+        foreach (int rows in (int[])[1, 8])
+        {
+            Random rng = new(rows);
+            float[] res = Fill(rng, rows * D, 1f), sub = Fill(rng, rows * Dim, 1f), inject = Fill(rng, rows * N, 1f);
+            float[] want = new float[rows * D];
+            for (int t = 0; t < rows; t++)
+                GatedResidualHost.Write(res.AsSpan(t * D, D), inject.AsSpan(t * N, N), sub.AsSpan(t * Dim, Dim), N, Dim, want.AsSpan(t * D, D));
+            IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
+            try
+            {
+                using Tensor resT = HostMath.Tensor(res, rows, N, Dim);
+                using Tensor subT = HostMath.Tensor(sub, rows, Dim);
+                using Tensor injT = HostMath.Tensor(inject, rows, N);
+                using Tensor fused = new(new TensorShape(rows, N, Dim), DType.F32);
+                using Tensor composed = new(new TensorShape(rows, N, Dim), DType.F32);
+                backend.HcGatedWrite(fused, resT, subT, injT);
+                HcGatedCompose.Write(backend, composed, resT, subT, injT);
+                AssertClose(want, fused.AsReadOnlySpan<float>().ToArray(), "fused write");
+                AssertClose(want, composed.AsReadOnlySpan<float>().ToArray(), "composed write");
+            }
+            finally
+            {
+                ((IDisposable)backend).Dispose();
+            }
+        }
+    }
+
+    private static void AssertRead(int rows, bool withInject, int dim, int rank)
+    {
+        int width = N * dim;
+        Random rng = new(rows * 31 + (withInject ? 1 : 0));
+        float[] x = Fill(rng, rows * width, 1f), norm = Fill(rng, width, 0.1f), down = Fill(rng, rank * width, 0.02f);
+        float[] up = Fill(rng, width * rank, 0.05f), injectWeight = withInject ? Fill(rng, N * width, 0.02f) : [];
+        float[] wantMixed = new float[rows * dim], wantInject = new float[withInject ? rows * N : 0];
+        GatedResidualHost.ReadRows(x, rows, N, dim, rank, 1e-6f, norm, down, up, injectWeight, wantMixed, wantInject);
+
+        IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
+        try
+        {
+            using Tensor xT = HostMath.Tensor(x, rows, N, dim);
+            using Tensor normT = HostMath.Tensor(norm, width);
+            using Tensor downT = HostMath.Tensor(down, rank, width);
+            using Tensor upT = HostMath.Tensor(up, width, rank);
+            using Tensor? injectWT = withInject ? HostMath.Tensor(injectWeight, N, width) : null;
+            foreach (bool fused in (bool[])[true, false])
+            {
+                using Tensor mixed = new(new TensorShape(rows, dim), DType.F32);
+                using Tensor? inject = withInject ? new Tensor(new TensorShape(rows, N), DType.F32) : null;
+                if (fused) backend.HcGatedRead(mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
+                else HcGatedCompose.Read(backend, mixed, inject, xT, normT, downT, upT, injectWT, 1e-6f);
+                string label = (fused ? "fused" : "composed") + $" read, {rows} rows";
+                AssertClose(wantMixed, mixed.AsReadOnlySpan<float>().ToArray(), label + ", mixed");
+                if (inject is not null) AssertClose(wantInject, inject.AsReadOnlySpan<float>().ToArray(), label + ", inject");
+            }
+        }
+        finally
+        {
+            ((IDisposable)backend).Dispose();
+        }
+    }
+
+    private static void AssertClose(float[] want, float[] got, string label)
+    {
+        Assert.Equal(want.Length, got.Length);
+        float scale = 0f, worst = 0f;
+        for (int i = 0; i < want.Length; i++) scale = MathF.Max(scale, MathF.Abs(want[i]));
+        for (int i = 0; i < want.Length; i++) worst = MathF.Max(worst, MathF.Abs(got[i] - want[i]));
+        Assert.True(worst <= Tolerance * scale, $"{label}: worst |diff| {worst:G4} over max |want| {scale:G4} exceeds {Tolerance:G2} relative.");
+    }
+
+    private static float[] Fill(Random rng, int length, float scale)
+    {
+        float[] values = new float[length];
+        for (int i = 0; i < length; i++) values[i] = (float)(rng.NextDouble() - 0.5) * 2 * scale;
+        return values;
+    }
+}

@@ -784,7 +784,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private void ReadGatedResidual(IBackend backend, float[] x, int T, string hc, float[] mixed, float[]? inject)
     {
         Tensor? injectWeight = inject is null ? null : _tensors[hc + "block_inject_weight.weight"];
-        Qwen4GatedRead.Read(backend, x.AsSpan(0, T * _D), T, _n, _d, _r, _cfg.RmsNormEps, _w[hc + "hc_norm.weight"],
+        Qwen4GatedRead.Read(backend, x.AsSpan(0, T * _D), T, _n, _d, _cfg.RmsNormEps, _tensors[hc + "hc_norm.weight"],
             _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight,
             mixed.AsSpan(0, T * _d), inject is null ? Span<float>.Empty : inject.AsSpan(0, T * _n));
     }
@@ -792,23 +792,13 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
     private void AddGatedResidualTensors(string hc, bool withInject)
     {
+        _tensors[hc + "hc_norm.weight"] = HostMath.Tensor(_w[hc + "hc_norm.weight"], _D);
         _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
         _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
         if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
     }
 
-    /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.</summary>
+    /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's <see cref="IBackend.HcGatedWrite"/>.</summary>
     private float[] Mix(IBackend backend, float[] residual, float[] inject, float[] sub, int T)
-    {
-        float[] identity = new float[T * _n * _n];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < _n; g++) identity[(t * _n + g) * _n + g] = 1f;
-        using Tensor resT = HostMath.Tensor(residual, T, _n, _d);
-        using Tensor subT = HostMath.Tensor(sub, T, _d);
-        using Tensor postT = HostMath.Tensor(inject, T, _n);
-        using Tensor combT = HostMath.Tensor(identity, T, _n, _n);
-        using Tensor outT = new(new TensorShape(T, _n, _d), DType.F32);
-        backend.HcPostMix(outT, subT, resT, postT, combT);
-        return outT.AsReadOnlySpan<float>().ToArray();
-    }
+        => Qwen4GatedRead.Write(backend, residual.AsSpan(0, T * _D), inject.AsSpan(0, T * _n), sub.AsSpan(0, T * _d), T, _n, _d);
 }
