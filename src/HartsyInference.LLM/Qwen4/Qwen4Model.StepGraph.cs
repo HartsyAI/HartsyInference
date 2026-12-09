@@ -167,6 +167,11 @@ public sealed partial class Qwen4Model
             st.Faulted = true;
             throw;
         }
+        finally
+        {
+            // An eager segment past the budget builds the step's rotary tables; they belong to this step only.
+            ReleaseRopeTables();
+        }
     }
 
     /// <summary>Runs layers <paramref name="from"/>..<paramref name="to"/>-1 (and the final read when <paramref name="last"/>) from the host row
