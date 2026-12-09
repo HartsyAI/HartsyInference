@@ -959,6 +959,11 @@ speed_probe() {   # speed_probe <tag> <A|B|C> [VAR=value ...]: one cached greedy
     dir="$(stage_dir speed)"
     tree="$(speed_tree "$key")" || fail "building commit ${key} failed; see ${dir}/build_${key}.log"
     echo "commit ${key}: $(git -C "$tree" log -1 --format='%h %s')" | tee "${dir}/${tag}.commit.txt"
+    # A container's memory cgroup counts the page cache of the model file the last run read, and the engine's host-RAM check reads the
+    # cgroup's headroom, so the cached pages of the model files are dropped before each load.
+    python3 -c 'import os, sys
+for n in os.listdir(sys.argv[1]):
+    fd = os.open(os.path.join(sys.argv[1], n), os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$(dirname "$GGUF")"
     start_vram "${dir}/${tag}.vram.csv"
     ( REPO_ROOT="$tree"; probe_run "${dir}/${tag}" QWEN4_TOKENS="$SPEED_STEPS" QWEN4_DECODE=cached "$@" ) || status=$?
     echo "peak VRAM $(peak_vram "${dir}/${tag}.vram.csv")" > "${dir}/${tag}.peak.txt"
