@@ -96,7 +96,7 @@ public sealed class MiniMaxH3VideoVaeEncoderPadTests
     }
 
     /// <summary>The host loop the encoder used before the pad moved to the backend, copied unchanged.</summary>
-    private static unsafe Tensor HostPadRightBottomReflect(Tensor x)
+    internal static unsafe Tensor HostPadRightBottomReflect(Tensor x)
     {
         int c = (int)x.Shape[1], t = (int)x.Shape[2], h = (int)x.Shape[3], w = (int)x.Shape[4];
         Tensor outT = new Tensor(new TensorShape([1L, c, t, h + 1, w + 1]), DType.F32);

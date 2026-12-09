@@ -46,6 +46,11 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 
     public MiniMaxH3VideoVaeConfig Config => _config;
 
+    /// <summary>Test seam: the right/bottom reflect pad applied before each spatially strided downsample. Production never sets it,
+    /// so it stays <see cref="PadRightBottomReflect"/>; a test swaps in the old host loop to compare whole encodes bit for bit. The
+    /// pad returns a new tensor and leaves its input to the caller.</summary>
+    internal Func<IBackend, Tensor, Tensor> SpatialPad { get; init; } = PadRightBottomReflect;
+
     /// <summary>Loads the <c>encoder.*</c> and <c>quant_conv.*</c> tensors, which sit alongside the decoder's in the
     /// same checkpoint. Spatial padding is mirror-reflect and temporal padding is causal-zero throughout, matching the
     /// reference's <c>CausalConv3d</c>; the downsample convolutions pad spatially themselves and so take none here.</summary>
@@ -441,7 +446,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                     {
                         // Only the padded copy is read from here on. Releasing the source before the convolution keeps
                         // one activation of this size on the device during the downsample, not two.
-                        Tensor padded = PadRightBottomReflect(backend, cur);
+                        Tensor padded = SpatialPad(backend, cur);
                         cur.Dispose();
                         cur = padded;
                     }
