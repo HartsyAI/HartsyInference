@@ -469,8 +469,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         (long freeB, _) = backendB.GetVramInfo();
         int chunkRowsA = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeA, backendA);
         int chunkRowsB = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeB, backendB);
-        RouteDecision route = BeginRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "sharded, shard A",
-            $"; shard B chunk rows {chunkRowsB} (freeBytes={freeB})");
+        RouteDecision route = BeginRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "shard A");
 
         Tensor h = EmbedSegments(backendA, layout, videoRows, audioRows, textStates);
         Tensor? tEmb = null, modIndex = null;
@@ -483,6 +482,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             {
                 ForwardBlock(backendA, ref h, tEmb, modIndex, cos, sin, i, chunkRowsA, sparseAttentionA);
             }
+            EndRoute(route);
+            route = BeginRoute(backendB, seq, chunkRowsB, freeB, sparseAttentionB is not null, null, "shard B");
 
             // Boundary A→B: the residual stream MOVES; tEmb is only COPIED (the final layer on A reads it after
             // B's range). The curve-table tEmb variant is host-built, but the sinusoidal variant is device-built

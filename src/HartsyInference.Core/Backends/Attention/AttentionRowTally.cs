@@ -5,7 +5,8 @@ namespace HartsyInference.Core.Backends.Attention;
 /// rather than one planned earlier (a CUDA row's admission can read free VRAM at the call). Always on, host-only and allocation-free per
 /// call: outside a window the cost is one thread-static read.</summary>
 /// <remarks>Rows are told apart by their capability id; a window keeps the first <see cref="Capacity"/> distinct ids and counts the
-/// rest as other. A window left open by a throw is simply reset by the next <see cref="Begin"/>.</remarks>
+/// rest as other. Windows do not nest: <see cref="Begin"/> resets any window already open on the thread, so a caller opens one only
+/// around work no other window spans. A window left open by a throw is simply reset by the next <see cref="Begin"/>.</remarks>
 public static class AttentionRowTally
 {
     /// <summary>Distinct row ids one window names.</summary>

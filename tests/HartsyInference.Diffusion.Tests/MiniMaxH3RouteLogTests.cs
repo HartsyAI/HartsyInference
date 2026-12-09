@@ -45,11 +45,27 @@ public sealed class MiniMaxH3RouteLogTests
     [Theory]
     [InlineData(MiniMaxH3TinyRoute.Dense)]
     [InlineData(MiniMaxH3TinyRoute.Chunked)]
-    [InlineData(MiniMaxH3TinyRoute.Sharded)]
     public void TheLoggedRowsAreTheRowsThatRanOnTheCpu(MiniMaxH3TinyRoute route)
     {
         using MiniMaxH3TinyForward forward = new(route);
         AssertLoggedRowsRan(forward, () => Dispose(forward.Run()));
+    }
+
+    /// <summary>A sharded forward logs one line per shard, each with the rows its own blocks ran: the refiner and block 0 on shard A
+    /// (split at block 1), the remaining block on shard B, and between them every executed call.</summary>
+    [Fact]
+    public void EachShardLogsTheRowsItsOwnBlocksRan()
+    {
+        using MiniMaxH3TinyForward forward = new(MiniMaxH3TinyRoute.Sharded);
+        List<(string Id, int Count)> ran = Executed(forward, () => Dispose(forward.Run()));
+        Assert.Equal([("cpu.simd", MiniMaxH3ChunkedAttentionParityTests.RefinerBlocks + MiniMaxH3ChunkedAttentionParityTests.Blocks)], ran);
+
+        Assert.True(forward.Transformer.LastRouteLines.TryGetValue("shard A", out string? a), "no shard A line was logged.");
+        Assert.True(forward.Transformer.LastRouteLines.TryGetValue("shard B", out string? b), "no shard B line was logged.");
+        Assert.StartsWith("[MiniMaxH3] shard A: ", a, StringComparison.Ordinal);
+        Assert.StartsWith("[MiniMaxH3] shard B: ", b, StringComparison.Ordinal);
+        Assert.EndsWith($"attention rows that ran: cpu.simd ×{MiniMaxH3ChunkedAttentionParityTests.RefinerBlocks + 1}.", a, StringComparison.Ordinal);
+        Assert.EndsWith($"attention rows that ran: cpu.simd ×{MiniMaxH3ChunkedAttentionParityTests.Blocks - 1}.", b, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -84,6 +100,18 @@ public sealed class MiniMaxH3RouteLogTests
     /// names exactly the executed rows, in first-run order, with their counts.</summary>
     internal static void AssertLoggedRowsRan(MiniMaxH3TinyForward forward, Action run, IBackend? sync = null)
     {
+        List<(string Id, int Count)> ran = Executed(forward, run, sync);
+        Assert.NotEmpty(ran);
+        string expected = string.Join(", ", ran.Select(r => $"{r.Id} ×{r.Count}"));
+        string? line = forward.Transformer.LastRouteLine;
+        Assert.NotNull(line);
+        Assert.EndsWith($"attention rows that ran: {expected}.", line, StringComparison.Ordinal);
+    }
+
+    /// <summary>The rows the backend recorded as executed while <paramref name="run"/> ran on this thread, in first-run order with
+    /// their counts; the route log is reset first, so the run logs its lines.</summary>
+    private static List<(string Id, int Count)> Executed(MiniMaxH3TinyForward forward, Action run, IBackend? sync = null)
+    {
         forward.Transformer.ResetRouteLog();
         AttentionEvidenceEvent[] events;
         using (AttentionEvidenceSession session = AttentionEvidence.Begin())
@@ -103,11 +131,7 @@ public sealed class MiniMaxH3RouteLogTests
             if (at < 0) ran.Add((e.Implementation, 1));
             else ran[at] = (e.Implementation, ran[at].Count + 1);
         }
-        Assert.NotEmpty(ran);
-        string expected = string.Join(", ", ran.Select(r => $"{r.Id} ×{r.Count}"));
-        string? line = forward.Transformer.LastRouteLine;
-        Assert.NotNull(line);
-        Assert.EndsWith($"attention rows that ran: {expected}.", line, StringComparison.Ordinal);
+        return ran;
     }
 
     private static void Dispose((Tensor Video, Tensor Audio) outputs)
