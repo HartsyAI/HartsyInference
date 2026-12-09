@@ -2,7 +2,8 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Backends.Attention;
 
-/// <summary>Default-off observation of actual execution; enabling reserves host metadata only and never steers dispatch.</summary>
+/// <summary>Default-off observation of actual execution; enabling reserves host metadata only and never steers dispatch. The one
+/// always-on part is <see cref="AttentionRowTally"/>, fed from <see cref="Executed"/>: a thread-static read per call unless a window is open.</summary>
 public static class AttentionEvidence
 {
     private static AttentionEvidenceSession? _session;
@@ -29,6 +30,7 @@ public static class AttentionEvidence
     public static void Executed(string backend, string implementation, string? branch, in AttentionCall call,
         AttentionLowering lowering = AttentionLowering.None)
     {
+        AttentionRowTally.Ran(implementation);
         AttentionEvidenceSession? session = Volatile.Read(ref _session);
         if (session is null) return;
         AttentionEvidenceEvent observation = new()

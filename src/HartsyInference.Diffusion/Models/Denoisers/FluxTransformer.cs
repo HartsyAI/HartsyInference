@@ -14,6 +14,12 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
 {
     private readonly FluxConfig _config;
+
+    /// <summary>The configuration this transformer was built from.</summary>
+    public FluxConfig Config => _config;
+
+    /// <summary>Whether the damped F16 block loop is active (numerics.ditF16, and the config allows it): the activations are then F16, else F32.</summary>
+    public bool F16BlockLoop => _f16Mode;
     private readonly FluxDoubleStreamBlock[] _doubleBlocks;
     private readonly FluxSingleStreamBlock[] _singleBlocks;
     private readonly FluxRope _rope;
@@ -138,10 +144,10 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
                 $"[Flux] F16 block loop active (residual damp 1/{1.0f / ChromaF16.ResidualDamp:F0})");
         }
 
-        _timestepLinear1Weight = weights["time_text_embed.timestep_embedder.linear_1.weight"];
-        _timestepLinear1Bias = weights["time_text_embed.timestep_embedder.linear_1.bias"];
-        _timestepLinear2Weight = weights["time_text_embed.timestep_embedder.linear_2.weight"];
-        _timestepLinear2Bias = weights["time_text_embed.timestep_embedder.linear_2.bias"];
+        _timestepLinear1Weight = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_1.weight"];
+        _timestepLinear1Bias = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_1.bias"];
+        _timestepLinear2Weight = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_2.weight"];
+        _timestepLinear2Bias = weights[_config.TimeEmbedKeyPrefix + ".timestep_embedder.linear_2.bias"];
 
         // Pooled text projection MLP (absent on models that condition on the text sequence alone)
         if (_config.PooledVector)
@@ -875,9 +881,11 @@ public sealed unsafe class FluxTransformer : IDisposable, IStreamableDenoiser
             ^ ((long)refSeqLen << 16) ^ ((long)refHPacked << 8) ^ (long)refWPacked ^ 0x5F0F5F0F;
         if (sig == _ropeSig)
             return;
-        if (refSeqLen > 0 && _config.TextPositionAxes.Length > 0)
+        if (refSeqLen > 0 && _config.TextPositionAxes.Length > 0 && _config.PositionIds == FluxPositionIdLayout.Flux)
             throw new NotSupportedException("Kontext reference tokens assume all-zero text position ids; this configuration sets FluxConfig.TextPositionAxes.");
-        Tensor posIds = refSeqLen > 0
+        Tensor posIds = _config.PositionIds == FluxPositionIdLayout.LongCat
+            ? FluxRope.BuildPositionIdsLongCat(txtSeqLen, hPacked, wPacked, refHPacked, refWPacked)
+            : refSeqLen > 0
             ? FluxRope.BuildPositionIdsKontext(txtSeqLen, hPacked, wPacked, refHPacked, refWPacked)
             : FluxRope.BuildPositionIds(txtSeqLen, hPacked, wPacked, _config.TextPositionAxes);
         try

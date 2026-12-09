@@ -39,16 +39,36 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     public MiniMaxH3Transformer(MiniMaxH3Config config)
     {
         _config = config;
+        // H3's attention contract: F32 storage, F16 refused. The residual reaches ~2.7e6 on real weights (see BodyDType) and
+        // |V| has no F16 bound, so no knob may narrow these calls to F16: numerics.sdpaF16 (the cuDNN saturating and
+        // materialized F16 rows) and INT8 v2's F16-PV form are excluded by the refusal. At default knobs no F16 row admits
+        // an F32 call, so the refusal changes no default row.
         _attention = new AttentionLayer(new AttentionLayerConfig
         {
             Heads = config.NumAttentionHeads,
             KvHeads = config.NumAttentionHeads,
             HeadDim = config.AttentionHeadDim,
             ComputeDType = DType.F32,
+            RefusedFormats = AttentionFormats.F16,
         });
     }
 
+    private int _sdpaF16Warned;
+
+    /// <summary>Warns once per transformer when <c>numerics.sdpaF16</c> is set: the refusal keeps it from reaching H3's attention.</summary>
+    private void WarnIfSdpaF16Requested()
+    {
+        if (EngineKnobs.SdpaF16.Value && Interlocked.Exchange(ref _sdpaF16Warned, 1) == 0)
+        {
+            Logs.Warning("numerics.sdpaF16 is ignored for the MiniMax-H3 DiT's attention: it refuses F16 because its V overflows F16.");
+        }
+    }
+
     public MiniMaxH3Config Config => _config;
+
+    /// <summary>The self-attention layer every block's attention call goes through, dense and chunked; tests plan and run
+    /// against it rather than a copy of its config.</summary>
+    internal AttentionLayer SelfAttention => _attention;
 
     /// <summary>Residual-stream dtype. F32 by default and <b>F32 is what ships</b> — <c>MiniMaxH3Recipe</c> pins it
     /// there because this DiT's stream genuinely leaves 16-bit range on real weights (the residual reaches ~2.7e6 by
@@ -350,10 +370,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // future CUDA-graph capture of this loop.
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
-        if (chunkRows != int.MaxValue)
-        {
-            Logs.Info($"[MiniMaxH3] chunked attention/MLP: seq={seq} chunkRows={chunkRows} freeBytes={freeBytes}.");
-        }
+        RouteDecision route = BeginRoute(backend, seq, chunkRows, freeBytes, sparseAttention is not null, attentionBias);
         if (attentionBias is not null)
         {
             CheckBiasedRoute(seq, chunkRows, freeBytes, sparse: sparseAttention is not null,
@@ -364,12 +381,14 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         try
         {
             Tensor tEmb = BuildTimeEmbedding(backend, uniqueTimesteps);
-            Tensor modIndex = BuildModulationIndex(layout, seq, timestepRowOf, textTagRuns,
-                videoTimestepRows, audioTimestepRows, uniqueTimesteps.Length);
+            // Built inside the try: the index refuses bad timestep rows by throwing, and tEmb must not outlive that.
+            Tensor? modIndex = null;
             List<FunControlRuntime>? controlRuntimes = null;
             MiniMaxH3Segment? controlTargetAudio = null;
             try
             {
+                modIndex = BuildModulationIndex(layout, seq, timestepRowOf, textTagRuns,
+                    videoTimestepRows, audioTimestepRows, uniqueTimesteps.Length);
                 if (controls is { Count: > 0 })
                 {
                     (controlRuntimes, controlTargetAudio) = InitializeFunControlStreams(
@@ -381,6 +400,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                     ApplyFunControlAtLayer(backend, ref h, tEmb, modIndex, cos, sin, i, chunkRows,
                         controlRuntimes, controlTargetAudio);
                 }
+                EndRoute(route);
                 return FinalLayer(backend, h, tEmb, layout, timestepRowOf, pddHeads,
                     videoTimestepRows, audioTimestepRows);
             }
@@ -393,7 +413,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                         runtime.Dispose();
                     }
                 }
-                modIndex.Dispose();
+                modIndex?.Dispose();
                 tEmb.Dispose();
             }
         }
@@ -465,22 +485,21 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         (long freeB, _) = backendB.GetVramInfo();
         int chunkRowsA = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeA, backendA);
         int chunkRowsB = MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeB, backendB);
-        if (chunkRowsA != int.MaxValue || chunkRowsB != int.MaxValue)
-        {
-            Logs.Info($"[MiniMaxH3] chunked attention/MLP (sharded): seq={seq} chunkRowsA={chunkRowsA} "
-                + $"freeBytesA={freeA} chunkRowsB={chunkRowsB} freeBytesB={freeB}.");
-        }
+        RouteDecision route = BeginRoute(backendA, seq, chunkRowsA, freeA, sparseAttentionA is not null, null, "shard A");
 
         Tensor h = EmbedSegments(backendA, layout, videoRows, audioRows, textStates);
-        Tensor tEmb = BuildTimeEmbedding(backendA, uniqueTimesteps);
-        Tensor modIndex = BuildModulationIndex(layout, seq, timestepRowOf, textTagRuns,
-            videoTimestepRows, audioTimestepRows, uniqueTimesteps.Length);
+        Tensor? tEmb = null, modIndex = null;
         try
         {
+            tEmb = BuildTimeEmbedding(backendA, uniqueTimesteps);
+            modIndex = BuildModulationIndex(layout, seq, timestepRowOf, textTagRuns,
+                videoTimestepRows, audioTimestepRows, uniqueTimesteps.Length);
             for (int i = 0; i < splitBlock; i++)
             {
                 ForwardBlock(backendA, ref h, tEmb, modIndex, cos, sin, i, chunkRowsA, sparseAttentionA);
             }
+            EndRoute(route);
+            route = BeginRoute(backendB, seq, chunkRowsB, freeB, sparseAttentionB is not null, null, "shard B");
 
             // Boundary A→B: the residual stream MOVES; tEmb is only COPIED (the final layer on A reads it after
             // B's range). The curve-table tEmb variant is host-built, but the sinusoidal variant is device-built
@@ -500,6 +519,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             {
                 tEmbB.Dispose();
             }
+            EndRoute(route);
 
             // Boundary B→A: the final layer's weights live in the shared set on A.
             Tensor hBack = CopyAcross(backendA, backendB, h);
@@ -511,8 +531,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         finally
         {
-            modIndex.Dispose();
-            tEmb.Dispose();
+            modIndex?.Dispose();
+            tEmb?.Dispose();
             h.Dispose();
         }
     }
@@ -521,8 +541,16 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     private static Tensor CopyAcross(IBackend dst, IBackend src, Tensor source)
     {
         Tensor copied = new Tensor(source.Shape, source.DType);
-        dst.CopyFromPeer(copied, source, src);
-        return copied;
+        try
+        {
+            dst.CopyFromPeer(copied, source, src);
+            return copied;
+        }
+        catch
+        {
+            copied.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Assembles the packed stream: text rows go through condition_proj + the token refiner, video and audio
@@ -532,22 +560,23 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         Tensor? audioRows, Tensor textStates)
     {
         int hidden = _config.HiddenSize;
-        Tensor videoEmbed = ProjectIntoStream(backend, videoRows, "video_patch_proj", hidden);
-        Tensor? audioEmbed = null;
-        if (_config.HasAudio)
-        {
-            audioEmbed = ProjectIntoStream(backend, audioRows ?? throw new ArgumentNullException(nameof(audioRows)),
-                "audio_patch_proj", hidden);
-        }
-        else if (audioRows is not null)
-        {
-            throw new ArgumentException("MiniMax-H3-Image takes no audio rows.", nameof(audioRows));
-        }
-
-        Tensor textEmbed = RefineText(backend, textStates);
+        // The three embeds are owned here and disposed in the finally whichever of them was built when a later one throws.
+        Tensor? videoEmbed = null, audioEmbed = null, textEmbed = null;
         List<Tensor> pieces = new List<Tensor>(layout.Segments.Count);
         try
         {
+            videoEmbed = ProjectIntoStream(backend, videoRows, "video_patch_proj", hidden);
+            if (_config.HasAudio)
+            {
+                audioEmbed = ProjectIntoStream(backend, audioRows ?? throw new ArgumentNullException(nameof(audioRows)),
+                    "audio_patch_proj", hidden);
+            }
+            else if (audioRows is not null)
+            {
+                throw new ArgumentException("MiniMax-H3-Image takes no audio rows.", nameof(audioRows));
+            }
+
+            textEmbed = RefineText(backend, textStates);
             int videoOffset = 0, audioOffset = 0, textOffset = 0;
             foreach (MiniMaxH3Segment seg in layout.Segments)
             {
@@ -579,30 +608,58 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                 }
             }
             Tensor h = new Tensor(new TensorShape(layout.SequenceLength, 1, hidden), BodyDType);
-            backend.Concat(h, CollectionsMarshal.AsSpan(pieces), 0);
-            return h;
+            try
+            {
+                backend.Concat(h, CollectionsMarshal.AsSpan(pieces), 0);
+                return h;
+            }
+            catch
+            {
+                h.Dispose();
+                throw;
+            }
         }
         finally
         {
             foreach (Tensor t in pieces) t.Dispose();
-            videoEmbed.Dispose();
+            videoEmbed?.Dispose();
             audioEmbed?.Dispose();
-            textEmbed.Dispose();
+            textEmbed?.Dispose();
         }
     }
 
     private Tensor Project(IBackend backend, Tensor rows, string prefix, int outDim, DType dtype)
     {
         Tensor outT = new Tensor(new TensorShape(rows.Shape[0], outDim), dtype);
-        backend.Linear(outT, rows, Require($"{prefix}.weight"), Optional($"{prefix}.bias"));
-        return outT;
+        try
+        {
+            backend.Linear(outT, rows, Require($"{prefix}.weight"), Optional($"{prefix}.bias"));
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Input projection into the residual stream: the GEMM runs F32 (the reference's patch projections are
     /// an F32 island) and only its result casts in — a biased Linear whose operands resolve to F32 while its output
     /// is 16-bit lands on the cuBLASLt bias epilogue's unsupported dtype pair and returns garbage.</summary>
     private Tensor ProjectIntoStream(IBackend backend, Tensor rows, string prefix, int outDim)
-        => DtypeCastHelper.EnsureDtype(backend, Project(backend, rows, prefix, outDim, DType.F32), BodyDType);
+    {
+        Tensor projected = Project(backend, rows, prefix, outDim, DType.F32);
+        try
+        {
+            // EnsureDtype disposes the F32 projection once its cast has run; when the cast throws it is still ours.
+            return DtypeCastHelper.EnsureDtype(backend, projected, BodyDType);
+        }
+        catch
+        {
+            projected.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>The text-side context the body receives: condition_proj, then the token refiner. Exposed for device checks against the reference's preprocessed context.</summary>
     internal Tensor RefinedText(IBackend backend, Tensor textStates) => RefineText(backend, textStates);
@@ -616,8 +673,16 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         if (passthroughWhenHidden && textStates.Shape[textStates.Shape.Rank - 1] == hidden)
         {
             Tensor passthrough = new Tensor(textStates.Shape, textStates.DType);
-            backend.SliceRows(passthrough, textStates, 0);
-            return DtypeCastHelper.EnsureDtype(backend, passthrough, BodyDType);
+            try
+            {
+                backend.SliceRows(passthrough, textStates, 0);
+                return DtypeCastHelper.EnsureDtype(backend, passthrough, BodyDType);
+            }
+            catch
+            {
+                passthrough.Dispose();
+                throw;
+            }
         }
         Tensor x = ProjectIntoStream(backend, textStates, "condition_proj", hidden);
         try
@@ -674,33 +739,55 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             throw new NotSupportedException($"A dense attention bias cannot run on the chunked route (seq={seq}, chunkRows={chunkRows}); use a tiled bias.");
         }
         Tensor[] mod = Adaln(backend, tEmb, $"{p}.adaln_proj", expand: 6, modalities: 3, duoAdalnTableRows);
+        // The intermediates in flight. Each is disposed at the same point of the op order as before and set to null there,
+        // so the catch disposes only what is still owned. h is the caller's: a gated result is handed to Swap (which
+        // disposes the h it replaces) only after the local is cleared, so a throw never disposes the stream twice.
+        Tensor? normed = null, modulated = null, branch = null, gated = null;
         try
         {
-            Tensor normed = Norm(backend, h, $"{p}.norm1.weight", _config.NormEps, BodyDType);
-            Tensor modulated = Modulate(backend, normed, mod[0], mod[1], modIndex,
+            normed = Norm(backend, h, $"{p}.norm1.weight", _config.NormEps, BodyDType);
+            modulated = Modulate(backend, normed, mod[0], mod[1], modIndex,
                 Optional($"{p}.attn.qkv_proj.weight"));
             normed.Dispose();
+            normed = null;
             // An override is the whole attention step (the cached Duo path); the route checks above do not apply to it.
-            Tensor attn = attention.Run is not null ? attention.Run(modulated)
+            branch = attention.Run is not null ? attention.Run(modulated)
                 : attention.SparseSession is not null
                 ? AttentionSparse(backend, modulated, $"{p}.attn", cos, sin, attention.SparseSession)
                 : chunkedRoute ? AttentionChunked(backend, modulated, $"{p}.attn", cos, sin, chunkRows, attention.TiledBias)
                     : Attention(backend, modulated, $"{p}.attn", cos, sin, attention.DenseBias);
             modulated.Dispose();
-            Tensor gatedAttn = Gate(backend, h, attn, mod[2], modIndex);
-            attn.Dispose();
+            modulated = null;
+            gated = Gate(backend, h, branch, mod[2], modIndex);
+            branch.Dispose();
+            branch = null;
+            Tensor gatedAttn = gated;
+            gated = null;
             Swap(ref h, gatedAttn);
 
-            Tensor normed2 = Norm(backend, h, $"{p}.norm2.weight", _config.NormEps, BodyDType);
-            Tensor modulated2 = Modulate(backend, normed2, mod[3], mod[4], modIndex,
+            normed = Norm(backend, h, $"{p}.norm2.weight", _config.NormEps, BodyDType);
+            modulated = Modulate(backend, normed, mod[3], mod[4], modIndex,
                 Optional($"{p}.mlp.fc1.weight"));
-            normed2.Dispose();
-            Tensor mlp = seq > chunkRows ? MlpChunked(backend, modulated2, $"{p}.mlp", chunkRows)
-                : Mlp(backend, modulated2, $"{p}.mlp");
-            modulated2.Dispose();
-            Tensor gatedMlp = Gate(backend, h, mlp, mod[5], modIndex);
-            mlp.Dispose();
+            normed.Dispose();
+            normed = null;
+            branch = seq > chunkRows ? MlpChunked(backend, modulated, $"{p}.mlp", chunkRows)
+                : Mlp(backend, modulated, $"{p}.mlp");
+            modulated.Dispose();
+            modulated = null;
+            gated = Gate(backend, h, branch, mod[5], modIndex);
+            branch.Dispose();
+            branch = null;
+            Tensor gatedMlp = gated;
+            gated = null;
             Swap(ref h, gatedMlp);
+        }
+        catch
+        {
+            normed?.Dispose();
+            modulated?.Dispose();
+            branch?.Dispose();
+            gated?.Dispose();
+            throw;
         }
         finally
         {
@@ -899,11 +986,12 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         int heads = _config.NumAttentionHeads, hd = _config.AttentionHeadDim, inner = heads * hd;
         TensorShape headed = new TensorShape(1, heads, seq, hd);
 
-        Tensor q = new Tensor(headed, DType.F32);
-        Tensor k = new Tensor(headed, DType.F32);
-        Tensor v = new Tensor(headed, DType.F32);
+        Tensor? q = null, k = null, v = null;
         try
         {
+            q = new Tensor(headed, DType.F32);
+            k = new Tensor(headed, DType.F32);
+            v = new Tensor(headed, DType.F32);
             using (Tensor qkv = new Tensor(new TensorShape(seq, inner * 3), DType.F32))
             {
                 backend.Linear(qkv, x, Require($"{prefix}.qkv_proj.weight"), Optional($"{prefix}.qkv_proj.bias"));
@@ -920,16 +1008,27 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             }
 
             ProbeV(v, prefix);
+            WarnIfSdpaF16Requested();
             Tensor attn = _attention.AttendHeadMajorOperands(backend, q, k, v, new AttentionCallContext { Bias = bias },
                 OperandOwnership.None);
             try
             {
                 Tensor merged = new Tensor(new TensorShape(seq, inner), DType.F32);
-                backend.Permute0213(merged, attn, heads, seq, hd);
-                // Body dtype, not x's: x may be the fp8 form emitted by the fused modulate, and out_proj's
-                // result feeds the residual stream, not another fp8 Linear.
-                Tensor outT = new Tensor(x.Shape, BodyDType);
-                backend.Linear(outT, merged, Require($"{prefix}.out_proj.weight"), Optional($"{prefix}.out_proj.bias"));
+                Tensor? outT = null;
+                try
+                {
+                    backend.Permute0213(merged, attn, heads, seq, hd);
+                    // Body dtype, not x's: x may be the fp8 form emitted by the fused modulate, and out_proj's
+                    // result feeds the residual stream, not another fp8 Linear.
+                    outT = new Tensor(x.Shape, BodyDType);
+                    backend.Linear(outT, merged, Require($"{prefix}.out_proj.weight"), Optional($"{prefix}.out_proj.bias"));
+                }
+                catch
+                {
+                    outT?.Dispose();
+                    merged.Dispose();
+                    throw;
+                }
                 merged.Dispose();
                 return outT;
             }
@@ -940,7 +1039,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         finally
         {
-            q.Dispose(); k.Dispose(); v.Dispose();
+            q?.Dispose(); k?.Dispose(); v?.Dispose();
         }
     }
 
@@ -959,12 +1058,14 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             throw new NotSupportedException("MiniMax-H3 VSA execution requires 56 heads with head dimension 128.");
         }
         TensorShape headed = new TensorShape(1, heads, seq, headDim);
-        Tensor q = new Tensor(headed, DType.F32);
-        Tensor k = new Tensor(headed, DType.F32);
-        Tensor v = new Tensor(headed, DType.F32);
-        Tensor gate = new Tensor(headed, DType.F32);
+        // Allocated inside the try, as in Attention: a throw on a later one must still release the earlier ones.
+        Tensor? q = null, k = null, v = null, gate = null;
         try
         {
+            q = new Tensor(headed, DType.F32);
+            k = new Tensor(headed, DType.F32);
+            v = new Tensor(headed, DType.F32);
+            gate = new Tensor(headed, DType.F32);
             using (Tensor qkv = new Tensor(new TensorShape(seq, inner * 3), DType.F32))
             using (Tensor gateTokenMajor = new Tensor(new TensorShape(seq, inner), DType.F32))
             {
@@ -1012,10 +1113,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         finally
         {
-            gate.Dispose();
-            q.Dispose();
-            k.Dispose();
-            v.Dispose();
+            gate?.Dispose();
+            q?.Dispose();
+            k?.Dispose();
+            v?.Dispose();
         }
     }
 
@@ -1046,10 +1147,12 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         // resident weight is shared rather than sliced into a second copy. q is re-projected per chunk in pass 2
         // from rows [0, inner): the SAME total GEMM work, just split across the passes, which is what drops the
         // peak from 3x to 2x seq*inner*F32 — a full-sequence q no longer stays resident while k/v are built.
-        Tensor kFull = new Tensor(new TensorShape(1, heads, seq, hd), DType.F32);
-        Tensor vFull = new Tensor(new TensorShape(1, heads, seq, hd), DType.F32);
+        // Allocated inside the try: a throw while allocating vFull must still release kFull.
+        Tensor? kFull = null, vFull = null;
         try
         {
+            kFull = new Tensor(new TensorShape(1, heads, seq, hd), DType.F32);
+            vFull = new Tensor(new TensorShape(1, heads, seq, hd), DType.F32);
             for (int r0 = 0; r0 < seq; r0 += chunkRows)
             {
                 int c = Math.Min(chunkRows, seq - r0);
@@ -1077,6 +1180,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                 backend.ScatterSeqHeadMajor(vFull, vc, r0);
             }
             ProbeV(vFull, prefix);
+            WarnIfSdpaF16Requested();
 
             // Each chunk's output goes straight into its rows of the result. Collecting them for a final Concat
             // instead kept a whole second [seq, hidden] alive alongside the concatenated output at the exact moment
@@ -1107,7 +1211,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                     using Tensor attnChunk = new Tensor(new TensorShape(1, heads, c, hd), DType.F32);
                     // A tiled Duo bias supplies this query tile's [c, seq] rows, borrowed: the caller owns and reuses them.
                     Tensor? tileMask = biasTile?.Invoke(r0, c);
-                    backend.ScaledDotProductAttention(attnChunk, qc, kFull, vFull, tileMask, 1f / MathF.Sqrt(hd));
+                    // Through the layer, as the dense Attention goes, so its numerics, refusals and profiler scope apply here
+                    // too. kFull and vFull serve every chunk, so nothing is consumed; attnChunk is written in place.
+                    _attention.AttendHeadMajorOperands(backend, qc, kFull, vFull, new AttentionCallContext { Bias = tileMask },
+                        OperandOwnership.None, output: attnChunk);
                     using Tensor merged = new Tensor(new TensorShape(c, inner), DType.F32);
                     backend.Permute0213(merged, attnChunk, heads, c, hd);
                     using Tensor outChunk = new Tensor(WithFirstDim(x.Shape, c), BodyDType);
@@ -1124,8 +1231,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         finally
         {
-            kFull.Dispose();
-            vFull.Dispose();
+            kFull?.Dispose();
+            vFull?.Dispose();
         }
     }
 
@@ -1135,15 +1242,29 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     private Tensor Mlp(IBackend backend, Tensor x, string prefix)
     {
         int seq = (int)x.Shape[0], ffn = _config.FfnHiddenSize;
-        Tensor gateUp = new Tensor(new TensorShape(seq, ffn * 2), DType.F32);
-        backend.Linear(gateUp, x, Require($"{prefix}.fc1.weight"), Optional($"{prefix}.fc1.bias"));
-        Tensor act = new Tensor(new TensorShape(seq, ffn), DType.F32);
-        backend.Glu(act, gateUp, GluSpec.SwiGlu);
-        gateUp.Dispose();
-        Tensor outT = new Tensor(x.Shape, BodyDType);
-        backend.Linear(outT, act, Require($"{prefix}.fc2.weight"), Optional($"{prefix}.fc2.bias"));
-        act.Dispose();
-        return outT;
+        // gateUp and act are disposed where they always were and cleared there, so the catch frees only what is still owned.
+        Tensor? gateUp = null, act = null, outT = null;
+        try
+        {
+            gateUp = new Tensor(new TensorShape(seq, ffn * 2), DType.F32);
+            backend.Linear(gateUp, x, Require($"{prefix}.fc1.weight"), Optional($"{prefix}.fc1.bias"));
+            act = new Tensor(new TensorShape(seq, ffn), DType.F32);
+            backend.Glu(act, gateUp, GluSpec.SwiGlu);
+            gateUp.Dispose();
+            gateUp = null;
+            outT = new Tensor(x.Shape, BodyDType);
+            backend.Linear(outT, act, Require($"{prefix}.fc2.weight"), Optional($"{prefix}.fc2.bias"));
+            act.Dispose();
+            act = null;
+            return outT;
+        }
+        catch
+        {
+            gateUp?.Dispose();
+            act?.Dispose();
+            outT?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Row-chunked equivalent of <see cref="Mlp"/>: <c>gateUp [seq, ffn*2]</c> and <c>act [seq, ffn]</c>
@@ -1198,12 +1319,21 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             : DuoAdalnTableProjection(prefix, duoTableRows, modalities, (long)expand * hidden);
 
         Tensor[] parts = new Tensor[expand];
-        for (int e = 0; e < expand; e++)
+        try
         {
-            parts[e] = new Tensor(new TensorShape(modRows, hidden), DType.F32);
-            backend.SliceLastDim(parts[e], proj, e * hidden);
+            for (int e = 0; e < expand; e++)
+            {
+                parts[e] = new Tensor(new TensorShape(modRows, hidden), DType.F32);
+                backend.SliceLastDim(parts[e], proj, e * hidden);
+            }
+            return parts;
         }
-        return parts;
+        catch
+        {
+            // The slots past the failure are still null.
+            foreach (Tensor? part in parts) part?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The adaln linear over <c>silu(tEmb)</c> (or the curve rows as they are), shaped <c>[modRows, width]</c>. Linear sizes itself
@@ -1218,8 +1348,16 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             input = silu;
         }
         Tensor proj = new Tensor(new TensorShape(modRows, width), DType.F32);
-        backend.Linear(proj, input, Require($"{prefix}.linear.weight"), Optional($"{prefix}.linear.bias"));
-        return proj;
+        try
+        {
+            backend.Linear(proj, input, Require($"{prefix}.linear.weight"), Optional($"{prefix}.linear.bias"));
+            return proj;
+        }
+        catch
+        {
+            proj.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Per-token <c>out = h*(1+scale) + shift</c>. The modulation table is indexed per token inside the
@@ -1234,23 +1372,49 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             && h.DType == DType.F32)
         {
             Tensor fp8 = new Tensor(h.Shape, DType.F8E4M3) { Fp8ScaleFactor = consumerWeight.Fp8InputScaleFactor };
-            if (backend.TryAffineBroadcastRowIndexedToFp8(fp8, h, scale, shift, modIndex, consumerWeight))
+            bool written;
+            try
+            {
+                written = backend.TryAffineBroadcastRowIndexedToFp8(fp8, h, scale, shift, modIndex, consumerWeight);
+            }
+            catch
+            {
+                fp8.Dispose();
+                throw;
+            }
+            if (written)
             {
                 return fp8;
             }
             fp8.Dispose();
         }
         Tensor outT = new Tensor(h.Shape, h.DType);
-        backend.NormModulate(NormModulateCall.Rows(outT, h, NormKind.None, 0f).WithModulation(ModulationSpec.RowIndexed(h, scale, shift, modIndex, ScaleMode.OnePlus)));
-        return outT;
+        try
+        {
+            backend.NormModulate(NormModulateCall.Rows(outT, h, NormKind.None, 0f).WithModulation(ModulationSpec.RowIndexed(h, scale, shift, modIndex, ScaleMode.OnePlus)));
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Per-token gated residual <c>out = h + gate * value</c>; see <see cref="Modulate"/> for the layout.</summary>
     private static Tensor Gate(IBackend backend, Tensor h, Tensor value, Tensor gate, Tensor modIndex)
     {
         Tensor outT = new Tensor(h.Shape, h.DType);
-        backend.GatedResidualRowIndexed(outT, h, value, gate, modIndex);
-        return outT;
+        try
+        {
+            backend.GatedResidualRowIndexed(outT, h, value, gate, modIndex);
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Copies <paramref name="shape"/> with its first dimension replaced by <paramref name="d0"/> — the
@@ -1264,11 +1428,23 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         return new TensorShape(dims);
     }
 
-    /// <summary>Plain residual add into a fresh tensor (device backends bind an op's result to the tensor it was handed).</summary>
+    /// <summary>Plain residual add into a fresh tensor (device backends bind an op's result to the tensor it was handed).
+    /// Takes <paramref name="addend"/> on every path. Takes <paramref name="x"/> only when it returns: on a throw the caller
+    /// still owns it, as with <see cref="Swap"/>.</summary>
     private static Tensor Residual(IBackend backend, Tensor x, Tensor addend)
     {
-        Tensor outT = new Tensor(x.Shape, x.DType);
-        backend.Add(outT, x, addend);
+        Tensor? outT = null;
+        try
+        {
+            outT = new Tensor(x.Shape, x.DType);
+            backend.Add(outT, x, addend);
+        }
+        catch
+        {
+            outT?.Dispose();
+            addend.Dispose();
+            throw;
+        }
         x.Dispose();
         addend.Dispose();
         return outT;
@@ -1279,12 +1455,14 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         PddFusedHeads? pddHeads, int[]? videoTimestepRows, int[]? audioTimestepRows)
     {
         Tensor[] mod = Adaln(backend, tEmb, "final_layer.adaln_proj", expand: 2, modalities: 1);
-        // The heads are the checkpoint's F32 island, so the stream leaves the body dtype here — one cast for the tail.
-        Tensor normed = Norm(backend, h, "final_layer.norm.weight", _config.FinalNormEps, DType.F32);
+        // normed is owned here; video is owned until both heads have run, then it goes to the caller with audio.
+        Tensor? normed = null, video = null;
         try
         {
+            // The heads are the checkpoint's F32 island, so the stream leaves the body dtype here — one cast for the tail.
+            normed = Norm(backend, h, "final_layer.norm.weight", _config.FinalNormEps, DType.F32);
             MiniMaxH3Segment videoSeg = layout.Segments.Last(s => s.Kind == MiniMaxH3SegmentKind.Video);
-            Tensor video = Head(backend, normed, mod[0], mod[1], videoSeg,
+            video = Head(backend, normed, mod[0], mod[1], videoSeg,
                 timestepRowOf[MiniMaxH3SegmentKind.Video], "final_layer.video_out",
                 pddHeads?.VideoWeight, pddHeads?.VideoBias, videoTimestepRows);
             if (!_config.HasAudio)
@@ -1298,9 +1476,14 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                 pddHeads?.AudioWeight, pddHeads?.AudioBias, audioTimestepRows);
             return (video, audio);
         }
+        catch
+        {
+            video?.Dispose();
+            throw;
+        }
         finally
         {
-            normed.Dispose();
+            normed?.Dispose();
             foreach (Tensor t in mod) t.Dispose();
         }
     }
@@ -1311,28 +1494,38 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     {
         int hidden = _config.HiddenSize, n = seg.Length;
         Tensor modulated = new Tensor(new TensorShape(n, hidden), DType.F32);
-        using (Tensor slice = new Tensor(new TensorShape(n, hidden), DType.F32))
+        Tensor? outT = null;
+        try
         {
-            backend.SliceRows(slice, normed, seg.Start);
-            if (targetTimestepRows is null)
+            using (Tensor slice = new Tensor(new TensorShape(n, hidden), DType.F32))
             {
-                using Tensor onePlus = new Tensor(new TensorShape(1, hidden), DType.F32);
-                using Tensor s = new Tensor(new TensorShape(1, hidden), DType.F32);
-                using Tensor b = new Tensor(new TensorShape(1, hidden), DType.F32);
-                backend.SliceRows(s, scale, row);
-                backend.SliceRows(b, shift, row);
-                backend.AddScalar(onePlus, s, 1f);
-                backend.AffineBroadcastLastDim(modulated, slice, onePlus, b);
+                backend.SliceRows(slice, normed, seg.Start);
+                if (targetTimestepRows is null)
+                {
+                    using Tensor onePlus = new Tensor(new TensorShape(1, hidden), DType.F32);
+                    using Tensor s = new Tensor(new TensorShape(1, hidden), DType.F32);
+                    using Tensor b = new Tensor(new TensorShape(1, hidden), DType.F32);
+                    backend.SliceRows(s, scale, row);
+                    backend.SliceRows(b, shift, row);
+                    backend.AddScalar(onePlus, s, 1f);
+                    backend.AffineBroadcastLastDim(modulated, slice, onePlus, b);
+                }
+                else
+                {
+                    using Tensor indices = TimestepIndexTensor(targetTimestepRows);
+                    backend.NormModulate(NormModulateCall.Rows(modulated, slice, NormKind.None, 0f).WithModulation(ModulationSpec.RowIndexed(slice, scale, shift, indices, ScaleMode.OnePlus)));
+                }
             }
-            else
-            {
-                using Tensor indices = TimestepIndexTensor(targetTimestepRows);
-                backend.NormModulate(NormModulateCall.Rows(modulated, slice, NormKind.None, 0f).WithModulation(ModulationSpec.RowIndexed(slice, scale, shift, indices, ScaleMode.OnePlus)));
-            }
+            Tensor weight = weightOverride ?? Require($"{prefix}.weight");
+            outT = new Tensor(new TensorShape(n, weight.Shape[0]), DType.F32);
+            backend.Linear(outT, modulated, weight, weightOverride is null ? Optional($"{prefix}.bias") : biasOverride);
         }
-        Tensor weight = weightOverride ?? Require($"{prefix}.weight");
-        Tensor outT = new Tensor(new TensorShape(n, weight.Shape[0]), DType.F32);
-        backend.Linear(outT, modulated, weight, weightOverride is null ? Optional($"{prefix}.bias") : biasOverride);
+        catch
+        {
+            outT?.Dispose();
+            modulated.Dispose();
+            throw;
+        }
         modulated.Dispose();
         return outT;
     }
@@ -1348,75 +1541,89 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         int timestepCount = int.MaxValue)
     {
         Tensor index = new Tensor(new TensorShape(seq), DType.I32);
-        int* p = (int*)index.DataPointer;
-        for (int i = 0; i < seq; i++) p[i] = -1;
-        foreach (MiniMaxH3Segment seg in layout.Segments)
+        // One catch owns the index on every refusal below, and on a key or host-buffer failure, which threw past it before.
+        try
         {
-            IReadOnlyList<int>? targetRows = seg.Kind switch
+            int* p = (int*)index.DataPointer;
+            for (int i = 0; i < seq; i++) p[i] = -1;
+            foreach (MiniMaxH3Segment seg in layout.Segments)
             {
-                MiniMaxH3SegmentKind.Video => videoTimestepRows,
-                MiniMaxH3SegmentKind.Audio => audioTimestepRows,
-                _ => null,
-            };
-            if (targetRows is not null)
-            {
-                if (targetRows.Count != seg.Length)
+                IReadOnlyList<int>? targetRows = seg.Kind switch
                 {
-                    index.Dispose();
-                    throw new ArgumentException(
-                        $"MiniMax-H3 {seg.Kind} timestep index has {targetRows.Count} rows, expected {seg.Length}.",
-                        seg.Kind == MiniMaxH3SegmentKind.Video
-                            ? nameof(videoTimestepRows) : nameof(audioTimestepRows));
-                }
-                int modality = ModalityTag(seg.Kind);
-                for (int i = 0; i < seg.Length; i++)
+                    MiniMaxH3SegmentKind.Video => videoTimestepRows,
+                    MiniMaxH3SegmentKind.Audio => audioTimestepRows,
+                    _ => null,
+                };
+                if (targetRows is not null)
                 {
-                    int timestepRow = targetRows[i];
-                    if (timestepRow < 0 || timestepRow >= timestepCount)
+                    if (targetRows.Count != seg.Length)
                     {
-                        index.Dispose();
-                        throw new ArgumentOutOfRangeException(
+                        throw new ArgumentException(
+                            $"MiniMax-H3 {seg.Kind} timestep index has {targetRows.Count} rows, expected {seg.Length}.",
                             seg.Kind == MiniMaxH3SegmentKind.Video
-                                ? nameof(videoTimestepRows) : nameof(audioTimestepRows),
-                            timestepRow, $"Timestep row must be in [0,{timestepCount}).");
+                                ? nameof(videoTimestepRows) : nameof(audioTimestepRows));
                     }
-                    p[seg.Start + i] = timestepRow * 3 + modality;
+                    int modality = ModalityTag(seg.Kind);
+                    for (int i = 0; i < seg.Length; i++)
+                    {
+                        int timestepRow = targetRows[i];
+                        if (timestepRow < 0 || timestepRow >= timestepCount)
+                        {
+                            throw new ArgumentOutOfRangeException(
+                                seg.Kind == MiniMaxH3SegmentKind.Video
+                                    ? nameof(videoTimestepRows) : nameof(audioTimestepRows),
+                                timestepRow, $"Timestep row must be in [0,{timestepCount}).");
+                        }
+                        p[seg.Start + i] = timestepRow * 3 + modality;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            int rowBase = timestepRowOf[seg.Kind] * 3;
-            if (seg.Kind == MiniMaxH3SegmentKind.Text && textTagRuns is { Count: > 0 })
-            {
-                foreach ((int start, int stop, int tag) in textTagRuns)
+                int rowBase = timestepRowOf[seg.Kind] * 3;
+                if (seg.Kind == MiniMaxH3SegmentKind.Text && textTagRuns is { Count: > 0 })
                 {
-                    int a = seg.Start + start, b = Math.Min(seg.Start + stop, seg.Stop);
-                    for (int i = a; i < b; i++) p[i] = rowBase + tag;
+                    foreach ((int start, int stop, int tag) in textTagRuns)
+                    {
+                        int a = seg.Start + start, b = Math.Min(seg.Start + stop, seg.Stop);
+                        for (int i = a; i < b; i++) p[i] = rowBase + tag;
+                    }
+                    continue;
                 }
-                continue;
+                for (int i = seg.Start; i < seg.Stop; i++) p[i] = rowBase + ModalityTag(seg.Kind);
             }
-            for (int i = seg.Start; i < seg.Stop; i++) p[i] = rowBase + ModalityTag(seg.Kind);
-        }
-        for (int i = 0; i < seq; i++)
-        {
-            if (p[i] < 0)
+            for (int i = 0; i < seq; i++)
             {
-                index.Dispose();
-                throw new HartsyInferenceException(
-                    $"MiniMax-H3 packed row {i} of {seq} has no modulation segment; the tag runs do not cover the text span.");
+                if (p[i] < 0)
+                {
+                    throw new HartsyInferenceException(
+                        $"MiniMax-H3 packed row {i} of {seq} has no modulation segment; the tag runs do not cover the text span.");
+                }
             }
+            return index;
         }
-        return index;
+        catch
+        {
+            index.Dispose();
+            throw;
+        }
     }
 
     private static Tensor TimestepIndexTensor(IReadOnlyList<int> rows)
     {
         Tensor indices = new Tensor(new TensorShape(rows.Count), DType.I32);
-        int* destination = (int*)indices.DataPointer;
-        for (int i = 0; i < rows.Count; i++)
+        try
         {
-            destination[i] = rows[i];
+            int* destination = (int*)indices.DataPointer;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                destination[i] = rows[i];
+            }
+            return indices;
         }
-        return indices;
+        catch
+        {
+            indices.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Sinusoidal embedding (cos before sin) then proj_in/SiLU/proj_out, or a lerp of the precomputed
@@ -1429,20 +1636,28 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             Tensor table = Require("adaln_t_table");
             int grid = (int)table.Shape[0], dim = (int)table.Shape[1];
             Tensor outT = new Tensor(new TensorShape(rows, dim), DType.F32);
-            float* tp = (float*)table.DataPointer;
-            float* op = (float*)outT.DataPointer;
-            for (int r = 0; r < rows; r++)
+            try
             {
-                double pos = Math.Clamp(timesteps[r], 0.0, 1.0) * (grid - 1);
-                int i0 = Math.Min((int)Math.Floor(pos), grid - 2);
-                float frac = (float)(pos - i0);
-                for (int d = 0; d < dim; d++)
+                float* tp = (float*)table.DataPointer;
+                float* op = (float*)outT.DataPointer;
+                for (int r = 0; r < rows; r++)
                 {
-                    float a = tp[(long)i0 * dim + d], b = tp[((long)i0 + 1) * dim + d];
-                    op[(long)r * dim + d] = a + (b - a) * frac;
+                    double pos = Math.Clamp(timesteps[r], 0.0, 1.0) * (grid - 1);
+                    int i0 = Math.Min((int)Math.Floor(pos), grid - 2);
+                    float frac = (float)(pos - i0);
+                    for (int d = 0; d < dim; d++)
+                    {
+                        float a = tp[(long)i0 * dim + d], b = tp[((long)i0 + 1) * dim + d];
+                        op[(long)r * dim + d] = a + (b - a) * frac;
+                    }
                 }
+                return outT;
             }
-            return outT;
+            catch
+            {
+                outT.Dispose();
+                throw;
+            }
         }
 
         int freqDim = _config.TimestepInputDim, half = freqDim / 2;
@@ -1463,15 +1678,31 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         using Tensor act = new Tensor(hiddenT.Shape, DType.F32);
         backend.Silu(act, hiddenT);
         Tensor outEmb = new Tensor(new TensorShape(rows, _config.TimeEmbedDim), DType.F32);
-        backend.Linear(outEmb, act, Require("time_embedder.proj_out.weight"), Optional("time_embedder.proj_out.bias"));
-        return outEmb;
+        try
+        {
+            backend.Linear(outEmb, act, Require("time_embedder.proj_out.weight"), Optional("time_embedder.proj_out.bias"));
+            return outEmb;
+        }
+        catch
+        {
+            outEmb.Dispose();
+            throw;
+        }
     }
 
     private Tensor Norm(IBackend backend, Tensor x, string weightKey, float eps, DType dtype)
     {
         Tensor outT = new Tensor(x.Shape, dtype);
-        backend.RmsNorm(outT, x, Require(weightKey), eps);
-        return outT;
+        try
+        {
+            backend.RmsNorm(outT, x, Require(weightKey), eps);
+            return outT;
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
     }
 
     private bool TryResolveFunControlKey(string key, out MiniMaxH3FunControlNet controlNet,

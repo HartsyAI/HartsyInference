@@ -19,7 +19,7 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
         [CommandOption("-m|--model")]
-        [Description("Catalog model id (sdxl, flux1, zimage, chroma, qwen-image, krea2, boogu, lens, ...) or a local path. Optional when --model-path is given.")]
+        [Description("Catalog model id (sdxl, flux1, zimage, chroma, qwen-image, krea2, boogu, lens, longcat-image, ...) or a local path. Optional when --model-path is given.")]
         public string Model { get; init; } = "";
 
         /// <summary>Path to a diffusion checkpoint in any registered family's layout.</summary>

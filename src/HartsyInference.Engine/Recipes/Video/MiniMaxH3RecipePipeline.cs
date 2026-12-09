@@ -2075,6 +2075,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         }
         _pipeline.Dispose();
         _textEncoder.Dispose();
+        _videoVaeEncoder?.Dispose();
         _audioVaeEncoder?.Dispose();
         _clipSeg.Dispose();
         // After the transformer that reads them: the merged tensors are the DiT's weights, not copies.

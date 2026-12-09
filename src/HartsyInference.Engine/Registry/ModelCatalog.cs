@@ -2051,6 +2051,65 @@ public static class ModelCatalog
                 },
             },
 
+            // LongCat-Image (Meituan, 6B). The Flux block structure with Qwen2.5-VL-7B conditioning: FluxTransformer (FluxConfig.LongCatImage),
+            // the fp8 Qwen2.5-VL file Qwen-Image reads, and the Flux.1 VAE. Licence: Apache-2.0 on every Meituan repo and on Comfy-Org's
+            // repack (HF card metadata, 2026-12-09); Qwen2.5-VL's own licence was not checked. The transformer is bf16 (12.5 GB), so a 12 GB
+            // card streams its blocks. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image",
+                Modality = img,
+                DisplayName = "LongCat-Image (T2I)",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE)",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "7c83c314a3d879d43e5700072033256000f46a56900ae48b209a77ac1921488b" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+
+            // LongCat-Image-Edit and Edit-Turbo: the same DiT with reference editing (the image's VAE latents behind the target tokens and its
+            // Qwen2.5-VL vision tokens in the prompt). Apache-2.0 like the base. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "8e65ba6ab2f6b323c1619347cd681e4ff78a017b608c82c7bf30f1d125925fab" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit-turbo",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit-Turbo",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing, 8-step distilled",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_turbo_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "985119e16854831d1f75d9d141ab4e5af4a643b35abc396593a95654e0b4cd3d" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+
             // Transcription — repos/files below are exactly what SttCatalog's descriptors (src/HartsyInference.Engine/
             // Audio/Stt/SttCatalog.cs) already resolve; Assets here only drive the CLI's pre-download confirm prompt
             // (see ModelAcquisition.EnsureAudioAssetsPresent) — the real fetch always goes through the engine's own

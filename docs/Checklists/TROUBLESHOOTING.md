@@ -196,12 +196,25 @@ no bug, any more than one bad seed was proof there was one.
   65504 → solid black. Fix: never let such V reach an F16 row. Lens's attention asserts no F16 bound and takes the
   BF16 grant (F32's range); `numerics.sdpaF16`, which forces F16 for every caller, is refused there (`AttentionNumerics.WideRange`), so it no longer clips it. A power-of-two
   damp on V (scaled back out of the output) is exact on F32 rows if an F16 path must be used.
+- **MiniMax-H3 DiT attention is F32 storage, F16 refused.** Its residual stream reaches ~2.7e6 by the last block on real
+  weights and |V| has no F16 bound, so the DiT's attention layer sets `RefusedFormats = F16`: `numerics.sdpaF16` (cuDNN
+  saturating and materialized F16 rows) and INT8 v2's F16-PV form (`numerics.int8AttnV2F16Pv`, an unsaturated F16 V store)
+  cannot take its dense or chunked calls, and setting `sdpaF16` logs a warning. Do not re-enable F16 there for speed; the
+  measured route experiment (BF16 cuDNN, INT8 v2 u8, tiled F32) is the way to a faster H3 attention. The video VAE's
+  attention carries no such refusal.
 - **F16 damp in front of a norm without a matched eps = washed-out image, never a NaN.** A damp `c` on a
   projection that feeds an RMSNorm is exact only as `RMSNorm(c·x, c²·eps)`; with the plain eps the norm sees
   `c²·mean(x²) + eps`, so a sublayer with a small output is shrunk instead of normalized and the image goes hazy,
   low-contrast and loses composition (Ideogram 4 at 1/64). Tell: clean with `numerics.ditF16=false`, no Inf/NaN
   anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. A whole-stream damp read
   through LayerNorm (Chroma/Flux) is the same identity; it is safe only while the stream variance dwarfs `eps/c²`.
+- **The damped F16 block loop goes non-finite at low sigma on LongCat-Image, and Ovis-Image disables it too: the cause is not found.**
+  On the released LongCat weights (bf16, block-streamed, RTX 3060, 1024², same input and text rows) one forward each at sigma 1.0 (twice),
+  0.95 and 0.9 is finite, and every forward at 0.85 and below (down to 0.1) is entirely non-finite, so it is deterministic and
+  sigma-dependent, not a streaming or state problem. `numerics.ditF16=false` is finite and gives a coherent image. The F16 loop is about
+  1.6x faster per forward (3.3 s against 5.4 s warm). Not bisected to a tensor: the first thing to check is the modulation and gate
+  outputs of the AdaLN-Zero linears and the residual damp, which a model without a pooled vector reaches at a different scale than Flux.1.
+  `FluxConfig.LongCatImage` sets `AllowF16Loop = false`. `LongCatImagePipeline` logs per-stage `non-finite` counts under `diagnostics.logLevel=debug`.
 - **YaRN RoPE needs HF's dimension-index ramp + `attention_factor` mscale** (Lens: 1.3466×), not a
   wavelength ramp.
 - **Phi head_dim=96** (non-power-of-two) hit an infinite CUDA fallback recursion; pad the flash-attn
