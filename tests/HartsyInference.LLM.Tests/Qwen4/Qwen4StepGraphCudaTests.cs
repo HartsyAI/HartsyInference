@@ -9,6 +9,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// one attention layer, the file's weight types, experts resident): the same weights and prompt give the same hidden rows bit for bit, step by
 /// step, because the graph replays the eager step's kernels; across the selection budget the steps fall back to eager and still agree.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class Qwen4StepGraphCudaTests
 {
     [CudaFact]

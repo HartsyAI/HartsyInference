@@ -12,6 +12,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// layers (the file's weight types, experts resident) runs its layers and the final mixer read eagerly and as a replayed graph, from the same
 /// state, and the two must agree bit for bit; then both are timed. Opt-in (<c>HARTSY_QWEN4_STEP_GRAPH=1</c>); prints the times.</summary>
 [Trait("Category", "GpuBenchmark")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class Qwen4StepGraphCudaBenchmark(ITestOutputHelper output)
 {
     private const int Layers = 8, Prompt = 20, Steps = 50;

@@ -15,6 +15,7 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 /// match the CPU backend on the same weights within <see cref="Tolerance"/>, on one stage and on two stages (two CUDA backends on the one
 /// device), with and without a host expert offload attached. A machine with no CUDA device reports each as skipped.</summary>
 [Trait("Category", "GpuIntegration")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class Qwen4CudaStreamParityTests
 {
     private const float Tolerance = 1e-3f;

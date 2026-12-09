@@ -16,6 +16,7 @@ public sealed partial class Qwen4Model
     private readonly Dictionary<IBackend, ulong> _devicePos = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<IBackend, (Tensor Cos, Tensor Sin)> _ropeFull = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<int, StepSegment> _segments = [];
+    private readonly HashSet<int> _warmSegments = [];
     private Qwen4DecodeState? _segmentState;
     private int _ropeGeneration;
     private bool _stepGraphFailed;
@@ -126,11 +127,14 @@ public sealed partial class Qwen4Model
                 int to = from + 1;
                 while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to)) to++;
                 bool last = to == _cfg.NumLayers && ReferenceEquals(be, _outBackend);
-                output = RunSegment(st, be, from, to, last, host);
-                if (!last)
+                output = RunSegment(st, be, from, to, last, host, out bool owned);
+                if (!last || owned)
                 {
-                    host = ReadSegmentOutput(be, output);
+                    float[] rows = ReadSegmentOutput(be, output);
+                    if (owned) output.Dispose();
                     output = null;
+                    if (last) return rows;
+                    host = rows;
                 }
                 from = to;
             }
@@ -141,7 +145,6 @@ public sealed partial class Qwen4Model
                 (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
                 using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
             }
-            StepGraphReplays++;
             // The output belongs to the captured segment: read it, never dispose it.
             return ReadSegmentOutput(_outBackend, output);
         }
@@ -155,8 +158,23 @@ public sealed partial class Qwen4Model
     /// <summary>Runs layers <paramref name="from"/>..<paramref name="to"/>-1 (and the final read when <paramref name="last"/>) from the host row
     /// <paramref name="input"/>: replays the segment's graph, or captures it and launches it. Returns the segment's output tensor, owned by
     /// the segment.</summary>
-    private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[] input)
+    private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[] input, out bool owned)
     {
+        owned = false;
+        if (_warmSegments.Add(from))
+        {
+            // The first step of a sequence runs the segment eagerly: every weight and scratch buffer it touches is then resident, so the
+            // capture on the next step records no upload or allocation outside its arena.
+            owned = true;
+            Tensor x = HostMath.Tensor(input, 1, _n, _d);
+            x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
+            if (!last) return x;
+            using (x)
+            {
+                (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
+                return finalRows;
+            }
+        }
         int key = Generations(st, from, to);
         if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
         {
@@ -198,9 +216,11 @@ public sealed partial class Qwen4Model
             _segments[from] = segment;
             // The capture ran the host bookkeeping (the attention rows); the launch runs the device work of this step.
             be.LaunchGraph(graph);
+            StepGraphReplays++;
             return output;
         }
         be.LaunchGraph(segment.Graph!);
+        StepGraphReplays++;
         for (int i = from; i < to; i++)
             if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow();
         return segment.Output!;
@@ -243,6 +263,7 @@ public sealed partial class Qwen4Model
     {
         foreach (StepSegment segment in _segments.Values) segment.Dispose();
         _segments.Clear();
+        _warmSegments.Clear();
         _segmentState = null;
     }
 
