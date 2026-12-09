@@ -20,4 +20,4 @@
 - No parity against the RTX 3060 PC run and no upstream reference image.
 - The 4090 log has no `Ovis-Image streaming` line, so the DiT stayed resident.
 
-PNG files are not in this commit; their sha256 is in `png-sha256.txt`. Logs, GPU samples (5 s) and the run script are under `logs/`.
+PNG stills are in `images/` (R1, R2, R3). Their sha256 is in `png-sha256.txt` and `images/SHA256SUMS`. Logs, GPU samples (5 s) and the run script are under `logs/`.
