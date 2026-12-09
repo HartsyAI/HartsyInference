@@ -13,7 +13,7 @@ using Xunit.Abstractions;
 namespace HartsyInference.LLM.Tests.Moe;
 
 /// <summary>Microseconds per single-token MoE call at the Qwen4-35B-A3B shape (hidden 2048, 256 experts, top 8, expert width 512, shared
-/// width 512; Q4_K routed experts, Q8_0 shared expert, F32 router), one layer resident on CUDA, warm, averaged over thousands of calls: the
+/// width 512; Q4_K gate/up with Q4_K or Q5_K down, or Q5_K gate/up with Q6_K down (the GGUF mixes); Q8_0 shared expert, F32 router), one layer resident on CUDA, warm, averaged over thousands of calls: the
 /// whole block on each route it can take, and each backend op of the device-routed route on its own. A measurement, not a gate. Run under
 /// the GPU lock with nothing else on the card.</summary>
 [Trait("Category", "GpuBenchmark")]
@@ -23,12 +23,16 @@ public sealed class Qwen4MoeDecodeBenchTests(ITestOutputHelper output)
     private const int Hidden = 2048, Experts = 256, TopK = 8, Inter = 512, SharedInter = 512;
     private const int Warmup = 200, Calls = 3000, Inputs = 64;
 
-    [Fact]
-    public void SingleTokenMoe_MicrosecondsPerCall()
+    [Theory]
+    [InlineData("Q4_K", "Q4_K")]
+    [InlineData("Q4_K", "Q5_K")]
+    [InlineData("Q5_K", "Q6_K")]
+    public void SingleTokenMoe_MicrosecondsPerCall(string gateUp, string down)
     {
         if (!DeviceProbe.CudaReady) { output.WriteLine($"SKIPPED: no usable CUDA device ({DeviceProbe.CudaFailure}); benchmark did not run."); return; }
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, DType.Q4_K, DType.Q4_K, DType.Q8_0, patterns: 16, seed: 7);
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter, Type(gateUp), Type(down), DType.Q8_0, patterns: 16, seed: 7);
+        output.WriteLine($"gate/up {gateUp}, down {down}, shared Q8_0");
         MoeFeedForward block = layer.Load(cuda);
         using Tensor x = Qwen4MoeLayerFixture.Input(1, Hidden, 11);
         Assert.True(block.CanRunIndexed(cuda), "The synthetic layer must take the device-routed path.");
@@ -106,6 +110,14 @@ public sealed class Qwen4MoeDecodeBenchTests(ITestOutputHelper output)
             w[b + "shared_expert.down_proj.weight"], w[b + "shared_expert_gate.weight"], Gelu: false);
         Time("MoeExpertsFused (routed + shared + weighted sum)", cuda, () => Fresh(shared.Shape, t => cuda.MoeExpertsFused(t, x, idx, wts, fused, TopK)));
     }
+
+    private static DType Type(string name) => name switch
+    {
+        "Q4_K" => DType.Q4_K,
+        "Q5_K" => DType.Q5_K,
+        "Q6_K" => DType.Q6_K,
+        _ => throw new ArgumentOutOfRangeException(nameof(name), name, "No such case type."),
+    };
 
     private static void Fresh(TensorShape shape, Action<Tensor> op)
     {

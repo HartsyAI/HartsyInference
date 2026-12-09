@@ -22,12 +22,29 @@ public sealed class Qwen4PackedQ8CachedDecodeTests
     [CudaFact]
     public void Cuda_PackedQ8_0_ResidentExperts_TakeTheFusedStage_CachedMatchesEightRowRecompute()
     {
-        int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny")))[..8];
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(Qwen4PackedQ8Tests.Dir, null);
         Assert.True(Qwen4PackedQ8Tests.PackMatrices(loaded) > 0, "no matrix was packed");
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-        using Qwen4Model q8 = Qwen4Model.FromWeights(LlmPlacement.Single(cuda, loaded.Config.NumLayers), loaded,
-            new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true });
+        AssertFusedAndCachedMatches(LlmPlacement.Single(cuda, loaded.Config.NumLayers), loaded);
+    }
+
+    /// <summary>The engine's split load (TextService.LoadQwen4Split): two stages, each on its own backend (two on one card here), each stage's
+    /// weights resident and its experts preloaded per projection on that stage's backend. Every MoE layer must still take the fused stage.</summary>
+    [CudaFact]
+    public void Cuda_PackedQ8_0_TwoStageSplit_EveryLayerTakesTheFusedStage_CachedMatchesEightRowRecompute()
+    {
+        Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(Qwen4PackedQ8Tests.Dir, null);
+        Assert.True(Qwen4PackedQ8Tests.PackMatrices(loaded) > 0, "no matrix was packed");
+        int layers = loaded.Config.NumLayers, half = layers / 2;
+        using CudaBackend first = new(0, CudaPtxDirectory.Resolve());
+        using CudaBackend second = new(0, CudaPtxDirectory.Resolve());
+        AssertFusedAndCachedMatches(new LlmPlacement([new LlmStage(first, 0, half), new LlmStage(second, half, layers)]), loaded);
+    }
+
+    private static void AssertFusedAndCachedMatches(LlmPlacement placement, Qwen4Weights loaded)
+    {
+        int[] ids = Qwen4CachedDecodeTests.SequenceOf(Qwen4EngineParityTests.ReadIds(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Qwen4", "tiny")))[..8];
+        using Qwen4Model q8 = Qwen4Model.FromWeights(placement, loaded, new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true });
         int moeLayers = 0;
         for (int i = 0; i < q8.LayerCount; i++)
         {

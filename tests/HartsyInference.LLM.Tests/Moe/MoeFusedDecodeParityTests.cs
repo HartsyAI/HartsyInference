@@ -9,9 +9,9 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.LLM.Tests.Moe;
 
-/// <summary>The fused MoE decode stage (<see cref="Core.Backends.IBackend.MoeExpertsFused"/>) against the separate expert-indexed ops on CUDA, at the
+/// <summary>The fused MoE decode stage (<see cref="Core.Backends.IBackend.MoeExpertsFused"/>) against the separate expert-indexed ops and the host-routed loop on CUDA, at the
 /// Qwen4-35B-A3B layer widths (hidden 2048, top 8, expert and shared width 512) with 32 distinct experts: T = 1 and T = 8, Q4_K experts with a
-/// Q8_0 shared expert (the Qwen4 GGUF), Q4_K gate/up with Q6_K down, Q8_0 and Q6_K throughout, a wider shared expert without its gate, and no
+/// Q8_0 shared expert (the Qwen4 GGUF), Q4_K gate/up with Q6_K down, Q8_0, Q5_K and Q6_K throughout, the Qwen4 GGUF's Q4_K/Q5_K and Q5_K/Q6_K gate-up/down mixes, a wider shared expert without its gate, and no
 /// shared expert. Token 0's router logits carry exact ties across the
 /// top-8 boundary, which both paths must break the same way (lowest index), and a repeated fused call must be bit-identical.</summary>
 [Trait("Category", "GpuIntegration")]
@@ -24,6 +24,10 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
     // ordered differently, so the outputs agree to F32 rounding.
     private const double Tolerance = 2e-5;
 
+    // The host-routed loop runs each expert through the dense decode GEMV on the same Q8_1 activations and sums the experts in expert order
+    // through scatter-adds, not in slot order.
+    private const double HostTolerance = 1e-4;
+
     // gate/up, down, shared expert type, tokens, shared width (0: no shared expert), shared sigmoid gate.
     public static TheoryData<string, string, string, int, int, bool> Cases => new()
     {
@@ -35,6 +39,12 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
         { "Q6_K", "Q6_K", "Q6_K", 3, SharedInter, true },
         { "Q4_K", "Q4_K", "Q8_0", 2, 1024, false },
         { "Q4_K", "Q4_K", "Q8_0", 4, 0, false },
+        // The user's Qwen4 GGUF: Q4_K gate/up with Q5_K down (30 layers), Q5_K gate/up with Q6_K down (10 layers), Q8_0 shared.
+        { "Q4_K", "Q5_K", "Q8_0", 1, SharedInter, true },
+        { "Q4_K", "Q5_K", "Q8_0", 8, SharedInter, true },
+        { "Q5_K", "Q6_K", "Q8_0", 1, SharedInter, true },
+        { "Q5_K", "Q6_K", "Q8_0", 8, SharedInter, true },
+        { "Q5_K", "Q5_K", "Q5_K", 2, SharedInter, true },
     };
 
     [Theory]
@@ -51,9 +61,12 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
         Assert.True(block.CanRunIndexed(cuda), "The layer must take the device-routed path (experts resident as stacks).");
         Assert.True(block.CanRunFused(cuda, tokens), "The fused stage must cover this layer.");
 
-        float[] indexed, fused, again;
+        float[] host, indexed, fused, again;
         try
         {
+            KnobStore.Set(EngineKnobs.MoeIndexed, false);
+            host = Run(block, cuda, x, tokens);
+            KnobStore.Set(EngineKnobs.MoeIndexed, true);
             KnobStore.Set(EngineKnobs.MoeFused, false);
             indexed = Run(block, cuda, x, tokens);
             KnobStore.Set(EngineKnobs.MoeFused, true);
@@ -63,15 +76,21 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
         finally
         {
             KnobStore.Clear(EngineKnobs.MoeFused);
+            KnobStore.Clear(EngineKnobs.MoeIndexed);
         }
 
-        double scale = 0, worst = 0;
+        double scale = 0, worst = 0, worstHost = 0;
         foreach (float v in indexed) scale = Math.Max(scale, Math.Abs(v));
-        for (int i = 0; i < indexed.Length; i++) worst = Math.Max(worst, Math.Abs(indexed[i] - fused[i]));
+        for (int i = 0; i < indexed.Length; i++)
+        {
+            worst = Math.Max(worst, Math.Abs(indexed[i] - fused[i]));
+            worstHost = Math.Max(worstHost, Math.Abs(host[i] - fused[i]));
+        }
         AssertTieBreak(cuda, layer, x, tokens);
-        output.WriteLine($"{gateUp}/{down}/{shared} (shared width {sharedInter}, gate {sharedGate}), T={tokens}: max |fused - indexed| = {worst:E3}, max |indexed| = {scale:E3}, relative {worst / scale:E3}");
+        output.WriteLine($"{gateUp}/{down}/{shared} (shared width {sharedInter}, gate {sharedGate}), T={tokens}: max |fused - indexed| = {worst:E3}, max |indexed| = {scale:E3}, relative {worst / scale:E3}; against the host-routed loop {worstHost / scale:E3}");
         Assert.True(scale > 0, "The indexed output is all zeros.");
         Assert.True(worst <= Tolerance * scale, $"Fused differs from indexed by {worst / scale:E3} of the output scale (bound {Tolerance:E1}).");
+        Assert.True(worstHost <= HostTolerance * scale, $"Fused differs from the host-routed loop by {worstHost / scale:E3} of the output scale (bound {HostTolerance:E1}).");
         Assert.Equal(fused, again);
     }
 
@@ -91,6 +110,7 @@ public sealed class MoeFusedDecodeParityTests(ITestOutputHelper output)
     private static DType Type(string name) => name switch
     {
         "Q4_K" => DType.Q4_K,
+        "Q5_K" => DType.Q5_K,
         "Q6_K" => DType.Q6_K,
         "Q8_0" => DType.Q8_0,
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, "No such case type."),
