@@ -1522,6 +1522,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         EnableNativeFp4Gemm = EngineKnobs.Fp4Native.Value ?? false;
         CacheResidentCasts = EngineKnobs.ResidentCastCache.Value;
         EnableStaticFp8InputScale = EngineKnobs.Fp8StaticInputScale.Value;
+        _fp8CastLadderKnob = EngineKnobs.Fp8CastLadder.Value;
         EnableModulateEmitFp8 = EngineKnobs.ModulateEmitFp8.Value;
         EnableW8A8 = EngineKnobs.W8a8.Value;
         HighPrecisionGemm = EngineKnobs.HighPrecisionGemm.Value;
@@ -7926,6 +7927,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Test seam: forces <see cref="CastFp8ToBf16"/> onto the ladder, so a test can run both routes on one card.</summary>
     internal bool ForceFp8Bf16CastLadderForTest { get; set; }
 
+    /// <summary><c>numerics.fp8CastLadder</c>, read at construction: the old ladder on every card, so one build can A/B the two routes.</summary>
+    private readonly bool _fp8CastLadderKnob;
+
     private long _fp8Bf16InPlaceCasts, _fp8Bf16LadderCasts;
 
     // Route visibility: the first route of a model logs at info, a fallback to the ladder on a card that should take the in-place route
@@ -7947,7 +7951,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         string device = $"SM {sm / 10}.{sm % 10}";
         if (route == Fp8Bf16CastRoute.InPlace)
             return ($"[Cuda] fp8->BF16 weight cast: in-place ({device}).", false);
-        string reason = nativeFp8Device ? "native fp8 card" : forceLadder ? "forced by test" : !hasInPlaceKernel ? "no moe_prefill kernel"
+        string reason = nativeFp8Device ? "native fp8 card" : forceLadder ? "forced by numerics.fp8CastLadder or the test seam" : !hasInPlaceKernel ? "no moe_prefill kernel"
             : destination % 16 != 0 ? "unaligned destination" : "unknown";
         if (nativeFp8Device || forceLadder)
             return ($"[Cuda] fp8->BF16 weight cast: ladder ({device}; {reason}).", false);
@@ -7990,7 +7994,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         bool nativeFp8Device = CudaArch.HasFp8TensorCores(_context.Sm);
         bool hasKernel = _kernels!.HasCastF16ToBf16InPlace;
-        bool force = ForceFp8Bf16CastLadderForTest;
+        bool force = ForceFp8Bf16CastLadderForTest || _fp8CastLadderKnob;
         Fp8Bf16CastRoute route = PlanFp8Bf16Cast(nativeFp8Device, hasKernel, output, force);
         bool fallback = route == Fp8Bf16CastRoute.Ladder && !nativeFp8Device && !force;
         if (fallback ? Interlocked.CompareExchange(ref _fp8Bf16FallbackWarned, 1, 0) == 0
@@ -9594,12 +9598,29 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         (long skippedBefore, long skippedBytesBefore) = GpuTransferHelper.PreloadSkipped();
         // The weights that went up from the host, the only ones a full device may take back: an activation promoted in place has no host copy.
         List<Tensor> fromHostWeights = [];
+        bool trace = HartsyInference.Core.Logging.Logs.MinLevel <= HartsyInference.Core.Logging.LogLevel.Debug;
+        int index = 0;
         foreach (Tensor weight in weights)
         {
             // Only weights this call actually uploaded are rollback candidates — one already resident from
             // an earlier phase (or from vram.keepModels) is not ours to free. PreloadWeight reports this
             // itself so ownership is decided by the same lookup that does the registration.
-            if (GpuTransferHelper.PreloadWeight(weight, out bool fromHost))
+            bool ours, fromHost;
+            try
+            {
+                ours = GpuTransferHelper.PreloadWeight(weight, out fromHost);
+            }
+            catch (Exception) when (TracePreloadFailure(index, weight, uploaded.Count))
+            {
+                throw;   // unreachable: the filter logs and declines
+            }
+            if (trace)
+            {
+                HartsyInference.Core.Logging.Logs.Debug(DescribePreloadStep($"[Cuda] preload #{index}", weight,
+                    ours ? fromHost ? "uploaded" : "promoted" : "already resident", ReadDeviceMemoryForTrace()));
+            }
+            index++;
+            if (ours)
             {
                 uploaded.Add(weight);
                 if (fromHost)
@@ -9656,6 +9677,38 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     private static int _preloadSkipWarned;
+
+    /// <summary>One preload trace line: the weight (tensors carry no name, so its position in the batch, dtype and shape), the bytes it asked
+    /// for, what happened, and the device reading after it: driver free, the stream-ordered pool's reserved and handed-out bytes, and the
+    /// residency cache's weight and activation bytes. Grep <c>[Cuda] preload #</c>.</summary>
+    internal static string DescribePreloadStep(string prefix, Tensor weight, string outcome, DeviceMemoryUsage memory) =>
+        $"{prefix} {weight.DType.Name} {weight.Shape} requested {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(weight.DType.ComputeByteCount(weight.ElementCount))}"
+        + $" ({weight.DType.ComputeByteCount(weight.ElementCount)} B), {outcome}; {memory.Describe()}"
+        + $" [free {memory.FreeBytes} B, pool reserved {memory.PoolReservedBytes} B, pool used {memory.PoolUsedBytes} B]";
+
+    /// <summary>The device reading for the preload trace, read without entering an op (the preload may already be inside one).</summary>
+    private DeviceMemoryUsage ReadDeviceMemoryForTrace()
+    {
+        (long free, long total) = CudaMemory.GetMemInfo();
+        (long reserved, long used) = GetMemPoolUsage();
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+    }
+
+    /// <summary>Exception filter for a failed preload: logs the weight that failed with the same figures as the trace, then declines, so the
+    /// exception propagates untouched to the rollback. At Info: a failure is rare and this is the line an A/B compares.</summary>
+    private bool TracePreloadFailure(int index, Tensor weight, int uploadedCount)
+    {
+        try
+        {
+            HartsyInference.Core.Logging.Logs.Info(DescribePreloadStep($"[Cuda] preload FAILED at #{index} after {uploadedCount} uploaded:",
+                weight, "allocation refused", ReadDeviceMemoryForTrace()));
+        }
+        catch
+        {
+            // A diagnostic must never replace the real failure.
+        }
+        return false;
+    }
 
     /// <summary>Runs a preload pass; if it throws, frees every weight it reported as uploaded, then rethrows.</summary>
     private static void PreloadWithRollback(Action<List<Tensor>> pass)

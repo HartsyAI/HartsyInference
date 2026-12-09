@@ -63,6 +63,21 @@ public sealed class Fp8Bf16CastPlanTests
                 + "peak staging 462.0 MB); host time is allocation and enqueue, not GPU time.",
             CudaBackend.DescribeFp8Bf16CastCounts(200, 3, 12.5, 1.0, 462L * 1024 * 1024));
 
+    [Fact]
+    public void ThePreloadTraceNamesTheWeightItsBytesAndTheDeviceReading()
+    {
+        using Tensor weight = new(new TensorShape(8192, 8192), DType.F8E4M3);
+        string line = CudaBackend.DescribePreloadStep("[Cuda] preload #7", weight, "uploaded",
+            new HartsyInference.Core.Backends.DeviceMemoryUsage(44L << 20, 11911L << 20, 96L << 20, 32L << 20, 9000L << 20, 0));
+        Assert.StartsWith("[Cuda] preload #7 F8_E4M3 [8192, 8192] ", line);
+        Assert.Contains("requested 64 MB (67108864 B), uploaded; free 44 MB of 11911 MB, pool reserved 96 MB (used 32 MB), weights 9000 MB", line);
+        Assert.EndsWith($"[free {44L << 20} B, pool reserved {96L << 20} B, pool used {32L << 20} B]", line);
+    }
+
+    [Fact]
+    public void TheLadderKnobDefaultsOff() =>
+        Assert.False(HartsyInference.Core.Configuration.EngineKnobs.Fp8CastLadder.Value);
+
     /// <summary>On a native-fp8 card an aligned per-tensor fp8 weight with an F32 activation passes the native GEMM gate, so its Linear
     /// never reaches the cast at all; a weight the gate refuses (marked to skip it) does, and keeps the ladder there.</summary>
     [Fact]
