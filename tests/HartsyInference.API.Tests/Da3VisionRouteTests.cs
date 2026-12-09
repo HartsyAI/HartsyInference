@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using HartsyInference.Tests;
+using HartsyInference.Tests.Shared;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -93,18 +94,48 @@ public sealed class Da3VisionRouteTests : IAsyncLifetime
         foreach (JsonElement view in views) AssertResult(view);
     }
 
-    private static void AssertResult(JsonElement result)
+    // The success path on random SMALL-shaped weights, so it runs on CI: a 144x4 image comes back in its own size with intrinsics scaled to it.
+    [Fact]
+    public async Task RandomWeights_OneImageAndTwoViewsComeBackSourceSized()
+    {
+        object Stripes(int shift)
+        {
+            byte[] rgb = new byte[144 * 4 * 3];
+            for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)((i / 3 % 144 * 255 / 144 + shift + i % 3 * 60 + i / (3 * 144) * 40) % 256);
+            return new { rgb = Convert.ToBase64String(rgb), width = 144, height = 4 };
+        }
+
+        HttpResponseMessage one = await _http.PostAsJsonAsync("/v1/native/vision",
+            new { model = "da3-s", modelPath = Da3RandomWeights.SmallCheckpoint(), request = new { image = Stripes(0), mode = "Depth" } });
+        HttpResponseMessage two = await _http.PostAsJsonAsync("/v1/native/vision/sequence", new
+        {
+            model = "da3-s", modelPath = Da3RandomWeights.SmallCheckpoint(),
+            request = new { images = new[] { Stripes(0), Stripes(37) }, mode = "Depth", kind = "Views" },
+        });
+
+        Assert.Equal(HttpStatusCode.OK, one.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, two.StatusCode);
+        using JsonDocument oneBody = JsonDocument.Parse(await one.Content.ReadAsStringAsync());
+        using JsonDocument twoBody = JsonDocument.Parse(await two.Content.ReadAsStringAsync());
+        AssertResult(oneBody.RootElement, 144, 4);
+        JsonElement[] views = [.. twoBody.RootElement.GetProperty("views").EnumerateArray()];
+        Assert.Equal(2, views.Length);
+        foreach (JsonElement view in views) AssertResult(view, 144, 4);
+    }
+
+    private static void AssertResult(JsonElement result, int width = Width, int height = Height)
     {
         JsonElement depthMap = result.GetProperty("depthMap");
         Assert.Equal("Relative", depthMap.GetProperty("kind").GetString(), ignoreCase: true);
         JsonElement values = depthMap.GetProperty("values");
-        Assert.Equal([Height, Width], values.GetProperty("shape").EnumerateArray().Select(e => e.GetInt32()));
+        Assert.Equal([height, width], values.GetProperty("shape").EnumerateArray().Select(e => e.GetInt32()));
         byte[] data = Convert.FromBase64String(values.GetProperty("data").GetString()!);
-        Assert.Equal(Width * Height * 4, data.Length);
+        Assert.Equal(width * height * 4, data.Length);
         for (int i = 0; i < data.Length; i += 4) Assert.True(BitConverter.ToSingle(data, i) > 0);
         JsonElement camera = result.GetProperty("camera");
-        Assert.Equal(Width / 2.0, camera.GetProperty("cx").GetDouble(), 6);
-        Assert.Equal(Width, camera.GetProperty("width").GetInt32());
+        Assert.Equal(width / 2.0, camera.GetProperty("cx").GetDouble(), 6);
+        Assert.Equal(height / 2.0, camera.GetProperty("cy").GetDouble(), 6);
+        Assert.Equal(width, camera.GetProperty("width").GetInt32());
         Assert.Equal(12, camera.GetProperty("worldToCamera").GetArrayLength());
     }
 }

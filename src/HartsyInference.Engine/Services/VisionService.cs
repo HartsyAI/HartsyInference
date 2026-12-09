@@ -104,7 +104,7 @@ public sealed class VisionService : IVisionService, IDisposable
                     VisionMode.Embed => Embed(spec, request),
                     VisionMode.Detect => Detect(spec, request, cancel),
                     VisionMode.Segment => Segment(spec, request, cancel),
-                    VisionMode.Depth => Depth(spec, request),
+                    VisionMode.Depth => Depth(spec, request, cancel),
                     VisionMode.Edge => Edge(spec, request),
                     VisionMode.Lineart => LineartMode(spec, request),
                     VisionMode.Normal => Normal(spec, request),
@@ -293,9 +293,9 @@ public sealed class VisionService : IVisionService, IDisposable
     }
 
     /// <summary>Depth-Anything-V2: relative-depth grayscale map, min-max normalized to [0,1].</summary>
-    private VisionResult Depth(ModelSpec spec, VisionRequest request)
+    private VisionResult Depth(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
-        if (IsDepthAnything3(spec)) return RunDepthAnything3(spec, [request.Image], CancellationToken.None)[0];
+        if (IsDepthAnything3(spec)) return RunDepthAnything3(spec, [request.Image], cancel)[0];
         string path = RequirePath(spec, "depth-anything");
         DepthAnythingV2Model model = GetOrLoad(_depthCache, path, () =>
         {

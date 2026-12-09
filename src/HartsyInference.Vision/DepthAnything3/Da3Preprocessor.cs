@@ -5,7 +5,7 @@ namespace HartsyInference.Vision.DepthAnything3;
 
 /// <summary>Depth Anything 3's input processing (upstream <c>InputProcessor</c>, <c>upper_bound_resize</c>): scale so the longest side is <c>processRes</c> (default 504;
 /// OpenCV cubic when enlarging, area averaging when shrinking), round each side to the nearest multiple of 14 with a second small resize (ties go up), then ImageNet
-/// mean/std. Views of different sizes are centre-cropped to the smallest height and width. Each resize rounds to 8 bits, as the PIL images between upstream's steps do.</summary>
+/// mean/std. <c>VisionService</c> refuses views of different sizes; this class would centre-crop them to the smallest height and width, as upstream does. Each resize rounds to 8 bits, as the PIL images between upstream's steps do.</summary>
 public sealed class Da3Preprocessor
 {
     /// <summary>Upstream's default <c>process_res</c>.</summary>
