@@ -135,13 +135,10 @@ internal sealed class Qwen4PleLayer
         }
 
         // Key and value from the embedding; query from the stream; gate per stream.
-        float[] keyN = new float[T * _D], value = new float[T * _d], gv = new float[T * _D];
-        for (int t = 0; t < T; t++)
-        {
-            float[] key = MatVec(_keyProj, _D, _E, emb.AsSpan(t * _E, _E));
-            RmsGroup(key, keyN.AsSpan(t * _D, _D), _normKey);
-            MatVec(_valueProj, _d, _E, emb.AsSpan(t * _E, _E)).CopyTo(value.AsSpan(t * _d, _d));
-        }
+        float[] keyN = new float[T * _D], gv = new float[T * _D];
+        float[] key = Transformer.HostMath.Linear(emb, _keyProj, T, _E, _D);
+        float[] value = Transformer.HostMath.Linear(emb, _valueProj, T, _E, _d);
+        for (int t = 0; t < T; t++) RmsGroup(key.AsSpan(t * _D, _D), keyN.AsSpan(t * _D, _D), _normKey);
         for (int t = 0; t < T; t++)
         {
             float[] query = new float[_D];
@@ -215,18 +212,6 @@ internal sealed class Qwen4PleLayer
             return;
         }
         throw new ArgumentOutOfRangeException(nameof(flat), $"Table row {flat} is outside the n-gram table.");
-    }
-
-    private float[] MatVec(float[] w, int rows, int cols, ReadOnlySpan<float> x)
-    {
-        float[] y = new float[rows];
-        for (int r = 0; r < rows; r++)
-        {
-            float s = 0;
-            for (int c = 0; c < cols; c++) s += w[r * cols + c] * x[c];
-            y[r] = s;
-        }
-        return y;
     }
 
     /// <summary>RMSNorm over each <c>d</c>-group of <paramref name="x"/>, then <c>(1 + w)</c> over the full <c>D</c> vector.</summary>

@@ -758,12 +758,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         float[] hcNorm = _w[hc + "hc_norm.weight"], down = _w[hc + "input_mix_weight_down.weight"], up = _w[hc + "input_mix_weight_up.weight"];
         float[] injectWeight = inject is null ? [] : _w[hc + "block_inject_weight.weight"];
-        float[] scratch = new float[GatedResidualHost.ScratchLength(_n, _d, _r)];
-        for (int t = 0; t < T; t++)
-        {
-            GatedResidualHost.Read(x.AsSpan(t * _D, _D), _n, _d, _r, _cfg.RmsNormEps, hcNorm, down, up, injectWeight,
-                mixed.AsSpan(t * _d, _d), inject is null ? Span<float>.Empty : inject.AsSpan(t * _n, _n), scratch);
-        }
+        GatedResidualHost.ReadRows(x.AsSpan(0, T * _D), T, _n, _d, _r, _cfg.RmsNormEps, hcNorm, down, up, injectWeight,
+            mixed.AsSpan(0, T * _d), inject is null ? Span<float>.Empty : inject.AsSpan(0, T * _n));
     }
 
     /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.</summary>

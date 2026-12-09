@@ -41,19 +41,14 @@ public static class GatedResidualHost
             float inv = (float)(1.0 / Math.Sqrt(ss / d + eps));
             for (int c = 0; c < d; c++) xn[g * d + c] = x[g * d + c] * inv * (1f + hcNorm[g * d + c]);
         }
+        // The two low-rank products are the cost of a read (2 * r * D multiply-adds); each element is one HostMath.Dot.
         for (int j = 0; j < r; j++)
         {
-            float s = 0;
-            for (int k = 0; k < D; k++) s += down[j * D + k] * xn[k];
-            float z = s / n;
+            float z = HostMath.Dot(xn, down.Slice(j * D, D)) / n;
             lowRank[j] = z / (1f + MathF.Exp(-z));
         }
         for (int j = 0; j < D; j++)
-        {
-            float s = 0;
-            for (int k = 0; k < r; k++) s += up[j * r + k] * lowRank[k];
-            gate[j] = 1f / (1f + MathF.Exp(-s));
-        }
+            gate[j] = 1f / (1f + MathF.Exp(-HostMath.Dot(lowRank, up.Slice(j * r, r))));
         for (int c = 0; c < d; c++)
         {
             float s = 0;
@@ -63,11 +58,66 @@ public static class GatedResidualHost
         if (inject.Length > 0)
         {
             for (int g = 0; g < n; g++)
+                inject[g] = 2f / (1f + MathF.Exp(-(HostMath.Dot(xn, injectWeight.Slice(g * D, D)) / n)));
+        }
+    }
+
+    /// <summary><see cref="Read"/> for <paramref name="rows"/> stream rows at once, with the low-rank products spread across cores
+    /// (<see cref="HostMath.Linear"/>). Every element is the same <see cref="HostMath.Dot"/> as in <see cref="Read"/>, so a row's
+    /// result is the same bit for bit whichever of the two computes it.</summary>
+    /// <param name="x">The stream rows, <c>rows * n * d</c> values.</param>
+    /// <param name="mixed">Receives the sublayer inputs, <c>rows * d</c> values.</param>
+    /// <param name="inject">Receives the write weights, <c>rows * n</c> values; empty for the final mixer (then <paramref name="injectWeight"/> is empty too).</param>
+    public static void ReadRows(ReadOnlySpan<float> x, int rows, int n, int d, int r, float eps, ReadOnlySpan<float> hcNorm,
+        ReadOnlySpan<float> down, ReadOnlySpan<float> up, ReadOnlySpan<float> injectWeight, Span<float> mixed, Span<float> inject)
+    {
+        int D = n * d;
+        Check(x.Length == rows * D, nameof(x), rows * D);
+        Check(hcNorm.Length == D, nameof(hcNorm), D);
+        Check(down.Length == r * D, nameof(down), r * D);
+        Check(up.Length == D * r, nameof(up), D * r);
+        Check(mixed.Length == rows * d, nameof(mixed), rows * d);
+        if (!inject.IsEmpty)
+        {
+            Check(inject.Length == rows * n, nameof(inject), rows * n);
+            Check(injectWeight.Length == n * D, nameof(injectWeight), n * D);
+        }
+        float[] xn = new float[rows * D];
+        for (int t = 0; t < rows; t++)
+        {
+            for (int g = 0; g < n; g++)
+            {
+                int at = t * D + g * d;
+                double ss = 0;
+                for (int c = 0; c < d; c++) ss += (double)x[at + c] * x[at + c];
+                float inv = (float)(1.0 / Math.Sqrt(ss / d + eps));
+                for (int c = 0; c < d; c++) xn[at + c] = x[at + c] * inv * (1f + hcNorm[g * d + c]);
+            }
+        }
+        float[] lowRank = HostMath.Linear(xn, down, rows, D, r);
+        for (int i = 0; i < lowRank.Length; i++)
+        {
+            float z = lowRank[i] / n;
+            lowRank[i] = z / (1f + MathF.Exp(-z));
+        }
+        float[] gate = HostMath.Linear(lowRank, up, rows, r, D);
+        for (int t = 0; t < rows; t++)
+        {
+            for (int c = 0; c < d; c++)
             {
                 float s = 0;
-                for (int k = 0; k < D; k++) s += injectWeight[g * D + k] * xn[k];
-                inject[g] = 2f / (1f + MathF.Exp(-(s / n)));
+                for (int g = 0; g < n; g++)
+                {
+                    int at = t * D + g * d + c;
+                    s += 1f / (1f + MathF.Exp(-gate[at])) * xn[at];
+                }
+                mixed[t * d + c] = s / n;
             }
+        }
+        if (inject.Length > 0)
+        {
+            float[] raw = HostMath.Linear(xn, injectWeight, rows, D, n);
+            for (int i = 0; i < raw.Length; i++) inject[i] = 2f / (1f + MathF.Exp(-(raw[i] / n)));
         }
     }
 
