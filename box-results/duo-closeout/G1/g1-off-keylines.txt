@@ -1,0 +1,17 @@
+[INF] [DuoRecipe] Reading the int8 quantized repack in '/mnt/model-storage/scratch/duo-live/rel-int8/realization/merged'; no load-time merge.
+[INF] [DuoRecipe] Quantized repack: 200 int8 block linears, 0 widened to BF16 on the host for CUDA (NVIDIA GeForce RTX 4090, SM 8.9).
+[INF] [Qwen3-VL] Layer split: CUDA (NVIDIA GeForce RTX 4090, SM 8.9)[0,40) + CUDA (NVIDIA GeForce RTX 3060, SM 8.6)[40,64), about 293 MiB per layer with its KV.
+[INF] [Qwen3-VL] Mapped the quant cache '/mnt/model-storage/scratch/quant-io/cache/intent-q4_k.gguf' (16740 MB).
+[INF] [preload] stage 0 [0,40) kept=400 on its device.
+[INF] [preload] stage 1 [40,64) kept=242 on its device.
+[INF] [DuoConversation] Memory plan with the Intent's weights loaded: Realization on CUDA (NVIDIA GeForce RTX 4090, SM 8.9): needs 8.36 GB (history 6.10 GB), 10.63 GB available; recogniser 0.29 GB; Intent CUDA (NVIDIA GeForce RTX 4090, SM 8.9) 12.68 GB, CUDA (NVIDIA GeForce RTX 3060, SM 8.6) 8.38 GB.
+[INF] [DuoConversation] Memory plan: Realization on CUDA (NVIDIA GeForce RTX 4090, SM 8.9): needs 8.36 GB (history 6.10 GB), 9.22 GB available; recogniser 0.29 GB; Intent CUDA (NVIDIA GeForce RTX 4090, SM 8.9) 14.89 GB, CUDA (NVIDIA GeForce RTX 3060, SM 8.6) 9.93 GB.
+[INF] [DuoConversation] Realization memory plan: history 6.10 GB, denoise peak 8.36 GB, decode peak 16.92 GB with the decoder weights placed (9.69 GB) or 7.36 GB uploading them per operation (decode scratch 0.86 GB, headroom 0.27 GB); video decoder uploaded per operation (slower): a placed decode does not fit.
+open 203.3 s; Realization on CUDA (NVIDIA GeForce RTX 4090, SM 8.9): needs 8.36 
+[INF] [DuoConversation] Heard 10 words over 7 chunks: "Hello there. Please turn the lights on in the kitchen.".
+[WRN] [CudaMemory] OOM on async first attempt: requested=500.0 MB, free=28.4 MB, total=24082.4 MB (0.1% free)
+[WRN] [CudaMemory] OOM after async sync+pool-trim retry: requested=500.0 MB, free=508.4 MB, total=24082.4 MB (2.1% free)
+[ERR] video generation failed: HartsyInference.Core.Exceptions.OutOfVramException: Out of VRAM: the driver refused a 500 MB allocation; 508 MB of 24082 MB was free.
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 8:30.48
+	Maximum resident set size (kbytes): 37182280
+	Exit status: 1
