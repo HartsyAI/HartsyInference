@@ -522,6 +522,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         IReadOnlyList<Tensor?>? layerAddends = null)
     {
         ThrowIfDisposed();
+        if (_cfg.Bidirectional)
+        {
+            if (_cfg.Mla is not null || _cfg.Indexer is not null)
+                throw new NotSupportedException("Bidirectional attention is built for standard attention only; MLA and sparse-indexer attention are causal.");
+            if (posStart != 0 || cache.CurrentLength != 0 || !advanceCache)
+                throw new NotSupportedException("Bidirectional attention runs one prefill from an empty cache at position 0; a continued or chunked call is not defined.");
+        }
         int last = endLayer ?? _layers.Length;
         if (startLayer < 0 || last > _layers.Length || startLayer > last)
             throw new ArgumentException($"Invalid layer range [{startLayer}, {last}) for a stack of {_layers.Length}.");
@@ -988,6 +995,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         HartsyInference.LLM.Generation.DeviceSamplerConfig? sampler = null, ulong rngState = 0, ulong embedRow = 0)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         bool applyRepPenalty = repetitionPenalty != 1.0f && history != 0 && historyCount != 0;
         if (applyRepPenalty) backend.AppendTokenHistoryStep(history, historyCount, deviceTokenId);
 
@@ -1091,6 +1099,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         Tensor cosTable, Tensor sinTable, ulong devicePos, Tensor outHidden)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1114,6 +1123,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         Tensor cosTable, Tensor sinTable, ulong devicePos, Tensor outHidden)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1129,6 +1139,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     public Tensor ForwardBatchDecode(IBackend backend, Tensor embeds, ReadOnlySpan<int> positions, IKvCache[] caches)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Batched decode");
         if (_cfg.Indexer is not null) throw new NotSupportedException("Batched decode does not run sparse-attention indexer models.");
         int b = (int)embeds.Shape[1];
         if (positions.Length != b || caches.Length != b)
@@ -1297,6 +1308,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <paramref name="source"/>'s own disposal is the caller's — it may be borrowed, not owned, at the call
     /// site, and this helper neither knows nor assumes.</summary>
     private static Tensor MakeResident(IBackend backend, Tensor source) => ProjectionOps.MakeResident(backend, source);
+
+    /// <summary>Refuses a bidirectional model on a decode path that is causal-only (graph decode, batched decode).</summary>
+    private void RefuseBidirectional(string path)
+    {
+        if (_cfg.Bidirectional)
+            throw new NotSupportedException($"{path} is causal; a bidirectional model (TransformerConfig.Bidirectional) runs only through ForwardEmbeds prefill.");
+    }
 
     private void ThrowIfDisposed()
     {
@@ -2028,7 +2046,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 new KvAttentionCall
                 {
                     KvLength = posStart + t, QueryOffset = posStart, SlidingWindow = window, Softcap = _cfg.AttnLogitSoftcap,
-                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias,
+                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias, Bidirectional = _cfg.Bidirectional,
                 });
             blockBias?.Dispose();
             attn = NormHeads(backend, attn);
