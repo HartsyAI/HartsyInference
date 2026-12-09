@@ -114,6 +114,13 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run).</summary>
     internal void CommitReplayedRow() => Count++;
 
+    /// <summary>Takes back rows counted by a step whose device work never ran (a capture that failed); the buffers did not change.</summary>
+    internal void RollBackTo(int count)
+    {
+        if (count < 0 || count > Count) throw new ArgumentOutOfRangeException(nameof(count));
+        Count = count;
+    }
+
     /// <summary>Makes the host indexer live: feeds it every row appended so far (the pending hidden rows, read on the host once), so it
     /// continues as if it had taken each row as it came. Call before appending the call that needs the selection.</summary>
     internal void MakeIndexerLive()

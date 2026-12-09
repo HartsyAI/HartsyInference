@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
@@ -21,9 +23,9 @@ public sealed partial class Qwen4Model
     private int _ropeGeneration;
     private bool _stepGraphFailed;
 
-    /// <summary>Replays the decode step from captured graphs where the backend captures (CUDA). Off by default; the eager step is the same
-    /// device work, so the two give the same bits.</summary>
-    public bool UseStepGraph { get; set; }
+    /// <summary>Replays the decode step from captured graphs where the backend captures (CUDA); null follows
+    /// <see cref="EngineKnobs.Qwen4StepGraph"/>. The eager step is the same device work, so the two give the same bits.</summary>
+    public bool? UseStepGraph { get; set; }
 
     /// <summary>Steps replayed from a graph since the model was built; tests read it.</summary>
     internal long StepGraphReplays { get; private set; }
@@ -92,16 +94,25 @@ public sealed partial class Qwen4Model
     /// the host indexer selects).</summary>
     private bool StepGraphEligible(Qwen4DecodeState st)
     {
-        if (!UseStepGraph || _stepGraphFailed) return false;
-        int p = st.Length;
+        if (!(UseStepGraph ?? EngineKnobs.Qwen4StepGraph.Value) || _stepGraphFailed) return false;
         for (int i = 0; i < _cfg.NumLayers; i++)
+            if (DevicePosFor(_layerBackends[i]) == 0) return false;
+        return DevicePosFor(_outBackend) != 0;
+    }
+
+    /// <summary>True when layers <paramref name="from"/>..<paramref name="to"/>-1 can run as captured work this step: every MoE layer takes the
+    /// fused device-routed stage with no expert offload (the other routes read ids or rows back), and every attention cache still sees every
+    /// key and has room for the row.</summary>
+    private bool SegmentCapturable(Qwen4DecodeState st, int from, int to)
+    {
+        int p = st.Length - 1;
+        for (int i = from; i < to; i++)
         {
             IBackend be = _layerBackends[i];
-            // The MoE must take the fused device-routed stage: the other routes read ids or rows back to the host.
-            if (DevicePosFor(be) == 0 || _moe[i] is { } moe && (moe.Offload is not null || !moe.CanRunFused(be, 1))) return false;
+            if (_moe[i] is { } moe && (moe.Offload is not null || !moe.CanRunFused(be, 1))) return false;
             if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache && (!cache.AllVisible(p) || !cache.FitsOneMore)) return false;
         }
-        return DevicePosFor(_outBackend) != 0;
+        return true;
     }
 
     /// <summary>One text token through the trunk from captured segments: each segment's input row is written in place, its graph replayed (or
@@ -164,19 +175,12 @@ public sealed partial class Qwen4Model
     private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[] input, out bool owned)
     {
         owned = false;
-        if (_warmSegments.Add(from))
+        if (!SegmentCapturable(st, from, to) || _warmSegments.Add(from))
         {
-            // The first step of a sequence runs the segment eagerly: every weight and scratch buffer it touches is then resident, so the
-            // capture on the next step records no upload or allocation outside its arena.
+            // A segment that cannot be captured this step runs eagerly, and so does a segment's first step of a sequence: every weight and
+            // scratch buffer it touches is then resident, so the capture on the next step records no upload or allocation outside its arena.
             owned = true;
-            Tensor x = HostMath.Tensor(input, 1, _n, _d);
-            x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
-            if (!last) return x;
-            using (x)
-            {
-                (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
-                return finalRows;
-            }
+            return SegmentEagerly(st, from, to, last, input);
         }
         int key = Generations(st, from, to);
         if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
@@ -197,22 +201,25 @@ public sealed partial class Qwen4Model
         if (captured)
         {
             Tensor? output = null;
-            object? graph;
+            object? graph = null;
+            int[] counts = new int[to - from];
+            for (int i = from; i < to; i++) counts[i - from] = st.Layers[i].Attention?.Count ?? 0;
             try
             {
                 graph = be.CaptureGraph(() => output = SegmentWork(st, be, segment.Input, from, to, last));
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                _stepGraphFailed = true;
-                segment.Dispose();
-                throw;
+                Logs.Warning($"Qwen4: the decode step did not capture ({ex.Message}); decoding eagerly from here on.");
             }
             if (graph is null || output is null)
             {
+                // Nothing of the step ran on the device: take back the rows the capture counted and run the segment eagerly.
                 _stepGraphFailed = true;
                 segment.Dispose();
-                throw new InvalidOperationException("The backend did not capture the Qwen4 decode step.");
+                for (int i = from; i < to; i++) st.Layers[i].Attention?.RollBackTo(counts[i - from]);
+                owned = true;
+                return SegmentEagerly(st, from, to, last, input);
             }
             segment.Graph = graph;
             segment.Output = output;
@@ -227,6 +234,19 @@ public sealed partial class Qwen4Model
         for (int i = from; i < to; i++)
             if (!_cfg.IsLinear(i)) st.Layers[i].Attention!.CommitReplayedRow();
         return segment.Output!;
+    }
+
+    /// <summary>A segment run eagerly from its host input row; the caller owns the result.</summary>
+    private Tensor SegmentEagerly(Qwen4DecodeState st, int from, int to, bool last, float[] input)
+    {
+        Tensor x = HostMath.Tensor(input, 1, _n, _d);
+        x = RunLayers(st, x, 1, [], st.Length - 1, null, null, from, to, pleDone: _ple.ContainsKey(from));
+        if (!last) return x;
+        using (x)
+        {
+            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, 1, Prefix + "hyper_connection_mixer.");
+            return finalRows;
+        }
     }
 
     /// <summary>The device work of one segment: the row read from <paramref name="input"/>, the layers and, for the last, the final mixer read.</summary>

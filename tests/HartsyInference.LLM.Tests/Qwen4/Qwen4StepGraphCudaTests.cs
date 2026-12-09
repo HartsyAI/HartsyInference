@@ -25,6 +25,7 @@ public sealed class Qwen4StepGraphCudaTests
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         using Qwen4Model eager = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
         using Qwen4Model graphed = Qwen4RealShapeModel.Build(backend, layers, budget: budget, fileTypes: true);
+        eager.UseStepGraph = false;
         graphed.UseStepGraph = true;
         Random rng = new(4);
         int[] ids = new int[prompt + steps];

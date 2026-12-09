@@ -27,6 +27,7 @@ public sealed class Qwen4StepAuditCudaBenchmark(ITestOutputHelper output)
         for (int i = 0; i < layers.Length; i++) layers[i] = i % 4 != 3;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         using Qwen4Model model = Qwen4RealShapeModel.Build(backend, layers, fileTypes: true);
+        model.UseStepGraph = false;
         int d = model.Config.HiddenSize;
         Random rng = new(3);
         using Qwen4DecodeState st = model.NewState();
