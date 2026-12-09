@@ -432,6 +432,18 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(expected, TextService.UsesResidentQwen4Experts(mode, cacheMb, cuda));
 
     [Fact]
+    public void HostRam_DraftBlockTensorsAreNotCounted()
+    {
+        GgufTensorDescriptor trunk = Descriptor("blk.39.ffn_down_exps.weight", DType.Q8_0, 2048, 4096);
+        GgufTensorDescriptor[] draft = [Descriptor("blk.40.ffn_down_exps.weight", DType.Q8_0, 2048, 4096), Descriptor("blk.40.nextn.eh_proj.weight", DType.F32, 64, 64)];
+
+        double without = TextService.Qwen4HostRamBytes([trunk], out _, out _);
+        double with = TextService.Qwen4HostRamBytes(TextService.Qwen4TrunkDescriptors([trunk, .. draft], 40), out _, out _);
+
+        Assert.Equal(without, with);
+    }
+
+    [Fact]
     public void HostRam_PerLayerTableStaysPacked_AndEveryShardCounts()
     {
         // The 35B's PLE table is 128 x 160M quantized: counted as F32 it would be ~82 GB, the refusal seen on the 3060 box.

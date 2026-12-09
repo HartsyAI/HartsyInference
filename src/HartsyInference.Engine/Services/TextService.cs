@@ -1347,7 +1347,7 @@ public sealed partial class TextService : ITextService, IDisposable
         DisposeStageBackends(slot);
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
         int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
@@ -2680,13 +2680,17 @@ public sealed partial class TextService : ITextService, IDisposable
         return packedBytes * QuantizedResidentHeadroomMultiplier + expandedBytes;
     }
 
+    /// <summary>The tensors a qwen4exp load reads: the file's, without a bundled draft (MTP) block's.</summary>
+    internal static IEnumerable<GgufTensorDescriptor> Qwen4TrunkDescriptors(IEnumerable<GgufTensorDescriptor> tensors, int trunkLayers) =>
+        tensors.Where(d => !Qwen4MtpLayout.IsDraftTensor(d.Name, trunkLayers));
+
     /// <summary>Refuses a qwen4exp CUDA load that would not fit the host's free RAM (<see cref="Qwen4HostRamBytes"/>). The packed size is summed across
     /// every shard, so the message reports the whole checkpoint rather than the first shard alone.</summary>
     private static void EnsureRamHeadroomForQwen4(string path)
     {
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
     }
 
     /// <summary><see cref="EnsureRamHeadroomForQwen4(string)"/> over an already-read header, so a caller that parsed one does not read it twice.</summary>
