@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Vision.DepthAnything3;
 using HartsyInference.Vision.Dinov2;
 
@@ -63,7 +64,7 @@ public sealed class Da3SyntheticTests
     public void Remap_CarriesTheQkNormOfTheBlocksThatHaveOne()
     {
         Dinov2Preset preset = TinyPreset;
-        Dictionary<string, Tensor> hub = HubBackbone(new Random(5), preset, qkNormFrom: 1);
+        Dictionary<string, Tensor> hub = Da3RandomWeights.Backbone(new Random(5), preset, qkNormFrom: 1);
 
         Dictionary<string, Tensor> hf = Dinov2HubKeys.Remap(hub, "model.backbone.pretrained.", preset);
 
@@ -97,7 +98,7 @@ public sealed class Da3SyntheticTests
     {
         Da3Preset preset = TinyDa3Preset;
         using Da3Model model = new(preset);
-        model.LoadWeights(ModelWeights(new Random(7), preset));
+        model.LoadWeights(Da3RandomWeights.Model(preset, seed: 7));
         using CpuBackend backend = new();
         using Tensor pixels = Make(new Random(9), 1.0, views, 3, 28, 42);
 
@@ -121,7 +122,7 @@ public sealed class Da3SyntheticTests
     public void TheModelRefusesNon32BitWeights_AndTheCheckpointOfAMonoModel()
     {
         Da3Preset preset = TinyDa3Preset;
-        Dictionary<string, Tensor> weights = ModelWeights(new Random(7), preset);
+        Dictionary<string, Tensor> weights = Da3RandomWeights.Model(preset, seed: 7);
         using Da3Model model = new(preset);
         weights["model.backbone.pretrained.norm.weight"] = weights["model.backbone.pretrained.norm.weight"].CastTo(DType.F16);
 
@@ -183,85 +184,6 @@ public sealed class Da3SyntheticTests
         ["mlp.fc1.weight"] = Make(r, 0.3, Inter, Hidden), ["mlp.fc1.bias"] = Make(r, 0.1, Inter),
         ["mlp.fc2.weight"] = Make(r, 0.3, Hidden, Inter), ["mlp.fc2.bias"] = Make(r, 0.1, Hidden),
     };
-
-    // The torch.hub names of a tiny backbone; blocks from qkNormFrom on carry the Q/K norm.
-    private static Dictionary<string, Tensor> HubBackbone(Random r, Dinov2Preset preset, int qkNormFrom)
-    {
-        string p = "model.backbone.pretrained.";
-        Dictionary<string, Tensor> w = new()
-        {
-            [p + "cls_token"] = Make(r, 0.5, 1, 1, Hidden), [p + "camera_token"] = Make(r, 0.5, 1, 2, Hidden),
-            [p + "pos_embed"] = Make(r, 0.5, 1, 1 + preset.NumPatches, Hidden),
-            [p + "patch_embed.proj.weight"] = Make(r, 0.1, Hidden, 3, 14, 14), [p + "patch_embed.proj.bias"] = Make(r, 0.1, Hidden),
-            [p + "norm.weight"] = Ones(r, Hidden), [p + "norm.bias"] = Make(r, 0.1, Hidden),
-        };
-        for (int i = 0; i < preset.NumLayers; i++)
-        {
-            string b = $"{p}blocks.{i}.";
-            w[b + "norm1.weight"] = Ones(r, Hidden); w[b + "norm1.bias"] = Make(r, 0.1, Hidden);
-            w[b + "norm2.weight"] = Ones(r, Hidden); w[b + "norm2.bias"] = Make(r, 0.1, Hidden);
-            w[b + "attn.qkv.weight"] = Make(r, 0.3, 3 * Hidden, Hidden); w[b + "attn.qkv.bias"] = Make(r, 0.1, 3 * Hidden);
-            w[b + "attn.proj.weight"] = Make(r, 0.3, Hidden, Hidden); w[b + "attn.proj.bias"] = Make(r, 0.1, Hidden);
-            w[b + "ls1.gamma"] = Make(r, 1.0, Hidden); w[b + "ls2.gamma"] = Make(r, 1.0, Hidden);
-            w[b + "mlp.fc1.weight"] = Make(r, 0.3, Inter, Hidden); w[b + "mlp.fc1.bias"] = Make(r, 0.1, Inter);
-            w[b + "mlp.fc2.weight"] = Make(r, 0.3, Hidden, Inter); w[b + "mlp.fc2.bias"] = Make(r, 0.1, Hidden);
-            if (i < qkNormFrom) continue;
-            foreach (string name in new[] { "q_norm", "k_norm" })
-            {
-                w[$"{b}attn.{name}.weight"] = Ones(r, HeadDim);
-                w[$"{b}attn.{name}.bias"] = Make(r, 0.1, HeadDim);
-            }
-        }
-        return w;
-    }
-
-    // A tiny any-view model in the official names: the backbone, the dual head (the ray branch's LayerNorm stored once, as the checkpoints do) and the camera decoder.
-    private static Dictionary<string, Tensor> ModelWeights(Random r, Da3Preset preset)
-    {
-        Dictionary<string, Tensor> w = HubBackbone(r, preset.Backbone, preset.AltStart);
-        int f = preset.Features, half = f / 2, inWidth = preset.HeadWidth;
-        int[] oc = preset.OutChannels;
-        string h = "model.head.";
-        void Conv(string name, long outC, long inC, long k, bool bias = true)
-        {
-            w[h + name + ".weight"] = Make(r, 0.2, outC, inC, k, k);
-            if (bias) w[h + name + ".bias"] = Make(r, 0.1, outC);
-        }
-        w[h + "norm.weight"] = Ones(r, inWidth); w[h + "norm.bias"] = Make(r, 0.1, inWidth);
-        for (int i = 0; i < 4; i++)
-        {
-            Conv($"projects.{i}", oc[i], inWidth, 1);
-            Conv($"scratch.layer{i + 1}_rn", f, oc[i], 3, bias: false);
-        }
-        Conv("resize_layers.0", oc[0], oc[0], 4);
-        Conv("resize_layers.1", oc[1], oc[1], 2);
-        Conv("resize_layers.3", oc[3], oc[3], 3);
-        foreach (string suffix in new[] { "", "_aux" })
-        {
-            for (int i = 1; i <= 4; i++)
-            {
-                string block = $"scratch.refinenet{i}{suffix}";
-                Conv(block + ".out_conv", f, f, 1);
-                for (int unit = i == 4 ? 2 : 1; unit <= 2; unit++)
-                    for (int c = 1; c <= 2; c++) Conv($"{block}.resConfUnit{unit}.conv{c}", f, f, 3);
-            }
-        }
-        Conv("scratch.output_conv1", half, f, 3);
-        Conv("scratch.output_conv2.0", 32, half, 3);
-        Conv("scratch.output_conv2.2", 2, 32, 1);
-        for (int j = 0; j < 5; j++) Conv($"scratch.output_conv1_aux.3.{j}", j % 2 == 0 ? half : f, j % 2 == 0 ? f : half, 3);
-        Conv("scratch.output_conv2_aux.3.0", 32, half, 3);
-        w[h + "scratch.output_conv2_aux.0.2.weight"] = Ones(r, 32); w[h + "scratch.output_conv2_aux.0.2.bias"] = Make(r, 0.1, 32);
-        Conv("scratch.output_conv2_aux.3.5", 7, 32, 1);
-
-        string c0 = "model.cam_dec.";
-        foreach ((string name, long outDim) in new[] { ("backbone.0", inWidth), ("backbone.2", inWidth), ("fc_t", 3), ("fc_qvec", 4), ("fc_fov.0", 2) })
-        {
-            w[c0 + name + ".weight"] = Make(r, 0.2, outDim, inWidth);
-            w[c0 + name + ".bias"] = Make(r, 0.1, outDim);
-        }
-        return w;
-    }
 
     // The official block on doubles: LayerNorm, Q/K/V, per-head LayerNorm of Q and K (eps 1e-5), 2D RoPE with the vertical half first and each half rotated on its own
     // (positions (row + 1, column + 1), the prefix token at (0, 0), base 100), softmax attention, output projection, LayerScale, and the GELU MLP.

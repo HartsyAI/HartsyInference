@@ -88,4 +88,7 @@
   <ItemGroup>
     <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
+  </ItemGroup>
 </Project>

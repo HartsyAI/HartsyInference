@@ -10,6 +10,7 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Cli.Tests;
@@ -85,9 +86,46 @@ public sealed class Da3CliTests : IDisposable
         }
     }
 
-    private async Task<string> RunAsync(InferenceEngine engine, string input)
+    // The success path on random SMALL-shaped weights, so it runs on CI: a 144x4 image (504x14 once processed) and a folder of two views come back in their own size.
+    [Fact]
+    public async Task RandomWeights_ASingleImageAndAFolderOfViewsWriteSourceSizedDepthAndCameras()
     {
-        ModelSpec spec = ModelResolver.Resolve("da3-s", Environment.GetEnvironmentVariable(WeightsVariable), Modality.Vision);
+        const int w = 144, h = 4;
+        using InferenceEngine engine = new("cpu");
+        string single = await RunAsync(engine, WriteStripes("one.png", w, h, 0), Da3RandomWeights.SmallCheckpoint());
+
+        string views = Directory.CreateDirectory(Path.Combine(_folder, "random-views")).FullName;
+        WriteStripes(Path.Combine("random-views", "v0.png"), w, h, 0);
+        WriteStripes(Path.Combine("random-views", "v1.png"), w, h, 37);
+        string many = await RunAsync(engine, views, Da3RandomWeights.SmallCheckpoint());
+
+        foreach ((string dir, string prefix) in new[] { (single, ""), (many, "view-00."), (many, "view-01.") })
+        {
+            JsonElement root = Result(dir, prefix);
+            Assert.Equal("relative", root.GetProperty("depthKind").GetString(), ignoreCase: true);
+            JsonElement camera = root.GetProperty("camera");
+            Assert.Equal((w, h), (camera.GetProperty("width").GetInt32(), camera.GetProperty("height").GetInt32()));
+            Assert.Equal(w / 2.0, camera.GetProperty("cx").GetDouble(), 6);
+            Assert.Equal(h / 2.0, camera.GetProperty("cy").GetDouble(), 6);
+            Assert.Equal(12, camera.GetProperty("worldToCamera").GetArrayLength());
+            VisionArray depth = VisionArrayCodec.FromNpy(File.ReadAllBytes(Path.Combine(dir, prefix + "depth.npy")));
+            Assert.Equal([h, w], depth.Shape);
+            Assert.All(depth.Data, v => Assert.True(v > 0 && float.IsFinite(v)));
+        }
+    }
+
+    private string WriteStripes(string name, int width, int height, int shift)
+    {
+        byte[] rgb = new byte[width * height * 3];
+        for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)((i / 3 % width * 255 / width + shift + i % 3 * 60 + i / (3 * width) * 40) % 256);
+        string path = Path.Combine(_folder, name);
+        File.WriteAllBytes(path, PngEncoder.Encode(rgb, width, height));
+        return path;
+    }
+
+    private async Task<string> RunAsync(InferenceEngine engine, string input, string? weights = null)
+    {
+        ModelSpec spec = ModelResolver.Resolve("da3-s", weights ?? Environment.GetEnvironmentVariable(WeightsVariable), Modality.Vision);
         ParamState parameters = new(Modality.Vision);
         parameters.Put("mode", VisionCommand.InferMode("da3-s"));
         string output = Directory.CreateDirectory(Path.Combine(_folder, "run-" + Guid.NewGuid().ToString("N"))).FullName;
