@@ -57,6 +57,12 @@ public sealed class Fp8Bf16CastPlanTests
                 + "through F16 and F32 buffers.", true),
             CudaBackend.DescribeFp8Bf16Cast(Route.Ladder, 86, nativeFp8Device: false, hasKernel, destination, forceLadder: false));
 
+    [Fact]
+    public void TheUnloadSummaryNamesCountsHostTimeAndPeakStagingPerRoute() =>
+        Assert.Equal("[Cuda] fp8->BF16 weight casts this model: 200 in-place (12.5 ms host, peak staging 0 MB), 3 ladder (1.0 ms host, "
+                + "peak staging 462.0 MB); host time is allocation and enqueue, not GPU time.",
+            CudaBackend.DescribeFp8Bf16CastCounts(200, 3, 12.5, 1.0, 462L * 1024 * 1024));
+
     /// <summary>On a native-fp8 card an aligned per-tensor fp8 weight with an F32 activation passes the native GEMM gate, so its Linear
     /// never reaches the cast at all; a weight the gate refuses (marked to skip it) does, and keeps the ladder there.</summary>
     [Fact]

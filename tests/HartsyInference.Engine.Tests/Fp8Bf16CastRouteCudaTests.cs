@@ -84,6 +84,96 @@ public sealed class Fp8Bf16CastRouteCudaTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>Slack for the device-wide memory reading: the stream-ordered pool grows in 2 MB granules.</summary>
+    private const long MemorySlackBytes = 4L << 20;
+
+    /// <summary>Casting a set of fp8 weights through the Linear (transient casts, the H3 fp8 recipe's setting) leaves no more device memory in
+    /// use on the in-place route than on the ladder: neither with the freed blocks still parked in the pool, nor after the pool is trimmed.
+    /// Each arm is a delta from its own baseline, taken with the activations freed and the pool trimmed, and the weights are made resident
+    /// before either baseline, so the second arm cannot ride on the first arm's uploads or pool blocks.</summary>
+    [CudaDeviceFact]
+    public void CastingASetOfFp8WeightsHoldsNoMoreDeviceMemoryOnTheInPlaceRoute()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        bool expectInPlace = ExpectsInPlace(cuda);
+        cuda.EnableNativeFp8Gemm = false;
+        cuda.CacheWeightCasts = false;
+        Random rng = new(87);
+        // Varied sizes, the largest 8 Mi elements: 48 MB of ladder staging on its own.
+        (int Rows, int Columns)[] shapes = [(2048, 4096), (1024, 2048), (4096, 1024), (512, 3072)];
+        Tensor[] weights = shapes.Select(shape => Fp8Weight(rng, shape.Rows, shape.Columns)).ToArray();
+        Tensor[] inputs = shapes.Select(shape => Random(rng, M, shape.Columns)).ToArray();
+        try
+        {
+            cuda.PreloadWeights(weights);
+            (long ladderParked, long ladderKept) = CastAll(cuda, weights, inputs, forceLadder: true, expectInPlace: false);
+            (long fastParked, long fastKept) = CastAll(cuda, weights, inputs, forceLadder: false, expectInPlace);
+            output.WriteLine($"device bytes in use over the baseline: ladder {ladderParked >> 20} MB parked in the pool, {ladderKept >> 20} MB "
+                + $"after the trim; in-place route {fastParked >> 20} MB parked, {fastKept >> 20} MB after the trim");
+            Assert.True(fastParked <= ladderParked + MemorySlackBytes,
+                $"the in-place route parks {fastParked >> 20} MB in the pool, the ladder {ladderParked >> 20} MB");
+            Assert.True(fastKept <= ladderKept + MemorySlackBytes,
+                $"after the trim the in-place route holds {fastKept >> 20} MB, the ladder {ladderKept >> 20} MB");
+        }
+        finally
+        {
+            cuda.FreeWeights(weights);
+            cuda.FreeActivations();
+            foreach (Tensor tensor in weights.Concat(inputs)) tensor.Dispose();
+        }
+    }
+
+    /// <summary>Runs one Linear per weight on one route and returns device bytes in use over the arm's own baseline, before and after the pool
+    /// trim.</summary>
+    private static (long Parked, long Kept) CastAll(CudaBackend cuda, Tensor[] weights, Tensor[] inputs, bool forceLadder, bool expectInPlace)
+    {
+        cuda.FreeActivations();
+        cuda.Sync();
+        cuda.TrimMemoryPool();
+        long baseline = InUse();
+        long inPlace = cuda.Fp8Bf16InPlaceCastCount, ladder = cuda.Fp8Bf16LadderCastCount;
+        cuda.ForceFp8Bf16CastLadderForTest = forceLadder;
+        try
+        {
+            for (int i = 0; i < weights.Length; i++)
+            {
+                using Tensor result = new(new TensorShape(M, weights[i].Shape[0]), DType.F32);
+                cuda.Linear(result, inputs[i], weights[i], null);
+            }
+        }
+        finally
+        {
+            cuda.ForceFp8Bf16CastLadderForTest = false;
+        }
+        cuda.FreeActivations();
+        cuda.Sync();
+        long parked = InUse() - baseline;
+        cuda.TrimMemoryPool();
+        long kept = InUse() - baseline;
+        long casts = weights.Length;
+        Assert.Equal(expectInPlace ? casts : 0, cuda.Fp8Bf16InPlaceCastCount - inPlace);
+        Assert.Equal(expectInPlace ? 0 : casts, cuda.Fp8Bf16LadderCastCount - ladder);
+        return (parked, kept);
+    }
+
+    private static long InUse()
+    {
+        (long free, long total) = CudaMemory.GetMemInfo();
+        return total - free;
+    }
+
+    private static Tensor Fp8Weight(Random rng, int rows, int columns)
+    {
+        Tensor weight = new(new TensorShape(rows, columns), DType.F8E4M3);
+        Span<byte> codes = weight.AsSpan<byte>();
+        for (int i = 0; i < codes.Length; i++)
+        {
+            byte code = (byte)rng.Next(256);
+            codes[i] = (code & 0x7F) == 0x7F ? (byte)0x38 : code;
+        }
+        return weight;
+    }
+
     /// <summary>Whether this card should take the in-place route: SM 8.0 to 8.7. Below 8.0 the optional kernel is not built; from 8.9 the
     /// native fp8 GEMM exists and the cast keeps the ladder.</summary>
     private bool ExpectsInPlace(CudaBackend cuda)

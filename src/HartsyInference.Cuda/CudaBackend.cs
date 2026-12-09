@@ -7955,22 +7955,39 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             + "through F16 and F32 buffers.", true);
     }
 
-    /// <summary>Logs the model's fp8 to BF16 cast counts by route and resets the route log, at the unload.</summary>
+    // Per-model cost of the casts, logged and reset at the unload: host time around each cast (allocation and enqueue; the kernels run
+    // asynchronously, so this is not GPU time) and the largest staging the ladder allocated. The in-place route stages nothing.
+    private long _fp8Bf16InPlaceTicks, _fp8Bf16LadderTicks, _fp8Bf16LadderPeakStagingBytes;
+
+    /// <summary>The unload summary of one model's fp8 to BF16 casts.</summary>
+    internal static string DescribeFp8Bf16CastCounts(long inPlace, long ladder, double inPlaceHostMs, double ladderHostMs,
+        long ladderPeakStagingBytes) =>
+        FormattableString.Invariant($"[Cuda] fp8->BF16 weight casts this model: {inPlace} in-place ({inPlaceHostMs:F1} ms host, ")
+        + FormattableString.Invariant($"peak staging 0 MB), {ladder} ladder ({ladderHostMs:F1} ms host, ")
+        + FormattableString.Invariant($"peak staging {ladderPeakStagingBytes / (1024.0 * 1024.0):F1} MB); host time is allocation and enqueue, not GPU time.");
+
+    /// <summary>Logs the model's fp8 to BF16 cast counts and costs by route and resets the route log, at the unload.</summary>
     private void FlushFp8Bf16CastCounts()
     {
         long inPlace = Interlocked.Read(ref _fp8Bf16InPlaceCasts), ladder = Interlocked.Read(ref _fp8Bf16LadderCasts);
         long newInPlace = inPlace - Interlocked.Exchange(ref _fp8Bf16InPlaceAtFlush, inPlace);
         long newLadder = ladder - Interlocked.Exchange(ref _fp8Bf16LadderAtFlush, ladder);
+        long inPlaceTicks = Interlocked.Exchange(ref _fp8Bf16InPlaceTicks, 0), ladderTicks = Interlocked.Exchange(ref _fp8Bf16LadderTicks, 0);
+        long peakStaging = Interlocked.Exchange(ref _fp8Bf16LadderPeakStagingBytes, 0);
         Volatile.Write(ref _fp8Bf16RouteLogged, 0);
         Volatile.Write(ref _fp8Bf16FallbackWarned, 0);
         if (newInPlace == 0 && newLadder == 0) return;
-        HartsyInference.Core.Logging.Logs.Info($"[Cuda] fp8->BF16 weight casts this model: {newInPlace} in-place, {newLadder} ladder.");
+        HartsyInference.Core.Logging.Logs.Info(DescribeFp8Bf16CastCounts(newInPlace, newLadder,
+            inPlaceTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, ladderTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            peakStaging));
     }
 
     /// <summary>Casts <paramref name="count"/> fp8 values to BF16 by the route <see cref="PlanFp8Bf16Cast"/> picks.</summary>
-    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before. Only the first cast of a route class formats a line.</remarks>
+    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before. Only the first cast of a route class formats a line; every
+    /// cast adds a timestamp pair and a few interlocked counters.</remarks>
     private void CastFp8ToBf16(ulong output, ulong input, DType srcDtype, int count)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         bool nativeFp8Device = CudaArch.HasFp8TensorCores(_context.Sm);
         bool hasKernel = _kernels!.HasCastF16ToBf16InPlace;
         bool force = ForceFp8Bf16CastLadderForTest;
@@ -7988,9 +8005,16 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             Interlocked.Increment(ref _fp8Bf16InPlaceCasts);
             _kernels.LaunchCastF8E4M3ToF16(output, input, count, _stream.Handle);
             _kernels.LaunchCastF16ToBf16InPlace(output, count, _stream.Handle);
+            Interlocked.Add(ref _fp8Bf16InPlaceTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             return;
         }
         Interlocked.Increment(ref _fp8Bf16LadderCasts);
+        long staging = (long)count * (DType.F16.SizeInBytes + DType.F32.SizeInBytes);
+        for (long peak = Interlocked.Read(ref _fp8Bf16LadderPeakStagingBytes); staging > peak;
+             peak = Interlocked.Read(ref _fp8Bf16LadderPeakStagingBytes))
+        {
+            if (Interlocked.CompareExchange(ref _fp8Bf16LadderPeakStagingBytes, staging, peak) == peak) break;
+        }
         ulong temp16 = 0, temp32 = 0;
         try
         {
@@ -8004,6 +8028,36 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (temp16 != 0) CudaMemory.FreeAsync(temp16, _stream.Handle);
             if (temp32 != 0) CudaMemory.FreeAsync(temp32, _stream.Handle);
+            Interlocked.Add(ref _fp8Bf16LadderTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    /// <summary>Test-only (benchmark): the mean wall time in milliseconds of one fp8 to BF16 cast of <paramref name="count"/> elements on the
+    /// given route, the stream drained before and after <paramref name="reps"/> casts, so it is GPU time plus enqueue. Device buffers only;
+    /// the source holds e4m3 1.0 everywhere.</summary>
+    internal double TimeFp8ToBf16CastForTest(long count, bool forceLadder, int reps)
+    {
+        EnsureKernels();
+        ulong pIn = 0, pOut = 0;
+        bool previous = ForceFp8Bf16CastLadderForTest;
+        try
+        {
+            pIn = CudaMemory.AllocatePersistent((nuint)count);
+            pOut = CudaMemory.AllocatePersistent((nuint)(count * DType.BF16.SizeInBytes));
+            CudaDriverApi.cuMemsetD8(pIn, 0x38, (nuint)count).ThrowOnError();
+            ForceFp8Bf16CastLadderForTest = forceLadder;
+            _stream.Synchronize();
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (int i = 0; i < reps; i++)
+                CastOnGpu(pOut, pIn, DType.F8E4M3, DType.BF16, count);
+            _stream.Synchronize();
+            return (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / reps;
+        }
+        finally
+        {
+            ForceFp8Bf16CastLadderForTest = previous;
+            if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
         }
     }
 
