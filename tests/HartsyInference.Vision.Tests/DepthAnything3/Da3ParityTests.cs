@@ -10,7 +10,7 @@ namespace HartsyInference.Vision.Tests.DepthAnything3;
 /// Depth Anything 3 (DA3-SMALL) against <c>tests/python-reference/dump_depth_anything3.py</c> (official Depth-Anything-3 at 3d835ec1, torch 2.6 fp32 CPU): one view, two views, and
 /// three views with a reference view chosen by saddle_balanced (the reference moves to the front and back), each input 280×378. Every stage the dump holds is compared on the
 /// CPU F32 lane by relative RMS, then the outputs. Needs <c>HARTSY_DA3_WEIGHTS</c> (the checkpoint) and <c>HARTSY_DA3_REFERENCE</c> (any file in the unzipped dump folder);
-/// otherwise reported as skipped. The CUDA lane is in the Engine tests.
+/// otherwise reported as skipped.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class Da3ParityTests(ITestOutputHelper output)

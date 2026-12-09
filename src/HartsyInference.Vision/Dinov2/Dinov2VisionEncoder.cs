@@ -290,6 +290,9 @@ internal sealed unsafe class Dinov2Layer
     private Tensor? _qNormW, _qNormB, _kNormW, _kNormB;    // per-head LayerNorm of Q and K (Depth Anything 3's attention blocks), [headDim]
     private AttentionLayer? _attn;
 
+    // torch's nn.LayerNorm default, which Depth Anything 3's Q/K norms use while its blocks use 1e-6.
+    private const float QkNormEps = 1e-5f;
+
     public Dinov2Layer(int hidden, int numHeads, int inter, float eps)
     {
         _hidden = hidden; _numHeads = numHeads; _headDim = hidden / numHeads; _inter = inter; _eps = eps;
@@ -319,16 +322,22 @@ internal sealed unsafe class Dinov2Layer
         }
         _ls2 = w.TryGetValue($"{prefix}.layer_scale2.lambda1", out Tensor? ls2) ? Dinov2VisionEncoder.F32(ls2) : null;
         // Depth Anything 3 norms each head's Q and K with a LayerNorm(headDim) in its alternating-attention blocks; the other blocks and every other DINOv2 have none.
-        if (w.ContainsKey($"{prefix}.attention.q_norm.weight"))
+        bool qkNorm = w.ContainsKey($"{prefix}.attention.q_norm.weight");
+        if (qkNorm)
         {
             _qNormW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.q_norm.weight"]); _qNormB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.q_norm.bias"]);
             _kNormW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.k_norm.weight"]); _kNormB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.k_norm.bias"]);
         }
         _attn = new AttentionLayer(
-            new AttentionLayerConfig { Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32 },
+            new AttentionLayerConfig
+            {
+                Heads = _numHeads, KvHeads = _numHeads, HeadDim = _headDim, ComputeDType = DType.F32,
+                QkNorm = qkNorm ? AttentionQkNorm.PerHeadLayerNorm : AttentionQkNorm.None,
+            },
             new AttentionLayerWeights
             {
                 Query = _qW, QueryBias = _qB, Key = _kW, KeyBias = _kB, Value = _vW, ValueBias = _vB, Output = _oW, OutputBias = _oB,
+                QueryNorm = _qNormW, QueryNormBias = _qNormB, KeyNorm = _kNormW, KeyNormBias = _kNormB, QueryNormEps = QkNormEps, KeyNormEps = QkNormEps,
             });
     }
 
@@ -339,63 +348,29 @@ internal sealed unsafe class Dinov2Layer
         foreach (Tensor? t in all) if (t is not null) yield return t;
     }
 
-    public Tensor Forward(IBackend backend, Tensor x)
-    {
-        int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
-        TensorShape shape = new(batch, seq, _hidden);
-
-        Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        Tensor attn = LayerScale(backend, _attn!.Forward(backend, n1, n1, default), _ls1); n1.Dispose();
-        Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attn); attn.Dispose();
-
-        Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
-        Tensor mlp = LayerScale(backend, Mlp(backend, n2, batch, seq), _ls2); n2.Dispose();
-        Tensor r2 = new(shape, DType.F32); backend.Add(r2, r1, mlp); r1.Dispose(); mlp.Dispose();
-        return r2;
-    }
-
-    /// <summary>True when this block norms Q and K per head (<c>attention.q_norm</c> is in the checkpoint).</summary>
-    public bool HasQkNorm => _qNormW is not null;
-
-    /// <summary><see cref="Forward(IBackend, Tensor)"/> with the block's per-head Q/K LayerNorm and, given tables, rotary positions on Q and K. <paramref name="cos"/>
-    /// and <paramref name="sin"/> are <c>[B, S, headDim]</c> rotate-half tables (borrowed for the call); both or neither. A block with neither a Q/K norm nor tables is
-    /// the plain block.</summary>
-    public Tensor Forward(IBackend backend, Tensor x, Tensor? cos, Tensor? sin)
+    public Tensor Forward(IBackend backend, Tensor x, Tensor? cos = null, Tensor? sin = null)
     {
         if ((cos is null) != (sin is null)) throw new ArgumentException("Give both RoPE tables or neither.", nameof(cos));
-        if (cos is null && _qNormW is null) return Forward(backend, x);
+        // A block with a Q/K norm is one of Depth Anything 3's alternating blocks, whose Q and K are rotated too: without tables it would be run wrongly, so it is refused.
+        if (_qNormW is not null && cos is null)
+            throw new InvalidOperationException("This block has a Q/K norm and rotates Q and K by position; give it the RoPE tables.");
         int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
         TensorShape shape = new(batch, seq, _hidden);
-
-        Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        (Tensor q, Tensor k, Tensor v) = _attn!.ProjectSelf(backend, n1, releaseInput: true);
-        if (_qNormW is not null)
-        {
-            q = HeadNorm(backend, q, _qNormW, _qNormB!);
-            k = HeadNorm(backend, k, _kNormW!, _kNormB!);
-        }
+        AttentionCallContext context = default;
         if (cos is not null)
         {
             QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin, seq);
-            _attn.RotateQk(backend, q, k, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
+            context = new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation };
         }
-        Tensor attended = _attn.Attend(backend, q, k, v, shape, default);
-        Tensor attn = LayerScale(backend, _attn.ProjectOutput(backend, attended), _ls1);
+
+        Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
+        Tensor attn = LayerScale(backend, _attn!.Forward(backend, n1, n1, context), _ls1); n1.Dispose();
         Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attn); attn.Dispose();
 
         Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
         Tensor mlp = LayerScale(backend, Mlp(backend, n2, batch, seq), _ls2); n2.Dispose();
         Tensor r2 = new(shape, DType.F32); backend.Add(r2, r1, mlp); r1.Dispose(); mlp.Dispose();
         return r2;
-    }
-
-    // LayerNorm over each head's dims of a token-major [B, S, heads, headDim] tensor (torch's default eps, 1e-5); the input is disposed.
-    private static Tensor HeadNorm(IBackend backend, Tensor t, Tensor weight, Tensor bias)
-    {
-        Tensor o = new(t.Shape, DType.F32);
-        backend.LayerNorm(o, t, weight, bias, 1e-5f);
-        t.Dispose();
-        return o;
     }
 
     // GPU-resident LayerScale: t[b,s,c] *= gamma[c]. Was a host DataPointer loop that drained the compute stream
