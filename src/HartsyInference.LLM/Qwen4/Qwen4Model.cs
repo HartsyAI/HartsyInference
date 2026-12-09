@@ -787,24 +787,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
     }
 
-    /// <summary>One decode step's device part for a graph capture experiment: the layers over a copy of <paramref name="x0"/> and the final
-    /// mixer read. Every layer must be one the capture can hold (no PLE, no attention).</summary>
-    internal Tensor TrunkStepForCapture(Qwen4DecodeState st, Tensor x0, int T)
-    {
-        IBackend be = _layerBackends[0];
-        Tensor x = new(new TensorShape(T, _n, _d), DType.F32);
-        be.Scale(x, x0, 1f);
-        x = RunLayers(st, x, T, [], st.Length, null, null);
-        using (x)
-        {
-            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
-            return finalRows;
-        }
-    }
-
-    /// <summary>The stream rows of <paramref name="ids"/> as a host tensor <c>[T, n, d]</c>.</summary>
-    internal Tensor EmbedStream(int[] ids) => HostMath.Tensor(Embed(ids, ids.Length), ids.Length, _n, _d);
-
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>
     public float[] Project(float[] hidden, int rows)
     {
