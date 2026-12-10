@@ -1915,6 +1915,22 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Licence: Ideogram 4.6 Non-Commercial. Non-commercial use, or commercial use under US$1M total annual revenue; offering the
+                // model to others through an API or hosted service needs a separate agreement with Ideogram, so there is no mirror here. The
+                // repository is gated: accept its terms on Hugging Face and set a token, or place the file yourself.
+                Id = Recipes.Image.Ideogram4Variants.CatalogId, Modality = img, DisplayName = "Ideogram 4.6 dev", Architecture = "9.3B single-stream DiT with reference images",
+                Status = ModelStatus.ValidationPending, CliDrivable = true, HuggingFaceRepo = "ideogram-ai/Ideogram-4.6-dev-Comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ideogram-ai/Ideogram-4.6-dev-Comfy", RepoPath = "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+                        TargetSubdir = "Stable-Diffusion/Ideogram4", Role = "transformer (gated)",
+                        Sha256 = "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af" },
+                    SideModels.Qwen3VL_8B_QwenImage21,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
                 // F-Lite ships as a diffusers folder (no single-file release) — every file is listed so the
                 // full folder reconstitutes on disk; FLiteRecipe's ResolveFolderRoot walks up from any file
                 // inside dit_model/text_encoder/vae to find the shared root.
@@ -2670,20 +2686,20 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = ok,
-                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen); Swarm-verified 11.89s stereo 44.1kHz in 2.85s gen (2026-07-20)
+                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = vp,
+                // Pending since the 2026-12-10 prompt fix until its output has been listened to; the 2026-07-20 SwarmUI run predates the fix.
+                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen)
             },
             new CatalogEntry
             {
                 // Stable Audio Open 1.0: v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to ~47.55 s of 44.1 kHz stereo.
-                // Every stage matches the official code; pending until the generated clips have been listened to.
                 // `hartsy music -m stable-audio-open-1.0`. The file is stabilityai's own model.safetensors (DiT, Oobleck VAE,
                 // timing conditioners), byte for byte, from Comfy-Org's ungated copy @3eb100708b; T5-base is a separate download.
                 // Licence: Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below
                 // US$1M annual revenue with registration; above that, an enterprise licence. Redistribution keeps the notice and
                 // "Powered by Stability AI".
                 Id = "stable-audio-open-1.0", Modality = mus, DisplayName = "Stable Audio Open 1.0",
-                Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = vp, CliDrivable = true,
+                Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = ok, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "Comfy-Org/stable-audio-open-1.0", RepoPath = "stable-audio-open-1.0.safetensors",
