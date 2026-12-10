@@ -75,7 +75,7 @@ Gates for ✅:
 | MOSS-Image @530a4c94f9 | base and sft × bf16/int8; edit and colour/depth LoRAs; qwen3.5-9b bf16/int8/w4a8-gptq; flux2-vae (+small) | shared ref-KV refactor | P1, P3 | ✅ Swarm | 🔧 CUDA real-weight run 2026-10-20; catalog side models differ from recipe ([image](MODEL_STATUS_IMAGE.md#moss-image)) |
 | MiniMax-H3 @912b6e38b2 | 39 files, checklist below | P4 model patches; P11 AWQ, w6a8 | P3, P4, P11 | ✅ Swarm | 🟡 dense FL2VA verified; the rest gated ([video](MODEL_STATUS_VIDEO.md#minimax-h3)) |
 | Real-ESRGAN @5fd49b7b27 | RealESRGAN_x4plus | — | P1 | ✅ Swarm upscale | ⚠️ structural tests and CPU smoke only ([vision](MODEL_STATUS_VISION.md#real-esrgan)) |
-| Flux-2-Klein-9B @1138ce884c | qwen3-8b bf16/fp8mixed/fp4mixed; flux2-vae; DiT from BFL | — | P1 | ✅ Swarm | 🔧 `Flux2Variants.Klein9B` wired, never run ([image](MODEL_STATUS_IMAGE.md)) |
+| Flux-2-Klein-9B @1138ce884c | qwen3-8b bf16/fp8mixed/fp4mixed; flux2-vae; DiT from BFL | — | P1 | ✅ Swarm | ✅ CUDA, distilled and base, CLI catalog ids and HTTP API; no Swarm run ([image](MODEL_STATUS_IMAGE.md#flux2-klein-9b)) |
 | OneReward @77a4042ca2 | Fill transformer bf16/fp16/fp8; object-removal LoRA | P0 Fill entry | P1 | ✅ Swarm | — (Flux Fill path exists) |
 | Qwen-Image-InstantX-ControlNets @90cf72c3b0 | Union, Inpainting | — | P1 | ✅ Swarm | 🔧 `QwenImageControlNetResolver`, unverified |
 | Bernini-R @f7fd9812e5 | wan2.1 1.3B; wan2.2 high/low × fp16/fp8/int8/mxfp8 | P0 A14B role | P1 (P8 if not plain Wan) | ✅ Swarm | — |
