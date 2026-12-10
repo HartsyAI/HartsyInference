@@ -61,11 +61,11 @@ Test media and prompts, from `https://raw.githubusercontent.com/bytedance/Bernin
 
 ## Code
 
-Branch `feat/bernini-r`, commit `e0e59616d4c7ca54807091daa71c4839b39d2539`. Use this exact commit even if the branch has moved.
+PR #1738 (branch `feat/bernini-r`; the fetch below works after the branch is merged and deleted too), commit `2bff88fabcee8dcd512a40b7e6dda3d623759e70`. Use this exact commit even if the branch has moved.
 
 ```
-git -C <repo> fetch origin feat/bernini-r manager/gpu-box-jobs
-git -C <repo> worktree add --detach <repo>/.claude/worktrees/bernini-r-pair e0e59616d4c7ca54807091daa71c4839b39d2539
+git -C <repo> fetch origin refs/pull/1738/head manager/gpu-box-jobs
+git -C <repo> worktree add --detach <repo>/.claude/worktrees/bernini-r-pair 2bff88fabcee8dcd512a40b7e6dda3d623759e70
 cd <repo>/.claude/worktrees/bernini-r-pair && git rev-parse HEAD && dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -f net10.0 -c Release
 ```
 
