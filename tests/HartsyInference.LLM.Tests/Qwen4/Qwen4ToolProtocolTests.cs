@@ -227,6 +227,22 @@ public sealed class Qwen4ToolProtocolTests
     }
 
     [Fact]
+    public void Adapter_ExplicitThinkingOff_WinsOverAnEffort()
+    {
+        ChatTemplateEncoderAdapter adapter = new(new Qwen4ConversationEncoder());
+        ChatMessage[] messages = [ChatMessage.User("hi")];
+        GgufTokenizer tok = Tokenizer.Value;
+
+        int[] off = adapter.Encode(tok, messages, addGenerationPrompt: true, enableThinking: false, tools: null, reasoningEffort: 75);
+
+        Assert.Equal(adapter.Encode(tok, messages, addGenerationPrompt: true, enableThinking: false), off);
+        Assert.NotEqual(adapter.Encode(tok, messages, addGenerationPrompt: true, enableThinking: null, tools: null, reasoningEffort: 75), off);
+        IOutputParser parser = adapter.CreateParser(tok, messages, enableThinking: false, tools: null, reasoningEffort: 75);
+        parser.Push(tok.EncodeOrdinary("hello")[0], _ => { });
+        Assert.Equal("", parser.Result.Reasoning);
+    }
+
+    [Fact]
     public void ConversationEncoder_RendersHistoryReasoningCallsAndResults_FromEngineMessages()
     {
         Qwen4ConversationEncoder encoder = new();

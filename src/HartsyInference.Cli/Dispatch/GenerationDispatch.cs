@@ -249,7 +249,8 @@ public static class GenerationDispatch
         }
         else
         {
-            bool showThinking = !parameters.GetBool("hide-thinking", false);
+            // Piped output carries the answer only, so the reasoning never mixes into it.
+            bool showThinking = !parameters.GetBool("hide-thinking", false) && !Console.IsOutputRedirected;
             bool inThinking = false;
             await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, request, cancel).ConfigureAwait(false))
             {
@@ -286,6 +287,8 @@ public static class GenerationDispatch
                         break;
                 }
             }
+            // A stream that ends inside the reasoning leaves the line open.
+            if (inThinking) Console.WriteLine();
         }
 
         GeneratedArtifact artifact = new GeneratedArtifact

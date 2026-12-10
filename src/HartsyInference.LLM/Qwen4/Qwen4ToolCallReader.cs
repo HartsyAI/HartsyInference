@@ -38,6 +38,7 @@ public sealed partial class Qwen4ToolCallReader
             error = "a Qwen4 tool call with an empty function name";
             return false;
         }
+        // The name is not checked against the offered tools, as in the reference; only the schema lookup misses for an unknown one.
         IReadOnlyDictionary<string, bool>? schema = _stringParameters.GetValueOrDefault(name);
         List<string> keys = [];
         Dictionary<string, string> values = new(StringComparer.Ordinal);

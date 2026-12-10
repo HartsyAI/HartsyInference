@@ -43,11 +43,12 @@ public sealed class ChatTemplateEncoderAdapter : IChatTemplate
         return _encoder.CreateParser(tokenizer, initial.ToParserState(), options.Tools);
     }
 
+    // An explicit thinking-off wins over an effort: an encoder reads an effort as asking for thinking when the switch is unset.
     private static EncodeOptions Options(bool addGenerationPrompt, bool? enableThinking, IReadOnlyList<ToolSpec>? tools, int? reasoningEffort = null) => new()
     {
         AddGenerationPrompt = addGenerationPrompt,
         Thinking = enableThinking ?? false,
         Tools = tools is { Count: > 0 } ? tools : null,
-        ReasoningEffort = reasoningEffort,
+        ReasoningEffort = enableThinking == false ? null : reasoningEffort,
     };
 }

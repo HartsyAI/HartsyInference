@@ -930,7 +930,7 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
             if (FilterSink is null)
             {
-                return new GenOutcome(FinalText(Parser, calls.Count, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
+                return new GenOutcome(FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
@@ -948,9 +948,8 @@ public sealed partial class TextService : ITextService, IDisposable
         public void Dispose() => StopSource?.Dispose();
     }
 
-    /// <summary>The terminal text of a request without a filter. A structured parser's content is the visible text once it has reported calls (the raw decode still holds the markup); the passthrough parser's content is exactly what streamed, including the special literals it was asked to show (reasoning tags), which the raw decode skips. A Muse Spark parser's content is always the visible text, since its raw decode also holds the message headers and the reasoning.</summary>
-    internal static string FinalText(IOutputParser? parser, int callCount, string decoded)
-        => parser is PassthroughOutputParser or MuseSparkOutputParser or ControlTokenOutputParser || (parser is not null && callCount > 0) ? parser.Result.Content : decoded;
+    /// <summary>The terminal text of a request without a filter: the parser's content, which is what streamed and holds no reasoning or call markup; the raw decode only when no parser ran.</summary>
+    internal static string FinalText(IOutputParser? parser, string decoded) => parser is null ? decoded : parser.Result.Content;
 
     /// <summary>The parser a request's tokens go through, or null when the raw decode is the answer. A structured parser always runs, streamed or not:
     /// it is what splits reasoning from the answer (a prompt that ends inside a think block starts the reply in reasoning) and what reports tool calls.

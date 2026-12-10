@@ -33,9 +33,24 @@ public sealed class Qwen4ReplySplitTests
         (IOutputParser parser, List<ParsedEvent> events) = Run(request, reply, streamed);
 
         Assert.Equal("Add them.", parser.Result.Reasoning);
-        Assert.Equal("4", TextService.FinalText(parser, 0, tok.Decode(reply)));
+        Assert.Equal("4", TextService.FinalText(parser, tok.Decode(reply)));
         Assert.Equal("Add them.", string.Concat(events.Where(e => e.Kind == ParsedEventKind.ReasoningDelta).Select(e => e.Text)));
         Assert.Equal("4", string.Concat(events.Where(e => e.Kind == ParsedEventKind.ContentDelta).Select(e => e.Text)));
+    }
+
+    [Fact]
+    public void ThinkingReply_NonStreamedEqualsStreamed_ReasoningReportedOnce()
+    {
+        GgufTokenizer tok = Tokenizer.Value;
+        TextRequest request = new() { Messages = [new TextMessage { Role = TextRole.User, Content = "2+2?" }], EnableThinking = true };
+        int[] reply = [.. tok.EncodeOrdinary("Add them."), ThinkClose, .. tok.EncodeOrdinary("4"), ImEnd];
+
+        (IOutputParser streamed, _) = Run(request, reply, streamed: true);
+        (IOutputParser plain, _) = Run(request, reply, streamed: false);
+
+        Assert.Equal(streamed.Result.Reasoning, plain.Result.Reasoning);
+        Assert.Equal(TextService.FinalText(streamed, tok.Decode(reply)), TextService.FinalText(plain, tok.Decode(reply)));
+        Assert.DoesNotContain("Add them.", TextService.FinalText(plain, tok.Decode(reply)));
     }
 
     [Fact]
@@ -48,7 +63,7 @@ public sealed class Qwen4ReplySplitTests
         (IOutputParser parser, _) = Run(request, reply, streamed: false);
 
         Assert.Equal("", parser.Result.Reasoning);
-        Assert.Equal("4", TextService.FinalText(parser, 0, tok.Decode(reply)));
+        Assert.Equal("4", TextService.FinalText(parser, tok.Decode(reply)));
     }
 
     [Fact]
@@ -71,7 +86,7 @@ public sealed class Qwen4ReplySplitTests
 
         ChatToolCall call = Assert.Single(parser.Result.ToolCalls);
         Assert.Equal(("get_weather", """{"city":"Rome"}"""), (call.Name, call.ArgumentsJson));
-        Assert.Equal("", TextService.FinalText(parser, 1, tok.Decode(reply)));
+        Assert.Equal("", TextService.FinalText(parser, tok.Decode(reply)));
     }
 
     private static (IOutputParser Parser, List<ParsedEvent> Events) Run(TextRequest request, int[] reply, bool streamed)

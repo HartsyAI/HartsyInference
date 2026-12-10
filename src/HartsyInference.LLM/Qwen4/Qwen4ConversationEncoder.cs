@@ -70,8 +70,8 @@ public sealed class Qwen4ConversationEncoder : IConversationEncoder
         return options.ReasoningEffort switch
         {
             null => options.Thinking ? "high" : "off",
-            50 => "low",
-            75 => "high",
+            EncodeOptions.LowReasoningEffort => "low",
+            EncodeOptions.HighReasoningEffort => "high",
             EncodeOptions.MaxReasoningEffort => "xhigh",
             int other => throw new NotSupportedException(
                 $"Qwen4 reasoning effort {other} is refused by name: Qwen4 takes low, high or max (its xhigh), or thinking off."),
