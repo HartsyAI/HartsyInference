@@ -98,6 +98,7 @@ PY
 # run <name> <arm> <prompt 0|1> <conditional file> <steps> [extra CLI arguments]
 run() {
   local name=$1 arm=$2 p=$3 file=$4 steps=$5; shift 5
+  [ -f "$M/Stable-Diffusion/Ideogram4/$file" ] || { echo "$name: MISSING FILE $M/Stable-Diffusion/Ideogram4/$file" | tee -a $O/summary.txt; return 8; }   # a missing path would run the catalog's own file
   local used util try
   for try in 1 2 3 4 5 6; do   # up to a minute for the previous run to leave the card
     IFS=', ' read -r used util < <(nvidia-smi -i $G --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits)
@@ -110,9 +111,11 @@ run() {
   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$G timeout 900 dotnet \
     $R/.claude/worktrees/ideogram46-$arm/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll image "$(cat $O/p$p.json)" \
     -m ideogram4 --model-path $M/Stable-Diffusion/Ideogram4/$file -b cuda --width 1024 --height 1024 --steps $steps --seed 4201 \
-    --settings-file $O/empty.json --set paths.modelsRoot=$M --set paths.allowDownloads=false --set paths.sideModelAutofetch=false \
+    --settings-file $O/empty.json --set diagnostics.logLevel=Info --set paths.modelsRoot=$M --set paths.allowDownloads=false --set paths.sideModelAutofetch=false \
     --set vram.sdpaForceTiled=true --set numerics.sdpaTile=256 "$@" -o $O/$name < /dev/null 2>&1 | tee $O/$name.log
   local code=${PIPESTATUS[0]}; kill $watch
+  # The log has to name the file this run asked for; a wrong file fails the run.
+  if [ "$code" = 0 ] && ! grep -q "Loading .*transformer.*: $file" $O/$name.log; then echo "$name: WRONG FILE, not $file" | tee -a $O/summary.txt; code=7; fi
   echo "$name exit $code wall $(( $(date +%s) - start ))s peak $(sort -n $O/$name.vram | tail -1) MiB" | tee -a $O/summary.txt
   find $O/$name -name '*.png' -exec python3 -I $O/pngmd5.py {} + 2>/dev/null | tee -a $O/summary.txt
   return $code

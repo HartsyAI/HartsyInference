@@ -1,4 +1,8 @@
-# Ideogram 4.6 dev on real weights, RTX 4090 (GPU box job), written 2026-12-10
+# Ideogram 4.6 dev on real weights, RTX 4090 (GPU box job), written 2026-12-10, corrected the same day
+
+**Correction.** Parts A, B and C ran on 2026-12-10 at af87e3444. **Part B of that run is void**: the bf16 file was at
+`diffusion_models/ideogram_4.6_bf16.safetensors`, this file named another folder, and the engine fell back to the INT8 file without a message. B1 and
+A1 have the same pixels, and so do B2 and A4. The path is corrected below. Every run now checks that its file exists and that the log names that file.
 
 Read with `git fetch origin manager/gpu-box-jobs && git show origin/manager/gpu-box-jobs:jobs/ideogram46-real-4090-gpu-jobs.md`.
 The four prompts are `jobs/ideogram46-real-p0.json`, `-p1.json`, `-e1.json` and `-e3.json` on the same branch.
@@ -28,7 +32,7 @@ VAE, the one the engine pins.
 | `Stable-Diffusion/Ideogram4/ideogram_4.6_int8_convrot.safetensors` | 9588217306 | `065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af` | [1] | A and C |
 | `text_encoders/qwen3vl_8b_int8_convrot.safetensors` | 9350798360 | `8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f` | [2] | all parts |
 | `VAE/Flux/flux2-vae.safetensors` | 336213556 | `d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5` | [3] | all parts |
-| `Stable-Diffusion/Ideogram4/ideogram_4.6_bf16.safetensors` | 18563372656 | `33efa1039530cd9e1545fd8d169e11c2d68dcac6988f447b2f4be53cf7b30d29` | [4] | Part B only |
+| `diffusion_models/ideogram_4.6_bf16.safetensors` | 18563372656 | `33efa1039530cd9e1545fd8d169e11c2d68dcac6988f447b2f4be53cf7b30d29` | [4] | Part B only |
 
 - [1] `https://huggingface.co/visualbruno/Ideogram-4.6-dev-Comfy/resolve/9428166050331d71e8376674049d9125776e9333/ideogram_4.6_int8_convrot.safetensors`
 - [2] `https://huggingface.co/visualbruno/Ideogram-4.6-dev-Comfy/resolve/9428166050331d71e8376674049d9125776e9333/qwen3vl_8b_int8_convrot.safetensors`
@@ -42,7 +46,7 @@ VAE, the one the engine pins.
 The weights are under Ideogram's non-commercial licence. Keep them on the box: no upload, no mirror.
 
 ```
-cd /mnt/model-storage/Models && ls -la Stable-Diffusion/Ideogram4 && sha256sum Stable-Diffusion/Ideogram4/ideogram_4.6_*.safetensors text_encoders/qwen3vl_8b_int8_convrot.safetensors VAE/Flux/flux2-vae.safetensors
+cd /mnt/model-storage/Models && sha256sum Stable-Diffusion/Ideogram4/ideogram_4.6_int8_convrot.safetensors diffusion_models/ideogram_4.6_bf16.safetensors text_encoders/qwen3vl_8b_int8_convrot.safetensors VAE/Flux/flux2-vae.safetensors
 ```
 
 This job downloads nothing itself. Fetching the files is the separate task the manager sent.
@@ -82,11 +86,12 @@ R=<repo>; G=<4090 index>
 O=/mnt/model-storage/outputs/ideogram46-real; M=/mnt/model-storage/Models; mkdir -p $O && cd $O
 for p in p0 p1 e1 e3; do git -C $R show origin/manager/gpu-box-jobs:jobs/ideogram46-real-$p.json > $O/$p.json; done
 echo '{}' > $O/empty.json
-INT8=ideogram_4.6_int8_convrot.safetensors; BF16=ideogram_4.6_bf16.safetensors
+INT8=$M/Stable-Diffusion/Ideogram4/ideogram_4.6_int8_convrot.safetensors; BF16=$M/diffusion_models/ideogram_4.6_bf16.safetensors
 
-# run <name> <transformer file> <prompt> [extra CLI arguments]
+# run <name> <full path of the transformer> <prompt> [extra CLI arguments]
 run() {
   local name=$1 file=$2 prompt=$3; shift 3
+  [ -f "$file" ] || { echo "$name: MISSING FILE $file" | tee -a $O/summary.txt; return 8; }   # a missing path would run the catalog's own file
   local used util try
   for try in 1 2 3 4 5 6; do   # up to a minute for the previous run to leave the card
     IFS=', ' read -r used util < <(nvidia-smi -i $G --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits)
@@ -98,10 +103,12 @@ run() {
   local start=$(date +%s)
   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$G timeout 900 dotnet \
     $R/.claude/worktrees/ideogram46-real/src/HartsyInference.Cli/bin/Release/net10.0/HartsyInference.Cli.dll image "$prompt" \
-    -m ideogram4.6-dev --model-path $M/Stable-Diffusion/Ideogram4/$file -b cuda --seed 4201 --settings-file $O/empty.json \
+    -m ideogram4.6-dev --model-path "$file" -b cuda --seed 4201 --settings-file $O/empty.json --set diagnostics.logLevel=Info \
     --set paths.modelsRoot=$M --set paths.allowDownloads=false --set paths.sideModelAutofetch=false "$@" -o $O/$name \
     < /dev/null 2>&1 | tee $O/$name.log
   local code=${PIPESTATUS[0]}; kill $watch
+  # The log has to name the file this run asked for; a wrong file fails the run.
+  if [ "$code" = 0 ] && ! grep -q "Loading .*transformer.*: $(basename "$file")" $O/$name.log; then echo "$name: WRONG FILE, not $(basename "$file")" | tee -a $O/summary.txt; code=7; fi
   echo "$name exit $code wall $(( $(date +%s) - start ))s idle $used peak $(sort -n $O/$name.vram | tail -1) MiB" | tee -a $O/summary.txt
   return $code
 }
