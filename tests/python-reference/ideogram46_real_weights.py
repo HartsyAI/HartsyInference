@@ -5,7 +5,8 @@ from the format's definition and not from the engine. `forward` runs the referen
 in memory at a time; the model class and its forward are the reference's own. `encoders` checks the inputs that comparison takes from the engine:
 the reference tokens against the reference's autoencoder, and the text features against a plain float32 Qwen3 decoder written here from the model's
 definition, on the same INT8 text encoder file dequantized (the reference's own text path needs a newer transformers). `sample` makes a whole edit
-with the reference's schedule, transformer and autoencoder from the noise the engine used, and compares the pictures. Needs torch and safetensors;
+with the reference's schedule, transformer and autoencoder from the noise the engine used, and compares the pictures; give it `--bf16`, or `--int8` to
+run the reference on the INT8 file's weights in float32. Needs torch and safetensors;
 `encoders` also needs transformers' Qwen2 tokenizer, `sample` Pillow.
 
     python -I ideogram46_real_weights.py weights --int8 ideogram_4.6_int8_convrot.safetensors --bf16 ideogram_4.6_bf16.safetensors
@@ -68,6 +69,20 @@ def weights(args: argparse.Namespace) -> None:
     print(f"{same} unquantized tensors are identical")
     for kind, value in worst.items():
         print(f"{kind}: INT8 against BF16, largest relative RMS {value:.2e}")
+
+
+class Int8Weights:
+    """The INT8 file read as if it were the BF16 one, so the reference can run on the weights the engine ran on."""
+
+    def __init__(self, file) -> None:
+        self.file = file
+        self.names = [k for k in file.keys() if not k.endswith((".comfy_quant", ".weight_scale", "comfy_attention.config"))]
+
+    def keys(self) -> list[str]:
+        return self.names
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        return dequantized(self.file, name) if self.file.get_slice(name).get_dtype() == "I8" else self.file.get_tensor(name)
 
 
 class OneAtATime(torch.nn.Module):
@@ -208,8 +223,9 @@ def sample(args: argparse.Namespace) -> None:
     folder, case = Path(args.dir), args.case
     ae, shift, scale = load_autoencoder(args)
     scheduler = importlib.import_module("ideogram4.scheduler")
-    with safe_open(args.bf16, "pt") as file, safe_open(str(folder / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
-        model = load_transformer(args.source, file)
+    weights = "int8" if args.int8 else "bf16"
+    with safe_open(args.int8 or args.bf16, "pt") as file, safe_open(str(folder / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
+        model = load_transformer(args.source, Int8Weights(file) if args.int8 else file)
         get = lambda name: inputs.get_tensor(f"{case}.{name}")
         features, z, indicator = get("features"), get("noise"), get("indicator").long()[None]
         total, text, image = indicator.shape[1], features.shape[1], z.shape[1]
@@ -231,7 +247,8 @@ def sample(args: argparse.Namespace) -> None:
         latent = (z * scale + shift).view(1, grid, grid, 2, 2, AE_CHANNELS).permute(0, 5, 1, 3, 2, 4).reshape(1, AE_CHANNELS, grid * 2, grid * 2)
         expected = ((ae.decoder(latent).clamp(-1.0, 1.0) + 1.0) * 127.5).round()[0].permute(1, 2, 0)
     source = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)[0].float()
-    pictures = {"reference": expected}
+    own = f"reference_{weights}"
+    pictures = {own: expected}
     for path in sorted(folder.glob("engine_*.safetensors")):
         with safe_open(str(path), "pt") as engine:
             if f"{case}.image" in engine.keys():
@@ -239,7 +256,7 @@ def sample(args: argparse.Namespace) -> None:
     for name, picture in pictures.items():
         Image.fromarray(picture.to(torch.uint8).numpy()).save(folder / f"{case}_{name}.png")
         error = float((picture - expected).pow(2).mean())
-        against = "" if name == "reference" else f", PSNR against the reference {10 * math.log10(255**2 / error):.1f} dB"
+        against = "" if name == own else f", PSNR against {own} {10 * math.log10(255**2 / error):.1f} dB"
         print(f"{case}: {name}, mean change from the source {float((picture - source).abs().mean()):.2f} levels{against}", flush=True)
 
 
