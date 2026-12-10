@@ -43,8 +43,8 @@ internal sealed class VulkanRealWeightsFactAttribute : FactAttribute
 {
     public VulkanRealWeightsFactAttribute(params string[] environmentVariables)
     {
-        Skip = GpuDevices.VulkanFailure is { } failure
-            ? $"SKIPPED: no usable Vulkan device ({failure})."
-            : RealWeightsFactAttribute.MissingFileSkip(environmentVariables);
+        // The files first: the device probe opens the card, which a run without them has no reason to touch.
+        Skip = RealWeightsFactAttribute.MissingFileSkip(environmentVariables)
+            ?? (GpuDevices.VulkanFailure is { } failure ? $"SKIPPED: no usable Vulkan device ({failure})." : null);
     }
 }
