@@ -3,9 +3,11 @@ using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Prompting;
+using HartsyInference.Engine;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -75,11 +77,24 @@ public sealed class Klein9BRecipeTests
         Assert.Equal(recipe.Supports, recipe.SupportsFor(Resolved(Flux2Variants.Klein4B)));
     }
 
+    /// <summary>The catalog pairs BFL's own file, pinned by hash, with the Qwen3-8B encoder the recipe loads, and its id alone picks the build: the
+    /// two files cannot be told apart once they are renamed.</summary>
     [Theory]
-    [InlineData("flux2-klein-9b")]
-    [InlineData("flux2-klein-base-9b")]
-    public void TheFluxTwoRecipeServesTheCatalogIds(string id) =>
+    [InlineData("flux2-klein-9b", "klein-9b")]
+    [InlineData("flux2-klein-base-9b", "klein-base-9b")]
+    public void TheCatalogIdResolvesToItsBuildAndItsFiles(string id, string build)
+    {
+        CatalogEntry entry = ModelCatalog.Find(id) ?? throw new InvalidOperationException($"{id} is not in the catalog.");
+        ModelAsset transformer = Assert.Single(entry.Assets, asset => asset.Role == "transformer");
+
         Assert.Same(RecipeRegistry.Resolve("flux2"), RecipeRegistry.Resolve(id));
+        Assert.Equal(build, ModelVariantResolver.Classify(Flux2Variants.Catalog, Probe(4096, "renamed"), [id]).Id);
+        Assert.StartsWith("black-forest-labs/", transformer.Repo);
+        Assert.Equal(64, transformer.Sha256?.Length);
+        Assert.Equal(40, transformer.Revision?.Length);
+        Assert.All(SideModels.Qwen3_8B_Fp8.Files, file => Assert.Contains(file, entry.Assets));
+        Assert.Contains(SideModels.Flux2Vae, entry.Assets);
+    }
 
     /// <summary>A plain Klein prompt is the ids and the padding layout the verbatim path sends, which is diffusers' call; emphasis changes the
     /// ids to the bare text's and hands the weights on, right-aligned with the padded sequence.</summary>
