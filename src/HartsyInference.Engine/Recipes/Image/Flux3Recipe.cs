@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
@@ -80,6 +81,15 @@ public sealed class Flux3Recipe : IArchitectureRecipe
     /// <inheritdoc/>
     public ImageDefaults DefaultsFor(ResolvedModelVariant? variant) =>
         variant is not null && variant.Is(Flux3Variants.Distilled) ? DistilledDefaults : FamilyDefaults;
+
+    /// <inheritdoc/>
+    public string? PromptUpsamplerRepo => "black-forest-labs/flux-3-image-klein-pup";
+
+    /// <inheritdoc/>
+    public IPromptUpsampler OpenPromptUpsampler(string folder, IBackend backend, string? precision) => Flux3PromptUpsampler.Load(folder, backend, precision);
+
+    /// <inheritdoc/>
+    public IReadOnlyList<ImageData> ReferencesOf(ImageRequest request) => Flux3References.Collect(request);
 
     /// <inheritdoc/>
     public (int Width, int Height)? OutputSizeFrom(ImageRequest request) => Flux3References.OutputSize(request);

@@ -98,20 +98,29 @@ public static partial class LayoutPromptBuilder
     }
 
     private static bool IsBoxRow(JsonElement row) => row.ValueKind == JsonValueKind.Object
-        && row.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String && RowId().IsMatch(id.GetString()!)
+        && row.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String && IsRowId(id.GetString()!)
         && (HasGridBox(row, "bbox") || HasGridBox(row, "src_bbox") || HasGridBox(row, "tgt_bbox"));
 
-    /// <summary>A <c>[ymin, xmin, ymax, xmax]</c> with positive area on the grid. No edge above 1 means fractions, not the grid.</summary>
-    private static bool HasGridBox(JsonElement row, string name)
+    private static bool HasGridBox(JsonElement row, string name) => row.TryGetProperty(name, out JsonElement box) && TryReadGridBox(box, out _);
+
+    /// <summary>Reads a <c>[ymin, xmin, ymax, xmax]</c> with positive area on the grid. No edge above 1 means fractions, not the grid.</summary>
+    internal static bool TryReadGridBox(JsonElement element, out double[] box)
     {
-        if (!row.TryGetProperty(name, out JsonElement box) || box.ValueKind != JsonValueKind.Array || box.GetArrayLength() != 4
-            || box.EnumerateArray().Any(edge => edge.ValueKind != JsonValueKind.Number))
+        box = [];
+        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() != 4
+            || element.EnumerateArray().Any(edge => edge.ValueKind != JsonValueKind.Number))
         {
             return false;
         }
-        double ymin = box[0].GetDouble(), xmin = box[1].GetDouble(), ymax = box[2].GetDouble(), xmax = box[3].GetDouble();
-        return ymin >= 0 && xmin >= 0 && ymax > ymin && xmax > xmin && ymax <= Grid && xmax <= Grid && Math.Max(ymax, xmax) > 1;
+        double ymin = element[0].GetDouble(), xmin = element[1].GetDouble(), ymax = element[2].GetDouble(), xmax = element[3].GetDouble();
+        if (!(ymin >= 0 && xmin >= 0 && ymax > ymin && xmax > xmin && ymax <= Grid && xmax <= Grid && Math.Max(ymax, xmax) > 1))
+            return false;
+        box = [ymin, xmin, ymax, xmax];
+        return true;
     }
+
+    /// <summary>Whether <paramref name="id"/> can name a box row: a letter, then letters, digits and underscores.</summary>
+    internal static bool IsRowId(string id) => RowId().IsMatch(id);
 
     [GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9_]*\z", RegexOptions.CultureInvariant)]
     private static partial Regex RowId();
@@ -195,7 +204,7 @@ public static partial class LayoutPromptBuilder
     private static int ToGrid(float value) => Math.Clamp((int)Math.Round((double)value * Grid, MidpointRounding.ToEven), 0, Grid);
 
     /// <summary>Python <c>json.dumps</c> string escaping with <c>ensure_ascii=False</c>.</summary>
-    private static void AppendJsonString(StringBuilder sb, string value)
+    internal static void AppendJsonString(StringBuilder sb, string value)
     {
         sb.Append('"');
         foreach (char c in value)

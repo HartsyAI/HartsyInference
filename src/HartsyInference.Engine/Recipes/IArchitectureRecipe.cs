@@ -1,3 +1,5 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Metadata;
@@ -72,6 +74,17 @@ public interface IArchitectureRecipe
     /// family default. An edit model that repaints its reference returns the reference's size. The image service applies it
     /// per side before the defaults, so a side the caller names is kept.</summary>
     (int Width, int Height)? OutputSizeFrom(ImageRequest request) => null;
+
+    /// <summary>The Hugging Face repository of this family's prompt upsampler, or null when it has none.</summary>
+    string? PromptUpsamplerRepo => null;
+
+    /// <summary>Opens the prompt upsampler in <paramref name="folder"/> for <paramref name="backend"/> at
+    /// <paramref name="precision"/> (<see cref="RequestExtras.PromptUpsamplerPrecision"/>).</summary>
+    IPromptUpsampler OpenPromptUpsampler(string folder, IBackend backend, string? precision) =>
+        throw new NotSupportedException($"'{Name}' has no prompt upsampler.");
+
+    /// <summary>The reference images of <paramref name="request"/> in the order its prompt names them; the prompt upsampler reads these.</summary>
+    IReadOnlyList<ImageData> ReferencesOf(ImageRequest request) => request.ReferenceImages ?? [];
 
     /// <summary>What shapes this family's prompt text: encoder kinds, format, negative handling and what the prompt may
     /// carry. Declared only from a reviewed prompting guide (or the recipe's own encoder construction); the default

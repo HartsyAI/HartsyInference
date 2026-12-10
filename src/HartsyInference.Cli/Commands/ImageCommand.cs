@@ -190,6 +190,17 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         [Description("Colorize layout only: the page's VAE copy is the size divided by this per side (default 2, the trained scale).")]
         public int? ReferenceScale { get; init; }
 
+        /// <summary>Rewrites the prompt with the family's prompt upsampler first.</summary>
+        [CommandOption("--prompt-upsampler")]
+        [Description("Rewrite the prompt into a full caption first: 'default' for the family's upsampler under the models root, or its folder. "
+            + "FLUX.3 only; BFL recommends it for every prompt that is not already a caption.")]
+        public string? PromptUpsampler { get; init; }
+
+        /// <summary>The precision the prompt upsampler loads at.</summary>
+        [CommandOption("--prompt-upsampler-precision")]
+        [Description("native, q8_0, q6_k, q5_k or q4_k. The default is the widest that fits the device.")]
+        public string? PromptUpsamplerPrecision { get; init; }
+
         /// <summary>The reference adapter a reference request uses (a file name in the LoRA folders).</summary>
         [CommandOption("--reference-adapter")]
         [Description("Reference adapter file for Anima: a name in the LoRA folders. Empty (the default) is the released v2 adapter, "
@@ -380,6 +391,8 @@ public sealed class ImageCommand : Command<ImageCommand.Settings>
         parameters.PutIfSet("iris-depth-steps", settings.IrisDepthSteps);
         parameters.PutIfSet("iris-depth-seeds", settings.IrisDepthSeeds);
         parameters.PutIfSet("iris-joint-depth", settings.IrisJointDepth);
+        parameters.PutIfSet("prompt-upsampler", settings.PromptUpsampler);
+        parameters.PutIfSet("prompt-upsampler-precision", settings.PromptUpsamplerPrecision);
         parameters.PutIfSet("reference-kv-cache", settings.ReferenceKvCache);
         parameters.PutIfSet("reference-max-pixels", settings.ReferenceMaxPixels);
         parameters.PutIfSet("reference-vision-pixels", settings.ReferenceVisionPixels);

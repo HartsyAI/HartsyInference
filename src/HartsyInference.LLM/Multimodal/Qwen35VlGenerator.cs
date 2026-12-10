@@ -14,10 +14,12 @@ public sealed class Qwen35VlGenerator
 {
     private readonly Qwen35Model _model;
     private readonly ILlmTokenizer _tok;
-    private readonly Qwen3VlEncoder _vision;
+    private readonly Qwen3VlEncoder? _vision;
     private readonly IBackend _backend;
 
-    public Qwen35VlGenerator(Qwen35Model model, ILlmTokenizer tok, Qwen3VlEncoder vision, IBackend backend)
+    /// <param name="vision">The tower <see cref="Generate(Tensor, string, int, SamplingOptions?, string)"/> encodes its image with; null when the
+    /// caller brings encoded images.</param>
+    public Qwen35VlGenerator(Qwen35Model model, ILlmTokenizer tok, Qwen3VlEncoder? vision, IBackend backend)
     {
         _model = model; _tok = tok; _vision = vision; _backend = backend;
     }
@@ -27,17 +29,17 @@ public sealed class Qwen35VlGenerator
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null,
         string turnTail = DefaultTurnTail)
     {
-        MRopeImageGrid grid = Qwen3VlEncoder.MergedGrid(pixelValues, _vision.PatchSize, _vision.Merge);
+        Qwen3VlEncoder vision = _vision ?? throw new InvalidOperationException("This generator has no vision tower to encode an image with.");
+        MRopeImageGrid grid = Qwen3VlEncoder.MergedGrid(pixelValues, vision.PatchSize, vision.Merge);
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler (matches MultimodalGenerator).
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
         {
             Temperature = 0.4f, TopP = 0.9f, RepetitionPenalty = 1.1f, Seed = 1,
         }, _tok, _model.VocabSize);
-        List<int> history = new();
         int hidden = _model.DModel;
 
         // 1. Encode the image → [1, imgTokens, hidden].
-        using Tensor imageEmbeds = _vision.Encode(_backend, pixelValues);
+        using Tensor imageEmbeds = vision.Encode(_backend, pixelValues);
         int imgTokens = (int)imageEmbeds.Shape[1];
         // 2. Qwen-VL ChatML wrapping (same token layout as qwen25vl):
         //    "<|im_start|>user\n<|vision_start|> [image] <|vision_end|>{q}<|im_end|>\n<|im_start|>assistant\n"
@@ -66,14 +68,44 @@ public sealed class Qwen35VlGenerator
         }
 
         // 4. Prefill on the spliced embeddings, then single-token decode (state carries in the model).
+        int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
+        (List<int> tokens, bool stopped) = Decode(embeds, positions, nextPosition, seqLen, maxTokens, sampler, CancellationToken.None);
+        int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
+        return new VisionGeneration(string.Concat(tokens.Select(token => PieceText(_tok, token, openId, closeId))), stopped);
+    }
+
+    /// <summary>Answers a rendered prompt that holds any number of images. <paramref name="ids"/> carries one
+    /// <paramref name="imageTokenId"/> per vision token, filled in order from <paramref name="imageTokens"/> (host F32
+    /// <c>[n, hidden]</c> each, the caller's), whose merged grids are <paramref name="grids"/>. The model is reset first.</summary>
+    public static VisionGeneration Generate(Qwen35Model model, ILlmTokenizer tokenizer, IBackend backend, int[] ids, int imageTokenId,
+        IReadOnlyList<Tensor> imageTokens, ReadOnlySpan<MRopeImageGrid> grids, int maxTokens, SamplerChain sampler, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(tokenizer);
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(ids);
+        ArgumentNullException.ThrowIfNull(imageTokens);
+        ArgumentNullException.ThrowIfNull(sampler);
+        using Tensor embeds = new(new TensorShape(1, ids.Length, model.DModel), DType.F32);
+        model.EmbedLookup(embeds, ids);
+        VisionTokenSplice.Apply(embeds, ids, imageTokenId, imageTokens);
+        int[] positions = MRopePositions.Build(ids, imageTokenId, grids, out int nextPosition);
+        (List<int> tokens, bool stopped) = new Qwen35VlGenerator(model, tokenizer, null, backend)
+            .Decode(embeds, positions, nextPosition, ids.Length, maxTokens, sampler, cancel);
+        // Decoded as one run: a character can be split over several tokens.
+        return new VisionGeneration(tokenizer.Decode(tokens), stopped);
+    }
+
+    private (List<int> Tokens, bool StoppedOnToken) Decode(Tensor embeds, int[] positions, int nextPosition, int seqLen, int maxTokens, SamplerChain sampler,
+        CancellationToken cancel)
+    {
+        List<int> history = new();
         HashSet<int> stops = new(_tok.StopIds);
-        System.Text.StringBuilder sb = new();
 
         _model.ResetState();
         _model.ReserveContext(seqLen, 0, _backend);
         float[] logits;
         {
-            int[] positions = BuildPositions(seqLen, pre.Length, imgTokens, grid, out int nextPosition);
             (Tensor cos, Tensor sin) = _model.BuildMultimodalRope(positions, seqLen, 0, seqLen);
             using (cos)
             using (sin)
@@ -83,15 +115,14 @@ public sealed class Qwen35VlGenerator
         }
         int token = sampler.Next(new Span<float>(logits), history);
 
-        int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
         {
-            sb.Append(PieceText(_tok, token, openId, closeId));
+            cancel.ThrowIfCancellationRequested();
             history.Add(token);
             logits = _model.ForwardLastLogits(_backend, new[] { token });
             token = sampler.Next(new Span<float>(logits), history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token));
+        return (history, stops.Contains(token));
     }
 
     /// <summary>The text of one generated token. The reasoning markers are control tokens in these templates, and <see cref="ILlmTokenizer.Decode"/> drops
