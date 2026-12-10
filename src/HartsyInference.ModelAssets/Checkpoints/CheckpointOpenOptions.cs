@@ -35,9 +35,10 @@ public sealed record CheckpointOpenOptions
     public bool KeepNvfp4Companions { get; init; }
 
     /// <summary>Whether a layer's <c>full_precision_matrix_mult</c> mark (its <c>.comfy_quant</c> blob, else the file-level
-    /// config) sends it to the dense GEMM instead of the native block-scaled one. On by default, as ComfyUI does; a
+    /// config) sends it to the dense GEMM instead of the native block-scaled or fp8 one. On by default, as ComfyUI does; a
     /// recipe may turn it off for a model whose marked layers should run native regardless.</summary>
-    /// <remarks>Only affects <see cref="ResidentNvfp4"/> weights. Off, every resident group is eligible for the native GEMM.</remarks>
+    /// <remarks>Affects <see cref="ResidentNvfp4"/> weights and per-tensor fp8 weights (marked <see cref="Tensor.SkipNativeFp8Gemm"/>).
+    /// Off, every resident group and every fp8 weight is eligible for its native GEMM.</remarks>
     public bool HonourFullPrecisionPolicy { get; init; } = true;
 
     /// <summary>The options for a checkpoint whose nvfp4 groups <paramref name="backend"/> will consume: kept packed where it multiplies them natively, folded to fp8 (half the F16 footprint, the same fp8 GEMM path) everywhere else. One decision, so the native path is reachable on exactly the hardware it targets and nothing else changes.</summary>
@@ -58,13 +59,15 @@ public sealed record CheckpointOpenOptions
         DType dense = denseDType ?? DType.F16;
         if (dense != DType.F16 && dense != DType.F32)
             throw new ArgumentException($"A resident nvfp4 weight stands in for an F16 or F32 weight, not {dense}.", nameof(denseDType));
+        // The policy also reaches per-tensor fp8 layers, so it rides on the fallback options too.
         bool any = false;
         foreach (IBackend backend in backends)
         {
-            if (!backend.SupportsResidentQuant(DType.F4E2M1)) return new();
+            if (!backend.SupportsResidentQuant(DType.F4E2M1)) return new() { HonourFullPrecisionPolicy = honourFullPrecisionPolicy };
             any = true;
         }
-        return any ? new() { ResidentNvfp4 = true, ResidentNvfp4DenseDType = dense, HonourFullPrecisionPolicy = honourFullPrecisionPolicy } : new();
+        return any ? new() { ResidentNvfp4 = true, ResidentNvfp4DenseDType = dense, HonourFullPrecisionPolicy = honourFullPrecisionPolicy }
+            : new() { HonourFullPrecisionPolicy = honourFullPrecisionPolicy };
     }
 
     /// <summary>Relabel rank-2 GGUF tensors from ggml's <c>[in, out]</c> order to the <c>[out, in]</c> order the engine assumes for a matrix weight.</summary>

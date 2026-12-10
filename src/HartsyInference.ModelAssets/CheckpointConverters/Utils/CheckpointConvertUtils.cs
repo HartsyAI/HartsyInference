@@ -981,7 +981,7 @@ public static unsafe class CheckpointConvertUtils
     /// <list type="bullet">
     /// <item>ComfyUI <c>fp8_scaled</c>: <c>.scale_weight</c>/<c>.scale_input</c> (F32 scalar).</item>
     /// <item>BFL Mistral / Flux.2 Dev mixed-fp8: <c>.weight_scale</c>/<c>.input_scale</c> (F32 scalar).</item>
-    /// <item>ComfyUI <c>comfy_quant</c>: <c>.comfy_quant</c> (U8 JSON blob like <c>{"format":"float8_e4m3fn"}</c>) — newer format used by Chroma1-HD-fp8mixed and similar. There's no separately-stored scalar; fp8 values are used at identity scale (the model is trained with the natural fp8 dynamic range). The companion is purely a format declaration and must still be dropped or it pollutes the weight dictionary.</item>
+    /// <item>ComfyUI <c>comfy_quant</c>: <c>.comfy_quant</c> (U8 JSON blob like <c>{"format":"float8_e4m3fn"}</c>) — newer format used by Chroma1-HD-fp8mixed and similar. There's no separately-stored scalar; fp8 values are used at identity scale (the model is trained with the natural fp8 dynamic range). The companion is dropped so it does not pollute the weight dictionary; a <c>full_precision_matrix_mult</c> in it first marks the weight <see cref="Tensor.SkipNativeFp8Gemm"/>.</item>
     /// </list>
     /// The input-side scale is folded into <see cref="Tensor.Fp8InputScaleFactor"/> so the backend can quantize the activation with a constant rather than a per-call absmax; weights without one keep 0 and take the dynamic path. Marker tensors like <c>scaled_fp8</c> are also dropped.</summary>
     /// <param name="source">Raw checkpoint dictionary (mutated; companion keys removed).</param>
@@ -990,6 +990,7 @@ public static unsafe class CheckpointConvertUtils
     /// <param name="residentNvfp4">Keep nvfp4 weights PACKED — relabelled <c>F4E2M1 [N, K]</c> with their scales on <see cref="Tensor.QuantInfo"/> — instead of unpacking them here. Opt-in, unlike int8: the eager path works and is what the CPU/Vulkan backends need, so only a caller that knows a CUDA backend will consume the weights should ask for it. AWQ layers carrying <c>pre_quant_scale</c> refuse and take the eager path regardless.</param>
     /// <param name="keepNvfp4Companions">Leave nvfp4 weights packed AND leave their <c>.weight_scale</c>/<c>.weight_scale_2</c> companions in the dictionary, for a consumer that dequantizes the format itself rather than reading <see cref="Tensor.QuantInfo"/>. Unlike <paramref name="residentNvfp4"/> this also covers AWQ layers, which is the point: <see cref="Tensor.QuantInfo"/> cannot express <c>pre_quant_scale</c>, so those layers have no resident representation and would otherwise be widened. Everything else — fp8, int8, NF4 — folds exactly as it does with this off.</param>
     /// <param name="nvfp4DenseDType">With <paramref name="residentNvfp4"/>, the <see cref="QuantWeightInfo.DenseDType"/> each resident weight carries — the dtype it stands in for.</param>
+    /// <param name="honourFullPrecisionPolicy">Whether a layer's <c>full_precision_matrix_mult</c> mark keeps a resident nvfp4 group off the native block-scaled GEMM and a per-tensor fp8 weight off the native fp8 GEMM.</param>
     public static unsafe Dictionary<string, Tensor> ApplyFp8ScaledDequant(Dictionary<string, Tensor> source,
         bool nvfp4ToFp8 = false, bool residentNvfp4 = false, bool keepNvfp4Companions = false,
         Action<Tensor, Tensor>? onNvfp4Unpacked = null, DType? nvfp4DenseDType = null,
@@ -1106,10 +1107,14 @@ public static unsafe class CheckpointConvertUtils
                         kvp.Value.Fp8ScaleFactor = ((float*)scaleF32.DataPointer)[0];
                     }
                 }
+                // A layer whose comfy_quant (or the file-level config) declares "full_precision_matrix_mult" stores
+                // its weight in fp8 but multiplies with an unquantized input, as ComfyUI does: keep it off the native
+                // fp8 GEMM, which would quantize that input to e4m3. MiniMax-H3's mlp.fc2 is the known case.
+                if (honourFullPrecisionPolicy && FullPrecisionPolicy(source, baseKey, fileFullPrecision))
+                    kvp.Value.SkipNativeFp8Gemm = true;
                 // The activation-side scalar, when the file ships one. Carrying it lets the backend quantize with a
-                // constant instead of computing a per-call absmax over the whole activation. Note not every fp8
-                // Linear has one: MiniMax-H3's mlp.fc2 ships none, because its comfy_quant declares
-                // "full_precision_matrix_mult" and its input is never quantized at all.
+                // constant instead of computing a per-call absmax over the whole activation. A full-precision layer
+                // ships none, since its input is never quantized.
                 if (inputScales.TryGetValue(baseKey, out Tensor? inScaleT) && inScaleT.Shape.ElementCount == 1
                     && (inScaleT.DType == DType.F32 || inScaleT.DType == DType.F16 || inScaleT.DType == DType.BF16))
                 {

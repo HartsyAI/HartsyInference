@@ -455,7 +455,8 @@ public sealed unsafe class Tensor : IDisposable
 
     /// <summary>Keeps this fp8 weight off the native fp8 GEMM, which rounds each activation to e4m3 (three mantissa bits, one
     /// per-tensor scale). Text encoders set it: the rounding compounds through their layers into the features the denoiser
-    /// reads, and a finer scale does not recover it.</summary>
+    /// reads, and a finer scale does not recover it. Checkpoint loading also sets it on a layer whose <c>comfy_quant</c> declares
+    /// <c>full_precision_matrix_mult</c>.</summary>
     public bool SkipNativeFp8Gemm { get; set; }
 
     /// <summary>Runs this weight's GEMM in true F32 instead of the 16-bit path, which casts both operands to F16.</summary>
