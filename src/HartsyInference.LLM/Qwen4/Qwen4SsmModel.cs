@@ -12,7 +12,6 @@ public sealed class Qwen4SsmModel : ISsmModel
 {
     private readonly Qwen4Model _model;
     private Qwen4DecodeState _state;
-    private long _releasedBytes;   // the attention caches the sequence released by the last ResetState held
     private bool _disposed;
 
     private Qwen4SsmModel(Qwen4Model model, GgufMetadata metadata)
@@ -91,8 +90,6 @@ public sealed class Qwen4SsmModel : ISsmModel
     public void ResetState()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _releasedBytes = 0;
-        foreach (Qwen4LayerState layer in _state.Layers) _releasedBytes += layer.Attention?.AllocatedBytes ?? 0;
         _state.Dispose();
         _state = _model.NewState();
     }
@@ -104,7 +101,7 @@ public sealed class Qwen4SsmModel : ISsmModel
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_state.Length != 0) throw new InvalidOperationException("The context is reserved on an empty state: call ResetState first.");
-        int tokens = _model.PlanSequenceContext(promptTokens, replyTokens, _releasedBytes);
+        int tokens = _model.PlanSequenceContext(promptTokens, replyTokens);
         if (tokens == _model.ReservedContextTokens) return;
         Qwen4DecodeState sized = _model.NewState(tokens);
         _state.Dispose();

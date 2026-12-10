@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Qwen4;
@@ -109,6 +110,28 @@ public sealed class Qwen4DeviceSelectionTests
         float worst = 0;
         for (int i = 12 * d; i < a.Length; i++) worst = MathF.Max(worst, MathF.Abs(a[i] - b[i]));
         Assert.True(worst > 1e-3f, $"the selection changed nothing: max difference {worst}");
+    }
+
+    /// <summary>A sequence longer than the load's reserve gets caches sized once for its prompt and reply (at least 2,048 reply tokens, to a
+    /// multiple of 1,024): they never grow while it runs past the budget, and a sequence that fits the reserve keeps it.</summary>
+    [Fact]
+    public void Cpu_ASequencePastTheReserve_IsAllocatedOnceAtItsOwnSize()
+    {
+        using IBackend cpu = new CpuBackend();
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(ModelDir, "config.json"))).NumLayers;
+        using Qwen4Model small = Qwen4Model.Load(ModelDir, LlmPlacement.Single(cpu, layers), new Qwen4LoadOptions { ReservedContextTokens = 64 });
+        int tokens = small.PlanSequenceContext(100, 0);
+        Assert.Equal(3072, tokens);
+        using Qwen4Model large = Qwen4Model.Load(ModelDir, LlmPlacement.Single(cpu, layers), new Qwen4LoadOptions { ReservedContextTokens = 8192 });
+        Assert.Equal(8192, large.PlanSequenceContext(100, 0));
+
+        int[] ids = Ids(140);
+        using Qwen4DecodeState st = small.NewState(tokens);
+        small.Advance(st, ids[..100], null);
+        int[] generations = [.. st.Layers.Select(l => l.Attention?.Generation ?? -1)];
+        for (int t = 100; t < ids.Length; t++) small.Advance(st, ids[t..(t + 1)], null);
+        Assert.Equal(generations, st.Layers.Select(l => l.Attention?.Generation ?? -1));
+        Assert.All(st.Layers, l => Assert.True(l.Attention is null || l.Attention.Keys.Shape[2] == tokens, "the cache is not the planned size"));
     }
 
     private static void AssertClose(float[] want, float[] got, float tolerance, string what)

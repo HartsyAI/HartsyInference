@@ -139,11 +139,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>The context a new sequence's attention caches are allocated for (<see cref="NewState(int)"/>): the load's reserve when the
     /// prompt and the reply fit it, otherwise the prompt, the reply (at least <see cref="ReplyAllowance"/>) and a margin, to a multiple of
-    /// 1,024. A longer context is checked against each device stage's free memory, with <paramref name="reclaimableBytes"/> (the caches of
-    /// the sequence just released) counted as free, and refused by name with the numbers when it does not fit; nothing else on the device
-    /// shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling.</summary>
+    /// 1,024. A longer context is checked against each device stage's free memory (the driver's free bytes and the stream-ordered pool's
+    /// idle bytes, where the released sequence's caches went) and refused by name with the numbers when it does not fit; nothing else on
+    /// the device shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling.</summary>
     /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the longer context.</exception>
-    internal int PlanSequenceContext(int promptTokens, int replyTokens, long reclaimableBytes = 0)
+    internal int PlanSequenceContext(int promptTokens, int replyTokens)
     {
         if (ReservedContextTokens == 0) return 0;
         long wanted = (long)promptTokens + Math.Max(replyTokens, ReplyAllowance) + 8;
@@ -157,7 +157,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
             long extra = AttentionReserveBytes(start, end, tokens) - AttentionReserveBytes(start, end, ReservedContextTokens);
             DeviceMemoryUsage usage = be.Device.IsCpu ? default : be.GetDeviceMemoryUsage();
-            long room = usage.FreeBytes + reclaimableBytes - ContextHeadroomBytes;
+            long room = usage.FreeBytes + Math.Max(0, usage.PoolReservedBytes - Math.Max(0, usage.PoolUsedBytes)) - ContextHeadroomBytes;
             if (!be.Device.IsCpu && usage.FreeBytes > 0 && extra > room)
             {
                 throw new InvalidOperationException($"A {tokens:N0}-token context needs {extra >> 20:N0} MB more on {be.Device} for the attention "

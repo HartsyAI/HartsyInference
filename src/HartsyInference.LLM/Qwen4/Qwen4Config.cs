@@ -23,10 +23,14 @@ public sealed record Qwen4Config
 
     /// <summary>Device bytes one full-attention layer's cache holds when preallocated for <paramref name="contextTokens"/>
     /// (<c>Qwen4Model.ReservedContextTokens</c>): the K/V rows for the whole context, the F32 hidden rows waiting for the indexer, at
-    /// most <see cref="PendingRowsBound"/> of them, and, with <paramref name="indexerHeadDim"/>, the device indexer's keys of the whole
-    /// context (both are held at the moment the indexer goes live).</summary>
+    /// most <see cref="PendingRowsBound"/> of them; no device indexer keys.</summary>
+    public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio) =>
+        AttentionLayerReserveBytes(contextTokens, kvHeads, headDim, hidden, indexerBudget, compressRatio, indexerHeadDim: 0);
+
+    /// <summary><see cref="AttentionLayerReserveBytes(long, int, int, int, int, int)"/> with the device indexer's keys of the whole context,
+    /// <paramref name="indexerHeadDim"/> wide (the waiting rows and the keys are both held at the moment the indexer goes live).</summary>
     public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio,
-        int indexerHeadDim = 0) =>
+        int indexerHeadDim) =>
         contextTokens * AttentionCacheBytesPerToken(kvHeads, headDim) + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio)
         + IndexerReserveBytes(contextTokens, indexerHeadDim, compressRatio);
 
