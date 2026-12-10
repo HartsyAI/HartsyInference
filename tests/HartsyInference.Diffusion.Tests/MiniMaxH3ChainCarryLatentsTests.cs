@@ -25,8 +25,9 @@ public sealed class MiniMaxH3ChainCarryLatentsTests(ITestOutputHelper output)
     /// <summary>The shortest chain the planner accepts: two 73-frame segments over a 39-frame carry (three with 141).</summary>
     private const int Size = 64, SegmentFrames = 73, TwoSegments = 107, ThreeSegments = 141, Context = 39;
 
-    /// <summary>Tensor events of the two-segment chain on main (<c>00c35f682</c>), recorded before this change.</summary>
-    private const int MainTwoSegmentEvents = 11160;
+    /// <summary>Tensor events of the two-segment chain on main: 11160 at <c>00c35f682</c>, 16 fewer since each DiT block's RMS norm
+    /// runs inside its modulate launch (<c>numerics.h3NormModulateFusion</c>) and no longer allocates the normed tensor.</summary>
+    private const int MainTwoSegmentEvents = 11144;
 
     /// <summary>Each later segment's head is bit for bit the previous segment's final video latent, last 12 latent frames
     /// (rows <c>[10 * frameRows, 22 * frameRows)</c> of 22): read from the <c>diagnostics.h3Dump</c> file of that latent, which

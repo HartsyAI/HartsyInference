@@ -211,6 +211,12 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> GroupedLinear =
         Bool("numerics.groupedLinear", true, KnobScope.Runtime, KnobDomain.Numerics, "Kill-switch for grouped resident-int8 Linears sharing one activation rotate+quant pass across projections.");
 
+    /// <summary>A/B control for the MiniMax-H3 block's pre-branch RMS norm and adaLN modulate, which run as one NormModulate launch;
+    /// 0 runs them as the two launches they were before the fusion. The fused form differs from the pair only in the norm's
+    /// reduction order (F32 rounding level).</summary>
+    public static readonly Knob<bool> H3NormModulateFusion =
+        Bool("numerics.h3NormModulateFusion", true, KnobScope.Runtime, KnobDomain.Numerics, "A/B control: 0 runs each MiniMax-H3 block's RMS norm and adaLN modulate as two launches, as before the fusion.");
+
     /// <summary>Kill-switch for the fused int8 GEMM+dequant mma kernel on the shapes it is narrowed to (m >= 1024).</summary>
     public static readonly Knob<bool> Int8FusedMma =
         Bool("numerics.int8FusedMma", true, KnobScope.Runtime, KnobDomain.Numerics, "Kill-switch for the fused int8 GEMM+dequant mma kernel on the shapes it is narrowed to (m >= 1024).");
