@@ -195,6 +195,7 @@ Dedicated CPU/GPU CI was removed by project decision; do not recreate it as rout
 
 - [ ] Plain `qwen35` / `qwen35moe` GGUFs whose value heads may be stored tiled (converter-version dependent, 9B-class and Clef): decide the detection signal, then un-tile at load or refuse. Until then the output is suspected wrong for those files (TROUBLESHOOTING).
 - [ ] Qwen3.5-VL image input squashes every image to the tower's fixed 768x768 (`VlmImagePreprocessor`) where transformers uses `smart_resize`; the M-RoPE grid is already read from the encoded pixels, so only the preprocessor needs an aspect-ratio path. A non-Qwen3-VL mmproj on the SSM backbone is refused at load (text-only).
+- [ ] `Qwen3VlEncoder` widens every mmproj tensor to F32 on load (`LoadDequantized`), so the 614 MB Q8_0 Qwen4 tower takes about 1.7 GB of weights on the device it encodes on. No existing owner runs this encoder on packed or BF16 weights; reading them packed (the CUDA quantized GEMM the trunk uses) would cut that, and needs a parity check against the F32 tower.
 - [ ] Re-run analyzer diagnostics before acting on the historical snapshot; judge config/API mirrors individually.
 - [ ] LtGemmExecutor consolidation only after Fp4 block-scale attributes are supported.
 - [ ] Vulkan spec/push-constant builders only if parameterization improves the actual differing contracts.

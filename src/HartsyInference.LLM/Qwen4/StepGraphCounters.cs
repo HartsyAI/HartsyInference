@@ -10,8 +10,12 @@ public sealed class StepGraphCounters
     public long PartialSteps { get; internal set; }
 
     /// <summary>One-token text steps that did not take the graph path at all (knob off, a backend without device positions, an earlier
-    /// failed capture).</summary>
+    /// failed capture, a position an image moved off the row index).</summary>
     public long EagerSteps { get; internal set; }
+
+    /// <summary>The <see cref="EagerSteps"/> whose position an earlier image moved off the row index: the graph places its row at the row
+    /// index, so these run eagerly with their M-RoPE positions spelled out.</summary>
+    public long PositionOffsetSteps { get; internal set; }
 
     /// <summary>Segment runs that were eager on the graph path.</summary>
     public long EagerSegments { get; internal set; }
@@ -27,6 +31,6 @@ public sealed class StepGraphCounters
 
     /// <inheritdoc />
     public override string ToString() =>
-        $"graph steps {GraphSteps}, partial {PartialSteps}, eager {EagerSteps}; eager segments {EagerSegments}, captures {Captures}, "
+        $"graph steps {GraphSteps}, partial {PartialSteps}, eager {EagerSteps} ({PositionOffsetSteps} after an image); eager segments {EagerSegments}, captures {Captures}, "
         + $"re-captures {Recaptures}; launches outside graphs per graph step {OutsideLaunchesPerGraphStep}";
 }
