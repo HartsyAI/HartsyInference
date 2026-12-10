@@ -45,12 +45,14 @@ public sealed partial class Qwen4Model
 
     /// <summary>Why the token embedding stays on the host instead of joining the first stage on <paramref name="backend"/>, or null when it
     /// joins: the stage keeps no expert offload, the backend gathers a <paramref name="width"/>-wide row of <paramref name="tableType"/>
-    /// (<see cref="IBackend.CanGatherEmbedRow"/>), and <paramref name="stageBytes"/> plus <paramref name="tableBytes"/> fit <paramref name="budget"/>.</summary>
-    internal static string? HostEmbedReason(IBackend backend, DType tableType, int width, bool expertsOffloaded, long stageBytes, long tableBytes,
-        long budget) =>
+    /// (<see cref="IBackend.CanGatherEmbedRow"/>), and <paramref name="stageBytes"/> plus <paramref name="tableBytes"/> fit
+    /// <paramref name="budget"/>.</summary>
+    internal static string? HostEmbedReason(IBackend backend, DType tableType, int width, bool expertsOffloaded, long stageBytes,
+        long tableBytes, long budget) =>
         expertsOffloaded ? "the stage keeps an expert offload"
         : !backend.CanGatherEmbedRow(tableType, width) ? $"{backend.Device} has no row gather for a {width}-wide {tableType} table"
-        : stageBytes + tableBytes > budget ? $"the stage budget has {Math.Max(0, budget - stageBytes) >> 20} MB left, the table needs {tableBytes >> 20} MB"
+        : stageBytes + tableBytes > budget
+            ? $"the stage budget has {Math.Max(0, budget - stageBytes) >> 20} MB left, the table needs {tableBytes >> 20} MB"
         : null;
 
     /// <summary>True when <paramref name="be"/> holds the token embedding and gathers the step's row itself.</summary>
@@ -405,7 +407,6 @@ public sealed partial class Qwen4Model
         return (g, _ropeGeneration);
     }
 
-    /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>
     /// <summary>Counts one failed capture (<see cref="StepGraphFailureBudget"/>): a transient failure is retried on a later step, and only
     /// repeated ones turn the step graphs off for the model's life. True once they are off.</summary>
     internal bool RecordCaptureFailure()
@@ -418,6 +419,7 @@ public sealed partial class Qwen4Model
         return _stepGraphFailed;
     }
 
+    /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>
     private void ReleaseStepGraphs()
     {
         foreach (StepSegment segment in _segments.Values) segment.Dispose();
