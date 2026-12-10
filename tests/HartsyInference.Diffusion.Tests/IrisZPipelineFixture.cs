@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -7,17 +8,18 @@ using HartsyInference.Diffusion.Pipelines;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>An <see cref="IrisZPipeline"/> on the CPU over <see cref="IrisZTestData"/>'s tiny random transformer and VAE.
+/// <summary>An <see cref="IrisZPipeline"/>, on the CPU unless given another backend, over <see cref="IrisZTestData"/>'s tiny random transformer and VAE.
 /// The text encoder is built but carries no weights, so only prompt-free runs work.</summary>
 internal sealed class IrisZPipelineFixture : IDisposable
 {
-    private readonly CpuBackend _backend = new();
+    private readonly CpuBackend _cpu = new();
     private readonly Flux2Transformer _transformer = new(IrisZTestData.Config(modalities: 4));
     private readonly Tensor _bnMean = IrisZTestData.Filled(0f, IrisZTestData.Channels);
     private readonly Tensor _bnVar = IrisZTestData.Filled(1f, IrisZTestData.Channels);
     private readonly Tensor _emptyPrompt = IrisZTestData.Random(new Random(8), 1, 5, IrisZTestData.Context);
 
-    public IrisZPipelineFixture(float skyCeiling)
+    /// <param name="device">Runs the pipeline on this backend, which the caller owns; null runs it on the CPU.</param>
+    public IrisZPipelineFixture(float skyCeiling, IBackend? device = null)
     {
         _transformer.LoadWeights(IrisZTestData.Converted(zeroModality: false));
         IrisZTestData.VaeWeights vaeWeights = new();
@@ -27,7 +29,7 @@ internal sealed class IrisZPipelineFixture : IDisposable
         encoder.LoadWeights(vaeWeights);
         Config = IrisZTestData.Config(modalities: 4);
         TextEncoder = new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_8B);
-        Pipeline = new IrisZPipeline(_backend, TextEncoder, _transformer, decoder, encoder, _bnMean, _bnVar, Config,
+        Pipeline = new IrisZPipeline(device ?? _cpu, TextEncoder, _transformer, decoder, encoder, _bnMean, _bnVar, Config,
             _emptyPrompt, skyCeiling, [9, 18, 27]);
     }
 
@@ -44,6 +46,6 @@ internal sealed class IrisZPipelineFixture : IDisposable
         _bnMean.Dispose();
         _bnVar.Dispose();
         _emptyPrompt.Dispose();
-        _backend.Dispose();
+        _cpu.Dispose();
     }
 }

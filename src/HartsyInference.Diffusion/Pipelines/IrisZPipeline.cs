@@ -406,14 +406,15 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
         return slice;
     }
 
-    /// <summary>VAE-encodes an image into BN-normalized packed tokens, releasing the encoder afterwards.</summary>
+    /// <summary>VAE-encodes an image into BN-normalized packed tokens, releasing the encoder afterwards. The tokens are host-resident, so the
+    /// activation sweep here cannot drop them.</summary>
     private Tensor EncodeImage(Tensor image)
     {
         Backend.PreloadWeights(_vaeEncoder.EnumerateWeights());
         try
         {
-            using Tensor vaeLatent = _vaeEncoder.Encode(Backend, image);
-            return Flux2LatentOps.ToPackedTokens(Backend, vaeLatent, _bnMean, _bnVar, _bnEps, _config.PatchSize);
+            return Flux2ReferenceEncoder.Encode(Backend, _vaeEncoder, [image], _bnMean, _bnVar, _bnEps, _config.PatchSize,
+                _config.VaeDownscaleFactor, Family)[0].Tokens;
         }
         finally
         {
