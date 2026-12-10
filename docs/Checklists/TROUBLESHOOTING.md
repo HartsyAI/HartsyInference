@@ -206,7 +206,8 @@ no bug, any more than one bad seed was proof there was one.
   projection that feeds an RMSNorm is exact only as `RMSNorm(c·x, c²·eps)`; with the plain eps the norm sees
   `c²·mean(x²) + eps`, so a sublayer with a small output is shrunk instead of normalized and the image goes hazy,
   low-contrast and loses composition (Ideogram 4 at 1/64). Tell: clean with `numerics.ditF16=false`, no Inf/NaN
-  anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. A whole-stream damp read
+  anywhere. Check that every damp site's consuming norm takes `F16SandwichDamp.NormEps`. The reverse fault, a matched eps with a damp the
+  product route ignores, amplifies those small outputs: the INT8 routes did that until #1764, and Ideogram 4 made normal-looking images that were further from F32. A whole-stream damp read
   through LayerNorm (Chroma/Flux) is the same identity; it is safe only while the stream variance dwarfs `eps/c²`.
 - **The damped F16 block loop goes non-finite at low sigma on LongCat-Image, and Ovis-Image disables it too: the cause is not found.**
   On the released LongCat weights (bf16, block-streamed, RTX 3060, 1024², same input and text rows) one forward each at sigma 1.0 (twice),
