@@ -473,8 +473,8 @@ one; the first step on an expert also loads it (92 s for the low-noise one). Pea
 |---|---|---|---|---|---|---|
 | Text to video | 848x480, 81 frames | 4 | 2 | 28.3 s high, 28.5 s low | 289 s | 24,056 MiB |
 | Picture edit (delete a bicycle) | 848x848 | 40 | 2 | 2.2 s | 245 s | 18,257 MiB |
-| Video edit (add a snowman) | 640x368, 33 frames | 40 | 2 | 8.0 s | 480 s | 20,570 MiB |
-| Video edit with a reference picture | 640x368, 33 frames | 40 | 4 | 14.2 s | 729 s | 20,790 MiB |
+| Video edit (add a snowman) | 640x352, 33 frames | 40 | 2 | 8.0 s | 480 s | 20,570 MiB |
+| Video edit with a reference picture | 352x640, 33 frames | 40 | 4 | 14.2 s | 729 s | 20,790 MiB |
 | Text to video | 848x480, 81 frames | 40 | 2 | 28.9 s | 1,303 s | 24,067 MiB |
 
 Every run exited cleanly with the active expert's 40 blocks on the card and none streamed. At 848x480 the card is full: the short run logged 320

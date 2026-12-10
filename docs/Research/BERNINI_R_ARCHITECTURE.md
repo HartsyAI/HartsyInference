@@ -69,7 +69,7 @@ image edit) the output takes that source's size.
 The denoise reserve is `WanVideoPipeline.WanActivationReserveBytes` over the target's tokens and those of the largest condition. An 848x480 81-frame target is 33,390 tokens and a source
 video of the same size doubles that. At width 5120 with F32 branches the reserve is 7.0 GB for text to video and 12.5 GB for
 a video edit, beside a 14.4 GB fp8 expert. These are the planner's estimates. On a 24 GB RTX 4090 the active expert stayed
-fully on the card for 848x480 text to video and for 640x368 edits ([readings](../Checklists/MODEL_STATUS_VIDEO.md#bernini-r)); an 848x480 edit has not run.
+fully on the card for 848x480 text to video and for 640x352 edits ([readings](../Checklists/MODEL_STATUS_VIDEO.md#bernini-r)); an 848x480 edit has not run.
 Where an expert does not fit, its blocks stream. One expert is on the card at a time, and the first is freed when the second takes over.
 
 The Wan 2.1 VAE decodes one latent frame at a time, so its memory depends on the size of the picture and not on the length of the clip:

@@ -78,11 +78,25 @@ internal static partial class BerniniRequestRules
     private static int Snap(int side, double scale) =>
         Math.Max(SizeStride, (int)Math.Round(Math.Round(side * scale) / SizeStride) * SizeStride);
 
+    /// <summary>The negative prompt a request runs with: its own, or the model's default when it gives none.</summary>
+    internal static string NegativePrompt(VideoRequest request) =>
+        string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt : request.NegativePrompt;
+
+    /// <summary>Refuses one expert of the A14B pair on its own: it denoises only its half of the steps.</summary>
+    internal static void RequireBothExperts(int innerDim, string checkpointPath, string? lowNoisePath)
+    {
+        if (innerDim == WanVideoConfig.T2V_A14B.InnerDim && lowNoisePath is null)
+            throw new InvalidOperationException(
+                $"'{checkpointPath}' is one expert of the Bernini-R A14B pair. Give the high-noise file as the model and the low-noise file as the swap model.");
+    }
+
     /// <summary>The source frames a clip is sampled at: <c>4k + 1</c> of them at <paramref name="targetFps"/>, at most
     /// <paramref name="maxFrames"/> (<c>smart_video_nframes</c>). A short source gives a short clip, of at least five frames unless
     /// <paramref name="maxFrames"/> is smaller.</summary>
     internal static int[] SampleFrames(int totalFrames, double sourceFps, int targetFps, int maxFrames)
     {
+        if (totalFrames < 1 || !(sourceFps > 0) || double.IsInfinity(sourceFps))
+            throw new ArgumentException($"The source video has no frames to sample: {totalFrames} frame(s) at {sourceFps} fps.", nameof(totalFrames));
         int count = (int)Math.Floor(totalFrames / sourceFps * targetFps / FrameFactor) * FrameFactor + 1;
         count = Math.Max(count, FrameFactor + 1);
         int span = sourceFps == targetFps ? totalFrames / FrameFactor * FrameFactor + 1 : totalFrames;

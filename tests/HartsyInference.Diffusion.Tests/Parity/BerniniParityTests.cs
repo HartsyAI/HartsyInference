@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
@@ -167,6 +168,58 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         }
         Assert.Contains(recorder.Calls, call => call.Kind == nameof(IBackend.PreloadWeights));
         Assert.Empty(loaded);
+    }
+
+    /// <summary>An expert whose load fails part way (out of memory, say) must not stay on the device: nothing else knows it is there.</summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    public void AnExpertThatFailsToLoadIsReleased(bool pair, int failingLoad)
+    {
+        using Fixture fixture = new();
+        IBackend proxy = DispatchProxy.Create<IBackend, FailingLoads>();
+        FailingLoads loads = (FailingLoads)(object)proxy;
+        loads.FailAt = failingLoad;
+        IBackend backend = ForwardingBackend.Create(fixture.Backend, intercept: proxy,
+            intercepted: new HashSet<string> { nameof(IBackend.PreloadWeights), nameof(IBackend.FreeWeights) });
+        using WanVideoPipeline pipeline = OpenPipeline(fixture, backend, pair);
+
+        Assert.Throws<OutOfMemoryException>(() => Denoise(fixture, pipeline, BerniniTask.VideoEdit, 1, 0));
+
+        Assert.Equal(failingLoad, loads.Loads);
+        Assert.True(loads.UploadedByTheFailure > 0);
+        Assert.Empty(loads.Resident);
+    }
+
+    /// <summary>Uploads half of the load it is told to fail, then throws.</summary>
+    public class FailingLoads : DispatchProxy
+    {
+        public int FailAt { get; set; }
+
+        public int Loads { get; private set; }
+
+        public int UploadedByTheFailure { get; private set; }
+
+        public HashSet<Tensor> Resident { get; } = new(ReferenceEqualityComparer.Instance);
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            List<Tensor> weights = [.. (IEnumerable<Tensor>)args![0]!];
+            if (method!.Name == nameof(IBackend.FreeWeights))
+            {
+                Resident.ExceptWith(weights);
+                return null;
+            }
+            if (++Loads != FailAt)
+            {
+                Resident.UnionWith(weights);
+                return null;
+            }
+            UploadedByTheFailure = weights.Count / 2;
+            Resident.UnionWith(weights.Take(UploadedByTheFailure));
+            throw new OutOfMemoryException("The test's card is full.");
+        }
     }
 
     /// <summary>The loop takes the noise over, so a request it refuses before the first step must release it too.</summary>
