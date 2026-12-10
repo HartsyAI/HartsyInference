@@ -31,6 +31,14 @@ public sealed record ImageDefaults
     /// <summary>Native training height in pixels.</summary>
     public required int Height { get; init; }
 
+    /// <summary>As <see cref="Apply(ImageRequest)"/>, with a size the request's own images call for
+    /// (<see cref="IArchitectureRecipe.OutputSizeFrom"/>) used per side before this family's.</summary>
+    public ImageRequest Apply(ImageRequest request, (int Width, int Height)? ownSize)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return Apply(ownSize is not { } size ? request : request with { Width = request.Width ?? size.Width, Height = request.Height ?? size.Height });
+    }
+
     /// <summary>Returns <paramref name="request"/> with every unset tunable filled in from these defaults; values the caller supplied are left untouched.</summary>
     public ImageRequest Apply(ImageRequest request)
     {
