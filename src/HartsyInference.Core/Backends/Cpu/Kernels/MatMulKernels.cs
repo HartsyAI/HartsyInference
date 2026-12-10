@@ -320,9 +320,9 @@ public static class MatMulKernels
         bool bIs2D = b.Shape.Rank == 2;
         long N = bIs2D ? b.Shape[1] : b.Shape[2];
 
-        long aSliceSize = (long)M * K;
-        long bSliceSize = bIs2D ? 0 : (long)K * N; // 0 = reuse same pointer for all batches
-        long outSliceSize = (long)M * N;
+        long aSliceSize = M * K;
+        long bSliceSize = bIs2D ? 0 : K * N; // 0 = reuse same pointer for all batches
+        long outSliceSize = M * N;
 
         float* pA = (float*)a.DataPointer;
         float* pB = (float*)b.DataPointer;
