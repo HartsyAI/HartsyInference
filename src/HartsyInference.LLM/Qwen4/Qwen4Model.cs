@@ -806,6 +806,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
         // Even passes of at most `rows` rows: each carries the state of the rows before it, so the result is the one-pass result.
         int passes = (ids.Length + rows - 1) / rows, size = (ids.Length + passes - 1) / passes;
+        if (streams is null && st.PositionDelta == 0 && PipelineBoundary() is int boundary) return AdvancePipelined(st, ids, size, boundary);
         float[] hidden = new float[checked(ids.Length * _d)];
         float[][]? layerStreams = null;
         if (streams is not null)
@@ -822,6 +823,87 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
         if (layerStreams is not null) streams!.AddRange(layerStreams);
         return hidden;
+    }
+
+    /// <summary>The first layer of the second stage when a many-pass prefill can run as a two-stage pipeline: the layers sit on exactly two
+    /// backends, one run each, the device selection route is in use and <c>numerics.qwen4StagePipeline</c> is on; null otherwise. Profiling
+    /// keeps the passes serial (its scopes sync and count per stage).</summary>
+    private int? PipelineBoundary()
+    {
+        if (!HartsyInference.Core.Configuration.EngineKnobs.Qwen4StagePipeline.Value || HostSelection || StageProfiler.Enabled) return null;
+        int boundary = -1;
+        for (int i = 1; i < _layerBackends.Length; i++)
+        {
+            if (ReferenceEquals(_layerBackends[i], _layerBackends[i - 1])) continue;
+            if (boundary >= 0) return null;
+            boundary = i;
+        }
+        return boundary > 0 && !ReferenceEquals(_layerBackends[0], _layerBackends[^1]) ? boundary : null;
+    }
+
+    /// <summary>Passes run by <see cref="AdvancePipelined"/> since the model was built; tests read it.</summary>
+    internal long PipelinedPasses { get; private set; }
+
+    /// <summary><see cref="Advance"/>'s passes of <paramref name="size"/> rows on a two-stage placement, pipelined: while the second stage runs
+    /// pass N on its own thread, the first stage runs pass N + 1. Each stage still runs its passes in order over its own layers' carried
+    /// state, and every op sees the inputs the serial passes give it, so the rows are the serial result to the bit. The hand-off is the
+    /// stream read back from the first stage, as at any stage boundary.</summary>
+    private float[] AdvancePipelined(Qwen4DecodeState st, int[] ids, int size, int boundary)
+    {
+        float[] hidden = new float[checked(ids.Length * _d)];
+        IBackend head = _layerBackends[0], tail = _layerBackends[^1];
+        Task? second = null;
+        try
+        {
+            for (int at = 0; at < ids.Length; at += size)
+            {
+                int count = Math.Min(size, ids.Length - at), offset = at, start = st.Length;
+                int[] part = ids[at..(at + count)];
+                st.Ids.AddRange(part);
+                int[] all = st.Ids.ToArray();
+                float[] handoff;
+                try
+                {
+                    Tensor x;
+                    using (StageProfiler.Begin(head, StageName, "embed")) x = EmbedStream(part, count, -1, null);
+                    x = RunLayers(st, x, count, all, start, null, null, 0, boundary);
+                    using (x) handoff = x.AsReadOnlySpan<float>().ToArray();
+                }
+                finally
+                {
+                    ReleaseRopeTables(head);
+                }
+                // The second stage takes passes in order: pass N must leave its layers before pass N + 1 enters them.
+                second?.GetAwaiter().GetResult();
+                second = Task.Run(() =>
+                {
+                    try
+                    {
+                        Tensor y = RunLayers(st, HostMath.Tensor(handoff, count, _n, _d), count, all, start, null, null, boundary);
+                        if (!ReferenceEquals(tail, _outBackend)) y = MoveStream(y, count);
+                        using (y)
+                        {
+                            (Tensor finalRows, _) = ReadGatedResidual(_outBackend, y, count, Prefix + "hyper_connection_mixer.");
+                            using (finalRows) finalRows.AsReadOnlySpan<float>().CopyTo(hidden.AsSpan(offset * _d, count * _d));
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseRopeTables(tail);
+                    }
+                });
+                PipelinedPasses++;
+            }
+            second?.GetAwaiter().GetResult();
+            return hidden;
+        }
+        catch
+        {
+            // Let a running second stage finish before the state is given up; the sequence cannot be continued either way.
+            try { second?.Wait(); } catch (AggregateException) { }
+            st.Faulted = true;
+            throw;
+        }
     }
 
     /// <summary>A cap on the rows of one pass, on top of the mask budget. Unlimited by default, so a prompt of up to 4,096 tokens is one

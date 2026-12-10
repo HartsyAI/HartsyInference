@@ -147,8 +147,11 @@ public sealed partial class Qwen4Model
     /// <see cref="ReleaseRopeTables"/> at the end of the step.</summary>
     private (Tensor Cos, Tensor Sin) RopeTables(IBackend be, int P, int T, int[]? positions)
     {
-        foreach ((IBackend backend, Tensor cos, Tensor sin) in _stepRope)
-            if (ReferenceEquals(backend, be)) return (cos, sin);
+        lock (_stepRope)
+        {
+            foreach ((IBackend backend, Tensor cos, Tensor sin) in _stepRope)
+                if (ReferenceEquals(backend, be)) return (cos, sin);
+        }
         int hd = _cfg.HeadDim, R = _cfg.RotaryDim, half = R / 2;
         float[] invFreq = new float[half];
         for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
@@ -165,19 +168,25 @@ public sealed partial class Qwen4Model
         Tensor cosT = new(new TensorShape(1, T, hd), DType.F32), sinT = new(new TensorShape(1, T, hd), DType.F32);
         using (Tensor cosHost = HostMath.Tensor(cosTable, 1, T, hd)) be.Scale(cosT, cosHost, 1f);
         using (Tensor sinHost = HostMath.Tensor(sinTable, 1, T, hd)) be.Scale(sinT, sinHost, 1f);
-        _stepRope.Add((be, cosT, sinT));
+        lock (_stepRope) _stepRope.Add((be, cosT, sinT));
         return (cosT, sinT);
     }
 
-    /// <summary>Frees the step's rotary tables.</summary>
-    private void ReleaseRopeTables()
+    /// <summary>Frees the step's rotary tables: every backend's, or only <paramref name="only"/>'s (a pipelined pass releases its stage's
+    /// while the other stage runs another pass).</summary>
+    private void ReleaseRopeTables(IBackend? only = null)
     {
-        foreach ((IBackend _, Tensor cos, Tensor sin) in _stepRope)
+        lock (_stepRope)
         {
-            cos.Dispose();
-            sin.Dispose();
+            for (int i = _stepRope.Count - 1; i >= 0; i--)
+            {
+                (IBackend backend, Tensor cos, Tensor sin) = _stepRope[i];
+                if (only is not null && !ReferenceEquals(backend, only)) continue;
+                cos.Dispose();
+                sin.Dispose();
+                _stepRope.RemoveAt(i);
+            }
         }
-        _stepRope.Clear();
     }
 
     /// <summary>Gated DeltaNet over the <paramref name="T"/> new rows: projections, the causal conv and SiLU and the L2 norms (backend conv op),

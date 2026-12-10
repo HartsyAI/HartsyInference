@@ -352,6 +352,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> MoeGroupedOffload =
         Bool("numerics.moeGroupedOffload", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, routes a large MoE batch (more than 16 tokens) on the device and runs every routed expert in one grouped call: the experts the device cache holds from their cached copies, the misses from copies uploaded in one batch for the call and released after it (the cache's plan, pins, admissions and stats are the loop's; misses count as streamed). =0 returns to the host-routed per-expert loop with its CPU experts. Needs numerics.moeIndexed.");
 
+    /// <summary>Pipelines a many-pass Qwen4 prefill across a two-stage layer split: the second stage runs pass N while the first runs pass N + 1.</summary>
+    public static readonly Knob<bool> Qwen4StagePipeline =
+        Bool("numerics.qwen4StagePipeline", true, KnobScope.Runtime, KnobDomain.Numerics, "On a Qwen4 split across two stages (two GPUs), runs a prompt of several passes (2,048 rows each) as a pipeline: the second stage works on pass N on its own thread while the first stage runs pass N + 1. Each stage runs its passes in order, so the rows are the serial result to the bit. =0 runs the passes one after another. Off while diagnostics.stageProfile is on.");
+
     /// <summary>Kill-switch for the register-resident RMSNorm + Q8_1 sidecar kernels (bit-identical to the shared-memory ones) used by LLM graph decode.</summary>
     public static readonly Knob<bool> NormFast =
         Bool("numerics.lmNormFast", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the fused RMSNorm and add-RMSNorm Q8_1 kernels of LLM decode in registers with two barriers instead of nine; outputs are bit-identical. =0 returns to the shared-memory tree.");
