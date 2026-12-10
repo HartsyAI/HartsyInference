@@ -30,6 +30,9 @@ public sealed class Da3GpuParityTests(ITestOutputHelper output)
 
     private static readonly Lazy<string?> CudaFailure = new(() => Probe(fp32: true));
 
+    /// <summary>Why no CUDA device can be used (null when one can); shared by the single-view GPU tests.</summary>
+    internal static string? CudaUnavailable => CudaFailure.Value;
+
     [Da3GpuFact]
     public void CudaFp32_OneView_MatchesCpu() => Run(views: 1, fp32: true, Fp32Tolerance);
 
@@ -90,7 +93,7 @@ public sealed class Da3GpuParityTests(ITestOutputHelper output)
     }
 
     // Both CUDA lanes pin numerics.noTf32 and numerics.sdpaNoTf32 (read at construction) and put back whatever override was there before.
-    private static IBackend Open(bool fp32)
+    internal static IBackend Open(bool fp32)
     {
         bool? noTf32 = KnobStore.HasOverride(EngineKnobs.NoTf32) ? EngineKnobs.NoTf32.Value : null;
         bool? sdpaNoTf32 = KnobStore.HasOverride(EngineKnobs.SdpaNoTf32) ? EngineKnobs.SdpaNoTf32.Value : null;
@@ -126,7 +129,7 @@ public sealed class Da3GpuParityTests(ITestOutputHelper output)
         }
     }
 
-    private static double RelRms(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected)
+    internal static double RelRms(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected)
     {
         Assert.Equal(expected.Length, actual.Length);
         double diff = 0, norm = 0;

@@ -201,7 +201,17 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns = null, Action<GenerationProgress>? onProgress = null,
         Tensor? negativeTextStates = null, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns = null,
         MiniMaxH3ChainResidency? chainResidency = null, CancellationToken cancel = default,
-        MiniMaxH3StageClock? stages = null)
+        MiniMaxH3StageClock? stages = null) =>
+        Generate(textStates, request, textTagRuns, onProgress, negativeTextStates, negativeTextTagRuns, chainResidency,
+            cancel, stages, latentCarry: null);
+
+    /// <summary>As the public overload; a non-null <paramref name="latentCarry"/> also receives the final video latent's
+    /// carried tail once the generation has finished.</summary>
+    internal Result Generate(Tensor textStates, MiniMaxH3GenerationRequest request,
+        IReadOnlyList<(int Start, int Stop, int Tag)>? textTagRuns, Action<GenerationProgress>? onProgress,
+        Tensor? negativeTextStates, IReadOnlyList<(int Start, int Stop, int Tag)>? negativeTextTagRuns,
+        MiniMaxH3ChainResidency? chainResidency, CancellationToken cancel, MiniMaxH3StageClock? stages,
+        MiniMaxH3ChainLatentCarry? latentCarry)
     {
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();
@@ -363,6 +373,20 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 stages?.Lap("mask setup");
                 DenoiserProbe? probe = DenoiserProbe.Open(request.Steps);
                 _transformer.ResetRouteLog();
+                // The masks are fixed for the generation, so they are checked against each layout's target rows once
+                // here rather than inside every step's timestep plan. A zero-step run never built a plan, so it skips.
+                IReadOnlyList<float>? condVideoMask = null, condAudioMask = null;
+                IReadOnlyList<float>? uncondVideoMask = null, uncondAudioMask = null;
+                if (request.Steps > 0)
+                {
+                    (condVideoMask, condAudioMask) = MiniMaxH3Conditioning.ValidateTargetMasks(
+                        layout, videoMaskRows, audioMaskRows);
+                    if (guided)
+                    {
+                        (uncondVideoMask, uncondAudioMask) = MiniMaxH3Conditioning.ValidateTargetMasks(
+                            uncondLayout!, videoMaskRows, audioMaskRows);
+                    }
+                }
                 for (int step = 0; step < request.Steps; step++)
                 {
                     cancel.ThrowIfCancellationRequested();
@@ -370,14 +394,14 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                     double sigma = sigmas[step];
                     double dSigma = sigmas[step + 1] - sigma;
                     (float tVideo, float tAudio) = MiniMaxH3Schedule.Timesteps(sigma, shiftV, shiftA);
-                    MiniMaxH3TimestepPlan timestepPlan = MiniMaxH3Conditioning.BuildMaskedTimestepRows(
+                    MiniMaxH3TimestepPlan timestepPlan = MiniMaxH3Conditioning.BuildValidatedTimestepRows(
                         layout, tVideo, tAudio, request.VisualCondNoiseAug, request.AudioCondNoiseAug,
-                        videoMaskRows, audioMaskRows);
+                        condVideoMask, condAudioMask);
                     H3Branch condBranch = new H3Branch(layout, cos, sin, textStates, textTagRuns, timestepPlan);
                     H3Branch? uncondBranch = guided ? new H3Branch(uncondLayout!, uncondCos!, uncondSin!,
-                        negativeTextStates!, negativeTextTagRuns, MiniMaxH3Conditioning.BuildMaskedTimestepRows(
+                        negativeTextStates!, negativeTextTagRuns, MiniMaxH3Conditioning.BuildValidatedTimestepRows(
                             uncondLayout!, tVideo, tAudio, request.VisualCondNoiseAug, request.AudioCondNoiseAug,
-                            videoMaskRows, audioMaskRows)) : null;
+                            uncondVideoMask, uncondAudioMask)) : null;
 
                     Tensor videoModelTarget = videoModelScratch ?? videoLat;
                     if (videoModelScratch is not null)
@@ -571,16 +595,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 }
                 if (preloaded && !kept)
                 {
-                    if (DitShardBackend is not null)
-                    {
-                        Backend.FreeWeights(_transformer.EnumerateSharedWeights());
-                        Backend.FreeWeights(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
-                        DitShardBackend.FreeWeights(_transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers));
-                    }
-                    else
-                    {
-                        Backend.FreeWeights(_transformer.EnumerateWeights());
-                    }
+                    ForEachTransformerWeightSet(static (backend, weights) => backend.FreeWeights(weights));
                 }
             }
 
@@ -682,6 +697,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
                 // The audio decode does not observe the token, so a cancel during it must not come back as a result.
                 cancel.ThrowIfCancellationRequested();
             }
+            latentCarry?.Capture(videoLat, latentT, frameRows);
             return new Result(frames, outW, outH, seed, audio, sampleRate);
         }
         finally
@@ -1080,18 +1096,27 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
     /// silently no-ops on the shard backend's range.</summary>
     public void ReleaseTransformerWeights()
     {
+        ForEachTransformerWeightSet(static (backend, weights) => backend.FreeWeights(weights));
+        DitShardBackend?.TrimMemoryPool();
+        Backend.TrimMemoryPool();
+    }
+
+    /// <summary>Applies <paramref name="action"/> to each DiT weight set on the backend that holds it, in upload order.
+    /// Sharded, that is the shared weights and blocks [0, split) on the primary, then ONLY [split, NumLayers) on the
+    /// shard backend — the whole set on both would replicate instead of pool, and a whole-set free silently no-ops on
+    /// the shard's range because frees are per-backend. Unsharded, it is the whole set on the primary.</summary>
+    private void ForEachTransformerWeightSet(Action<IBackend, IEnumerable<Tensor>> action)
+    {
         if (DitShardBackend is not null)
         {
-            Backend.FreeWeights(_transformer.EnumerateSharedWeights());
-            Backend.FreeWeights(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
-            DitShardBackend.FreeWeights(_transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers));
-            DitShardBackend.TrimMemoryPool();
+            action(Backend, _transformer.EnumerateSharedWeights());
+            action(Backend, _transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
+            action(DitShardBackend, _transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers));
         }
         else
         {
-            Backend.FreeWeights(_transformer.EnumerateWeights());
+            action(Backend, _transformer.EnumerateWeights());
         }
-        Backend.TrimMemoryPool();
     }
 
     /// <summary>Makes the DiT device-resident when the recipe determined it fits, leaving headroom for activations
@@ -1108,18 +1133,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         }
         try
         {
-            if (DitShardBackend is not null)
-            {
-                // Asymmetric split — shared + [0, split) on the primary, ONLY [split, NumLayers) on the shard
-                // backend. EnumerateWeights() on both would replicate instead of pool.
-                Backend.PreloadWeights(_transformer.EnumerateSharedWeights());
-                Backend.PreloadWeights(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
-                DitShardBackend.PreloadWeights(_transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers));
-            }
-            else
-            {
-                Backend.PreloadWeights(_transformer.EnumerateWeights());
-            }
+            ForEachTransformerWeightSet(static (backend, weights) => backend.PreloadWeights(weights));
             return true;
         }
         catch (OutOfVramException ex)
@@ -1130,9 +1144,7 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
             Logs.Warning($"[MiniMaxH3] DiT preload did not fit ({ex.Message}) — streaming per call.");
             if (DitShardBackend is not null)
             {
-                Backend.FreeWeights(_transformer.EnumerateSharedWeights());
-                Backend.FreeWeights(_transformer.EnumerateBlockRangeWeights(0, DitShardSplitBlock));
-                DitShardBackend.FreeWeights(_transformer.EnumerateBlockRangeWeights(DitShardSplitBlock, _config.NumLayers));
+                ForEachTransformerWeightSet(static (backend, weights) => backend.FreeWeights(weights));
             }
             return false;
         }
@@ -1173,12 +1185,6 @@ public sealed unsafe class MiniMaxH3Pipeline : DiffusionPipelineBase
         }
         Logs.Warning($"[h3-dump] {name} {f.Shape} -> {dir}");
         if (!ReferenceEquals(f, t)) { f.Dispose(); }
-    }
-
-    /// <summary><c>z += v * delta</c> in place.</summary>
-    private void EulerStep(Tensor z, Tensor velocity, float delta)
-    {
-        Backend.GuidedEulerStep(z, velocity, velocity, GuidedEulerSpec.Lerp(1f, delta));
     }
 
     /// <summary>CFG-fused Euler step: <c>z += (uncond + g·(cond − uncond))·delta</c>, the shared <see cref="IBackend.GuidedEulerStep"/>.</summary>

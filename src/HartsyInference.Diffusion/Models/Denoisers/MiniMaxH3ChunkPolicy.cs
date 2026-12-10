@@ -6,17 +6,18 @@ using HartsyInference.Core.Tensors;
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
 /// <summary>Decides whether one <see cref="MiniMaxH3Transformer"/> forward should route
-/// <see cref="MiniMaxH3Transformer.ForwardBlock"/>'s attention/MLP through the chunked path — a first-pass, cheap
-/// heuristic. <see cref="MiniMaxH3ActivationEstimate"/> (a later phase) supersedes this with a real activation
-/// budget derived from the actual accepted geometry; this policy only needs to keep every geometry that fits
-/// unchunked TODAY on the exact-legacy path (so nothing regresses) and start chunking before the unchunked
-/// attention/MLP buffers would exceed free VRAM.</summary>
+/// <see cref="MiniMaxH3Transformer.ForwardNamedBlock"/>'s attention/MLP through the chunked path — a cheap heuristic
+/// that keeps every geometry that fits unchunked on the exact-legacy path and starts chunking before the unchunked
+/// attention/MLP buffers would exceed free VRAM. It does not size a budget: pre-flight and placement call
+/// <see cref="MiniMaxH3ActivationEstimate"/> with the width <see cref="ScratchRows"/> resolves here, so the two
+/// classes work together and this one stays the only place the chunk width is decided.</summary>
 public static class MiniMaxH3ChunkPolicy
 {
-    /// <summary>Rows to a side once chunking is warranted — small enough to collapse the unchunked ~20 GiB
+    /// <summary>Base rows to a side once chunking is warranted — small enough to collapse the unchunked ~20 GiB
     /// projection-buffer peak to a few hundred MB, large enough that a 50-block, 30-step generation does not pay
-    /// for thousands of tiny kernel launches per chunk. Not tuned against a real budget yet — a fixed constant is
-    /// deliberately simple until <see cref="MiniMaxH3ActivationEstimate"/> replaces this whole policy.</summary>
+    /// for thousands of tiny kernel launches per chunk. Not tuned against a measured budget. The width actually used
+    /// is this times the VRAM tier's chunk scale, floored at 512 (<see cref="ScaledChunkRows"/>), unless
+    /// <c>vram.h3ChunkRows</c> forces it.</summary>
     public const int DefaultChunkRows = 4096;
 
     /// <summary>Never chunk below this length even when the byte estimate says to — the token refiner's ~300 rows
@@ -30,7 +31,7 @@ public static class MiniMaxH3ChunkPolicy
     /// <summary>Whether <c>vram.h3ChunkRows</c> forces the chunk size. When it does, free VRAM does not decide chunking at all.</summary>
     public static bool ChunkRowsForced() => ForcedChunkRows() is not null;
 
-    /// <summary>Returns <see cref="int.MaxValue"/> (never chunk — <see cref="MiniMaxH3Transformer.ForwardBlock"/>'s
+    /// <summary>Returns <see cref="int.MaxValue"/> (never chunk — <see cref="MiniMaxH3Transformer.ForwardNamedBlock"/>'s
     /// <c>seq &gt; chunkRows</c> check then always takes the exact-legacy path) when the unchunked per-block peak
     /// comfortably fits <paramref name="freeBytes"/>, else a chunk scaled by the VRAM tier. The
     /// <c>vram.h3ChunkRows</c> setting overrides the decision outright (any positive integer) — the CPU backend's
