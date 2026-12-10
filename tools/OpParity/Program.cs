@@ -248,10 +248,12 @@ static Dictionary<string, string> ParseArgs(string[] argv)
     return parsed;
 }
 
-/// <summary>Every case set the tool knows; a new op family adds its class here.</summary>
+/// <summary>Every case set the tool knows: the <c>Cases()</c> of each class in <c>tools/OpParity/Cases</c>, found by reflection so that a family cannot be
+/// written and left out.</summary>
 file static class Registry
 {
-    public static IEnumerable<OpCase> Cases() => SmokeCases.Cases().Concat(AttentionCases.Cases()).Concat(ReductionCases.Cases())
-        .Concat(BlockSparseCases.Cases()).Concat(ResampleCases.Cases()).Concat(StridedCases.Cases())
-        .Concat(LayoutCases.Cases()).Concat(RowIndexCases.Cases());
+    public static IEnumerable<OpCase> Cases() => typeof(SmokeCases).Assembly.GetTypes()
+        .Where(type => type.Namespace == typeof(SmokeCases).Namespace && type.GetMethod(nameof(SmokeCases.Cases), Type.EmptyTypes) is not null)
+        .OrderBy(type => type.Name, StringComparer.Ordinal)
+        .SelectMany(type => (IReadOnlyList<OpCase>)type.GetMethod(nameof(SmokeCases.Cases), Type.EmptyTypes)!.Invoke(null, null)!);
 }
