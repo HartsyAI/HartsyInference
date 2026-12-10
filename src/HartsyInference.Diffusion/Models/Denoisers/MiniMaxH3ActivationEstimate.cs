@@ -17,14 +17,15 @@ public static class MiniMaxH3ActivationEstimate
     /// <see cref="MiniMaxH3Transformer.AttentionChunked"/> and <see cref="MiniMaxH3Transformer.MlpChunked"/> (not
     /// the simpler "everything full-size" over-approximation the two-pass design description suggests): the two
     /// passes peak on different buffers at different times, so the floor takes the worse of them rather than their
-    /// sum, and both chunked methods accumulate their per-chunk outputs in an undisposed list until the final
-    /// <c>Concat</c> — so a second full-size, hidden-width buffer is briefly live alongside the residual stream even
-    /// though no single "attention output" tensor is ever allocated at full size directly. None of this shrinks with
-    /// a smaller chunk, so it cannot be rescued by any chunk size or by
-    /// weight streaming (weights are not part of this number at all) — the right number for
+    /// sum, and both chunked methods scatter each chunk's output into a full-size result allocated before their
+    /// per-chunk output loop — so a second full-size, hidden-width buffer is live alongside the residual stream
+    /// for that loop, and in attention's case alongside the full-sequence k/v buffers too. None of this shrinks
+    /// with a smaller chunk, so it cannot be rescued by any chunk size or by weight streaming (weights are not part
+    /// of this number at all) — the right number for
     /// <see cref="Core.Exceptions.OutOfVramException"/>-style pre-flight refusals.</summary>
-    /// <param name="chunkRows">The chunk width the forward will use, from
-    /// <see cref="MiniMaxH3ChunkPolicy.ScaledChunkRows"/>. Null keeps the unscaled default.</param>
+    /// <param name="chunkRows">The rows one block's scratch spans, from <see cref="MiniMaxH3ChunkPolicy.ScratchRows"/>:
+    /// the chunk width, or the whole sequence when the forward runs unchunked. Null keeps the unscaled
+    /// <see cref="MiniMaxH3ChunkPolicy.DefaultChunkRows"/>.</param>
     /// <param name="sparseAttention">Whether the forward will take <c>AttentionSparse</c>. Defaults to true — the
     /// larger peak — so a caller that does not know the mode cannot under-estimate its way past this check.</param>
     public static long EstimateFloorBytes(
@@ -60,17 +61,19 @@ public static class MiniMaxH3ActivationEstimate
                 ? 2L * fullSeqInnerBytes + (long)resolvedChunkRows * inner * 6L * DType.F32.SizeInBytes
                 : 6L * (long)seq * inner * DType.F32.SizeInBytes + modulatedBytes;
 
-        // Mlp chunks in both modes (gateUp + act, 3x its width over whichever row count it runs).
+        // Mlp holds gateUp + act (3x ffn width) over the chunk when chunked, else over the whole sequence
+        // alongside the modulated input.
         long mlpBytes = (long)(chunked ? resolvedChunkRows : seq) * ffn * 3L * DType.F32.SizeInBytes
             + (chunked ? 0L : modulatedBytes);
 
         // The two never run concurrently within a block, so the floor is the worse rather than their sum — summing
-        // them false-refused a 39-frame geometry already proven to complete on real hardware (see this class's
-        // measured calibration). AttentionChunked's pass 1 used to hold a third full buffer, every chunk's q kept
-        // alive for pass 2, which OOMed a 141-frame sharded run on the 12 GB card (at seq=38325 each buffer is
-        // 1047.9 MB, exactly the failing allocation); q is now re-projected per chunk, so the term is 2x not 3x.
+        // them false-refused a 39-frame geometry already proven to complete on real hardware. AttentionChunked's
+        // pass 1 used to hold a third full buffer, every chunk's q kept alive for pass 2, which OOMed a 141-frame
+        // sharded run on the 12 GB card (at seq=38325 each buffer is 1047.9 MB, exactly the failing allocation);
+        // q is now re-projected per chunk, so the term is 2x not 3x.
         long passOneBytes = Math.Max(attentionBytes, mlpBytes);
 
+        // Pass two: kFull/vFull plus the full-size result each chunk scatters into.
         long passTwoBytes = 2L * fullSeqInnerBytes + (long)seq * hidden * bodyBytes;
 
         return residualBytes + Math.Max(passOneBytes, passTwoBytes) + FudgeBytes;
