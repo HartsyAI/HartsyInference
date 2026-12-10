@@ -11,12 +11,11 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 ///
 /// <para>The pipeline loads TWO instances of this class: a conditional transformer (<c>transformer/</c> weights) and an unconditional one (<c>unconditional_transformer/</c> weights) — same architecture, different weights — for the asymmetric CFG.</para>
 ///
-/// <para>Forward fuses text and image into one length-L sequence by masked addition: image tokens contribute <c>input_proj(x)</c>, text tokens contribute <c>llm_cond_proj(llm_cond_norm(llm_features))</c>, and an <c>image_indicator</c> embedding tags each token. Only positions with <c>indicator == OUTPUT_IMAGE_INDICATOR(2)</c> produce meaningful velocity.</para></summary>
+/// <para>Ideogram 4.6 dev (<c>modeling_ideogram4_6.py</c>) is one such instance with <see cref="Ideogram4Config.RefInChannels"/> set: reference image tokens sit between the text and the image, and a second indicator embedding is added to every token.</para>
+///
+/// <para>Forward fuses text and image into one length-L sequence: image tokens contribute <c>input_proj(x)</c>, text tokens contribute <c>llm_cond_proj(llm_cond_norm(llm_features))</c>, and an <c>image_indicator</c> embedding tags each token. Only the image rows produce meaningful velocity.</para></summary>
 public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenoiser
 {
-    private const int LlmTokenIndicator = 3;
-    private const int OutputImageIndicator = 2;
-
     private readonly Ideogram4Config _config;
     private readonly Ideogram4Block[] _blocks;
     private readonly Ideogram4Mrope _rope;
@@ -28,6 +27,8 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
     private Tensor? _tMlpInW, _tMlpInB, _tMlpOutW, _tMlpOutB;
     private Tensor? _adalnProjW, _adalnProjB;
     private Tensor? _imageIndicatorW; // Embedding(2, emb)
+    private Tensor? _refLatentProjW, _refLatentProjB;
+    private Tensor? _referenceIndicatorW; // Embedding(2, emb)
     private Tensor? _finalLinearW, _finalLinearB;
     private Tensor? _finalAdalnW, _finalAdalnB;
 
@@ -37,8 +38,8 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
     // constant data every step. Both are pinned via PreloadWeights so per-step FreeActivations cannot evict
     // their device copies; FreeWeights+Dispose on replacement (the Krea2Transformer _cachedTxt pattern).
     private IBackend? _cacheBackend;
-    private Tensor? _cachedLlmProj;
-    private object? _cachedLlmProjKey;
+    private Tensor? _cachedCond;
+    private (object? Text, object? References) _cachedCondKey;
     private Tensor? _cachedCos, _cachedSin;
     private object? _cachedRopeKey;
 
@@ -73,6 +74,20 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         weights.TryGetValue("adaln_proj.bias", out _adalnProjB);
 
         _imageIndicatorW = TensorCasts.LoadF32(weights, "embed_image_indicator.weight");
+
+        // Running 4.6 weights without their reference terms (or the reverse) still draws a plausible image, so refuse it here.
+        bool hasReferences = weights.TryGetValue(Ideogram4Config.ReferenceMarker, out _refLatentProjW);
+        if (hasReferences != _config.SupportsReferences)
+        {
+            throw new InvalidDataException(hasReferences
+                ? $"The checkpoint has '{Ideogram4Config.ReferenceMarker}' (Ideogram 4.6), but the configuration is Ideogram 4."
+                : $"The checkpoint has no '{Ideogram4Config.ReferenceMarker}', so it is not an Ideogram 4.6 transformer.");
+        }
+        if (hasReferences)
+        {
+            weights.TryGetValue("ref_latent_proj.bias", out _refLatentProjB);
+            _referenceIndicatorW = TensorCasts.LoadF32(weights, "reference_latent_indicator.weight");
+        }
 
         _finalLinearW = weights["final_layer.linear.weight"];
         weights.TryGetValue("final_layer.linear.bias", out _finalLinearB);
@@ -118,6 +133,9 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         if (_adalnProjW is not null) yield return _adalnProjW;
         if (_adalnProjB is not null) yield return _adalnProjB;
         if (_imageIndicatorW is not null) yield return _imageIndicatorW;
+        if (_refLatentProjW is not null) yield return _refLatentProjW;
+        if (_refLatentProjB is not null) yield return _refLatentProjB;
+        if (_referenceIndicatorW is not null) yield return _referenceIndicatorW;
         if (_finalLinearW is not null) yield return _finalLinearW;
         if (_finalLinearB is not null) yield return _finalLinearB;
         if (_finalAdalnW is not null) yield return _finalAdalnW;
@@ -140,61 +158,52 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
     /// <param name="llmTextFeatures">Qwen3-VL conditioning for the TEXT rows only, <c>[B, numText, llmFeaturesDim]</c>. Null for a text-free (unconditional) pass — its projection is exactly zero, so the whole text path is skipped.</param>
     /// <param name="imageTokens">Image latent tokens <c>[B, numImg, inChannels]</c> (the sequence tail; text rows are synthesized as zeros).</param>
     /// <param name="timestep">Flow-matching time in [0,1], shared across the batch.</param>
-    /// <param name="positionIds">MRoPE positions <c>[B, numText+numImg, 3]</c> F32 (temporal, height, width).</param>
-    /// <param name="indicator">Per-token role, length <c>B*L</c> row-major: <c>LLM_TOKEN_INDICATOR(3)</c> first <c>numText</c> rows, then <c>OUTPUT_IMAGE_INDICATOR(2)</c>.</param>
+    /// <param name="positionIds">MRoPE positions <c>[B, L, 3]</c> F32 (temporal, height, width), <c>L = numText + numRef + numImg</c>.</param>
+    /// <param name="indicator">Per-token role, length <c>B*L</c> row-major (<see cref="Ideogram4SequenceLayout"/>): text, then references, then output image.</param>
     /// <param name="attentionMask">Optional additive mask <c>[B, 1, L, L]</c> or <c>[B, 1, 1, L]</c>; null = full attention (correct for unpadded single-prompt B=1).</param>
     /// <param name="stepCache">Optional across-step First-Block cache (one instance PER transformer — the
     /// conditional and unconditional models each need their own). Block 0 always runs; on a gate hit blocks
     /// 1..N−1 are reconstructed from the previous step's residual. Null = byte-identical uncached forward.</param>
-    /// <returns><c>[B, numImg, inChannels]</c> image-token velocity (F32); text rows are dropped before the final layer.</returns>
+    /// <param name="referenceTokens">Ideogram 4.6 reference latents <c>[1, numRef, refInChannels]</c>, step-invariant and cached by reference like the text; null without references.</param>
+    /// <returns><c>[B, numImg, inChannels]</c> image-token velocity (F32); the other rows are dropped before the final layer.</returns>
     public Tensor Forward(IBackend backend, Tensor? llmTextFeatures, Tensor imageTokens, float timestep,
-        Tensor positionIds, int[] indicator, Tensor? attentionMask, Utilities.DeviceFeatureCache? stepCache = null)
+        Tensor positionIds, int[] indicator, Tensor? attentionMask, Utilities.DeviceFeatureCache? stepCache = null,
+        Tensor? referenceTokens = null)
     {
         int batch = (int)imageTokens.Shape[0];
         int numImg = (int)imageTokens.Shape[1];
         int seqLen = (int)positionIds.Shape[1];
-        int numText = seqLen - numImg;
+        int numRef = referenceTokens is null ? 0 : (int)referenceTokens.Shape[1];
+        int numCond = seqLen - numImg;
+        int numText = numCond - numRef;
         int emb = _config.EmbDim;
-        TensorShape hidShape = new TensorShape(batch, seqLen, emb);
 
         if (indicator.Length != batch * seqLen)
             throw new ArgumentException($"indicator length {indicator.Length} != B*L {batch * seqLen}.", nameof(indicator));
         if (numText > 0 && (llmTextFeatures is null || (int)llmTextFeatures.Shape[1] != numText))
             throw new ArgumentException($"llmTextFeatures rows {llmTextFeatures?.Shape[1].ToString() ?? "null"} != numText {numText}.", nameof(llmTextFeatures));
-        if (numText > 0 && batch != 1)
-            throw new ArgumentException("Text+image sequences are single-batch only (row-block scatter/slice).", nameof(imageTokens));
+        if (numCond > 0 && batch != 1)
+            throw new ArgumentException("Conditioned sequences are single-batch only (row-block concat/slice).", nameof(imageTokens));
+        if (numRef > 0 && (!_config.SupportsReferences || (int)referenceTokens!.Shape[2] != _config.RefInChannels))
+            throw new ArgumentException($"Reference tokens {referenceTokens!.Shape} do not fit a transformer taking {_config.RefInChannels} reference channels.", nameof(referenceTokens));
         _cacheBackend = backend;
 
-        // ── Image embedding: input_proj over the image rows only, scattered after a zeroed text head. ──
-        // Bit-identical to the old full-sequence masked path: text rows there were Linear-bias rows zeroed by
-        // the post-projection row gate; here they are never computed.
-        Tensor xProjImg = new Tensor(new TensorShape(batch, numImg, emb), DType.F32);
-        backend.Linear(xProjImg, imageTokens, _inputProjW!, _inputProjB);
-        Tensor h;
-        if (numText > 0)
+        // ── Input embedding: the step-invariant [text, references] rows, then input_proj over the image rows only. ──
+        Tensor imageRows = new Tensor(new TensorShape(batch, numImg, emb), DType.F32);
+        backend.Linear(imageRows, imageTokens, _inputProjW!, _inputProjB);
+        Ideogram4DebugDump.Dump("input_proj", imageRows);
+        Tensor h = imageRows;
+        if (numCond > 0)
         {
-            h = new Tensor(hidShape, DType.F32);
-            backend.Pad(h, xProjImg, PadSpec.Axis(PadMode.Zero, 3, 1, numText, 0));
-            xProjImg.Dispose();
+            Tensor cond = GetOrBuildConditioning(backend, llmTextFeatures, referenceTokens, numText, numRef, emb);
+            h = new Tensor(new TensorShape(batch, seqLen, emb), DType.F32);
+            backend.Concat(h, [cond, imageRows], dim: 1);
+            imageRows.Dispose();
         }
-        else
-        {
-            h = xProjImg;
-        }
-        Ideogram4DebugDump.Dump("input_proj", h);
-
-        // ── Text embedding: step-invariant llm_cond_proj(llm_cond_norm(text rows)), cached across steps. ──
-        if (numText > 0)
-        {
-            Tensor llmProj = GetOrBuildLlmProj(backend, llmTextFeatures!, batch, numText, numImg, seqLen, emb);
-            Tensor hSum = new Tensor(hidShape, DType.F32);
-            backend.Add(hSum, h, llmProj);
-            h.Dispose();
-            h = hSum;
-        }
-        Tensor indicatorIdx = BuildIndicatorIndices(indicator, batch, seqLen);
-        backend.GatherAddRows(h, _imageIndicatorW!, indicatorIdx);
-        indicatorIdx.Dispose();
+        AddIndicator(backend, h, _imageIndicatorW!, indicator, Ideogram4SequenceLayout.OutputImage);
+        // 4.6 adds this to every token: row 1 on references, row 0 on all the others, text-to-image included.
+        if (_referenceIndicatorW is not null)
+            AddIndicator(backend, h, _referenceIndicatorW, indicator, Ideogram4SequenceLayout.ReferenceImage);
         Ideogram4DebugDump.Dump("hidden_in", h);
 
         // ── Shared AdaLN conditioning: adaln_input = silu(adaln_proj(t_embedding(t))) ──
@@ -263,10 +272,10 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         // ── Final layer over the image rows only (rowwise ops, so slicing first is bit-identical) ──
         cur = Utilities.DtypeCastHelper.EnsureF32(backend, cur);
         Tensor imgHidden;
-        if (numText > 0)
+        if (numCond > 0)
         {
             imgHidden = new Tensor(new TensorShape(batch, numImg, emb), DType.F32);
-            backend.SliceRows(imgHidden, cur, numText);
+            backend.SliceRows(imgHidden, cur, numCond);
             cur.Dispose();
         }
         else
@@ -280,42 +289,51 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         return outVel;
     }
 
-    /// <summary>Builds (or returns the cached) full-sequence text-conditioning projection <c>[B, L, emb]</c>:
-    /// <c>[llm_cond_proj(llm_cond_norm(textRows)) | zeros(numImg)]</c>. Computed over the ~2% of rows that are
-    /// text instead of the whole sequence, once per prompt instead of once per forward, and pinned on-device so
-    /// per-step FreeActivations cannot evict it.</summary>
-    private Tensor GetOrBuildLlmProj(IBackend backend, Tensor llmTextFeatures, int batch, int numText,
-        int numImg, int seqLen, int emb)
+    /// <summary>Builds (or returns the cached) conditioning prefix <c>[1, numText + numRef, emb]</c>:
+    /// <c>[llm_cond_proj(llm_cond_norm(text)) | ref_latent_proj(references)]</c>. Computed once per prompt instead of once per
+    /// forward, and pinned on-device so per-step FreeActivations cannot evict it.</summary>
+    private Tensor GetOrBuildConditioning(IBackend backend, Tensor? llmTextFeatures, Tensor? referenceTokens, int numText, int numRef, int emb)
     {
-        if (_cachedLlmProj is not null && ReferenceEquals(_cachedLlmProjKey, llmTextFeatures)
-            && (int)_cachedLlmProj.Shape[1] == seqLen)
+        if (_cachedCond is not null && ReferenceEquals(_cachedCondKey.Text, llmTextFeatures)
+            && ReferenceEquals(_cachedCondKey.References, referenceTokens))
         {
-            return _cachedLlmProj;
+            return _cachedCond;
         }
-        if (_cachedLlmProj is not null)
+        if (_cachedCond is not null)
         {
-            backend.FreeWeights(new[] { _cachedLlmProj });
-            _cachedLlmProj.Dispose();
-            _cachedLlmProj = null;
+            backend.FreeWeights(new[] { _cachedCond });
+            _cachedCond.Dispose();
+            _cachedCond = null;
         }
 
-        Tensor llmNorm = new Tensor(new TensorShape(batch, numText, _config.LlmFeaturesDim), DType.F32);
-        backend.RmsNorm(llmNorm, llmTextFeatures, _llmCondNormW!, 1e-6f);
-        Tensor projText = new Tensor(new TensorShape(batch, numText, emb), DType.F32);
-        backend.Linear(projText, llmNorm, _llmCondProjW!, _llmCondProjB);
-        llmNorm.Dispose();
+        Tensor? text = null;
+        if (numText > 0)
+        {
+            Tensor llmNorm = new Tensor(new TensorShape(1, numText, _config.LlmFeaturesDim), DType.F32);
+            backend.RmsNorm(llmNorm, llmTextFeatures!, _llmCondNormW!, 1e-6f);
+            text = new Tensor(new TensorShape(1, numText, emb), DType.F32);
+            backend.Linear(text, llmNorm, _llmCondProjW!, _llmCondProjB);
+            llmNorm.Dispose();
+        }
+        Tensor? references = null;
+        if (numRef > 0)
+        {
+            references = new Tensor(new TensorShape(1, numRef, emb), DType.F32);
+            backend.Linear(references, referenceTokens!, _refLatentProjW!, _refLatentProjB);
+        }
+        Tensor cond = (text ?? references)!;
+        if (text is not null && references is not null)
+        {
+            cond = new Tensor(new TensorShape(1, numText + numRef, emb), DType.F32);
+            backend.Concat(cond, [text, references], dim: 1);
+            text.Dispose();
+            references.Dispose();
+        }
 
-        Tensor zerosTail = new Tensor(new TensorShape(batch, numImg, emb), DType.F32);
-        backend.Fill(zerosTail, 0f);
-        Tensor full = new Tensor(new TensorShape(batch, seqLen, emb), DType.F32);
-        backend.Concat(full, new[] { projText, zerosTail }, dim: 1);
-        projText.Dispose();
-        zerosTail.Dispose();
-
-        backend.PreloadWeights(new[] { full });
-        _cachedLlmProj = full;
-        _cachedLlmProjKey = llmTextFeatures;
-        return full;
+        backend.PreloadWeights(new[] { cond });
+        _cachedCond = cond;
+        _cachedCondKey = (llmTextFeatures, referenceTokens);
+        return cond;
     }
 
     /// <summary>Builds (or returns the cached) MRoPE cos/sin tables for <paramref name="positionIds"/> — a host
@@ -414,15 +432,14 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
         }
     }
 
-    /// <summary>Builds per-token I32 indices into <c>embed_image_indicator</c> (row 1 for image tokens, row 0 otherwise),
-    /// shape <c>[B*L]</c>, for <see cref="IBackend.GatherAddRows"/>.</summary>
-    private static Tensor BuildIndicatorIndices(int[] indicator, int batch, int seqLen)
+    /// <summary>Adds an indicator embedding in place: row 1 of <paramref name="embedding"/> to tokens whose role is <paramref name="role"/>, row 0 to the others.</summary>
+    private static void AddIndicator(IBackend backend, Tensor hidden, Tensor embedding, int[] indicator, int role)
     {
-        Tensor idx = new Tensor(new TensorShape(batch * seqLen), DType.I32);
-        int* p = (int*)idx.DataPointer;
-        for (int pos = 0; pos < batch * seqLen; pos++)
-            p[pos] = indicator[pos] == OutputImageIndicator ? 1 : 0;
-        return idx;
+        using Tensor rows = new Tensor(new TensorShape(indicator.Length), DType.I32);
+        int* p = (int*)rows.DataPointer;
+        for (int i = 0; i < indicator.Length; i++)
+            p[i] = indicator[i] == role ? 1 : 0;
+        backend.GatherAddRows(hidden, embedding, rows);
     }
 
     /// <summary>Drops tensor references (underlying weight storage is owned by the mmap loader) and releases the
@@ -435,7 +452,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
             {
                 if (_cacheBackend is not null)
                 {
-                    if (_cachedLlmProj is not null) _cacheBackend.FreeWeights(new[] { _cachedLlmProj });
+                    if (_cachedCond is not null) _cacheBackend.FreeWeights(new[] { _cachedCond });
                     if (_cachedCos is not null && _cachedSin is not null) _cacheBackend.FreeWeights(new[] { _cachedCos, _cachedSin });
                 }
             }
@@ -443,18 +460,20 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
             {
                 HartsyInference.Core.Logging.Logs.Error($"Ideogram4Transformer cache release failed: {ex.Message}");
             }
-            _cachedLlmProj?.Dispose();
+            _cachedCond?.Dispose();
             _cachedCos?.Dispose();
             _cachedSin?.Dispose();
-            _cachedLlmProj = _cachedCos = _cachedSin = null;
-            _cachedLlmProjKey = _cachedRopeKey = null;
+            _cachedCond = _cachedCos = _cachedSin = null;
+            _cachedCondKey = default;
+            _cachedRopeKey = null;
             _cacheBackend = null;
             _inputProjW = _inputProjB = null;
             _llmCondNormW = null;
             _llmCondProjW = _llmCondProjB = null;
             _tMlpInW = _tMlpInB = _tMlpOutW = _tMlpOutB = null;
             _adalnProjW = _adalnProjB = null;
-            _imageIndicatorW = null;
+            _imageIndicatorW = _referenceIndicatorW = null;
+            _refLatentProjW = _refLatentProjB = null;
             _finalLinearW = _finalLinearB = null;
             _finalAdalnW = _finalAdalnB = null;
         }

@@ -59,8 +59,10 @@ New tensors:
 The first reference starts at `s = n`, and each next one at `s + max(rows, cols) + 1`. The extra one is the position Qwen-VL
 would give the next image's `vision_start`. All three axes carry the offset.
 
-Positions near 65536 need F32 inverse frequencies; the reference puts the F32 table back after casting the model to BF16. The
-engine's table is F32 already.
+Positions near 65536 need F32 inverse frequencies; the reference puts the F32 table back after casting the model to BF16. It still
+forms the angle itself in F32, where one step near 65536 is about 4e-3 rad. The engine forms it in double. On the tiny fixture that
+difference alone moves the reference's velocity by 1.4e-5 to 1.7e-5 relative, which is the whole gap between the two: with the
+reference's angle in double too, they agree within 2e-6. The engine keeps the exact table, so a comparison with the released code has that floor.
 
 ### Reference tokens
 
@@ -111,8 +113,8 @@ Run when the output has the size of the first reference. Per pixel:
 4. `reference * (1 - a) + output * a`.
 
 The reference uses OpenCV: a chamfer distance (`DIST_L2`, 5 x 5 mask) and a 121-pixel elliptic dilation for the ring. ComfyUI
-uses an exact distance for both. Both are approximations of the same intent; the port uses the exact distance and states the
-difference as a tolerance, because pixels with blend weight 0 must be bit-identical to the source either way.
+uses an exact distance for both. The port follows OpenCV's published definitions. OpenCV is not installed here, so that part has no
+reference dump yet. Pixels with blend weight 0 are the source's bytes whichever distance is used.
 
 When the caller gives no size, the output is generated at the first reference's size floored to 32 and resized to the exact
 reference size before snapback.
@@ -207,8 +209,9 @@ Per block: 264 M parameters, 264 MB in INT8 and 528 MB in BF16. Outside the bloc
 ## Validation plan
 
 Tiny configurations, CPU F32, fixtures dumped from the unmodified `modeling_ideogram4_6.py` and `scheduler.py`. The reference
-pipeline module cannot be imported here (it needs `bitsandbytes` and `cv2`, which are not installed), so its packing and position
-functions are executed from their source text.
+pipeline module imports `bitsandbytes`, `cv2` and a newer `transformers`, which are not installed here, so the dump script puts empty
+stand-in modules in their place and then runs the pipeline's own packing, reference encoding and 12-step loop
+(`tests/python-reference/dump_ideogram46_tiny.py`).
 
 1. Forward: text-to-image; one reference; two references of different shapes.
 2. Schedule: 13 values at 1024 x 1024, 2048 x 2048 and 4096 x 4096.

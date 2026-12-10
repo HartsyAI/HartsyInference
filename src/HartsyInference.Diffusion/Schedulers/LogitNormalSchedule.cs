@@ -27,11 +27,15 @@ public sealed class LogitNormalSchedule
     public static LogitNormalSchedule ForResolution(int height, int width, double knownMean, double std,
         int knownHeight = 512, int knownWidth = 512)
     {
-        double numPixels = (double)height * width;
-        double knownPixels = (double)knownHeight * knownWidth;
-        double mean = knownMean + 0.5 * Math.Log(numPixels / knownPixels);
-        return new LogitNormalSchedule(mean, std);
+        return new LogitNormalSchedule(MeanAt(height, width, knownMean, 0.5, knownHeight, knownWidth), std);
     }
+
+    /// <summary>The same schedule with the resolution strength given: <c>mean = knownMean + alpha·ln(H·W / 512²)</c>. Ideogram 4.6 dev uses 0.25.</summary>
+    public static LogitNormalSchedule ForResolution(int height, int width, double knownMean, double std, double alpha) =>
+        new(MeanAt(height, width, knownMean, alpha, 512, 512), std);
+
+    private static double MeanAt(int height, int width, double knownMean, double alpha, int knownHeight, int knownWidth) =>
+        knownMean + alpha * Math.Log((double)height * width / ((double)knownHeight * knownWidth));
 
     /// <summary>Linear step grid <c>linspace(0, 1, numSteps + 1)</c> (upstream <c>make_step_intervals</c>).</summary>
     public static float[] MakeStepIntervals(int numSteps)
