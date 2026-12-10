@@ -11,16 +11,12 @@ public static class ChainedGuidance
     {
         Validate(predictions, scales);
         Span<float> result = predictions[0].AsSpan<float>();
-        for (int e = 0; e < result.Length; e++)
+        for (int i = 1; i < predictions.Count; i++)
         {
-            float previous = result[e], sum = previous;
-            for (int i = 1; i < predictions.Count; i++)
-            {
-                float current = predictions[i].AsReadOnlySpan<float>()[e];
-                sum += scales[i - 1] * (current - previous);
-                previous = current;
-            }
-            result[e] = sum;
+            // Until the first link is added, the result still is the first prediction.
+            ReadOnlySpan<float> previous = predictions[i - 1].AsReadOnlySpan<float>(), current = predictions[i].AsReadOnlySpan<float>();
+            float scale = scales[i - 1];
+            for (int e = 0; e < result.Length; e++) result[e] += scale * (current[e] - previous[e]);
         }
     }
 

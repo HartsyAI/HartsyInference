@@ -68,6 +68,20 @@ public sealed unsafe partial class WanVideoPipeline
     internal Tensor DenoiseInContext(Tensor promptEmbeds, Tensor negativeEmbeds, Tensor noise, VideoGenerationRequest request,
         WanInContextGuidance guidance, Action<GenerationProgress>? onProgress = null)
     {
+        try
+        {
+            return RunInContextSteps(promptEmbeds, negativeEmbeds, noise, request, guidance, onProgress);
+        }
+        catch
+        {
+            noise.Dispose();
+            throw;
+        }
+    }
+
+    private Tensor RunInContextSteps(Tensor promptEmbeds, Tensor negativeEmbeds, Tensor latents, VideoGenerationRequest request,
+        WanInContextGuidance guidance, Action<GenerationProgress>? onProgress)
+    {
         ArgumentNullException.ThrowIfNull(guidance);
         IReadOnlyList<WanGuidanceBranch> branches = guidance.Branches;
         if (branches.Count == 0) throw new ArgumentException("In-context guidance needs at least one branch.", nameof(guidance));
@@ -75,7 +89,6 @@ public sealed unsafe partial class WanVideoPipeline
         if (CfgParallelBackend is not null) RecordCfgParallelDecision("fell-back(in-context)");
         if (CpBackends is { Count: >= 2 }) RecordCpDecision("fell-back(in-context)");
 
-        Tensor latents = noise;
         int tLat = (int)latents.Shape[2], hLat = (int)latents.Shape[3], wLat = (int)latents.Shape[4];
         long tokens = GridTokens(tLat, hLat, wLat) + branches.Max(branch => branch.Context.Sum(stream => stream.TokenCount(_config.PatchSize)));
         float shift = request.FlowShift ?? _config.FlowShift;
@@ -131,7 +144,6 @@ public sealed unsafe partial class WanVideoPipeline
             stream?.Dispose();
             if (!completed)
             {
-                latents.Dispose();
                 Backend.FreeActivations();
                 if (active is not null) Backend.FreeWeights(active.EnumerateWeights());
                 _loadedExpert = null;

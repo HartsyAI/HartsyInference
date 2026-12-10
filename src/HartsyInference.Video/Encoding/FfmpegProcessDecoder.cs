@@ -51,6 +51,9 @@ public sealed class FfmpegProcessDecoder(string? ffmpegPath = null, string? ffpr
             await File.WriteAllBytesAsync(temp, container, cancel).ConfigureAwait(false);
             StreamInfo info = await decoder.ProbeStreamAsync(temp, cancel).ConfigureAwait(false);
             int[] indices = select(info.FrameCount, info.Fps);
+            for (int i = 1; i < indices.Length; i++)
+                if (indices[i] < indices[i - 1])
+                    throw new ArgumentException($"The selected frames must ascend; frame {indices[i]} follows frame {indices[i - 1]}.", nameof(select));
             List<byte[]> picked = new(indices.Length);
             int index = 0;
             byte[]? last = null;

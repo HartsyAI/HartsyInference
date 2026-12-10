@@ -169,6 +169,21 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         Assert.Empty(loaded);
     }
 
+    /// <summary>The loop takes the noise over, so a request it refuses before the first step must release it too.</summary>
+    [Fact]
+    public void ARefusedRequestReleasesTheNoise()
+    {
+        using Fixture fixture = new();
+        using WanVideoPipeline pipeline = OpenPipeline(fixture, fixture.Backend, pair: false);
+        WanInContextGuidance guidance = BerniniRequestRules.BuildGuidance(BerniniTask.TextToVideo, [], [], textScale: 4f);
+        Tensor noise = fixture.Noise.To(fixture.Noise.Device);
+
+        Assert.ThrowsAny<ArgumentException>(() => pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, noise,
+            new VideoGenerationRequest { Prompt = "", Width = 48, Height = 32, Steps = 0 }, guidance));
+
+        Assert.Throws<ObjectDisposedException>(() => noise.AsSpan<float>().Length);
+    }
+
     private static WanVideoPipeline OpenPipeline(Fixture fixture, IBackend backend, bool pair, LowVramMode? streaming = null) =>
         new(backend, fixture.High, vae: null!, pair ? Tiny with { BoundaryRatio = 0.875f } : Tiny, transformer2: pair ? fixture.Low : null)
         {

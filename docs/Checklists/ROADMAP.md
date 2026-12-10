@@ -131,6 +131,8 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
 - [ ] Bernini-R: the A14B pair at 848x480 on the RTX 4090 (memory, step time, real clips), a block comparison of the released pair,
   a SwarmUI class, and the reference's motion-edit sentence ([status](MODEL_STATUS_VIDEO.md#bernini-r)).
+- [ ] Bernini-R's memory estimate (`BerniniRecipe.DescribeMemory`) counts the target's tokens only, because the planner's request carries no
+  reference media. A video edit about doubles them. The denoise loop reserves for the real count, so only the planner's own choices are low.
 - [ ] Plain Wan 2.1 decodes its VAE in F32, which takes 11.0 GB at 848x480 and spills on a 12 GB card, and
   `WanVideoPipeline.WanDecodeReserveBytes` expects 5.0 GB. Bernini-R already decodes in BF16 (`Wan21VaeDecoder` `computeDtype`).
 - [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
