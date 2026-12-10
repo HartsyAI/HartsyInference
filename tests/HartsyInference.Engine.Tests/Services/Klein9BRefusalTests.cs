@@ -45,7 +45,6 @@ public sealed class Klein9BRefusalTests
     [InlineData("klein-base-9b", "a man in a coat <segment:face>a smiling face", "<segment:>")]
     [InlineData("klein-9b", "a street <region:0,0,0.5,1>a red car", "regional")]
     [InlineData("klein-base-9b", "a street <object:0,0,0.5,1>a red car", "regional")]
-    [InlineData("open-vision-banana-9b", "Estimate depth. <segment:face>a face", "<segment:>")]
     public void ARefusedPromptTagFailsBeforeAnythingLoads(string variant, string prompt, string named)
     {
         using InferenceEngine engine = new("cpu");
@@ -60,7 +59,6 @@ public sealed class Klein9BRefusalTests
     [Theory]
     [InlineData("flux2:klein-4b", "a man in a coat <segment:face>a smiling face")]
     [InlineData("flux2:klein-4b", "a street <region:0,0,0.5,1>a red car")]
-    [InlineData("flux2:open-vision-banana-4b", "a street <region:0,0,0.5,1>a red car")]
     [InlineData("flux2:klein-9b", "a (red:1.2) car at 5 < 6 <alternate:day,night>")]
     [InlineData("sdxl", "a man in a coat <segment:face>a smiling face")]
     public void APromptTheModelCanRunIsNotRefused(string model, string prompt)

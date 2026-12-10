@@ -75,16 +75,16 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         Flux2Variants.IsOpenVisionBanana(variant) ? Diffusion.Prompting.PromptWeightingMode.None : PromptWeighting;
 
     /// <inheritdoc/>
-    /// <remarks>The edit pipeline has no masked denoise, which a <c>&lt;segment:&gt;</c> pass is made of. Regions are refused for Klein 9B only:
-    /// an Open Vision Banana task prompt is verbatim text.</remarks>
+    /// <remarks>The two Klein 9B builds only. Their pipeline has no masked denoise, which a <c>&lt;segment:&gt;</c> pass is made of, so the tag is
+    /// refused even where the pass would have been skipped (no CLIPSeg model, no match): whether it runs is not known this early.</remarks>
     public string? PromptRefusalFor(ResolvedModelVariant? variant, string prompt)
     {
-        if (variant is null || !Flux2Variants.RunsEditPipeline(variant))
+        if (variant is null || !Flux2Variants.IsKlein9B(variant))
             return null;
         string family = variant.Variant.DisplayName;
         if (SegmentRefinement.HasSegmentParts(prompt))
             return $"{family} has no inpaint, which <segment:> refinement needs; remove the <segment:> parts from the prompt.";
-        return Flux2Variants.IsKlein9B(variant) ? Flux2EditRecipePipeline.RegionRefusal(family, prompt) : null;
+        return Flux2EditRecipePipeline.RegionRefusal(family, prompt);
     }
 
     /// <inheritdoc/>
