@@ -74,6 +74,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
 
     private void Run(string name, bool fp32, int stages = 14, bool vulkan = false)
     {
+        using ExactKnobs knobs = new(fp32);   // held while the model loads: BiRefNet-v2 reads one of them there
         using IBackend device = vulkan ? new VulkanBackend() : Open(fp32);
         BiRefNetStageParity.Report report = BiRefNetStageParity.Run(device,
             Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!, matteRuns: 2);
@@ -90,28 +91,32 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
         Assert.True(report.PixelsOffByMoreThanOneLevel <= report.Pixels / 1000, $"{report.PixelsOffByMoreThanOneLevel} pixels off by more than one level");
     }
 
-    // Both knobs are read when the backend is built; whatever override was there before is put back.
+    // Both knobs are read when the backend is built.
     internal static CudaBackend Open(bool fp32)
     {
-        bool? noTf32 = KnobStore.HasOverride(EngineKnobs.NoTf32) ? EngineKnobs.NoTf32.Value : null;
-        bool? sdpaNoTf32 = KnobStore.HasOverride(EngineKnobs.SdpaNoTf32) ? EngineKnobs.SdpaNoTf32.Value : null;
-        KnobStore.Set(EngineKnobs.NoTf32, fp32);
-        KnobStore.Set(EngineKnobs.SdpaNoTf32, fp32);
-        try
-        {
-            return new CudaBackend(0, Ernie5ModelGpuParityTests.PtxDirectory());
-        }
-        finally
-        {
-            Restore(EngineKnobs.NoTf32, noTf32);
-            Restore(EngineKnobs.SdpaNoTf32, sdpaNoTf32);
-        }
+        using ExactKnobs knobs = new(fp32);
+        return new CudaBackend(0, Ernie5ModelGpuParityTests.PtxDirectory());
     }
 
-    private static void Restore(Knob<bool> knob, bool? previous)
+    /// <summary>Holds the two TF32 knobs at exact F32 or at the engine's default, and puts back whatever override was there before.</summary>
+    internal sealed class ExactKnobs : IDisposable
     {
-        if (previous is { } value) KnobStore.Set(knob, value);
-        else KnobStore.Clear(knob);
+        private readonly (Knob<bool> Knob, bool? Previous)[] _held;
+
+        public ExactKnobs(bool fp32)
+        {
+            _held = [.. new[] { EngineKnobs.NoTf32, EngineKnobs.SdpaNoTf32 }.Select(knob => (knob, KnobStore.HasOverride(knob) ? knob.Value : (bool?)null))];
+            foreach ((Knob<bool> knob, _) in _held) KnobStore.Set(knob, fp32);
+        }
+
+        public void Dispose()
+        {
+            foreach ((Knob<bool> knob, bool? previous) in _held)
+            {
+                if (previous is { } value) KnobStore.Set(knob, value);
+                else KnobStore.Clear(knob);
+            }
+        }
     }
 
     private static string? Probe(Func<IBackend> open)

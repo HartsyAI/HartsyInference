@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Vision.Dinov2;
 using HartsyInference.Vision.Dinov3;
@@ -27,7 +28,9 @@ internal sealed class BiRefNetV2Model : IBiRefNetNetwork
     {
         ArgumentNullException.ThrowIfNull(converted);
         (Dinov2Preset preset, _taps) = Backbone(converted);
-        _backbone = new Dinov3VisionEncoder(preset);
+        // Upstream runs the whole network under bf16 autocast on CUDA; F16 attention is the engine's fused path and the closer one. The knob that keeps
+        // attention out of TF32 asks for exact numbers, so it keeps F32 here too.
+        _backbone = new Dinov3VisionEncoder(preset, EngineKnobs.SdpaNoTf32.Value ? Dinov3AttentionPrecision.Exact : Dinov3AttentionPrecision.F16);
         _backbone.LoadWeights(converted, BackbonePrefix);
         _squeeze.LoadWeights(converted, _weights);
         _decoder.LoadWeights(converted, _weights);

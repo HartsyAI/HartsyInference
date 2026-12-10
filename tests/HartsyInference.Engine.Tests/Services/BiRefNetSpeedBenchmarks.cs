@@ -42,6 +42,7 @@ public sealed class BiRefNetSpeedBenchmarks(ITestOutputHelper output)
     private void SecondsPerImage(string name, bool fp32)
     {
         string? profile = Environment.GetEnvironmentVariable("BIREFNET_PROFILE_OUT");
+        using BiRefNetGpuParityTests.ExactKnobs knobs = new(fp32);
         using SafeTensorsLoader checkpoint = new(), reference = new();
         checkpoint.Load(Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!);
         reference.Load(Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!);
