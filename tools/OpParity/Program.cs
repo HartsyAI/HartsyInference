@@ -252,5 +252,6 @@ static Dictionary<string, string> ParseArgs(string[] argv)
 file static class Registry
 {
     public static IEnumerable<OpCase> Cases() => SmokeCases.Cases().Concat(AttentionCases.Cases()).Concat(ReductionCases.Cases())
-        .Concat(BlockSparseCases.Cases()).Concat(ResampleCases.Cases()).Concat(StridedCases.Cases());
+        .Concat(BlockSparseCases.Cases()).Concat(ResampleCases.Cases()).Concat(StridedCases.Cases())
+        .Concat(LayoutCases.Cases()).Concat(RowIndexCases.Cases());
 }

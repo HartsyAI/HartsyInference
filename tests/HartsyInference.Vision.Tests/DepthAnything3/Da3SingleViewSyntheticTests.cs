@@ -29,6 +29,8 @@ public sealed class Da3SingleViewSyntheticTests
         Assert.Equal(256, preset.Features);
         Assert.Equal([256, 512, 1024, 1024], preset.OutChannels);
         Assert.Equal(1024, preset.HeadWidth);   // no cat token: a tap is one normed output
+        Assert.DoesNotContain("MONO", preset.Name, StringComparison.OrdinalIgnoreCase);     // the preset is both models' shape: it names neither
+        Assert.DoesNotContain("METRIC", preset.Name, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1e-5f, preset.Backbone.FinalNormEpsilon);
         Assert.False(Da3Preset.Small.IsSingleView);
     }

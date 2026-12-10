@@ -29,6 +29,15 @@ public sealed class Resample2dCudaTests
     }
 
     [CudaDeviceFact]
+    public void BilinearResize_OfAnEmptyImageIsRefused()
+    {
+        using CudaBackend cuda = new(0, Ernie5ModelGpuParityTests.PtxDirectory());
+        using Tensor empty = new(new TensorShape(1, 2, 0, 4), DType.F32), output = new(new TensorShape(1, 2, 3, 3), DType.F32);
+
+        Assert.Throws<ArgumentException>(() => cuda.InterpolateBilinear2D(output, empty, alignCorners: false));
+    }
+
+    [CudaDeviceFact]
     public void GridSample_IsTheHostsBitForBit()
     {
         using CudaBackend cuda = new(0, Ernie5ModelGpuParityTests.PtxDirectory());
