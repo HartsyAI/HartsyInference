@@ -580,6 +580,39 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PrefillMilliseconds > 0, "the SSM route reported no prefill time, so the CLI and the API cannot report a speed");
     }
 
+    /// <summary>A second turn whose prompt starts with the first turn's prefills only its new tokens: the usage reports the rest as cached, and
+    /// its greedy reply is a fresh engine's reply to the same second turn (the token-level equality of the reused state is LLM.Tests'
+    /// Qwen4PrefixReuseTests, to the bit).</summary>
+    [Qwen4TinyFact]
+    public async Task SecondTurn_ReusesTheFirstTurnsPrefix()
+    {
+        string path = WriteTokenizedTiny();
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        TextRequest first = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "hi" }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 3,
+        };
+        using InferenceEngine engine = new("cpu");
+        TextResult one = await engine.Text.GenerateAsync(spec, first);
+        Assert.Equal(0, one.CachedPromptTokens);
+        TextRequest second = first with
+        {
+            Messages = [.. first.Messages, new TextMessage { Role = TextRole.Assistant, Content = one.Text }, new TextMessage { Role = TextRole.User, Content = "and then?" }],
+        };
+        TextResult two = await engine.Text.GenerateAsync(spec, second);
+        Assert.True(two.CachedPromptTokens >= one.PromptTokens - 1, $"the second turn reused {two.CachedPromptTokens} of the first prompt's {one.PromptTokens} tokens");
+        Assert.True(two.CachedPromptTokens < two.PromptTokens);
+
+        using InferenceEngine freshEngine = new("cpu");
+        TextResult fresh = await freshEngine.Text.GenerateAsync(spec, second);
+        Assert.Equal(0, fresh.CachedPromptTokens);
+        Assert.Equal(fresh.Text, two.Text);
+        Assert.Equal(fresh.CompletionTokens, two.CompletionTokens);
+    }
+
     /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
     [Qwen4TinyFact]
     public async Task ImageInput_WithoutASidecar_IsRefusedByName()
