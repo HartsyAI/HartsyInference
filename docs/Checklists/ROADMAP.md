@@ -84,6 +84,8 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   fused CUDA GEMVs for GGUF weights (8 rows or fewer, F32 in and out) ignore it too. Only an F16 loop sets it on such a
   weight, and none is known to reach these routes. A LoRA beside a dense weight does follow the damp, so on the CPU such a layer's delta would be
   32 to 64 times too weak. Read from the code, not run.
+- [ ] Ideogram 4 INT8 in F16 is still far from F32 after the damp fix (#1764): mean pixel difference 2.9 and 7.3 of 255 on two prompts, up to 243 on
+  single pixels ([numbers](PARITY_VERIFICATION.md)). The cause is not bisected. Start with a per-step latent comparison of F16 against F32.
 - [ ] Quantized KV beyond existing F16 storage; distinguish storage precision from paged-cache integration.
 - [ ] MMQ-style quantized prefill and missing fused dequant/GEMV variants; several common variants already ship.
 - [ ] IQ1/IQ2/IQ3 codec coverage: inspect the registry for the exact missing formats.
