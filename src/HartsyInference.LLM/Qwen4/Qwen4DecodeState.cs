@@ -140,4 +140,24 @@ internal sealed class Qwen4Rows
         rows.CopyTo(_data.AsSpan(checked(held * Width)));
         Count += rows.Length / Width;
     }
+
+    /// <summary>Appends <paramref name="count"/> rows of which only the last ones are given (<paramref name="tail"/>, at least every row the
+    /// retention keeps, or all <paramref name="count"/>): a table that keeps a window never reads the rows before it.</summary>
+    internal void AddTail(int count, ReadOnlySpan<float> tail)
+    {
+        int given = tail.Length / Width;
+        if (tail.Length % Width != 0 || given > count || given < count && (_keep == 0 || given < _keep))
+            throw new ArgumentException($"A tail of {given} rows cannot stand for {count} appended rows (the table keeps {_keep}).", nameof(tail));
+        if (given == count)
+        {
+            AddRows(tail);
+            return;
+        }
+        // Every row held now falls out of the window: the table restarts at the first given row.
+        _first = Count + count - given;
+        Count = _first;
+        if ((long)given * Width > _data.Length) _data = new float[(long)given * Width];
+        tail.CopyTo(_data);
+        Count += given;
+    }
 }

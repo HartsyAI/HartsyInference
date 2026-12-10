@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Numerics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Reduction;
+using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Qwen4;
 
@@ -125,40 +127,7 @@ internal sealed class Qwen4PleLayer
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
         if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
-        int ctx = _ngram - 1;
-        long[] history = new long[ctx + ids.Length];
-        for (int i = 0; i < ctx; i++) history[i] = _eos;
-        for (int t = 0; t < ids.Length; t++) history[ctx + t] = ids[t];
-
-        // Per new position, the n-gram embedding [n, E]: the head blocks of every n-gram order, looked up in the flat table.
-        float[] emb = new float[T * _E];
-        long[][] shifted = new long[_ngram][];
-        using (StageProfiler.Scope historyStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_history"))
-        {
-            for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
-        }
-        using (StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows"))
-        {
-            long[] flat = new long[T * _heads];
-            Array.Fill(flat, -1L);
-            for (int order = 2; order <= _ngram; order++)
-            {
-                int headStart = (order - 2) * _headsPerNgram;
-                for (int t = 0; t < T; t++)
-                {
-                    int p = ctx + start + t;
-                    long mixed = shifted[0][p] * _mult[0];
-                    for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
-                    for (int h = 0; h < _headsPerNgram; h++)
-                    {
-                        int j = headStart + h;
-                        // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
-                        flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
-                    }
-                }
-            }
-            ReadRows(flat, emb, profile);
-        }
+        float[] emb = Embeddings(ids, start, T, profile);
 
         // Key and value from the embedding; query from the stream; gate per stream.
         float[] keyN = new float[T * _D], gv = new float[T * _D];
@@ -206,6 +175,174 @@ internal sealed class Qwen4PleLayer
             ForRows(T, t => ConvRow(gated, start + t, gv.AsSpan(t * _D, _D), output.AsSpan(t * _D, _D)));
         }
         return output;
+    }
+
+    /// <summary>The n-gram embeddings <c>[T, E]</c> of the new positions <paramref name="start"/>..<c>start + T - 1</c> of <paramref name="ids"/>
+    /// (every id so far): the head blocks of every n-gram order, looked up in the flat table. Host work over the ids only, so it may run
+    /// before the stream reaches the layer.</summary>
+    public float[] Embeddings(int[] ids, int start, int T, IBackend? profile = null)
+    {
+        if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
+        int ctx = _ngram - 1;
+        long[] history = new long[ctx + ids.Length];
+        for (int i = 0; i < ctx; i++) history[i] = _eos;
+        for (int t = 0; t < ids.Length; t++) history[ctx + t] = ids[t];
+
+        float[] emb = new float[T * _E];
+        long[][] shifted = new long[_ngram][];
+        using (StageProfiler.Scope historyStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_history"))
+        {
+            for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
+        }
+        using (StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows"))
+        {
+            long[] flat = new long[T * _heads];
+            Array.Fill(flat, -1L);
+            for (int order = 2; order <= _ngram; order++)
+            {
+                int headStart = (order - 2) * _headsPerNgram;
+                for (int t = 0; t < T; t++)
+                {
+                    int p = ctx + start + t;
+                    long mixed = shifted[0][p] * _mult[0];
+                    for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
+                    for (int h = 0; h < _headsPerNgram; h++)
+                    {
+                        int j = headStart + h;
+                        // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
+                        flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
+                    }
+                }
+            }
+            ReadRows(flat, emb, profile);
+        }
+        return emb;
+    }
+
+    /// <summary>The layer over <paramref name="T"/> new rows with every step after the table reads on <paramref name="be"/>: the stream
+    /// <paramref name="x"/> (<c>[T, n, d]</c>, consumed) comes back with the PLE delta added, as <see cref="Forward(float[], int[], int, Qwen4Rows, IBackend?, Qwen4PleDevice?)"/>
+    /// computes it. Only the <c>[T, n]</c> gate logits (for the signed square root) and the conv window the next call reads come to the host.</summary>
+    /// <param name="emb">The rows' n-gram embeddings (<see cref="Embeddings"/>), <c>[T, E]</c>.</param>
+    public Tensor ForwardRows(IBackend be, Tensor x, float[] emb, int T, int start, Qwen4Rows gated, Qwen4PleTensors w)
+    {
+        if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
+        if (emb.Length != T * _E) throw new ArgumentException($"Expected {T * _E} embedding values, got {emb.Length}.", nameof(emb));
+        using Tensor stream = x;
+        using StageProfiler.Scope rowsScope = StageProfiler.Begin(be, "qwen4", "ple_device");
+        // Device tensors change shape only by IntoShape (a move); a Reshape view would read the device copy back.
+        TensorShape rows3 = new(T, _n, _d);
+        Tensor keyRows = new(new TensorShape(T, _D), DType.F32);
+        using Tensor value = new(new TensorShape(T, _d), DType.F32);
+        using (Tensor embT = Transformer.HostMath.Tensor(emb, T, _E))
+        {
+            be.Linear(keyRows, embT, w.Key, null);
+            be.Linear(value, embT, w.Value, null);
+        }
+        using Tensor key = keyRows.IntoShape(rows3);
+        using Tensor keyN = GroupRms(be, key, w.NormKey, T);
+        using Tensor query = GroupRms(be, stream, w.NormQuery, T);
+
+        // The gate per row and stream: sign(g) * sqrt(max(|g|, 1e-6)) of the scaled dot, through a sigmoid, on the host (T x n values).
+        float[] gates = new float[T * _n];
+        using (Tensor dots = new(new TensorShape(T * _n), DType.F32))
+        {
+            be.SumProducts(dots, keyN, query, SumProductsSpec.PerRow((long)T * _D, _d, ProductTerms.Dot));
+            dots.AsReadOnlySpan<float>().CopyTo(gates);
+        }
+        float rootD = MathF.Sqrt(_d);
+        for (int i = 0; i < gates.Length; i++)
+        {
+            float gate = gates[i] / rootD;
+            float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
+            gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;
+            gates[i] = 1f / (1f + MathF.Exp(-gate));
+        }
+        using Tensor gv = new(rows3, DType.F32);
+        using (Tensor zeros = new(rows3, DType.F32))
+        using (Tensor sig = Transformer.HostMath.Tensor(gates, T, _n))
+        {
+            be.Fill(zeros, 0f);
+            be.HcGatedWrite(gv, zeros, value, sig);
+        }
+        // The dilated causal conv over the window the history holds and the new rows; a position before the sequence reads zeros. Each
+        // channel sums its taps oldest first, as ConvRow does.
+        int reach = (_K - 1) * _dil;
+        TensorShape flat = new(T, _D);
+        using Tensor window = new(new TensorShape(reach + T, _D), DType.F32);
+        using (Tensor gvn = GroupRms(be, gv, w.NormConv, T).IntoShape(flat))
+        using (Tensor past = Transformer.HostMath.Tensor(PastWindow(gated, start, reach), reach, _D))
+            be.Concat(window, [past, gvn], 0);
+        Tensor acc = new(flat, DType.F32);
+        try
+        {
+            be.Fill(acc, 0f);
+            for (int j = 0; j < _K; j++)
+            {
+                using Tensor tap = new(flat, DType.F32);
+                be.SliceRows(tap, window, reach - (_K - 1 - j) * _dil);
+                Tensor next = new(flat, DType.F32);
+                be.GatedResidualLastDim(next, acc, tap, w.Taps[j]);
+                acc.Dispose();
+                acc = next;
+            }
+            Tensor actRows = new(flat, DType.F32);
+            be.Silu(actRows, acc);
+            using Tensor act = actRows.IntoShape(rows3);
+            using Tensor delta = new(rows3, DType.F32);
+            be.Add(delta, gv, act);
+            Tensor output = new(rows3, DType.F32);
+            be.Add(output, stream, delta);
+
+            // The next call's conv reads back `reach` rows: only those are kept.
+            int tail = Math.Min(T, reach);
+            using Tensor last = new(new TensorShape(tail, _D), DType.F32);
+            be.SliceRows(last, window, reach + T - tail);
+            gated.AddTail(T, last.AsReadOnlySpan<float>());
+            return output;
+        }
+        finally
+        {
+            acc.Dispose();
+        }
+    }
+
+    /// <summary>The weights <see cref="ForwardRows"/> reads as new host F32 tensors (a device backend uploads them once); the caller owns them.
+    /// <paramref name="key"/> and <paramref name="value"/> are the projections when the trunk already holds them as tensors.</summary>
+    public Qwen4PleTensors CreateTensors(Tensor? key, Tensor? value)
+    {
+        Tensor[] taps = new Tensor[_K];
+        for (int j = 0; j < _K; j++) taps[j] = Transformer.HostMath.Tensor(_convTaps.AsSpan(j * _D, _D), _D);
+        return new Qwen4PleTensors(key ?? Transformer.HostMath.Tensor(_keyProj, _D, _E), value ?? Transformer.HostMath.Tensor(_valueProj, _d, _E),
+            Folded(_normKey), Folded(_normQuery), Folded(_normConv), taps);
+    }
+
+    private Tensor Folded(float[] w)
+    {
+        float[] one = new float[_D];
+        for (int c = 0; c < _D; c++) one[c] = 1f + w[c];
+        return Transformer.HostMath.Tensor(one, _D);
+    }
+
+    /// <summary>RMSNorm over each <c>d</c>-group of the <c>[T, n, d]</c> rows of <paramref name="x"/> (borrowed), then the folded <c>(1 + w)</c>
+    /// over the full <c>D</c> vector, as <see cref="RmsGroup"/>; the result is <c>[1, T, D]</c>.</summary>
+    private Tensor GroupRms(IBackend be, Tensor x, Tensor folded, int T)
+    {
+        using Tensor ones = new(new TensorShape(_d), DType.F32);
+        ones.AsSpan<float>().Fill(1f);
+        Tensor normed = new(new TensorShape(T, _n, _d), DType.F32);
+        be.RmsNorm(normed, x, ones, _eps);
+        using Tensor wide = normed.IntoShape(new TensorShape(1, T, _D));
+        Tensor y = new(new TensorShape(1, T, _D), DType.F32);
+        be.AffineBroadcastLastDim(y, wide, folded, null);
+        return y;
+    }
+
+    /// <summary>The <paramref name="reach"/> normalized gated rows before <paramref name="start"/>, oldest first; zeros before the sequence.</summary>
+    private float[] PastWindow(Qwen4Rows gated, int start, int reach)
+    {
+        float[] past = new float[(long)reach * _D];
+        for (int r = Math.Max(0, start - reach); r < start; r++) gated.Row(r).CopyTo(past.AsSpan((reach - (start - r)) * _D, _D));
+        return past;
     }
 
     /// <summary>Runs <paramref name="row"/> for each of <paramref name="rows"/> rows: in parallel for a prefill, inline for a decode step.
