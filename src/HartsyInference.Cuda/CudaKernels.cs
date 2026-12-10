@@ -1126,6 +1126,7 @@ public sealed partial class CudaKernels : IDisposable
         LoadGuidanceKernels();
         LoadReductionKernels();
         LoadRowIndexKernels();
+        LoadResample2dKernels();
         LoadNeighborhoodAttentionKernels();
         LoadInt8AttentionV2Kernels();
         if (_skippedModules.Count > 0)

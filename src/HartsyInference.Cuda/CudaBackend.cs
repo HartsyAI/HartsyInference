@@ -5882,24 +5882,27 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (mask is not null)
             {
                 long maskHeadStride = sq * skv;
-                for (long bh = 0; bh < totalHeads; bh++)
+                long MaskBlock(long batchHead) => mask.Shape.Rank switch
                 {
-                    long batchIndex = bh / h;
-                    long headIndex = bh % h;
-                    long maskBlock = mask.Shape.Rank switch
-                    {
-                        2 => 0,
-                        3 => mask.Shape[0] == 1 ? 0 : headIndex,
-                        4 => (mask.Shape[0] == 1 ? 0 : batchIndex) * mask.Shape[1]
-                            + (mask.Shape[1] == 1 ? 0 : headIndex),
-                        _ => throw new InvalidOperationException("Validated SDPA mask rank changed before dispatch."),
-                    };
+                    2 => 0,
+                    3 => mask.Shape[0] == 1 ? 0 : batchHead % h,
+                    4 => (mask.Shape[0] == 1 ? 0 : batchHead / h) * mask.Shape[1]
+                        + (mask.Shape[1] == 1 ? 0 : batchHead % h),
+                    _ => throw new InvalidOperationException("Validated SDPA mask rank changed before dispatch."),
+                };
+                // Heads whose mask blocks follow each other share one launch: the kernel normalizes every row on its own, and one launch per
+                // head costs more than the softmax when the batch is thousands of small windows.
+                for (long bh = 0, run; bh < totalHeads; bh += run)
+                {
+                    long maskBlock = MaskBlock(bh);
+                    run = 1;
+                    while (bh + run < totalHeads && MaskBlock(bh + run) == maskBlock + run) run++;
                     ulong scorePointer = scoresBuf + (ulong)(bh * strideScores * elemSize);
                     ulong maskPointer = opMask + (ulong)(maskBlock * maskHeadStride * sizeof(float));
                     // Fuse F32 bias addition into softmax: -infinity remains exclusion and finite bias
                     // keeps its public precision even when the score/probability storage is F16.
                     _kernels!.LaunchAttentionSoftmax(
-                        scorePointer, maskPointer, (int)skv, (int)sq, isF16, _stream.Handle);
+                        scorePointer, maskPointer, (int)skv, checked((int)(run * sq)), isF16, _stream.Handle);
                 }
             }
             else
