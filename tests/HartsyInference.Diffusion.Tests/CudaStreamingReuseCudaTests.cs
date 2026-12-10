@@ -13,43 +13,45 @@ namespace HartsyInference.Diffusion.Tests;
 [Trait("Category", "GpuIntegration")]
 public sealed class CudaStreamingReuseCudaTests
 {
-    private const int Blocks = 8, Size = 1024, Rows = 256, Rounds = 40;
+    // Rows large enough that the GEMMs keep the compute stream behind the host while the next uploads are queued.
+    private const int Blocks = 12, Size = 1024, Rows = 1024, Rounds = 40;
 
     [CudaDeviceFact]
     public void StreamedBlocksComputeTheSameAfterEvictionAndReuse()
     {
-        Random rng = new(31);
         Tensor[] host = new Tensor[Blocks];
-        for (int b = 0; b < Blocks; b++)
-        {
-            host[b] = new Tensor(new TensorShape(Size, Size), DType.F32);
-            Span<float> values = host[b].AsSpan<float>();
-            for (int i = 0; i < values.Length; i++)
-                values[i] = (float)(rng.NextDouble() * 2 - 1);
-        }
-        Tensor input = new(new TensorShape(Rows, Size), DType.F32);
-        Span<float> x = input.AsSpan<float>();
-        for (int i = 0; i < x.Length; i++)
-            x[i] = (float)(rng.NextDouble() * 2 - 1);
-
-        float[][] expected = new float[Blocks][];
-        using (CpuBackend cpu = new())
-            for (int b = 0; b < Blocks; b++)
-            {
-                using Tensor output = new(new TensorShape(Rows, Size), DType.F32);
-                cpu.Linear(output, input, host[b], null);
-                expected[b] = output.AsReadOnlySpan<float>().ToArray();
-            }
-
-        using CudaBackend backend = GpuDevices.OpenCuda();
-        // Exact F32 GEMMs, so the comparison measures the streaming and not TF32 rounding of the GEMM.
-        backend.HighPrecisionGemm = true;
-        IStreamingWeightCache cache = backend.StreamingCache!;
         Tensor[] outputs = new Tensor[Blocks];
-        for (int b = 0; b < Blocks; b++)
-            outputs[b] = new Tensor(new TensorShape(Rows, Size), DType.F32);
+        Tensor? input = null;
         try
         {
+            Random rng = new(31);
+            for (int b = 0; b < Blocks; b++)
+            {
+                host[b] = new Tensor(new TensorShape(Size, Size), DType.F32);
+                Span<float> values = host[b].AsSpan<float>();
+                for (int i = 0; i < values.Length; i++)
+                    values[i] = (float)(rng.NextDouble() * 2 - 1);
+                outputs[b] = new Tensor(new TensorShape(Rows, Size), DType.F32);
+            }
+            input = new Tensor(new TensorShape(Rows, Size), DType.F32);
+            Span<float> x = input.AsSpan<float>();
+            for (int i = 0; i < x.Length; i++)
+                x[i] = (float)(rng.NextDouble() * 2 - 1);
+
+            float[][] expected = new float[Blocks][];
+            using (CpuBackend cpu = new())
+                for (int b = 0; b < Blocks; b++)
+                {
+                    cpu.Linear(outputs[b], input, host[b], null);
+                    expected[b] = outputs[b].AsReadOnlySpan<float>().ToArray();
+                }
+
+            using CudaBackend backend = GpuDevices.OpenCuda();
+            // Exact F32 GEMMs, so the comparison measures the streaming and not TF32 rounding of the GEMM.
+            backend.HighPrecisionGemm = true;
+            IStreamingWeightCache cache = backend.StreamingCache!;
+            // The production setting: pinned staging makes the uploads genuinely async, so one can overtake a queued GEMM.
+            backend.EnablePinnedWeightUploads = true;
             for (int round = 0; round < Rounds; round++)
             {
                 // Every block of a round is queued before any output is read back, so a block's upload runs on the upload stream while the
@@ -73,10 +75,10 @@ public sealed class CudaStreamingReuseCudaTests
         {
             for (int b = 0; b < Blocks; b++)
             {
-                outputs[b].Dispose();
-                host[b].Dispose();
+                outputs[b]?.Dispose();
+                host[b]?.Dispose();
             }
-            input.Dispose();
+            input?.Dispose();
         }
     }
 
