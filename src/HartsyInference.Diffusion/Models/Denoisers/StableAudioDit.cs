@@ -116,15 +116,32 @@ public sealed unsafe class StableAudioDit : IDisposable
         Tensor cosTable = StableAudioRope.BuildCosTable(_invFreq!, rows, headDim);
         Tensor sinTable = StableAudioRope.BuildSinTable(_invFreq!, rows, headDim);
 
-        Tensor cur = hidden;
+        // The blocks run in F16 where the config and the backend allow it; everything before and after them stays F32.
+        DType act = _config.AllowF16Blocks && backend.SupportsF16Activations ? DitDtype.Act : DType.F32;
+        Tensor cur = hidden, blockCond = cond;
+        if (act == DType.F16)
+        {
+            cur = DitDtype.CastStreamToAct(backend, hidden);
+            blockCond = new Tensor(cond.Shape, act);
+            backend.CastToF16(blockCond, cond);
+        }
         foreach (Block b in _blocks)
         {
-            Tensor next = b.Forward(backend, cur, cond, rows, lc, cosTable, sinTable);
+            Tensor next = b.Forward(backend, cur, blockCond, rows, lc, cosTable, sinTable);
             cur.Dispose();
             cur = next;
         }
+        if (!ReferenceEquals(blockCond, cond))
+            blockCond.Dispose();
         if (projectCond)
             cond.Dispose();
+        if (act == DType.F16)
+        {
+            Tensor widened = new(cur.Shape, DType.F32);
+            backend.CastToF32(widened, cur);
+            cur.Dispose();
+            cur = widened;
+        }
         cosTable.Dispose();
         sinTable.Dispose();
 
@@ -220,7 +237,7 @@ public sealed unsafe class StableAudioDit : IDisposable
     private sealed class Block
     {
         private readonly StableAudioDitConfig _c;
-        private readonly AttentionLayer _attention;
+        private readonly AttentionLayer _attention, _attentionF16;
         private Tensor? _preNormW, _preNormB, _crossNormW, _crossNormB, _ffNormW, _ffNormB;
         private Tensor? _selfQkvW, _selfQNormW, _selfQNormB, _selfKNormW, _selfKNormB, _selfOutW;
         private Tensor? _crossQW, _crossKvW, _crossQNormW, _crossQNormB, _crossKNormW, _crossKNormB, _crossOutW;
@@ -229,7 +246,9 @@ public sealed unsafe class StableAudioDit : IDisposable
         public Block(StableAudioDitConfig c)
         {
             _c = c;
-            _attention = new(new AttentionLayerConfig { Heads = c.NumHeads, KvHeads = c.NumHeads, HeadDim = c.HeadDim });
+            AttentionLayerConfig attention = new() { Heads = c.NumHeads, KvHeads = c.NumHeads, HeadDim = c.HeadDim };
+            _attention = new(attention);
+            _attentionF16 = new(attention with { AllowF16 = true });
         }
 
         public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string p)
@@ -280,22 +299,22 @@ public sealed unsafe class StableAudioDit : IDisposable
         {
             int dim = _c.HiddenSize, heads = _c.NumHeads, hd = _c.HeadDim, rotDim = _c.RopeDim;
 
-            Tensor n1 = new Tensor(x.Shape, DType.F32);
+            Tensor n1 = new Tensor(x.Shape, x.DType);
             backend.LayerNorm(n1, x, _preNormW!, _preNormB!, _c.LayerNormEps);
             Tensor selfOut = SelfAttention(backend, n1, rows, heads, hd, dim, rotDim, cosTable, sinTable);
             n1.Dispose();
-            Tensor cur = new Tensor(x.Shape, DType.F32);
+            Tensor cur = new Tensor(x.Shape, x.DType);
             backend.Add(cur, x, selfOut);
             selfOut.Dispose();
 
-            Tensor n2 = new Tensor(cur.Shape, DType.F32);
+            Tensor n2 = new Tensor(cur.Shape, x.DType);
             backend.LayerNorm(n2, cur, _crossNormW!, _crossNormB!, _c.LayerNormEps);
             Tensor crossOut = CrossAttention(backend, n2, cond, rows, condLen, heads, hd, dim);
             n2.Dispose();
             backend.Add(cur, cur, crossOut);
             crossOut.Dispose();
 
-            Tensor n3 = new Tensor(cur.Shape, DType.F32);
+            Tensor n3 = new Tensor(cur.Shape, x.DType);
             backend.LayerNorm(n3, cur, _ffNormW!, _ffNormB!, _c.LayerNormEps);
             Tensor ffOut = Ffn(backend, n3, rows, dim);
             n3.Dispose();
@@ -307,12 +326,12 @@ public sealed unsafe class StableAudioDit : IDisposable
         private Tensor SelfAttention(IBackend backend, Tensor n, int rows, int heads, int hd, int dim, int rotDim,
             Tensor cosTable, Tensor sinTable)
         {
-            Tensor qkv = new Tensor(new TensorShape(1, rows, 3 * dim), DType.F32);
+            Tensor qkv = new Tensor(new TensorShape(1, rows, 3 * dim), n.DType);
             backend.Linear(qkv, n, _selfQkvW!, null);
 
-            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            Tensor kFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
-            Tensor vFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
+            Tensor kFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
+            Tensor vFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.SliceLastDim(qFlat, qkv, 0);
             backend.SliceLastDim(kFlat, qkv, dim);
             backend.SliceLastDim(vFlat, qkv, 2 * dim);
@@ -320,17 +339,16 @@ public sealed unsafe class StableAudioDit : IDisposable
 
             Tensor q = HeadsNormRope(backend, qFlat, rows, heads, hd, _selfQNormW, _selfQNormB, rotDim, cosTable, sinTable);
             Tensor k = HeadsNormRope(backend, kFlat, rows, heads, hd, _selfKNormW, _selfKNormB, rotDim, cosTable, sinTable);
-            qFlat.Dispose(); kFlat.Dispose();
-            Tensor v = new Tensor(new TensorShape(1, heads, rows, hd), DType.F32);
+            Tensor v = new Tensor(new TensorShape(1, heads, rows, hd), n.DType);
             backend.Permute0213(v, vFlat, rows, heads, hd);
             vFlat.Dispose();
 
-            Tensor attn = _attention.AttendHeadMajorOperands(backend, q, k, v, default);
+            Tensor attn = (n.DType == DType.F16 ? _attentionF16 : _attention).AttendHeadMajorOperands(backend, q, k, v, default);
 
-            Tensor merged = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor merged = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Permute0213(merged, attn, heads, rows, hd);
             attn.Dispose();
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Linear(outT, merged, _selfOutW!, null);
             merged.Dispose();
             return outT;
@@ -341,22 +359,20 @@ public sealed unsafe class StableAudioDit : IDisposable
         {
             int kvHeads = _c.CrossKvHeads, kvDim = kvHeads * hd;
 
-            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Linear(qFlat, n, _crossQW!, null);
             Tensor q = HeadsNormRope(backend, qFlat, rows, heads, hd, _crossQNormW, _crossQNormB, 0, null, null);
-            qFlat.Dispose();
 
-            Tensor kv = new Tensor(new TensorShape(1, condLen, 2 * kvDim), DType.F32);
+            Tensor kv = new Tensor(new TensorShape(1, condLen, 2 * kvDim), n.DType);
             backend.Linear(kv, cond, _crossKvW!, null);
-            Tensor kFlat = new Tensor(new TensorShape(1, condLen, kvDim), DType.F32);
-            Tensor vFlat = new Tensor(new TensorShape(1, condLen, kvDim), DType.F32);
+            Tensor kFlat = new Tensor(new TensorShape(1, condLen, kvDim), n.DType);
+            Tensor vFlat = new Tensor(new TensorShape(1, condLen, kvDim), n.DType);
             backend.SliceLastDim(kFlat, kv, 0);
             backend.SliceLastDim(vFlat, kv, kvDim);
             kv.Dispose();
 
             Tensor kHeads = HeadsNormRope(backend, kFlat, condLen, kvHeads, hd, _crossKNormW, _crossKNormB, 0, null, null);
-            kFlat.Dispose();
-            Tensor vHeads = new Tensor(new TensorShape(1, kvHeads, condLen, hd), DType.F32);
+            Tensor vHeads = new Tensor(new TensorShape(1, kvHeads, condLen, hd), n.DType);
             backend.Permute0213(vHeads, vFlat, condLen, kvHeads, hd);
             vFlat.Dispose();
 
@@ -365,19 +381,19 @@ public sealed unsafe class StableAudioDit : IDisposable
             if (group == 1) { kRep = kHeads; vRep = vHeads; }
             else
             {
-                kRep = new Tensor(new TensorShape(1, heads, condLen, hd), DType.F32);
-                vRep = new Tensor(new TensorShape(1, heads, condLen, hd), DType.F32);
+                kRep = new Tensor(new TensorShape(1, heads, condLen, hd), n.DType);
+                vRep = new Tensor(new TensorShape(1, heads, condLen, hd), n.DType);
                 StridedCopies.RepeatInterleave(backend, kRep, kHeads, 1, group);
                 StridedCopies.RepeatInterleave(backend, vRep, vHeads, 1, group);
                 kHeads.Dispose(); vHeads.Dispose();
             }
 
-            Tensor attn = _attention.AttendHeadMajorOperands(backend, q, kRep, vRep, default);
+            Tensor attn = (n.DType == DType.F16 ? _attentionF16 : _attention).AttendHeadMajorOperands(backend, q, kRep, vRep, default);
 
-            Tensor merged = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor merged = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Permute0213(merged, attn, heads, rows, hd);
             attn.Dispose();
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Linear(outT, merged, _crossOutW!, null);
             merged.Dispose();
             return outT;
@@ -387,18 +403,21 @@ public sealed unsafe class StableAudioDit : IDisposable
         /// only reduces over the last dim, so this is identical to normalizing the post-permute layout) → optional
         /// partial RoPE via <c>RotaryCall.TokenMajor</c> (pass <c>rotDim=0</c>/<c>cosTable=null</c>
         /// to skip, e.g. cross-attention) → <see cref="Core.Backends.IBackend.Permute0213"/> to heads-first
-        /// [1,H,rows,D]. Order matters: LayerNorm must run BEFORE RoPE (matches <c>stable_audio_tools.Attention</c>).</summary>
+        /// [1,H,rows,D]. Consumes <paramref name="flat"/>. Order matters: LayerNorm must run BEFORE RoPE (matches <c>stable_audio_tools.Attention</c>).</summary>
         private Tensor HeadsNormRope(IBackend backend, Tensor flat, int rows, int heads, int hd,
             Tensor? normW, Tensor? normB, int rotDim, Tensor? cosTable, Tensor? sinTable)
         {
-            Tensor headsFlat = flat.Reshape(new TensorShape(1, rows, heads, hd));
-            Tensor normed = new Tensor(headsFlat.Shape, DType.F32);
+            // IntoShape, not Reshape: a view of a device result reads it back and uploads it again.
+            Tensor normed = flat.IntoShape(new TensorShape(1, rows, heads, hd));
             if (normW is not null)
-                backend.LayerNorm(normed, headsFlat, normW, normB!, _c.QkNormEps);
-            else
-                backend.Scale(normed, headsFlat, 1.0f);
+            {
+                Tensor raw = normed;
+                normed = new Tensor(raw.Shape, raw.DType);
+                backend.LayerNorm(normed, raw, normW, normB!, _c.QkNormEps);
+                raw.Dispose();
+            }
             if (cosTable is not null) backend.Rotary(RotaryCall.TokenMajor(normed, cosTable, sinTable!, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
-            Tensor headsT = new Tensor(new TensorShape(1, heads, rows, hd), DType.F32);
+            Tensor headsT = new Tensor(new TensorShape(1, heads, rows, hd), normed.DType);
             backend.Permute0213(headsT, normed, rows, heads, hd);
             normed.Dispose();
             return headsT;
@@ -410,11 +429,11 @@ public sealed unsafe class StableAudioDit : IDisposable
         private Tensor Ffn(IBackend backend, Tensor n, int rows, int dim)
         {
             int ffInner = _c.FfInner;
-            Tensor proj = new Tensor(new TensorShape(1, rows, 2 * ffInner), DType.F32);
+            Tensor proj = new Tensor(new TensorShape(1, rows, 2 * ffInner), n.DType);
             backend.Linear(proj, n, _ff0W!, _ff0B);
 
-            Tensor val = new Tensor(new TensorShape(1, rows, ffInner), DType.F32);
-            Tensor gate = new Tensor(new TensorShape(1, rows, ffInner), DType.F32);
+            Tensor val = new Tensor(new TensorShape(1, rows, ffInner), n.DType);
+            Tensor gate = new Tensor(new TensorShape(1, rows, ffInner), n.DType);
             backend.SliceLastDim(val, proj, 0);
             backend.SliceLastDim(gate, proj, ffInner);
             proj.Dispose();
@@ -423,7 +442,7 @@ public sealed unsafe class StableAudioDit : IDisposable
             backend.Mul(val, val, gate);
             gate.Dispose();
 
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), DType.F32);
+            Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
             backend.Linear(outT, val, _ff2W!, _ff2B);
             val.Dispose();
             return outT;

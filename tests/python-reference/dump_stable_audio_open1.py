@@ -181,6 +181,8 @@ def tiny(args):
 @torch.no_grad()
 def dump(args):
     tokenizer, t5, numbers, dit, vae = args.models
+    if args.half:  # how far the official fp16 run sits from fp32: the yardstick for the engine's F16 block loop
+        dit.half()
     ids, states, start, total, cond = encode(args, tokenizer, t5, numbers)
     out = dict(ids=ids.int(), t5=states, start=start, total=total)
 
@@ -197,7 +199,7 @@ def dump(args):
 
     trajectory(args, dit, cond, normal(11, 1, 64, args.frames).to(args.device), out)
     out["pcm"] = vae(out["latent"])
-    save(args, out, prompt=args.prompt)
+    save(args, out, prompt=args.prompt, dit=str(next(dit.parameters()).dtype))
 
 
 @torch.no_grad()
@@ -256,7 +258,7 @@ def main():
     p.add_argument("--bench", action="store_true")
     p.add_argument("--bench-steps", type=int, default=100)
     p.add_argument("--laps", type=int, default=2)
-    p.add_argument("--half", action="store_true", help="bench the DiT in fp16, the official GPU setting")
+    p.add_argument("--half", action="store_true", help="run the DiT in fp16, as the official tool's --model-half does")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
     sys.path.insert(0, args.tools)

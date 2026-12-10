@@ -48,6 +48,10 @@ public sealed record StableAudioDitConfig
     /// <summary>Per-head QK LayerNorm (weight+bias over <see cref="HeadDim"/>). On for Small; off for Open 1.0.</summary>
     public bool QkNorm { get; init; } = true;
 
+    /// <summary>The block stream may run in F16 (<c>numerics.ditF16</c>, on backends with F16 activations). On for Open 1.0, whose
+    /// official tools run the whole model in fp16 on a GPU; Open Small has not been checked in F16 and stays F32.</summary>
+    public bool AllowF16Blocks { get; init; }
+
     /// <summary>QK-LayerNorm epsilon — fixed at 1e-6 in <c>stable_audio_tools.models.transformer.Attention</c>
     /// regardless of <see cref="LayerNormEps"/> (which governs the block-level pre/cross-attend/ff norms).</summary>
     public float QkNormEps { get; init; } = 1e-6f;
@@ -104,6 +108,7 @@ public sealed record StableAudioDitConfig
         HiddenSize = 1536, NumLayers = 24, NumHeads = 24, CrossKvHeads = 12, HeadDim = 64,
         FfInner = 6144, RopeDim = 32, QkNorm = false, GlobalCondDim = 1536,
         HasSecondsStart = true, MaxLatentTokens = 1024, TimingMaxSeconds = 512.0, PromptTokens = 128,
+        AllowF16Blocks = true,
     };
 
     /// <summary>The released variant a DiT state dict (keys without a wrapper prefix) belongs to. It reads the shapes:

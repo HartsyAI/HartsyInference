@@ -125,10 +125,14 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
 
         float[] sigmas = StableAudioEdm.Sigmas(steps, sigmaMin, sigmaMax);
         using Tensor z = SeedGenerator.CreateNoise(new TensorShape(1, _config.IoChannels, _config.MaxLatentTokens), actualSeed);
+        Stopwatch sw = Stopwatch.StartNew();
         DenoiseVPrediction(z, textEmbeds, start, duration, sigmas, cfgScale, actualSeed, null, onProgress, cancel);
         cancel.ThrowIfCancellationRequested();
+        double denoiseSeconds = sw.Elapsed.TotalSeconds;
         (float[] left, float[] right) = DecodeAndTrim(z, start, duration);
-        Logs.Info($"Stable Audio Open 1.0 complete: {left.Length / (double)_config.SampleRate:0.00}s stereo, seed={actualSeed}");
+        ScaleIntoRange(left, right);
+        Logs.Info($"Stable Audio Open 1.0 complete: {left.Length / (double)_config.SampleRate:0.00}s stereo, denoise {denoiseSeconds:0.00}s, "
+            + $"decode {sw.Elapsed.TotalSeconds - denoiseSeconds:0.00}s, seed={actualSeed}");
         return (left, right, _config.SampleRate, actualSeed);
     }
 
@@ -235,6 +239,21 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         {
             Backend.FreeWeights(_vae.EnumerateWeights());
         }
+    }
+
+    /// <summary>Divides both channels by their common peak when it passes full scale, which Open 1.0's decoder often does. The model
+    /// card's script peak-normalizes every clip; quieter output is left as decoded here.</summary>
+    internal static void ScaleIntoRange(float[] left, float[] right)
+    {
+        float peak = 1f;
+        foreach (float[] channel in (float[][])[left, right])
+            foreach (float sample in channel)
+                peak = Math.Max(peak, Math.Abs(sample));
+        if (peak == 1f)
+            return;
+        foreach (float[] channel in (float[][])[left, right])
+            for (int i = 0; i < channel.Length; i++)
+                channel[i] /= peak;
     }
 
     private static float[] SliceChannel(Tensor pcm, int channel, int first, int keep)

@@ -62,6 +62,20 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         AssertClose("latent after 6 guided steps", z, all["latent"], 1e-5);
     }
 
+    /// <summary>One factor for both channels, taken from the largest sample of either sign, and nothing at all below full scale.</summary>
+    [Fact]
+    public void OutputPastFullScaleIsScaledDownKeepingTheStereoBalance()
+    {
+        float[] left = [0.5f, -2f], right = [1f, 0.25f], quiet = [0.5f, -0.25f], silent = [0f, 0f];
+
+        StableAudioPipeline.ScaleIntoRange(left, right);
+        StableAudioPipeline.ScaleIntoRange(quiet, silent);
+
+        Assert.Equal([0.25f, -1f], left);
+        Assert.Equal([0.5f, 0.125f], right);
+        Assert.Equal([0.5f, -0.25f], quiet);
+    }
+
     [Theory]
     [InlineData(1536, 24, 16, 6144, 1536, 1536, false, 128)]
     [InlineData(1024, 16, 32, 4096, 2048, 768, true, 64)]
@@ -84,12 +98,13 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         CheckStages(backend);
     }
 
-    /// <summary>The reduced-precision routes the shipped CUDA settings take here, switched off: TF32 GEMMs, TF32 attention, cuDNN's fused
-    /// attention (long sequences only) and cuDNN's TF32 audio convolutions.</summary>
+    /// <summary>The reduced-precision routes the shipped CUDA settings take here, switched off: the F16 block loop, TF32 GEMMs, TF32 attention,
+    /// cuDNN's fused attention (long sequences only) and cuDNN's TF32 audio convolutions.</summary>
     [CudaRealWeightsFact(Checkpoint, T5, Reference)]
     [Trait("Category", "GpuIntegration")]
     public void CudaExactF32_EveryStageMatchesStableAudioTools() => WithKnobs(
-        [(EngineKnobs.NoTf32, true), (EngineKnobs.SdpaNoTf32, true), (EngineKnobs.SdpaCudnn, false), (EngineKnobs.AudioConvCudnn, false)],
+        [(EngineKnobs.NoTf32, true), (EngineKnobs.SdpaNoTf32, true), (EngineKnobs.SdpaCudnn, false), (EngineKnobs.AudioConvCudnn, false),
+            (EngineKnobs.DitF16, false)],
         () =>
         {
             using IBackend backend = GpuDevices.OpenCuda();
