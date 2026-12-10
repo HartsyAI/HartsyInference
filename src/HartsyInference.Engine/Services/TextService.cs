@@ -1166,6 +1166,8 @@ public sealed partial class TextService : ITextService, IDisposable
             Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
             gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
                 .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen, cancel);
+            // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
+            ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
         }
         else if (slot.SsmModel is not null)
         {
@@ -1203,6 +1205,9 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
         if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
+        // A generator that parsed its reply streamed it as it decoded; the split and the chunks below are for the ones that return raw text.
+        if (gen.Reasoning is { } parsed)
+            return new GenOutcome(gen.Text, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: parsed);
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
         return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: reasoning);
     }

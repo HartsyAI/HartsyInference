@@ -1,9 +1,9 @@
-using System.Text;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Multimodal;
+using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -59,10 +59,11 @@ public sealed class Qwen4VlGenerator
     /// <param name="maxTokens">The most tokens to generate.</param>
     /// <param name="sampling">The sampler settings.</param>
     /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
+    /// <param name="onEvent">Receives each reasoning and content delta as its token is decoded, from the reply parser the text route uses. The result holds the same texts whole.</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
     public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool? enableThinking, int? reasoningEffort, int maxTokens,
-        SamplingOptions sampling, out bool reasoningOpen, CancellationToken cancel = default)
+        SamplingOptions sampling, out bool reasoningOpen, Action<ParsedEvent>? onEvent = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(messages);
@@ -73,7 +74,8 @@ public sealed class Qwen4VlGenerator
             throw new NotSupportedException($"The vision tower emits {features.Hidden}-wide rows; the Qwen4 trunk is {hidden} wide, so this mmproj is not its tower.");
         EncodeOptions options = ChatTemplateEncoderAdapter.Options(addGenerationPrompt: true, enableThinking, tools: null, reasoningEffort)
             with { Images = [new ImageGrid(features.Grid.W, features.Grid.H)] };
-        EncodedConversation prompt = new Qwen4ConversationEncoder(_layout).Encode(_tok, messages, options);
+        Qwen4ConversationEncoder encoder = new(_layout);
+        EncodedConversation prompt = encoder.Encode(_tok, messages, options);
         if (prompt.ImageSpans.Count != 1)
             throw new ArgumentException($"The conversation renders {prompt.ImageSpans.Count} images; the Qwen4 image path takes one.", nameof(messages));
         int[] positions = MRopePositions.Build(prompt.Ids, _layout.ImagePad, [features.Grid], out _);
@@ -83,22 +85,35 @@ public sealed class Qwen4VlGenerator
 
         cancel.ThrowIfCancellationRequested();
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
-        HashSet<int> stops = StopIds();
-        List<int> history = [];
         float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions);
-        int token = sampler.Next(logits, history);
-        int? openId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[0]), closeId = _tok.SpecialId(SpecialLiteralEscaper.ReasoningMarkers[1]);
-        StringBuilder text = new();
-        for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
+        IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools: null);
+        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel);
+    }
+
+    /// <summary>The decode loop of an image reply. Each generated token goes through <paramref name="parser"/>, so its reasoning and content deltas reach
+    /// <paramref name="onEvent"/> as they are decoded and the result holds the parser's whole reasoning and content: what a stream sent, joined, is the result.</summary>
+    /// <param name="firstLogits">The prefill's last-row logits.</param>
+    /// <param name="step">Feeds one token back and returns the next row of logits.</param>
+    /// <param name="promptTokens">The rows the prefill consumed, for the result.</param>
+    internal static VisionGeneration DecodeReply(float[] firstLogits, Func<int, float[]> step, SamplerChain sampler, IReadOnlySet<int> stops, int maxTokens,
+        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel)
+    {
+        Action<ParsedEvent> emit = onEvent ?? (static _ => { });
+        List<int> history = [];
+        int token = sampler.Next(firstLogits, history);
+        for (int i = 0; i < maxTokens && !stops.Contains(token); i++)
         {
             cancel.ThrowIfCancellationRequested();
-            text.Append(Qwen35VlGenerator.PieceText(_tok, token, openId, closeId));
+            parser.Push(token, emit);
             history.Add(token);
-            if (step + 1 == maxTokens) break;
-            logits = _model.ForwardLastLogits(_backend, [token]);
-            token = sampler.Next(logits, history);
+            if (i + 1 == maxTokens) break;
+            token = sampler.Next(step(token), history);
         }
-        return new VisionGeneration(text.ToString(), StoppedOnToken: stops.Contains(token)) { PromptTokens = prompt.Ids.Length, Tokens = history.Count };
+        parser.Finish(emit);
+        return new VisionGeneration(parser.Result.Content, StoppedOnToken: stops.Contains(token))
+        {
+            PromptTokens = promptTokens, Tokens = history.Count, Reasoning = parser.Result.Reasoning,
+        };
     }
 
     /// <summary>The tokenizer's stop ids plus the turn end and end of text the Qwen4 chat protocol stops on.</summary>
