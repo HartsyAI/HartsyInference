@@ -113,6 +113,22 @@ public sealed class Qwen4ImageTowerTests : IDisposable
         Assert.Null(tower.ResidentOn);
     }
 
+    /// <summary>Bytes the memory pool holds reserved but unused do not count as free until it is trimmed: the placement trims each device before it
+    /// reads, so a device whose pool holds the room is not refused.</summary>
+    [Fact]
+    public void Place_TrimsThePoolBeforeReadingFreeMemory()
+    {
+        long need = Qwen3VlEncoder.EstimateDeviceBytes(_mmproj);
+        using IBackend target = new CpuBackend();
+        IBackend stage0 = DeviceStandIn.Create(target, DeviceKind.Cuda(0), new DeviceMemoryUsage(Mib, 24 * Gib, -1, -1, -1, -1), out DeviceStandIn guard);
+        guard.FreeAfterTrim = 20 * Gib;
+        using Qwen4ImageTower tower = new(_mmproj, [new Qwen4ImageTower.Device(stage0, null)]);
+
+        tower.Encode(Image(), 8, 8);
+
+        Assert.True(guard.Trims >= 1);
+    }
+
     private static IBackend Device(IBackend target, int ordinal, long free, out DeviceStandIn guard) =>
         DeviceStandIn.Create(target, DeviceKind.Cuda(ordinal), new DeviceMemoryUsage(free, 24 * Gib, -1, -1, -1, -1), out guard);
 
@@ -131,6 +147,12 @@ public sealed class Qwen4ImageTowerTests : IDisposable
 
         public List<Tensor> FreedWeights { get; } = [];
 
+        /// <summary>How many times the pool was trimmed.</summary>
+        public int Trims { get; private set; }
+
+        /// <summary>The free bytes the device reports once its pool is trimmed; null leaves the reading as it was.</summary>
+        public long? FreeAfterTrim { get; set; }
+
         public static IBackend Create(IBackend target, DeviceKind device, DeviceMemoryUsage memory, out DeviceStandIn guard)
         {
             IBackend proxy = Create<IBackend, DeviceStandIn>();
@@ -139,7 +161,7 @@ public sealed class Qwen4ImageTowerTests : IDisposable
             guard._memory = memory;
             HashSet<string> intercepted = new(StringComparer.Ordinal)
             {
-                "get_" + nameof(IBackend.Device), nameof(IBackend.GetDeviceMemoryUsage), nameof(IBackend.FreeWeights),
+                "get_" + nameof(IBackend.Device), nameof(IBackend.GetDeviceMemoryUsage), nameof(IBackend.FreeWeights), nameof(IBackend.TrimMemoryPool),
             };
             return ForwardingBackend.Create(target, null, proxy, intercepted);
         }
@@ -149,6 +171,12 @@ public sealed class Qwen4ImageTowerTests : IDisposable
             string name = targetMethod?.Name ?? string.Empty;
             if (name == "get_" + nameof(IBackend.Device)) return _device;
             if (name == nameof(IBackend.GetDeviceMemoryUsage)) return _memory;
+            if (name == nameof(IBackend.TrimMemoryPool))
+            {
+                Trims++;
+                if (FreeAfterTrim is { } free) _memory = _memory with { FreeBytes = free };
+                return null;
+            }
             if (name == nameof(IBackend.FreeWeights) && args is { Length: > 0 } && args[0] is IEnumerable<Tensor> freed) FreedWeights.AddRange(freed);
             return null;
         }

@@ -56,8 +56,8 @@ internal sealed class Qwen4ImageTower : IDisposable
             Logs.Info($"[Qwen4ImageTower] Loading '{Path.GetFileName(MmprojPath)}' for the first image.");
             _encoder = Qwen3VlEncoder.Load(MmprojPath);
         }
-        if (_needBytes < 0) _needBytes = Qwen3VlEncoder.EstimateDeviceBytes(MmprojPath);
-        using Tensor px = _encoder.PreprocessImage(rgb, width, height);
+        if (_needBytes < 0) _needBytes = Qwen3VlEncoder.EstimateDeviceBytes(MmprojPath, Qwen3VlEncoder.DefaultMaxPixels);
+        using Tensor px = _encoder.PreprocessImage(rgb, width, height, Qwen3VlEncoder.DefaultMaxPixels);
         (Device device, bool trimmed) = _resident is { } kept ? (kept, false) : Place();
         Qwen4ImageFeatures features;
         try
@@ -125,6 +125,7 @@ internal sealed class Qwen4ImageTower : IDisposable
         string[] names = new string[_devices.Count];
         for (int i = 0; i < _devices.Count; i++)
         {
+            _devices[i].Backend.TrimMemoryPool();   // bytes the pool holds reserved but unused are not free to the driver
             free[i] = Math.Max(0, _devices[i].Backend.GetDeviceMemoryUsage().FreeBytes);
             cached[i] = _devices[i].Offload?.CacheBase.ResidentBytes ?? 0;
             names[i] = _devices[i].Backend.Device.ToString();

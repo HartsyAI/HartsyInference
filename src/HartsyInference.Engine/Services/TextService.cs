@@ -1164,7 +1164,7 @@ public sealed partial class TextService : ITextService, IDisposable
             IReadOnlyList<ChatMessage> messages = Qwen4VisionMessages(request);
             Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
             gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
-                .Generate(features, messages, request.EnableThinking ?? false, maxTokens, sampling, out reasoningOpen, cancel);
+                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen, cancel);
         }
         else if (slot.SsmModel is not null)
         {
@@ -2187,15 +2187,15 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static bool UsesResidentQwen4Experts(TextPlacementMode? mode, int fixedCacheMb, bool cuda) =>
         cuda && mode == TextPlacementMode.Gpu && fixedCacheMb < 0;
 
-    /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
-    /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
-    /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
-    /// model when the resident load took.</summary>
     /// <summary>The options of a single-device resident qwen4exp load: every weight resident and preloaded, the attention caches reserved for
     /// <paramref name="reservedContext"/>. Nothing for the image tower, which loads on the first image.</summary>
     internal static Qwen4LoadOptions Qwen4ResidentLoadOptions(int reservedContext) =>
         new() { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext };
 
+    /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
+    /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
+    /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
+    /// model when the resident load took.</summary>
     private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext)
     {
         if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;

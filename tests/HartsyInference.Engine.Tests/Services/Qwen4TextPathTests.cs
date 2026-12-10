@@ -794,6 +794,51 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(new LLM.ChatTemplates.TextBlock("what is this?"), blocks[1]);
     }
 
+    /// <summary>The image route reads the effort as the text route does: <c>max</c> renders xhigh and <c>low</c> renders low, an effort alone asks for
+    /// thinking, an explicit thinking-off drops it, and a numeric effort is refused by name.</summary>
+    [Theory]
+    [InlineData(null, 100, "xhigh")]
+    [InlineData(null, 50, "low")]
+    [InlineData(null, 75, "high")]
+    [InlineData(true, null, "high")]
+    [InlineData(false, 100, "off")]
+    [InlineData(null, null, "off")]
+    public void ImageEffort_RendersAsTheTextRouteDoes(bool? enableThinking, int? effort, string rendered) =>
+        Assert.Equal(rendered, Qwen4ConversationEncoder.EffortOf(
+            LLM.ChatTemplates.ChatTemplateEncoderAdapter.Options(addGenerationPrompt: true, enableThinking, tools: null, effort)));
+
+    /// <summary>Through the text service: an effort with no thinking switch opens the reasoning block, thinking off with an effort does not, and
+    /// a numeric effort is refused by name.</summary>
+    [Qwen4TinyFact]
+    public async Task ImageInput_ReasoningEffort_ReachesThePrompt()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        ConcurrentQueue<string> log = new();
+        Logs.SetLogger((_, message) => log.Enqueue(message));
+        try
+        {
+            async Task<string> Run(bool? thinking, int? effort)
+            {
+                log.Clear();
+                await engine.Text.GenerateAsync(spec, ImageRequest("cpu") with { EnableThinking = thinking, ReasoningEffort = effort });
+                return log.Last(m => m.Contains("[Qwen4VlGenerator] image grid", StringComparison.Ordinal));
+            }
+
+            Assert.Contains("reasoning open True", await Run(null, 100));
+            Assert.Contains("reasoning open False", await Run(false, 100));
+            Assert.Contains("reasoning open False", await Run(null, null));
+            Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => Run(null, 60));
+            Assert.Contains("Qwen4 reasoning effort 60 is refused by name", ex.ToString());
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+    }
+
     private static TextRequest ImageRequest(string device) => new()
     {
         Messages = [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [BlankImage()] }],

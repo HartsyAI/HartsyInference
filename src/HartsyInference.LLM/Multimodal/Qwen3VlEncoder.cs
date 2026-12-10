@@ -197,7 +197,7 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         VlmImagePreprocessor.PreprocessAspect(rgb, width, height, PatchSize * Merge, MinPixels, maxPixels, ImageMean, ImageStd);
 
     /// <summary>Device bytes the tower takes on a GPU backend to encode one image of up to <paramref name="maxPixels"/>, from the mmproj header
-    /// alone: every tensor as F32 (the load dequantizes them and the device keeps the copies it uploads), plus the attention scores and MLP
+    /// alone: the tensors the device keeps as F32 (the load dequantizes them; see <see cref="DeviceWeights"/>), plus the attention scores and MLP
     /// activations of that many patches. A placement charges it to the stage the tower runs on.</summary>
     public static long EstimateDeviceBytes(string mmprojPath, int maxPixels = DefaultMaxPixels)
     {
@@ -206,8 +206,16 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         using GgufLoader header = new();
         header.Load(mmprojPath);
         long weights = 0;
-        foreach (GgufTensorDescriptor d in header.Descriptors.Values) weights += d.Shape.ElementCount * sizeof(float);
         GgufMetadata m = header.Metadata;
+        // The tensors DeviceWeights yields: the two patch frames upload as one summed [hidden, 3 * patch * patch] matrix, and the position table stays on the host.
+        // The fused QKV counts in full: its q, k and v slices are what upload.
+        foreach (GgufTensorDescriptor d in header.Descriptors.Values)
+        {
+            if (d.Name.StartsWith("v.patch_embd.weight", StringComparison.Ordinal) || d.Name == "v.position_embd.weight") continue;
+            weights += d.Shape.ElementCount * sizeof(float);
+        }
+        long patchSide = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u));
+        weights += m.GetUInt32("clip.vision.embedding_length") * 3 * patchSide * patchSide * sizeof(float);
         long patch = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u)), heads = m.GetUInt32("clip.vision.attention.head_count");
         long hidden = m.GetUInt32("clip.vision.embedding_length"), inter = m.GetUInt32("clip.vision.feed_forward_length");
         long merge = m.GetUInt32("clip.vision.spatial_merge_size", 2u);

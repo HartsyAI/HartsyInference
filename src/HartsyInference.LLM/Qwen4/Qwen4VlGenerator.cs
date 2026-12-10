@@ -54,13 +54,14 @@ public sealed class Qwen4VlGenerator
     /// <summary>Answers <paramref name="messages"/>, whose one <see cref="ImageBlock"/> (index 0) is the image <paramref name="features"/> encode.</summary>
     /// <param name="features">The tower's merged rows and grid for the image.</param>
     /// <param name="messages">The conversation; one user turn carries the image block.</param>
-    /// <param name="thinking">Reasoning on (effort high) or off.</param>
+    /// <param name="enableThinking">The request's thinking switch; null is off. An explicit false also drops <paramref name="reasoningEffort"/>.</param>
+    /// <param name="reasoningEffort">The request's effort (low, high or max), which alone turns thinking on; a numeric one is refused by name.</param>
     /// <param name="maxTokens">The most tokens to generate.</param>
     /// <param name="sampling">The sampler settings.</param>
     /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
-    public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool thinking, int maxTokens,
+    public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool? enableThinking, int? reasoningEffort, int maxTokens,
         SamplingOptions sampling, out bool reasoningOpen, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(features);
@@ -70,7 +71,8 @@ public sealed class Qwen4VlGenerator
         int hidden = _model.Trunk.Config.HiddenSize;
         if (features.Hidden != hidden)
             throw new NotSupportedException($"The vision tower emits {features.Hidden}-wide rows; the Qwen4 trunk is {hidden} wide, so this mmproj is not its tower.");
-        EncodeOptions options = new() { Thinking = thinking, AddGenerationPrompt = true, Images = [new ImageGrid(features.Grid.W, features.Grid.H)] };
+        EncodeOptions options = ChatTemplateEncoderAdapter.Options(addGenerationPrompt: true, enableThinking, tools: null, reasoningEffort)
+            with { Images = [new ImageGrid(features.Grid.W, features.Grid.H)] };
         EncodedConversation prompt = new Qwen4ConversationEncoder(_layout).Encode(_tok, messages, options);
         if (prompt.ImageSpans.Count != 1)
             throw new ArgumentException($"The conversation renders {prompt.ImageSpans.Count} images; the Qwen4 image path takes one.", nameof(messages));
