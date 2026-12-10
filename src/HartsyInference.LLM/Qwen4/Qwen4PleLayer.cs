@@ -260,12 +260,13 @@ internal sealed class Qwen4PleLayer
             gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;
             gates[i] = 1f / (1f + MathF.Exp(-gate));
         }
+        // gv[t, g] = sig[t, g] * value[t]: the post term of HcPostMix with a zero comb (the stream it then reads adds exact zeros).
         using Tensor gv = new(rows3, DType.F32);
-        using (Tensor zeros = new(rows3, DType.F32))
+        using (Tensor comb = new(new TensorShape(T, _n, _n), DType.F32))
         using (Tensor sig = Transformer.HostMath.Tensor(gates, T, _n))
         {
-            be.Fill(zeros, 0f);
-            be.HcGatedWrite(gv, zeros, value, sig);
+            comb.AsSpan<float>().Clear();
+            be.HcPostMix(gv, value, stream, sig, comb);
         }
         // The dilated causal conv over the window the history holds and the new rows; a position before the sequence reads zeros. Each
         // channel sums its taps oldest first, as ConvRow does.
@@ -276,37 +277,46 @@ internal sealed class Qwen4PleLayer
         using (Tensor gvn = GroupRms(be, gv, w.NormConv, T).IntoShape(flat))
         using (Tensor past = Transformer.HostMath.Tensor(PastWindow(gated, start, reach), reach, _D))
             be.Concat(window, [past, gvn], 0);
-        Tensor acc = new(flat, DType.F32);
+        // The oldest tap starts the sum (0 + w x is w x); each later one adds its product.
+        TensorShape taps = new(1, T, _D);
+        Tensor? acc = null;
         try
         {
-            be.Fill(acc, 0f);
             for (int j = 0; j < _K; j++)
             {
-                using Tensor tap = new(flat, DType.F32);
+                using Tensor tap = new(taps, DType.F32);
                 be.SliceRows(tap, window, reach - (_K - 1 - j) * _dil);
-                Tensor next = new(flat, DType.F32);
-                be.GatedResidualLastDim(next, acc, tap, w.Taps[j]);
-                acc.Dispose();
+                Tensor next = new(taps, DType.F32);
+                if (acc is null) be.AffineBroadcastLastDim(next, tap, w.Taps[j], null);
+                else be.GatedResidualLastDim(next, acc, tap, w.Taps[j]);
+                acc?.Dispose();
                 acc = next;
             }
-            Tensor actRows = new(flat, DType.F32);
-            be.Silu(actRows, acc);
+            Tensor actRows = new(taps, DType.F32);
+            be.Silu(actRows, acc!);
             using Tensor act = actRows.IntoShape(rows3);
             using Tensor delta = new(rows3, DType.F32);
             be.Add(delta, gv, act);
             Tensor output = new(rows3, DType.F32);
-            be.Add(output, stream, delta);
-
-            // The next call's conv reads back `reach` rows: only those are kept.
-            int tail = Math.Min(T, reach);
-            using Tensor last = new(new TensorShape(tail, _D), DType.F32);
-            be.SliceRows(last, window, reach + T - tail);
-            gated.AddTail(T, last.AsReadOnlySpan<float>());
-            return output;
+            try
+            {
+                be.Add(output, stream, delta);
+                // The next call's conv reads back `reach` rows: only those are kept.
+                int tail = Math.Min(T, reach);
+                using Tensor last = new(new TensorShape(tail, _D), DType.F32);
+                be.SliceRows(last, window, reach + T - tail);
+                gated.AddTail(T, last.AsReadOnlySpan<float>());
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
         }
         finally
         {
-            acc.Dispose();
+            acc?.Dispose();
         }
     }
 
