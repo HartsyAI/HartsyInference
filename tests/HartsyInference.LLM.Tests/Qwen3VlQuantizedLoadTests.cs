@@ -49,6 +49,37 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Measure("fixture Q8_0 decode logits", wantDecode, decode, 3e-2);
     }
 
+    /// <summary>ComfyUI's INT8 layout (per-row scales, ConvRot where the width allows it) on the embedding, the projections and the head: the CPU
+    /// widens it, so what is left against the load as stored is the quantization itself.</summary>
+    [Fact]
+    public void Int8Tensorwise_OnTheFixture_StaysCloseToTheLoadAsStored()
+    {
+        using SafeTensorsLoader stored = new(), expected = new();
+        stored.Load(Path.Combine(FixtureDir, "model.safetensors"));
+        expected.Load(Path.Combine(FixtureDir, "expected.safetensors"));
+        Qwen3VlConfig config = Qwen3VlConfig.FromFile(Path.Combine(FixtureDir, "config.json"));
+        Dictionary<string, Tensor> int8 = stored.GetAllTensors();
+        int packed = 0;
+        foreach (string key in int8.Keys.Where(k => k == "lm_head.weight" || k.EndsWith("_proj.weight", StringComparison.Ordinal) || k.EndsWith("embed_tokens.weight", StringComparison.Ordinal)).ToArray())
+        {
+            using Tensor values = int8[key].CastTo(DType.F32);
+            int group = values.Shape[1] % 64 == 0 ? 64 : 0;
+            (Tensor weight, Tensor scale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
+            weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
+            _owned.AddRange([weight, scale]);
+            int8[key] = weight;
+            packed++;
+        }
+        using Qwen3VlTextDecoder reference = Qwen3VlTextDecoder.FromWeights(stored.GetAllTensors(), config, _backend);
+        using Qwen3VlTextDecoder quantized = Qwen3VlTextDecoder.FromWeights(int8, config, _backend);
+        int[] ids = Ints(expected, "input_ids");
+        (float[] wantLogits, _, float[] wantDecode) = Run(reference, ids, FixtureVisuals(expected, config));
+        (float[] logits, _, float[] decode) = Run(quantized, ids, FixtureVisuals(expected, config));
+        Assert.True(packed > 7 * config.Text.NumLayers, $"only {packed} weights were quantized");
+        Measure("fixture int8_tensorwise prefill logits", wantLogits, logits, 5e-2);
+        Measure("fixture int8_tensorwise decode logits", wantDecode, decode, 5e-2);
+    }
+
     public static TheoryData<string, double> Quants => new()
     {
         { "Q8_0", 2e-2 }, { "Q6_K", 4e-2 }, { "Q5_K", 8e-2 }, { "Q4_K", 1.6e-1 },

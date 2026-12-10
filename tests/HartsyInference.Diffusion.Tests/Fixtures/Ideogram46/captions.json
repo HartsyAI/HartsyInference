@@ -1,0 +1,292 @@
+{
+ "verify": {
+  "good": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": []
+  },
+  "art": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"a\", \"lighting\": \"b\", \"medium\": \"c\", \"art_style\": \"d\"}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": []
+  },
+  "edit": {
+   "caption": "{\"instruction_caption\": {\"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [{\"type\": \"color\", \"desc\": \"hat becomes red\"}], \"content_that_stay_the_same\": [{\"type\": \"person\", \"desc\": \"the face\"}], \"style_change_instructions\": [], \"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}]}}",
+   "issues": []
+  },
+  "only composition": {
+   "caption": "{\"compositional_deconstruction\": {\"background\": \"\", \"elements\": []}}",
+   "issues": []
+  },
+  "no composition": {
+   "caption": "{\"high_level_description\": \"x\"}",
+   "issues": [
+    "root: 'compositional_deconstruction' must exist"
+   ]
+  },
+  "unknown top key": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}, \"aspect_ratio\": \"1:1\"}",
+   "issues": [
+    "root: unknown keys ['aspect_ratio'] (not in schema)"
+   ]
+  },
+  "description not a string": {
+   "caption": "{\"high_level_description\": 3, \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "high_level_description: expected a string, got int"
+   ]
+  },
+  "style both": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"], \"art_style\": \"oil\"}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description: contains both 'photo' and 'art_style'; expected exactly one"
+   ]
+  },
+  "style neither": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description: expected one of 'photo' (for photo captions) or 'art_style' (for non-photo captions)"
+   ]
+  },
+  "style order": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"medium\": \"photograph\", \"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description: key order is ('medium', 'aesthetics', 'lighting', 'photo', 'color_palette'), expected ('aesthetics', 'lighting', 'photo', 'medium', 'color_palette')"
+   ]
+  },
+  "style missing medium": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description: key order is ('aesthetics', 'lighting', 'photo', 'color_palette'), expected ('aesthetics', 'lighting', 'photo', 'medium', 'color_palette')"
+   ]
+  },
+  "style unknown": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"], \"mood\": \"calm\"}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description: unknown keys ['mood'] (not in schema)",
+    "style_description: keys ['mood'] are not allowed in this context"
+   ]
+  },
+  "style not a dict": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": [], \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description: expected a dict"
+   ]
+  },
+  "palette lower case": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#ff8800\", \"red\", 5]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description.color_palette[0]: '#ff8800' is not a valid #RRGGBB hex color",
+    "style_description.color_palette[1]: 'red' is not a valid #RRGGBB hex color",
+    "style_description.color_palette[2]: '5' is not a valid #RRGGBB hex color"
+   ]
+  },
+  "palette too long": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "style_description.color_palette: too many colors (17), expected at most 16"
+   ]
+  },
+  "element palette too long": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\", \"#000000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0].color_palette: too many colors (6), expected at most 5"
+   ]
+  },
+  "no background": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "compositional_deconstruction: 'background' must exist"
+   ]
+  },
+  "background not a string": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": null, \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "compositional_deconstruction.background: expected a string, got NoneType"
+   ]
+  },
+  "no elements": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\"}}",
+   "issues": [
+    "compositional_deconstruction: 'elements' must exist"
+   ]
+  },
+  "elements first": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}], \"background\": \"a wet street\"}}",
+   "issues": [
+    "compositional_deconstruction: key order is ('elements', 'background'), expected ('background', 'elements')"
+   ]
+  },
+  "elements not a list": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": {}}}",
+   "issues": [
+    "compositional_deconstruction.elements: expected a list"
+   ]
+  },
+  "element not a dict": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}, \"fox\"]}}",
+   "issues": [
+    "elements[2]: expected a dict"
+   ]
+  },
+  "element without type": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0]: 'type' must exist"
+   ]
+  },
+  "element of unknown type": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"shape\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0]: 'type' must be one of frozenset({'text', 'obj'})"
+   ]
+  },
+  "text on an object": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\", \"text\": \"hi\"}]}}",
+   "issues": [
+    "elements[1]: keys ['text'] are not allowed in this context"
+   ]
+  },
+  "text element without text": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0]: key order is ('type', 'bbox', 'desc', 'color_palette'), expected ('type', 'bbox', 'text', 'desc', 'color_palette')"
+   ]
+  },
+  "desc before text": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"desc\": \"d\", \"text\": \"t\"}, {\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0]: key order is ('type', 'desc', 'text'), expected ('type', 'text', 'desc')"
+   ]
+  },
+  "box short": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [1, 2, 3], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0].bbox: expected [ymin, xmin, ymax, xmax]"
+   ]
+  },
+  "box float": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [1.0, 2, 3, 4], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0].bbox: all values must be int"
+   ]
+  },
+  "box outside and inverted": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [900, 1200, 100, 10], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "elements[0].bbox: values must be in [0, 1000], got [900, 1200, 100, 10]",
+    "elements[0].bbox: ymin (900) > ymax (100)",
+    "elements[0].bbox: xmin (1200) > xmax (10)"
+   ]
+  },
+  "edit missing keys": {
+   "caption": "{\"instruction_caption\": {\"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [{\"type\": \"color\", \"desc\": \"hat becomes red\"}], \"content_that_stay_the_same\": [{\"type\": \"person\", \"desc\": \"the face\"}], \"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}]}}",
+   "issues": [
+    "instruction_caption: keys ['style_change_instructions'] must exist"
+   ]
+  },
+  "edit order": {
+   "caption": "{\"instruction_caption\": {\"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}], \"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [{\"type\": \"color\", \"desc\": \"hat becomes red\"}], \"content_that_stay_the_same\": [{\"type\": \"person\", \"desc\": \"the face\"}], \"style_change_instructions\": []}}",
+   "issues": [
+    "instruction_caption: key order is ('style_that_stay_the_same', 'high_level_instruction', 'content_change_instructions', 'content_that_stay_the_same', 'style_change_instructions'), expected ('high_level_instruction', 'content_change_instructions', 'content_that_stay_the_same', 'style_change_instructions', 'style_that_stay_the_same')"
+   ]
+  },
+  "edit entries": {
+   "caption": "{\"instruction_caption\": {\"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [\"x\", {\"type\": \"a\"}, {\"desc\": \"b\", \"type\": \"a\"}, {\"type\": 1, \"desc\": \"b\"}], \"content_that_stay_the_same\": [{\"type\": \"person\", \"desc\": \"the face\"}], \"style_change_instructions\": [], \"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}]}}",
+   "issues": [
+    "instruction_caption.content_change_instructions[0]: expected a dict",
+    "instruction_caption.content_change_instructions[1]: keys ['desc'] must exist",
+    "instruction_caption.content_change_instructions[2]: key order is ('desc', 'type'), expected ('type', 'desc')",
+    "instruction_caption.content_change_instructions[3].type: expected a string, got int"
+   ]
+  },
+  "edit list not a list": {
+   "caption": "{\"instruction_caption\": {\"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [{\"type\": \"color\", \"desc\": \"hat becomes red\"}], \"content_that_stay_the_same\": \"all\", \"style_change_instructions\": [], \"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}]}}",
+   "issues": [
+    "instruction_caption.content_that_stay_the_same: expected a list"
+   ]
+  },
+  "edit with a caption": {
+   "caption": "{\"instruction_caption\": {\"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [{\"type\": \"color\", \"desc\": \"hat becomes red\"}], \"content_that_stay_the_same\": [{\"type\": \"person\", \"desc\": \"the face\"}], \"style_change_instructions\": [], \"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}]}, \"high_level_description\": \"x\"}",
+   "issues": [
+    "root: unknown keys ['high_level_description'] (not in schema)"
+   ]
+  },
+  "edit not a dict": {
+   "caption": "{\"instruction_caption\": \"make it red\"}",
+   "issues": [
+    "instruction_caption: expected a dict"
+   ]
+  },
+  "a list": {
+   "caption": "[1]",
+   "issues": [
+    "root: expected a JSON object (dict), got list"
+   ]
+  },
+  "escaped": {
+   "caption": "{\"high_level_description\": \"A caf\\u00e9 sign \\u2013 \\u201cOPEN LATE\\u201d \\ud83e\\udd8a\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"type\": \"text\", \"bbox\": [100, 200, 300, 800], \"text\": \"OPEN LATE\", \"desc\": \"red neon\", \"color_palette\": [\"#FF0000\"]}, {\"type\": \"obj\", \"desc\": \"a fox\"}]}}",
+   "issues": [
+    "raw text: found 6 non-ASCII unicode escape(s) (e.g. \\u00e9, \\u2013, \\u201c, ...) and no literal non-ASCII characters. This usually means the file was saved with ensure_ascii=True; please re-save with json.dump(..., ensure_ascii=False) so non-ASCII characters are stored as literal UTF-8. Note: this is a warning, not an error, because the escapes could have been written intentionally — we cannot tell from the file alone."
+   ]
+  },
+  "truncated": {
+   "caption": "{\"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"s",
+   "issues": [
+    "invalid JSON: Unterminated string starting at: line 1 column 59 (char 58)"
+   ]
+  }
+ },
+ "responses": {
+  "caption": {
+   "text": "{\"aspect_ratio\": \"1:1\", \"compositional_deconstruction\": {\"background\": \"a wet street\", \"elements\": [{\"desc\": \"red\", \"text\": \"A \\\"B\\\" \\\\ / <c> & 'd'\\n\", \"extra\": [1, 2.0], \"bbox\": [0, 0, 9, 9], \"type\": \"text\"}, \"odd\"]}, \"high_level_description\": \"A café sign – “OPEN LATE” 🦊\", \"style_description\": {\"aesthetics\": \"warm\", \"lighting\": \"neon\", \"photo\": \"35mm\", \"medium\": \"photograph\", \"color_palette\": [\"#FF8800\", \"#101010\"]}, \"note\": 1.5}",
+   "caption": "{\"compositional_deconstruction\":{\"background\":\"a wet street\",\"elements\":[{\"type\":\"text\",\"text\":\"A \\\"B\\\" \\\\ / <c> & 'd'\\n\",\"desc\":\"red\",\"extra\":[1,2.0]},\"odd\"]},\"high_level_description\":\"A café sign – “OPEN LATE” 🦊\",\"style_description\":{\"aesthetics\":\"warm\",\"lighting\":\"neon\",\"photo\":\"35mm\",\"medium\":\"photograph\",\"color_palette\":[\"#FF8800\",\"#101010\"]},\"note\":1.5}",
+   "brief": null,
+   "instruction": null
+  },
+  "fenced": {
+   "text": "```json\n{\n  \"high_level_description\": \"A café sign – “OPEN LATE” 🦊\",\n  \"style_description\": {\n    \"aesthetics\": \"warm\",\n    \"lighting\": \"neon\",\n    \"photo\": \"35mm\",\n    \"medium\": \"photograph\",\n    \"color_palette\": [\n      \"#FF8800\",\n      \"#101010\"\n    ]\n  },\n  \"compositional_deconstruction\": {\n    \"background\": \"a wet street\",\n    \"elements\": [\n      {\n        \"type\": \"text\",\n        \"bbox\": [\n          100,\n          200,\n          300,\n          800\n        ],\n        \"text\": \"OPEN LATE\",\n        \"desc\": \"red neon\",\n        \"color_palette\": [\n          \"#FF0000\"\n        ]\n      },\n      {\n        \"type\": \"obj\",\n        \"desc\": \"a fox\"\n      }\n    ]\n  }\n}\n```\n",
+   "caption": "{\"high_level_description\":\"A café sign – “OPEN LATE” 🦊\",\"style_description\":{\"aesthetics\":\"warm\",\"lighting\":\"neon\",\"photo\":\"35mm\",\"medium\":\"photograph\",\"color_palette\":[\"#FF8800\",\"#101010\"]},\"compositional_deconstruction\":{\"background\":\"a wet street\",\"elements\":[{\"type\":\"text\",\"text\":\"OPEN LATE\",\"desc\":\"red neon\",\"color_palette\":[\"#FF0000\"]},{\"type\":\"obj\",\"desc\":\"a fox\"}]}}",
+   "brief": null,
+   "instruction": null
+  },
+  "instruction": {
+   "text": "{\"target_canvas\": {\"aspect_ratio\": \"1:1\"}, \"instruction_caption\": {\"style_that_stay_the_same\": [{\"type\": \"lighting\", \"desc\": \"soft light\"}], \"high_level_instruction\": \"Make the hat red\", \"content_change_instructions\": [{\"desc\": \"é 🦊\", \"why\": \"x\", \"type\": \"color\"}, \"odd\"], \"content_that_stay_the_same\": [{\"type\": \"person\", \"desc\": \"the face\"}], \"style_change_instructions\": [], \"extra\": 1}}",
+   "caption": "{\"target_canvas\":{\"aspect_ratio\":\"1:1\"},\"instruction_caption\":{\"style_that_stay_the_same\":[{\"type\":\"lighting\",\"desc\":\"soft light\"}],\"high_level_instruction\":\"Make the hat red\",\"content_change_instructions\":[{\"desc\":\"é 🦊\",\"why\":\"x\",\"type\":\"color\"},\"odd\"],\"content_that_stay_the_same\":[{\"type\":\"person\",\"desc\":\"the face\"}],\"style_change_instructions\":[],\"extra\":1}}",
+   "brief": null,
+   "instruction": "{\"instruction_caption\":{\"high_level_instruction\":\"Make the hat red\",\"content_change_instructions\":[{\"type\":\"color\",\"desc\":\"é 🦊\"},\"odd\"],\"content_that_stay_the_same\":[{\"type\":\"person\",\"desc\":\"the face\"}],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"lighting\",\"desc\":\"soft light\"}]}}"
+  },
+  "brief": {
+   "text": "{\"aspect_ratio\": \"1:1\", \"prompt\": \"subject: a fox\\nmood: calm\"}",
+   "caption": "{\"prompt\":\"subject: a fox\\nmood: calm\"}",
+   "brief": "subject: a fox\nmood: calm",
+   "instruction": null
+  },
+  "blank brief": {
+   "text": "{\"prompt\": \"  \"}",
+   "caption": "{\"prompt\":\"  \"}",
+   "brief": null,
+   "instruction": null
+  },
+  "prose": {
+   "text": "Sure! Here is your caption.",
+   "caption": null,
+   "brief": null,
+   "instruction": null
+  },
+  "list": {
+   "text": "[1]",
+   "caption": null,
+   "brief": null,
+   "instruction": null
+  }
+ },
+ "aspect": {
+  "1024x1024": "1:1",
+  "1920x1088": "30:17",
+  "4096x256": "6:1",
+  "256x4096": "1:6",
+  "1000x750": "4:3",
+  "1536x256": "6:1"
+ },
+ "text_turn": "Aspect ratio: 16:9\nPrompt: a fox",
+ "edit_turn": "REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 4:3\n  image 2: 2:3\n\nUSER PROMPT:\nmake it red"
+}

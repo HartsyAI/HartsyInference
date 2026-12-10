@@ -116,6 +116,10 @@ public static class RequestExtras
     /// output has that image's size. Turn it off for an edit that changes the whole image slightly, which it can partly revert.</summary>
     public const string EditSnapback = "edit.snapback";
 
+    /// <summary>Expand the prompt into a JSON caption first (a folder: Ideogram's <c>magic_prompt_lora</c>, as its 4.6 repositories ship it).
+    /// Absent or blank sends the prompt as written. Ideogram 4.6 only.</summary>
+    public const string MagicPromptAdapter = "magic_prompt.adapter";
+
     /// <summary>The Iris-Z task: <c>image</c> (prompt to image), <c>rgbd</c> (prompt to image and depth), <c>depth</c> (the init
     /// image to its depth map) or <c>paint</c> (the init image is a depth map to generate from). Absent means <c>depth</c> when an
     /// init image is set and <c>image</c> otherwise.</summary>
