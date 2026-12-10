@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
@@ -12,7 +13,9 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 /// final layer. Text and references sit at t = 0, so their early stacks depend on the conditioning alone and
 /// <see cref="PrecomputeConditioning"/> runs them once. A flow-map (step-distilled) build also embeds the time each
 /// step jumps to via <c>ref_time_in</c>, which makes those streams per-step. Batch 1; CFG runs separate passes.</summary>
-public sealed class Flux3Transformer : IDisposable
+/// <remarks>The blocks a forward runs depend on the build and the request, so <see cref="PlanPass"/> names them before they are placed:
+/// the image and joint stacks, preceded by the text and reference stacks when a flow map runs those every step too.</remarks>
+public sealed class Flux3Transformer : IDisposable, IStreamableDenoiser
 {
     private const string ImageMode = "image";
     private const string ReferenceMode = "image_cond";
@@ -30,6 +33,7 @@ public sealed class Flux3Transformer : IDisposable
     private readonly RopeSlot _referenceRope;
     private readonly RopeSlot _textRope;
     private readonly RopeSlot _jointRope;
+    private Flux3Block[] _pass;
     private Tensor? _imageEmbed;
     private Tensor? _referenceEmbed;
     private Tensor? _textEmbed;
@@ -56,6 +60,7 @@ public sealed class Flux3Transformer : IDisposable
         _referenceRope = new RopeSlot(config);
         _textRope = new RopeSlot(config);
         _jointRope = new RopeSlot(config);
+        _pass = PassBlocks(withReferences: true);
     }
 
     /// <summary>The configuration this transformer was built for.</summary>
@@ -91,8 +96,52 @@ public sealed class Flux3Transformer : IDisposable
         _finalLinear = weights["final_layer.image.linear.weight"];
     }
 
+    /// <inheritdoc/>
+    public int BlockCount => _pass.Length;
+
+    /// <inheritdoc/>
+    public IStreamingBlock GetBlock(int idx) => _pass[idx];
+
+    /// <inheritdoc/>
+    public Action<int>? BeforeBlockForward { get; set; }
+
+    /// <summary>Sets the blocks <see cref="GetBlock"/> numbers to those a forward with or without references runs, in the order it runs them.
+    /// Returns whether they changed: a placement made for the old set must then be freed before the next one.</summary>
+    public bool PlanPass(bool withReferences)
+    {
+        if (BeforeBlockForward is not null)
+            throw new InvalidOperationException("The blocks are placed; end that placement before planning another pass.");
+        Flux3Block[] pass = PassBlocks(withReferences);
+        if (pass.Length == _pass.Length)
+            return false;
+        _pass = pass;
+        return true;
+    }
+
+    /// <summary>The blocks <see cref="PrecomputeConditioning"/> runs: the text stack, and the reference stack when there are references.</summary>
+    public IEnumerable<Tensor> EnumerateConditioningBlocks(bool withReferences)
+    {
+        foreach (Flux3Block block in withReferences ? [.. _textBlocks, .. _referenceBlocks] : _textBlocks)
+            foreach (Tensor w in block.EnumerateWeights()) yield return w;
+    }
+
+    private Flux3Block[] PassBlocks(bool withReferences) => !_config.FlowMap ? [.. _imageBlocks, .. _jointBlocks]
+        : withReferences ? [.. _textBlocks, .. _referenceBlocks, .. _imageBlocks, .. _jointBlocks]
+        : [.. _textBlocks, .. _imageBlocks, .. _jointBlocks];
+
     /// <summary>Every weight the transformer reads.</summary>
     public IEnumerable<Tensor> EnumerateWeights()
+    {
+        foreach (Tensor w in EnumerateSharedWeights()) yield return w;
+        foreach (Flux3Block[] stack in new[] { _imageBlocks, _referenceBlocks, _textBlocks, _jointBlocks })
+        {
+            foreach (Flux3Block block in stack)
+                foreach (Tensor w in block.EnumerateWeights()) yield return w;
+        }
+    }
+
+    /// <summary>The embedders, modulations and final layer: everything outside the blocks.</summary>
+    public IEnumerable<Tensor> EnumerateSharedWeights()
     {
         Tensor?[] singles = [_imageEmbed, _referenceEmbed, _textEmbed, _timeIn1, _timeIn2, _targetTimeIn1, _targetTimeIn2, _finalLinear];
         foreach (Tensor? w in singles)
@@ -104,11 +153,6 @@ public sealed class Flux3Transformer : IDisposable
         foreach (AdaLNModulation modulation in _jointModulations.Values)
             foreach (Tensor w in modulation.EnumerateWeights()) yield return w;
         foreach (Tensor w in _finalModulation.EnumerateWeights()) yield return w;
-        foreach (Flux3Block[] stack in new[] { _imageBlocks, _referenceBlocks, _textBlocks, _jointBlocks })
-        {
-            foreach (Flux3Block block in stack)
-                foreach (Tensor w in block.EnumerateWeights()) yield return w;
-        }
     }
 
     /// <summary>Runs the text and reference streams through their per-mode blocks at t = 0. A flow-map build needs
@@ -118,7 +162,7 @@ public sealed class Flux3Transformer : IDisposable
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(input);
         ValidateTarget(targetSigma);
-        bool f16 = UseF16Stream(backend);
+        bool f16 = RunsF16Stream(backend);
         Tensor zeroVec = TimeVector(backend, 0f, targetSigma);
         Tensor? text = null;
         Tensor? references = null;
@@ -182,7 +226,7 @@ public sealed class Flux3Transformer : IDisposable
         Tensor? imageRows = null;
         try
         {
-            bool f16 = UseF16Stream(backend);
+            bool f16 = RunsF16Stream(backend);
             // JoinStreams copies bytes without converting dtypes, so cached states must match this call's stream dtype. The
             // knob can change between a precompute and a later forward; a mismatch is rebuilt here and the caller's states are left alone.
             Flux3ConditionStates conditioning;
@@ -322,7 +366,7 @@ public sealed class Flux3Transformer : IDisposable
 
     /// <summary>The F16 stream is opt-in (<c>numerics.flux3F16</c>). It also needs the backend to have F16 activation kernels and
     /// <c>numerics.ditF16</c> on, so the CPU backend keeps F32 and <c>numerics.ditF16=0</c> forces F32 everywhere.</summary>
-    private static bool UseF16Stream(IBackend backend) =>
+    public static bool RunsF16Stream(IBackend backend) =>
         EngineKnobs.Flux3F16.Value && backend.SupportsF16Activations && DitDtype.Act == DType.F16;
 
     /// <summary>True when every cached stream already has the dtype this call's stream would produce.</summary>
@@ -379,7 +423,7 @@ public sealed class Flux3Transformer : IDisposable
 
     /// <summary>Runs <paramref name="x"/> through <paramref name="blocks"/>, taking ownership of it: each block's input is
     /// freed once its output exists, and the current activation is freed if a block throws.</summary>
-    private static Tensor RunStack(IBackend backend, Tensor x, Flux3Block[] blocks, AdaLNModulation projection, Tensor vec, FluxRope rope,
+    private Tensor RunStack(IBackend backend, Tensor x, Flux3Block[] blocks, AdaLNModulation projection, Tensor vec, FluxRope rope,
         bool f16)
     {
         try
@@ -395,9 +439,11 @@ public sealed class Flux3Transformer : IDisposable
                 throw;
             }
             using Flux3Modulation modulation = Flux3Modulation.Uniform(rows[0], rows[1], rows[2]);
-            foreach (Flux3Block block in blocks)
+            int firstBlock = Array.IndexOf(_pass, blocks[0]);
+            for (int i = 0; i < blocks.Length; i++)
             {
-                Tensor next = block.Forward(backend, x, modulation, rope);
+                if (firstBlock >= 0) BeforeBlockForward?.Invoke(firstBlock + i);
+                Tensor next = blocks[i].Forward(backend, x, modulation, rope);
                 x.Dispose();
                 x = next;
             }
@@ -428,9 +474,11 @@ public sealed class Flux3Transformer : IDisposable
             List<(Tensor Shift, Tensor Scale, Tensor Gate)> rows = new List<(Tensor, Tensor, Tensor)>(projected.Count);
             foreach (Tensor[] triple in projected) rows.Add((triple[0], triple[1], triple[2]));
             using Flux3Modulation modulation = Flux3Modulation.Spans(backend, rows, spanLengths);
-            foreach (Flux3Block block in _jointBlocks)
+            int firstBlock = _pass.Length - _jointBlocks.Length;
+            for (int i = 0; i < _jointBlocks.Length; i++)
             {
-                Tensor next = block.Forward(backend, joint, modulation, rope);
+                BeforeBlockForward?.Invoke(firstBlock + i);
+                Tensor next = _jointBlocks[i].Forward(backend, joint, modulation, rope);
                 joint.Dispose();
                 joint = next;
             }
