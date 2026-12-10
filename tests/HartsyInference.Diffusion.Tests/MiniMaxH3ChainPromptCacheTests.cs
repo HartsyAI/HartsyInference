@@ -151,11 +151,10 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
     /// events; a fault anywhere before them must leave the window's puts undone. Each run raises the injected fault on the event the
     /// counting run recorded there, leaves no tensor, and caches nothing from the window, so the next chain encodes all three again.
     /// </summary>
-    /// <remarks>Every event of the window is faulted, the language model's included. Three events per encode ahead may leave exactly
-    /// one rope table, because that leak sits outside the text encoder: the host sin table's creation (<c>MRopeTable.BuildTensors</c>
-    /// creates <c>sin</c> outside its try and leaves cos; open PR #1760 fixes it) and the creations of the resident cos and sin
-    /// tables (<c>TextEncoderTensorHelpers.MakeResidentCopy</c> creates its output before the try that releases the host table it was
-    /// handed). Any other leak there fails.</remarks>
+    /// <remarks>Every event of the window is faulted, the language model's included. One event per encode ahead may leave exactly
+    /// one rope table, because that leak sits in Core: the host sin table's creation (<c>MRopeTable.BuildTensors</c> creates
+    /// <c>sin</c> outside its try and leaves cos). Open PR #1760 fixes it; once it merges this tolerance goes and the sweep asserts
+    /// zero live tensors with nothing excluded. Any other leak there fails.</remarks>
     [Fact]
     public void AFaultAtEveryEventThisPrAddsLeaksNothingAndCachesNothing()
     {
@@ -172,8 +171,8 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
         List<RecordedEvent> events = RecordEvents(recipe, request with { Prompt = measured });
         (List<int> owned, HashSet<int> ropeTables) = ClassifyEvents(events, plainTokens, endFrameTokens);
         output.WriteLine($"{events.Count} events in the request; {owned.Count} owned by this PR, each faulted; {ropeTables.Count} "
-            + "of them may leave one rope table (owned outside the text encoder).");
-        Assert.Equal(6, ropeTables.Count);
+            + "of them may leave one rope table (MRopeTable, PR #1760).");
+        Assert.Equal(2, ropeTables.Count);
         Assert.True(owned.Count > 500, $"only {owned.Count} owned events.");
 
         List<string> failures = [];
@@ -249,8 +248,9 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
     /// start image), and its allocation;</item>
     /// <item>the window: every event while encode 2 or 3 runs, up to the allocation of encode 3's returned
     /// <c>[tokens, width]</c> states;</item>
-    /// <item>rope tables, in each of encodes 2 and 3: the second, third and fourth <c>[1, tokens, headDim]</c> creations (host sin,
-    /// resident cos, resident sin; the first is host cos, and the layers' own tensors of that shape come after them).</item>
+    /// <item>the tolerated rope-table event, in each of encodes 2 and 3: the second <c>[1, tokens, headDim]</c> creation, the host sin
+    /// table <c>MRopeTable.BuildTensors</c> makes outside its try (PR #1760). The first is host cos, the third and fourth the
+    /// resident copies, and the layers' own tensors of that shape come after them.</item>
     /// </list></summary>
     private static (List<int> Owned, HashSet<int> RopeTables) ClassifyEvents(List<RecordedEvent> events, int plainTokens,
         int endFrameTokens)
@@ -289,7 +289,7 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
                 ropeCreations = 0;
             }
             if (e.Creation && e.Shape.Rank == 3 && e.Shape[0] == 1 && e.Shape[1] == tokens
-                && e.Shape[2] == MiniMaxH3TinyRecipe.TextHeadDim && ++ropeCreations is >= 2 and <= 4)
+                && e.Shape[2] == MiniMaxH3TinyRecipe.TextHeadDim && ++ropeCreations == 2)
             {
                 ropeTables.Add(i);
             }

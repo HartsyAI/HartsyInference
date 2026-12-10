@@ -90,14 +90,9 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
 
     /// <summary>Faults each event of one encode in turn, every one with no stride, and asserts each run raised the injected fault on
     /// the event the counting run recorded and left no tensor. An unfaulted encode must leave none either.</summary>
-    /// <remarks>Three events per encode may leave exactly one rope table, because their leak sits outside this file:
-    /// <list type="bullet">
-    /// <item>the host sin table's creation: <c>MRopeTable.BuildTensors</c> (Core) creates <c>sin</c> outside its try, so the
-    /// cos table is left (fixed by open PR #1760);</item>
-    /// <item>the resident cos and resident sin tables' creations: <c>TextEncoderTensorHelpers.MakeResidentCopy</c> creates its
-    /// output before the try whose finally releases the host table it was handed, so that host table is left.</item>
-    /// </list>
-    /// Any other leak at those events, or any leak elsewhere, fails.</remarks>
+    /// <remarks>One event per encode may leave exactly one rope table, because its leak sits in Core: the host sin table's creation,
+    /// which <c>MRopeTable.BuildTensors</c> makes outside its try, so the cos table is left. Open PR #1760 fixes it; once it merges this
+    /// tolerance goes. Any other leak at that event, or any leak elsewhere, fails.</remarks>
     private void Sweep(MiniMaxH3TinyRecipe.TextTower tower, MiniMaxH3TextEncoding.Encoded presentation, Tensor? image)
     {
         using CpuBackend backend = new();
@@ -113,8 +108,8 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
             {
                 shapes.Add(tensor.Shape);
                 // The rope tables: host cos (1), host sin (2), resident cos (3), resident sin (4). The layers' own [1, tokens, 4]
-                // temporaries come after them.
-                if (creation && tensor.Shape.Equals(ropeShape) && ++ropeCreations is >= 2 and <= 4)
+                // temporaries come after them. Only the host sin creation is tolerated (MRopeTable, PR #1760).
+                if (creation && tensor.Shape.Equals(ropeShape) && ++ropeCreations == 2)
                 {
                     outsideThisFile.Add(shapes.Count);
                 }
@@ -125,7 +120,7 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
             Encode();
             Assert.True(counter.Leaks().Count == 0, string.Join(Environment.NewLine, counter.Leaks()));
         }
-        Assert.Equal(3, outsideThisFile.Count);
+        Assert.Single(outsideThisFile);
 
         List<string> failures = [];
         for (int n = 1; n <= shapes.Count; n++)
@@ -156,7 +151,7 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
         }
 
         output.WriteLine($"{shapes.Count} events, each faulted; {failures.Count} problems; events {string.Join(", ", outsideThisFile)} "
-            + "may leave one rope table (owned outside this file).");
+            + "may leave one rope table (MRopeTable, PR #1760).");
         Assert.True(failures.Count == 0, $"{failures.Count} problems:{Environment.NewLine}"
             + string.Join(Environment.NewLine, failures.Take(60)));
     }
