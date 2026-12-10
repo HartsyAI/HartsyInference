@@ -6,7 +6,8 @@ namespace HartsyInference.Engine.Registry;
 /// <para><c>birefnet-matting</c> is <c>ZhengPeng7/BiRefNet-matting</c> (F32, at eccde0a8). <c>birefnet</c> is the general model, <c>Comfy-Org/BiRefNet</c>'s F16 file (at 884af709), the same
 /// bytes as <c>ZhengPeng7/BiRefNet</c>'s. <c>birefnet-lucida</c> is the same repo's F32 file, the same bytes as the first release of <c>egeorcun/lucida</c> (at 0c1a2831, 2026-07-13);
 /// upstream has since published newer weights (v7), which are not this file.</para>
-/// <para>Licence: every card says MIT. Recorded, not enforced.</para>
+/// <para>Licence: every card says MIT; the BiRefNet-matting repo ships no LICENSE file at that revision. Lucida's card adds that some of its training sets are distributed for
+/// research purposes. Recorded, not enforced.</para>
 /// </summary>
 internal static class BiRefNetCatalog
 {
