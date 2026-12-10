@@ -2,7 +2,6 @@ using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Guidance;
 using HartsyInference.Core.Logging;
-using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;

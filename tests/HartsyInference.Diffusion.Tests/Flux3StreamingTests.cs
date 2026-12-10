@@ -54,6 +54,65 @@ public sealed class Flux3StreamingTests
         Assert.All(fixture.Transformer.EnumerateWeights(), weight => Assert.Contains(weight, fixture.Backend.Freed));
     }
 
+    /// <summary>The guided build's text and reference blocks run once, so they leave the device before the first step; the others stay for the loop.</summary>
+    [Fact]
+    public void TheGuidedBuild_FreesItsConditioningBlocksBeforeTheLoop()
+    {
+        using CpuBackend cpu = new();
+        IBackend frees = Flux2EditStreamingFixture.StreamingCpuBackend.Create(cpu, new Flux2EditStreamingFixture.CountingCache(),
+            out Flux2EditStreamingFixture.StreamingCpuBackend recorder);
+        IBackend device = ForwardingBackend.Create(cpu, intercept: frees, intercepted: new HashSet<string> { nameof(IBackend.FreeWeights), nameof(IBackend.FreeMemoryBytes) });
+        using Fixture fixture = new(flowMap: false, device);
+        Tensor[] conditioning = [.. fixture.Transformer.EnumerateConditioningBlocks(withReferences: true)];
+        HashSet<Tensor>? freedAtFirstStep = null;
+        fixture.Generate(LowVramMode.ForceOff, reference: true);
+        recorder.Freed.Clear();
+        fixture.Generate(LowVramMode.ForceOff, reference: true, _ => freedAtFirstStep ??= [.. recorder.Freed]);
+        Assert.NotNull(freedAtFirstStep);
+        Assert.All(conditioning, weight => Assert.Contains(weight, freedAtFirstStep));
+        Assert.All(fixture.Transformer.EnumerateWeights().Except(conditioning), weight => Assert.DoesNotContain(weight, freedAtFirstStep));
+    }
+
+    /// <summary>A transformer kept from the last run gives way when the next run's uploads do not fit beside it, and only then.</summary>
+    [Fact]
+    public void AKeptTransformer_IsFreedWhenMoreDoesNotFitBesideIt()
+    {
+        using Fixture fixture = new(flowMap: false);
+        IBackend device = Flux2EditStreamingFixture.StreamingCpuBackend.Create(fixture.Cpu, new Flux2EditStreamingFixture.CountingCache(),
+            out Flux2EditStreamingFixture.StreamingCpuBackend recorder);
+        DenoiserPlacement placement = new(fixture.Cpu, fixture.Transformer, fixture.Transformer.EnumerateWeights, "test")
+        {
+            PlanningBackendOverride = device, Mode = LowVramMode.ForceOff,
+        };
+        placement.MakeRoom(long.MaxValue);
+        Assert.Empty(recorder.Freed);
+        placement.Close(placement.Open(0, 1), failed: false);
+        Assert.Empty(recorder.Freed);
+
+        recorder.FreeBytes = 1000;
+        placement.MakeRoom(1000);
+        Assert.Empty(recorder.Freed);
+        placement.MakeRoom(1001);
+        Assert.All(fixture.Transformer.EnumerateWeights(), weight => Assert.Contains(weight, recorder.Freed));
+        recorder.Freed.Clear();
+        placement.MakeRoom(1001);
+        Assert.Empty(recorder.Freed);
+    }
+
+    /// <summary>References sent to a distilled build placed without them would run blocks nobody uploaded.</summary>
+    [Fact]
+    public void ReferencesOutsideThePlannedPass_AreRefused()
+    {
+        using Fixture fixture = new(flowMap: true);
+        fixture.Transformer.PlanPass(withReferences: false);
+        fixture.Transformer.BeforeBlockForward = static _ => { };
+        using Tensor text = IrisZTestData.Random(new Random(1), 1, 4, Fixture.Context);
+        using Tensor tokens = IrisZTestData.Random(new Random(2), 1, 4, IrisZTestData.Channels);
+        Assert.Throws<InvalidOperationException>(() =>
+            fixture.Transformer.Forward(fixture.Cpu, tokens, 2, 2, 0.5f, new Flux3ConditionInput(text, tokens, [(2, 2)]), null, 0.2f));
+        fixture.Transformer.BeforeBlockForward = null;
+    }
+
     /// <summary>The same comparison with real device copies: the streamed blocks are uploaded, used and evicted on the card.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]

@@ -290,12 +290,16 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
     private (Flux3ConditionStates Cond, Flux3ConditionStates? Uncond) PrecomputeConditioning(Flux3ConditionInput cond, Flux3ConditionInput? uncond)
     {
         bool withReferences = cond.ReferenceTokens is not null;
+        // The image and joint blocks an earlier run left on the device were placed without these.
+        long blockBytes = _transformer.EnumerateConditioningBlocks(withReferences).Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
+        long tokens = Math.Max(cond.TextFeatures.Shape[1], uncond?.TextFeatures.Shape[1] ?? 0) + cond.ReferenceTokenCount;
+        _placement.MakeRoom(blockBytes + ActivationReserveBytes(tokens, _config, Flux3Transformer.RunsF16Stream(Backend)));
         Backend.PreloadWeights(_transformer.EnumerateSharedWeights().Concat(_transformer.EnumerateConditioningBlocks(withReferences)));
-        Flux3ConditionStates? condStates = null;
+        Flux3ConditionStates? condStates = null, uncondStates = null;
         try
         {
             condStates = _transformer.PrecomputeConditioning(Backend, cond);
-            Flux3ConditionStates? uncondStates = uncond is null ? null : _transformer.PrecomputeConditioning(Backend, uncond);
+            uncondStates = uncond is null ? null : _transformer.PrecomputeConditioning(Backend, uncond);
             Backend.Sync();
             Backend.FreeWeights(_transformer.EnumerateConditioningBlocks(withReferences));
             return (condStates, uncondStates);
@@ -303,6 +307,7 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
         catch
         {
             condStates?.Dispose();
+            uncondStates?.Dispose();
             throw;
         }
     }
