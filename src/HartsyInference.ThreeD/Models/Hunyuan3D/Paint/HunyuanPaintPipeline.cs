@@ -64,6 +64,17 @@ public sealed class HunyuanPaintPipeline
         int size = options.ViewResolution;
         _stage.Restart();
         List<string> warnings = [];
+        if (Environment.GetEnvironmentVariable("HARTSY_UV_BIN") is { Length: > 0 } uvPath && mesh.Uvs is null)
+        {
+            // LOCAL DEBUG ONLY: injects UVs made elsewhere (two floats per vertex) so the unwrap can be taken out of a comparison.
+            byte[] raw = File.ReadAllBytes(uvPath);
+            float[] injected = new float[raw.Length / 4];
+            Buffer.BlockCopy(raw, 0, injected, 0, raw.Length);
+            if (injected.Length == mesh.VertexCount * 2)
+                mesh.Uvs = injected;
+            else
+                throw new InvalidOperationException($"HARTSY_UV_BIN has {injected.Length / 2} UVs for {mesh.VertexCount} vertices.");
+        }
         if (mesh.Uvs is null)
         {
             // Charts grow across shared vertices only: a mesh whose vertices are split along every face (a triangle soup, or a decimated mesh with duplicated seam vertices)
@@ -89,6 +100,19 @@ public sealed class HunyuanPaintPipeline
         (byte[][] normalMaps, byte[][] positionMaps) = RenderConditions(renderer, views, options, cancellationToken);
         Stage("geometry maps");
         byte[][] generated = Diffuse(views, normalMaps, positionMaps, referenceRgb, referenceWidth, referenceHeight, options, progress, cancellationToken);
+        if (Environment.GetEnvironmentVariable("HARTSY_DUMP_VIEWS") is { Length: > 0 } dumpDir)
+        {
+            // LOCAL DEBUG ONLY: writes the maps and the generated views as binary PPM files so they can be compared with another implementation.
+            Directory.CreateDirectory(dumpDir);
+            static byte[] Ppm(byte[] rgb, int side) => [.. System.Text.Encoding.ASCII.GetBytes("P6" + (char)10 + side + " " + side + (char)10 + "255" + (char)10), .. rgb];
+            for (int i = 0; i < generated.Length; i++)
+                File.WriteAllBytes(Path.Combine(dumpDir, $"gen_{i}.ppm"), Ppm(generated[i], size));
+            for (int i = 0; i < normalMaps.Length; i++)
+                File.WriteAllBytes(Path.Combine(dumpDir, $"normal_{i}.ppm"), Ppm(normalMaps[i], size));
+            for (int i = 0; i < positionMaps.Length; i++)
+                File.WriteAllBytes(Path.Combine(dumpDir, $"position_{i}.ppm"), Ppm(positionMaps[i], size));
+            File.WriteAllText(Path.Combine(dumpDir, "views.txt"), string.Join(",", views.Select(v => v.Elevation + ":" + v.Azimuth)));
+        }
         PbrPostProcessResult baked = Bake(mesh, frame, renderer, views, generated, options, cancellationToken);
         Stage("bake");
         return warnings.Count == 0 ? baked : baked with { Warnings = warnings };
