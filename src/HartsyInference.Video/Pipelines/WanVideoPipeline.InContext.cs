@@ -4,6 +4,7 @@ using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Sampling;
@@ -133,8 +134,9 @@ public sealed unsafe partial class WanVideoPipeline
             Backend.Sync();
             stream?.Dispose();
         }
-        ReleaseOrKeepTransformer((tLat - 1) * _config.VaeTemporalCompression + 1, wLat * _config.VaeSpatialCompression,
-            hLat * _config.VaeSpatialCompression, streamed);
+        int width = wLat * _config.VaeSpatialCompression, height = hLat * _config.VaeSpatialCompression;
+        ReleaseOrKeepTransformer(_vae is Wan21VaeDecoder decoder ? decoder.DecodePeakBytes(width, height)
+            : WanDecodeReserveBytes((tLat - 1) * _config.VaeTemporalCompression + 1, width, height), streamed);
         return latents;
     }
 

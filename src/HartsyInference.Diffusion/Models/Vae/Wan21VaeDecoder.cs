@@ -54,6 +54,10 @@ public sealed unsafe class Wan21VaeDecoder : IWanVaeDecoder
         _temperalUpsample = temperalUpsample ?? [true, true, false];
     }
 
+    /// <summary>Device memory one decode takes beside the transformer, weights included, from a measured 848x480 clip. A clip
+    /// decodes one latent frame at a time, so its length does not matter.</summary>
+    public long DecodePeakBytes(int width, int height) => (long)width * height * (_computeDtype == DType.BF16 ? 13_500 : 28_500);
+
     /// <summary>Output RGB frames for a latent frame count (causal temporal 4×).</summary>
     public int OutputFrames(int latentFrames) => latentFrames == 1 ? 1 : (latentFrames - 1) * 4 + 1;
 

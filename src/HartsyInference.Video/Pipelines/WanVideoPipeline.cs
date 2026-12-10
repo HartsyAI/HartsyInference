@@ -1047,7 +1047,10 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
 
     /// <summary>Post-denoise DiT residency (the vram.keepModels idiom): keeps the single-expert transformer device-resident across generations — the next gen's PreloadWeights becomes a cache-hit no-op — unless measured free VRAM can't cover the VAE decode (grid-scaled estimate; an OOM is worse than one re-upload). MoE experts always free: two 14B experts never co-reside. A VAE on its OWN device (<see cref="DiffusionPipelineBase.VaeBackend"/>) never contends with the DiT's VRAM on <see cref="DiffusionPipelineBase.Backend"/>, so the decode-headroom check is skipped when split — the DiT just stays resident.</summary>
     /// <param name="streamed">The denoise streamed its blocks, so the scope has already evicted them and only the shared weights are left to free.</param>
-    private void ReleaseOrKeepTransformer(int numFrames, int width, int height, bool streamed)
+    private void ReleaseOrKeepTransformer(int numFrames, int width, int height, bool streamed) =>
+        ReleaseOrKeepTransformer(WanDecodeReserveBytes(numFrames, width, height), streamed);
+
+    private void ReleaseOrKeepTransformer(long decodeNeed, bool streamed)
     {
         _ditPin.Resident = false;
         if (_transformer2 is not null)
@@ -1067,7 +1070,6 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
             return;
         }
         Backend.TrimMemoryPool();
-        long decodeNeed = WanDecodeReserveBytes(numFrames, width, height);
         long free = Backend.FreeMemoryBytes();
         if (free < decodeNeed)
         {
