@@ -362,19 +362,42 @@ public static class CompatEndpoints
         return (null, null);
     }
 
+    /// <summary>OpenAI <c>tool_choice</c>. <c>none</c> offers no tools at all (no tools block in the prompt, no calls parsed); unset and <c>auto</c> leave the model to decide; a named
+    /// function forces that tool through the engine's force directive in the system turn and reports only that tool's calls. <c>required</c> would need the engine to constrain decoding
+    /// to a call, which neither the Qwen4 reference encoder nor the engine can do, so it is refused rather than run as <c>auto</c>.</summary>
+    /// <exception cref="ArgumentException">A value the engine cannot honour or does not know.</exception>
+    internal static (bool Suppressed, string? ForcedTool) ParseToolChoice(JsonElement? choice)
+    {
+        switch (choice?.ValueKind)
+        {
+            case null or JsonValueKind.Null or JsonValueKind.Undefined:
+                return (false, null);
+            case JsonValueKind.String:
+                return choice.Value.GetString() switch
+                {
+                    "none" => (true, null),
+                    "auto" => (false, null),
+                    "required" => throw new ArgumentException("tool_choice \"required\" is not supported: the engine cannot force the model to call some tool. Use \"auto\", \"none\", or name the function."),
+                    string other => throw new ArgumentException($"tool_choice '{other}' is not one of none, auto or a named function."),
+                    _ => throw new ArgumentException("tool_choice must be a string or a function object."),
+                };
+            case JsonValueKind.Object:
+                string? type = choice.Value.TryGetProperty("type", out JsonElement t) ? t.GetString() : null;
+                if (type != "function" || !choice.Value.TryGetProperty("function", out JsonElement fn)
+                    || !fn.TryGetProperty("name", out JsonElement name) || name.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(name.GetString()))
+                {
+                    throw new ArgumentException("tool_choice as an object must be {\"type\":\"function\",\"function\":{\"name\":...}}.");
+                }
+                return (false, name.GetString());
+            default:
+                throw new ArgumentException("tool_choice must be a string or a function object.");
+        }
+    }
+
     /// <summary>OpenAI chat request → native <see cref="TextRequest"/>: messages with their <c>tool_calls</c>/<c>tool_call_id</c>/<c>name</c>, sampling knobs, tools and tool choice.</summary>
     internal static TextRequest ToTextRequest(ChatCompletionRequest req)
     {
-        // "none" suppresses tool-calling for this turn entirely, matching OpenAI's own semantics -- everything
-        // else (unset/"auto"/"required"/the named-function object form) passes Tools through when present.
-        bool toolsSuppressed = req.ToolChoice is { ValueKind: JsonValueKind.String } tc && tc.GetString() == "none";
-        string? forceToolId = null;
-        if (req.ToolChoice is { ValueKind: JsonValueKind.Object } choice
-            && choice.TryGetProperty("function", out JsonElement fn)
-            && fn.TryGetProperty("name", out JsonElement nameEl))
-        {
-            forceToolId = nameEl.GetString();
-        }
+        (bool toolsSuppressed, string? forceToolId) = ParseToolChoice(req.ToolChoice);
 
         RefuseUnsupported(req);
         ImageBudget imageBudget = new();
@@ -390,6 +413,7 @@ public static class CompatEndpoints
             FrequencyPenalty = req.FrequencyPenalty,
             PenaltyLastN = req.RepeatLastN,
             MaxTokens = req.MaxTokens ?? req.MaxCompletionTokens ?? 4096,
+            StopSequences = ParseStop(req.Stop),
             Seed = req.Seed.HasValue ? (long)req.Seed.Value : -1,
             ReasoningEffort = ParseReasoningEffort(req.ReasoningEffort),
             Loops = ParseLoops(req.Loops),
@@ -436,7 +460,6 @@ public static class CompatEndpoints
     /// <summary>Refuses, by name, the OpenAI fields the engine cannot honour and a client would otherwise see silently ignored: more than one choice, logit bias and log-probabilities.</summary>
     /// <exception cref="ArgumentException">The request sets one of them to a non-default value.</exception>
     internal static void RefuseUnsupported(ChatCompletionRequest req)
-            StopSequences = ParseStop(req.Stop),
     {
         if (req.N is { } n && n != 1)
             throw new ArgumentException($"n={n} is not supported: the engine returns one choice per request.");
