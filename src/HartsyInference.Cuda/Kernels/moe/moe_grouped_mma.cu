@@ -39,83 +39,141 @@ __device__ __forceinline__ void mg_scale_min_k4(int j, const unsigned char* q, i
     }
 }
 
-// The 32 values k0..k0+31 (k0 a multiple of 32) of one quantized row, as ggml's dequantize_row_* computes them in F32.
+// This thread's raw share of a weight tile: the quantized bytes of 32 values k0..k0+31 (k0 a multiple of 32) of one row, read with
+// the widest loads the block layout's alignment allows, and the scale (and offset) that sub-block applies.
+struct MgRaw
+{
+    unsigned int q[8];   // the 32 low bytes (Q4_K, Q5_K: qs; Q6_K: ql; Q8_0: the int8 values)
+    unsigned int h[8];   // Q5_K, Q6_K: qh
+    float a, b;          // Q4_K, Q5_K: d1, m1; Q6_K: d times the scale of values 0..15 and 16..31; Q8_0: d
+};
+
 template <int TYPE>
-__device__ __forceinline__ void mg_dequant32(const unsigned char* __restrict__ row, int k0, float* v)
+__device__ __forceinline__ void mg_fetch(MgRaw& raw, const unsigned char* __restrict__ row, int k0)
 {
     if (TYPE == MG_Q4K || TYPE == MG_Q5K) {
+        // 144- and 176-byte blocks on 16-byte-aligned rows: the qs and qh runs are 16-byte aligned.
         const int blockBytes = TYPE == MG_Q4K ? 144 : 176;
         const unsigned char* b = row + (size_t)(k0 >> 8) * blockBytes;
         const int s = (k0 >> 5) & 7;
         const float d = mg_half(b), dmin = mg_half(b + 2);
         int sc, mn;
         mg_scale_min_k4(s, b + 4, &sc, &mn);
-        const float d1 = d * sc, m1 = dmin * mn;
-        const int shift = (s & 1) * 4;
-        if (TYPE == MG_Q4K) {
-            const unsigned char* q = b + 16 + (s >> 1) * 32;
-            #pragma unroll
-            for (int l = 0; l < 32; ++l) v[l] = d1 * ((q[l] >> shift) & 0xF) - m1;
-        } else {
-            const unsigned char* qh = b + 16;
-            const unsigned char* q = b + 48 + (s >> 1) * 32;
-            const int hbit = 1 << s;
-            #pragma unroll
-            for (int l = 0; l < 32; ++l) v[l] = d1 * (((q[l] >> shift) & 0xF) + ((qh[l] & hbit) ? 16 : 0)) - m1;
+        raw.a = d * sc;
+        raw.b = dmin * mn;
+        const uint4* q = reinterpret_cast<const uint4*>(b + (TYPE == MG_Q4K ? 16 : 48) + (s >> 1) * 32);
+        const uint4 q0 = q[0], q1 = q[1];
+        raw.q[0] = q0.x; raw.q[1] = q0.y; raw.q[2] = q0.z; raw.q[3] = q0.w;
+        raw.q[4] = q1.x; raw.q[5] = q1.y; raw.q[6] = q1.z; raw.q[7] = q1.w;
+        if (TYPE == MG_Q5K) {
+            const uint4* qh = reinterpret_cast<const uint4*>(b + 16);
+            const uint4 h0 = qh[0], h1 = qh[1];
+            raw.h[0] = h0.x; raw.h[1] = h0.y; raw.h[2] = h0.z; raw.h[3] = h0.w;
+            raw.h[4] = h1.x; raw.h[5] = h1.y; raw.h[6] = h1.z; raw.h[7] = h1.w;
         }
     } else if (TYPE == MG_Q6K) {
+        // 210-byte blocks: two-byte alignment only.
         const unsigned char* b = row + (size_t)(k0 >> 8) * 210;
         const int s = (k0 >> 5) & 7, h = s >> 2, quarter = s & 3;
-        const unsigned char* ql = b + 64 * h + (quarter & 1) * 32;
-        const unsigned char* qh = b + 128 + 32 * h;
+        const unsigned short* ql = reinterpret_cast<const unsigned short*>(b + 64 * h + (quarter & 1) * 32);
+        const unsigned short* qh = reinterpret_cast<const unsigned short*>(b + 128 + 32 * h);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            raw.q[i] = ql[2 * i] | ((unsigned int)ql[2 * i + 1] << 16);
+            raw.h[i] = qh[2 * i] | ((unsigned int)qh[2 * i + 1] << 16);
+        }
         const signed char* sc = (const signed char*)(b + 192) + 8 * h + 2 * quarter;
         const float d = mg_half(b + 208);
-        const int shiftL = (quarter >> 1) * 4, shiftH = quarter * 2;
-        #pragma unroll
-        for (int l = 0; l < 32; ++l) {
-            const int q = ((ql[l] >> shiftL) & 0xF) | (((qh[l] >> shiftH) & 3) << 4);
-            v[l] = d * sc[l >> 4] * (q - 32);
-        }
+        raw.a = d * sc[0];
+        raw.b = d * sc[1];
     } else {
         const unsigned char* b = row + (size_t)(k0 >> 5) * 34;
-        const float d = mg_half(b);
-        const signed char* q = (const signed char*)(b + 2);
+        const unsigned short* q = reinterpret_cast<const unsigned short*>(b + 2);
         #pragma unroll
-        for (int l = 0; l < 32; ++l) v[l] = d * q[l];
+        for (int i = 0; i < 8; ++i) raw.q[i] = q[2 * i] | ((unsigned int)q[2 * i + 1] << 16);
+        raw.a = mg_half(b);
     }
 }
 
-// Dequantizes this thread's 32 values of the weight tile (row n0 + tid / 2, values k0 + (tid & 1) * 32 ..) into dst as BF16.
+// Byte j of a word as a float, exactly: the byte in the mantissa of 2^23, less 2^23 (no integer conversion instruction).
+__device__ __forceinline__ float mg_byte_float(unsigned int word, int j)
+{
+    return __int_as_float(0x4B000000 | ((word >> (8 * j)) & 0xFF)) - 8388608.0f;
+}
+
+// The 32 values of a fetched share as ggml's dequantize_row_* computes them in F32, written to dst as BF16 pairs.
 template <int TYPE>
-__device__ __forceinline__ void mg_load_weights(unsigned short* __restrict__ dst, const unsigned char* __restrict__ w, long long rowBytes,
-                                                int n0, int N, int k0)
+__device__ __forceinline__ void mg_expand(unsigned int* __restrict__ dst, const MgRaw& raw, int k0)
+{
+    const int s = (k0 >> 5) & 7;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        unsigned int w;   // four quant values, one per byte
+        if (TYPE == MG_Q4K) {
+            w = (raw.q[i] >> ((s & 1) * 4)) & 0x0F0F0F0Fu;
+        } else if (TYPE == MG_Q5K) {
+            w = ((raw.q[i] >> ((s & 1) * 4)) & 0x0F0F0F0Fu) | (((raw.h[i] >> s) & 0x01010101u) << 4);
+        } else if (TYPE == MG_Q6K) {
+            const int quarter = s & 3;
+            w = ((raw.q[i] >> ((quarter >> 1) * 4)) & 0x0F0F0F0Fu) | (((raw.h[i] >> (quarter * 2)) & 0x03030303u) << 4);
+        } else {
+            w = raw.q[i] ^ 0x80808080u;   // int8 + 128
+        }
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float q = mg_byte_float(w, j);
+            if (TYPE == MG_Q4K || TYPE == MG_Q5K) v[j] = raw.a * q - raw.b;
+            else if (TYPE == MG_Q6K) v[j] = (i < 4 ? raw.a : raw.b) * (q - 32.0f);
+            else v[j] = raw.a * (q - 128.0f);
+        }
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]), p1 = __floats2bfloat162_rn(v[2], v[3]);
+        dst[2 * i] = *reinterpret_cast<const unsigned int*>(&p0);
+        dst[2 * i + 1] = *reinterpret_cast<const unsigned int*>(&p1);
+    }
+}
+
+// This thread's share of a weight tile (row n0 + tid / 2, values k0 + (tid & 1) * 32 ..); none past the last row.
+template <int TYPE>
+__device__ __forceinline__ void mg_fetch_weights(MgRaw& raw, bool& live, const unsigned char* __restrict__ w, long long rowBytes, int n0,
+                                                 int N, int k0)
 {
     const int n = threadIdx.x >> 1, half = threadIdx.x & 1;
-    float v[32];
-    if (n0 + n < N) {
-        mg_dequant32<TYPE>(w + (size_t)(n0 + n) * rowBytes, k0 + half * 32, v);
+    live = n0 + n < N;
+    if (live) mg_fetch<TYPE>(raw, w + (size_t)(n0 + n) * rowBytes, k0 + half * 32);
+}
+
+template <int TYPE>
+__device__ __forceinline__ void mg_store_weights(unsigned short* __restrict__ dst, const MgRaw& raw, bool live, int k0)
+{
+    const int n = threadIdx.x >> 1, half = threadIdx.x & 1;
+    unsigned int* out = reinterpret_cast<unsigned int*>(dst + n * MG_LD + half * 32);
+    if (live) {
+        mg_expand<TYPE>(out, raw, k0 + half * 32);
     } else {
         #pragma unroll
-        for (int l = 0; l < 32; ++l) v[l] = 0.0f;
-    }
-    unsigned int* out = reinterpret_cast<unsigned int*>(dst + n * MG_LD + half * 32);
-    #pragma unroll
-    for (int l = 0; l < 16; ++l) {
-        out[l] = (unsigned int)__bfloat16_as_ushort(__float2bfloat16_rn(v[2 * l]))
-               | ((unsigned int)__bfloat16_as_ushort(__float2bfloat16_rn(v[2 * l + 1])) << 16);
+        for (int l = 0; l < 16; ++l) out[l] = 0u;
     }
 }
 
-// The tile's activation rows k0..k0+MG_BK into As; rows past the tile are zero.
-__device__ __forceinline__ void mg_load_rows(unsigned short* __restrict__ As, const unsigned short* __restrict__ x, int first, int count,
-                                             int K, int k0)
+#define MG_ROW_LOADS ((MG_BM * MG_BK / 8) / MG_THREADS)
+
+// This thread's 16-byte pieces of the tile's activation rows k0..k0+MG_BK; rows past the tile are zero.
+__device__ __forceinline__ void mg_fetch_rows(uint4* v, const unsigned short* __restrict__ x, int first, int count, int K, int k0)
 {
     #pragma unroll
-    for (int i = 0; i < (MG_BM * MG_BK / 8) / MG_THREADS; ++i) {
+    for (int i = 0; i < MG_ROW_LOADS; ++i) {
         const int c = threadIdx.x + i * MG_THREADS, r = c >> 3, cc = c & 7;
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (r < count) v = *reinterpret_cast<const uint4*>(x + (size_t)(first + r) * K + k0 + cc * 8);
-        *reinterpret_cast<uint4*>(As + r * MG_LD + cc * 8) = v;
+        v[i] = r < count ? *reinterpret_cast<const uint4*>(x + (size_t)(first + r) * K + k0 + cc * 8) : make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+__device__ __forceinline__ void mg_store_rows(unsigned short* __restrict__ As, const uint4* v)
+{
+    #pragma unroll
+    for (int i = 0; i < MG_ROW_LOADS; ++i) {
+        const int c = threadIdx.x + i * MG_THREADS, r = c >> 3, cc = c & 7;
+        *reinterpret_cast<uint4*>(As + r * MG_LD + cc * 8) = v[i];
     }
 }
 
@@ -181,11 +239,23 @@ __device__ __forceinline__ void mg_gateup(unsigned short* __restrict__ act, cons
             #pragma unroll
             for (int c = 0; c < 4; ++c) { accG[i][j][c] = 0.0f; accU[i][j][c] = 0.0f; }
 
+    // The next step's global reads are issued before this step's multiplies, so their latency hides behind them.
+    uint4 rows[MG_ROW_LOADS];
+    MgRaw rg, ru;
+    bool live;
+    mg_fetch_rows(rows, x, tile.y, tile.z, K, 0);
+    mg_fetch_weights<TYPE>(rg, live, gw, rowBytes, n0, N, 0);
+    mg_fetch_weights<TYPE>(ru, live, uw, rowBytes, n0, N, 0);
     for (int k0 = 0; k0 < K; k0 += MG_BK) {
-        mg_load_rows(As, x, tile.y, tile.z, K, k0);
-        mg_load_weights<TYPE>(Bg, gw, rowBytes, n0, N, k0);
-        mg_load_weights<TYPE>(Bu, uw, rowBytes, n0, N, k0);
+        mg_store_rows(As, rows);
+        mg_store_weights<TYPE>(Bg, rg, live, k0);
+        mg_store_weights<TYPE>(Bu, ru, live, k0);
         __syncthreads();
+        if (k0 + MG_BK < K) {
+            mg_fetch_rows(rows, x, tile.y, tile.z, K, k0 + MG_BK);
+            mg_fetch_weights<TYPE>(rg, live, gw, rowBytes, n0, N, k0 + MG_BK);
+            mg_fetch_weights<TYPE>(ru, live, uw, rowBytes, n0, N, k0 + MG_BK);
+        }
         mg_step<true>(As, Bg, Bu, accG, accU);
         __syncthreads();
     }
@@ -237,10 +307,19 @@ __device__ __forceinline__ void mg_down(float* __restrict__ out, const unsigned 
             #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.0f;
 
+    uint4 rows[MG_ROW_LOADS];
+    MgRaw rd;
+    bool live;
+    mg_fetch_rows(rows, act, tile.y, tile.z, K, 0);
+    mg_fetch_weights<TYPE>(rd, live, dw, rowBytes, n0, N, 0);
     for (int k0 = 0; k0 < K; k0 += MG_BK) {
-        mg_load_rows(As, act, tile.y, tile.z, K, k0);
-        mg_load_weights<TYPE>(Bd, dw, rowBytes, n0, N, k0);
+        mg_store_rows(As, rows);
+        mg_store_weights<TYPE>(Bd, rd, live, k0);
         __syncthreads();
+        if (k0 + MG_BK < K) {
+            mg_fetch_rows(rows, act, tile.y, tile.z, K, k0 + MG_BK);
+            mg_fetch_weights<TYPE>(rd, live, dw, rowBytes, n0, N, k0 + MG_BK);
+        }
         mg_step<false>(As, Bd, nullptr, acc, nullptr);
         __syncthreads();
     }
