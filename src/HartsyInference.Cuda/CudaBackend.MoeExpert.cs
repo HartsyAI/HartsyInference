@@ -407,10 +407,22 @@ public sealed unsafe partial class CudaBackend
             || hidden % gateType.BlockElementCount != 0 || inter % downType.BlockElementCount != 0) return false;
         if (!TryResolveExpertGroup(gateExperts, out ulong gBase, out long gStride) || !TryResolveExpertGroup(upExperts, out ulong uBase, out long uStride)
             || !TryResolveExpertGroup(downExperts, out ulong dBase, out long dStride) || uStride != gStride) return false;
+        long gateRowBytes = (long)hidden / gateType.BlockElementCount * gateType.BlockByteSize;
+        long downRowBytes = (long)inter / downType.BlockElementCount * downType.BlockByteSize;
+        // Q4_K and Q5_K shares are read 16 bytes at a time, so every expert's rows must start 16-byte aligned.
+        if (!MmaAligned(gateType, gBase, gStride, gateRowBytes) || !MmaAligned(gateType, uBase, uStride, gateRowBytes)
+            || !MmaAligned(downType, dBase, dStride, downRowBytes)) return false;
 
-        int tileRows = CudaKernels.MoeGroupedTileRows, tileCount = 0;
-        for (int e = 0; e < experts; e++) tileCount += (offsets[e + 1] - offsets[e] + tileRows - 1) / tileRows;
+        int tileRows = CudaKernels.MoeGroupedTileRows, tileCount = 0, active = 0;
+        for (int e = 0; e < experts; e++)
+        {
+            int count = offsets[e + 1] - offsets[e];
+            tileCount += (count + tileRows - 1) / tileRows;
+            if (count > 0) active++;
+        }
         if (tileCount == 0) return true;
+        // Few experts with many rows each (Mixtral) stay on the dense per-expert GEMMs; the grid's second axis holds the tiles.
+        if (rows >= DenseExpertRows * (long)active || tileCount > ushort.MaxValue) return false;
         int[] tiles = new int[4 * tileCount];
         int at = 0;
         for (int e = 0; e < experts; e++)
@@ -423,8 +435,6 @@ public sealed unsafe partial class CudaBackend
                 tiles[at++] = 0;
             }
         }
-        long gateRowBytes = (long)hidden / gateType.BlockElementCount * gateType.BlockByteSize;
-        long downRowBytes = (long)inter / downType.BlockElementCount * downType.BlockByteSize;
         ulong pTiles = 0, act = 0;
         try
         {
@@ -442,6 +452,11 @@ public sealed unsafe partial class CudaBackend
             if (pTiles != 0) GpuTransferHelper.FreeDevice(pTiles);
         }
     }
+
+    /// <summary>True when moe_grouped_mma may read a stack of <paramref name="type"/> at <paramref name="basePtr"/>: Q4_K and Q5_K rows (16-byte
+    /// loads) start on 16-byte boundaries in every expert; the other types read two bytes at a time.</summary>
+    private static bool MmaAligned(DType type, ulong basePtr, long stride, long rowBytes) =>
+        type != DType.Q4_K && type != DType.Q5_K || basePtr % 16 == 0 && stride % 16 == 0 && rowBytes % 16 == 0;
 
     /// <summary>Average rows per active expert from which a dense GEMM per expert beats cuBLAS's grouped kernel (Mixtral: ~1000 rows per expert; Qwen3-30B-A3B: ~60).</summary>
     private const int DenseExpertRows = 384;

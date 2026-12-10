@@ -2,6 +2,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Tests.Parity;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf.Codecs;
 using Xunit;
 using Xunit.Abstractions;
@@ -87,6 +88,56 @@ public sealed unsafe class MoeGroupedMmaParityTests(ITestOutputHelper output)
         Assert.True(worstDirect <= ReferenceTolerance * scale, $"The direct route is {worstDirect / scale:E3} of the scale from the reference (bound {ReferenceTolerance:E1}).");
         Assert.True(worstDirect <= RouteRatio * worstStack, $"The direct route ({worstDirect / scale:E3}) is further from the reference than {RouteRatio} x the stack route ({worstStack / scale:E3}).");
         Assert.Equal(direct, again);
+    }
+
+    // Fixed before the run: the whole block (router, dispatch, experts, shared expert, combine) on the device-routed grouped path against the
+    // host-routed loop, whose per-expert GEMMs also round weights and rows to BF16; within 1e-2 of the output scale on either expert route.
+    private const double BlockTolerance = 1e-2;
+
+    /// <summary>A prefill batch through <see cref="MoeFeedForward.Forward"/>: the grouped path with the direct route and with the cuBLAS route
+    /// over a dequantized stack, against the host-routed loop (<c>numerics.moeIndexed=0</c>), on the owner's Q4_K/Q5_K mix with a Q8_0 shared
+    /// expert, 32 experts and 300 tokens.</summary>
+    [CudaFact]
+    public void GroupedBlock_MatchesTheHostRoutedLoop_OnBothExpertRoutes()
+    {
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        const int experts = 32, tokens = 300;
+        using Qwen4MoeLayerFixture layer = new(Hidden, experts, 8, Inter, Inter, DType.Q4_K, DType.Q5_K, DType.Q8_0, patterns: experts, seed: 13);
+        using Tensor x = Qwen4MoeLayerFixture.Input(tokens, Hidden, 17);
+        MoeFeedForward block = layer.Load(cuda);
+        Assert.True(block.CanRunGrouped(cuda), "The layer must take the device-routed grouped path.");
+        float[] direct, stack, host;
+        try
+        {
+            KnobStore.Set(EngineKnobs.MoeGroupedMma, true);
+            direct = Forward(block, cuda, x, tokens);
+            KnobStore.Set(EngineKnobs.MoeGroupedMma, false);
+            stack = Forward(block, cuda, x, tokens);
+            KnobStore.Set(EngineKnobs.MoeIndexed, false);
+            host = Forward(block, cuda, x, tokens);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.MoeGroupedMma);
+            KnobStore.Clear(EngineKnobs.MoeIndexed);
+        }
+        double scale = 0, worstDirect = 0, worstStack = 0;
+        foreach (float v in host) scale = Math.Max(scale, Math.Abs(v));
+        for (int i = 0; i < host.Length; i++)
+        {
+            worstDirect = Math.Max(worstDirect, Math.Abs(direct[i] - host[i]));
+            worstStack = Math.Max(worstStack, Math.Abs(stack[i] - host[i]));
+        }
+        output.WriteLine($"block, {tokens} tokens: max |direct - host loop| = {worstDirect / scale:E3}, max |stack - host loop| = {worstStack / scale:E3} of the scale {scale:E3}");
+        Assert.True(scale > 0, "The host-routed output is all zeros.");
+        Assert.True(worstDirect <= BlockTolerance * scale, $"The direct route is {worstDirect / scale:E3} of the scale from the host loop (bound {BlockTolerance:E1}).");
+        Assert.True(worstStack <= BlockTolerance * scale, $"The stack route is {worstStack / scale:E3} of the scale from the host loop (bound {BlockTolerance:E1}).");
+    }
+
+    private static float[] Forward(MoeFeedForward block, CudaBackend cuda, Tensor x, int tokens)
+    {
+        using Tensor y = block.Forward(cuda, x, tokens);
+        return y.AsReadOnlySpan<float>().ToArray();
     }
 
     private static float[] Run(CudaBackend cuda, Tensor x, int[] perm, int[] offsets, Tensor[] gate, Tensor[] up, Tensor[] down)
