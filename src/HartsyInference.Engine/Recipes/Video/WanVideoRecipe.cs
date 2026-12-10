@@ -104,6 +104,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
         "animate" => new WanAnimateRecipe().Supports,
         "animate2" => new WanAnimate2Recipe().Supports,
         "s2v" => new WanS2VRecipe().Supports,
+        BerniniRecipe.FamilyId => new BerniniRecipe().Supports,
         "ti2v-5b" when _familyId is not (Wan22_5BCompatClassId or Wan21_1_3BCompatClassId or Wan21_14BCompatClassId)
             => Supports | VideoFeatures.EndFrame,
         _ => Supports,
@@ -118,6 +119,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
         "animate" => new WanAnimateRecipe().Defaults,
         "animate2" => new WanAnimate2Recipe().Defaults,
         "s2v" => new WanS2VRecipe().Defaults,
+        BerniniRecipe.FamilyId => new BerniniRecipe().Defaults,
         "ti2v-5b" => Wan22_5BDefaults,
         "i2v-22-14b" => Wan22I2V14BDefaults,
         _ => Defaults,
@@ -135,6 +137,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
     {
         "animate" => SamplingCapabilities.ForVideo("wan-animate"),
         "animate2" => SamplingCapabilities.ForVideo("wan-animate-2"),
+        BerniniRecipe.FamilyId => SamplingCapabilities.ForVideo(BerniniRecipe.FamilyId),
         _ => SamplingCapabilities.ForVideo(_familyId),
     };
 
@@ -251,6 +254,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
     {
         // TODO(E-IMG-4/5): VideoRequest.Components overrides for the umT5 / VAE / CLIP-Vision picks are deferred.
         ResolvedModelVariant variant = context.ResolveVariant(WanVideoVariants.Catalog);
+        if (variant.Is(WanVideoVariants.Bernini)) return new BerniniRecipe().Construct(context);
         if (!IsPlainBackbone(variant))
         {
             if (context.VideoSwapModelPath is not null)
@@ -272,7 +276,8 @@ public sealed class WanVideoRecipe : IVideoRecipe
     }
 
     /// <summary>Builds the plain T2V / I2V / TI2V pipeline. <paramref name="familyId"/> selects the config preset when it is one of the three Wan compat classes; otherwise the config is derived from the converted weights.</summary>
-    internal IVideoRecipePipeline ConstructBase(RecipeContext context, string? familyId)
+    /// <param name="inContext">Builds the pipeline for Bernini-R, whose weights are a plain T2V backbone's.</param>
+    internal IVideoRecipePipeline ConstructBase(RecipeContext context, string? familyId, bool inContext = false)
     {
         string umt5Path = ModelDownloader.EnsureSideModelAsync(SideModels.Umt5Xxl, onProgress: null, context.Cancel).GetAwaiter().GetResult();
         // Side-model loaders and the checkpoint share one bag: the container is format-agnostic, so what it hands
@@ -307,6 +312,11 @@ public sealed class WanVideoRecipe : IVideoRecipe
             // the config). WanVideoPipeline.SwapToExpert keeps GPU residency sequential — one expert on-device at a
             // time — and already declares CFG-parallel incompatible with a logged fallback.
             WanVideoTransformer? transformer2 = null;
+            if (inContext && config.InnerDim == WanVideoConfig.T2V_A14B.InnerDim && context.VideoSwapModelPath is null)
+            {
+                throw new InvalidOperationException(
+                    $"'{context.CheckpointPath}' is one expert of the Bernini-R A14B pair. Give the high-noise file as the model and the low-noise file as the swap model.");
+            }
             if (context.VideoSwapModelPath is not null)
             {
                 bool isConcatI2V = !isClipI2V && config.InChannels > config.VaeLatentChannels;
@@ -331,10 +341,12 @@ public sealed class WanVideoRecipe : IVideoRecipe
                 string swapPath = File.Exists(context.VideoSwapModelPath) ? context.VideoSwapModelPath
                     : ModelFileLocator.Require(context.VideoSwapModelPath, "Video swap model", "Stable-Diffusion", "diffusion_models", "unet");
                 ResolvedModelVariant swapVariant = ModelVariantResolver.Resolve(WanVideoVariants.Catalog, new ModelVariantEvidence(swapPath, []));
-                if (!swapVariant.Is(WanVideoVariants.Base) && !swapVariant.Is(WanVideoVariants.I2V22_14B))
+                bool swapFits = inContext ? swapVariant.Is(WanVideoVariants.Bernini)
+                    : swapVariant.Is(WanVideoVariants.Base) || swapVariant.Is(WanVideoVariants.I2V22_14B);
+                if (!swapFits)
                 {
                     throw new NotSupportedException(
-                        $"Wan low-noise expert '{swapPath}' is a {swapVariant.Variant.DisplayName} variant — the Wan 2.2 expert pair needs plain T2V/I2V checkpoints.");
+                        $"Wan low-noise expert '{swapPath}' is a {swapVariant.Variant.DisplayName} variant — {(inContext ? "Bernini-R's pair needs its own low-noise file" : "the Wan 2.2 expert pair needs plain T2V/I2V checkpoints")}.");
                 }
                 Logs.Info($"[WanVideoRecipe] Loading Wan low-noise expert: {swapPath} (boundary {config.BoundaryRatio:0.###}).");
                 CheckpointSource lowSource = CheckpointSource.Open(swapPath, ditOptions);
@@ -388,7 +400,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
             };
             Logs.Info($"[WanVideoRecipe] Wan ready ({mode}{(transformer2 is not null ? ", MoE expert pair" : "")}).");
             return new WanVideoRecipePipeline(context.Backend, context.TextEncoderBackendOrDefault, context.VaeBackendOrDefault,
-                pipeline, config, isClipI2V, tokenizer, umt5, transformer, vaeEncoder, clipVision, loaders, transformer2, loraStack);
+                pipeline, config, isClipI2V, tokenizer, umt5, transformer, vaeEncoder, clipVision, loaders, transformer2, loraStack) { InContext = inContext };
         }
         catch (Exception ex)
         {

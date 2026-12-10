@@ -312,6 +312,12 @@ public static class ModelCatalog
         },
     };
 
+    /// <summary>One file of the Comfy-Org repack of ByteDance's Bernini-R (Apache-2.0). umT5-XXL and the Wan 2.1 VAE resolve as side models.</summary>
+    private static ModelAsset BerniniAsset(string file, string role, string sha256) => new()
+    {
+        Repo = "Comfy-Org/Bernini-R", RepoPath = $"diffusion_models/{file}", TargetSubdir = "Stable-Diffusion/Wan", Role = role, Sha256 = sha256,
+    };
+
     /// <summary>HairDeck: one character image to hair cards (with optional colours and spring-bone chains). Pinned to the Hugging Face
     /// revision 7d2e07c5b4b22fbffa2df58d20b242db035ed69c; ModelAsset cannot name a revision, so each file's sha256 (from the repository's
     /// MANIFEST.json) verifies the bytes. The primary asset is config.json, whose folder is the model directory. The Vision assets are
@@ -3232,6 +3238,27 @@ public static class ModelCatalog
             WanA14B("wan-22-i2v-a14b", "Wan 2.2 I2V A14B", "i2v",
                 highSha: "6122e79d55e0f235698d11d657f3b196c5273c830da00b2b013c5a048d5e6a42",
                 lowSha: "5471a457b6ac404202a5fbe6c11595a3d5641fc766b00f38763f72303fffc21e"),
+            new CatalogEntry
+            {
+                Id = Recipes.Video.BerniniRecipe.Small13BId, Modality = vid, DisplayName = "Bernini-R 1.3B (video generation and editing)",
+                Architecture = "Wan 2.1 DiT with in-context video and image tokens + Wan VAE", Status = vp, CliDrivable = true,
+                HuggingFaceRepo = "Comfy-Org/Bernini-R",
+                Assets = [BerniniAsset("wan2.1_bernini_1.3B_fp16.safetensors", "transformer",
+                    "80fa7848325b948eb29c61b46af5c22a748b0b1f1d66039f6f56c5c77e9ed803")],
+            },
+            new CatalogEntry
+            {
+                Id = Recipes.Video.BerniniRecipe.A14BId, Modality = vid, DisplayName = "Bernini-R A14B (video generation and editing)",
+                Architecture = "Wan 2.2 DiT pair (high/low-noise experts) with in-context video and image tokens + Wan VAE", Status = vp,
+                CliDrivable = true, HuggingFaceRepo = "Comfy-Org/Bernini-R",
+                Assets =
+                [
+                    BerniniAsset("wan2.2_bernini_r_high_noise_fp8_scaled.safetensors", "transformer",
+                        "9ff3d7369da98f8eaf71045f7d0e99d5e344eea5e7dc934a930608786fe73f52"),
+                    BerniniAsset("wan2.2_bernini_r_low_noise_fp8_scaled.safetensors", ModelAsset.LowNoiseExpertRole,
+                        "ce35c070f345c91abe43d6bf29b0eccb8687e4026fadc0e0a70a73c9afb7bbb3"),
+                ],
+            },
             new CatalogEntry
             {
                 Id = "lance-video", Modality = vid, DisplayName = "Lance (Video, T2V)", Architecture = "unified multimodal DiT", Status = vp,
