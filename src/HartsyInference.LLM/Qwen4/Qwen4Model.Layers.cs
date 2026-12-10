@@ -120,8 +120,7 @@ public sealed partial class Qwen4Model
         using (Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total))
         using (Tensor ctxHead = new(new TensorShape(1, Hq, T, hd), DType.F32))
         {
-            using StageProfiler.Scope sdpaScope = StageProfiler.Begin(be, StageName, "attn.sdpa");
-            be.ScaledDotProductAttention(ctxHead, qT, kHead, vHead, maskT, scale);
+            using (StageProfiler.Begin(be, StageName, "attn.sdpa")) be.ScaledDotProductAttention(ctxHead, qT, kHead, vHead, maskT, scale);
             be.Permute0213(ctxTok, ctxHead, Hq, T, hd);
         }
         return GateAndProject(be, ctxTok, gateRows, T, Hq * hd, sa);

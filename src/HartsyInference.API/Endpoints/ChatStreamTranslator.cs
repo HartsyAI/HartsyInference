@@ -85,8 +85,8 @@ internal sealed class ChatStreamTranslator
                 _finishReason = CompatEndpoints.ToFinishReason(stop);
                 break;
             case TextChunkKind.Usage when chunk.Usage is { } usage:
-                _usage = new ChatUsage { PromptTokens = usage.PromptTokens, CompletionTokens = usage.CompletionTokens };
-                _timings = ChatTimings.From(usage.PromptTokens, usage.PrefillMilliseconds, usage.CompletionTokens, usage.DecodeMilliseconds);
+                _usage = ChatUsage.From(usage);
+                _timings = ChatTimings.From(usage);
                 break;
         }
     }
