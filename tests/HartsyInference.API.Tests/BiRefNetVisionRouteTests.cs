@@ -25,7 +25,7 @@ public sealed class BiRefNetVisionRouteTests : IAsyncLifetime
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddHartsyInference();
+        builder.Services.AddHartsyInference(options => options.Backend = "cpu");
         _app = builder.Build();
         _app.MapHartsyInferenceEndpoints();
         await _app.StartAsync();
