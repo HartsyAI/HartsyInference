@@ -226,14 +226,19 @@ public static class GenerationDispatch
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
         TextUsage? usage = null;
+        // A path that does not time its decode still gets a rate: streamed pieces after the first (the first carries the prefill).
+        System.Diagnostics.Stopwatch decodeClock = new();
+        int pieces = 0;
         if (quiet || scoresOut is not null)
         {
             // Scores ride the one-shot result, so a scored run takes this path even without --quiet.
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             stop = result.Stop;
-            usage = new TextUsage(result.PromptTokens, result.CompletionTokens, PrefillMilliseconds: result.PrefillMilliseconds,
-                DecodeMilliseconds: result.DecodeMilliseconds);
+            usage = new TextUsage(result.PromptTokens, result.CompletionTokens)
+            {
+                PrefillMilliseconds = result.PrefillMilliseconds, DecodeMilliseconds = result.DecodeMilliseconds,
+            };
             if (scoresOut is not null)
                 WriteTokenScores(scoresOut, result.TokenScores ?? []);
         }
@@ -246,6 +251,7 @@ public static class GenerationDispatch
                     case TextChunkKind.Chunk when chunk.Text is { Length: > 0 } piece:
                         text.Append(piece);
                         Console.Write(piece);
+                        if (pieces++ == 0) decodeClock.Start();
                         break;
                     case TextChunkKind.Result when chunk.Text is not null:
                         text.Clear();
@@ -282,6 +288,8 @@ public static class GenerationDispatch
             }
             if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
         }
+        if (!artifact.Meta.ContainsKey("decode_tok_s") && pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
+            artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
         return artifact;
     }
 

@@ -12,7 +12,7 @@ public sealed class ChatStreamTimingsTests
     public void UsageFrame_CarriesPrefillAndDecodeRates()
     {
         ChatStreamTranslator translator = new("id", 1, "model", includeUsage: true);
-        TextUsage usage = new(2000, 300, PrefillMilliseconds: 500, DecodeMilliseconds: 6000);
+        TextUsage usage = new(2000, 300) { PrefillMilliseconds = 500, DecodeMilliseconds = 6000 };
         _ = translator.Handle(new TextChunk { Kind = TextChunkKind.Usage, Usage = usage }).ToList();
 
         ChatCompletionChunk last = translator.End().Last();
