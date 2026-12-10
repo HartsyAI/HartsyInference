@@ -150,8 +150,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             bool ditIsHugeBf16Build = LinkedFileLength.Of(assets.Dit) >= 40L << 30;
             if (ditIsHugeBf16Build)
             {
-                // Caching its F16 casts grows without bound and OOMs the host; the fp8 build must keep the cache ON
-                // or every GEMM re-uploads its weight.
+                // Caching its F16 casts grows without bound and OOMs the host. (The fp8 build does not need this: with the
+                // cache off its resident fp8 weight is cast on the device per call, nothing is re-uploaded.)
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "MiniMaxH3Recipe");
             }
             else
@@ -178,8 +178,9 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "MiniMaxH3Recipe");
             }
             // The fp8 build's fc2 casts on a native-fp8 card: 50 BF16 copies of a [5376, 14336] weight are 7.7 GB, which the
-            // cache would keep until only its 3 GB floor is left on a 24 GB card, under the ~5 GB the transients need.
-            RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, ditWeights.Values, "MiniMaxH3Recipe");
+            // cache would keep until only its 3 GB floor is left on a 24 GB card, under the ~5 GB the transients need. The
+            // handle puts the setting back when the pipeline releases, so a model loaded after this one keeps its own.
+            loaders.Add(RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, ditWeights.Values, "MiniMaxH3Recipe"));
             constructedTransformer = transformer;
             // Must precede LoadWeights: the merge swaps dictionary entries, and device caches are identity-keyed, so a
             // tensor already captured by a layer would keep serving its stale device copy.

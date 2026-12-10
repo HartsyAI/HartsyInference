@@ -132,6 +132,23 @@ public sealed class Fp8FullPrecisionPolicyTests : IDisposable
         Assert.Throws<HartsyInferenceException>(() => Nvfp4LayoutNormalizer.FileLevelLayers(metadata));
     }
 
+    /// <summary>A marker that parses but repeats a layer key fails, if at all, inside System.Text.Json rather than in the marker reader; an fp8
+    /// file carrying one still loads.</summary>
+    [Fact]
+    public void AMarkerWithARepeatedLayerKeyDoesNotStopAnFp8FileLoading()
+    {
+        Dictionary<string, Tensor> file = Fp8Layer(json: null);
+        Dictionary<string, string> metadata = new(StringComparer.Ordinal)
+        {
+            ["_quantization_metadata"] = """{"layers":{""" + $"\"{Layer}\":{Declared},\"{Layer}\":{Declared}" + "}}",
+        };
+
+        Dictionary<string, Tensor> folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(file, fileMetadata: metadata,
+            honourFp8FullPrecision: true);
+
+        Assert.Equal(0.25f, folded[Weight].Fp8ScaleFactor);
+    }
+
     [Fact]
     public void OnlyTheDeclaringLayerIsMarked()
     {

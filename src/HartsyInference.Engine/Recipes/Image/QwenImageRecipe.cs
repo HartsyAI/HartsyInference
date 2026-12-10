@@ -185,7 +185,7 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
             if (hasFp8)
             {
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "QwenImageRecipe", onlyWithoutNativeFp8Gemm: true);
-                RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, converted.Transformer.Values, "QwenImageRecipe");
+                loaders.Add(RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, converted.Transformer.Values, "QwenImageRecipe"));
             }
 
             // DiT sharding stages — computed here, not in InferenceEngine, because block count and live free VRAM

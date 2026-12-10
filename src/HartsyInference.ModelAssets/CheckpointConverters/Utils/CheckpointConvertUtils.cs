@@ -1012,7 +1012,10 @@ public static unsafe class CheckpointConvertUtils
             {
                 return fileFullPrecision.Value;
             }
-            catch (HartsyInferenceException error)
+            // Parse refusals arrive as HartsyInferenceException; materializing the JsonNode can still throw its own types
+            // (a duplicate layer key is an ArgumentException, a non-object entry an InvalidOperationException).
+            catch (Exception error) when (error is HartsyInferenceException or System.Text.Json.JsonException
+                or ArgumentException or InvalidOperationException)
             {
                 Logs.Warning($"The checkpoint's file-level quantization config is unreadable, so no fp8 layer is read as "
                     + $"full_precision_matrix_mult from it: {error.Message}");
