@@ -16,12 +16,18 @@ internal static class SseHelpers
     {
         JsonSerializerOptions jsonOptions = ResolveJsonOptions(ctx);
         Channel<string> events = Channel.CreateUnbounded<string>();
+        // Set before the channel completes, so a reader that sees it empty and closed also sees the refusal.
+        Exception? refusal = null;
 
         async Task<bool> Produce()
         {
             try
             {
                 await produce(events.Writer, jsonOptions);
+            }
+            catch (PreStreamRefusalException ex)
+            {
+                refusal = ex.Cause;
             }
             catch (Exception ex)
             {
@@ -55,6 +61,13 @@ internal static class SseHelpers
             }
         }
 
+        // Headers go out with the first frame, so a producer that refused before writing one is still free to answer with a status.
+        if (!await events.Reader.WaitToReadAsync(ct))
+        {
+            if (refusal is not null)
+                await GenerationErrors.Map(refusal).ExecuteAsync(ctx);
+            return;
+        }
         ctx.Response.Headers.ContentType = "text/event-stream";
         await foreach (string evt in events.Reader.ReadAllAsync(ct))
         {
@@ -80,6 +93,10 @@ internal static class SseHelpers
     /// <see cref="IProgress{T}.Report"/> returns, so a producer cannot enqueue its terminal SSE event and complete
     /// the channel while earlier progress callbacks are still waiting on the thread pool.</summary>
     internal static IProgress<T> InlineProgress<T>(Action<T> report) => new InlineProgressSink<T>(report);
+
+    /// <summary>The OpenAI-style error frame (<c>data: {"error":{...}}</c>, no event name) a chat stream ends with when generation fails after its first frame.</summary>
+    internal static string DataErrorFrame(Exception ex, JsonSerializerOptions options) =>
+        $"data: {JsonSerializer.Serialize(OpenAiError.Make(ex.Message, GenerationErrors.Classify(ex).Type), options)}\n\n";
 
     internal static string ErrorEvent(string message, JsonSerializerOptions options) =>
         Event("error", new NativeSseErrorEvent { Message = message }, options);

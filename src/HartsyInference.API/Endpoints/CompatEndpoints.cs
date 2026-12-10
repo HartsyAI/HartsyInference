@@ -124,9 +124,24 @@ public static class CompatEndpoints
             ChatStreamTranslator translator = new(id, created, model, includeUsage: req.StreamOptions?.IncludeUsage == true);
             await SseHelpers.RunTextAsync(ctx, queue, async (writer, jsonOptions) =>
             {
-                writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
+                // The role frame waits for the engine's first chunk: a request it refuses before generating anything is then answered with the
+                // status the non-streamed route gives, not a 200 stream that only carries the failure.
+                bool started = false;
                 await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, textRequest, ct))
                 {
+                    if (chunk is { Kind: TextChunkKind.StopReason, Stop: StopReason.Error })
+                    {
+                        Exception fault = chunk.Fault ?? new InvalidOperationException(chunk.Text ?? "Text generation failed.");
+                        if (!started) throw new PreStreamRefusalException(fault);
+                        // Headers are out, so the failure is an error frame, and the stream ends without a finish reason or [DONE].
+                        writer.TryWrite(SseHelpers.DataErrorFrame(fault, jsonOptions));
+                        return;
+                    }
+                    if (!started)
+                    {
+                        writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
+                        started = true;
+                    }
                     if (chunk.Kind == TextChunkKind.Status && chunk.Status is { } status)
                     {
                         // Queue position and prefill progress, as a named frame that OpenAI clients ignore.
@@ -136,6 +151,7 @@ public static class CompatEndpoints
                     foreach (ChatCompletionChunk frame in translator.Handle(chunk))
                         writer.TryWrite(RawDataFrame(frame, jsonOptions));
                 }
+                if (!started) writer.TryWrite(RawDataFrame(translator.Start(), jsonOptions));
                 foreach (ChatCompletionChunk frame in translator.End())
                     writer.TryWrite(RawDataFrame(frame, jsonOptions));
                 writer.TryWrite("data: [DONE]\n\n");
