@@ -155,8 +155,15 @@ public sealed unsafe class Flux3ComponentTests
         ResolvedModelVariant structural = ModelVariantResolver.Classify(Flux3Variants.Catalog, distilled, []);
         Assert.True(structural.Is(Flux3Variants.Distilled));
         Assert.Equal(ModelVariantSource.Structure, structural.Source);
-        ResolvedModelVariant hinted = ModelVariantResolver.Classify(Flux3Variants.Catalog, CheckpointProbe.Empty, ["distilled"]);
-        Assert.True(hinted.Is(Flux3Variants.Base));
+        CheckpointProbe guided = CheckpointProbe.Empty with { Keys = new HashSet<string>(["time_in.in_layer.weight"]) };
+        ResolvedModelVariant contradicted = ModelVariantResolver.Classify(Flux3Variants.Catalog, guided, ["distilled"]);
+        Assert.True(contradicted.Is(Flux3Variants.Base));
+        Assert.Equal(ModelVariantSource.Structure, contradicted.Source);
+        // Before a file is read, the catalog id decides what a host is told.
+        Flux3Recipe flux3 = new();
+        Assert.Equal(Flux3Recipe.DistilledDefaults, flux3.DefaultsFor(ModelVariantResolver.Classify(Flux3Variants.Catalog, CheckpointProbe.Empty, ["flux3"])));
+        Assert.Equal(Flux3Recipe.BaseDefaults, flux3.DefaultsFor(ModelVariantResolver.Classify(Flux3Variants.Catalog, CheckpointProbe.Empty, ["flux3-klein-base"])));
+        Assert.Equal(Flux3Recipe.DistilledDefaults, flux3.Defaults);
         Assert.Equal(Flux3Recipe.DistilledDefaults, new Flux3Recipe().DefaultsFor(structural));
     }
 
