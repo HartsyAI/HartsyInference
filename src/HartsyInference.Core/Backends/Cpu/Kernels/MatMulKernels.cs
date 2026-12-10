@@ -39,7 +39,7 @@ public static class MatMulKernels
         float* pB = (float*)b.DataPointer;
         float* pOut = (float*)output.DataPointer;
 
-        NativeMemory.Clear(pOut, (nuint)(M * N * sizeof(float)));
+        NativeMemory.Clear(pOut, (nuint)M * (nuint)N * sizeof(float));
 
         // Tiled GEMM, fanned out over (row tile x column tile). Every (i, j) belongs to exactly one such pair,
         // so the split is race-free; the K tiles stay inside a task because they accumulate into the same
@@ -61,13 +61,13 @@ public static class MatMulKernels
                 {
                     for (int i = ii; i < iEnd; i++)
                     {
-                        float* rowA = pA + i * K;
-                        float* rowOut = pOut + i * N;
+                        float* rowA = pA + (long)i * K;
+                        float* rowOut = pOut + (long)i * N;
 
                         for (int k = kk; k < kEnd; k++)
                         {
                             float aVal = rowA[k];
-                            float* rowB = pB + k * N;
+                            float* rowB = pB + (long)k * N;
 
                             int j = jj;
 
@@ -153,7 +153,7 @@ public static class MatMulKernels
             float* pW = (float*)w.DataPointer;
             float* pOut = (float*)output.DataPointer;
 
-            NativeMemory.Clear(pOut, (nuint)(M * N * sizeof(float)));
+            NativeMemory.Clear(pOut, (nuint)M * (nuint)N * sizeof(float));
 
             // Tiled GEMM: C[M,N] = A[M,K] × B^T[K,N] where B is stored as [N, K]
             // Access pattern: for each (i, j), sum_k A[i,k] * B[j,k]
@@ -206,8 +206,8 @@ public static class MatMulKernels
 
             for (int i = ii; i < iEnd; i++)
             {
-                float* rowA = pIn + i * K;
-                float* rowOut = pOut + i * N;
+                float* rowA = pIn + (long)i * K;
+                float* rowOut = pOut + (long)i * N;
 
                 int j = jj;
                 if (Avx2.IsSupported)
@@ -218,7 +218,7 @@ public static class MatMulKernels
                     // same order — so the output is bit-identical, only faster.
                     for (; j + 4 <= jEnd; j += 4)
                     {
-                        float* w0 = pW + j * K;
+                        float* w0 = pW + (long)j * K;
                         float* w1 = w0 + K;
                         float* w2 = w1 + K;
                         float* w3 = w2 + K;
@@ -252,7 +252,7 @@ public static class MatMulKernels
 
                 for (; j < jEnd; j++)
                 {
-                    float* rowW = pW + j * K;
+                    float* rowW = pW + (long)j * K;
                     float sum = 0f;
 
                     int k = kk;
