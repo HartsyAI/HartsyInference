@@ -25,6 +25,7 @@ namespace HartsyInference.Diffusion.Tests;
 public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
 {
     private const string Checkpoint = "HARTSY_STABLE_AUDIO_OPEN1", T5 = "HARTSY_STABLE_AUDIO_T5", Reference = "HARTSY_STABLE_AUDIO_OPEN1_REFERENCE";
+    private const string SmallDit = "HARTSY_STABLE_AUDIO_SMALL_DIT", SmallReference = "HARTSY_STABLE_AUDIO_SMALL_REFERENCE";
 
     private static StableAudioDitConfig Tiny => new()
     {
@@ -215,6 +216,70 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
             using Tensor z = Copy(want["noise"]);
             pipeline.DenoiseVPrediction(z, text, 0, 30, StableAudioEdm.Sigmas(8), 7f, seed: 0, Replay(want));
             Check("latent after 8 guided steps", z, want["latent"], latentTolerance);
+            using Tensor pcm = vae.Decode(backend, want["latent"]);
+            Check("decoded audio", pcm, want["pcm"], decodeTolerance);
+        }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    [RealWeightsFact(SmallDit, T5, SmallReference)]
+    [Trait("Category", "Integration")]
+    public void CpuSmall_EveryStageMatchesStableAudioTools()
+    {
+        using CpuBackend backend = new();
+        CheckSmallStages(backend, ditTolerance: 1e-4, latentTolerance: 1e-3, decodeTolerance: 1e-4);
+    }
+
+    /// <summary>The shipped settings: F32 blocks with TF32 GEMMs. Four TF32 roundings on one forward, ten times that after 8 steps.</summary>
+    [CudaRealWeightsFact(SmallDit, T5, SmallReference)]
+    [Trait("Category", "GpuIntegration")]
+    public void CudaSmall_EveryStageStaysWithinTf32Rounding()
+    {
+        using IBackend backend = GpuDevices.OpenCuda();
+        CheckSmallStages(backend, ditTolerance: 2e-3, latentTolerance: 2e-2, decodeTolerance: 2e-3);
+    }
+
+    private void CheckSmallStages(IBackend backend, double ditTolerance, double latentTolerance, double decodeTolerance)
+    {
+        string ditPath = Environment.GetEnvironmentVariable(SmallDit)!, root = Path.GetDirectoryName(Path.GetDirectoryName(ditPath))!;
+        using SafeTensorsLoader reference = new(), ditFile = new(), vaeFile = new(), condFile = new(), t5File = new();
+        reference.Load(Environment.GetEnvironmentVariable(SmallReference)!);
+        ditFile.Load(ditPath);
+        vaeFile.Load(Path.Combine(root, "vae", "diffusion_pytorch_model.safetensors"));
+        condFile.Load(Path.Combine(root, "conditioner", "diffusion_pytorch_model.safetensors"));
+        t5File.Load(Environment.GetEnvironmentVariable(T5)!);
+        Dictionary<string, Tensor> want = reference.GetAllTensors();
+        List<string> failures = [];
+        void Check(string stage, Tensor actual, Tensor expected, double tolerance)
+        {
+            if (Measure(stage, actual, expected, tolerance) is { } failure) failures.Add(failure);
+        }
+
+        using T5Tokenizer tokenizer = new(maxLength: 64);
+        int[] ids = StableAudioMusicModel.PromptIds(tokenizer, "128 BPM tech house drum loop", 64);
+        if (Environment.GetEnvironmentVariable("TEMP_OLD_PROMPT") == "1") ids = tokenizer.Encode("128 BPM tech house drum loop");
+        using T5TextEncoder encoder = new(T5TextEncoderConfig.T5Base);
+        encoder.LoadWeights(t5File.GetAllTensors());
+        using Tensor text = encoder.Encode(backend, [ids]);
+        backend.FreeWeights(encoder.EnumerateWeights());
+
+        (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) =
+            StableAudioMusicModel.BuildSmall(backend, ditFile.GetAllTensors(), vaeFile.GetAllTensors(), condFile.GetAllTensors());
+        using (pipeline)
+        using (dit)
+        {
+            (Tensor cross, Tensor global) = pipeline.BuildConditioning(text, 0, 11);
+            using Tensor ownedCross = cross, ownedGlobal = global, wantCross = new(cross.Shape, DType.F32);
+            using CpuBackend host = new();
+            host.Concat(wantCross, [want["t5"], want["total"]], dim: 1);
+            Check("T5 rows, zero rows and timing token", cross, wantCross, 2e-5);
+            Check("global token", global, want["total"], 1e-6);
+            backend.PreloadWeights(dit.EnumerateWeights());
+            // From the engine's own conditioning: a wrong prompt encoding has to show here.
+            using (Tensor v = dit.Forward(backend, want["full.x"], cross, global, 0.75f))
+                Check("DiT forward, 256 frames", v, want["full.out"], ditTolerance);
+            using Tensor z = pipeline.DenoisePingPong(want["noise"], text, 11, 8, i => Copy(want[$"draw.{i}"]));
+            Check("latent after 8 ping-pong steps", z, want["latent"], latentTolerance);
             using Tensor pcm = vae.Decode(backend, want["latent"]);
             Check("decoded audio", pcm, want["pcm"], decodeTolerance);
         }

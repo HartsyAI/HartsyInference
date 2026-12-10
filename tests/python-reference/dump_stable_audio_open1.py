@@ -26,6 +26,11 @@ It imports packages this run does not use (torchaudio, torchsde, ...); those tha
 `--tiny` instead writes the committed unit fixture (tests/HartsyInference.Diffusion.Tests/Fixtures/stable_audio_open1_tiny):
 a small random DiT and conditioners with the released structure, run through the same trajectory. It needs only --tools and --out.
 
+`--small <dir>` instead dumps Stable Audio Open Small from the files the engine loads (FastVideo/stable-audio-open-small-Diffusers
+under <dir>; the decoder is read from --ckpt, whose tensors are the same): ids, t5 and total, one forward over the 256-frame window,
+and the 8-step ping-pong trajectory with its noise recorded, on the logSNR schedule the model was released with (-6 to 2; the pinned
+commit has since moved its start to -6.2).
+
 `--bench` instead times a full generation (1024 frames, 100 steps) on --device and writes the audio next to --out as a WAV.
 """
 
@@ -36,6 +41,7 @@ import importlib.abc
 import importlib.machinery
 import importlib.util
 import math
+import re
 import sys
 import time
 from unittest.mock import MagicMock
@@ -189,6 +195,57 @@ def tiny(args):
 
 
 @torch.no_grad()
+def small(args):
+    from transformers import AutoTokenizer, T5Config, T5EncoderModel
+    sys.meta_path.append(_StubMissing())
+    from stable_audio_tools.inference import sampling
+    from stable_audio_tools.models.autoencoders import OobleckDecoder
+    from stable_audio_tools.models.conditioners import NumberConditioner
+    from stable_audio_tools.models.dit import DiffusionTransformer
+    part = lambda name: f"{args.small}/{name}/diffusion_pytorch_model.safetensors"
+    dit = DiffusionTransformer(io_channels=64, embed_dim=1024, depth=16, num_heads=8, cond_token_dim=768, global_cond_dim=768,
+                               transformer_type="continuous_transformer", attn_kwargs=dict(qk_norm="ln"),
+                               diffusion_objective="rf_denoiser").eval()
+    # The repack renames the block norms' gamma and beta; everything else keeps the official names.
+    norm = re.compile(r"(pre_norm|cross_attend_norm|ff_norm)\.(weight|bias)$")
+    dit.load_state_dict({norm.sub(lambda m: f"{m[1]}.{'gamma' if m[2] == 'weight' else 'beta'}", k): v
+                         for k, v in weights(part("transformer"), "", "cpu").items()})
+    number = NumberConditioner(768, min_val=0, max_val=256)
+    number.load_state_dict(weights(part("conditioner"), "conditioners.seconds_total.", "cpu"))
+    vae = OobleckDecoder(out_channels=2, latent_dim=64, final_tanh=False, **VAE).eval()
+    vae.load_state_dict(weights(args.ckpt, "pretransform.model.decoder.", "cpu"))
+    t5 = T5EncoderModel(T5Config.from_pretrained(args.t5_meta)).eval()
+    t5.load_state_dict(weights(args.t5, "", "cpu"), strict=False)
+
+    enc = AutoTokenizer.from_pretrained(args.t5_meta)([args.prompt], truncation=True, max_length=64, padding="max_length", return_tensors="pt")
+    mask = enc["attention_mask"]
+    states = t5(input_ids=enc["input_ids"], attention_mask=mask.bool())["last_hidden_state"] * mask.unsqueeze(-1).float()
+    total = number([args.seconds], "cpu")[0]
+    cond = dict(cross_attn_cond=torch.cat([states, total], dim=1), global_embed=total.squeeze(1),
+                cross_attn_cond_mask=torch.cat([mask.bool(), torch.ones(1, 1, dtype=torch.bool)], dim=1))
+    out = {"ids": enc["input_ids"].int(), "t5": states, "total": total, "full.x": normal(7, 1, 64, 256)}
+    out["full.out"] = dit(out["full.x"], torch.tensor([0.75]), **cond)
+
+    out["noise"] = normal(11, 1, 64, 256)
+    sigmas = torch.sigmoid(-torch.linspace(-6, 2, 9))
+    sigmas[0], sigmas[-1] = 1, 0
+    out["sigmas"] = sigmas
+
+    def replay(x):
+        i = sum(k.startswith("draw.") for k in out)
+        out[f"draw.{i}"] = normal(100 + i, *x.shape)
+        return out[f"draw.{i}"]
+
+    original, torch.randn_like = torch.randn_like, replay
+    try:
+        out["latent"] = sampling.sample_flow_pingpong(dit, out["noise"], sigmas, **cond)
+    finally:
+        torch.randn_like = original
+    out["pcm"] = vae(out["latent"])
+    save(args, out, prompt=args.prompt)
+
+
+@torch.no_grad()
 def dump(args):
     tokenizer, t5, numbers, dit, vae = args.models
     if args.half:  # how far the official fp16 run sits from fp32: the yardstick for the engine's F16 block loop
@@ -265,6 +322,7 @@ def main():
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--device", default="cpu")
     p.add_argument("--tiny", action="store_true")
+    p.add_argument("--small", metavar="DIR")
     p.add_argument("--bench", action="store_true")
     p.add_argument("--bench-steps", type=int, default=100)
     p.add_argument("--laps", type=int, default=2)
@@ -274,6 +332,9 @@ def main():
     sys.path.insert(0, args.tools)
     if args.tiny:
         tiny(args)
+        return
+    if args.small:
+        small(args)
         return
     args.models = build(args)
     (bench if args.bench else dump)(args)

@@ -37,71 +37,65 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
     /// <summary>Generates stereo audio from pre-computed T5-base prompt states <c>[1, T_text, 768]</c> (<c>T5TextEncoderConfig.T5Base</c>, max_length 64) and a requested duration. Returns one <c>float[]</c> per channel at 44.1 kHz, trimmed to <paramref name="secondsTotal"/> (clamped to the model's trained window).</summary>
     public (float[] Left, float[] Right, int SampleRate, int Seed) Generate(
         Tensor textEmbeds, double secondsTotal,
-        int? steps = null, int? seed = null, Action<GenerationProgress>? onProgress = null)
+        int? steps = null, int? seed = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
-        ThrowIfDisposed();
-
         double maxDurationSeconds = _config.MaxLatentTokens * (double)_config.VaeDownsample / _config.SampleRate;
         double duration = Math.Clamp(secondsTotal, 0.0, maxDurationSeconds);
         if (duration != secondsTotal)
             Logs.Warning($"Stable Audio: requested {secondsTotal:0.00}s clamped to the trained window ({maxDurationSeconds:0.00}s).");
-
         int actualSeed = seed ?? SeedGenerator.RandomSeed();
         int inferSteps = steps ?? 8;
-        int t = _config.MaxLatentTokens;
+        Logs.Info($"Stable Audio: {duration:0.00}s ({_config.MaxLatentTokens} latent frames), {inferSteps} pingpong steps, seed={actualSeed}");
 
-        Logs.Info($"Stable Audio: {duration:0.00}s ({t} latent frames), {inferSteps} pingpong steps, seed={actualSeed}");
+        using Tensor noise = SeedGenerator.CreateNoise(new TensorShape(1, _config.IoChannels, _config.MaxLatentTokens), actualSeed);
+        using Tensor z = DenoisePingPong(noise, textEmbeds, duration, inferSteps,
+            step => SeedGenerator.CreateNoise(noise.Shape, actualSeed + step + 1), onProgress, cancel);
+        cancel.ThrowIfCancellationRequested();
+        (float[] left, float[] right) = DecodeAndTrim(z, 0, duration);
+        Logs.Info($"Stable Audio complete: {left.Length / (double)_config.SampleRate:0.00}s stereo, seed={actualSeed}");
+        return (left, right, _config.SampleRate, actualSeed);
+    }
 
-        Backend.PreloadWeights(_timingConditioner.EnumerateWeights());
-        Tensor timingToken = _timingConditioner.Embed(Backend, (float)duration);
-        Backend.FreeWeights(_timingConditioner.EnumerateWeights());
-
-        int lt = (int)textEmbeds.Shape[1];
-        Tensor condTokens = new(new TensorShape(1, lt + 1, _config.CondTokenDim), DType.F32);
-        Backend.Concat(condTokens, [textEmbeds, timingToken], dim: 1);
-
+    /// <summary>The Open Small trajectory from unit <paramref name="noise"/>: each step jumps to the clean estimate and adds the
+    /// fresh noise <paramref name="draw"/> returns for it. The caller owns the returned latent.</summary>
+    internal Tensor DenoisePingPong(Tensor noise, Tensor textEmbeds, double duration, int steps, Func<int, Tensor> draw,
+        Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
+    {
+        ThrowIfDisposed();
+        (Tensor condTokens, Tensor globalCond) = BuildConditioning(textEmbeds, 0, duration);
+        using Tensor ownedCond = condTokens, ownedGlobal = globalCond;
         StableAudioPingPongScheduler scheduler = new();
-        scheduler.SetTimesteps(inferSteps);
-
-        Tensor z = SeedGenerator.CreateNoise(new TensorShape(1, _config.IoChannels, t), actualSeed);
+        scheduler.SetTimesteps(steps);
 
         Backend.PreloadWeights(_dit.EnumerateWeights());
-        Stopwatch sw = Stopwatch.StartNew();
+        Tensor z = noise;
         try
         {
-            for (int i = 0; i < inferSteps; i++)
+            Stopwatch sw = Stopwatch.StartNew();
+            for (int i = 0; i < steps; i++)
             {
-                Tensor v = _dit.Forward(Backend, z, condTokens, timingToken, scheduler.Sigmas[i]);
-                Tensor fresh = SeedGenerator.CreateNoise(z.Shape, actualSeed + i + 1);
-                Tensor zNext = scheduler.Step(Backend, z, v, fresh, i);
-                v.Dispose();
-                fresh.Dispose();
-                z.Dispose();
-                z = zNext;
-                onProgress?.Invoke(new GenerationProgress(i + 1, inferSteps, sw.Elapsed.TotalMilliseconds));
+                cancel.ThrowIfCancellationRequested();
+                using Tensor v = _dit.Forward(Backend, z, condTokens, globalCond, scheduler.Sigmas[i]);
+                using Tensor fresh = draw(i);
+                Tensor next = scheduler.Step(Backend, z, v, fresh, i);
+                if (!ReferenceEquals(z, noise))
+                    z.Dispose();
+                z = next;
+                onProgress?.Invoke(new GenerationProgress(i + 1, steps, sw.Elapsed.TotalMilliseconds));
             }
+            Backend.Sync();
+            return z;
+        }
+        catch
+        {
+            if (!ReferenceEquals(z, noise))
+                z.Dispose();
+            throw;
         }
         finally
         {
-            condTokens.Dispose();
-            timingToken.Dispose();
+            Backend.FreeWeights(_dit.EnumerateWeights());
         }
-        Backend.Sync();
-        Backend.FreeWeights(_dit.EnumerateWeights());
-
-        Backend.PreloadWeights(_vae.EnumerateWeights());
-        Tensor pcm = _vae.Decode(Backend, z);
-        z.Dispose();
-        Backend.FreeWeights(_vae.EnumerateWeights());
-
-        int totalSamples = (int)pcm.Shape[2];
-        int keepSamples = Math.Min(totalSamples, (int)(duration * _config.SampleRate));
-        float[] left = TrimChannel(pcm, 0, keepSamples);
-        float[] right = TrimChannel(pcm, 1, keepSamples);
-        pcm.Dispose();
-
-        Logs.Info($"Stable Audio complete: {left.Length / (double)_config.SampleRate:0.00}s stereo, seed={actualSeed}");
-        return (left, right, _config.SampleRate, actualSeed);
     }
 
     /// <summary>Stable Audio Open 1.0 (<see cref="StableAudioDitConfig.Open1_0"/>): v-prediction EDM with classifier-free
@@ -144,6 +138,8 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         int seed, SamplerOptions? samplerOptions = null, Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         ThrowIfDisposed();
+        if (!_config.HasSecondsStart)
+            throw new InvalidOperationException("GenerateVPrediction runs Stable Audio Open 1.0; Open Small uses Generate.");
         int steps = sigmas.Length - 1;
         bool useCfg = cfgScale != 1.0f;
         (Tensor condTokens, Tensor globalCond) = BuildConditioning(textEmbeds, start, duration);
@@ -186,27 +182,30 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         }
     }
 
-    /// <summary>Open 1.0's conditioning. Cross-attention reads <see cref="StableAudioDitConfig.PromptTokens"/> prompt rows, then
-    /// the <c>seconds_start</c> and <c>seconds_total</c> tokens. The rows after the prompt's real tokens are zeros and stay in
-    /// the attention: the official DiT drops the cross-attention mask, so a zero key still takes its share of the softmax. The
-    /// global token is the two timing embeddings side by side.</summary>
+    /// <summary>The conditioning of both variants. Cross-attention reads <see cref="StableAudioDitConfig.PromptTokens"/> prompt rows,
+    /// then the timing tokens: <c>seconds_start</c> (Open 1.0 only) and <c>seconds_total</c>. The rows after the prompt's real tokens
+    /// are zeros and stay in the attention: the official DiT drops the cross-attention mask, so a zero key still takes its share of
+    /// the softmax. The global token is the timing embeddings side by side.</summary>
+    /// <param name="textEmbeds">The prompt's real tokens only, without padding.</param>
     internal (Tensor CrossTokens, Tensor Global) BuildConditioning(Tensor textEmbeds, double start, double duration)
     {
         ArgumentNullException.ThrowIfNull(textEmbeds);
-        if (!_config.HasSecondsStart || _startConditioner is null)
-            throw new InvalidOperationException("GenerateVPrediction needs a seconds_start conditioner (Stable Audio Open 1.0).");
+        if (_config.HasSecondsStart != (_startConditioner is not null))
+            throw new InvalidOperationException("The seconds_start conditioner belongs to Stable Audio Open 1.0 and is required there.");
         int promptRows = _config.PromptTokens, condDim = _config.CondTokenDim;
         int padRows = promptRows - (int)textEmbeds.Shape[1];
         if (padRows < 0)
-            throw new ArgumentException($"Stable Audio Open 1.0 reads at most {promptRows} prompt tokens; got {textEmbeds.Shape[1]}.", nameof(textEmbeds));
+            throw new ArgumentException($"This Stable Audio model reads at most {promptRows} prompt tokens; got {textEmbeds.Shape[1]}.", nameof(textEmbeds));
 
-        using Tensor startToken = EmbedSeconds(_startConditioner, start);
+        using Tensor? startToken = _startConditioner is null ? null : EmbedSeconds(_startConditioner, start);
         using Tensor totalToken = EmbedSeconds(_timingConditioner, duration);
-        Tensor cross = new(new TensorShape(1, promptRows + 2, condDim), DType.F32);
         using Tensor? padding = padRows > 0 ? new Tensor(new TensorShape(1, padRows, condDim), DType.F32) : null;
-        Backend.Concat(cross, padding is null ? [textEmbeds, startToken, totalToken] : [textEmbeds, padding, startToken, totalToken], dim: 1);
-        Tensor global = new(new TensorShape(1, 1, 2 * condDim), DType.F32);
-        Backend.Concat(global, [startToken, totalToken], dim: 2);
+        Tensor[] timing = startToken is null ? [totalToken] : [startToken, totalToken];
+        Tensor[] rows = padding is null ? [textEmbeds, .. timing] : [textEmbeds, padding, .. timing];
+        Tensor cross = new(new TensorShape(1, promptRows + timing.Length, condDim), DType.F32);
+        Backend.Concat(cross, rows, dim: 1);
+        Tensor global = new(new TensorShape(1, 1, timing.Length * condDim), DType.F32);
+        Backend.Concat(global, timing, dim: 2);
         return (cross, global);
     }
 
@@ -262,15 +261,6 @@ public sealed unsafe class StableAudioPipeline : DiffusionPipelineBase
         float[] samples = new float[keep];
         float* src = (float*)pcm.DataPointer + (long)channel * totalSamples + first;
         new ReadOnlySpan<float>(src, keep).CopyTo(samples);
-        return samples;
-    }
-
-    private static float[] TrimChannel(Tensor pcm, int channel, int keepSamples)
-    {
-        int totalSamples = (int)pcm.Shape[2];
-        float[] samples = new float[keepSamples];
-        float* src = (float*)pcm.DataPointer + (long)channel * totalSamples;
-        new ReadOnlySpan<float>(src, keepSamples).CopyTo(samples);
         return samples;
     }
 }
