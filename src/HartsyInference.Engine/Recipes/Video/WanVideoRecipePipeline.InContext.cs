@@ -32,24 +32,30 @@ public sealed partial class WanVideoRecipePipeline
         try
         {
             (promptEmbeds, negativeEmbeds) = EncodeWeightedPrompts(BerniniRequestRules.BuildPrompt(task, request.Prompt),
-                request.NegativePrompt ?? WanVideoRecipe.DefaultNegativePrompt);
+                string.IsNullOrWhiteSpace(request.NegativePrompt) ? WanVideoRecipe.DefaultNegativePrompt : request.NegativePrompt);
 
-            foreach (ReferenceVideo reference in request.ReferenceVideos ?? [])
+            try
             {
-                using Tensor clip = DecodeSource(reference.Video, settings.Fps, maxLongEdge, settings.Frames, cancel);
-                // The edit has the size and length of the video it edits.
-                if (videos.Count == 0) (frames, height, width) = ((int)clip.Shape[2], (int)clip.Shape[3], (int)clip.Shape[4]);
-                videos.Add(_pipeline.EncodeContextClip(clip));
-                cancel.ThrowIfCancellationRequested();
+                foreach (ReferenceVideo reference in request.ReferenceVideos ?? [])
+                {
+                    using Tensor clip = DecodeSource(reference.Video, settings.Fps, maxLongEdge, settings.Frames, cancel);
+                    // The edit has the size and length of the video it edits.
+                    if (videos.Count == 0) (frames, height, width) = ((int)clip.Shape[2], (int)clip.Shape[3], (int)clip.Shape[4]);
+                    videos.Add(_pipeline.EncodeContextClip(clip));
+                    cancel.ThrowIfCancellationRequested();
+                }
+                foreach (ImageData image in request.InitImage is null ? request.ReferenceImages ?? [] : [request.InitImage])
+                {
+                    using Tensor still = ResizeSource(image, maxLongEdge);
+                    if (task == BerniniTask.ImageEdit) (height, width) = ((int)still.Shape[3], (int)still.Shape[4]);
+                    images.Add(_pipeline.EncodeContextClip(still));
+                    cancel.ThrowIfCancellationRequested();
+                }
             }
-            foreach (ImageData image in request.InitImage is null ? request.ReferenceImages ?? [] : [request.InitImage])
+            finally
             {
-                using Tensor still = ResizeSource(image, maxLongEdge);
-                if (task == BerniniTask.ImageEdit) (height, width) = ((int)still.Shape[3], (int)still.Shape[4]);
-                images.Add(_pipeline.EncodeContextClip(still));
-                cancel.ThrowIfCancellationRequested();
+                _pipeline.ReleaseContextEncoder();
             }
-            if (videos.Count + images.Count > 0) _pipeline.ReleaseContextEncoder();
 
             Logs.Info($"[Bernini-R] {task}: {frames} frame(s) at {width}x{height}, {videos.Count} video(s), {images.Count} image(s).");
             VideoGenerationRequest inner = new VideoGenerationRequest

@@ -91,7 +91,7 @@ public sealed unsafe partial class WanVideoPipeline
         BlockStreamingScope? stream = null;
         IDisposable? textKv = null;
         WanVideoTransformer? active = null;
-        bool streamed = false;
+        bool streamed = false, completed = false;
         float[] scales = new float[branches.Count - 1];
         try
         {
@@ -122,17 +122,21 @@ public sealed unsafe partial class WanVideoPipeline
                 });
                 Backend.FreeActivations();
             }
-        }
-        catch
-        {
-            latents.Dispose();
-            throw;
+            completed = true;
         }
         finally
         {
             textKv?.Dispose();
             Backend.Sync();
             stream?.Dispose();
+            if (!completed)
+            {
+                latents.Dispose();
+                Backend.FreeActivations();
+                if (active is not null) Backend.FreeWeights(active.EnumerateWeights());
+                _loadedExpert = null;
+                _ditPin.Resident = false;
+            }
         }
         int width = wLat * _config.VaeSpatialCompression, height = hLat * _config.VaeSpatialCompression;
         ReleaseOrKeepTransformer(_vae is Wan21VaeDecoder decoder ? decoder.DecodePeakBytes(width, height)

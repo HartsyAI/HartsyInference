@@ -140,8 +140,34 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         Assert.True(resident.AsReadOnlySpan<float>().SequenceEqual(streamed.AsReadOnlySpan<float>()));
     }
 
+    /// <summary>A run stopped while either expert is loaded leaves neither expert's weights on the device.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void AStoppedPairReleasesItsWeights(int stopAfterStep)
+    {
+        using Fixture fixture = new();
+        IBackend proxy = BlockStreamingReleaseTests.RecordingBackend.Create(fixture.Backend, null!, out BlockStreamingReleaseTests.RecordingBackend recorder);
+        IBackend backend = ForwardingBackend.Create(fixture.Backend, intercept: proxy,
+            intercepted: new HashSet<string> { nameof(IBackend.PreloadWeights), nameof(IBackend.FreeWeights) });
+
+        Assert.Throws<OperationCanceledException>(() => Denoise(fixture, backend, BerniniTask.VideoEdit, 1, 0, pair: true, onProgress: progress =>
+        {
+            if (progress.Step == stopAfterStep) throw new OperationCanceledException();
+        }));
+
+        HashSet<Tensor> loaded = new(ReferenceEqualityComparer.Instance);
+        foreach ((string kind, List<Tensor> tensors) in recorder.Calls)
+        {
+            if (kind == nameof(IBackend.PreloadWeights)) loaded.UnionWith(tensors);
+            else loaded.ExceptWith(tensors);
+        }
+        Assert.Contains(recorder.Calls, call => call.Kind == nameof(IBackend.PreloadWeights));
+        Assert.Empty(loaded);
+    }
+
     private static Tensor Denoise(Fixture fixture, IBackend backend, BerniniTask task, int videos, int images, bool pair,
-        LowVramMode? streaming = null)
+        LowVramMode? streaming = null, Action<GenerationProgress>? onProgress = null)
     {
         WanVideoConfig config = pair ? Tiny with { BoundaryRatio = 0.875f } : Tiny;
         using WanVideoPipeline pipeline = new(backend, fixture.High, vae: null!, config, transformer2: pair ? fixture.Low : null)
@@ -154,7 +180,7 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         return pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, fixture.Noise.To(fixture.Noise.Device), new VideoGenerationRequest
         {
             Prompt = "", CfgScale = 4f, Width = 48, Height = 32, Steps = Meta.GetProperty("steps").GetInt32(), FlowShift = Meta.GetProperty("shift").GetSingle(),
-        }, guidance);
+        }, guidance, onProgress);
     }
 
     private void AssertClose(string what, Tensor expected, Tensor actual, double tolerance)
