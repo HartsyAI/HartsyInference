@@ -125,30 +125,65 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         backend.Sync();
         using CudaStream stream = new(nonBlocking: true);
         using CudaGraph graph = new(stream.Handle);
-        Exception? refused = null;
-        graph.Capture(() =>
-        {
-            Thread other = new(() =>
-            {
-                using Tensor weight = new(new TensorShape(1 << 16), DType.F32);
-                try
-                {
-                    neighbour.PreloadWeights([weight]);
-                    neighbour.FreeWeights([weight]);
-                }
-                catch (Exception ex)
-                {
-                    refused = ex;
-                }
-            });
-            other.Start();
-            Assert.True(other.Join(Budget), "the other thread hung during the capture");
-        }, CudaDriverApi.CU_STREAM_CAPTURE_MODE_GLOBAL);
+        string? refused = null;
+        graph.Capture(() => refused = UploadOnAnotherThread(neighbour), CudaDriverApi.CU_STREAM_CAPTURE_MODE_GLOBAL);
         Assert.True(refused is not null, "a global-mode capture let another thread allocate; the other-backend cases prove nothing");
         // The refusal is the capture rule, not a broken neighbour: the same upload succeeds once the capture has ended.
-        using Tensor after = new(new TensorShape(1 << 16), DType.F32);
-        neighbour.PreloadWeights([after]);
-        neighbour.FreeWeights([after]);
+        Assert.Null(UploadOnAnotherThread(neighbour));
+    }
+
+    /// <summary>The fix the detector guards: the backend's own capture leaves another thread's allocation alone, every time.</summary>
+    [CudaFact]
+    public void TheBackendsCaptureLetsAnotherThreadAllocateOnAnotherBackend()
+    {
+        using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
+        using CudaBackend neighbour = new(0, CudaPtxDirectory.Resolve());
+        using Tensor host = new(new TensorShape(256), DType.F32);
+        host.AsSpan<float>().Fill(0.5f);
+        using Tensor input = new(host.Shape, DType.F32), output = new(host.Shape, DType.F32);
+        backend.Tanh(input, host);
+        backend.Sync();
+        string? refused = "the capture delegate did not run";
+        object? graph = backend.CaptureGraph(() =>
+        {
+            backend.Scale(output, input, 2f);
+            refused = UploadOnAnotherThread(neighbour);
+        });
+        Assert.NotNull(graph);
+        try
+        {
+            Assert.True(refused is null, $"the backend's capture refused another backend's upload: {refused}");
+            backend.LaunchGraph(graph!);
+            backend.Sync();
+        }
+        finally
+        {
+            backend.DisposeGraph(graph!);
+        }
+    }
+
+    /// <summary>Uploads and frees a weight on <paramref name="neighbour"/> from a new thread and waits for it: null when the weight went
+    /// resident, else what went wrong (an upload the driver refuses can surface as a throw or as a skipped preload).</summary>
+    private static string? UploadOnAnotherThread(CudaBackend neighbour)
+    {
+        string? failure = null;
+        Thread other = new(() =>
+        {
+            using Tensor weight = new(new TensorShape(1 << 16), DType.F32);
+            try
+            {
+                neighbour.PreloadWeights([weight]);
+                if (!neighbour.IsWeightResident(weight)) failure = "the preload was skipped";
+                neighbour.FreeWeights([weight]);
+            }
+            catch (Exception ex)
+            {
+                failure = $"{ex.GetType().Name}: {ex.Message}";
+            }
+        });
+        other.Start();
+        Assert.True(other.Join(Budget), "the other thread hung");
+        return failure;
     }
 
     private static Qwen4Model Build(CudaBackend backend, bool graphs)

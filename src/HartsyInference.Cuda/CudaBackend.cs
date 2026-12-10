@@ -4155,7 +4155,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Every persistent leased workspace of this backend: the one place a new one is added, so graph release,
     /// the activations-freeing release and teardown cover it.</summary>
-    private HighWaterWorkspace[] Workspaces => [_int8V2Workspace, _decodePartials, _dp4aWorkspace];
+    private HighWaterWorkspace[] Workspaces => [.. ActivationWorkspaces, _dp4aWorkspace];
+
+    /// <summary>The workspaces an activation free gives back; the dp4a scratch outlives it, as it always has.</summary>
+    private HighWaterWorkspace[] ActivationWorkspaces => [_int8V2Workspace, _decodePartials];
 
     /// <summary>Drops the workspace leases of a graph that was disposed, reset or never finished capturing. While the
     /// stream still captures (an abort or end-capture that failed) the leases stay: a free issued now would be recorded
@@ -9479,7 +9482,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     protected override void OnActivationsFreeing()
     {
         StepGraphInvalidateForActivationFree();
-        foreach (HighWaterWorkspace workspace in Workspaces) workspace.ReleaseCurrent();
+        foreach (HighWaterWorkspace workspace in ActivationWorkspaces) workspace.ReleaseCurrent();
     }
 
     private void StepGraphInvalidateForActivationFree()
