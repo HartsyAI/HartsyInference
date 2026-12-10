@@ -232,11 +232,26 @@ The published pictures were made at shift 6.93, before BFL changed the default t
 
 The int8 distilled edit takes about 3.1 s a step; the rest of the wall clock is loading from a hard disk on a PC two other jobs were using.
 
+**RTX 4090, everything resident, 2026-12-10** (engine 7dcb3f4ba, Linux, 1024x1024, one process per picture). The step time is the mean from the
+second step on; the peak is the whole card, sampled every 200 ms. These are timings and a look at each picture, not a parity check.
+
+| Build | Steps, CFG | Text-to-image: step, wall, peak | Edit, one reference: step, wall, peak |
+|---|---|---|---|
+| Distilled, BF16 | 16, 1 | 0.37 s, 83 s, 13.7 GB | 0.77 s, 27 s, 14.9 GB |
+| Distilled, int8 | 16, 1 | 0.27 s, 12 s, 9.6 GB | 0.59 s, 20 s, 9.8 GB |
+| Base, BF16 | 25, 3.5 | 0.71 s, 66 s, 12.5 GB | 1.42 s, 59 s, 12.5 GB |
+| Base, int8 | 25, 3.5 | 0.52 s, 43 s, 9.0 GB | 1.10 s, 39 s, 9.1 GB |
+| Distilled, BF16, shift 16 | 16, 1 | 0.37 s, 16 s, 13.2 GB | 0.77 s, 27 s, 14.9 GB |
+| Base, BF16, shift 16 | 50, 4 | 0.71 s, 46 s, 12.1 GB | 1.43 s, 83 s, 12.1 GB |
+
+Wall clocks include loading, so a first run of a file is slower than a repeat. Every picture is normal, int8 and BF16 alike, and every edit keeps
+the dog, beach and sky and adds the red bandana. The upsampler did not run there.
+
 **Defect found by this run.** With one reference on a GPU, the encoded reference existed only on the device, and the activation
 sweep after the VAE phase dropped it, so the edit was conditioned on zeros and drew a different dog. The same comparison with BFL's
 published edit gave 14 dB. `Flux3EditGpuTests` guards the fix.
 
-**Not run:** the Base BF16 and both nvfp4 files, the shift and step-count A/B of rows 1 and 2, LoRA, layout boxes and inpainting on
+**Not run:** both nvfp4 files, LoRA, layout boxes and inpainting on
 real weights, and Vulkan.
 
 ## Engine mapping

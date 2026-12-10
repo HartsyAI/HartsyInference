@@ -151,7 +151,7 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
   upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
 - [ ] FLUX.3 Klein: choose the schedule shift and the Base steps and CFG. BFL's code moved to shift 16 and runs Base for 50 steps at CFG 4; the
-  engine, ComfyUI and diffusers use 6.93, and the engine runs Base for 25 steps at CFG 3.5. The pictures for the choice are a queued RTX 4090 job
+  engine, ComfyUI and diffusers use 6.93, and the engine runs Base for 25 steps at CFG 3.5. The RTX 4090 pictures for both settings exist; the choice is open
   ([gap table, rows 1 and 2](../Research/FLUX3_KLEIN_ARCHITECTURE.md#what-differs)). Also unrun on real weights: Vulkan, LoRA, layout boxes, inpainting.
 
 TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
