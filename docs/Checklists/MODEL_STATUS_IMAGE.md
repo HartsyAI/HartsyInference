@@ -596,8 +596,8 @@ Architecture and sources: [FLUX3_KLEIN_ARCHITECTURE.md](../Research/FLUX3_KLEIN_
   converter, LoRA mapping and merge tests; on real weights, the distilled DiT against BFL's own, the text-encoder taps against
   ComfyUI, and generations of both builds ([results](../Research/FLUX3_KLEIN_ARCHITECTURE.md#real-weights-2026-12-10)).
   **Not verified:** Vulkan, LoRA and layout boxes on real weights, and an A/B of the hoisted Flux.2 latent and VAE code on Flux.2,
-  Krea 2 and Lens. The schedule shift and Base step count still differ from BFL's current code; see the open rows of the
-  [gap analysis](../Research/FLUX3_KLEIN_ARCHITECTURE.md#what-differs).
+  Krea 2 and Lens. The schedule shift and Base's steps and CFG differ from BFL's current code on purpose; see the
+  [comparison](../Research/FLUX3_KLEIN_ARCHITECTURE.md#shift-and-base-steps).
 
 ### Open Vision Banana
 

@@ -150,13 +150,12 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] One VRAM reserve for a streamed model on Windows: `BlockStreamingScope` plans with the model's own activation reserve, and the CUDA preload
   separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
   upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
-- [ ] FLUX.3 Klein: choose the schedule shift and the Base steps and CFG. BFL's code moved to shift 16 and runs Base for 50 steps at CFG 4; the
-  engine, ComfyUI and diffusers use 6.93, and the engine runs Base for 25 steps at CFG 3.5. The RTX 4090 pictures for both settings exist; the choice is open
-  ([gap table, rows 1 and 2](../Research/FLUX3_KLEIN_ARCHITECTURE.md#what-differs)). Also unrun on real weights: Vulkan, LoRA, layout boxes, inpainting.
+- [ ] FLUX.3 Klein on real weights: Vulkan, LoRA, layout boxes and inpainting have not run.
 - [ ] Tiled VAE decoding shifts the colours. FLUX.2 Klein 4B at 768², RTX 3060, 2026-12-10: the same latent decoded whole and in tiles
   (`vram.vaeFullres` true and false) differs by 6.98 levels on average, mean RGB 104.3/164.4/133.3 against 110.6/164.0/127.9. `VaeDecoder` picks
-  by free memory, so a loaded model can change colour from one run to the next: the third of three identical requests did. Suspect: GroupNorm
-  takes its statistics per tile. Decode whole whenever freeing the denoiser makes room, and share the statistics between tiles otherwise.
+  by free memory, so a loaded model can change colour from one run to the next: the third of three identical requests did. GroupNorm and
+  the mid-block attention see one tile instead of the picture. First step: free a kept denoiser and decode whole when that makes room. Then, for pictures
+  that cannot be decoded whole, share the GroupNorm statistics and the attention between tiles.
 
 TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
 Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).

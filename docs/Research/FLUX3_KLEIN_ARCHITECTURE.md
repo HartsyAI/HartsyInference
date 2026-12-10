@@ -24,8 +24,8 @@ agree too.
 
 | # | Subject | BFL | Engine | Plan |
 |---|---|---|---|---|
-| 1 | Schedule shift | 16.0 since 2026-10-17 (62e90b9, "minor inference param change"); 6.93 at release | 6.93, as ComfyUI and diffusers still have | Real-weight A/B, then pick the default; a request's sigma shift already overrides it |
-| 2 | Base defaults | 50 steps; CFG 4 in the code and README, 3.5 on the card | 25 steps, CFG 3.5 (ComfyUI template) | Decide with the A/B in row 1 |
+| 1 | Schedule shift | 16.0 since 2026-10-17 (62e90b9, "minor inference param change"); 6.93 at release | 6.93, as ComfyUI and diffusers still have | **Kept at 6.93** after the [comparison](#shift-and-base-steps) below; a request's sigma shift overrides it |
+| 2 | Base defaults | 50 steps; CFG 4 in the code and README, 3.5 on the card | 25 steps, CFG 3.5 (ComfyUI template) | **Kept at 25 and 3.5** after the same comparison |
 | 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | **Done:** `Flux3References`, byte-equal to BFL |
 | 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | **Done:** `Flux3References`, byte-equal to BFL |
 | 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | **Done:** a table written at the end of the prompt is read as BFL reads it and kept as typed |
@@ -216,7 +216,7 @@ transformers than the PC has, so the text and reference tokens are the engine's:
 | The engine's velocities against BFL's DiT on the same latents, that edit, 16 steps, BF16 | relative L2 0.62e-2 to 0.91e-2 at steps 0 to 14, 1.89e-2 at step 15 |
 | Text states against ComfyUI 9d1abc0's encoder, BF16 on the CPU, one 246-token prompt | relative L2 1.4e-3 over the eight taps, 6.4e-3 on the padding rows |
 
-The published pictures were made at shift 6.93, before BFL changed the default to 16, so they cannot settle row 1.
+The published pictures were made at shift 6.93, before BFL changed the default to 16.
 
 **Generations at 1024x1024.** The pictures follow their captions; the edits keep the photo and add only what was asked:
 
@@ -249,6 +249,23 @@ second step on; the peak is the whole card, sampled every 200 ms. These are timi
 
 Wall clocks include loading, so a first run of a file is slower than a repeat. Every picture is normal, int8 and BF16 alike, and every edit keeps
 the dog, beach and sky and adds the red bandana. The upsampler did not run there.
+
+#### Shift and Base steps
+
+BF16 on the RTX 4090, 1024x1024, the same seed and caption in each pair: one text-to-image (`man_dog`, seed 7) and one edit (`3_bandana`, seed 22). The last
+column is the mean difference from the input photo outside the bandana, so lower keeps the photo better.
+
+| Build | Settings | Time of the steps, text-to-image / edit | Edit against the photo |
+|---|---|---|---|
+| Distilled | shift 6.93 (default) | 5.9 s / 12.3 s | 5.10 levels |
+| Distilled | shift 16 | 5.9 s / 12.4 s | 4.44 levels |
+| Base | shift 6.93, 25 steps, CFG 3.5 (default) | 18 s / 35 s | 2.12 levels |
+| Base | shift 16, 50 steps, CFG 4 | 35 s / 71 s | 2.10 levels |
+
+By eye all eight are clean: the same scene in each pair, correct hands, legs and leash, only the bandana added in the edits. Shift 16 changes details
+(the walker's pose, trees, houses) and neither side is better. So the defaults stay, which ComfyUI and diffusers share for the shift, and Base keeps half
+the run time. One prompt and one seed per case cannot show a small quality difference. BFL's settings are `--sigma-shift 2.7725887` (the natural logarithm
+of 16), and for Base also `--steps 50 --cfg 4`.
 
 **Defect found by this run.** With one reference on a GPU, the encoded reference existed only on the device, and the activation
 sweep after the VAE phase dropped it, so the edit was conditioned on zeros and drew a different dog. The same comparison with BFL's
