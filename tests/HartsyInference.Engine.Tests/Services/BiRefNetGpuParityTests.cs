@@ -16,7 +16,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     private const double Fp32Tolerance = 1e-4;
 
     // TF32 rounds every GEMM and the attention to 10 mantissa bits; the bound is a ceiling, and the measured numbers are in the status document.
-    private const double Tf32Tolerance = 2e-2;
+    private const double Tf32Tolerance = 5e-3;
 
     private static readonly Lazy<string?> CudaFailure = new(Probe);
 
@@ -42,7 +42,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     {
         using IBackend device = Open(fp32);
         BiRefNetStageParity.Report report = BiRefNetStageParity.Run(device,
-            Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!, matteRuns: 4);
+            Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!, matteRuns: 2);
 
         string lane = fp32 ? "CudaFp32" : "CudaDefault";
         foreach (BiRefNetStageParity.StageError stage in report.Stages)

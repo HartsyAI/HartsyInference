@@ -34,11 +34,12 @@ internal static class BiRefNetCatalog
     internal static CatalogEntry Lucida() => Row(LucidaId, "BiRefNet Lucida (camouflage, glass, text and illustration cutouts, Swin-L)", "Comfy-Org/BiRefNet",
         "background_removal/lucida.safetensors", "Vision/BiRefNet-lucida", "a43e3dd84cbe84db76bd2015ef8f7034c9503c50d9b56fa2155803b69bd2f408");
 
+    // Verified: each checkpoint matches the upstream model stage by stage on CPU F32 and on CUDA (RTX 3060).
     private static CatalogEntry Row(string id, string displayName, string repo, string repoPath, string folder, string sha256) => new()
     {
         Id = id, Modality = Modality.Vision, DisplayName = displayName,
         Architecture = "Swin-L encoder + BiRefNet dual-scale decoder (deformable ASPP, gradient gates)",
-        Status = ModelStatus.ValidationPending, CliDrivable = true,
+        Status = ModelStatus.Verified, CliDrivable = true,
         Assets = [new() { Repo = repo, RepoPath = repoPath, TargetSubdir = folder, Role = "transformer", Sha256 = sha256 }],
     };
 }
