@@ -1,13 +1,18 @@
+using System.Reflection;
 using System.Text.Json;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Engine;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Engine.Features;
-using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
+using HartsyInference.Engine;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
@@ -17,6 +22,25 @@ public sealed class Ideogram46RecipeTests
 {
     private static readonly string[] SharedKeys = ["embed_image_indicator.weight", "llm_cond_proj.weight", "layers.0.attention.qkv.weight"];
     private readonly Ideogram4Recipe _recipe = new();
+
+    /// <summary>The prompt's token ids against the released tokenizer (<c>tests/python-reference/dump_ideogram46_tokens.py</c>): plain and JSON prompts,
+    /// text-to-image and edits, which leave out the assistant turn.</summary>
+    [Fact]
+    public void PromptTokensMatchTheReleasedTokenizer()
+    {
+        using Qwen3Tokenizer tokenizer = new(Ideogram4Config.V46.MaxTextTokens);
+        Ideogram4RecipePipeline pipeline = new(null!, tokenizer, null!, null!, null, []);
+        MethodInfo encode = typeof(Ideogram4RecipePipeline).GetMethod("EncodePrompt", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo trim = typeof(Ideogram4RecipePipeline).GetMethod("WithoutAssistantTurn", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        using JsonDocument cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Ideogram46", "tokens.json")));
+        foreach (JsonElement item in cases.RootElement.EnumerateArray())
+        {
+            (WeightedTokenSequence prompt, _) =
+                ((WeightedTokenSequence, RegionalPlan?))encode.Invoke(pipeline, [item.GetProperty("prompt").GetString()!, 1024, 1024, 12])!;
+            if (item.GetProperty("edit").GetBoolean()) prompt = (WeightedTokenSequence)trim.Invoke(pipeline, [prompt])!;
+            Assert.Equal(item.GetProperty("ids").EnumerateArray().Select(id => id.GetInt32()), prompt.Tokens);
+        }
+    }
 
     [Theory]
     [InlineData("")]
