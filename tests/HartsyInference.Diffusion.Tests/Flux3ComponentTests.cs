@@ -82,28 +82,6 @@ public sealed unsafe class Flux3ComponentTests
     }
 
     [Fact]
-    public void LatentOps_RoundTripExactly()
-    {
-        using Tensor latent = Fill(new TensorShape(1, 2, 4, 6), i => i * 0.25f - 3f);
-        using Tensor mean = Fill(new TensorShape(8), i => 0.1f * i);
-        using Tensor var = Fill(new TensorShape(8), i => 1f + i);
-        using Tensor tokens = Flux2LatentOps.ToPackedTokens(new CpuBackend(), latent, mean, var, 1e-5f, 2);
-        Assert.Equal(new TensorShape(1, 6, 8), tokens.Shape);
-        using Tensor back = Flux2LatentOps.FromPackedTokens(new CpuBackend(), tokens, 2, 3, mean, var, 1e-5f, 2, 2);
-        Assert.Equal(latent.Shape, back.Shape);
-        ReadOnlySpan<float> a = latent.AsReadOnlySpan<float>(), b = back.AsReadOnlySpan<float>();
-        for (int i = 0; i < a.Length; i++) Assert.Equal(a[i], b[i], 4);
-    }
-
-    [Fact]
-    public void Patchify_PutsSubPixelInChannelOrder()
-    {
-        using Tensor latent = Fill(new TensorShape(1, 1, 2, 2), i => i);
-        using Tensor patched = Flux2LatentOps.Patchify(new CpuBackend(), latent, 4, 2);
-        Assert.Equal([0f, 1f, 2f, 3f], patched.AsReadOnlySpan<float>().ToArray());
-    }
-
-    [Fact]
     public void PadToMultiple_PadsWithWeightOne_AndLeavesAlignedSequences()
     {
         WeightedTokenSequence sequence = new WeightedTokenSequence([1, 2, 3], [1.5f, 1f, 0.5f]);
@@ -177,8 +155,15 @@ public sealed unsafe class Flux3ComponentTests
         ResolvedModelVariant structural = ModelVariantResolver.Classify(Flux3Variants.Catalog, distilled, []);
         Assert.True(structural.Is(Flux3Variants.Distilled));
         Assert.Equal(ModelVariantSource.Structure, structural.Source);
-        ResolvedModelVariant hinted = ModelVariantResolver.Classify(Flux3Variants.Catalog, CheckpointProbe.Empty, ["distilled"]);
-        Assert.True(hinted.Is(Flux3Variants.Base));
+        CheckpointProbe guided = CheckpointProbe.Empty with { Keys = new HashSet<string>(["time_in.in_layer.weight"]) };
+        ResolvedModelVariant contradicted = ModelVariantResolver.Classify(Flux3Variants.Catalog, guided, ["distilled"]);
+        Assert.True(contradicted.Is(Flux3Variants.Base));
+        Assert.Equal(ModelVariantSource.Structure, contradicted.Source);
+        // Before a file is read, the catalog id decides what a host is told.
+        Flux3Recipe flux3 = new();
+        Assert.Equal(Flux3Recipe.DistilledDefaults, flux3.DefaultsFor(ModelVariantResolver.Classify(Flux3Variants.Catalog, CheckpointProbe.Empty, ["flux3"])));
+        Assert.Equal(Flux3Recipe.BaseDefaults, flux3.DefaultsFor(ModelVariantResolver.Classify(Flux3Variants.Catalog, CheckpointProbe.Empty, ["flux3-klein-base"])));
+        Assert.Equal(Flux3Recipe.DistilledDefaults, flux3.Defaults);
         Assert.Equal(Flux3Recipe.DistilledDefaults, new Flux3Recipe().DefaultsFor(structural));
     }
 

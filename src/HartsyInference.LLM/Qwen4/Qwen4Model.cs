@@ -752,10 +752,20 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
-        if (T == 1 && streams is null && imageRows is null && positions is null)
+        // After an image the text positions run behind the row index, so they are spelled out on all three axes.
+        if (positions is null && st.PositionDelta != 0) positions = TextPositions(start + st.PositionDelta, T);
+        if (T == 1 && streams is null && imageRows is null)
         {
-            PrepareDecodeStep(st);
-            if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+            // The step graph and the device position place the row at st.Length; a step an image moved off it runs eagerly at its positions.
+            if (positions is null)
+            {
+                PrepareDecodeStep(st);
+                if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+            }
+            else
+            {
+                StepGraphStats.PositionOffsetSteps++;
+            }
             StepGraphStats.EagerSteps++;
         }
         Tensor? x = null;
@@ -773,6 +783,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             Tensor finalRows;
             using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
                 (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
+            if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
             using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
         }
         catch
@@ -842,6 +853,24 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             x.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Axis-major positions of <paramref name="count"/> text rows from <paramref name="first"/>: the same index on all three axes.</summary>
+    private static int[] TextPositions(int first, int count)
+    {
+        int[] positions = new int[3 * count];
+        for (int a = 0; a < 3; a++)
+            for (int t = 0; t < count; t++) positions[a * count + t] = first + t;
+        return positions;
+    }
+
+    /// <summary>The position the next text row takes after rows rotated by <paramref name="positions"/>: one past the highest on any axis,
+    /// as the reference's <c>get_rope_index</c> resumes text after an image.</summary>
+    private static int NextPosition(int[] positions)
+    {
+        int max = -1;
+        foreach (int p in positions) max = Math.Max(max, p);
+        return max + 1;
     }
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>

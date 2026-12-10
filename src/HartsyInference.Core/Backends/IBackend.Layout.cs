@@ -40,6 +40,8 @@ public partial interface IBackend
     /// class and recurses until the stack ends.</remarks>
     static unsafe void ChwF32ToHwcU8Reference(Tensor output, Tensor input)
     {
+        if (input.DType != DType.F32 || output.DType != DType.U8)
+            throw new NotSupportedException($"The host ChwF32ToHwcU8 takes F32 to U8; got {input.DType} to {output.DType}.");
         int height = (int)input.Shape[2], width = (int)input.Shape[3];
         long hw = (long)height * width;
         float* ip = (float*)input.DataPointer;

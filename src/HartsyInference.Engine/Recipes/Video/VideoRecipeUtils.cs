@@ -462,7 +462,7 @@ internal static class VideoRecipeUtils
         ArgumentNullException.ThrowIfNull(loaders);
         (Dictionary<string, Tensor> vaeWeightsRaw, CheckpointSource vaeSource) = LanceCheckpointConverter.LoadVae(vaePath);
         loaders.Add(vaeSource);
-        Dictionary<string, Tensor> vaeWeights = VaePrecisionHelper.CastVaeWeights(vaeWeightsRaw, DType.F32);
+        Dictionary<string, Tensor> vaeWeights = TensorCasts.EnsureF32(vaeWeightsRaw, loaders);
         if (isWan21)
         {
             Wan21VaeDecoder wan21Decoder = new Wan21VaeDecoder(computeDtype: wan21DecodeDtype);

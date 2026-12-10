@@ -115,8 +115,7 @@ public sealed class Fibo2Recipe : IArchitectureRecipe
             Logs.Info($"[Fibo2Recipe] DiT file: {context.CheckpointPath}");
             owned.Add(source);
             // Hints are validated and their backends named here, before HalfPrecisionWeights drops them.
-            foreach (string backend in Fibo2AttentionHints.Requested(source.Weights))
-                Logs.Warning(Fibo2AttentionHints.Describe(backend));
+            CheckpointAttentionHints.Warn(source.Weights, "Fibo2Recipe");
             Dictionary<string, Tensor> dit = Fibo2WeightPreparation.HalfPrecisionWeights(source.Weights, owned);
             bool quantized = Fibo2WeightPreparation.HasPackedWeights(dit);
             // A packed int8 weight no executing device can read widens here, not inside the first GEMM.

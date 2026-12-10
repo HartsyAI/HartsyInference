@@ -252,19 +252,29 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             }
 
             Tensor states = new Tensor(new TensorShape(seqLen, _hiddenSize), DType.F32);
-            long bytes = (long)seqLen * _hiddenSize * sizeof(float);
-            Buffer.MemoryCopy((void*)hidden.DataPointer, (void*)states.DataPointer, bytes, bytes);
-            // SwarmUI's CondScale: encode at weight 1, then scale each token's row, right-aligned
-            // (SwarmText.py:256-271). Right-alignment is exactly right here because MiniMaxH3TextEncoding appends
-            // the user prompt LAST — every condition label and vision block precedes it — so the weights land on
-            // the prompt's own rows and the conditioning ahead of them is left at 1.
-            if (presentation.PromptWeights is float[] promptWeights
-                && Prompting.CondTokenWeights.ScaleRightAligned(backend, states, promptWeights) is Tensor scaled)
+            try
             {
-                states.Dispose();
-                states = scaled;
+                long bytes = (long)seqLen * _hiddenSize * sizeof(float);
+                Buffer.MemoryCopy((void*)hidden.DataPointer, (void*)states.DataPointer, bytes, bytes);
+                // SwarmUI's CondScale: encode at weight 1, then scale each token's row, right-aligned
+                // (SwarmText.py:256-271). Right-alignment is exactly right here because MiniMaxH3TextEncoding appends
+                // the user prompt LAST — every condition label and vision block precedes it — so the weights land on
+                // the prompt's own rows and the conditioning ahead of them is left at 1.
+                if (presentation.PromptWeights is float[] promptWeights
+                    && Prompting.CondTokenWeights.ScaleRightAligned(backend, states, promptWeights) is Tensor scaled)
+                {
+                    states.Dispose();
+                    states = scaled;
+                }
+                return new Result { HiddenStates = states, TagRuns = ToTupleRuns(presentation.TagRuns) };
             }
-            return new Result { HiddenStates = states, TagRuns = ToTupleRuns(presentation.TagRuns) };
+            catch
+            {
+                // A fault while the copy materializes or the CondScale runs must not leave the copy (or its scaled
+                // replacement, should anything after the swap throw) behind.
+                states.Dispose();
+                throw;
+            }
         }
         finally
         {
@@ -643,87 +653,138 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             TensorShape queryHeadShape = new TensorShape(1, queryHeads, seqLen, headDim);
             TensorShape kvHeadShape = new TensorShape(1, kvHeads, seqLen, headDim);
 
-            Tensor preAttn = new Tensor(hiddenShape, DType.F32);
-            backend.RmsNorm(preAttn, hidden, _inputNorm!, owner._rmsNormEps);
+            // Each temporary is released where it always was; a slot is cleared at that point, so a fault anywhere in the layer
+            // releases exactly the temporaries still held (the catch below) and none twice. The success path is unchanged.
+            Tensor? preAttn = null, qFlat = null, kFlat = null, vFlat = null, qMh = null, kMh = null, vMh = null;
+            Tensor? qNormed = null, kNormed = null, attnOut = null, attnFlat = null, attnProj = null, afterAttn = null;
+            Tensor? preMlp = null, gate = null, up = null, activated = null, gated = null, mlpOut = null, result = null;
+            try
+            {
+                preAttn = new Tensor(hiddenShape, DType.F32);
+                backend.RmsNorm(preAttn, hidden, _inputNorm!, owner._rmsNormEps);
 
-            Tensor qFlat = new Tensor(queryShape, DType.F32);
-            Tensor kFlat = new Tensor(kvShape, DType.F32);
-            Tensor vFlat = new Tensor(kvShape, DType.F32);
-            _query!.Forward(backend, qFlat, preAttn, dequantScratch);
-            _key!.Forward(backend, kFlat, preAttn, dequantScratch);
-            _value!.Forward(backend, vFlat, preAttn, dequantScratch);
-            preAttn.Dispose();
+                qFlat = new Tensor(queryShape, DType.F32);
+                kFlat = new Tensor(kvShape, DType.F32);
+                vFlat = new Tensor(kvShape, DType.F32);
+                _query!.Forward(backend, qFlat, preAttn, dequantScratch);
+                _key!.Forward(backend, kFlat, preAttn, dequantScratch);
+                _value!.Forward(backend, vFlat, preAttn, dequantScratch);
+                preAttn.Dispose();
+                preAttn = null;
 
-            Tensor qMh = new Tensor(queryHeadShape, DType.F32);
-            Tensor kMh = new Tensor(kvHeadShape, DType.F32);
-            Tensor vMh = new Tensor(kvHeadShape, DType.F32);
-            backend.Permute0213(qMh, qFlat, seqLen, queryHeads, headDim);
-            backend.Permute0213(kMh, kFlat, seqLen, kvHeads, headDim);
-            backend.Permute0213(vMh, vFlat, seqLen, kvHeads, headDim);
-            qFlat.Dispose();
-            kFlat.Dispose();
-            vFlat.Dispose();
+                qMh = new Tensor(queryHeadShape, DType.F32);
+                kMh = new Tensor(kvHeadShape, DType.F32);
+                vMh = new Tensor(kvHeadShape, DType.F32);
+                backend.Permute0213(qMh, qFlat, seqLen, queryHeads, headDim);
+                backend.Permute0213(kMh, kFlat, seqLen, kvHeads, headDim);
+                backend.Permute0213(vMh, vFlat, seqLen, kvHeads, headDim);
+                qFlat.Dispose();
+                qFlat = null;
+                kFlat.Dispose();
+                kFlat = null;
+                vFlat.Dispose();
+                vFlat = null;
 
-            Tensor qNormed = new Tensor(queryHeadShape, DType.F32);
-            Tensor kNormed = new Tensor(kvHeadShape, DType.F32);
-            backend.RmsNorm(qNormed, qMh, _queryNorm!, owner._rmsNormEps);
-            backend.RmsNorm(kNormed, kMh, _keyNorm!, owner._rmsNormEps);
-            qMh.Dispose();
-            kMh.Dispose();
-            qMh = qNormed;
-            kMh = kNormed;
+                qNormed = new Tensor(queryHeadShape, DType.F32);
+                kNormed = new Tensor(kvHeadShape, DType.F32);
+                backend.RmsNorm(qNormed, qMh, _queryNorm!, owner._rmsNormEps);
+                backend.RmsNorm(kNormed, kMh, _keyNorm!, owner._rmsNormEps);
+                qMh.Dispose();
+                kMh.Dispose();
+                qMh = qNormed;
+                kMh = kNormed;
+                qNormed = null;
+                kNormed = null;
 
-            backend.Rotary(RotaryCall.HeadMajor(qMh, ropeCos, ropeSin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, headDim));
-            backend.Rotary(RotaryCall.HeadMajor(kMh, ropeCos, ropeSin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, headDim));
+                backend.Rotary(RotaryCall.HeadMajor(qMh, ropeCos, ropeSin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, headDim));
+                backend.Rotary(RotaryCall.HeadMajor(kMh, ropeCos, ropeSin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, headDim));
 
-            Tensor attnOut = new Tensor(queryHeadShape, DType.F32);
-            // Causal grouped-query attention: K and V keep their kvHeads, no score mask is built.
-            backend.FlashAttention(attnOut, qMh, kMh, vMh, seqLen, queryHeads / kvHeads, causal: true,
-                qOffset: 0, scale: 1.0f / MathF.Sqrt(headDim));
-            qMh.Dispose();
-            kMh.Dispose();
-            vMh.Dispose();
+                attnOut = new Tensor(queryHeadShape, DType.F32);
+                // Causal grouped-query attention: K and V keep their kvHeads, no score mask is built.
+                backend.FlashAttention(attnOut, qMh, kMh, vMh, seqLen, queryHeads / kvHeads, causal: true,
+                    qOffset: 0, scale: 1.0f / MathF.Sqrt(headDim));
+                qMh.Dispose();
+                qMh = null;
+                kMh.Dispose();
+                kMh = null;
+                vMh.Dispose();
+                vMh = null;
 
-            Tensor attnFlat = new Tensor(queryShape, DType.F32);
-            // permute(0,2,1,3) is its own inverse with the sequence and head arguments swapped.
-            backend.Permute0213(attnFlat, attnOut, queryHeads, seqLen, headDim);
-            attnOut.Dispose();
+                attnFlat = new Tensor(queryShape, DType.F32);
+                // permute(0,2,1,3) is its own inverse with the sequence and head arguments swapped.
+                backend.Permute0213(attnFlat, attnOut, queryHeads, seqLen, headDim);
+                attnOut.Dispose();
+                attnOut = null;
 
-            Tensor attnProj = new Tensor(hiddenShape, DType.F32);
-            _out!.Forward(backend, attnProj, attnFlat, dequantScratch);
-            attnFlat.Dispose();
+                attnProj = new Tensor(hiddenShape, DType.F32);
+                _out!.Forward(backend, attnProj, attnFlat, dequantScratch);
+                attnFlat.Dispose();
+                attnFlat = null;
 
-            Tensor afterAttn = new Tensor(hiddenShape, DType.F32);
-            backend.Add(afterAttn, hidden, attnProj);
-            attnProj.Dispose();
+                afterAttn = new Tensor(hiddenShape, DType.F32);
+                backend.Add(afterAttn, hidden, attnProj);
+                attnProj.Dispose();
+                attnProj = null;
 
-            Tensor preMlp = new Tensor(hiddenShape, DType.F32);
-            backend.RmsNorm(preMlp, afterAttn, _postAttnNorm!, owner._rmsNormEps);
+                preMlp = new Tensor(hiddenShape, DType.F32);
+                backend.RmsNorm(preMlp, afterAttn, _postAttnNorm!, owner._rmsNormEps);
 
-            TensorShape mlpShape = new TensorShape(1, seqLen, owner._intermediateSize);
-            Tensor gate = new Tensor(mlpShape, DType.F32);
-            Tensor up = new Tensor(mlpShape, DType.F32);
-            _gate!.Forward(backend, gate, preMlp, dequantScratch);
-            _up!.Forward(backend, up, preMlp, dequantScratch);
-            preMlp.Dispose();
+                TensorShape mlpShape = new TensorShape(1, seqLen, owner._intermediateSize);
+                gate = new Tensor(mlpShape, DType.F32);
+                up = new Tensor(mlpShape, DType.F32);
+                _gate!.Forward(backend, gate, preMlp, dequantScratch);
+                _up!.Forward(backend, up, preMlp, dequantScratch);
+                preMlp.Dispose();
+                preMlp = null;
 
-            Tensor activated = new Tensor(mlpShape, DType.F32);
-            backend.Silu(activated, gate);
-            gate.Dispose();
-            Tensor gated = new Tensor(mlpShape, DType.F32);
-            backend.Mul(gated, activated, up);
-            activated.Dispose();
-            up.Dispose();
+                activated = new Tensor(mlpShape, DType.F32);
+                backend.Silu(activated, gate);
+                gate.Dispose();
+                gate = null;
+                gated = new Tensor(mlpShape, DType.F32);
+                backend.Mul(gated, activated, up);
+                activated.Dispose();
+                activated = null;
+                up.Dispose();
+                up = null;
 
-            Tensor mlpOut = new Tensor(hiddenShape, DType.F32);
-            _down!.Forward(backend, mlpOut, gated, dequantScratch);
-            gated.Dispose();
+                mlpOut = new Tensor(hiddenShape, DType.F32);
+                _down!.Forward(backend, mlpOut, gated, dequantScratch);
+                gated.Dispose();
+                gated = null;
 
-            Tensor result = new Tensor(hiddenShape, DType.F32);
-            backend.Add(result, afterAttn, mlpOut);
-            afterAttn.Dispose();
-            mlpOut.Dispose();
-            return result;
+                result = new Tensor(hiddenShape, DType.F32);
+                backend.Add(result, afterAttn, mlpOut);
+                afterAttn.Dispose();
+                afterAttn = null;
+                mlpOut.Dispose();
+                mlpOut = null;
+                return result;
+            }
+            catch
+            {
+                preAttn?.Dispose();
+                qFlat?.Dispose();
+                kFlat?.Dispose();
+                vFlat?.Dispose();
+                qMh?.Dispose();
+                kMh?.Dispose();
+                vMh?.Dispose();
+                qNormed?.Dispose();
+                kNormed?.Dispose();
+                attnOut?.Dispose();
+                attnFlat?.Dispose();
+                attnProj?.Dispose();
+                afterAttn?.Dispose();
+                preMlp?.Dispose();
+                gate?.Dispose();
+                up?.Dispose();
+                activated?.Dispose();
+                gated?.Dispose();
+                mlpOut?.Dispose();
+                result?.Dispose();
+                throw;
+            }
         }
 
         public void Dispose()

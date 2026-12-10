@@ -85,6 +85,8 @@ public partial interface IBackend
     /// <summary>Copies a RESIDENT tensor's data to dst WITHOUT freeing/detaching its buffer, unlike a normal <c>DataPointer</c> read.</summary>
     unsafe void ReadResidentInto(Tensor src, float[] dst)
     {
+        if (src.DType != DType.F32 || dst.Length > src.ElementCount)
+            throw new ArgumentException($"ReadResidentInto copies {dst.Length} F32 values; the tensor is {src.DType} {src.Shape}.", nameof(src));
         new Span<float>((void*)src.DataPointer, dst.Length).CopyTo(dst);
     }
 
