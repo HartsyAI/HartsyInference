@@ -84,7 +84,13 @@ engine does not.
 
 On an RTX 3060 (2026-12-10, engine efebc5c33, `q4_k`) it wrote full captions for three of BFL's examples: text only in 22.8 s, one
 reference in 24.1 s, two locked boxes in 15.0 s with both boxes kept exactly. The structure matches BFL's published captions and the
-words differ. Not run: `native`, `q8_0`, `q6_k`, `q5_k`, and a comparison with BFL's Python on the same weights.
+words differ.
+
+End to end on the same card (2026-12-10, engine 3df7050ef plus the pipeline release that #1755 merged), `hartsy image -m flux3 --prompt-upsampler
+default` on a one-line prompt, 1024x1024, int8: the automatic precision was `q6_k`, the caption took 118 s on a PC other jobs kept busy, and the
+picture 119 s. The card peaked at 9.1 GB in use while the caption was written, fell back to 1.4 GB, about what the desktop takes, before the
+image model loaded, and peaked at 9.4 GB in the image model. Not run: `native`, `q8_0`, `q5_k`, and a comparison with BFL's Python on the same
+weights.
 
 ### Other FLUX 3 open weights
 
