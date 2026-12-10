@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.478
+
+- Ideogram 4.6 dev (gated weights, Ideogram 4.6 Non-Commercial licence: serving the model to others needs an agreement with Ideogram) runs text-to-image and editing with reference images through `hartsy image -m ideogram4.6-dev` (`--reference-image`, optional `--magic-prompt`), with edits that match Ideogram's own code at 45 to 49 dB; a 1024x1024 image takes about 15 s on an RTX 4090 once the files are in memory, and it streams on a 12 GB card.
+
 ## alpha.476
 
 - BiRefNet foreground mattes now cover 20 checkpoints through `hartsy vision -m birefnet` (and `birefnet-lucida`, `birefnet-lite`, `birefnet-hr`, `birefnet-dynamic`, `birefnet-v2-dis5k` and more), the API and `VisionService`: 16 of v1 (Swin, MIT) and 4 of v2 (DINOv3 backbone, DINOv3 License). Ten of them match the upstream PyTorch code on real weights on CPU and CUDA; the other ten are checked by file header only. On an RTX 3060 a v1 image takes about 0.6 s instead of 19 s, and Depth Anything, MoGe and Grounding DINO gain from the same device resizes and window moves with byte-identical output.

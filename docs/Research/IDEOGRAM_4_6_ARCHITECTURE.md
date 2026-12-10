@@ -246,6 +246,34 @@ stand-in modules in their place and then runs the pipeline's own packing, refere
 6. Real weights: layer taps against the reference at the same saved noise and features, then images, speed and peak memory on the
    RTX 3060, then a 24 GB run.
 
+## Comparison with Ideogram's code on the real weights
+
+2026-12-10, `tests/python-reference/ideogram46_real_weights.py` with the inputs `Ideogram46RealWeightsTests` saves, reference commit `8d4685de`. Ours ran on the
+RTX 3060 through CUDA; the reference transformer ran unmodified in float32.
+
+**Whole edits.** 512 x 512, 12 steps, the engine's noise, prompt features and reference tokens on both sides, no snapback. The reference side used its own
+schedule, transformer and autoencoder.
+
+| Edit | Reference weights | PSNR of our INT8, F16 image | Mean change from the source, theirs and ours |
+|---|---|---|---|
+| "Change the horse from brown to white." (one reference) | the same INT8 file, dequantized | 49.4 dB (mean difference 0.30 of 255, max 31) | 20.54 and 20.53 |
+| the same | official bf16 | 38.9 dB | |
+| The rider in front of a poster's lake (two references) | the same INT8 file, dequantized | 45.4 dB | 11.57 and 11.48 |
+
+The reference itself moves by 41.2 dB between the INT8 and the bf16 file, so most of the 38.9 dB is the quantization. On the two-reference edit both sides show a
+calm lake and leave out the poster's mountains.
+
+**The parts.**
+
+| Part | Relative RMS |
+|---|---|
+| Reference tokens against the reference's autoencoder | 4.1e-3 (one image), 3.1e-3 (two) |
+| Text features (13 layers) against a float32 Qwen3 decoder written from the model's definition, on the same INT8 encoder file | 1.5e-2 to 1.6e-2 over all; at most 9.2e-3 for every layer but the last, where it is 9 to 10 %, most of it in the first, prompt-independent token |
+| One velocity at t = 0.3, two references, real prompt: bf16 in F16 and F32, INT8 in F16 and F32 | 6.2e-3, 7.2e-3, 2.8e-2, 2.7e-2 |
+
+The reference's own text encoder code needs a newer `transformers` than is installed, so the text features have no run of the reference behind them. The prompt
+tokens equal the released tokenizer's.
+
 ## Plan
 
 1. Core: this note, transformer, schedule, reference tokens, tiny parity.
