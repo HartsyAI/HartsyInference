@@ -56,6 +56,12 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         _sampling = sampling;
     }
 
+    /// <summary>The prompt tokens the language model has read, over all its answers.</summary>
+    public int TokensIn { get; private set; }
+
+    /// <summary>The tokens it has written.</summary>
+    public int TokensOut { get; private set; }
+
     /// <summary>One answer of the language model to a system prompt and a user text, with the reference images in front of the text.</summary>
     internal delegate string Answer(string systemPrompt, string userText);
 
@@ -108,6 +114,8 @@ public sealed class Ideogram46MagicPrompt : IDisposable
             {
                 int[] ids = _chat.Tokenizer!.Encode(Qwen3VlPrompt.UserTurn(images + user, system), addSpecial: true);
                 Qwen3VlGeneration answer = _chat.Generate(ids, visuals, MaxNewTokens, sampling, cancel: cancel);
+                TokensIn += answer.PromptTokens;
+                TokensOut += answer.Tokens.Count;
                 Logs.Info($"[Ideogram4] Magic prompt: {answer.PromptTokens} tokens in, {answer.Tokens.Count} out.");
                 return !answer.HitTokenLimit ? answer.Text
                     : throw new InvalidDataException($"The magic prompt's answer was cut off at {MaxNewTokens} tokens; try another seed or a shorter request.");

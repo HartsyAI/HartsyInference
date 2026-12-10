@@ -39,6 +39,9 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
     private bool KeepModelsResident => VramLevers.KeepResident(Backend);
     private bool _ditResident;
 
+    /// <summary>Whether the last generation streamed the transformer's blocks instead of keeping them on the device.</summary>
+    public bool LastDenoiseStreamed { get; private set; }
+
     /// <summary>Calibrated step-cache ship point (vram.stepCache=1): raw budget 0.3 confined to the LATE half of the schedule — 1.39× at SSIM 0.9530 on the 4090 A/B. No poly: Ideogram's block-0 indicator is schedule-flat while true residual drift falls 0.72→0.15, so a fitted map inverts the relationship (results doc 2026-07-22_accel_stepcache_ideogram_4090.md).</summary>
     private static readonly StepCacheProfile CalibratedStepCache =
         new(Threshold: 0.3f, Cap: 3, Poly: null, LateWindow: 0.5f);
@@ -383,6 +386,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             foreach (Ideogram4Transformer transformer in _transformers) Backend.PreloadWeights(transformer.EnumerateWeights());
             _ditResident = true;
         }
+        LastDenoiseStreamed = streamers.Count > 0;
         LogVram("after DiT weight preload");
 
         // Materialize everything that must survive across steps, then reclaim conditioning-build leftovers.

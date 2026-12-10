@@ -22,6 +22,9 @@ public sealed partial class Ideogram4RecipePipeline
     /// <summary>Opens the magic prompt of an adapter folder over this pipeline's text encoder file; null on Ideogram 4.</summary>
     internal Func<string, Ideogram46MagicPrompt>? OpenMagicPrompt { get; init; }
 
+    /// <summary>The transformer's file name, reported with every image: a model has several builds, and which one ran decides speed and memory.</summary>
+    internal string CheckpointName { get; init; } = "";
+
     /// <inheritdoc/>
     /// <remarks>An edit defaults to the exact size of the image it edits.</remarks>
     public (int Width, int Height)? DefaultSize(ImageRequest request)
@@ -43,8 +46,8 @@ public sealed partial class Ideogram4RecipePipeline
             Logs.Warning($"[Ideogram4] CFG {cfg} is ignored: Ideogram 4.6 dev runs without guidance.");
         if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
             Logs.Warning("[Ideogram4] Negative prompt is ignored: Ideogram 4.6 dev has no negative branch.");
-        string? caption = ExpandPrompt(request, width, height, images, cancel);
-        if (caption is not null) request = request with { Prompt = caption };
+        (string Text, int TokensIn, int TokensOut)? caption = ExpandPrompt(request, width, height, images, cancel);
+        if (caption is not null) request = request with { Prompt = caption.Value.Text };
         if (Ideogram46Captions.IsJson(request.Prompt))
         {
             foreach (string issue in Ideogram46Captions.Verify(request.Prompt)) Logs.Warning($"[Ideogram4] JSON caption: {issue}");
@@ -106,8 +109,14 @@ public sealed partial class Ideogram4RecipePipeline
             ["preset"] = preset.Name,
             ["references"] = images.Count.ToString(CultureInfo.InvariantCulture),
             ["snapback"] = snapback ? "on" : "off",
+            ["transformer"] = CheckpointName,
+            ["weights"] = _pipeline.LastDenoiseStreamed ? "streamed" : "resident",
         };
-        if (caption is not null) meta["magic_prompt"] = caption;
+        if (caption is not null)
+        {
+            meta["magic_prompt"] = caption.Value.Text;
+            meta["magic_prompt_tokens"] = $"{caption.Value.TokensIn} in, {caption.Value.TokensOut} out";
+        }
         return new ImageResult
         {
             Rgb = output.Rgb,
@@ -120,7 +129,7 @@ public sealed partial class Ideogram4RecipePipeline
 
     /// <summary>The caption the magic prompt writes for the request, or null when the request names no adapter or is a caption already. The
     /// language model and the transformer do not share the device, so the transformer is taken off first.</summary>
-    private string? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, CancellationToken cancel)
+    private (string Text, int TokensIn, int TokensOut)? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, CancellationToken cancel)
     {
         string? folder = RequestExtras.String(request.Extra, RequestExtras.MagicPromptAdapter);
         if (string.IsNullOrWhiteSpace(folder) || Ideogram46Captions.IsJson(request.Prompt)) return null;
@@ -132,7 +141,7 @@ public sealed partial class Ideogram4RecipePipeline
         ulong seed = (ulong)(RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next());
         string caption = magicPrompt.Expand(request.Prompt, width, height, references, seed, cancel);
         Logs.Info($"[Ideogram4] Magic prompt caption: {caption}");
-        return caption;
+        return (caption, magicPrompt.TokensIn, magicPrompt.TokensOut);
     }
 
     /// <summary>Drops the template's assistant turn. The encoder is causal, so the remaining features are those of the shorter prompt.</summary>

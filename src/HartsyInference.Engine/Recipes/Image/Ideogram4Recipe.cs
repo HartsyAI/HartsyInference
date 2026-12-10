@@ -216,6 +216,7 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
             Logs.Info($"[Ideogram4Recipe] {variant.Variant.DisplayName} ready.");
             return new Ideogram4RecipePipeline(pipeline, tokenizer, textEncoder, conditional, unconditional, loaders, loraStack)
             {
+                CheckpointName = Path.GetFileName(context.CheckpointPath),
                 OpenMagicPrompt = v46 ? folder => Ideogram46MagicPrompt.Open(folder, encoderPath, context.Backend) : null,
             };
         }
