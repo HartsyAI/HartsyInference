@@ -38,6 +38,21 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     [BiRefNetGpuFact("LUCIDA")]
     public void Lucida_DefaultKnobs_NearUpstream() => Run("LUCIDA", fp32: false);
 
+    [BiRefNetGpuFact("LITE")]
+    public void Lite_Fp32_MatchesUpstream() => Run("LITE", fp32: true);
+
+    [BiRefNetGpuFact("LITE2K")]
+    public void Lite2K_Fp32_MatchesUpstream() => Run("LITE2K", fp32: true);
+
+    [BiRefNetGpuFact("512")]
+    public void Size512_Fp32_MatchesUpstream() => Run("512", fp32: true);
+
+    [BiRefNetGpuFact("HR")]
+    public void HighResolution2048_Fp32_MatchesUpstream() => Run("HR", fp32: true);
+
+    [BiRefNetGpuFact("DYNAMIC")]
+    public void Dynamic_Fp32_MatchesUpstream() => Run("DYNAMIC", fp32: true);
+
     private void Run(string name, bool fp32)
     {
         using IBackend device = Open(fp32);

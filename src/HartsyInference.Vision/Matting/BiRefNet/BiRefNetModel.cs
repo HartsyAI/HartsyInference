@@ -3,7 +3,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
-/// <summary>The BiRefNet matting network in eval mode (Swin-L encoder, squeeze block, decoder). The encoder runs twice:
+/// <summary>The BiRefNet network in eval mode (Swin encoder, squeeze block, decoder; every width is the checkpoint's). The encoder runs twice:
 /// once on the image and once on its half-resolution copy, and each stage pair is concatenated on channels (the
 /// upstream <c>mul_scl_ipt='cat'</c>). The three shallower stages are then resized to the deepest map and prepended to it
 /// (<c>cxt_num=3</c>) before the squeeze block. Output is the raw logit map; the caller applies the sigmoid.</summary>

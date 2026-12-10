@@ -23,10 +23,12 @@ internal static class BiRefNetStageParity
     {
         using SafeTensorsLoader checkpoint = new();
         checkpoint.Load(weightsPath);
-        using BiRefNetMatter matter = new();
-        matter.LoadWeights(BiRefNetCheckpointConverter.Convert(checkpoint.GetAllTensors()));
         using SafeTensorsLoader reference = new();
         reference.Load(referencePath);
+        TensorShape networkInput = reference.GetTensor("pixels").Shape;
+        int inputHeight = (int)networkInput[2], inputWidth = (int)networkInput[3];
+        using BiRefNetMatter matter = new(BiRefNetInputSize.Fixed(inputWidth, inputHeight));
+        matter.LoadWeights(BiRefNetCheckpointConverter.Convert(checkpoint.GetAllTensors()));
 
         List<StageError> stages = [];
         Stopwatch forward = Stopwatch.StartNew();
@@ -43,7 +45,7 @@ internal static class BiRefNetStageParity
         Tensor input = reference.GetTensor("input_rgb");
         int height = (int)input.Shape[0], width = (int)input.Shape[1];
         byte[] rgb = [.. input.AsReadOnlySpan<float>().ToArray().Select(v => (byte)v)];
-        using Tensor pixels = BiRefNetMatter.Preprocess(rgb, width, height);
+        using Tensor pixels = BiRefNetMatter.Preprocess(rgb, width, height, inputWidth, inputHeight);
         double preprocess = Measure("pixels", pixels, reference.GetTensor("pixels")).MaxAbs;
 
         float[] matte = [];

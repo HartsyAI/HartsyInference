@@ -767,7 +767,7 @@ public sealed class VisionService : IVisionService, IDisposable
             SafeTensorsLoader loader = new SafeTensorsLoader();
             loader.Load(path);
             _embedLoaders.Add(loader);
-            BiRefNetMatter m = new BiRefNetMatter();
+            BiRefNetMatter m = new BiRefNetMatter(BiRefNetCatalog.InputSizeOf(spec.Catalog!.Id));
             m.LoadWeights(BiRefNetCheckpointConverter.Convert(loader.GetAllTensors()));
             return m;
         });
