@@ -330,7 +330,11 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     }
 
     /// <inheritdoc/>
-    public void EvictAsync(IEnumerable<Tensor> weights)
+    public void EvictAsync(IEnumerable<Tensor> weights) => EvictAsync(weights, fenceReuse: true);
+
+    /// <summary>Frees <paramref name="weights"/> on the compute stream; with <paramref name="fenceReuse"/> the next upload also waits for the compute queued so far.</summary>
+    /// <remarks>Pass <c>false</c> only when the caller has already waited on the host for every read of these weights (the expert cache does), so a fence would only stall prefetch.</remarks>
+    internal void EvictAsync(IEnumerable<Tensor> weights, bool fenceReuse)
     {
         if (weights is null) throw new ArgumentNullException(nameof(weights));
         Enter();
@@ -348,7 +352,7 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
             }
         }
         // The free is ordered on the compute stream only: the next upload waits on this fence before it allocates, so a reused block follows the reads.
-        if (freed)
+        if (freed && fenceReuse)
         {
             if (_freeFence == 0) CudaDriverApi.cuEventCreate(out _freeFence, CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
             CudaDriverApi.cuEventRecord(_freeFence, _computeStream).ThrowOnError();
@@ -426,19 +430,27 @@ public sealed class CudaStreamingWeightCache : IStreamingWeightCache
     public void UnregisterPinnedSources()
     {
         Enter();
-        ReleaseStaging();
-        // The driver keeps an event alive until a stream wait already issued on it is satisfied, so destroying it here is safe.
-        if (_freeFence != 0)
+        try { ReleaseStaging(); }
+        finally
         {
-            nint fence = _freeFence;
-            _freeFence = 0;
-            _freeFencePending = false;
-            CudaDriverApi.cuEventDestroy(fence).ThrowOnError();
+            try { DestroyFreeFence(); }
+            finally
+            {
+                // Teardown frees the streamed-weight host copies too: a denoise that throws before its scope's EvictAll would otherwise keep them.
+                if (_hostCopies is not null) SynchronizeUploads();
+                _hostCopies?.Dispose();
+                _hostCopies = null;
+            }
         }
-        // Teardown frees the streamed-weight host copies too: a denoise that throws before its scope's EvictAll would otherwise keep them.
-        if (_hostCopies is not null) SynchronizeUploads();
-        _hostCopies?.Dispose();
-        _hostCopies = null;
+    }
+
+    /// <summary>Destroys the free fence; the driver keeps an event alive until a stream wait already issued on it is satisfied, so this is safe with a wait pending.</summary>
+    private void DestroyFreeFence()
+    {
+        nint fence = _freeFence;
+        _freeFence = 0;
+        _freeFencePending = false;
+        if (fence != 0) CudaDriverApi.cuEventDestroy(fence).ThrowOnError();
     }
 
     /// <inheritdoc/>
