@@ -196,7 +196,7 @@ public static partial class EngineKnobs
     /// automatically.</summary>
     public static readonly Knob<long> MoeExpertHostCopyMb =
         Long("vram.moeExpertHostCopyMb", -1L, KnobScope.Runtime, KnobDomain.Vram,
-            "Host memory, in MB, for page-locked copies of the routed experts an expert offload's device cache does not hold, read from the file once so a miss uploads with one asynchronous copy and no page faults; -1 (default) takes the experts the cache cannot hold, up to the available RAM less 8 GB; 0 keeps every miss reading the mapped file.");
+            "Host memory, in MB, for page-locked copies of the routed experts an expert offload's device cache does not hold, read from the file once so a miss uploads with one asynchronous copy and no page faults; -1 (default) takes the experts the cache cannot hold, up to the available RAM less 8 GB; 0 keeps every miss reading the mapped file. The cap is the backend's one streamed-copy cap, so with an offload attached it replaces vram.streamHostCopyMb for that backend.");
 
     /// <summary>Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.</summary>
     public static readonly Knob<bool> VaeFullres =

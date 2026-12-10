@@ -131,6 +131,10 @@ public partial interface IBackend
     void MoeExpertsFusedRows(Tensor output, Tensor x, ReadOnlySpan<int> rowExperts, Tensor topkWeight, in MoeFusedExperts experts, int topk) =>
         throw NotSupportedPrimitive(nameof(MoeExpertsFusedRows));
 
+    /// <summary>True when <see cref="MoeExpertsFusedRows"/> runs <paramref name="experts"/> for <paramref name="tokens"/> tokens; false sends
+    /// the caller to the per-expert loop.</summary>
+    bool SupportsMoeExpertsFusedRows(in MoeFusedExperts experts, int tokens, int topk) => false;
+
     /// <summary>The shared expert of <see cref="MoeExpertsFused"/>: <c>down(act(gate . x) * (up . x))</c>.</summary>
     private void SharedSwiGlu(Tensor output, Tensor x, in MoeFusedExperts experts, int tokens)
     {

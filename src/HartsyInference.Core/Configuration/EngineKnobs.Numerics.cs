@@ -358,7 +358,7 @@ public static partial class EngineKnobs
 
     /// <summary>Kill-switch for the fused MoE decode stage of the models that opt in (<c>MoeConfig.FusedDecode</c>).</summary>
     public static readonly Knob<bool> MoeFused =
-        Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops.");
+        Bool("numerics.moeFused", true, KnobScope.Runtime, KnobDomain.Numerics, "Runs the routed and shared experts of a decode-sized MoE batch as one fused stage (gate/up with the activation, then down with the weighted sum) on models that opt in; =0 returns to the separate expert-indexed ops. Under expert offload the fused stage also needs numerics.moeIndexed.");
 
     /// <summary>Replays the Qwen4 one-token decode step from captured CUDA graphs, per stretch of layers that captures (see <c>Qwen4Model.UseStepGraph</c>).</summary>
     public static readonly Knob<bool> Qwen4StepGraph =
@@ -373,7 +373,7 @@ public static partial class EngineKnobs
 
     /// <summary>Under expert offload, whether the fused decode stage uploads a missed expert for the call instead of computing it on the CPU.</summary>
     public static readonly Knob<bool> MoeFusedStreamMisses =
-        Bool("numerics.moeFusedStreamMisses", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, the fused MoE decode stage uploads each expert the device cache does not hold for that call and runs it with the cached ones (the cache and its admissions are unchanged; such rows count as streamed); =0 computes those experts on the CPU instead.");
+        Bool("numerics.moeFusedStreamMisses", true, KnobScope.Runtime, KnobDomain.Numerics, "Under expert offload, the fused MoE decode stage uploads each expert the device cache does not hold for that call and runs it with the cached ones (the cache and its admissions are unchanged; such rows count as streamed); =0 computes those experts on the CPU instead. Applies only where the fused stage runs (numerics.moeFused and numerics.moeIndexed on).");
 
     /// <summary>Readers that bring a layer's routed experts from a memory-mapped checkpoint into the page cache before the host-routed
     /// per-expert loop uploads them (<see cref="Memory.Host.MappedTensorPrefetch"/>), and a layer's weights before the ERNIE-5.5 stage preload

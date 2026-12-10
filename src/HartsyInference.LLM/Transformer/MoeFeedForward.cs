@@ -1215,14 +1215,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         int e = _moe.NumExperts;
         int k = _moe.NumExpertsPerTok;
-        Tensor? ownLogits = null;
-        Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, e), DType.F32));
-        if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
-
         Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
         Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
-        backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
-        ownLogits?.Dispose();
+        RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
 
         Tensor counts = new(new TensorShape(e), DType.I32);
         Tensor offsets = new(new TensorShape(e + 1), DType.I32);
@@ -1306,7 +1301,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             || _namedRouterW is not null) return false;
         _deviceShapeOk ??= DeviceRoutedShapeOk();
         _indexedAlignOk ??= IndexedAlignmentOk();
-        return _deviceShapeOk.Value && _indexedAlignOk.Value && backend.SupportsMoeExpertsFused(FusedExperts, n, _moe.NumExpertsPerTok);
+        return _deviceShapeOk.Value && _indexedAlignOk.Value && backend.SupportsMoeExpertsFusedRows(FusedExperts, n, _moe.NumExpertsPerTok);
     }
 
     /// <summary>The routed stage under expert offload for a decode-sized batch. The router and top-k run on the device and only the
@@ -1331,17 +1326,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         using Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
         using (StageProfiler.Begin(backend, "moe", "router"))
         {
-            Tensor? ownLogits = null;
-            Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, e), DType.F32));
-            try
-            {
-                if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
-                backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
-            }
-            finally
-            {
-                ownLogits?.Dispose();
-            }
+            RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
             topkIdx.AsReadOnlySpan<int>().CopyTo(_fusedIds);   // the layer's one device-to-host read
             topkWeight.AsReadOnlySpan<float>().CopyTo(_fusedWeights);
         }
@@ -1368,18 +1353,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             // A miss is uploaded for this call and runs with the cached experts: one expert's upload costs a fraction of computing it on the
             // CPU. The cache and its admissions do not see it.
             _fusedStreamed.Clear();
-            int streamedExperts = 0;
             if (hostExperts > 0 && HartsyInference.Core.Configuration.EngineKnobs.MoeFusedStreamMisses.Value)
             {
                 for (int j = 0; j < hostExperts; j++)
                 {
                     int ex = _offPlan[_offHostPlan[j]].Key.Expert;
-                    _fusedStreamed.Add(_gateW[ex]);
-                    _fusedStreamed.Add(_upW[ex]);
-                    _fusedStreamed.Add(_downW[ex]);
+                    // Only the tensors this call uploads: one already on the device (an expert partly resident) is not the call's to free.
+                    foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
+                        if (!backend.IsWeightResident(w)) _fusedStreamed.Add(w);
                     _fusedOnDevice[ex] = true;
                 }
-                streamedExperts = hostExperts;
                 hostExperts = 0;
             }
             for (int r = 0; r < rows; r++) _fusedRun[r] = _fusedOnDevice[ids[r]] ? ids[r] : -1;
@@ -1395,20 +1378,20 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 // Every miss of the call goes up in one batch on the streaming cache's upload stream (from page-locked host copies where the
                 // offload keeps them), and only the kernels wait for it; the copies are freed after the stage, ordered on the compute stream.
                 IStreamingWeightCache? streaming = backend.StreamingCache;
-                if (streamedExperts > 0)
-                {
-                    using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
-                    if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
-                    else backend.PreloadWeights(_fusedStreamed);
-                }
                 try
                 {
+                    if (_fusedStreamed.Count > 0)
+                    {
+                        using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
+                        if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
+                        else backend.PreloadWeights(_fusedStreamed);
+                    }
                     using StageProfiler.Scope fusedScope = StageProfiler.Begin(backend, "moe", "fused");
                     backend.MoeExpertsFusedRows(output, x, _fusedRun.AsSpan(0, rows), topkWeight, FusedExperts, k);
                 }
                 finally
                 {
-                    if (streamedExperts > 0)
+                    if (_fusedStreamed.Count > 0)
                     {
                         if (streaming is not null) streaming.EvictAsync(_fusedStreamed);
                         else backend.FreeWeights(_fusedStreamed);
@@ -1480,19 +1463,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     private Tensor ForwardFused(IBackend backend, Tensor x, int n, Tensor? routerLogits)
     {
         int k = _moe.NumExpertsPerTok;
-        Tensor? ownLogits = null;
-        Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, _moe.NumExperts), DType.F32));
         using Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
         using Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
-        try
-        {
-            if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
-            backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
-        }
-        finally
-        {
-            ownLogits?.Dispose();
-        }
+        RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
         try
         {
@@ -1648,18 +1621,29 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         }
     }
 
+    /// <summary>The router on the device: the logits (projected here when <paramref name="routerLogits"/> is null) and
+    /// <see cref="IBackend.MoeRoute"/> into <paramref name="topkIdx"/> and <paramref name="topkWeight"/>, which the caller owns.</summary>
+    private void RouteOnDevice(IBackend backend, Tensor x, int n, Tensor? routerLogits, Tensor topkIdx, Tensor topkWeight)
+    {
+        Tensor? ownLogits = null;
+        Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, _moe.NumExperts), DType.F32));
+        try
+        {
+            if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
+            backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
+        }
+        finally
+        {
+            ownLogits?.Dispose();
+        }
+    }
+
     private MoeCombineParts ForwardIndexedParts(IBackend backend, Tensor x, int n, Tensor? routerLogits)
     {
-        int e = _moe.NumExperts;
         int k = _moe.NumExpertsPerTok;
-        Tensor? ownLogits = null;
-        Tensor logits = routerLogits ?? (ownLogits = new(new TensorShape(1, n, e), DType.F32));
-        if (routerLogits is null) GenericTransformer.Project(backend, logits, x, _routerW, null, lowVram: false);
-
         Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
         Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
-        backend.MoeRoute(topkIdx, topkWeight, logits, RouteArgs, _correctionBiasT);
-        ownLogits?.Dispose();
+        RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
 
         int rows = n * k;
         Tensor act = new(new TensorShape(1, rows, _moe.MoeIntermediateSize), DType.F32);

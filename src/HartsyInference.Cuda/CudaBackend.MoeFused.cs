@@ -64,6 +64,9 @@ public sealed unsafe partial class CudaBackend
         }
     }
 
+    /// <inheritdoc/>
+    public bool SupportsMoeExpertsFusedRows(in MoeFusedExperts experts, int tokens, int topk) => SupportsMoeExpertsFused(experts, tokens, topk);
+
     /// <inheritdoc />
     public void MoeExpertsFusedRows(Tensor output, Tensor x, ReadOnlySpan<int> rowExperts, Tensor topkWeight, in MoeFusedExperts experts, int topk)
     {
