@@ -22,14 +22,27 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
     [CudaFact]
     public void OtherWorkOnTheSameBackend_LeavesTheDecodeAndItsOwnResultsUnchanged()
     {
+        // The references and the other work's expected rows come from a throwaway backend, so the dp4a scratch of this one
+        // is still at its first size when the decode captures and the other work's wider GEMVs have to grow it.
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
         int[] ids = Ids(seed: 4);
-        (DecodeRun eager, DecodeRun serial) = References(backend, ids);
-        using OtherWork other = new(backend);
+        DecodeRun eager, serial;
+        OtherWork other;
+        long modelScratch;
+        using (CudaBackend reference = new(0, CudaPtxDirectory.Resolve()))
+        {
+            (eager, serial) = References(reference, ids);
+            modelScratch = reference.Dp4aScratchBytes;
+            other = new OtherWork(backend, reference);
+        }
+        using OtherWork _other = other;
         using Qwen4Model model = Build(backend, graphs: true);
+        Assert.True(modelScratch > 0, "the model's decode took no dp4a scratch; the test does not reach the path it guards");
         (DecodeRun concurrent, OtherWork.Report report) = RunAlongside(() => Decode(model, ids), other);
         AssertSameDecode(eager, serial, concurrent, "graphed decode beside other work on its backend");
         report.AssertClean(MinOverlappingOps);
+        Assert.True(backend.Dp4aScratchBytes > modelScratch,
+            $"the other work did not grow the dp4a scratch beyond the decode's own {modelScratch} bytes; it holds {backend.Dp4aScratchBytes}");
     }
 
     [CudaFact]
@@ -54,7 +67,7 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         using CudaBackend neighbour = new(0, CudaPtxDirectory.Resolve());
         int[] ids = Ids(seed: 4);
         (DecodeRun eager, DecodeRun serial) = References(backend, ids);
-        using OtherWork other = new(neighbour);
+        using OtherWork other = new(neighbour, neighbour);
         using Qwen4Model model = Build(backend, graphs: true);
         (DecodeRun concurrent, OtherWork.Report report) = RunAlongside(() => Decode(model, ids), other);
         AssertSameDecode(eager, serial, concurrent, "graphed decode beside work on another backend");
@@ -276,19 +289,23 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         Thread worker = new(() => other.Run(report, stop.Token)) { Name = "graph-concurrency-other" };
         worker.Start();
         Assert.True(report.Started.Wait(Budget), "the other thread never started");
-        DecodeRun run;
+        DecodeRun? run = null;
+        Exception? decodeFailure = null;
         long before = Interlocked.Read(ref report.Completed);
         try
         {
             run = decode();
         }
-        finally
+        catch (Exception ex)
         {
-            report.OverlappingOps = Interlocked.Read(ref report.Completed) - before;
-            stop.Cancel();
-            Assert.True(worker.Join(Budget), "the other thread did not stop");
+            decodeFailure = ex;
         }
-        return (run, report);
+        report.OverlappingOps = Interlocked.Read(ref report.Completed) - before;
+        stop.Cancel();
+        bool joined = worker.Join(Budget);
+        if (decodeFailure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(decodeFailure).Throw();
+        Assert.True(joined, "the other thread did not stop");
+        return (run!, report);
     }
 
     private static (T, T) Both<T>(Func<T> first, Func<T> second)
@@ -325,7 +342,9 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         private readonly Tensor[][] _inputs;
         private readonly float[][][] _expected;
 
-        public OtherWork(CudaBackend backend)
+        /// <summary>Runs on <paramref name="backend"/>; its expected rows are computed on <paramref name="reference"/>, which is
+        /// <paramref name="backend"/> itself only when that backend's scratch size does not matter.</summary>
+        public OtherWork(CudaBackend backend, CudaBackend reference)
         {
             _backend = backend;
             Random rng = new(21);
@@ -335,7 +354,7 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
             for (int w = 0; w < Widths.Length; w++)
             {
                 _expected[w] = new float[8][];
-                for (int m = 0; m < 8; m++) _expected[w][m] = Gemv(w, m);
+                for (int m = 0; m < 8; m++) _expected[w][m] = Gemv(reference, w, m);
             }
         }
 
@@ -350,7 +369,7 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
                     using Tensor upload = new(new TensorShape(1 << 14), DType.F32);
                     _backend.PreloadWeights([upload]);
                     _backend.FreeWeights([upload]);
-                    float[] got = Gemv(w, m);
+                    float[] got = Gemv(_backend, w, m);
                     if (!got.AsSpan().SequenceEqual(_expected[w][m])) Interlocked.Increment(ref report.Mismatches);
                 }
                 catch (Exception ex)
@@ -362,12 +381,12 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
             }
         }
 
-        private float[] Gemv(int w, int m)
+        private float[] Gemv(CudaBackend backend, int w, int m)
         {
             using Tensor x = new(_inputs[w][m].Shape, DType.F32);
-            _backend.Tanh(x, _inputs[w][m]);
+            backend.Tanh(x, _inputs[w][m]);
             using Tensor y = new(new TensorShape(m + 1, N), DType.F32);
-            _backend.Linear(y, x, _weights[w], null);
+            backend.Linear(y, x, _weights[w], null);
             return y.AsReadOnlySpan<float>().ToArray();
         }
 

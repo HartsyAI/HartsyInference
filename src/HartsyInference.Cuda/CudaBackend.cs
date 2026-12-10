@@ -4741,10 +4741,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pNw = GpuTransferHelper.CopyToDevice(normW);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pO = GpuTransferHelper.AllocateDevice(outBytes);
-            // Persistent scratch for the row-parallel delta kernel's pre-norm readout. Sized on
-            // first use (the pre-capture warmup step), NEVER grown during capture — a graph would
-            // bake a dead pointer. hv*sv is model-constant, so a capture-time miss means the
-            // warmup was skipped; the launcher then falls back to the legacy single kernel.
+            // Persistent scratch for the row-parallel delta kernel's pre-norm readout, never grown during capture; a
+            // capture leases it, so a later growth retires it. A capture-time miss falls back to the legacy single kernel.
             long scratchBytes = (long)(hv * sv + 2 * hv) * sizeof(float);   // readout + per-head gate scalars
             ulong oScratch = _ssmDeltaWorkspace.Use(scratchBytes, CapturingGraph);
             if (oScratch == 0 && !StreamIsCapturing()) oScratch = _ssmDeltaWorkspace.Grow(scratchBytes);
@@ -9841,6 +9839,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         StepGraphInvalidateForActivationFree();
         foreach (HighWaterWorkspace workspace in ActivationWorkspaces) workspace.ReleaseCurrent();
+        // These outlive the activations (graphs lease them); only a remembered out-of-memory is forgotten.
+        _dp4aWorkspace.ResetGrowthFailure();
+        _ssmDeltaWorkspace.ResetGrowthFailure();
     }
 
     private void StepGraphInvalidateForActivationFree()

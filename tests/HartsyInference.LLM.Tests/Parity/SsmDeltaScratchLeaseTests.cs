@@ -1,20 +1,31 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.LLM.Tests.Qwen4;
 
 namespace HartsyInference.LLM.Tests.Parity;
 
 /// <summary>A captured SSM delta step bakes the address of the persistent readout scratch. A later eager step with larger heads
 /// grows that scratch; the graph's buffer must stay allocated until the graph is disposed, or the next replay writes into memory
-/// the pool has handed to someone else.</summary>
+/// the pool has handed to someone else. Only the buffers around the scratch are checked: the step updates its state in place, so a
+/// replay is not comparable with an eager run of the same step.</summary>
 [Trait("Category", "GpuIntegration")]
-[Collection("Qwen4StepGraph")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class SsmDeltaScratchLeaseTests
 {
     private const int Victims = 16;
     private const float Pattern = 12345.5f;
 
-    private sealed record Step(int Hv, int Sv, int Sk, Tensor State, Tensor[] Inputs, Tensor NormW, Tensor DtBias, Tensor SsmA)
+    private sealed record Step(int Hv, int Sv, int Sk, Tensor State, Tensor[] Inputs, Tensor NormW, Tensor DtBias, Tensor SsmA) : IDisposable
     {
+        public void Dispose()
+        {
+            State.Dispose();
+            foreach (Tensor input in Inputs) input.Dispose();
+            NormW.Dispose();
+            DtBias.Dispose();
+            SsmA.Dispose();
+        }
+
         public void Run(CudaBackend backend, Tensor output) =>
             backend.SsmDeltaStep(output, State, Inputs[0], Inputs[1], Inputs[2], Inputs[3], Inputs[4], Inputs[5], DtBias, SsmA, NormW,
                 Hv, Sv, Sk, 1, 1e-6f);
@@ -24,15 +35,20 @@ public sealed class SsmDeltaScratchLeaseTests
     public void GrowthAfterACaptureKeepsTheGraphsScratchAndTouchesNoOtherBuffer()
     {
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
-        Step small = Build(backend, hv: 2, sv: 16, sk: 16, seed: 1);
-        Step large = Build(backend, hv: 8, sv: 128, sk: 16, seed: 2);
+        using Step small = Build(backend, hv: 2, sv: 16, sk: 16, seed: 1);
+        using Step large = Build(backend, hv: 8, sv: 128, sk: 16, seed: 2);
         using Tensor warm = new(new TensorShape(1, small.Hv * small.Sv), DType.F32);
         small.Run(backend, warm);
         backend.Sync();
         long capturedBytes = backend.SsmDeltaScratchBytes;
         Assert.True(capturedBytes > 0, "the step took no scratch; the test does not reach the path it guards");
 
-        object graph = backend.CaptureGraph(() => small.Run(backend, new Tensor(new TensorShape(1, small.Hv * small.Sv), DType.F32)))!;
+        Tensor? replayed = null;
+        object graph = backend.CaptureGraph(() =>
+        {
+            replayed = new Tensor(new TensorShape(1, small.Hv * small.Sv), DType.F32);
+            small.Run(backend, replayed);
+        })!;
         List<Tensor> victims = [];
         try
         {
@@ -63,6 +79,7 @@ public sealed class SsmDeltaScratchLeaseTests
         {
             foreach (Tensor victim in victims) victim.Dispose();
             backend.DisposeGraph(graph);
+            replayed?.Dispose();
         }
         Assert.Equal(0, backend.SsmDeltaScratchRetainedBytes);
     }

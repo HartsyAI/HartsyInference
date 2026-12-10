@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.LLM.Tests.Qwen4;
 using HartsyInference.ModelAssets.Gguf.Codecs;
 
 namespace HartsyInference.LLM.Tests.Parity;
@@ -8,7 +9,7 @@ namespace HartsyInference.LLM.Tests.Parity;
 /// that scratch; the graph's buffer must stay allocated until the graph is disposed, or the next replay quantizes into memory the
 /// pool has handed to someone else.</summary>
 [Trait("Category", "GpuIntegration")]
-[Collection("Qwen4StepGraph")]
+[Collection(Qwen4StepGraphCollection.Name)]
 public sealed class Dp4aScratchLeaseTests
 {
     private const int K = 4096, N = 64, GrowRows = 8, Victims = 16;
@@ -68,6 +69,7 @@ public sealed class Dp4aScratchLeaseTests
         {
             foreach (Tensor victim in victims) victim.Dispose();
             backend.DisposeGraph(graph);
+            replayed?.Dispose();
         }
         Assert.Equal(0, backend.Dp4aScratchRetainedBytes);
     }
