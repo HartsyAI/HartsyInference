@@ -3,14 +3,15 @@
 Black Forest Labs' open-weights FLUX.3 image model (released 2026-10-15), about 5.6B parameters: text-to-image,
 instruction editing with up to 10 reference images, and native layout boxes, in one set of weights.
 
-**State on 2026-12-09.** The port landed in PRs #424 and #441. It has never run on real weights. Its tests, parity
-fixture and this document were deleted in `e9474bb06` ("clean house") and are restored here. BFL's reference code,
-diffusers' pipeline and the released repositories appeared after the port, so the next section compares the engine with them.
+**State on 2026-12-10.** The port landed in PRs #424 and #441. Its tests, parity fixture and this document were deleted in
+`e9474bb06` ("clean house") and restored in #1744. It first ran on real weights on 2026-12-10; see [Real weights](#real-weights-2026-12-10).
+BFL's reference code, diffusers' pipeline and the released repositories appeared after the port, so the next section compares
+the engine with them.
 
 ## Gap analysis (2026-12-09)
 
 Read from BFL's code (`black-forest-labs/flux-3-image-klein` on GitHub, bfc8889, Apache-2.0), ComfyUI 9d1abc0, diffusers
-7db8167 and the model cards. Nothing in this section has been run on real weights.
+7db8167 and the model cards. This section was written before the first run on real weights.
 
 ### What matches
 
@@ -25,14 +26,14 @@ agree too.
 |---|---|---|---|---|
 | 1 | Schedule shift | 16.0 since 2026-10-17 (62e90b9, "minor inference param change"); 6.93 at release | 6.93, as ComfyUI and diffusers still have | Real-weight A/B, then pick the default; a request's sigma shift already overrides it |
 | 2 | Base defaults | 50 steps; CFG 4 in the code and README, 3.5 on the card | 25 steps, CFG 3.5 (ComfyUI template) | Decide with the A/B in row 1 |
-| 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | Port `reference_canvas` and `prepare_reference` |
-| 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | Port `prepare_multi_reference` |
-| 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | Extend `LayoutPromptBuilder` |
+| 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | **Done:** `Flux3References`, byte-equal to BFL |
+| 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | **Done:** `Flux3References`, byte-equal to BFL |
+| 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | **Done:** a table written at the end of the prompt is read as BFL reads it and kept as typed |
 | 6 | Prompt upsampler | On by default; BFL says not to use the model without it | None; prompts go in as typed | Own phase, below |
-| 7 | VAE BatchNorm epsilon | 1e-4 (also ComfyUI and diffusers) | 1e-5 | One-line fix. About 1.5e-5 relative with the real statistics, so not visible |
+| 7 | VAE BatchNorm epsilon | 1e-4 (also ComfyUI and diffusers) | 1e-5 | **Done.** About 1.5e-5 relative with the real statistics, so not visible |
 | 8 | Low VRAM | n/a | The DiT is all-resident; it is not an `IStreamableDenoiser` | Block streaming through `BlockStreamingScope` |
-| 9 | Weight layouts | Root single file, `transformer/` diffusers shards, `variants/fp8r`, `variants/nvfp4` | Diffusers names are refused by the converter; `fp8r` is refused because its `weight_scale` has one value per row | Map diffusers names through `Flux3KeyNames`; fold per-row FP8 scales |
-| 10 | Catalog and names | "Klein" is the distilled build and "Klein Base" the undistilled one; files are `flux3-image-klein[-base]-*` | "FLUX.3 Klein" is the undistilled build; no transformer asset; comments name `_sd_` files | Rename, add catalog entries |
+| 9 | Weight layouts | Root single file, `transformer/` diffusers shards, `variants/fp8r`, `variants/nvfp4` | Diffusers names are refused by the converter; `fp8r` is refused because its `weight_scale` has one value per row | **Done:** any shard of a diffusers `transformer/` folder loads; `fp8r` loads widened to BF16, so it saves no memory |
+| 10 | Catalog and names | "Klein" is the distilled build and "Klein Base" the undistilled one; files are `flux3-image-klein[-base]-*` | "FLUX.3 Klein" is the undistilled build; no transformer asset; comments name `_sd_` files | **Done:** `flux3` is Klein, `flux3-klein-base` is Klein Base, both int8 with pinned hashes |
 | 11 | Timestep dtype | Times are held and embedded in BF16 | F32 | Keep. It explains part of any real-weight difference |
 | 12 | Noise | Drawn as `[tokens, 128]`, rounded to BF16 | Drawn as `[1, 128, H, W]` | Parity runs feed saved noise; equal seeds do not mean equal noise |
 | 13 | Prompt guide | n/a | The recipe points at `docs/prompting/flux-3.md`; the repo has no `docs/prompting` folder | Affects every recipe; reported, not fixed here |
@@ -53,7 +54,9 @@ check with BFL before hosting it commercially. Copies may be redistributed under
 (3.a, 3.b).
 
 `flux-3-image-klein`, `-base` and `-comfy` are gated (automatic approval after agreeing). There is no Comfy-Org repack. The
-upsampler `flux-3-image-klein-pup` is ungated and Apache-2.0.
+upsampler `flux-3-image-klein-pup` is ungated and Apache-2.0. `ml-resources/flux-3-image-klein-comfy` (read at 3ba0f7064) is an
+ungated third-party copy of `-comfy`: all twelve weight files had the sha256 BFL's repository lists. The catalog still points at
+BFL's repository.
 
 ### Files and the RTX 3060
 
@@ -173,8 +176,56 @@ On 2026-12-09 BFL's Hugging Face page lists no FLUX 3 Dev or other larger FLUX 3
   guided path; the steps and CFG are the user's to set. ComfyUI a5e95e6 does not map that extract's diffusers names
   for FLUX.3.
 
+## Real weights (2026-12-10)
+
+RTX 3060 12 GB, Windows. Files from the copy named above, each checked against BFL's own sha256 after the download:
+
+| File | sha256 |
+|---|---|
+| `flux3-image-klein-bf16` | `c3e9813cdd049c831c836b2e9db61150e49a93fc1a4c63b256494642fee0bd7c` |
+| `flux3-image-klein-int8-convrot` | `847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2` |
+| `flux3-image-klein-base-int8-convrot` | `8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92` |
+| `qwen3vl_4b_bf16` | `f0b24fc5c8d7c0ea6ca909da14c20af5cac53f22506be942c6c956f838b9630f` |
+| `qwen3vl_4b_int8_convrot` | `32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c` |
+| `flux2-vae` | `868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3` |
+
+Engine commit 95477e8c6, the head of the prompt-upsampler PR at the time (#1755, which holds this code and block streaming).
+Captions, seeds, pictures and code from BFL's repository at bfc8889.
+
+**BFL's code on the engine's inputs** (`tests/python-reference/compare_flux3_real.py`). BFL's text encoder needs a newer
+transformers than the PC has, so the text and reference tokens are the engine's:
+
+| Check | Result |
+|---|---|
+| BFL's DiT, sampler and VAE from BFL's noise at shift 6.93, against BFL's published edit `distilled/3_bandana.png` | PSNR 58.1 dB, mean difference 0.10 levels |
+| The same, against the published text-to-image `distilled/man_dog.png` | PSNR 40.8 dB, mean difference 0.72 levels |
+| The engine's velocities against BFL's DiT on the same latents, that edit, 16 steps, BF16 | relative L2 0.62e-2 to 0.91e-2 at steps 0 to 14, 1.89e-2 at step 15 |
+| Text states against ComfyUI 9d1abc0's encoder, BF16 on the CPU, one 246-token prompt | relative L2 1.4e-3 over the eight taps, 6.4e-3 on the padding rows |
+
+The published pictures were made at shift 6.93, before BFL changed the default to 16, so they cannot settle row 1.
+
+**Generations at 1024x1024.** The edits keep the photo and add only what was asked:
+
+| Build | Request | Steps | Wall clock | Peak VRAM, net of the desktop |
+|---|---|---|---|---|
+| Distilled, int8 | edit, one reference | 16 | 136 s | 8.8 GB |
+| Distilled, int8 | edit, two references | 16 | 221 s | 9.2 GB |
+| Base, int8 | edit, one reference | 25, CFG 3.5 | 331 s | 7.6 GB |
+| Distilled, BF16, partly streamed | edit, one reference | 16 | 490 s | 10.5 GB |
+
+The int8 distilled edit takes about 3.1 s a step; the rest of the wall clock is loading from a hard disk on a PC two other jobs were using.
+
+**Defect found by this run.** With one reference on a GPU, the encoded reference existed only on the device, and the activation
+sweep after the VAE phase dropped it, so the edit was conditioned on zeros and drew a different dog. The same comparison with BFL's
+published edit gave 14 dB. `Flux3EditGpuTests` guards the fix.
+
+**Not run:** the Base BF16 and both nvfp4 files, the shift and step-count A/B of rows 1 and 2, LoRA, layout boxes and inpainting on
+real weights, and Vulkan.
+
 ## Engine mapping
 
 Family id `flux3`; variants `base` and `distilled` (structural on `ref_time_in`). Open items are in the gap analysis above.
-Two from the original port are still unchecked: the nvfp4 128-row tile alignment of a fused `qkv`, and Lanczos against the
-engine's antialiased bicubic for reference resizing.
+One from the original port is still unchecked: the nvfp4 128-row tile alignment of a fused `qkv`.
+
+The engine column above describes the state before this series; the plan column says what has changed since. An edit that names
+neither side now takes its first reference's size (`IRecipePipeline.DefaultSize`).

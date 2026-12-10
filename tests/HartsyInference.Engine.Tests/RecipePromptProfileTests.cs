@@ -226,6 +226,7 @@ public sealed class RecipePromptProfileTests
     {
         Assert.Equal("none", NegativeOf("flux2", "klein-4b"));
         Assert.Equal("none", NegativeOf("flux2", "klein-9b"));
+        Assert.Null(NegativeOf("flux2", "klein-base-9b"));
         Assert.Null(NegativeOf("flux2", "dev"));
         Assert.Null(RecipePrompts.Find("flux2")!.Negative);
         Assert.Equal("none", NegativeOf("flux3", "distilled"));
