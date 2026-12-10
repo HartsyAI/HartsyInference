@@ -581,6 +581,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         vaeSw.Stop();
         Logs.Info($"[Ideogram4] VAE decode in {vaeSw.ElapsedMilliseconds}ms");
         LastTimings = (textMs, uploadSw.Elapsed.TotalMilliseconds, denoiseSw.Elapsed.TotalMilliseconds, vaeSw.Elapsed.TotalMilliseconds);
+        Logs.Info($"[Ideogram4] stages: text {textMs:F0}ms, upload {LastTimings.Upload:F0}ms, denoise {LastTimings.Denoise:F0}ms, decode {LastTimings.Decode:F0}ms");
         vaeIn.Dispose();
 
         // Pixel-space recomposite for masked inpaint: paste decoded over source where mask=1.
