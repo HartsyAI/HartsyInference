@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.LLM.Tests;
 using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
@@ -26,7 +27,7 @@ public sealed unsafe class Flux3F16StreamGpuTests(ITestOutputHelper output)
     [CudaDeviceFact]
     public void F16Stream_TracksF32Stream_OnCuda()
     {
-        using CudaBackend backend = new CudaBackend(deviceOrdinal: 0);
+        using CudaBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
         float[] f32 = Velocity(backend, f16: false);
         float[] f16 = Velocity(backend, f16: true);
 
@@ -47,7 +48,7 @@ public sealed unsafe class Flux3F16StreamGpuTests(ITestOutputHelper output)
     [CudaDeviceFact]
     public void StaleStates_AreRebuiltOnTheCurrentStreamDtype_OnCuda()
     {
-        using CudaBackend backend = new CudaBackend(deviceOrdinal: 0);
+        using CudaBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
         int seed = 11;
         Dictionary<string, Tensor> weights = Weights(ref seed);
         Flux3Config config = Flux3Config.FromWeights(weights) with { ContextInDim = Context };
