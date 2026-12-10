@@ -86,6 +86,19 @@ public sealed class Qwen4DecodeOpsCudaBenchmark(ITestOutputHelper output)
                 be.PreloadWeights([kc, vc, q]);
                 Measure(cuda, $"Attention decode, {keys} keys", () => Fresh(new TensorShape(1, 1, 16 * 256), ctx =>
                     be.Attention(AttentionCall.FromDecodeWithLengths(ctx, q, kc, vc, [keys], causal: true, 1f / 16f))));
+                // The short-context step's call: the length and query offset come from a device position buffer.
+                ulong pos = be.AllocDevicePos();
+                try
+                {
+                    be.WriteDevicePos(pos, keys, keys - 1);
+                    Measure(cuda, $"Attention decode (device position), {keys} keys", () => Fresh(new TensorShape(1, 16, 1, 256), ctx =>
+                        be.Attention(AttentionCall.FromFlashAttentionDev(ctx, q, kc, vc, keys, causal: true, qOffset: keys - 1, 1f / 16f, pos,
+                            softcap: 0f, slidingWindow: 0))));
+                }
+                finally
+                {
+                    be.FreeDevicePos(pos);
+                }
             }
         }
         finally

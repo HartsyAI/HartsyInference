@@ -31,6 +31,7 @@ public sealed partial class Qwen4Model
         bool allVisible = cache.AllVisible(total - 1);
 
         using Tensor xT = h;
+        StageProfiler.Scope qkvScope = StageProfiler.Begin(be, StageName, "attn.qkv");
         using Tensor qgRows = Project(be, xT, T, Hq * 2 * hd, sa + "q_proj.weight").IntoShape(new TensorShape(T * Hq, 2 * hd));   // per head: query, then gate
         using Tensor qRows = new(new TensorShape(T * Hq, hd), DType.F32);
         using Tensor gateRows = new(new TensorShape(T * Hq, hd), DType.F32);
@@ -43,6 +44,7 @@ public sealed partial class Qwen4Model
         using Tensor kNorm = new(new TensorShape(1, T, Hkv, hd), DType.F32);
         be.RmsNorm(qNorm, qRows, _tensors[sa + "q_norm.weight"], _cfg.RmsNormEps);
         be.RmsNorm(kNorm, kRows, _tensors[sa + "k_norm.weight"], _cfg.RmsNormEps);
+        qkvScope.Dispose();
 
         // A one-token text step while every key is visible reads its position from the device: the rotation, the append and the attention
         // are then the same device work at every position (a captured step replays it).
@@ -50,14 +52,21 @@ public sealed partial class Qwen4Model
         if (devicePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table) && table.Cos.Shape[0] > P)
         {
             using Tensor qRot1 = qNorm.IntoShape(new TensorShape(1, 1, Hq, hd));
-            be.Rotary(RotaryCall.DecodeStep(qRot1, table.Cos, table.Sin, R, interleaved: false, devicePos));
-            be.Rotary(RotaryCall.DecodeStep(kNorm, table.Cos, table.Sin, R, interleaved: false, devicePos));
-            cache.AppendAtDevicePosition(be, kNorm, vT, xT, devicePos);
+            using (StageProfiler.Begin(be, StageName, "attn.rope_append"))
+            {
+                be.Rotary(RotaryCall.DecodeStep(qRot1, table.Cos, table.Sin, R, interleaved: false, devicePos));
+                be.Rotary(RotaryCall.DecodeStep(kNorm, table.Cos, table.Sin, R, interleaved: false, devicePos));
+                cache.AppendAtDevicePosition(be, kNorm, vT, xT, devicePos);
+            }
             using Tensor q1 = qRot1.IntoShape(new TensorShape(1, Hq, 1, hd));
             using Tensor ctx1 = new(new TensorShape(1, Hq, 1, hd), DType.F32);
-            be.Attention(AttentionCall.FromFlashAttentionDev(ctx1, q1, cache.Keys, cache.Values, total, causal: true, qOffset: P,
-                1f / MathF.Sqrt(hd), devicePos, softcap: 0f, slidingWindow: 0));
+            using (StageProfiler.Begin(be, StageName, "attn.decode_dev"))
+            {
+                be.Attention(AttentionCall.FromFlashAttentionDev(ctx1, q1, cache.Keys, cache.Values, total, causal: true, qOffset: P,
+                    1f / MathF.Sqrt(hd), devicePos, softcap: 0f, slidingWindow: 0));
+            }
             // One head-major query row is the token-major context row.
+            using StageProfiler.Scope outScope = StageProfiler.Begin(be, StageName, "attn.out");
             return GateAndProject(be, ctx1.IntoShape(new TensorShape(1, Hq * hd)), gateRows, 1, Hq * hd, sa);
         }
 
@@ -203,6 +212,7 @@ public sealed partial class Qwen4Model
         {
             // A decode step: the conv, norms, gates, state update and gated norm as one op, the bits of the ops below.
             using Tensor stepOut = new(new TensorShape(1, valueDim), DType.F32);
+            using StageProfiler.Scope stepScope = StageProfiler.Begin(be, StageName, "delta.step_and_out");
             be.SsmGatedDeltaStep(stepOut, state, history, qkRaw, vRaw, zT, alphaT, betaT, _tensors[la + "conv1d.weight"], _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], K, Hk, dk, Hv, dv, 1e-6f, 1f / MathF.Sqrt(dk), _cfg.RmsNormEps,
                 sigmoidGate: !_cfg.OutputGateSilu);

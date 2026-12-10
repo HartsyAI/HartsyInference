@@ -84,8 +84,8 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 
         // 0 profiles the prefill on its own table, then the steps after it.
         int profileFrom = ReadPositive("QWEN4_PROFILE_FROM", 1, allowZero: true);
-        // Rows each step after the prefill feeds (a speculative verify pass is several); the extra rows repeat the step's token, so only the
-        // timing of such a pass is meaningful, not its logits.
+        // Rows each step after the prefill feeds (a speculative verify pass is several); the extra rows are prompt tokens, so only the timing
+        // of such a pass is meaningful, not its logits.
         int stepRows = ReadPositive("QWEN4_STEP_ROWS", 1);
         string? prefillStages = null;
         if (StageProfiler.Enabled) StageProfiler.Counters = HartsyInference.Cuda.DriverCounters.Snapshot;
@@ -134,8 +134,9 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
                 decoded.Add(argmax);
                 fed.Add(append);
                 context.Add(append);
-                next = [.. Enumerable.Repeat(append, stepRows)];
-                for (int extra = 1; extra < stepRows; extra++) context.Add(append);
+                // The extra rows take prompt tokens, so they route to experts of their own as a real draft would.
+                next = [append, .. Enumerable.Range(1, stepRows - 1).Select(extra => input.Prompt[(step * stepRows + extra) % input.Prompt.Length])];
+                for (int extra = 1; extra < stepRows; extra++) context.Add(next[extra]);
             }
         }
         finally
