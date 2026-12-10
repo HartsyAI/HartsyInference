@@ -8699,11 +8699,12 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <summary>True when a device-position decode of one query row over a grouped F32 cache runs the decode-lengths kernel (V.6): one batch,
-    /// causal with the query at the last key (the step's own row, as the position buffer holds it), no soft-cap or window, and a head dim
-    /// and group the kernel is built for.</summary>
+    /// causal with the query at the last key (the step's own row, as the position buffer holds it), no soft-cap or window, a head dim and
+    /// group the kernel is built for, and not the exact mode (<c>numerics.sdpaNoTf32</c>: that kernel's fast exponential is not exact).</summary>
     private bool GroupedDeviceDecodeServes(int b, int tq, int group, int d, bool causal, int kvLen, int qOffset, float softcap, int slidingWindow,
         DType keyType, DType valueType) =>
-        b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0 && keyType == DType.F32
+        !EngineKnobs.SdpaNoTf32.Value && b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0
+        && keyType == DType.F32
         && valueType == DType.F32 && _kernels is { HasDecodeLengths: true } kernels && kernels.DecodeLengthsSupports(d, group, keyType);
 
     /// <summary>The split geometry of <see cref="GroupedDeviceDecodeServes"/>'s route: the decode-lengths rule over the cache capacity, so it
