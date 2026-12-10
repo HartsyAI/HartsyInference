@@ -90,29 +90,17 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
 
     /// <summary>Faults each event of one encode in turn, every one with no stride, and asserts each run raised the injected fault on
     /// the event the counting run recorded and left no tensor. An unfaulted encode must leave none either.</summary>
-    /// <remarks>One event per encode may leave exactly one rope table, because its leak sits in Core: the host sin table's creation,
-    /// which <c>MRopeTable.BuildTensors</c> makes outside its try, so the cos table is left. Open PR #1760 fixes it; once it merges this
-    /// tolerance goes. Any other leak at that event, or any leak elsewhere, fails.</remarks>
     private void Sweep(MiniMaxH3TinyRecipe.TextTower tower, MiniMaxH3TextEncoding.Encoded presentation, Tensor? image)
     {
         using CpuBackend backend = new();
         void Encode() => tower.Encoder.Encode(backend, presentation, image is null ? null : [image]).HiddenStates.Dispose();
         Encode();
         List<TensorShape> shapes = [];
-        HashSet<int> outsideThisFile = [];
-        TensorShape ropeShape = new(1, presentation.TokenIds.Length, MiniMaxH3TinyRecipe.TextHeadDim);
-        int ropeCreations = 0;
         using (TensorFaultProbe counter = new()
         {
-            FailWhen = (creation, tensor) =>
+            FailWhen = (_, tensor) =>
             {
                 shapes.Add(tensor.Shape);
-                // The rope tables: host cos (1), host sin (2), resident cos (3), resident sin (4). The layers' own [1, tokens, 4]
-                // temporaries come after them. Only the host sin creation is tolerated (MRopeTable, PR #1760).
-                if (creation && tensor.Shape.Equals(ropeShape) && ++ropeCreations == 2)
-                {
-                    outsideThisFile.Add(shapes.Count);
-                }
                 return false;
             },
         })
@@ -120,7 +108,6 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
             Encode();
             Assert.True(counter.Leaks().Count == 0, string.Join(Environment.NewLine, counter.Leaks()));
         }
-        Assert.Single(outsideThisFile);
 
         List<string> failures = [];
         for (int n = 1; n <= shapes.Count; n++)
@@ -141,17 +128,10 @@ public sealed class MiniMaxH3TextEncoderFaultLeakTests(ITestOutputHelper output)
             {
                 failures.Add($"{at}: {(error is null ? "no exception" : error.GetType().Name + ": " + error.Message)}");
             }
-            List<string> leaks = probe.Leaks();
-            if (outsideThisFile.Contains(n) && leaks.Count == 1 && leaks[0].Contains($"{ropeShape} F32 never disposed", StringComparison.Ordinal))
-            {
-                // Owned outside this file (see the remarks).
-                continue;
-            }
-            failures.AddRange(leaks.Select(leak => $"{at}: {leak}"));
+            failures.AddRange(probe.Leaks().Select(leak => $"{at}: {leak}"));
         }
 
-        output.WriteLine($"{shapes.Count} events, each faulted; {failures.Count} problems; events {string.Join(", ", outsideThisFile)} "
-            + "may leave one rope table (MRopeTable, PR #1760).");
+        output.WriteLine($"{shapes.Count} events, each faulted; {failures.Count} problems.");
         Assert.True(failures.Count == 0, $"{failures.Count} problems:{Environment.NewLine}"
             + string.Join(Environment.NewLine, failures.Take(60)));
     }
