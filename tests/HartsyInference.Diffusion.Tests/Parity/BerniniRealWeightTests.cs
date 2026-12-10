@@ -7,6 +7,7 @@ using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -32,7 +33,7 @@ public sealed class BerniniRealWeightTests(ITestOutputHelper output)
     [Trait("Category", "GpuIntegration")]
     public void EveryBlockMatchesTheReferenceOnCuda()
     {
-        using CudaBackend backend = new(0);
+        using CudaBackend backend = GpuDevices.OpenCuda();
         Compare(backend, 2e-2);
     }
 

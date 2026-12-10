@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -15,6 +16,9 @@ namespace HartsyInference.Video.Pipelines;
 /// chain of forwards instead of a conditional and an unconditional one.</summary>
 public sealed unsafe partial class WanVideoPipeline
 {
+    /// <summary>The block placement of the in-context path; null resolves from the process setting.</summary>
+    internal LowVramMode? InContextStreamingMode { get; init; }
+
     /// <summary>Encodes an RGB clip or still <c>[1, 3, T, H, W]</c> in [-1, 1] to the normalized latent an in-context stream takes.
     /// Call <see cref="ReleaseContextEncoder"/> after the last one. The caller disposes the result.</summary>
     public Tensor EncodeContextClip(Tensor rgbClip)
@@ -177,6 +181,7 @@ public sealed unsafe partial class WanVideoPipeline
             HeadroomBytes = headroom,
             Policy = pair ? BlockStreamingPolicy.ResidentPrefix : BlockStreamingPolicy.AllOrNothing,
             Pin = pair ? null : _ditPin,
+            Mode = InContextStreamingMode,
         });
     }
 }

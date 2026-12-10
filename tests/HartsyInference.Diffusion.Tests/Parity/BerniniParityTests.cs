@@ -1,12 +1,16 @@
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Video.Pipelines;
 using Xunit;
 using Xunit.Abstractions;
@@ -114,17 +118,43 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
     {
         using Fixture fixture = new();
         using Tensor expected = fixture.Get($"latent_{name}");
+        using Tensor latent = Denoise(fixture, fixture.Backend, task, videos, images, pair);
+        AssertClose(name, expected, latent, TrajectoryTolerance);
+    }
+
+    /// <summary>Streaming decides where a block's weights are, not what it computes, so the streamed pair must give the resident
+    /// pair's bits across the switch of experts.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void AStreamedPairGivesTheResidentPairsBits()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        using Fixture fixture = new();
+        using Tensor expected = fixture.Get("latent_rv2v_pair");
+
+        using Tensor resident = Denoise(fixture, backend, BerniniTask.VideoEditWithReferences, 1, 1, pair: true, LowVramMode.ForceOff);
+        using Tensor streamed = Denoise(fixture, backend, BerniniTask.VideoEditWithReferences, 1, 1, pair: true, LowVramMode.ForceOn);
+
+        // CUDA attention scores in F16 and the linear layers read BF16 weights, so this only bounds gross errors.
+        AssertClose("rv2v_pair on CUDA", expected, resident, 0.2);
+        Assert.True(resident.AsReadOnlySpan<float>().SequenceEqual(streamed.AsReadOnlySpan<float>()));
+    }
+
+    private static Tensor Denoise(Fixture fixture, IBackend backend, BerniniTask task, int videos, int images, bool pair,
+        LowVramMode? streaming = null)
+    {
         WanVideoConfig config = pair ? Tiny with { BoundaryRatio = 0.875f } : Tiny;
-        using WanVideoPipeline pipeline = new(fixture.Backend, fixture.High, vae: null!, config, transformer2: pair ? fixture.Low : null);
+        using WanVideoPipeline pipeline = new(backend, fixture.High, vae: null!, config, transformer2: pair ? fixture.Low : null)
+        {
+            InContextStreamingMode = streaming,
+        };
         WanInContextGuidance guidance = BerniniRequestRules.BuildGuidance(task, Enumerable.Repeat(fixture.Video, videos).ToList(),
             fixture.Images.Take(images).ToList(), textScale: 4f);
 
-        using Tensor latent = pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, fixture.Noise.To(fixture.Noise.Device), new VideoGenerationRequest
+        return pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, fixture.Noise.To(fixture.Noise.Device), new VideoGenerationRequest
         {
             Prompt = "", CfgScale = 4f, Width = 48, Height = 32, Steps = Meta.GetProperty("steps").GetInt32(), FlowShift = Meta.GetProperty("shift").GetSingle(),
         }, guidance);
-
-        AssertClose(name, expected, latent, TrajectoryTolerance);
     }
 
     private void AssertClose(string what, Tensor expected, Tensor actual, double tolerance)
