@@ -589,6 +589,15 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         return (rgb, width, height, seed);
     }
 
+    /// <summary>Takes the transformers off the device, for a caller about to run another model there. The next generation uploads them again.</summary>
+    public void EvictResidentWeights()
+    {
+        ThrowIfDisposed();
+        if (!_ditResident) return;
+        Backend.Sync();
+        FreeTransformers();
+    }
+
     private void FreeTransformers()
     {
         foreach (Ideogram4Transformer transformer in _transformers) Backend.FreeWeights(transformer.EnumerateWeights());
