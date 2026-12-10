@@ -1,0 +1,243 @@
+{
+  "preset": "h3-splat-orbit",
+  "source": "nominal: the angles the orbit prompt asks for, not cameras solved from the frames",
+  "convention": "azimuth_deg 0 = the input view, increasing as the camera passes the subject\u0027s right side (90), back (180) and left side (270); elevation_deg 0 = eye level",
+  "width": 992,
+  "height": 992,
+  "frames": [
+    {
+      "index": 0,
+      "file": "rgba/frame_0001.png",
+      "azimuth_deg": 0,
+      "elevation_deg": 0
+    },
+    {
+      "index": 1,
+      "file": "rgba/frame_0002.png",
+      "azimuth_deg": 9.473684,
+      "elevation_deg": 0
+    },
+    {
+      "index": 2,
+      "file": "rgba/frame_0003.png",
+      "azimuth_deg": 18.947368,
+      "elevation_deg": 0
+    },
+    {
+      "index": 3,
+      "file": "rgba/frame_0004.png",
+      "azimuth_deg": 28.421053,
+      "elevation_deg": 0
+    },
+    {
+      "index": 4,
+      "file": "rgba/frame_0005.png",
+      "azimuth_deg": 37.894737,
+      "elevation_deg": 0
+    },
+    {
+      "index": 5,
+      "file": "rgba/frame_0006.png",
+      "azimuth_deg": 47.368421,
+      "elevation_deg": 0
+    },
+    {
+      "index": 6,
+      "file": "rgba/frame_0007.png",
+      "azimuth_deg": 56.842105,
+      "elevation_deg": 0
+    },
+    {
+      "index": 7,
+      "file": "rgba/frame_0008.png",
+      "azimuth_deg": 66.315789,
+      "elevation_deg": 0
+    },
+    {
+      "index": 8,
+      "file": "rgba/frame_0009.png",
+      "azimuth_deg": 75.789474,
+      "elevation_deg": 0
+    },
+    {
+      "index": 9,
+      "file": "rgba/frame_0010.png",
+      "azimuth_deg": 85.263158,
+      "elevation_deg": 0
+    },
+    {
+      "index": 10,
+      "file": "rgba/frame_0011.png",
+      "azimuth_deg": 94.736842,
+      "elevation_deg": 0
+    },
+    {
+      "index": 11,
+      "file": "rgba/frame_0012.png",
+      "azimuth_deg": 104.210526,
+      "elevation_deg": 0
+    },
+    {
+      "index": 12,
+      "file": "rgba/frame_0013.png",
+      "azimuth_deg": 113.684211,
+      "elevation_deg": 0
+    },
+    {
+      "index": 13,
+      "file": "rgba/frame_0014.png",
+      "azimuth_deg": 123.157895,
+      "elevation_deg": 0
+    },
+    {
+      "index": 14,
+      "file": "rgba/frame_0015.png",
+      "azimuth_deg": 132.631579,
+      "elevation_deg": 0
+    },
+    {
+      "index": 15,
+      "file": "rgba/frame_0016.png",
+      "azimuth_deg": 142.105263,
+      "elevation_deg": 0
+    },
+    {
+      "index": 16,
+      "file": "rgba/frame_0017.png",
+      "azimuth_deg": 151.578947,
+      "elevation_deg": 0
+    },
+    {
+      "index": 17,
+      "file": "rgba/frame_0018.png",
+      "azimuth_deg": 161.052632,
+      "elevation_deg": 0
+    },
+    {
+      "index": 18,
+      "file": "rgba/frame_0019.png",
+      "azimuth_deg": 170.526316,
+      "elevation_deg": 0
+    },
+    {
+      "index": 19,
+      "file": "rgba/frame_0020.png",
+      "azimuth_deg": 180,
+      "elevation_deg": 0
+    },
+    {
+      "index": 20,
+      "file": "rgba/frame_0021.png",
+      "azimuth_deg": 189.473684,
+      "elevation_deg": 0
+    },
+    {
+      "index": 21,
+      "file": "rgba/frame_0022.png",
+      "azimuth_deg": 198.947368,
+      "elevation_deg": 0
+    },
+    {
+      "index": 22,
+      "file": "rgba/frame_0023.png",
+      "azimuth_deg": 208.421053,
+      "elevation_deg": 0
+    },
+    {
+      "index": 23,
+      "file": "rgba/frame_0024.png",
+      "azimuth_deg": 217.894737,
+      "elevation_deg": 0
+    },
+    {
+      "index": 24,
+      "file": "rgba/frame_0025.png",
+      "azimuth_deg": 227.368421,
+      "elevation_deg": 0
+    },
+    {
+      "index": 25,
+      "file": "rgba/frame_0026.png",
+      "azimuth_deg": 236.842105,
+      "elevation_deg": 0
+    },
+    {
+      "index": 26,
+      "file": "rgba/frame_0027.png",
+      "azimuth_deg": 246.315789,
+      "elevation_deg": 0
+    },
+    {
+      "index": 27,
+      "file": "rgba/frame_0028.png",
+      "azimuth_deg": 255.789474,
+      "elevation_deg": 0
+    },
+    {
+      "index": 28,
+      "file": "rgba/frame_0029.png",
+      "azimuth_deg": 265.263158,
+      "elevation_deg": 0
+    },
+    {
+      "index": 29,
+      "file": "rgba/frame_0030.png",
+      "azimuth_deg": 274.736842,
+      "elevation_deg": 0
+    },
+    {
+      "index": 30,
+      "file": "rgba/frame_0031.png",
+      "azimuth_deg": 284.210526,
+      "elevation_deg": 0
+    },
+    {
+      "index": 31,
+      "file": "rgba/frame_0032.png",
+      "azimuth_deg": 293.684211,
+      "elevation_deg": 0
+    },
+    {
+      "index": 32,
+      "file": "rgba/frame_0033.png",
+      "azimuth_deg": 303.157895,
+      "elevation_deg": 0
+    },
+    {
+      "index": 33,
+      "file": "rgba/frame_0034.png",
+      "azimuth_deg": 312.631579,
+      "elevation_deg": 0
+    },
+    {
+      "index": 34,
+      "file": "rgba/frame_0035.png",
+      "azimuth_deg": 322.105263,
+      "elevation_deg": 0
+    },
+    {
+      "index": 35,
+      "file": "rgba/frame_0036.png",
+      "azimuth_deg": 331.578947,
+      "elevation_deg": 0
+    },
+    {
+      "index": 36,
+      "file": "rgba/frame_0037.png",
+      "azimuth_deg": 341.052632,
+      "elevation_deg": 0
+    },
+    {
+      "index": 37,
+      "file": "rgba/frame_0038.png",
+      "azimuth_deg": 350.526316,
+      "elevation_deg": 0
+    },
+    {
+      "index": 38,
+      "file": "rgba/frame_0039.png",
+      "azimuth_deg": 360,
+      "elevation_deg": 0
+    }
+  ]
+}
