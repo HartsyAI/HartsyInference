@@ -42,8 +42,12 @@ internal static class MiniMaxH3PromptEncodes
     /// <summary>Returns the positive and (when <paramref name="negative"/> is set) negative states; the caller owns and
     /// disposes both. Misses run between <paramref name="preload"/> and <paramref name="release"/>, with
     /// <paramref name="sync"/> after the last encode, as the pipeline always did; their results are then cached.</summary>
+    /// <param name="ahead">Encodes a later caller will look up (a chain's later segments): each one not already cached,
+    /// and not the positive or negative itself, runs in the same window after them and is only cached, so the later
+    /// lookup hits without making the encoder resident again. Nothing is cached when any encode in the window fails.</param>
     internal static (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) Resolve(
-        PromptEncodingCache cache, Encode positive, Encode? negative, Action preload, Action sync, Action release)
+        PromptEncodingCache cache, Encode positive, Encode? negative, Action preload, Action sync, Action release,
+        IReadOnlyList<Encode>? ahead = null)
     {
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(positive);
@@ -51,9 +55,19 @@ internal static class MiniMaxH3PromptEncodes
         MiniMaxH3TextEncoder.Result? neg = negative is null ? null : cache.Get(negative.Key);
         bool encodePositive = pos is null;
         bool encodeNegative = negative is not null && neg is null;
+        List<Encode> missingAhead = [];
+        foreach (Encode later in ahead ?? [])
+        {
+            if (!later.Key.Equals(positive.Key) && !later.Key.Equals(negative?.Key) && !cache.Contains(later.Key)
+                && !missingAhead.Exists(seen => seen.Key.Equals(later.Key)))
+            {
+                missingAhead.Add(later);
+            }
+        }
+        List<MiniMaxH3TextEncoder.Result> aheadResults = new List<MiniMaxH3TextEncoder.Result>(missingAhead.Count);
         try
         {
-            if (encodePositive || encodeNegative)
+            if (encodePositive || encodeNegative || missingAhead.Count > 0)
             {
                 preload();
                 try
@@ -65,6 +79,10 @@ internal static class MiniMaxH3PromptEncodes
                     if (encodeNegative)
                     {
                         neg = negative!.Run();
+                    }
+                    foreach (Encode later in missingAhead)
+                    {
+                        aheadResults.Add(later.Run());
                     }
                     sync();
                 }
@@ -80,6 +98,11 @@ internal static class MiniMaxH3PromptEncodes
                 {
                     cache.Put(negative!.Key, neg!);
                 }
+                // Last, so they are the most recently used: the next segments read them before anything else.
+                for (int i = 0; i < aheadResults.Count; i++)
+                {
+                    cache.Put(missingAhead[i].Key, aheadResults[i]);
+                }
             }
             return (pos!, neg);
         }
@@ -88,6 +111,13 @@ internal static class MiniMaxH3PromptEncodes
             pos?.HiddenStates.Dispose();
             neg?.HiddenStates.Dispose();
             throw;
+        }
+        finally
+        {
+            foreach (MiniMaxH3TextEncoder.Result result in aheadResults)
+            {
+                result.HiddenStates.Dispose();
+            }
         }
     }
 }
