@@ -22,7 +22,7 @@ public static class AttentionHostReference
         if (call.Positions.OnDevice)
             throw new AttentionUnsupportedException("The host reference cannot read device positions.");
         AttentionCallValidation.Validate(in call);
-        if (call.KvPages is not null)
+        if (call.KvPages is not null && call.SequenceLengths is null)
             throw new AttentionUnsupportedException("The host reference reads contiguous keys and values; gather a paged call's rows first.");
         if (call.Lse is { } named)
         {
@@ -61,7 +61,8 @@ public static class AttentionHostReference
     /// <summary>A call with a length per sequence is one call per sequence (§2): its own queries, its own keys with its own
     /// valid length, and its own position. Under the causal rule the query rows are the sequence's last ones, so row
     /// <c>j</c> sits at <c>length − Sq + j</c>; a row below position zero attends nothing, and so does every row of an empty
-    /// sequence. Such rows are written as zeros with an LSE of −∞. Everything is checked before anything is written.</summary>
+    /// sequence. Such rows are written as zeros with an LSE of −∞. Over paged keys and values each sequence's rows are first
+    /// gathered through its line of the page table. Everything is checked before anything is written.</summary>
     private static void RunSequences(in AttentionCall call, int[] lengths, Span<float> lse)
     {
         foreach (AttentionOperand x in (ReadOnlySpan<AttentionOperand>)[call.Query, call.Key, call.Value, call.Output])
@@ -73,7 +74,7 @@ public static class AttentionHostReference
         float[] sequenceLse = lse.IsEmpty ? [] : new float[heads * rows];
         for (int b = 0; b < call.Batch; b++)
         {
-            int length = Math.Clamp(lengths[b], 0, capacity);
+            int length = Math.Clamp(lengths[b], 0, call.KvPages is { } paged ? paged.Pages / call.Batch * paged.PageSize : capacity);
             int first = causal ? Math.Clamp(rows - length, 0, rows) : length == 0 ? rows : 0;
             for (int h = 0; h < heads; h++)
                 for (int r = 0; r < first; r++)
@@ -83,17 +84,55 @@ public static class AttentionHostReference
                 }
             int live = rows - first;
             if (live == 0) continue;
-            AttentionCall one = call with
+            Tensor? keyRows = null, valueRows = null;
+            try
             {
-                Query = Sequence(call.Query, b, first, live), Key = Sequence(call.Key, b, 0, capacity), Value = Sequence(call.Value, b, 0, capacity),
-                Output = Sequence(output, b, first, live),
-                Positions = AttentionPositions.Host(length, causal ? length - rows + first : 0), SequenceLengths = null, Lse = null,
-            };
-            Span<float> callLse = lse.IsEmpty ? default : sequenceLse.AsSpan(0, heads * live);
-            Run(in one, callLse);
+                AttentionOperand key = Sequence(call.Key, b, 0, capacity), value = Sequence(call.Value, b, 0, capacity);
+                if (call.KvPages is { } pages)
+                {
+                    keyRows = GatherPages(call.Key, pages, b, call.Batch, length);
+                    valueRows = GatherPages(call.Value, pages, b, call.Batch, length);
+                    key = AttentionOperand.HeadMajor(keyRows);
+                    value = AttentionOperand.HeadMajor(valueRows);
+                }
+                AttentionCall one = call with
+                {
+                    Query = Sequence(call.Query, b, first, live), Key = key, Value = value, Output = Sequence(output, b, first, live),
+                    Positions = AttentionPositions.Host(length, causal ? length - rows + first : 0), SequenceLengths = null, Lse = null,
+                    KvPages = null,
+                };
+                Span<float> callLse = lse.IsEmpty ? default : sequenceLse.AsSpan(0, heads * live);
+                Run(in one, callLse);
+            }
+            finally
+            {
+                keyRows?.Dispose();
+                valueRows?.Dispose();
+            }
+            Span<float> liveLse = lse.IsEmpty ? default : sequenceLse.AsSpan(0, heads * live);
             if (lse.IsEmpty) continue;
-            for (int h = 0; h < heads; h++) callLse.Slice(h * live, live).CopyTo(lse.Slice((b * heads + h) * rows + first, live));
+            for (int h = 0; h < heads; h++) liveLse.Slice(h * live, live).CopyTo(lse.Slice((b * heads + h) * rows + first, live));
         }
+    }
+
+    /// <summary>The first <paramref name="length"/> rows of sequence <paramref name="b"/> of a paged operand, read through its line
+    /// of the page table, as a contiguous F32 <c>[1, heads, length, D]</c> tensor.</summary>
+    private static Tensor GatherPages(in AttentionOperand pagesOperand, AttentionKvPages pages, int b, int batch, int length)
+    {
+        ReadOnlySpan<int> table = pages.Table.AsReadOnlySpan<int>();
+        int line = pages.Pages / batch, size = pages.PageSize, held = pagesOperand.Tokens;
+        Tensor rows = new(new TensorShape(1, pagesOperand.Heads, length, pagesOperand.HeadDim), DType.F32);
+        Span<float> dst = rows.AsSpan<float>();
+        for (int r = 0; r < length; r++)
+        {
+            int page = table[b * line + r / size], slot = page * size + r % size;
+            if ((uint)page > (uint)pages.HighestPage || (uint)slot >= (uint)held)
+                throw new ArgumentException($"Sequence {b} reads page {page}, past the stated highest page {pages.HighestPage} or the {held} buffer rows.");
+            for (int h = 0; h < pagesOperand.Heads; h++)
+                for (int c = 0; c < pagesOperand.HeadDim; c++)
+                    dst[(h * length + r) * pagesOperand.HeadDim + c] = (float)Read(in pagesOperand, 0, h, slot, c);
+        }
+        return rows;
     }
 
     /// <summary>Sequence <paramref name="b"/> of an operand, from token <paramref name="firstToken"/>.</summary>

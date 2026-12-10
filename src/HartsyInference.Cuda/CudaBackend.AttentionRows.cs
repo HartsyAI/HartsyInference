@@ -556,6 +556,21 @@ public sealed partial class CudaBackend
                 },
                 // Operands are read in place; the lengths upload is a staging copy, recorded as one.
                 static (in AttentionCall _) => AttentionPreparationCost.None),
+            // F.9 over one shared page buffer: each sequence reads its rows through its own line of the page table. The only
+            // row that takes paged keys with sequence lengths, so its place in the list is free.
+            new DelegateAttentionRow(Cap("flash.decode.lengths.paged", E, AttentionDTypes.F32,
+                    AttentionDTypes.F32 | AttentionDTypes.F16 | AttentionDTypes.BF16, HM | AttentionLayouts.TokenMajor) with
+                {
+                    MinHeadDim = 64, MaxHeadDim = 256, Gqa = true, Masks = AttentionMaskSupport.Causal, SequenceLengths = true, Lse = true,
+                    PagedKv = true,
+                }, "F.10",
+                (in AttentionCall c) => DecodeLengthsPagedAdmits(in c),
+                (in AttentionCall c) =>
+                {
+                    FlashAttentionDecodeLengths(in c);
+                    return true;
+                },
+                static (in AttentionCall _) => AttentionPreparationCost.None),
             // The only flash row that covers a paged call. Every other row excludes one, so its place in the list is free.
             new DelegateAttentionRow(Cap("flash.decode.paged", E, AttentionDTypes.F32, AttentionDTypes.F32, HM) with
                 {

@@ -61,7 +61,16 @@ and the rows past that are never read. It is then one call per sequence. Under t
 the sequence's last positions, so row `j` sits at `lengths[b] − Sq + j`; a row below position zero attends nothing.
 Without the causal rule every row attends all `lengths[b]` keys. Such a call leaves the shared positions unset and
 carries no other position-dependent or additive term: a window, a block size, a bias, a softcap, sinks and ALiBi are
-refused, and so are paged keys and values. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
+refused.
+
+A call with sequence lengths may also be **paged** (`AttentionCall.FromPagedDecodeWithLengths`): its `B` sequences share
+one layer's page buffers (key and value batch 1, whatever `B` is), and the I32 page table holds one line of equal width
+per sequence, `[B, pages per line]`. Row `r` of sequence `b` is buffer row `table[b, r / pageSize] × pageSize + r mod
+pageSize`; a line must reach its sequence's length, entries past it are never read, and a length is clamped to the
+rows its line reaches rather than to `Skv`. The stated highest page bounds the entries that are read. This is how a
+sparse selection reads only its chosen keys: each query row is a sequence of one row whose line lists the pages it
+selected (Qwen4's indexer groups, its own incomplete group last). The host reference gathers each sequence's rows through
+its line and runs the contiguous call; CUDA's `flash.decode.lengths.paged` (F.10) reads them in place. A call may also name an **LSE output** (`AttentionCall.Lse`, F32
 `[B, Hq, Sq]`, §3). Only a row that declares `SequenceLengths`, or `Lse`, takes a call that uses it; every other row
 excludes the call, and a GPU backend without such a row refuses it. The host reference runs both, and the CPU backend
 takes such a call through it. On CUDA and on Vulkan one row declares both, `flash.decode.lengths`: F32 head-major Q and
