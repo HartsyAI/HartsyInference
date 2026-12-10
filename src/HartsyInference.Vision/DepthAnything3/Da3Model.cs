@@ -36,6 +36,7 @@ public sealed class Da3Model : IDisposable
     public Da3Model(Da3Preset preset)
     {
         ArgumentNullException.ThrowIfNull(preset);
+        if (preset.IsSingleView) throw new ArgumentException("This is a single-view preset; use Da3SingleViewModel.", nameof(preset));
         Preset = preset;
         _backbone = new Da3Backbone(preset);
         _head = new Da3DualHead(preset);

@@ -26,6 +26,7 @@ public sealed class DptHead
     private Tensor? _outConv1W, _outConv1B;
     private Tensor? _outConv2AW, _outConv2AB;
     private Tensor? _outConv2BW, _outConv2BB;
+    private Tensor? _skyAW, _skyAB, _skyBW, _skyBB;   // Depth Anything 3 mono/metric: sky_output_conv2, a second decoder on the shared output_conv1 features
 
     public DptHead(int inChannels, int features, int[] outChannels)
     {
@@ -38,8 +39,9 @@ public sealed class DptHead
     }
 
     /// <summary>Loads the official checkpoint's <c>depth_head.*</c> tensors. <paramref name="coarsestHasSkipUnit"/> false is for a checkpoint whose coarsest
-    /// fusion block has no <c>resConfUnit1</c> (Depth Anything 3 builds it without one); every other block always needs it.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head", bool coarsestHasSkipUnit = true)
+    /// fusion block has no <c>resConfUnit1</c> (Depth Anything 3 builds it without one); every other block always needs it. <paramref name="skyHead"/> also loads the
+    /// <c>scratch.sky_output_conv2</c> decoder of Depth Anything 3's mono and metric models (<see cref="ForwardWithSky"/>).</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "depth_head", bool coarsestHasSkipUnit = true, bool skyHead = false)
     {
         string p = prefix.Length == 0 ? "" : prefix + ".";
         for (int i = 0; i < 4; i++)
@@ -61,6 +63,11 @@ public sealed class DptHead
         _outConv2AB = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv2.0.bias"]);
         _outConv2BW = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv2.2.weight"]);
         _outConv2BB = Dinov2VisionEncoder.F32(w[$"{p}scratch.output_conv2.2.bias"]);
+        if (!skyHead) return;
+        _skyAW = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.0.weight"]);
+        _skyAB = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.0.bias"]);
+        _skyBW = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.2.weight"]);
+        _skyBB = Dinov2VisionEncoder.F32(w[$"{p}scratch.sky_output_conv2.2.bias"]);
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -71,6 +78,7 @@ public sealed class DptHead
             _resize0W, _resize0B, _resize1W, _resize1B, _resize3W, _resize3B,
             _layerRnW[0], _layerRnW[1], _layerRnW[2], _layerRnW[3],
             _outConv1W, _outConv1B, _outConv2AW, _outConv2AB, _outConv2BW, _outConv2BB,
+            _skyAW, _skyAB, _skyBW, _skyBB,
         ];
         foreach (Tensor? t in flat) if (t is not null) yield return t;
         foreach (FusionBlock f in _refinenets) foreach (Tensor t in f.EnumerateWeights()) yield return t;
@@ -88,6 +96,28 @@ public sealed class DptHead
         backend.LeakyRelu(relu, logits, 0f);
         logits.Dispose();
         return relu;
+    }
+
+    /// <summary>Depth Anything 3's single-view decoder (<c>DPT</c> with <c>use_sky_head</c>): the same reassemble, fusion and shared <c>output_conv1</c> features as
+    /// <see cref="Forward"/>, then two decoders on those features. Depth is <c>exp</c> of the main logits (<c>[B, 1, 14·gridH, 14·gridW]</c>, positive); sky is the ReLU of the
+    /// sky logits (<c>[B, 1, H, W]</c>, not a probability: upstream thresholds it at 0.3 and 0.5). The caller owns both. Needs <c>skyHead</c> weights.</summary>
+    internal (Tensor Depth, Tensor Sky) ForwardWithSky(IBackend backend, Tensor[] patchFeatures, int gridH, int gridW, Action<string, Tensor>? tap = null)
+    {
+        if (_skyAW is null) throw new InvalidOperationException("The head was loaded without a sky decoder.");
+        Tensor[] rn = Unify(backend, Reassemble(backend, patchFeatures, gridH, gridW, null, tap), tap);
+        Tensor path = Fuse(backend, rn, _refinenets, _features, tap);
+        using Tensor up = UpsampleOutput(backend, path, gridH * 14, gridW * 14, tap);
+        Tensor depthLogits = DecodeOutput(backend, up, _outConv2AW!, _outConv2AB!, _outConv2BW!, _outConv2BB!);
+        tap?.Invoke("depth_logits", depthLogits);
+        Tensor depth = new(depthLogits.Shape, DType.F32);
+        backend.Exp(depth, depthLogits);
+        depthLogits.Dispose();
+        Tensor skyLogits = DecodeOutput(backend, up, _skyAW, _skyAB!, _skyBW!, _skyBB!);
+        tap?.Invoke("sky_logits", skyLogits);
+        Tensor sky = new(skyLogits.Shape, DType.F32);
+        backend.LeakyRelu(sky, skyLogits, 0f);
+        skyLogits.Dispose();
+        return (depth, sky);
     }
 
     /// <summary>Reassemble: <c>[B,N,C]</c> → <c>[B,C,gridH,gridW]</c> → 1×1 project → <paramref name="afterProject"/> (in place; Depth Anything 3 adds its UV
@@ -158,22 +188,39 @@ public sealed class DptHead
     /// disposes <paramref name="path"/>.</summary>
     internal Tensor OutputConvs(IBackend backend, Tensor path, int height, int width, Action<Tensor>? beforeConv2)
     {
+        Tensor up = UpsampleOutput(backend, path, height, width);
+        beforeConv2?.Invoke(up);
+        Tensor logits = DecodeOutput(backend, up, _outConv2AW!, _outConv2AB!, _outConv2BW!, _outConv2BB!);
+        up.Dispose();
+        return logits;
+    }
+
+    /// <summary>The shared neck: <c>output_conv1</c> (3×3 → half the features) then bilinear to <paramref name="height"/>×<paramref name="width"/> (<c>align_corners=True</c>).
+    /// Disposes <paramref name="path"/>; the caller owns the result.</summary>
+    private Tensor UpsampleOutput(IBackend backend, Tensor path, int height, int width, Action<string, Tensor>? tap = null)
+    {
         int batch = (int)path.Shape[0], half = _features / 2;
         Tensor c1 = new(new TensorShape(batch, half, path.Shape[2], path.Shape[3]), DType.F32);
         backend.Conv2D(c1, path, _outConv1W!, _outConv1B!, 1, 1, 1, 1);
         path.Dispose();
+        tap?.Invoke("output_conv1", c1);
         Tensor up = new(new TensorShape(batch, half, height, width), DType.F32);
         backend.InterpolateBilinear2D(up, c1, alignCorners: true);
         c1.Dispose();
-        beforeConv2?.Invoke(up);
+        return up;
+    }
+
+    /// <summary>One output decoder on the shared features: 3×3 → 32, ReLU, 1×1 → the decoder's channels. Leaves <paramref name="up"/> alone; the caller owns the logits.</summary>
+    private static Tensor DecodeOutput(IBackend backend, Tensor up, Tensor conv2W, Tensor conv2B, Tensor outW, Tensor outB)
+    {
+        int batch = (int)up.Shape[0];
         Tensor c2 = new(new TensorShape(batch, 32, up.Shape[2], up.Shape[3]), DType.F32);
-        backend.Conv2D(c2, up, _outConv2AW!, _outConv2AB!, 1, 1, 1, 1);
-        up.Dispose();
+        backend.Conv2D(c2, up, conv2W, conv2B, 1, 1, 1, 1);
         Tensor c2r = new(c2.Shape, DType.F32);
         backend.LeakyRelu(c2r, c2, 0f);
         c2.Dispose();
-        Tensor logits = new(new TensorShape(batch, _outConv2BW!.Shape[0], c2r.Shape[2], c2r.Shape[3]), DType.F32);
-        backend.Conv2D(logits, c2r, _outConv2BW!, _outConv2BB!, 1, 1, 0, 0);
+        Tensor logits = new(new TensorShape(batch, outW.Shape[0], c2r.Shape[2], c2r.Shape[3]), DType.F32);
+        backend.Conv2D(logits, c2r, outW, outB, 1, 1, 0, 0);
         c2r.Dispose();
         return logits;
     }

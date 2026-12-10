@@ -16,8 +16,11 @@ public sealed record Da3Preset
     public required Dinov2Preset Backbone { get; init; }
 
     /// <summary>The first block that carries Q/K norm and RoPE; from it on every odd block attends across all views. Upstream's <c>alt_start</c>,
-    /// <c>qknorm_start</c> and <c>rope_start</c> are one number in every shipped config.</summary>
+    /// <c>qknorm_start</c> and <c>rope_start</c> are one number in every shipped config. -1 is a single-view model (<see cref="IsSingleView"/>).</summary>
     public required int AltStart { get; init; }
+
+    /// <summary>True for the mono and metric models: a plain DINOv2 (no camera token, Q/K norm, RoPE or all-view attention) feeding a single DPT head with a sky decoder.
+    /// They run each image on its own (<see cref="Da3SingleViewModel"/>).</summary>
 
     /// <summary>Zero-based blocks whose outputs the head reads.</summary>
     public required int[] OutLayers { get; init; }
@@ -34,6 +37,8 @@ public sealed record Da3Preset
     /// <summary>Channels of the head's tapped features.</summary>
     public int HeadWidth => Backbone.HiddenSize * (CatToken ? 2 : 1);
 
+    public bool IsSingleView => AltStart < 0;
+
     /// <summary>DA3-SMALL: ViT-S/14, 34.3M parameters.</summary>
     public static Da3Preset Small => new()
     {
@@ -48,14 +53,29 @@ public sealed record Da3Preset
         Features = 128, OutChannels = [96, 192, 384, 768],
     };
 
-    /// <summary>The released any-view model an official or Comfy-Org checkpoint was trained as, read from its tensors: the backbone width and block count, the first
-    /// block with a Q/K norm, and the head's widths. Throws for a file that is not an any-view DA3 (the mono and metric models have no camera token) or whose
-    /// shape no released size has, rather than building a model the weights don't fit.</summary>
+    /// <summary>DA3MONO-LARGE and DA3METRIC-LARGE: ViT-L/14 (335M, 24 blocks tapped at 4, 11, 17, 23) with a 256-wide DPT head. The two repos share this shape and
+    /// their tensors cannot tell them apart; only what the caller knows (the catalog row) does. The head's output is the same <c>exp</c> depth in both: the mono model's is
+    /// relative, the metric model's is canonical depth that <c>focal·depth/300</c> turns into metres.</summary>
+    public static Da3Preset SingleViewLarge => new()
+    {
+        Name = "depth-anything/DA3MONO-LARGE", Backbone = Dinov2Preset.Large with { FinalNormEps = 1e-5f }, AltStart = -1, OutLayers = [4, 11, 17, 23],
+        Features = 256, OutChannels = [256, 512, 1024, 1024], CatToken = false,
+    };
+
+    /// <summary>The released model a DA3 checkpoint (official or Comfy-Org repack) was trained as, read from its tensors: the backbone width and block count, the first
+    /// block with a Q/K norm, and the head's widths. A file with no camera token and a sky decoder is the single-view large model (<see cref="SingleViewLarge"/>; mono or
+    /// metric is the caller's to say). Throws for a file whose shape no released size has, rather than building a model the weights don't fit.</summary>
     public static Da3Preset FromWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
         Da3Layout layout = Da3Layout.Detect(weights);
         if (!weights.ContainsKey(layout.BackboneKey(layout.CameraTokenName)))
-            throw new NotSupportedException("This Depth Anything 3 checkpoint has no camera token, so it is a mono or metric model; only the any-view models (DA3-SMALL, DA3-BASE) are supported.");
+        {
+            Tensor token = weights[layout.BackboneKey(layout.ClsTokenName)];
+            if (weights.ContainsKey($"{layout.Root}head.scratch.sky_output_conv2.0.weight") && token.Shape[token.Shape.Rank - 1] == 1024 && layout.CountBlocks(weights) == 24)
+                return SingleViewLarge;
+            throw new NotSupportedException("This Depth Anything 3 checkpoint has no camera token and is not the 1024-wide, 24-block mono/metric large model with a sky decoder; "
+                + "only DA3-SMALL, DA3-BASE, DA3MONO-LARGE and DA3METRIC-LARGE are supported.");
+        }
         if (!weights.ContainsKey($"{layout.Root}head.scratch.refinenet1_aux.out_conv.weight"))
             throw new NotSupportedException("The checkpoint has no auxiliary (ray) head; only the dual-head any-view models are supported.");
 
