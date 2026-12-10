@@ -836,6 +836,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             ReadOnlySpan<float> source = rowScale.AsReadOnlySpan<float>();
             if (source.Length == 1) scales.AsSpan().Fill(source[0]);
             else source[..n].CopyTo(scales);
+            // The GEMM is integer, so this row scale is where the weight's alpha has to go.
+            if (weight.Fp8ScaleFactor != 1f)
+                for (int i = 0; i < n; i++) scales[i] *= weight.Fp8ScaleFactor;
 
             ulong dev = GpuTransferHelper.AllocateDevice((nuint)(n * sizeof(float)));
             try
@@ -2230,7 +2233,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 + "projection only. LinearFused must un-fuse when the weight carries one.");
         }
         LowRankAdjunctGemm.Accumulate(this, output, input,
-            weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct);
+            weightRowCount >= 0 ? adjunct.SliceRows(weightRowOffset, weightRowCount) : adjunct, weight.OutputDamp);
     }
 
     private unsafe void LinearCore(Tensor output, Tensor input, Tensor weight, Tensor? bias, bool cacheWeightCast,
@@ -2257,6 +2260,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             using Tensor dequantized = Int8RoundingMode(weight) == 2
                 ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
                 : Int8ConvRotCodec.DequantToBf16(weight, int8Info.RowScale, int8Info.ConvRotGroupSize, int8Info.ReferenceRounding);
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,
@@ -2564,7 +2568,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 DType gemvDtype = int8Unpack ? DType.BF16 : blockScaled is null ? UnpackedWeightDType(weight) : weight.DType;
                 // A float32-input INT8 layer (mode 2) keeps its exact float32 product: the GEMV reads a BF16 unpack, so it takes the float32 GEMM instead.
                 bool exactF32Int8 = int8Unpack && Int8RoundingMode(weight) == 2;
-                if (EnableBf16Gemv && !exactF32Int8 && _kernels!.HasFloatGemv && (gemvDtype == DType.BF16 || gemvDtype == DType.F16))
+                // These kernels have no alpha, so a scaled weight takes the GEMM.
+                if (EnableBf16Gemv && !exactF32Int8 && weight.Fp8ScaleFactor == 1f && _kernels!.HasFloatGemv
+                    && (gemvDtype == DType.BF16 || gemvDtype == DType.F16))
                 {
                     // The fused GEMV kernels take an F32 bias pointer. Checkpoints that keep their small
                     // linears in 16-bit float ship the bias in the SAME dtype (Krea2 fp8_scaled: BF16
