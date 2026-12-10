@@ -71,6 +71,35 @@ public sealed class Flux3StreamingTests
         }
     }
 
+    /// <summary>An edit on the card gives the CPU's image. The reference tokens once came back as zeros, dropped by the activation sweep after the
+    /// VAE phase; the comparison above cannot see that, because both of its runs lost them.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void OnCuda_AnEdit_GivesTheCpuImage()
+    {
+        foreach (bool flowMap in new[] { false, true })
+        {
+            byte[] expected, unconditioned;
+            using (Fixture cpu = new(flowMap))
+            {
+                expected = cpu.Generate(LowVramMode.ForceOff, reference: true);
+                unconditioned = cpu.Generate(LowVramMode.ForceOff, reference: true, blankReference: true);
+            }
+            using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+            using Fixture fixture = new(flowMap, cuda);
+            byte[] actual = fixture.Generate(LowVramMode.ForceOff, reference: true);
+            double distance = MeanDifference(actual, expected), effect = MeanDifference(unconditioned, expected);
+            Assert.True(effect > 1, $"flow map {flowMap}: the reference moves the CPU's image by only {effect:F3} levels, so this test shows nothing");
+            Assert.True(distance < 0.1 * effect, $"flow map {flowMap}: CUDA is {distance:F3} levels from the CPU; the reference is worth {effect:F3}");
+        }
+    }
+
+    private static double MeanDifference(byte[] a, byte[] b)
+    {
+        Assert.Equal(a.Length, b.Length);
+        return a.Zip(b, static (x, y) => Math.Abs(x - y)).Average();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -174,10 +203,13 @@ public sealed class Flux3StreamingTests
 
         public Flux2EditStreamingFixture.CountingCache Cache { get; } = new();
 
-        public byte[] Generate(LowVramMode mode, bool reference, Action<GenerationProgress>? onStep = null)
+        /// <param name="blankReference">Sends a mid-grey reference, near the zeros a lost one becomes.</param>
+        public byte[] Generate(LowVramMode mode, bool reference, Action<GenerationProgress>? onStep = null, bool blankReference = false)
         {
             Pipeline.StreamingMode = mode;
             using Tensor image = IrisZTestData.Random(new Random(3), 1, 3, Side, Side);
+            if (blankReference)
+                image.AsSpan<float>().Clear();
             TextToImageRequest request = new() { Prompt = "", Width = Side, Height = Side, Steps = Steps, CfgScale = 3.5f, Seed = 1 };
             return Pipeline.Generate(Prompt(7, 8, 9), Prompt(4), request, reference ? [image] : null, onStep).rgbData;
         }
