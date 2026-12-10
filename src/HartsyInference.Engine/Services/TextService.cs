@@ -1166,10 +1166,10 @@ public sealed partial class TextService : ITextService, IDisposable
             // slot.Lock (taken in RunAsync, TextService.cs:457) and the device gate, the same lock every generation on the slot holds.
             IReadOnlyList<ChatMessage> messages = Qwen4VisionMessages(request);
             Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
-            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
-                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen, cancel);
             // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
             ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
+            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
+                .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen, translator.Handle, cancel);
         }
         else if (slot.SsmModel is not null)
         {
@@ -1205,11 +1205,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// Completion tokens are everything generated, reasoning included.</summary>
     internal static GenOutcome VisionOutcome(VisionGeneration gen, bool reasoningOpen, Action<TextChunk>? sink)
     {
-        (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
-        if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         // A generator that parsed its reply streamed it as it decoded; the split and the chunks below are for the ones that return raw text.
         if (gen.Reasoning is { } parsed)
             return new GenOutcome(gen.Text, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: parsed);
+        (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
+        if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
         return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: reasoning);
     }
@@ -2848,6 +2848,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     : dequantizesEverything
                         ? $" ({RamHeadroomMultiplier}x the file for dequantization). "
                         : $" ({QuantizedResidentHeadroomMultiplier}x the file plus {expandedBytes / 1024 / 1024 / 1024:0.0} GB of tensors expanded to F32). ")
+                + $"Free RAM is read as {HostMemoryInfo.LoadRoomSource}. "
                 + "Free RAM or use a smaller quant, then retry — loading anyway risks crashing the whole process.");
         }
     }
@@ -2885,10 +2886,10 @@ public sealed partial class TextService : ITextService, IDisposable
         return bytes;
     }
 
-    /// <summary>Free host memory in KiB (<see cref="HostMemoryInfo.AvailableBytes"/>: on Linux the smaller of MemAvailable and the cgroup's room),
+    /// <summary>Free host memory in KiB (<see cref="HostMemoryInfo.LoadRoomBytes"/>: on Linux the smaller of MemAvailable and the cgroup's limit less its anonymous memory, so the model file's page cache is not counted),
     /// or -1 when unknown. Zero is a known, exhausted budget (a full cgroup), so callers refuse on it rather than skip their check.</summary>
     private static long ReadAvailableMemoryKb()
-        => HostMemoryInfo.AvailableBytes() is { } bytes ? bytes / 1024 : -1;
+        => HostMemoryInfo.LoadRoomBytes() is { } bytes ? bytes / 1024 : -1;
 
     /// <summary>Cheap <c>general.architecture</c> read (metadata only) to route a GGUF to the transformer or SSM loader.</summary>
     private static string PeekArchitecture(string path)
@@ -3179,6 +3180,9 @@ public sealed partial class TextService : ITextService, IDisposable
             TopK = Math.Max(0, s.TopK),
             MinP = (float)Math.Max(0, s.MinP),
             RepetitionPenalty = (float)(s.RepetitionPenalty > 0 ? s.RepetitionPenalty : 1.0),
+            PresencePenalty = (float)(request.PresencePenalty ?? 0),
+            FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+            PenaltyLastN = request.PenaltyLastN ?? -1,
             Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
             Greedy = s.Temperature <= 0 || request.Greedy,
         };
@@ -3197,9 +3201,6 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed, uses a top-k only when the request sets one, and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
     private static SamplingOptions BuildVisionSampling(TextRequest request)
     {
-            PresencePenalty = (float)(request.PresencePenalty ?? 0),
-            FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
-            PenaltyLastN = request.PenaltyLastN ?? -1,
         SamplingOptions sampling = VisionSampling(request);
         Logs.Info($"[TextService] Sampling: {DescribeSampling(sampling)}");
         return sampling;
@@ -3228,6 +3229,9 @@ public sealed partial class TextService : ITextService, IDisposable
         // quantized VLMs are repetition-prone, but that fallback (`sampling ?? new SamplingOptions { ... 1.1 }`)
         // is unreachable since this method always supplies a non-null SamplingOptions, short-circuiting it.
         RepetitionPenalty = (float)(request.RepetitionPenalty is > 0 ? request.RepetitionPenalty.Value : 1.1),
+        PresencePenalty = (float)(request.PresencePenalty ?? 0),
+        FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
+        PenaltyLastN = request.PenaltyLastN ?? -1,
         Seed = request.Seed >= 0 ? (ulong)request.Seed : 1,
         Greedy = request.Temperature <= 0 || request.Greedy,
     };
@@ -3236,9 +3240,6 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         TextRole.System => "system",
         TextRole.Assistant => "assistant",
-        PresencePenalty = (float)(request.PresencePenalty ?? 0),
-        FrequencyPenalty = (float)(request.FrequencyPenalty ?? 0),
-        PenaltyLastN = request.PenaltyLastN ?? -1,
         TextRole.Tool => "tool",
         _ => "user",
     };
