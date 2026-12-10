@@ -283,12 +283,6 @@ public static class ModelCatalog
     /// Licence: Apache-2.0. The native swap path has no real-weight A14B run through the catalog yet.</summary>
     /// <summary>One OneReward build: a FLUX.1 Fill transformer with Fill's side models and the object-removal LoRA. Not
     /// CLI-drivable for the same reason as <c>flux1-fill</c>: every request needs an init image and a mask.</summary>
-    private static ModelAsset Flux3Upsampler(string file, string role, string sha) => new()
-    {
-        Repo = "black-forest-labs/flux-3-image-klein-pup", Revision = "a57899549f8f6f64c6c4d88db30827d496ff76d0", RepoPath = file,
-        TargetSubdir = "LLM/flux-3-image-klein-pup", Role = role, Sha256 = sha,
-    };
-
     private static CatalogEntry OneRewardFill(string id, string name, string file, string sha) => new CatalogEntry
     {
         Id = id, Modality = Modality.Image, DisplayName = name, Architecture = "single-stream DiT, flow-matching, inpaint",
@@ -302,6 +296,13 @@ public static class ModelCatalog
             SideModels.FluxAe,
             SideModels.OneRewardObjectRemovalLora,
         },
+    };
+
+    /// <summary>One file of BFL's FLUX.3 Klein prompt upsampler, in the folder <c>--prompt-upsampler default</c> reads.</summary>
+    private static ModelAsset Flux3Upsampler(string file, string role, string sha) => new()
+    {
+        Repo = "black-forest-labs/flux-3-image-klein-pup", Revision = "a57899549f8f6f64c6c4d88db30827d496ff76d0", RepoPath = file,
+        TargetSubdir = "LLM/flux-3-image-klein-pup", Role = role, Sha256 = sha,
     };
 
     private static CatalogEntry WanA14B(string id, string name, string task, string highSha, string lowSha) => new CatalogEntry

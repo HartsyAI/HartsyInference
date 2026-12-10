@@ -82,6 +82,10 @@ caller's rows back over the answer. The engine runs it on its Qwen3.5 trunk and 
 widest type that fits the card and cached beside the model. BFL passes each reference through a JPEG at quality 92 first; the
 engine does not.
 
+On an RTX 3060 (2026-12-10, engine efebc5c33, `q4_k`) it wrote full captions for three of BFL's examples: text only in 22.8 s, one
+reference in 24.1 s, two locked boxes in 15.0 s with both boxes kept exactly. The structure matches BFL's published captions and the
+words differ. Not run: `native`, `q8_0`, `q6_k`, `q5_k`, and a comparison with BFL's Python on the same weights.
+
 ### Other FLUX 3 open weights
 
 On 2026-12-09 BFL's Hugging Face page lists no FLUX 3 Dev or other larger FLUX 3 image model. Its other FLUX 3 releases are the
@@ -208,10 +212,13 @@ transformers than the PC has, so the text and reference tokens are the engine's:
 
 The published pictures were made at shift 6.93, before BFL changed the default to 16, so they cannot settle row 1.
 
-**Generations at 1024x1024.** The edits keep the photo and add only what was asked:
+**Generations at 1024x1024.** The pictures follow their captions; the edits keep the photo and add only what was asked:
 
 | Build | Request | Steps | Wall clock | Peak VRAM, net of the desktop |
 |---|---|---|---|---|
+| Distilled, int8 | text-to-image | 16 | 33 s, files already in memory | 8.2 GB |
+| Base, int8 | text-to-image | 25, CFG 3.5 | 410 s | 7.6 GB |
+| Distilled, BF16, resident | text-to-image | 16 | 395 s | 10.0 GB |
 | Distilled, int8 | edit, one reference | 16 | 136 s | 8.8 GB |
 | Distilled, int8 | edit, two references | 16 | 221 s | 9.2 GB |
 | Base, int8 | edit, one reference | 25, CFG 3.5 | 331 s | 7.6 GB |

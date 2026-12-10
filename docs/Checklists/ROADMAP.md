@@ -192,6 +192,11 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
 - [ ] /metrics and multi-hour soak: memory plateaus, cancellations, OOM recovery, repeated model swaps.
 - [ ] Model-level readiness: /ready currently checks BackendDescription, not loaded-model worker health.
 - [ ] Verify decode faults and native-process recovery under load through the real Engine/API path.
+- [ ] `FreeActivations` drops device buffers without a read-back, so a tensor whose only copy was there later reads as zeros or stale host
+  bytes, silently (Iris-Z, FLUX.3 edits, regional prompts and Wan S2V, December 2026). Leave a "swept" marker in the tensor's device
+  binding instead: the next op that writes the tensor clears it; a host read or a re-upload reports the tensor and the sweep. A knob throws in
+  tests and debug builds and logs once in release; throwing becomes the default after a clean full GPU run. The same gap exists one level up:
+  nothing tells a cached pipeline that `FreeAllDeviceMemory` swept its weights, so after an out-of-memory failure it may skip its upload.
 - [ ] Complete applicable real-weight release gates; use missing-weight-fails campaigns when claiming completion.
 
 ## 11. NuGet publication
