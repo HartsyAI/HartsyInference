@@ -310,7 +310,17 @@ plus a ComfyUI/diffusers disagreement on stage-1 clamping) — a numerics detail
       - 124 frames 992x992, 20 steps (the full orbit): streamed (resident 6.8 GB short), 241.5 s/step (steps 2-20),
         peak 15.6 GB over the whole run, wall 1:56:10 including 123 frame mattes at 16.9 s each.
       The two large runs cannot run resident on 24 GB, so their streaming share is not measured. If the upload stays
-      about 5 s per step (inferred, not measured), it is about a fifth of the 39-frame step and 2% of the 124-frame step. The int8 ConvRot and GGUF DiTs can now take this path too and have never run streamed.
+      about 5 s per step (inferred, not measured), it is about a fifth of the 39-frame step and 2% of the 124-frame step.
+      The int8 ConvRot and GGUF DiTs can now take this path too and have never run streamed.
+- [x] **Orbit preset `hartsy video --preset h3-splat-orbit`** (ring 1 of tazmannner/H3-Image-to-Splat): FL2VA with the
+      subject still as first and last frame, 124 frames, 20 steps, CFG 1, shift 12/3, the upstream prompt verbatim, then a
+      BiRefNet matte per frame (`rgba/`), `still.png` and nominal `cameras.json`. First real orbit on the GPU box's RTX 4090
+      (2026-12-09, fp8 pruned FL2VA DiT, CUDA, seed 42, 124 frames 992x992, 20 steps): the DiT streamed, 241.5 s/step,
+      peak 15.6 GB, wall 1:56:10 including 123 mattes at 16.9 s each. Frames 1/31/62/93/124 checked by eye: the camera goes
+      round the subject, the character stays the same, the last frame matches the first, the mattes are clean. No parity
+      or quality claim. It differs from upstream in three places: the void still is a matte composite, not an H3-Image
+      edit; the schedule is H3's own, not beta57; the canvas is held to the area cap. See
+      [H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md).
 - [ ] Block streaming (`IStreamingBlock`) is not wired for H3's 50 blocks.
 - [ ] Sampling with very few steps is pathological at shift 12 (a 4-step schedule puts ~80% of denoising in
       the final jump). The known Turbo/PDD profiles lock their published schedules; decide whether the ordinary

@@ -67,7 +67,8 @@ internal sealed record Da3Layout(string Root, bool Official)
 
         int headDim = preset.Backbone.HiddenSize / preset.Backbone.NumHeads;
         int[] order = Da3RopeTables.ChannelOrder(headDim);
-        for (int i = preset.AltStart; i < preset.Backbone.NumLayers; i++)
+        // A single-view model (AltStart -1) has no Q/K norm and no RoPE: nothing to permute.
+        for (int i = preset.IsSingleView ? preset.Backbone.NumLayers : preset.AltStart; i < preset.Backbone.NumLayers; i++)
         {
             string layer = $"encoder.layer.{i}.attention.";
             foreach (string part in new[] { "attention.query", "attention.key" })
