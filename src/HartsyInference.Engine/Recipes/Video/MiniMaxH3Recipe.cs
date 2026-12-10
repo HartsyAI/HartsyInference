@@ -517,7 +517,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             if (MiniMaxH3VideoVaeConfig.MatchesEncoder(weights))
             {
                 // The encoder's convolutions hold their own weight copies, so its owner must dispose it
-                // (MiniMaxH3RecipePipeline does; Duo's codecs do not yet).
+                // (MiniMaxH3RecipePipeline does, and DuoRecipe adds it to the loaders its pipeline disposes).
                 encoder = new MiniMaxH3VideoVaeEncoder(config);
                 encoder.LoadWeights(weights);
             }
