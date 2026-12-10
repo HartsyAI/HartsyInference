@@ -57,8 +57,8 @@ public sealed class BiRefNetCliTests : IDisposable
         ParamState parameters = new(Modality.Vision);
         parameters.Put("mode", mode);
         string output = Directory.CreateDirectory(Path.Combine(_folder, mode)).FullName;
-        await GenerationDispatch.RunAsync(engine, spec, image, parameters, output, quiet: true, CancellationToken.None);
-        string png = Directory.GetFiles(output, "*.png", SearchOption.AllDirectories).Single(f => !f.Contains("matte", StringComparison.OrdinalIgnoreCase));
-        return PngDecoder.DecodeWithAlpha(File.ReadAllBytes(png));
+        GeneratedArtifact artifact = await GenerationDispatch.RunAsync(engine, spec, image, parameters, output, quiet: true, CancellationToken.None);
+        // matting writes its own files (image.png, the matte arrays, result.json); removebg hands the PNG back for the command to save.
+        return PngDecoder.DecodeWithAlpha(artifact.FileBytes ?? File.ReadAllBytes(Directory.GetFiles(output, "image.png", SearchOption.AllDirectories).Single()));
     }
 }

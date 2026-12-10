@@ -46,7 +46,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
 
         string lane = fp32 ? "CudaFp32" : "CudaDefault";
         foreach (BiRefNetStageParity.StageError stage in report.Stages)
-            output.WriteLine($"{lane} {name} {stage.Stage,-18} relRMS {stage.RelativeRms:E2} maxAbs {stage.MaxAbs:E2}");
+            output.WriteLine($"{lane} {name} {stage.Stage,-18} relRMS {stage.RelativeRms:E2} maxAbs {stage.MaxAbs:E2} at {stage.Seconds:0.00} s");
         output.WriteLine($"{lane} {name} matte max {report.MatteMaxLevels} levels, {report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one; "
             + $"whole-image seconds {string.Join(", ", report.MatteSeconds.Select(s => s.ToString("0.00")))}");
 

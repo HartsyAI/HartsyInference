@@ -11,8 +11,8 @@ namespace HartsyInference.Tests.Shared;
 /// <c>tests/python-reference/dump_birefnet_matting.py</c> wrote for the same checkpoint (upstream PyTorch, CPU F32).</summary>
 internal static class BiRefNetStageParity
 {
-    /// <summary>One stage's error: relative RMS and the largest absolute difference.</summary>
-    internal readonly record struct StageError(string Stage, double RelativeRms, double MaxAbs);
+    /// <summary>One stage's error (relative RMS and the largest absolute difference) and the seconds since the forward started, without the time spent comparing.</summary>
+    internal readonly record struct StageError(string Stage, double RelativeRms, double MaxAbs, double Seconds);
 
     /// <summary>Every stage error of one run, then the 8-bit matte's.</summary>
     internal sealed record Report(IReadOnlyList<StageError> Stages, double PreprocessMaxAbs, double MatteMaxLevels, int PixelsOffByMoreThanOneLevel, int Pixels,
@@ -29,7 +29,14 @@ internal static class BiRefNetStageParity
         reference.Load(referencePath);
 
         List<StageError> stages = [];
-        void Compare(string stage, Tensor actual) => stages.Add(Measure(stage, actual, reference.GetTensor(stage)));
+        Stopwatch forward = Stopwatch.StartNew();
+        void Compare(string stage, Tensor actual)
+        {
+            _ = actual.AsReadOnlySpan<float>()[0];   // waits for the device before the clock stops
+            forward.Stop();
+            stages.Add(Measure(stage, actual, reference.GetTensor(stage)) with { Seconds = forward.Elapsed.TotalSeconds });
+            forward.Start();
+        }
         using (Tensor logits = matter.Logits(backend, reference.GetTensor("pixels"), Compare))
             Compare("logits", logits);
 
@@ -72,6 +79,6 @@ internal static class BiRefNetStageParity
             norm += (double)e[i] * e[i];
             max = Math.Max(max, Math.Abs(d));
         }
-        return new StageError(stage, Math.Sqrt(difference) / Math.Max(Math.Sqrt(norm), 1e-12), max);
+        return new StageError(stage, Math.Sqrt(difference) / Math.Max(Math.Sqrt(norm), 1e-12), max, 0);
     }
 }
