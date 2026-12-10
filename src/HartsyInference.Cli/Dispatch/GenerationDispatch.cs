@@ -225,15 +225,15 @@ public static class GenerationDispatch
 
         StringBuilder text = new StringBuilder();
         StopReason stop = StopReason.Stop;
-        // Decode rate over the streamed pieces after the first (the first carries prefill), for the regression gate.
-        System.Diagnostics.Stopwatch decodeClock = new();
-        int pieces = 0;
+        TextUsage? usage = null;
         if (quiet || scoresOut is not null)
         {
             // Scores ride the one-shot result, so a scored run takes this path even without --quiet.
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             stop = result.Stop;
+            usage = new TextUsage(result.PromptTokens, result.CompletionTokens, PrefillMilliseconds: result.PrefillMilliseconds,
+                DecodeMilliseconds: result.DecodeMilliseconds);
             if (scoresOut is not null)
                 WriteTokenScores(scoresOut, result.TokenScores ?? []);
         }
@@ -246,7 +246,6 @@ public static class GenerationDispatch
                     case TextChunkKind.Chunk when chunk.Text is { Length: > 0 } piece:
                         text.Append(piece);
                         Console.Write(piece);
-                        if (pieces++ == 0) decodeClock.Start();
                         break;
                     case TextChunkKind.Result when chunk.Text is not null:
                         text.Clear();
@@ -254,6 +253,9 @@ public static class GenerationDispatch
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
                         stop = reason;
+                        break;
+                    case TextChunkKind.Usage when chunk.Usage is { } counted:
+                        usage = counted;
                         break;
                     default:
                         break;
@@ -269,8 +271,17 @@ public static class GenerationDispatch
             Streamed = !quiet,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
-        if (pieces > 1 && decodeClock.Elapsed.TotalSeconds > 0)
-            artifact.Meta["decode_tok_s"] = ((pieces - 1) / decodeClock.Elapsed.TotalSeconds).ToString("F1", CultureInfo.InvariantCulture);
+        if (usage is { } u)
+        {
+            artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.PrefillMilliseconds > 0)
+            {
+                artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
+                artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+            }
+            if (u.DecodeMilliseconds > 0) artifact.Meta["decode_tok_s"] = u.DecodeTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
+        }
         return artifact;
     }
 

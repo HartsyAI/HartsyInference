@@ -232,7 +232,7 @@ public sealed class ChatTimings
         PredictedPerSecond = PerSecond(completionTokens, decodeMs),
     };
 
-    internal static double PerSecond(int tokens, double ms) => ms > 0 ? tokens * 1000.0 / ms : 0;
+    internal static double PerSecond(int tokens, double ms) => Engine.Requests.TextUsage.PerSecond(tokens, ms);
 }
 
 /// <summary>The chat-template switches a llama.cpp-style client sends. Only <c>enable_thinking</c> is read; it applies when <c>thinking</c> is absent.</summary>
@@ -252,6 +252,9 @@ public sealed class ChatCompletionChunk
 
     /// <summary>Set only on the final usage frame of a stream that asked for <c>stream_options.include_usage</c>; that frame's <c>choices</c> is empty.</summary>
     [JsonPropertyName("usage")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatUsage? Usage { get; init; }
+
+    /// <summary>llama.cpp-style timings, on the same final usage frame.</summary>
+    [JsonPropertyName("timings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatTimings? Timings { get; init; }
 }
 
 public sealed class ChatCompletionChunkChoice

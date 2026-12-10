@@ -18,6 +18,7 @@ internal sealed class ChatStreamTranslator
     private int _nextCallIndex;
     private string _finishReason = "stop";
     private ChatUsage? _usage;
+    private ChatTimings? _timings;
 
     /// <summary>A translator for one reply, stamped with its id, creation time and model.</summary>
     public ChatStreamTranslator(string id, long created, string model, bool includeUsage)
@@ -85,6 +86,7 @@ internal sealed class ChatStreamTranslator
                 break;
             case TextChunkKind.Usage when chunk.Usage is { } usage:
                 _usage = new ChatUsage { PromptTokens = usage.PromptTokens, CompletionTokens = usage.CompletionTokens };
+                _timings = ChatTimings.From(usage.PromptTokens, usage.PrefillMilliseconds, usage.CompletionTokens, usage.DecodeMilliseconds);
                 break;
         }
     }
@@ -95,7 +97,7 @@ internal sealed class ChatStreamTranslator
         yield return Frame(new ChatCompletionDelta(), _finishReason);
         if (_includeUsage && _usage is { } usage)
         {
-            yield return new ChatCompletionChunk { Id = _id, Created = _created, Model = _model, Choices = [], Usage = usage };
+            yield return new ChatCompletionChunk { Id = _id, Created = _created, Model = _model, Choices = [], Usage = usage, Timings = _timings };
         }
     }
 
