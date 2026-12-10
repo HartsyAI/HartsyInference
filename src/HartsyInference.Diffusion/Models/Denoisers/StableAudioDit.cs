@@ -334,99 +334,61 @@ public sealed unsafe class StableAudioDit : IDisposable
         {
             Tensor qkv = new Tensor(new TensorShape(1, rows, 3 * dim), n.DType);
             backend.Linear(qkv, n, _selfQkvW!, null);
-
-            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            Tensor kFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            Tensor vFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            backend.SliceLastDim(qFlat, qkv, 0);
-            backend.SliceLastDim(kFlat, qkv, dim);
-            backend.SliceLastDim(vFlat, qkv, 2 * dim);
+            Tensor q = CutHeads(backend, qkv, rows, 0, heads, hd, 1, _selfQNormW, _selfQNormB);
+            Tensor k = CutHeads(backend, qkv, rows, 1, heads, hd, 1, _selfKNormW, _selfKNormB);
+            Tensor v = CutHeads(backend, qkv, rows, 2, heads, hd, 1, null, null);
             qkv.Dispose();
-
-            Tensor q = HeadsNormRope(backend, qFlat, rows, heads, hd, _selfQNormW, _selfQNormB, rotDim, cosTable, sinTable);
-            Tensor k = HeadsNormRope(backend, kFlat, rows, heads, hd, _selfKNormW, _selfKNormB, rotDim, cosTable, sinTable);
-            Tensor v = new Tensor(new TensorShape(1, heads, rows, hd), n.DType);
-            backend.Permute0213(v, vFlat, rows, heads, hd);
-            vFlat.Dispose();
-
-            Tensor attn = (n.DType == DType.F16 ? _attentionF16 : _attention).AttendHeadMajorOperands(backend, q, k, v, default);
-
-            Tensor merged = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            backend.Permute0213(merged, attn, heads, rows, hd);
-            attn.Dispose();
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            backend.Linear(outT, merged, _selfOutW!, null);
-            merged.Dispose();
-            return outT;
+            backend.Rotary(RotaryCall.HeadMajor(q, cosTable, sinTable, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
+            backend.Rotary(RotaryCall.HeadMajor(k, cosTable, sinTable, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
+            return AttendAndProject(backend, q, k, v, rows, heads, hd, dim, _selfOutW!);
         }
 
         private Tensor CrossAttention(IBackend backend, Tensor n, Tensor cond, int rows, int condLen, int heads,
             int hd, int dim)
         {
-            int kvHeads = _c.CrossKvHeads, kvDim = kvHeads * hd;
+            int kvHeads = _c.CrossKvHeads;
+            Tensor qRows = new Tensor(new TensorShape(1, rows, dim), n.DType);
+            backend.Linear(qRows, n, _crossQW!, null);
+            Tensor q = CutHeads(backend, qRows, rows, 0, heads, hd, 1, _crossQNormW, _crossQNormB);
+            qRows.Dispose();
 
-            Tensor qFlat = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            backend.Linear(qFlat, n, _crossQW!, null);
-            Tensor q = HeadsNormRope(backend, qFlat, rows, heads, hd, _crossQNormW, _crossQNormB, 0, null, null);
-
-            Tensor kv = new Tensor(new TensorShape(1, condLen, 2 * kvDim), n.DType);
+            Tensor kv = new Tensor(new TensorShape(1, condLen, 2 * kvHeads * hd), n.DType);
             backend.Linear(kv, cond, _crossKvW!, null);
-            Tensor kFlat = new Tensor(new TensorShape(1, condLen, kvDim), n.DType);
-            Tensor vFlat = new Tensor(new TensorShape(1, condLen, kvDim), n.DType);
-            backend.SliceLastDim(kFlat, kv, 0);
-            backend.SliceLastDim(vFlat, kv, kvDim);
+            Tensor k = CutHeads(backend, kv, condLen, 0, kvHeads, hd, heads / kvHeads, _crossKNormW, _crossKNormB);
+            Tensor v = CutHeads(backend, kv, condLen, 1, kvHeads, hd, heads / kvHeads, null, null);
             kv.Dispose();
-
-            Tensor kHeads = HeadsNormRope(backend, kFlat, condLen, kvHeads, hd, _crossKNormW, _crossKNormB, 0, null, null);
-            Tensor vHeads = new Tensor(new TensorShape(1, kvHeads, condLen, hd), n.DType);
-            backend.Permute0213(vHeads, vFlat, condLen, kvHeads, hd);
-            vFlat.Dispose();
-
-            Tensor kRep, vRep;
-            int group = heads / kvHeads;
-            if (group == 1) { kRep = kHeads; vRep = vHeads; }
-            else
-            {
-                kRep = new Tensor(new TensorShape(1, heads, condLen, hd), n.DType);
-                vRep = new Tensor(new TensorShape(1, heads, condLen, hd), n.DType);
-                StridedCopies.RepeatInterleave(backend, kRep, kHeads, 1, group);
-                StridedCopies.RepeatInterleave(backend, vRep, vHeads, 1, group);
-                kHeads.Dispose(); vHeads.Dispose();
-            }
-
-            Tensor attn = (n.DType == DType.F16 ? _attentionF16 : _attention).AttendHeadMajorOperands(backend, q, kRep, vRep, default);
-
-            Tensor merged = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            backend.Permute0213(merged, attn, heads, rows, hd);
-            attn.Dispose();
-            Tensor outT = new Tensor(new TensorShape(1, rows, dim), n.DType);
-            backend.Linear(outT, merged, _crossOutW!, null);
-            merged.Dispose();
-            return outT;
+            return AttendAndProject(backend, q, k, v, rows, heads, hd, dim, _crossOutW!);
         }
 
-        /// <summary>flat [1,rows,H·D] → per-head QK-LayerNorm (on the pre-permute [1,rows,H,D] view — LayerNorm
-        /// only reduces over the last dim, so this is identical to normalizing the post-permute layout) → optional
-        /// partial RoPE via <c>RotaryCall.TokenMajor</c> (pass <c>rotDim=0</c>/<c>cosTable=null</c>
-        /// to skip, e.g. cross-attention) → <see cref="Core.Backends.IBackend.Permute0213"/> to heads-first
-        /// [1,H,rows,D]. Consumes <paramref name="flat"/>. Order matters: LayerNorm must run BEFORE RoPE (matches <c>stable_audio_tools.Attention</c>).</summary>
-        private Tensor HeadsNormRope(IBackend backend, Tensor flat, int rows, int heads, int hd,
-            Tensor? normW, Tensor? normB, int rotDim, Tensor? cosTable, Tensor? sinTable)
+        /// <summary>Attention over head-major operands, which it consumes, then the output projection.</summary>
+        private Tensor AttendAndProject(IBackend backend, Tensor q, Tensor k, Tensor v, int rows, int heads, int hd, int dim, Tensor outWeight)
         {
-            // IntoShape, not Reshape: a view of a device result reads it back and uploads it again.
-            Tensor normed = flat.IntoShape(new TensorShape(1, rows, heads, hd));
-            if (normW is not null)
-            {
-                Tensor raw = normed;
-                normed = new Tensor(raw.Shape, raw.DType);
-                backend.LayerNorm(normed, raw, normW, normB!, _c.QkNormEps);
-                raw.Dispose();
-            }
-            if (cosTable is not null) backend.Rotary(RotaryCall.TokenMajor(normed, cosTable, sinTable!, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, rotDim));
-            Tensor headsT = new Tensor(new TensorShape(1, heads, rows, hd), normed.DType);
-            backend.Permute0213(headsT, normed, rows, heads, hd);
-            normed.Dispose();
-            return headsT;
+            DType act = q.DType;
+            Tensor attn = (act == DType.F16 ? _attentionF16 : _attention).AttendHeadMajorOperands(backend, q, k, v, default);
+            Tensor merged = new Tensor(new TensorShape(1, rows, dim), act);
+            backend.Permute0213(merged, attn, heads, rows, hd);
+            attn.Dispose();
+            Tensor projected = new Tensor(new TensorShape(1, rows, dim), act);
+            backend.Linear(projected, merged, outWeight, null);
+            merged.Dispose();
+            return projected;
+        }
+
+        /// <summary>Chunk <paramref name="part"/> of a packed projection <c>[1, rows, parts·heads·hd]</c> as head-major
+        /// <c>[1, heads·repeats, rows, hd]</c> in one strided copy: the split, the head permute and the grouped-query repeat.
+        /// Then the per-head QK-LayerNorm, which only reduces over the last dim; it runs before any rotation, as in
+        /// <c>stable_audio_tools.Attention</c>.</summary>
+        private Tensor CutHeads(IBackend backend, Tensor packed, int rows, int part, int heads, int hd, int repeats, Tensor? normW, Tensor? normB)
+        {
+            StridedView chunk = new([heads, repeats, rows, hd], [hd, 0, packed.Shape[2], 1], (long)part * heads * hd);
+            Tensor cut = new Tensor(new TensorShape(1, heads * repeats, rows, hd), packed.DType);
+            backend.CopyStrided(cut, packed, StridedCopySpec.Gather(chunk));
+            if (normW is null)
+                return cut;
+            Tensor normed = new Tensor(cut.Shape, cut.DType);
+            backend.LayerNorm(normed, cut, normW, normB!, _c.QkNormEps);
+            cut.Dispose();
+            return normed;
         }
 
         /// <summary>GLU-SwiGLU FFN: single packed <c>ff.0.proj</c> chunked <c>[value ‖ gate]</c> along the last

@@ -62,6 +62,26 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         AssertClose("latent after 6 guided steps", z, all["latent"], 1e-5);
     }
 
+    /// <summary>Open Small runs the same blocks with QK-LayerNorm, projected condition tokens and ungrouped key/value heads.</summary>
+    [Fact]
+    public void TinyOpenSmallForwardMatchesStableAudioTools()
+    {
+        using SafeTensorsLoader file = new();
+        file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
+        Dictionary<string, Tensor> all = file.GetAllTensors();
+        StableAudioDitConfig config = Tiny with { NumLayers = 1, CrossKvHeads = 2, QkNorm = true, GlobalCondDim = 32, HasSecondsStart = false };
+        using CpuBackend backend = new();
+        using StableAudioDit dit = new(config);
+        dit.LoadWeights(all.Where(kv => kv.Key.StartsWith("small.model.", StringComparison.Ordinal))
+            .ToDictionary(kv => kv.Key["small.model.".Length..], kv => kv.Value));
+        using Tensor global = new(new TensorShape(1, 1, 32), DType.F32);
+        all["small.global"].AsReadOnlySpan<float>().CopyTo(global.AsSpan<float>());
+
+        using Tensor v = dit.Forward(backend, all["small.x"], all["small.cross"], global, 0.4f);
+
+        AssertClose("Open Small structure, one forward", v, all["small.out"], 1e-5);
+    }
+
     /// <summary>One factor for both channels, taken from the largest sample of either sign, and nothing at all below full scale.</summary>
     [Fact]
     public void OutputPastFullScaleIsScaledDownKeepingTheStereoBalance()

@@ -175,6 +175,16 @@ def tiny(args):
         out |= {f"conditioner.conditioners.{name}.{k}": v for k, v in module.state_dict().items()}
     out |= {"text": text[:, :5], "cross": cond["cross_attn_cond"], "global": cond["global_embed"]}
     trajectory(args, dit, cond, normal(11, 1, 4, 24), out)
+
+    # Open Small's structure in the same DiT class: QK-LayerNorm, projected condition tokens, one KV head per query head.
+    small = DiffusionTransformer(**TINY | dict(depth=1, global_cond_dim=32, project_cond_tokens=True, attn_kwargs=dict(qk_norm="ln"))).eval()
+    for i, (name, w) in enumerate(small.named_parameters()):
+        if w.abs().sum() == 0 or "_norm." in name:
+            w.add_(0.05 * normal(2000 + i, *w.shape))
+    out |= {f"small.model.{k}": v for k, v in small.state_dict().items()}
+    x, tokens, glob = normal(21, 1, 4, 24), normal(22, 1, 9, 32), normal(23, 1, 32)
+    out |= {"small.x": x, "small.cross": tokens, "small.global": glob,
+            "small.out": small(x, torch.tensor([0.4]), cross_attn_cond=tokens, global_embed=glob)}
     save(args, out)
 
 
