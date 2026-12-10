@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Tests.Shared;
 using Xunit;
 
@@ -57,6 +58,46 @@ public sealed class Int8ScaleFactorTests
             }
         }
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
+    /// <summary>A BF16 weight with a factor, at one row and at many: the fused GEMV a decode-sized batch takes has no scale input.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void ADenseWeightKeepsTheFactorAtEveryBatchSize()
+    {
+        using CudaBackend backend = GpuDevices.OpenCuda();
+        foreach (int tokens in new[] { 1, Tokens })
+        {
+            using Tensor input = Random(new TensorShape(tokens, Columns), 4, DType.F32), bias = Random(new TensorShape(Rows), 5, DType.F32);
+            (Tensor plain, _) = DenseWeight();
+            (Tensor damped, _) = DenseWeight();
+            using (plain) using (damped)
+            using (Tensor whole = new(new TensorShape(tokens, Rows), DType.F32)) using (Tensor small = new(whole.Shape, DType.F32))
+            {
+                damped.DampOutput(Factor);
+                backend.Linear(whole, input, plain, bias);
+                backend.Linear(small, input, damped, bias);
+                float[] offsets = Values(bias);
+                float[] actual = [.. Values(small).Select((v, i) => (v - offsets[i % Rows]) / Factor)], expected = [.. Values(whole).Select((v, i) => v - offsets[i % Rows])];
+                Assert.InRange(LongCatTestData.RelRms(actual, expected), 0, 2e-2);
+                backend.FreeWeights([plain, damped, bias]);
+            }
+        }
+    }
+
+    /// <summary>A weight split by hand keeps both parts of its scale: the quantization's and the damp.</summary>
+    [Fact]
+    public void ASplitWeightKeepsItsDamp()
+    {
+        using Tensor fused = new(new TensorShape(12, 4), DType.BF16);
+        fused.AsSpan<byte>().Clear();
+        fused.Fp8ScaleFactor = 0.5f;
+        fused.DampOutput(Factor);
+        (Tensor q, Tensor k, Tensor v) = ZImageBlock.SplitQkv(fused, 4);
+        foreach (Tensor part in new[] { q, k, v })
+        {
+            using (part) Assert.Equal((0.5f * Factor, Factor), (part.Fp8ScaleFactor, part.OutputDamp));
+        }
     }
 
     /// <summary>A LoRA that rides beside its base weight is damped with it, on an int8 and on a dense weight, and at a decode-sized batch,

@@ -877,6 +877,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (_kernels is not { HasInt8DequantKernels: true }) return Int8UnpackRefusal.NoKernel;
         if (weight.Shape.Rank != 2) return Int8UnpackRefusal.Rank;
         if (fuseGelu || preGate is not null) return Int8UnpackRefusal.Fused;
+        // The unpack multiplies by the row scales, which already hold the factor (EnsureInt8RowScaleDev), and its GEMM by alpha, so it would count twice.
         return weight.Fp8ScaleFactor == 1f ? Int8UnpackRefusal.None : Int8UnpackRefusal.Fp8Scale;
     }
 
@@ -2314,6 +2315,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 : packedInfo.DenseDType is { } dense
                     ? Nvfp4ResidentCodec.DequantToDense(weight, packedInfo.BlockScale, packedInfo.GlobalScale!, dense)
                     : Nvfp4ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale, packedInfo.GlobalScale!);
+            dequantized.Fp8ScaleFactor = weight.Fp8ScaleFactor;
             try
             {
                 LinearCore(output, input, dequantized, bias, cacheWeightCast: false, weightRowOffset, weightRowCount,

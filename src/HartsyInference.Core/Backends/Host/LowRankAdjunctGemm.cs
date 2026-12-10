@@ -15,7 +15,7 @@ public static class LowRankAdjunctGemm
     /// <summary>Accumulates every term of <paramref name="adjunct"/> into <paramref name="output"/>, which must already hold <c>x·Wᵀ (+ bias)</c>.</summary>
     /// <param name="input">The same activation the base GEMM consumed, <c>[M, inFeatures]</c> (leading batch dims fold into M).</param>
     /// <param name="outputDamp">The base weight's <see cref="Tensor.OutputDamp"/>, which its product already carries.</param>
-    public static void Accumulate(IBackend backend, Tensor output, Tensor input, LowRankAdjunct adjunct, float outputDamp = 1f)
+    public static void Accumulate(IBackend backend, Tensor output, Tensor input, LowRankAdjunct adjunct, float outputDamp)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(adjunct);

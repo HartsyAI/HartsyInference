@@ -444,7 +444,8 @@ public sealed unsafe class Tensor : IDisposable
     /// <summary>Per-tensor scale for ComfyUI-style <c>fp8_scaled</c> quantization: real value = <c>fp8_byte_decoded * Fp8ScaleFactor</c>.</summary>
     /// <remarks>Default 1.0 means no extra scaling. Non-1 values are folded into cuBLAS' <c>alpha</c> at GEMM
     /// call sites so scaling happens for free during matmul. The F16 block loops also set it on weights of any dtype
-    /// to carry their residual damp, so a GPU product path applies it whatever the operand's dtype.</remarks>
+    /// to carry their residual damp, so a GPU product path applies it whatever the operand's dtype.
+    /// Set such a damp with <see cref="DampOutput"/>, which a LoRA adjunct follows; a value set here is taken for a quantization scale.</remarks>
     public float Fp8ScaleFactor { get; set; } = 1.0f;
 
     /// <summary>The part of <see cref="Fp8ScaleFactor"/> that scales this weight's output on purpose (<see cref="DampOutput"/>) rather than undoing a quantization. A LoRA adjunct is scaled by it, so the delta keeps its strength relative to the base product.</summary>
@@ -455,6 +456,14 @@ public sealed unsafe class Tensor : IDisposable
     {
         Fp8ScaleFactor *= factor;
         OutputDamp *= factor;
+    }
+
+    /// <summary>Takes over <paramref name="source"/>'s scale, its damp included, for a tensor that holds part of the same weight's bytes.</summary>
+    public void CopyScaleFrom(Tensor source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Fp8ScaleFactor = source.Fp8ScaleFactor;
+        OutputDamp = source.OutputDamp;
     }
 
     /// <summary>Static activation dequant scale shipped alongside an fp8 weight (<c>.input_scale</c>); 0 = absent.</summary>
