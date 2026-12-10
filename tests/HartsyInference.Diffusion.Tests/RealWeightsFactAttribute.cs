@@ -37,3 +37,14 @@ internal sealed class CudaRealWeightsFactAttribute : FactAttribute
             : RealWeightsFactAttribute.MissingFileSkip(environmentVariables);
     }
 }
+
+/// <summary>A real-weight fact that is also skipped when no Vulkan device opens: the skip reason names whichever is missing.</summary>
+internal sealed class VulkanRealWeightsFactAttribute : FactAttribute
+{
+    public VulkanRealWeightsFactAttribute(params string[] environmentVariables)
+    {
+        // The files first: the device probe opens the card, which a run without them has no reason to touch.
+        Skip = RealWeightsFactAttribute.MissingFileSkip(environmentVariables)
+            ?? (GpuDevices.VulkanFailure is { } failure ? $"SKIPPED: no usable Vulkan device ({failure})." : null);
+    }
+}

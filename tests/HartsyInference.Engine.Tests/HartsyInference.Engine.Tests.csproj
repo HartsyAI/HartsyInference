@@ -90,5 +90,6 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
+    <Compile Include="..\Shared\BiRefNetStageParity.cs" Link="Shared\BiRefNetStageParity.cs" />
   </ItemGroup>
 </Project>
