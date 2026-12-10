@@ -378,6 +378,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 ToolCalls = outcome.ToolCalls,
                 PrefillMilliseconds = outcome.PrefillMilliseconds,
                 DecodeMilliseconds = outcome.DecodeMilliseconds,
+                CachedPromptTokens = outcome.CachedPromptTokens,
                 Reasoning = outcome.Reasoning,
                 TokenScores = outcome.TokenScores,
             };
@@ -404,14 +405,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 [
                     new TextChunk { Kind = TextChunkKind.Result, Text = outcome.Text },
                     new TextChunk { Kind = TextChunkKind.StopReason, Stop = outcome.Stop },
-                    new TextChunk
-                    {
-                        Kind = TextChunkKind.Usage,
-                        Usage = new TextUsage(outcome.PromptTokens, outcome.CompletionTokens)
-                        {
-                            PrefillMilliseconds = outcome.PrefillMilliseconds, DecodeMilliseconds = outcome.DecodeMilliseconds,
-                        },
-                    },
+                    new TextChunk { Kind = TextChunkKind.Usage, Usage = outcome.Usage },
                 ];
             },
             cancel);
@@ -493,13 +487,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// usage frame and the non-streamed reply carry), or only the token counts on a route that does not time them.</summary>
     private static GenOutcome LogStats(GenOutcome outcome)
     {
-        TextUsage usage = new(outcome.PromptTokens, outcome.CompletionTokens)
-        {
-            PrefillMilliseconds = outcome.PrefillMilliseconds, DecodeMilliseconds = outcome.DecodeMilliseconds,
-        };
+        TextUsage usage = outcome.Usage;
         Logs.Info(usage.PrefillMilliseconds > 0
-            ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens}, ttft_ms {usage.PrefillMilliseconds:F0}, "
-                + $"prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, decode_tok_s {usage.DecodeTokensPerSecond:F1}.")
+            ? string.Create(CultureInfo.InvariantCulture, $"[TextService] Request: prompt_tokens {usage.PromptTokens} (cached {usage.CachedPromptTokens}), "
+                + $"ttft_ms {usage.PrefillMilliseconds:F0} (on the model), prompt_tok_s {usage.PromptTokensPerSecond:F1}, completion_tokens {usage.CompletionTokens}, "
+                + $"decode_tok_s {usage.DecodeTokensPerSecond:F1}.")
             : $"[TextService] Request: prompt_tokens {usage.PromptTokens}, completion_tokens {usage.CompletionTokens} (this route does not time its prefill).");
         return outcome;
     }
@@ -1048,10 +1040,12 @@ public sealed partial class TextService : ITextService, IDisposable
             if (FilterSink is null)
             {
                 return new GenOutcome(FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
-                    result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
+                    result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
+                    { CachedPromptTokens = result.ReusedPromptTokens };
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
-                result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
+                result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores))
+                { CachedPromptTokens = result.ReusedPromptTokens };
         }
 
         /// <summary>The outcome of a request the filter stopped: ToolCall only when a call was completed; a bare filter stop is a natural end of the turn.</summary>
@@ -3353,5 +3347,14 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         /// <summary>The last tool call the generation completed, or null.</summary>
         public NativeToolCall? ToolCall => ToolCalls is { Count: > 0 } calls ? calls[^1] : null;
+
+        /// <summary>Prompt tokens a reused prefix supplied, so the prefill did not run them (<see cref="GenerationResult.ReusedPromptTokens"/>).</summary>
+        public int CachedPromptTokens { get; init; }
+
+        /// <summary>The request's usage with its timings: the one place its rates are defined from.</summary>
+        public TextUsage Usage => new(PromptTokens, CompletionTokens, CachedPromptTokens)
+        {
+            PrefillMilliseconds = PrefillMilliseconds, DecodeMilliseconds = DecodeMilliseconds,
+        };
     }
 }

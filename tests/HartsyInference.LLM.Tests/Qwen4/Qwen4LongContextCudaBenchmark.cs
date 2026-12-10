@@ -24,8 +24,8 @@ public sealed class Qwen4LongContextCudaBenchmark(ITestOutputHelper output)
         if (Environment.GetEnvironmentVariable("HARTSY_QWEN4_LONG_BENCH") != "1") return;
         int[] contexts = (Environment.GetEnvironmentVariable("HARTSY_QWEN4_LONG_CONTEXTS") ?? "2048,8192,32768")
             .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
-        int layerCount = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_LONG_LAYERS"), out int l) ? l : 8;
-        int steps = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_LONG_STEPS"), out int s) ? s : 32;
+        int layerCount = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_LONG_LAYERS"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int l) ? l : 8;
+        int steps = int.TryParse(Environment.GetEnvironmentVariable("HARTSY_QWEN4_LONG_STEPS"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int s) ? s : 32;
         bool[] layers = new bool[layerCount];
         for (int i = 0; i < layers.Length; i++) layers[i] = i % 4 != 3;
         using CudaBackend backend = new(0, CudaPtxDirectory.Resolve());
@@ -60,7 +60,7 @@ public sealed class Qwen4LongContextCudaBenchmark(ITestOutputHelper output)
                 backend.Sync();
                 double decodeMs = decode.Elapsed.TotalMilliseconds / steps;
                 if (profile) output.WriteLine($"decode at {context} stages ({steps} steps):\n{StageProfiler.Report()}");
-                output.WriteLine($"context {context,6}: prefill {prefillMs,9:F0} ms = {context * 1000.0 / prefillMs,8:F0} tok/s; decode "
+                output.WriteLine($"context {context,6}: prefill (with the lm_head) {prefillMs,9:F0} ms = {context * 1000.0 / prefillMs,8:F0} tok/s; decode "
                     + $"{decodeMs,7:F2} ms/token = {1000.0 / decodeMs,6:F1} tok/s; {model.StepGraphStats}");
             }
         }

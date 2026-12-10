@@ -245,10 +245,7 @@ public static class GenerationDispatch
             TextResult result = await engine.Text.GenerateAsync(spec, request, cancel).ConfigureAwait(false);
             text.Append(result.Text);
             stop = result.Stop;
-            usage = new TextUsage(result.PromptTokens, result.CompletionTokens)
-            {
-                PrefillMilliseconds = result.PrefillMilliseconds, DecodeMilliseconds = result.DecodeMilliseconds,
-            };
+            usage = result.Usage;
             if (scoresOut is not null)
                 WriteTokenScores(scoresOut, result.TokenScores ?? []);
         }
@@ -311,8 +308,10 @@ public static class GenerationDispatch
         {
             artifact.Meta["prompt_tokens"] = u.PromptTokens.ToString(CultureInfo.InvariantCulture);
             artifact.Meta["completion_tokens"] = u.CompletionTokens.ToString(CultureInfo.InvariantCulture);
+            if (u.CachedPromptTokens > 0) artifact.Meta["cached_prompt_tokens"] = u.CachedPromptTokens.ToString(CultureInfo.InvariantCulture);
             if (u.PrefillMilliseconds > 0)
             {
+                // Time to first token on the model: templating, tokenizing and a queue wait are not in it.
                 artifact.Meta["ttft_ms"] = u.PrefillMilliseconds.ToString("F0", CultureInfo.InvariantCulture);
                 artifact.Meta["prompt_tok_s"] = u.PromptTokensPerSecond.ToString("F1", CultureInfo.InvariantCulture);
             }
