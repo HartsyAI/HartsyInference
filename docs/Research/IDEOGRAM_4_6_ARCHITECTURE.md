@@ -24,7 +24,7 @@ check against a real file.
 
 | | Ideogram 4 (in the engine) | Ideogram 4.6 dev |
 |---|---|---|
-| Transformers per step | 2 (asymmetric CFG) | 1 (no CFG, no negative prompt) |
+| Transformers per step | 2 (asymmetric CFG) | 1 (no CFG, no negative prompt; the engine ignores both with a warning) |
 | Steps | 12 / 20 / 48 presets | 12 (`V4_6_TURBO_12`) |
 | Schedule mean, std, resolution alpha | 0.0 or 0.5, 1.5 or 1.75, 0.5 | 1.25, 2.25, **0.25** |
 | Reference images | none | any number, up to 20480 tokens in all |
@@ -126,7 +126,7 @@ text-to-image path runs it twice (brief, then caption), the edit path once with 
 The transformer accepts natural language without it, so it is the last phase here.
 
 The LoRA also changes the vision tower (blocks, merger and deepstack mergers), which matters for edits. ComfyUI's release of it is one BF16 file with the
-text encoder's names and no `lm_head`; the system prompts, sampling settings and tokenizer are only in the `magic_prompt_lora` folder of Ideogram's
+text encoder's names. Neither release has a factor for `lm_head`: Ideogram's adapter file is the size of the same 736 factors in F32 plus a header; the system prompts, sampling settings and tokenizer are only in the `magic_prompt_lora` folder of Ideogram's
 repositories.
 
 ## Reuse map
