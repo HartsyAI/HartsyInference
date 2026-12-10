@@ -1,0 +1,205 @@
+using System.Text.Json;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Requests;
+using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Video.Pipelines;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Diffusion.Tests.Parity;
+
+/// <summary>Bernini-R's in-context path against ByteDance's own transformer and sampler, on random two-layer experts: one forward
+/// with every stream joined, the guidance fold, the sigma grid, and the whole denoise loop of every guidance mode from the
+/// reference's noise. The fixture is written by <c>tests/python-reference/dump_bernini.py tiny</c> (versions in <c>meta.json</c>).
+/// F32 CPU on both sides.</summary>
+public sealed class BerniniParityTests(ITestOutputHelper output)
+{
+    private static readonly string Dir = Path.Combine(AppContext.BaseDirectory, "Fixtures", "bernini_tiny");
+    private static readonly JsonElement Meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(Dir, "meta.json"))).RootElement;
+
+    // Relative RMS. The forward runs at timestep 1, where the sinusoid has no rounding to speak of.
+    private const double ForwardTolerance = 5e-6;
+
+    private const double TrajectoryTolerance = 1e-5;
+
+    private static WanVideoConfig Tiny => new()
+    {
+        NumHeads = 2, HeadDim = 24, NumLayers = 2, FfnDim = 32, InChannels = 4, OutChannels = 4, VaeLatentChannels = 4,
+        TextDim = 16, FreqDim = 16, VaeSpatialCompression = 8,
+    };
+
+    [Fact]
+    public void AForwardWithEveryStreamJoinedMatchesTheReference()
+    {
+        using Fixture fixture = new();
+        using Tensor expected = fixture.Get("velocity");
+
+        using Tensor velocity = fixture.High.ForwardInContext(fixture.Backend, fixture.Noise, fixture.Prompt, 1f,
+            [new WanContextLatent(fixture.Video, 1f), new WanContextLatent(fixture.Images[0], 2.5f)]);
+
+        AssertClose("velocity", expected, velocity, ForwardTolerance);
+    }
+
+    [Fact]
+    public void AnEmptyContextIsThePlainForward()
+    {
+        using Fixture fixture = new();
+
+        using Tensor plain = fixture.High.Forward(fixture.Backend, fixture.Noise, fixture.Prompt, 600f);
+        using Tensor empty = fixture.High.ForwardInContext(fixture.Backend, fixture.Noise, fixture.Prompt, 600f, []);
+
+        Assert.True(plain.AsReadOnlySpan<float>().SequenceEqual(empty.AsReadOnlySpan<float>()));
+    }
+
+    /// <summary>The rotary tables are cached by layout. A source id, a stream's shape and the stream order each change them.</summary>
+    [Fact]
+    public void ALayoutNeverReadsAnotherLayoutsRotaryTable()
+    {
+        using Fixture shared = new();
+        WanContextLatent[][] layouts =
+        [
+            [new(shared.Images[0], 1f)], [new(shared.Images[0], 2f)], [new(shared.Images[1], 1f)],
+            [new(shared.Images[0], 1f), new(shared.Images[1], 2f)], [new(shared.Images[1], 1f), new(shared.Images[0], 2f)], [],
+        ];
+        foreach (WanContextLatent[] layout in layouts.Concat(layouts))
+        {
+            using Fixture fresh = new();
+            using Tensor expected = fresh.High.ForwardInContext(fresh.Backend, fresh.Noise, fresh.Prompt, 600f, layout);
+            using Tensor actual = shared.High.ForwardInContext(shared.Backend, shared.Noise, shared.Prompt, 600f, layout);
+            Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(actual.AsReadOnlySpan<float>()));
+        }
+    }
+
+    [Fact]
+    public void AProjectedFoldWithALowNormLimitMatchesTheReference()
+    {
+        using Fixture fixture = new();
+        using Tensor expected = fixture.Get("chain_guided");
+        // The fold writes into the first prediction, and a loader's tensors are read-only views of the file.
+        using Tensor mapped = fixture.Get("chain_0"), first = mapped.To(mapped.Device), second = fixture.Get("chain_1"), third = fixture.Get("chain_2");
+
+        ChainedGuidance.CombineProjectedInPlace(fixture.Noise, Meta.GetProperty("chain_sigma").GetSingle(), [first, second, third],
+            [4.5f, 4f], eta: 0.5f, normThreshold: 3f);
+
+        AssertClose("guided", expected, first, 1e-6);
+    }
+
+    [Fact]
+    public void TheSigmaGridIsDiffusers()
+    {
+        FlowUniPCMultistepScheduler scheduler = new();
+        scheduler.SetDiffusersTimesteps(40, 5f);
+
+        Assert.Equal(Meta.GetProperty("timesteps_40").EnumerateArray().Select(t => t.GetSingle()), scheduler.Timesteps.ToArray());
+        float[] expected = [.. Meta.GetProperty("sigmas_40").EnumerateArray().Select(s => s.GetSingle())];
+        Assert.Equal(expected.Length, scheduler.Sigmas.Length);
+        for (int i = 0; i < expected.Length; i++) Assert.Equal(expected[i], scheduler.Sigmas[i], 1e-7f);
+    }
+
+    [Theory]
+    [InlineData("t2v_apg", BerniniTask.TextToVideo, 0, 0, false)]
+    [InlineData("v2v_apg", BerniniTask.VideoEdit, 1, 0, false)]
+    [InlineData("r2v_apg", BerniniTask.ReferenceToVideo, 0, 2, false)]
+    [InlineData("r2v_apg_six", BerniniTask.ReferenceToVideo, 0, 6, false)]
+    [InlineData("rv2v", BerniniTask.VideoEditWithReferences, 1, 2, false)]
+    [InlineData("v2v", BerniniTask.ImageEdit, 0, 1, false)]
+    [InlineData("rv2v_pair", BerniniTask.VideoEditWithReferences, 1, 1, true)]
+    [InlineData("r2v_apg_pair", BerniniTask.ReferenceToVideo, 0, 2, true)]
+    internal void TheDenoiseLoopMatchesTheReferencesSampler(string name, BerniniTask task, int videos, int images, bool pair)
+    {
+        using Fixture fixture = new();
+        using Tensor expected = fixture.Get($"latent_{name}");
+        WanVideoConfig config = pair ? Tiny with { BoundaryRatio = 0.875f } : Tiny;
+        using WanVideoPipeline pipeline = new(fixture.Backend, fixture.High, vae: null!, config, transformer2: pair ? fixture.Low : null);
+        WanInContextGuidance guidance = BerniniRequestRules.BuildGuidance(task, Enumerable.Repeat(fixture.Video, videos).ToList(),
+            fixture.Images.Take(images).ToList(), textScale: 4f);
+
+        using Tensor latent = pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, fixture.Noise.To(fixture.Noise.Device), new VideoGenerationRequest
+        {
+            Prompt = "", CfgScale = 4f, Width = 48, Height = 32, Steps = Meta.GetProperty("steps").GetInt32(), FlowShift = Meta.GetProperty("shift").GetSingle(),
+        }, guidance);
+
+        AssertClose(name, expected, latent, TrajectoryTolerance);
+    }
+
+    private void AssertClose(string what, Tensor expected, Tensor actual, double tolerance)
+    {
+        Assert.Equal(expected.Shape, actual.Shape);
+        ReadOnlySpan<float> e = expected.AsReadOnlySpan<float>(), a = actual.AsReadOnlySpan<float>();
+        double error = 0, power = 0;
+        for (int i = 0; i < e.Length; i++)
+        {
+            error += ((double)a[i] - e[i]) * ((double)a[i] - e[i]);
+            power += (double)e[i] * e[i];
+        }
+        double relative = Math.Sqrt(error / power);
+        output.WriteLine($"{what}: relative RMS {relative:E2} (limit {tolerance:E0})");
+        Assert.True(relative <= tolerance, $"{what}: relative RMS {relative:E3} exceeds {tolerance:E0}.");
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly SafeTensorsLoader _high = Load("high"), _low = Load("low"), _reference = Load("reference");
+
+        public Fixture()
+        {
+            High = Expert(_high);
+            Low = Expert(_low);
+            (Noise, Video) = (Get("noise"), Get("video"));
+            Images = [.. Enumerable.Range(0, 6).Select(i => Get($"image_{i}"))];
+            (Prompt, Negative) = (Rows("prompt"), Rows("negative"));
+        }
+
+        public CpuBackend Backend { get; } = new();
+
+        public WanVideoTransformer High { get; }
+
+        public WanVideoTransformer Low { get; }
+
+        public Tensor Noise { get; }
+
+        public Tensor Video { get; }
+
+        public Tensor[] Images { get; }
+
+        public Tensor Prompt { get; }
+
+        public Tensor Negative { get; }
+
+        public Tensor Get(string name) => _reference.GetTensor(name);
+
+        public void Dispose()
+        {
+            foreach (IDisposable item in new IDisposable[] { High, Low, Noise, Video, Prompt, Negative, _high, _low, _reference, Backend }) item.Dispose();
+            foreach (Tensor image in Images) image.Dispose();
+        }
+
+        private static SafeTensorsLoader Load(string name)
+        {
+            SafeTensorsLoader loader = new();
+            loader.Load(Path.Combine(Dir, $"{name}.safetensors"));
+            return loader;
+        }
+
+        private static WanVideoTransformer Expert(SafeTensorsLoader weights)
+        {
+            WanVideoTransformer transformer = new(Tiny);
+            transformer.LoadWeights(weights.GetAllTensors());
+            return transformer;
+        }
+
+        // The engine takes the text features without a batch dimension.
+        private Tensor Rows(string name)
+        {
+            using Tensor batched = Get(name);
+            Tensor rows = new(new TensorShape(batched.Shape[1], batched.Shape[2]), DType.F32);
+            batched.AsReadOnlySpan<float>().CopyTo(rows.AsSpan<float>());
+            return rows;
+        }
+    }
+}

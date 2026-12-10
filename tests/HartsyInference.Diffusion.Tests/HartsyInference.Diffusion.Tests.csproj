@@ -22,6 +22,7 @@
     <None Include="Fixtures\flux2_edit_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\longcat_image_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovis_image_tiny\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\bernini_tiny\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Fibo2\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Ming\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\QwenImageLayered\**\*" CopyToOutputDirectory="PreserveNewest" />
