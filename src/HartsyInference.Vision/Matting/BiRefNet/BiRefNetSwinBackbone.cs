@@ -4,21 +4,20 @@ using HartsyInference.Vision.Swin;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
-/// <summary>The BiRefNet encoder: a Swin-L transformer (embed 192, depths [2,2,18,2], heads [6,12,24,48], window 12)
-/// returning the four stage maps (1/4…1/32, 192/384/768/1536 channels), each passed through its own output LayerNorm.
-/// Weights use the upstream <c>bb.*</c> names with fused qkv already split by the converter.</summary>
+/// <summary>The BiRefNet encoder: a Swin transformer returning the four stage maps (1/4…1/32; widths doubling from the patch embedding's), each passed
+/// through its own output LayerNorm. Its size is the checkpoint's: Swin-L (embed 192, depths [2,2,18,2], heads [6,12,24,48], window 12) or Swin-T
+/// (96, [2,2,6,2], [3,6,12,24], 7). Weights use the upstream <c>bb.*</c> names with fused qkv already split by the converter.</summary>
 internal sealed class BiRefNetSwinBackbone
 {
-    private const int Embed = 192;
-    private const int WindowSize = 12;
+    private const int Stages = 4;
     private const float LayerNormEps = 1e-5f;
-    private static readonly int[] Depths = [2, 2, 18, 2];
-    private static readonly int[] Heads = [6, 12, 24, 48];
 
+    private int _embed, _window;
+    private readonly int[] _heads = new int[Stages];
     private Tensor? _patchW, _patchB, _patchNormW, _patchNormB;
-    private readonly SwinOps.BlockWeights[][] _blocks = new SwinOps.BlockWeights[4][];
-    private readonly Tensor?[] _downW = new Tensor?[3], _downNormW = new Tensor?[3], _downNormB = new Tensor?[3];
-    private readonly Tensor?[] _outNormW = new Tensor?[4], _outNormB = new Tensor?[4];
+    private readonly SwinOps.BlockWeights[][] _blocks = new SwinOps.BlockWeights[Stages][];
+    private readonly Tensor?[] _downW = new Tensor?[Stages - 1], _downNormW = new Tensor?[Stages - 1], _downNormB = new Tensor?[Stages - 1];
+    private readonly Tensor?[] _outNormW = new Tensor?[Stages], _outNormB = new Tensor?[Stages];
 
     /// <summary>Loads every <c>bb.*</c> tensor; <paramref name="weights"/> keeps what the model frees and preloads.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, BiRefNetWeights weights)
@@ -27,12 +26,19 @@ internal sealed class BiRefNetSwinBackbone
         _patchB = weights.Take(w["bb.patch_embed.proj.bias"]);
         _patchNormW = weights.Take(w["bb.patch_embed.norm.weight"]);
         _patchNormB = weights.Take(w["bb.patch_embed.norm.bias"]);
-        for (int s = 0; s < 4; s++)
+        _embed = (int)_patchW.Shape[0];
+        for (int s = 0; s < Stages; s++)
         {
-            _blocks[s] = new SwinOps.BlockWeights[Depths[s]];
-            for (int b = 0; b < Depths[s]; b++)
+            int depth = 0;
+            while (w.ContainsKey($"bb.layers.{s}.blocks.{depth}.norm1.weight")) depth++;
+            // The bias table is [(2 · window − 1)², heads].
+            TensorShape table = w[$"bb.layers.{s}.blocks.0.attn.relative_position_bias_table"].Shape;
+            _window = ((int)Math.Round(Math.Sqrt(table[0])) + 1) / 2;
+            _heads[s] = (int)table[1];
+            _blocks[s] = new SwinOps.BlockWeights[depth];
+            for (int b = 0; b < depth; b++)
                 _blocks[s][b] = LoadBlock(w, $"bb.layers.{s}.blocks.{b}", weights);
-            if (s < 3)
+            if (s < Stages - 1)
             {
                 _downW[s] = weights.Take(w[$"bb.layers.{s}.downsample.reduction.weight"]);
                 _downNormW[s] = weights.Take(w[$"bb.layers.{s}.downsample.norm.weight"]);
@@ -48,30 +54,29 @@ internal sealed class BiRefNetSwinBackbone
     {
         Tensor padded = SwinOps.PadToMultiple(backend, image, 4, out int pH, out int pW);
         int gh = pH / 4, gw = pW / 4;
-        Tensor conv = new(new TensorShape(1, Embed, gh, gw), DType.F32);
+        Tensor conv = new(new TensorShape(1, _embed, gh, gw), DType.F32);
         backend.Conv2D(conv, padded, _patchW!, _patchB, 4, 4, 0, 0);
         if (!ReferenceEquals(padded, image)) padded.Dispose();
 
-        Tensor tokens = SwinOps.ChannelsToTokens(backend, conv, Embed, gh * gw);
+        Tensor tokens = SwinOps.ChannelsToTokens(backend, conv, _embed, gh * gw);
         conv.Dispose();
         Tensor x = new(tokens.Shape, DType.F32);
         backend.LayerNorm(x, tokens, _patchNormW!, _patchNormB!, LayerNormEps);
         tokens.Dispose();
 
-        Tensor[] outputs = new Tensor[4];
-        int curH = gh, curW = gw, dim = Embed;
-        for (int s = 0; s < 4; s++)
+        Tensor[] outputs = new Tensor[Stages];
+        int curH = gh, curW = gw, dim = _embed;
+        for (int s = 0; s < Stages; s++)
         {
-            int heads = Heads[s];
-            using SwinWindowLayout regular = new(curH, curW, WindowSize, shift: 0), shifted = new(curH, curW, WindowSize, WindowSize / 2);
-            for (int b = 0; b < Depths[s]; b++)
+            using SwinWindowLayout regular = new(curH, curW, _window, shift: 0), shifted = new(curH, curW, _window, _window / 2);
+            for (int b = 0; b < _blocks[s].Length; b++)
             {
-                Tensor next = SwinOps.Block(backend, x, dim, heads, WindowSize, b % 2 == 0 ? regular : shifted, LayerNormEps, _blocks[s][b]);
+                Tensor next = SwinOps.Block(backend, x, dim, _heads[s], _window, b % 2 == 0 ? regular : shifted, LayerNormEps, _blocks[s][b]);
                 x.Dispose();
                 x = next;
             }
             outputs[s] = SwinOps.LayerNormToNchw(backend, x, curH, curW, dim, _outNormW[s]!, _outNormB[s]!, LayerNormEps);
-            if (s < 3)
+            if (s < Stages - 1)
             {
                 Tensor merged = SwinOps.PatchMerging(backend, x, curH, curW, dim, _downNormW[s]!, _downNormB[s]!, _downW[s]!, LayerNormEps);
                 x.Dispose();

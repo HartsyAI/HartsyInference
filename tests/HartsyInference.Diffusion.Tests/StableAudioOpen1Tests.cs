@@ -63,6 +63,50 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         AssertClose("latent after 6 guided steps", z, all["latent"], 1e-5);
     }
 
+    /// <summary>A config that allows F16 blocks must still run F32 on the CPU, whose kernels read F16 storage as floats and corrupt
+    /// memory. The gate is the backend's <see cref="IBackend.SupportsF16Activations"/>.</summary>
+    [Fact]
+    public void TinyF16BlocksStayOffOnTheCpu()
+    {
+        using CpuBackend backend = new();
+        using Tensor allowed = ForwardTiny(backend, allowF16: true), refused = ForwardTiny(backend, allowF16: false);
+
+        Assert.True(allowed.AsReadOnlySpan<float>().SequenceEqual(refused.AsReadOnlySpan<float>()));
+    }
+
+    /// <summary>The F16 block loop on the tiny model, no released weights needed: it is taken (the bits move), hands back F32 and stays
+    /// within F16 rounding of the CPU's F32 forward, which the trajectory test ties to the official code.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_TinyF16BlocksStayWithinF16RoundingOfF32()
+    {
+        using CpuBackend cpu = new();
+        using IBackend cuda = GpuDevices.OpenCuda();
+        using Tensor reference = ForwardTiny(cpu, allowF16: false), full = ForwardTiny(cuda, allowF16: false), half = ForwardTiny(cuda, allowF16: true);
+
+        Assert.Equal(DType.F32, half.DType);
+        Assert.False(half.AsReadOnlySpan<float>().SequenceEqual(full.AsReadOnlySpan<float>()), "the F16 block loop was not taken");
+        AssertClose("tiny forward, F32 blocks on CUDA", full, reference, 2e-3);
+        AssertClose("tiny forward, F16 blocks on CUDA", half, reference, 5e-3);
+    }
+
+    private static Tensor ForwardTiny(IBackend backend, bool allowF16)
+    {
+        using SafeTensorsLoader file = new();
+        file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
+        Dictionary<string, Tensor> all = file.GetAllTensors();
+        using StableAudioDit dit = new(Tiny with { AllowF16Blocks = allowF16 });
+        dit.LoadWeights(all.Where(kv => kv.Key.StartsWith("model.model.", StringComparison.Ordinal))
+            .ToDictionary(kv => kv.Key["model.model.".Length..], kv => kv.Value));
+        using Tensor global = new(new TensorShape(1, 1, 64), DType.F32);
+        all["global"].AsReadOnlySpan<float>().CopyTo(global.AsSpan<float>());
+        Tensor output = dit.Forward(backend, all["noise"], all["cross"], global, 0.6f);
+        // Read back while the weights' file is still mapped, then let the device copies go.
+        _ = output.AsReadOnlySpan<float>()[0];
+        backend.FreeWeights(dit.EnumerateWeights());
+        return output;
+    }
+
     /// <summary>Open Small runs the same blocks with QK-LayerNorm, projected condition tokens and ungrouped key/value heads.</summary>
     [Fact]
     public void TinyOpenSmallForwardMatchesStableAudioTools()
