@@ -148,7 +148,7 @@ Parity figures are in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). `--mode 
 | Engine, default knobs (TF32) | 0.56 to 0.61 | 2.9 GB reserved |
 | Engine before PR #1759 | 19.2 to 20.0 | not recorded (GPU-wide peak 5.2 to 5.3 GB over a 2.2 GB idle desktop, through the CLI) |
 
-The whole image path, resizes included, takes 0.61 to 0.85 s with the default knobs and 0.76 to 0.86 s in exact F32. The first image also uploads the weights (about 2 s). PyTorch was not timed with TF32 on.
+The whole image path, resizes included, takes 0.60 to 0.85 s with the default knobs and 0.76 to 0.86 s in exact F32. The first image also uploads the weights (about 2 s). PyTorch was not timed with TF32 on.
 
 Before PR #1759 most of the time was host code: the deformable convolution's sampling loops, cutting and masking the attention windows, every bilinear resize (`InterpolateBilinear2D` had no CUDA kernel) and the copies around them. Those are device ops now.
 
