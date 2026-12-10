@@ -1,0 +1,63 @@
+JOB START 16:49:16 engine 2bff88fabcee8dcd512a40b7e6dda3d623759e70
+r1_full_4steps exit 0 wall 289s idle 1151 MiB peak 24056 MiB
+[INF] [VRAM] bernini-r: policy Auto, device cuda:0 (22488 MB free of 24082 MB), model supports BlockStreaming, ComponentPlacement.
+[INF] [Bernini-R] TextToVideo: 81 frame(s) at 848x480, 0 video(s), 0 image(s).
+[INF] Wan in-context: latent 21x60x106, 33390 tokens, 4 steps of 2 forward(s), projected guidance, shift=5, branches F32.
+[INF] [VRAM] Wan high-noise expert/denoise plan: free after shared 22043 MB, shared 444 MB, headroom 6753 MB, window if streamed 1441 MB, spendable 15290 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan high-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] [VRAM] Wan low-noise expert/denoise plan: free after shared 21857 MB, shared 444 MB, headroom 6753 MB, window if streamed 1441 MB, spendable 15103 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan low-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] Wan in-context generation complete (81 frames, seed=42)
+denoise [2/4] 28291 ms
+denoise [3/4] 91781 ms
+denoise [4/4] 28454 ms
+r2_image_edit exit 0 wall 245s idle 1149 MiB peak 18257 MiB
+[INF] [VRAM] bernini-r: policy Auto, device cuda:0 (22490 MB free of 24082 MB), model supports BlockStreaming, ComponentPlacement.
+[INF] [Bernini-R] ImageEdit: 1 frame(s) at 848x848, 0 video(s), 1 image(s).
+[INF] Wan in-context: latent 1x106x106, 5618 tokens, 40 steps of 2 forward(s), plain guidance, shift=5, branches F32.
+[INF] [VRAM] Wan high-noise expert/denoise plan: free after shared 22040 MB, shared 444 MB, headroom 2413 MB, window if streamed 1441 MB, spendable 19627 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan high-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] [VRAM] Wan low-noise expert/denoise plan: free after shared 21882 MB, shared 444 MB, headroom 2413 MB, window if streamed 1441 MB, spendable 19468 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan low-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] Wan in-context generation complete (1 frames, seed=42)
+denoise [38/40] 2215 ms
+denoise [39/40] 2220 ms
+denoise [40/40] 2218 ms
+r3_video_edit exit 0 wall 480s idle 1145 MiB peak 20570 MiB
+[INF] [VRAM] bernini-r: policy Auto, device cuda:0 (22494 MB free of 24082 MB), model supports BlockStreaming, ComponentPlacement.
+[INF] [Bernini-R] VideoEdit: 33 frame(s) at 640x352, 1 video(s), 0 image(s).
+[INF] Wan in-context: latent 9x44x80, 15840 tokens, 40 steps of 2 forward(s), projected guidance, shift=5, branches F32.
+[INF] [VRAM] Wan high-noise expert/denoise plan: free after shared 22042 MB, shared 444 MB, headroom 4011 MB, window if streamed 1441 MB, spendable 18031 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan high-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] [VRAM] Wan low-noise expert/denoise plan: free after shared 21881 MB, shared 444 MB, headroom 4011 MB, window if streamed 1441 MB, spendable 17870 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan low-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] Wan in-context generation complete (33 frames, seed=42)
+denoise [38/40] 7969 ms
+denoise [39/40] 7963 ms
+denoise [40/40] 7972 ms
+r4_ref_edit exit 0 wall 729s idle 1137 MiB peak 20790 MiB
+[INF] [VRAM] bernini-r: policy Auto, device cuda:0 (22502 MB free of 24082 MB), model supports BlockStreaming, ComponentPlacement.
+[INF] [Bernini-R] VideoEditWithReferences: 33 frame(s) at 352x640, 1 video(s), 1 image(s).
+[INF] Wan in-context: latent 9x80x44, 16800 tokens, 40 steps of 4 forward(s), plain guidance, shift=5, branches F32.
+[INF] [VRAM] Wan high-noise expert/denoise plan: free after shared 22043 MB, shared 444 MB, headroom 4161 MB, window if streamed 1441 MB, spendable 17882 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan high-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] [VRAM] Wan low-noise expert/denoise plan: free after shared 21853 MB, shared 444 MB, headroom 4161 MB, window if streamed 1441 MB, spendable 17692 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan low-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] Wan in-context generation complete (33 frames, seed=42)
+denoise [38/40] 14153 ms
+denoise [39/40] 14167 ms
+denoise [40/40] 14161 ms
+r5_text_video exit 0 wall 1303s idle 1145 MiB peak 24067 MiB
+[INF] [VRAM] bernini-r: policy Auto, device cuda:0 (22494 MB free of 24082 MB), model supports BlockStreaming, ComponentPlacement.
+[INF] [Bernini-R] TextToVideo: 81 frame(s) at 848x480, 0 video(s), 0 image(s).
+[INF] Wan in-context: latent 21x60x106, 33390 tokens, 40 steps of 2 forward(s), projected guidance, shift=5, branches F32.
+[INF] [VRAM] Wan high-noise expert/denoise plan: free after shared 22033 MB, shared 444 MB, headroom 6753 MB, window if streamed 1441 MB, spendable 15280 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan high-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] [VRAM] Wan low-noise expert/denoise plan: free after shared 21842 MB, shared 444 MB, headroom 6753 MB, window if streamed 1441 MB, spendable 15089 MB, block 0 360 MB, prefix 40 of 40.
+[INF] [VRAM] Wan low-noise expert/denoise: 40 blocks, 14413 MB total, resident prefix 40, streamed 0.
+[INF] Wan in-context generation complete (81 frames, seed=42)
+denoise [38/40] 28895 ms
+denoise [39/40] 28930 ms
+denoise [40/40] 28879 ms
+ALL RUNS DONE 17:40:03
+JOB END 17:40:03
