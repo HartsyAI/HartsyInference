@@ -115,8 +115,11 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         }
     }
 
-    /// <summary>The detector: a capture in the driver's global mode refuses another thread's allocation on a different backend. This is
-    /// the interference the other-backend cases would show if the backend captured that way.</summary>
+    /// <summary>The detector: a capture in the driver's global mode refuses another thread's allocation on a different backend, with
+    /// the capture-unsupported error (900), and that refused call also invalidates the capture, so ending it fails with the
+    /// capture-invalidated error (901). This is the interference the other-backend cases would show if the backend captured that way.
+    /// The refused preload fails before it uploads anything, so its rollback (a stream sync that is refused too) has nothing to hold;
+    /// the follow-up upload and the final op prove neither the neighbour nor the stream is left broken.</summary>
     [CudaFact]
     public void AGlobalModeCaptureRefusesAnotherThreadsAllocation_SoTheHarnessCanSeeInterference()
     {
@@ -125,11 +128,34 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         backend.Sync();
         using CudaStream stream = new(nonBlocking: true);
         using CudaGraph graph = new(stream.Handle);
-        string? refused = null;
-        graph.Capture(() => refused = UploadOnAnotherThread(neighbour), CudaDriverApi.CU_STREAM_CAPTURE_MODE_GLOBAL);
+        Refusal? refused = null;
+        CudaException ended = Assert.Throws<CudaException>(() =>
+            graph.Capture(() => refused = UploadOnAnotherThread(neighbour), CudaDriverApi.CU_STREAM_CAPTURE_MODE_GLOBAL));
         Assert.True(refused is not null, "a global-mode capture let another thread allocate; the other-backend cases prove nothing");
-        // The refusal is the capture rule, not a broken neighbour: the same upload succeeds once the capture has ended.
-        Assert.Null(UploadOnAnotherThread(neighbour));
+        Assert.True(refused!.CudaCode == CudaErrorStreamCaptureUnsupported,
+            $"the other thread's upload was refused with {refused.Text}, not the capture-unsupported error ({CudaErrorStreamCaptureUnsupported})");
+        Assert.Equal(CudaDriverApi.CUDA_ERROR_STREAM_CAPTURE_INVALIDATED, ended.ErrorCode);
+
+        // Ending the capture left the stream out of capture mode and usable, and nothing leaked into the neighbour.
+        Assert.Equal(0, CudaDriverApi.cuStreamIsCapturing(stream.Handle, out int status));
+        Assert.Equal(CudaDriverApi.CU_STREAM_CAPTURE_STATUS_NONE, status);
+        stream.Synchronize();
+        Assert.Null(UploadOnAnotherThread(neighbour)?.Text);
+        using Tensor host = new(new TensorShape(256), DType.F32);
+        host.AsSpan<float>().Fill(0.5f);
+        using Tensor input = new(host.Shape, DType.F32), output = new(host.Shape, DType.F32);
+        backend.Tanh(input, host);
+        object? normal = backend.CaptureGraph(() => backend.Scale(output, input, 2f));
+        Assert.NotNull(normal);
+        try
+        {
+            backend.LaunchGraph(normal!);
+            backend.Sync();
+        }
+        finally
+        {
+            backend.DisposeGraph(normal!);
+        }
     }
 
     /// <summary>The fix the detector guards: the backend's own capture leaves another thread's allocation alone, every time.</summary>
@@ -143,7 +169,7 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         using Tensor input = new(host.Shape, DType.F32), output = new(host.Shape, DType.F32);
         backend.Tanh(input, host);
         backend.Sync();
-        string? refused = "the capture delegate did not run";
+        Refusal? refused = new("the capture delegate did not run", null);
         object? graph = backend.CaptureGraph(() =>
         {
             backend.Scale(output, input, 2f);
@@ -152,7 +178,7 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
         Assert.NotNull(graph);
         try
         {
-            Assert.True(refused is null, $"the backend's capture refused another backend's upload: {refused}");
+            Assert.True(refused is null, $"the backend's capture refused another backend's upload: {refused?.Text}");
             backend.LaunchGraph(graph!);
             backend.Sync();
         }
@@ -164,27 +190,39 @@ public sealed class Qwen4StepGraphConcurrencyCudaTests
 
     /// <summary>Uploads and frees a weight on <paramref name="neighbour"/> from a new thread and waits for it: null when the weight went
     /// resident, else what went wrong (an upload the driver refuses can surface as a throw or as a skipped preload).</summary>
-    private static string? UploadOnAnotherThread(CudaBackend neighbour)
+    private static Refusal? UploadOnAnotherThread(CudaBackend neighbour)
     {
-        string? failure = null;
+        Refusal? failure = null;
         Thread other = new(() =>
         {
             using Tensor weight = new(new TensorShape(1 << 16), DType.F32);
             try
             {
                 neighbour.PreloadWeights([weight]);
-                if (!neighbour.IsWeightResident(weight)) failure = "the preload was skipped";
+                if (!neighbour.IsWeightResident(weight)) failure = new Refusal("the preload was skipped", null);
                 neighbour.FreeWeights([weight]);
             }
             catch (Exception ex)
             {
-                failure = $"{ex.GetType().Name}: {ex.Message}";
+                failure = new Refusal($"{ex.GetType().Name}: {ex.Message}", FindCudaCode(ex));
             }
         });
         other.Start();
         Assert.True(other.Join(Budget), "the other thread hung");
         return failure;
     }
+
+    private const int CudaErrorStreamCaptureUnsupported = 900;
+
+    /// <summary>Why an upload on another thread failed: the text, and the driver error code when a <see cref="CudaException"/> is in the chain.</summary>
+    private sealed record Refusal(string Text, int? CudaCode);
+
+    private static int? FindCudaCode(Exception ex) => ex switch
+    {
+        CudaException cuda => cuda.ErrorCode,
+        AggregateException agg => agg.InnerExceptions.Select(FindCudaCode).FirstOrDefault(c => c is not null),
+        _ => ex.InnerException is null ? null : FindCudaCode(ex.InnerException),
+    };
 
     private static Qwen4Model Build(CudaBackend backend, bool graphs)
     {
