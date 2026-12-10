@@ -15,6 +15,11 @@ Everything is float32 on CPU. meta.json records the torch and diffusers versions
 of the sigma-0.6 reference call in float32 and float64 to `<folder>/stages.safetensors` (with the float32-vs-float64
 relative RMS of each stage in `stages.json`), and rewrites `timestep_sinusoid.safetensors` in the fixture. That is how
 a float32 gap is bisected: the first stage where the engine leaves diffusers' own float32-vs-float64 distance.
+
+`--text-to-image` does not rebuild the fixture either. From the committed weights and inputs it writes the two loops
+FLUX.2 Klein 9B runs without a photo (distilled: 4 steps, no guidance; base: 3 steps, true CFG 4.0) to
+`text_to_image.safetensors`, and the same weights under BFL's single-file names to `weights_bfl.safetensors`, checked
+by converting them back with diffusers' own single-file converter.
 """
 from __future__ import annotations
 
@@ -146,14 +151,103 @@ def dump_stages(fixture: Path, stages_out: Path) -> None:
     print("wrote", stages_out, "stages", len(tensors))
 
 
+def to_bfl_names(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The diffusers weights under the names and fusions of BFL's single file: the inverse of diffusers'
+    `convert_flux2_transformer_checkpoint_to_diffusers`, which main asserts by converting back."""
+    top = {"x_embedder": "img_in", "context_embedder": "txt_in",
+           "time_guidance_embed.timestep_embedder.linear_1": "time_in.in_layer",
+           "time_guidance_embed.timestep_embedder.linear_2": "time_in.out_layer",
+           "double_stream_modulation_img.linear": "double_stream_modulation_img.lin",
+           "double_stream_modulation_txt.linear": "double_stream_modulation_txt.lin",
+           "single_stream_modulation.linear": "single_stream_modulation.lin", "proj_out": "final_layer.linear"}
+    double = {"attn.norm_q.weight": "img_attn.norm.query_norm.scale", "attn.norm_k.weight": "img_attn.norm.key_norm.scale",
+              "attn.to_out.0.weight": "img_attn.proj.weight", "ff.linear_in.weight": "img_mlp.0.weight",
+              "ff.linear_out.weight": "img_mlp.2.weight", "attn.norm_added_q.weight": "txt_attn.norm.query_norm.scale",
+              "attn.norm_added_k.weight": "txt_attn.norm.key_norm.scale", "attn.to_add_out.weight": "txt_attn.proj.weight",
+              "ff_context.linear_in.weight": "txt_mlp.0.weight", "ff_context.linear_out.weight": "txt_mlp.2.weight"}
+    single = {"attn.to_qkv_mlp_proj.weight": "linear1.weight", "attn.to_out.weight": "linear2.weight",
+              "attn.norm_q.weight": "norm.query_norm.scale", "attn.norm_k.weight": "norm.key_norm.scale"}
+    fused = {"attn.to_q.weight": ("img_attn.qkv.weight", ("attn.to_q", "attn.to_k", "attn.to_v")),
+             "attn.add_q_proj.weight": ("txt_attn.qkv.weight", ("attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"))}
+    out: dict[str, torch.Tensor] = {}
+    for key, value in weights.items():
+        if key.startswith("transformer_blocks."):
+            _, block, rest = key.split(".", 2)
+            if rest in fused:
+                name, parts = fused[rest]
+                out[f"double_blocks.{block}.{name}"] = torch.cat(
+                    [weights[f"transformer_blocks.{block}.{part}.weight"] for part in parts], dim=0)
+            elif rest in double:
+                out[f"double_blocks.{block}.{double[rest]}"] = value
+            elif not any(rest == f"{part}.weight" for _, parts in fused.values() for part in parts):
+                raise KeyError(key)
+        elif key.startswith("single_transformer_blocks."):
+            _, block, rest = key.split(".", 2)
+            out[f"single_blocks.{block}.{single[rest]}"] = value
+        elif key == "norm_out.linear.weight":
+            scale, shift = value.chunk(2, dim=0)
+            out["final_layer.adaLN_modulation.1.weight"] = torch.cat([shift, scale], dim=0)
+        else:
+            out[top[key.removesuffix(".weight")] + ".weight"] = value
+    return out
+
+
+def dump_text_to_image(fixture: Path) -> None:
+    """The loops `Flux2KleinPipeline` runs with no image, distilled (one pass) and base (true CFG), and the BFL-named weights."""
+    from safetensors.torch import load_file
+    from diffusers.loaders.single_file_utils import convert_flux2_transformer_checkpoint_to_diffusers
+
+    weights = load_file(str(fixture / "weights.safetensors"))
+    inputs = load_file(str(fixture / "reference.safetensors"))
+    bfl = to_bfl_names(weights)
+    back = convert_flux2_transformer_checkpoint_to_diffusers({k: v.clone() for k, v in bfl.items()})
+    assert back.keys() == weights.keys() and all(torch.equal(back[k], weights[k]) for k in weights), "BFL names do not convert back"
+    save_file({k: v.clone().contiguous() for k, v in bfl.items()}, str(fixture / "weights_bfl.safetensors"))
+
+    model = Flux2Transformer2DModel(
+        patch_size=1, in_channels=CHANNELS, num_layers=1, num_single_layers=2, attention_head_dim=16,
+        num_attention_heads=2, joint_attention_dim=CONTEXT, timestep_guidance_channels=256, mlp_ratio=3.0,
+        axes_dims_rope=(4, 4, 4, 4), rope_theta=2000, eps=1e-6, guidance_embeds=False,
+    ).eval()
+    model.load_state_dict(weights)
+    grid = PAT_H * PAT_W
+    packed_noise = inputs["noise"].flatten(2).transpose(1, 2).contiguous()
+    tensors: dict[str, torch.Tensor] = {}
+    for name, steps, guidance in [("distilled", 4, 1.0), ("base", 3, 4.0)]:
+        scheduler, mu = timesteps_and_sigmas(grid, steps)
+        tensors[f"{name}_sigmas"] = scheduler.sigmas.clone()
+        latents = packed_noise.clone()
+        for i, t in enumerate(scheduler.timesteps):
+            def velocity(text: torch.Tensor) -> torch.Tensor:
+                with torch.no_grad():
+                    return model(hidden_states=latents, encoder_hidden_states=text, timestep=t.expand(1) / 1000,
+                                 img_ids=inputs["img_ids"][:, :grid], txt_ids=inputs["txt_ids"], guidance=None,
+                                 return_dict=False)[0]
+
+            noise_pred = velocity(inputs["cond"])
+            if guidance > 1:
+                negative = velocity(inputs["uncond"])
+                noise_pred = negative + guidance * (noise_pred - negative)
+            latents = scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+            tensors[f"{name}_step_{i}"] = latents.clone()
+        print(name, "steps", steps, "guidance", guidance, "mu", mu)
+    save_file({k: v.contiguous().float() for k, v in tensors.items()}, str(fixture / "text_to_image.safetensors"),
+              metadata={"torch": torch.__version__, "diffusers": diffusers.__version__})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
     parser.add_argument("--stages", help="write every intermediate of the committed fixture in --out to this folder "
                                          "(float32 and float64) and stop; in the fixture only timestep_sinusoid.safetensors "
                                          "is rewritten")
+    parser.add_argument("--text-to-image", action="store_true",
+                        help="write text_to_image.safetensors and weights_bfl.safetensors from the committed fixture in --out and stop")
     args = parser.parse_args()
     out = Path(args.out)
+    if args.text_to_image:
+        dump_text_to_image(out)
+        return
     if args.stages:
         dump_stages(out, Path(args.stages))
         return

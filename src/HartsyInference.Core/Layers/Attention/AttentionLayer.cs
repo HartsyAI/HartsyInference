@@ -233,9 +233,11 @@ public sealed partial class AttentionLayer
         DType act = _config.ComputeDType ?? qMh.DType;
         ValidateOutput(output, qMh, keyCache, valueCache, act);
         bool owned = output is null;
-        Tensor attn = output ?? new(new TensorShape(qMh.Shape[0], _config.Heads, qMh.Shape[2], _config.HeadDim), act);
+        Tensor? attn = output;
         try
         {
+            // Allocated inside the try, so the operands this call took over are consumed also when the allocation fails.
+            attn ??= new(new TensorShape(qMh.Shape[0], _config.Heads, qMh.Shape[2], _config.HeadDim), act);
             AttentionCall call = view.DevicePositions != 0
                 ? AttentionCall.FromFlashAttentionDev(attn, qMh, keyCache, valueCache, view.KvLength, view.Causal, view.QueryOffset,
                     _config.EffectiveScale, view.DevicePositions, view.Softcap, view.SlidingWindow)
@@ -246,7 +248,7 @@ public sealed partial class AttentionLayer
         }
         catch
         {
-            if (owned) attn.Dispose();
+            if (owned) attn?.Dispose();
             throw;
         }
         finally
@@ -840,9 +842,11 @@ public sealed partial class AttentionLayer
         OperandOwnership consume, Tensor? output = null)
     {
         bool owned = output is null;
-        Tensor attn = output ?? new(new TensorShape(qMh.Shape[0], _config.Heads, qMh.Shape[2], _config.HeadDim), act);
+        Tensor? attn = output;
         try
         {
+            // Allocated inside the try, so the operands this call took over are consumed also when the allocation fails.
+            attn ??= new(new TensorShape(qMh.Shape[0], _config.Heads, qMh.Shape[2], _config.HeadDim), act);
             AttentionCall call = AttentionCall.FromScaledDotProductAttention(attn, qMh, kMh, vMh, context.Bias, _config.EffectiveScale,
                 allowF16: false) with { Numerics = _config.Numerics };
             using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaHeadMajor))
@@ -851,7 +855,7 @@ public sealed partial class AttentionLayer
         }
         catch
         {
-            if (owned) attn.Dispose();
+            if (owned) attn?.Dispose();
             throw;
         }
         finally
