@@ -24,6 +24,18 @@ public sealed record Ideogram4Config
     /// <summary>Transformer I/O channels = VAE z_channels (32) × patch² (4) = 128.</summary>
     public int InChannels { get; init; } = 128;
 
+    /// <summary>Channels of one reference image token: 32 VAE channels × a 4×4 latent patch = 512 on Ideogram 4.6 dev, 0 on Ideogram 4, which has no reference input.</summary>
+    public int RefInChannels { get; init; }
+
+    /// <summary>Latent pixels per side of one reference token (4, against <see cref="PatchSize"/> 2 for an output token).</summary>
+    public int RefPatchSize { get; init; } = 4;
+
+    /// <summary>Most reference tokens one prompt may carry, over all its reference images.</summary>
+    public int MaxReferenceTokens { get; init; } = 20480;
+
+    /// <summary>Whether the transformer reads reference images.</summary>
+    public bool SupportsReferences => RefInChannels > 0;
+
     /// <summary>Qwen3-VL hidden size (4096) × number of tapped layers (13) = 53248.</summary>
     public int LlmFeaturesDim { get; init; } = 4096 * 13;
 
@@ -51,6 +63,12 @@ public sealed record Ideogram4Config
     /// <summary>The same tap layers in <see cref="LlamaStyleEncoder.EncodeMultiLayer"/> HF convention (0=embeddings, k=post-layer-(k−1)). Upstream captures the output of decoder layer <c>l</c>, which is HF hidden-state index <c>l+1</c>.</summary>
     public static readonly int[] QwenActivationLayersHf = [1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36];
 
-    /// <summary>The single Ideogram 4 preset. Both the conditional and unconditional transformers share this architecture.</summary>
+    /// <summary>The weight that tells an Ideogram 4.6 transformer from an Ideogram 4 one.</summary>
+    public const string ReferenceMarker = "ref_latent_proj.weight";
+
+    /// <summary>The Ideogram 4 preset. Both the conditional and unconditional transformers share this architecture.</summary>
     public static Ideogram4Config V4 => new();
+
+    /// <summary>The Ideogram 4.6 dev preset: Ideogram 4 plus the reference image input, run without an unconditional transformer.</summary>
+    public static Ideogram4Config V46 => new() { RefInChannels = 512 };
 }

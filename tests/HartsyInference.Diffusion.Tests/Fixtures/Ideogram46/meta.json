@@ -1,0 +1,62 @@
+{
+  "templates": {
+    "t2i": "<|im_start|>user\na prompt<|im_end|>\n<|im_start|>assistant\n",
+    "one": "<|im_start|>user\na prompt<|im_end|>\n",
+    "two": "<|im_start|>user\na prompt<|im_end|>\n"
+  },
+  "reference_sizes": {
+    "t2i": [],
+    "one": [
+      [
+        256,
+        256
+      ]
+    ],
+    "two": [
+      [
+        256,
+        320
+      ],
+      [
+        384,
+        256
+      ]
+    ]
+  },
+  "snapped_sizes": {
+    "1000x750": [
+      992,
+      736
+    ],
+    "1024x1024": [
+      1024,
+      1024
+    ],
+    "31x500": [
+      32,
+      480
+    ],
+    "5000x4000": [
+      4576,
+      3648
+    ],
+    "8192x8192": [
+      4096,
+      4096
+    ],
+    "6000x1001": [
+      5984,
+      992
+    ]
+  },
+  "source": "github.com/ideogram-oss/ideogram4.6 @ 8d4685de27e2ba222dee8c757842c923f4cbb67d",
+  "sha256": {
+    "modeling_ideogram4_6.py": "ba1157c8d99c27796f136caaa6a2f3a4a2ba353605ac6129c3bde961fa41085a",
+    "pipeline_ideogram4_6.py": "7c0bc6fef46185c2e7d9fe3ea92c4ad5d7d44faec8e60c87a7b0b9e4bc37c43b",
+    "scheduler.py": "834e695f0b2e5f6977edaa16708abe5ad2bff898bf3a3ac966e094e6d6b79e03",
+    "latent_norm.py": "10e87017aaf6638350db20022bbe78ebde44d51538278dd3b681d26a4d0869ed"
+  },
+  "torch_version": "2.6.0+cu124",
+  "weights_dtype": "bfloat16 (the reference ran on these exact values, float32, CPU)",
+  "timestep": 0.37
+}

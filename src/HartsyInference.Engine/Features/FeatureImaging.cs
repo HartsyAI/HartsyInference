@@ -105,13 +105,60 @@ public static class FeatureImaging
             return image;
         double scale = Math.Max(height / (double)image.Height, width / (double)image.Width);
         int scaledW = (int)Math.Ceiling(image.Width * scale), scaledH = (int)Math.Ceiling(image.Height * scale);
-        byte[] scaled = new byte[(long)scaledW * scaledH * 3];
-        Resample.LanczosPil8(image.Rgb, image.Width, image.Height, 3, scaled, scaledW, scaledH);
+        byte[] scaled = ResizeRgb24LanczosPil(image, scaledW, scaledH).Rgb;
         int left = (scaledW - width) / 2, top = (scaledH - height) / 2;
         byte[] cropped = new byte[(long)width * height * 3];
         for (int row = 0; row < height; row++)
             Buffer.BlockCopy(scaled, ((top + row) * scaledW + left) * 3, cropped, row * width * 3, width * 3);
         return new ImageData { Rgb = cropped, Width = width, Height = height };
+    }
+
+    /// <summary>Resizes RGB24 with PIL's LANCZOS (<see cref="Resample.LanczosPil8"/>, byte-equal to Pillow); a same-size image is returned unchanged.</summary>
+    public static ImageData ResizeRgb24LanczosPil(ImageData image, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), $"Target size must be positive; got {width}x{height}.");
+        if (image.Width == width && image.Height == height)
+            return image;
+        byte[] resized = new byte[(long)width * height * 3];
+        Resample.LanczosPil8(image.Rgb, image.Width, image.Height, 3, resized, width, height);
+        return new ImageData { Rgb = resized, Width = width, Height = height };
+    }
+
+    /// <summary>Places <paramref name="image"/> at (<paramref name="left"/>, <paramref name="top"/>) on a larger canvas and fills
+    /// the rest with its mirror image, as <c>numpy.pad</c> does: <c>symmetric</c> when <paramref name="repeatEdge"/> is set, else
+    /// <c>reflect</c>, which skips the edge pixel. Padding wider than the image keeps mirroring.</summary>
+    public static ImageData PadRgb24Mirrored(ImageData image, int left, int top, int width, int height, bool repeatEdge)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (left < 0 || top < 0 || left + image.Width > width || top + image.Height > height)
+            throw new ArgumentOutOfRangeException(nameof(width), $"A {image.Width}x{image.Height} image at ({left}, {top}) does not fit a {width}x{height} canvas.");
+        int[] columns = MirrorIndices(image.Width, left, width, repeatEdge);
+        int[] rows = MirrorIndices(image.Height, top, height, repeatEdge);
+        byte[] padded = new byte[(long)width * height * 3];
+        for (int y = 0; y < height; y++)
+        {
+            ReadOnlySpan<byte> source = image.Rgb.AsSpan(rows[y] * image.Width * 3, image.Width * 3);
+            Span<byte> target = padded.AsSpan(y * width * 3, width * 3);
+            for (int x = 0; x < width; x++)
+                source.Slice(columns[x] * 3, 3).CopyTo(target[(x * 3)..]);
+        }
+        return new ImageData { Rgb = padded, Width = width, Height = height };
+    }
+
+    /// <summary>For each of <paramref name="total"/> positions, the source index of an axis of <paramref name="length"/> mirrored
+    /// around its place at <paramref name="offset"/>.</summary>
+    private static int[] MirrorIndices(int length, int offset, int total, bool repeatEdge)
+    {
+        int period = Math.Max(1, repeatEdge ? 2 * length : 2 * (length - 1));
+        int[] indices = new int[total];
+        for (int i = 0; i < total; i++)
+        {
+            int position = (((i - offset) % period) + period) % period;
+            indices[i] = position < length ? position : (repeatEdge ? period - 1 : period) - position;
+        }
+        return indices;
     }
 
     /// <summary>The size PIL's <c>Image.thumbnail((limit, limit))</c> gives an image: unchanged when it already fits, else scaled to the limit with the

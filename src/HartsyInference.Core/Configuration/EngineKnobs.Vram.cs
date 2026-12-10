@@ -225,6 +225,14 @@ public static partial class EngineKnobs
         Str("vram.textPlacement", null, KnobScope.Construction, KnobDomain.Vram,
             "How a text model is placed when the request does not say: auto, gpu, split or offload.");
 
+    /// <summary>The context, in tokens, a text model's load reserves memory for (llama.cpp's <c>-c</c>): the GGUF placement plan sizes the KV
+    /// cache for it, and a <c>qwen4exp</c> load allocates each sequence's attention caches for it, so a request whose prompt and reply fit it
+    /// never re-plans, grows or is refused. 0 (the default) plans from the loading request: its prompt and <c>max_tokens</c>, at least 8,192.</summary>
+    public static readonly Knob<int> TextContextTokens =
+        Int("vram.textContextTokens", 0, KnobScope.Construction, KnobDomain.Vram,
+            "Context in tokens a text model's load reserves memory for (llama.cpp's -c): the GGUF placement and Qwen4's attention caches are sized for it. 0 plans from the loading request (at least 8,192).",
+            v => Math.Clamp(v, 0, 1 << 20));
+
     /// <summary>Streaming/eviction posture when nothing else specifies one: <c>auto</c>, <c>on</c>, or <c>off</c>.</summary>
     /// <remarks>Kept as a string because it is a three-state word, and <c>LowVramMode.Parse</c> owns the spelling
     /// table plus its warn-on-garbage log line.</remarks>
