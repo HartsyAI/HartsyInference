@@ -174,6 +174,10 @@ public sealed partial class Qwen4Model
         return null;
     }
 
+    /// <summary>True when layer <paramref name="layer"/> is a full-attention layer whose selection no longer keeps every key at this step.</summary>
+    private bool PastBudget(Qwen4DecodeState st, int layer) =>
+        !_cfg.IsLinear(layer) && st.Layers[layer].Attention is { } cache && !cache.AllVisible(st.Length - 1);
+
     /// <summary>One text token through the trunk from captured segments: each segment's input row is written in place, its graph replayed (or
     /// captured and launched the first time), and the host parts between segments run as in the eager step.</summary>
     private float[] AdvanceGraphed(Qwen4DecodeState st, int id)
@@ -226,8 +230,12 @@ public sealed partial class Qwen4Model
                     float[] delta = ple.Forward(host!, all, start, st.Layers[from].PleGated!, be, PleDeviceFor(from, be));
                     for (int e = 0; e < host!.Length; e++) host[e] += delta[e];
                 }
+                // An attention layer past the selection budget runs eagerly, alone, so the layers around it still replay their graphs.
                 int to = from + 1;
-                while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to)) to++;
+                if (!PastBudget(st, from))
+                {
+                    while (to < _cfg.NumLayers && ReferenceEquals(_layerBackends[to], be) && !_ple.ContainsKey(to) && !PastBudget(st, to)) to++;
+                }
                 bool last = to == _cfg.NumLayers && ReferenceEquals(be, _outBackend);
                 output = RunSegment(st, be, from, to, last, host, out bool owned);
                 segments++;
@@ -269,8 +277,10 @@ public sealed partial class Qwen4Model
     private Tensor RunSegment(Qwen4DecodeState st, IBackend be, int from, int to, bool last, float[]? input, out bool owned)
     {
         owned = false;
+        // A segment is its layer range: the same first layer can start a different range once a layer passes the selection budget.
+        int range = from * 1024 + to;
         string? notCapturable = SegmentNotCapturable(st, from, to);
-        if (notCapturable is not null || _warmSegments.Add(from))
+        if (notCapturable is not null || _warmSegments.Add(range))
         {
             // A segment that cannot be captured this step runs eagerly, and so does a segment's first step of a sequence: every weight and
             // scratch buffer it touches is then resident, so the capture on the next step records no upload or allocation outside its arena.
@@ -287,11 +297,11 @@ public sealed partial class Qwen4Model
         _eagerReasons.Remove(from);
         (int key, int rope) = Generations(st, from, to);
         string? recapture = null;
-        if (_segments.TryGetValue(from, out StepSegment? segment) && segment.Key != key)
+        if (_segments.TryGetValue(range, out StepSegment? segment) && segment.Key != key)
         {
             recapture = segment.Rope != rope ? "the rotary table grew" : "an attention cache grew (its buffers moved)";
             segment.Dispose();
-            _segments.Remove(from);
+            _segments.Remove(range);
             segment = null;
         }
         bool captured = segment is null;
@@ -340,7 +350,7 @@ public sealed partial class Qwen4Model
                 + (recapture is null ? "." : $" ({recapture})."));
             segment.Graph = graph;
             segment.Output = output;
-            _segments[from] = segment;
+            _segments[range] = segment;
             // The capture ran the host bookkeeping (the attention rows); the launch runs the device work of this step.
             be.LaunchGraph(graph);
             StepGraphReplays++;
