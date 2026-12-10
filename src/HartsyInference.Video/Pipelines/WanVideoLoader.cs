@@ -86,8 +86,9 @@ public sealed class WanVideoLoader : IDisposable
         Config = cfg;
         Logs.Info($"WanVideoLoader: {WanConfigDetector.Describe(cfg)}");
 
-        (Dictionary<string, Tensor> vaeW, CheckpointSource vaeSource) = LanceCheckpointConverter.LoadVae(vaePath);
+        (Dictionary<string, Tensor> vaeFile, CheckpointSource vaeSource) = LanceCheckpointConverter.LoadVae(vaePath);
         _loaders.Add(vaeSource);
+        Dictionary<string, Tensor> vaeW = WidenToF32(vaeFile, _loaders);
         IWanVaeDecoder vaeDecoder;
         IWanVaeEncoder vaeEncoder;
         if (cfg.VaeLatentChannels >= 48)
@@ -131,6 +132,20 @@ public sealed class WanVideoLoader : IDisposable
         }
 
         Pipeline = new WanVideoPipeline(_backend, transformer, vaeDecoder, cfg, vaeEncoder, transformer2);
+    }
+
+    /// <summary>The VAE weights in F32. The released Wan VAEs are stored in BF16, and the VAE classes bind their
+    /// weights as given while the CPU convolutions take F32 only. Each copy goes into <paramref name="owned"/>.</summary>
+    internal static Dictionary<string, Tensor> WidenToF32(IReadOnlyDictionary<string, Tensor> weights, List<IDisposable> owned)
+    {
+        Dictionary<string, Tensor> widened = new(weights.Count);
+        foreach ((string key, Tensor weight) in weights)
+        {
+            Tensor f32 = TensorCasts.EnsureF32(weight);
+            if (!ReferenceEquals(f32, weight)) owned.Add(f32);
+            widened[key] = f32;
+        }
+        return widened;
     }
 
     /// <summary>Encodes a prompt/negative pair with umT5-XXL (path from <see cref="WanVideoLoadOptions.Umt5Path"/>).
