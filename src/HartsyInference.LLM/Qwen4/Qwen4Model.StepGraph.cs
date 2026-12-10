@@ -21,6 +21,7 @@ public sealed partial class Qwen4Model
     private readonly HashSet<int> _warmSegments = [];
     private Qwen4DecodeState? _segmentState;
     private int _ropeGeneration;
+    private readonly StepGraphFailureBudget _captureFailures = new();
     private bool _stepGraphFailed;
 
     /// <summary>Replays the decode step from captured graphs where the backend captures (CUDA); null follows
@@ -317,12 +318,12 @@ public sealed partial class Qwen4Model
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                Logs.Warning($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} did not capture ({ex.Message}); every step runs eagerly from here on.");
+                Logs.Warning($"Qwen4 step graph: layers {from}-{to - 1} on {be.Device} did not capture ({ex.Message}); this step runs eagerly.");
             }
             if (graph is null || output is null)
             {
                 // Nothing of the step ran on the device: take back the rows the capture counted and run the segment eagerly.
-                _stepGraphFailed = true;
+                RecordCaptureFailure();
                 segment.Dispose();
                 for (int i = from; i < to; i++) st.Layers[i].Attention?.RollBackTo(counts[i - from]);
                 owned = true;
@@ -405,6 +406,18 @@ public sealed partial class Qwen4Model
     }
 
     /// <summary>Drops every captured segment (a new sequence state, or the model's disposal).</summary>
+    /// <summary>Counts one failed capture (<see cref="StepGraphFailureBudget"/>): a transient failure is retried on a later step, and only
+    /// repeated ones turn the step graphs off for the model's life. True once they are off.</summary>
+    internal bool RecordCaptureFailure()
+    {
+        if (_captureFailures.RecordFailure() && !_stepGraphFailed)
+        {
+            _stepGraphFailed = true;
+            Logs.Warning($"Qwen4 step graph: {StepGraphFailureBudget.MaxFailures} captures failed; every step runs eagerly from here on.");
+        }
+        return _stepGraphFailed;
+    }
+
     private void ReleaseStepGraphs()
     {
         foreach (StepSegment segment in _segments.Values) segment.Dispose();

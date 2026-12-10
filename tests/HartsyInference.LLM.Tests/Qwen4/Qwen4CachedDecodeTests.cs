@@ -136,6 +136,17 @@ public sealed class Qwen4CachedDecodeTests
         AssertFiniteClose([.. want], [.. got], "mixed against explicit positions", 1e-5f);
     }
 
+    /// <summary>A failed capture can be transient, so the step graphs stay on until the shared failure budget is spent.</summary>
+    [Fact]
+    public void StepGraph_TurnsOffOnlyAfterTheSharedFailureBudget()
+    {
+        using IBackend cpu = new CpuBackend();
+        using Qwen4Model model = Qwen4Model.Load(Path.Combine(FixtureRoot, "tiny", "model"), cpu);
+
+        for (int i = 1; i < StepGraphFailureBudget.MaxFailures; i++) Assert.False(model.RecordCaptureFailure(), $"off after {i} failures");
+        Assert.True(model.RecordCaptureFailure());
+    }
+
     /// <summary>A captured step is re-captured when its key changes, so the key must change whenever an attention cache moves and stay put
     /// otherwise.</summary>
     [Fact]
