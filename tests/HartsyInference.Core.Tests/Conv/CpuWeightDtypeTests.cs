@@ -62,6 +62,52 @@ public sealed class CpuWeightDtypeTests
         foreach (Tensor tensor in new[] { input, weight, bias }) tensor.Dispose();
     }
 
+    /// <summary>A 16-bit output is half the size the kernel writes, so taking one overwrites whatever lies behind it.</summary>
+    [Theory]
+    [InlineData("Add")]
+    [InlineData("Mul")]
+    [InlineData("Scale")]
+    [InlineData("Clamp")]
+    [InlineData("Gelu")]
+    [InlineData("Silu")]
+    [InlineData("Sigmoid")]
+    [InlineData("Tanh")]
+    [InlineData("LeakyRelu")]
+    [InlineData("Elu")]
+    [InlineData("Concat")]
+    [InlineData("Transpose2D")]
+    [InlineData("Permute0213")]
+    [InlineData("BroadcastAdd")]
+    public void AnActivationOf16BitElementsIsRefused(string op)
+    {
+        using CpuBackend backend = new();
+        using Tensor f32 = Random(1, 1, 4, 4, 4), other = Random(2, 1, 4, 4, 4), narrow = f32.CastTo(DType.F16);
+
+        Assert.Throws<ArgumentException>(() => Run(narrow, f32));
+        Assert.Throws<ArgumentException>(() => Run(f32, narrow));
+
+        void Run(Tensor output, Tensor input)
+        {
+            switch (op)
+            {
+                case "Add": backend.Add(output, input, other); break;
+                case "Mul": backend.Mul(output, input, other); break;
+                case "Scale": backend.Scale(output, input, 2); break;
+                case "Clamp": backend.Clamp(output, input, 0, 1); break;
+                case "Gelu": backend.Gelu(output, input); break;
+                case "Silu": backend.Silu(output, input); break;
+                case "Sigmoid": backend.Sigmoid(output, input); break;
+                case "Tanh": backend.Tanh(output, input); break;
+                case "LeakyRelu": backend.LeakyRelu(output, input, 0.2f); break;
+                case "Elu": backend.Elu(output, input, 1); break;
+                case "Concat": backend.Concat(output, [input], 0); break;
+                case "Transpose2D": backend.Transpose2D(output, input, 4, 4); break;
+                case "Permute0213": backend.Permute0213(output, input, 4, 4, 4); break;
+                case "BroadcastAdd": backend.BroadcastAdd(output, input, 4, 16); break;
+            }
+        }
+    }
+
     [Fact]
     public void AWeightIsConvertedOnceAndItsCopyDiesWithIt()
     {

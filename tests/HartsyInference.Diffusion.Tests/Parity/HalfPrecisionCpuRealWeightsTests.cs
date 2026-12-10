@@ -40,7 +40,7 @@ public sealed class HalfPrecisionCpuRealWeightsTests(ITestOutputHelper output)
         using CheckpointSource source = CheckpointSource.Open(Environment.GetEnvironmentVariable("HALF_SD15")!);
         VaeDecoder decoder = new(VaeConfig.Sd15);
         decoder.LoadWeights(Sd15CheckpointConverter.Convert(new Dictionary<string, Tensor>(source.Weights, StringComparer.Ordinal)).Vae);
-        Compare("SD 1.5 VAE", reference, "vae", backend => decoder.Decode(backend, reference.GetTensor("vae.latent")));
+        Compare("SD 1.5 VAE", reference, "vae", backend => decoder.DecodeTiled(backend, reference.GetTensor("vae.latent")));
     }
 
     [RealWeightsFact("HALF_FLUX2_VAE", "HALF_REF")]
@@ -51,7 +51,7 @@ public sealed class HalfPrecisionCpuRealWeightsTests(ITestOutputHelper output)
         source.Load(Environment.GetEnvironmentVariable("HALF_FLUX2_VAE")!);
         VaeDecoder decoder = new(VaeConfig.Flux2);
         decoder.LoadWeights(source.GetAllTensors());
-        Compare("FLUX.2 VAE", reference, "flux2", backend => decoder.Decode(backend, reference.GetTensor("flux2.latent")));
+        Compare("FLUX.2 VAE", reference, "flux2", backend => decoder.DecodeTiled(backend, reference.GetTensor("flux2.latent")));
     }
 
     private static SafeTensorsLoader Reference()

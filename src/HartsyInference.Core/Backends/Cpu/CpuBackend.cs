@@ -239,6 +239,7 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void Transpose2D(Tensor output, Tensor input, int d1, int d2)
     {
         ThrowIfDisposed();
+        CpuF32Operands.RequireFourBytes(nameof(Transpose2D), output, input);
         float* inPtr = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
         int batch = (int)(input.ElementCount / (d1 * d2));
@@ -261,6 +262,7 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void Permute0213(Tensor output, Tensor input, int s, int h, int d)
     {
         ThrowIfDisposed();
+        CpuF32Operands.RequireFourBytes(nameof(Permute0213), output, input);
         float* inPtr = (float*)input.DataPointer;
         float* outPtr = (float*)output.DataPointer;
         int batch = (int)(input.ElementCount / (s * h * d));
@@ -286,6 +288,7 @@ public sealed partial class CpuBackend : IBackend
     public unsafe void BroadcastAdd(Tensor hidden, Tensor bias, int channels, int spatial)
     {
         ThrowIfDisposed();
+        CpuF32Operands.Require(nameof(BroadcastAdd), hidden, bias);
         float* hPtr = (float*)hidden.DataPointer;
         float* bPtr = (float*)bias.DataPointer;
         int total = (int)hidden.ElementCount;

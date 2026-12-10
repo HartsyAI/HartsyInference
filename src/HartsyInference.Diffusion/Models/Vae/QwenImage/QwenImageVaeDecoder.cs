@@ -348,7 +348,7 @@ public sealed class QwenImageVaeDecoder : IDisposable
     /// <summary>Tiled decode for <see cref="DecodeWithinBudget"/>: every tile runs the full <see cref="Decode"/> stack.</summary>
     public Tensor DecodeTiled(IBackend backend, Tensor latent, int tileLatentSize, int overlapLatent)
     {
-        DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        DType weightDtype = Utilities.DtypeCastHelper.ActivationDtype(backend, EnumerateWeights());
         return VaeTileAccumulator.Decode(backend, latent, tileLatentSize, overlapLatent, weightDtype, SpatialScale,
             t => Decode(backend, t),
             (h, w) => EstimateWorkspaceBytes(h, w), OutChannels);
