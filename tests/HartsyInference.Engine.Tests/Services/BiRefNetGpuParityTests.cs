@@ -19,8 +19,8 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     // TF32 rounds every GEMM and the attention to 10 mantissa bits; the bound is a ceiling, and the measured numbers are in the status document.
     private const double Tf32Tolerance = 5e-3;
 
-    // BiRefNet-v2's default also runs the backbone attention in F16. Upstream's own bf16 autocast, the way it runs on CUDA, is up to 1.9e-2 off its F32 path in the
-    // same stages (tests/python-reference/dump_birefnet_v2.py --device cuda), so this stays well inside what upstream accepts.
+    // BiRefNet-v2's default also runs the backbone attention in F16. Upstream's own bf16 autocast, the way it runs on CUDA, is up to 1.9e-2 (dis5k) and 3.4e-2
+    // (lite) off its F32 path in the same stages (tests/python-reference/dump_birefnet_v2.py --device cuda), so this stays well inside what upstream accepts.
     private const double V2DefaultTolerance = 8e-3;
 
     private static readonly Lazy<string?> CudaFailure = new(() => Probe(() => Open(fp32: true))), VulkanFailure = new(() => Probe(() => new VulkanBackend()));
