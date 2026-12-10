@@ -84,16 +84,19 @@ repository), into `/mnt/model-storage/outputs/flux3-klein/in/<path>`:
 
 ## Code
 
-Branch `feat/flux3-klein-finish-4` (#1755, contains #1750 and #1753), commit `5bd08210a847a8fbe71c3e5c6ada842399e4021f`. Use this exact commit even if the branch
+Branch `feat/flux3-klein-finish-4` (#1755, contains #1750 and #1753), commit `5f708ac83ff2c8fabd8c01658fd0e580245ef58d`. Use this exact commit even if the branch
 has moved.
 
 ```
 git -C <repo> fetch origin feat/flux3-klein-finish-4 manager/gpu-box-jobs
-git -C <repo> worktree add --detach <repo>/.claude/worktrees/flux3-klein 5bd08210a847a8fbe71c3e5c6ada842399e4021f
+git -C <repo> worktree add --detach <repo>/.claude/worktrees/flux3-klein 5f708ac83ff2c8fabd8c01658fd0e580245ef58d
 cd <repo>/.claude/worktrees/flux3-klein && git rev-parse HEAD && dotnet build src/HartsyInference.Cli/HartsyInference.Cli.csproj -f net10.0 -c Release
 ```
 
 Record the `git rev-parse HEAD` line. If the build fails, stop and report it.
+
+**Do not use an earlier commit** (the first version of this file named 5bd08210a): there, an edit with one reference picture lost the picture on
+the GPU and drew a different dog. If such a run already exists, keep its output apart and run the edits again.
 
 ## Gate and budget
 
