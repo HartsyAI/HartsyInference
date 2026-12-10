@@ -78,7 +78,7 @@ Gates for ✅:
 | Flux-2-Klein-9B @1138ce884c | qwen3-8b bf16/fp8mixed/fp4mixed; flux2-vae; DiT from BFL | — | P1 | ✅ Swarm | ✅ CUDA, distilled and base, CLI catalog ids and HTTP API; no Swarm run ([image](MODEL_STATUS_IMAGE.md#flux2-klein-9b)) |
 | OneReward @77a4042ca2 | Fill transformer bf16/fp16/fp8; object-removal LoRA | P0 Fill entry | P1 | ✅ Swarm | — (Flux Fill path exists) |
 | Qwen-Image-InstantX-ControlNets @90cf72c3b0 | Union, Inpainting | — | P1 | ✅ Swarm | 🔧 `QwenImageControlNetResolver`, unverified |
-| Bernini-R @f7fd9812e5 | wan2.1 1.3B; wan2.2 high/low × fp16/fp8/int8/mxfp8 | P0 A14B role | P1 (P8 if not plain Wan) | ✅ Swarm | 🔧 plain Wan weights; 1.3B verified on CLI 2026-12-10, fp8 pair ran one small clip; no Swarm class, fp16/int8/mxfp8 pair files not run ([video](MODEL_STATUS_VIDEO.md#bernini-r)) |
+| Bernini-R @f7fd9812e5 | wan2.1 1.3B; wan2.2 high/low × fp16/fp8/int8/mxfp8 | P0 A14B role | P1 (P8 if not plain Wan) | ✅ Swarm | 🔧 plain Wan weights; 1.3B verified on CLI 2026-12-10, fp8 pair ran at 848x480 on an RTX 4090, not compared with the reference; no Swarm class, fp16/int8/mxfp8 pair files not run ([video](MODEL_STATUS_VIDEO.md#bernini-r)) |
 | stable-audio-open-1.0 @3eb100708b | single checkpoint | Stable Audio CFG/EDM | P3 | ✅ Swarm music | ✅ CLI and HTTP, stage parity and a listening check on real weights ([audio](MODEL_STATUS_AUDIO.md#stable-audio-open-10)); no SwarmUI provider yet |
 | Qwen-Image-DiffSynth-ControlNets @5ad28a1b22 | canny, depth, inpaint patches; union LoRA | control base | P4 | ✅ Swarm | — |
 | stable-diffusion-3.5-controlnets @714fda3718 | large blur, canny, depth | control base | P4 | ✅ Swarm | — (SD3.5 verified, no ControlNet) |
