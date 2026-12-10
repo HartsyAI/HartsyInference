@@ -19,6 +19,9 @@ public sealed record CheckpointOpenOptions
     /// <summary>Dequantize NVFP4 weights to fp8 (1 byte/param) rather than F16 (2), halving an all-nvfp4 DiT's resident size.</summary>
     public bool Nvfp4ToFp8 { get; init; }
 
+    /// <summary>Widen fp8 weights that carry one scale per row (BFL's <c>fp8r</c>) to BF16 instead of refusing them.</summary>
+    public bool WidenRowScaledFp8 { get; init; }
+
     /// <summary>Keep NVFP4 weights packed with their scales on <see cref="Core.Tensors.Tensor.QuantInfo"/> instead of unpacking them, for a caller that knows a CUDA backend will consume them.</summary>
     public bool ResidentNvfp4 { get; init; }
 
