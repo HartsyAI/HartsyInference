@@ -393,10 +393,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 Tensor embed = _m[Prefix + "embed_tokens.weight"];
                 long embedBytes = Tensor.ComputeByteSize(embed.Shape, embed.DType);
-                string? hostReason = expertsOffloaded ? "the stage keeps an expert offload"
-                    : !DeviceEmbedType(embed.DType) ? $"the device has no row gather for {embed.DType}"
-                    : need + embedBytes > budget ? $"the stage budget has {Math.Max(0, budget - need) >> 20} MB left, the table needs {embedBytes >> 20} MB"
-                    : null;
+                string? hostReason = HostEmbedReason(stage.Backend, embed.DType, _d, expertsOffloaded, need, embedBytes, budget);
                 ulong token = hostReason is null ? stage.Backend.AllocDeviceTokenId() : 0;
                 if (hostReason is null && token == 0) hostReason = $"{stage.Backend.Device} has no device token buffer";
                 if (hostReason is null)

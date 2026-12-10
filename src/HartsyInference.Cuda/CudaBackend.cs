@@ -8565,6 +8565,16 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return (cos, sin);
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Q8_0 needs whole 32-value blocks per row and the <c>lm_embed_gather_decode_q8_0</c> entry, which an older PTX lacks.</remarks>
+    public bool CanGatherEmbedRow(DType tableType, int width)
+    {
+        if (tableType == DType.F32 || tableType == DType.F16 || tableType == DType.BF16) return true;
+        if (tableType != DType.Q8_0 || width % 32 != 0) return false;
+        EnsureKernels();
+        return _kernels!.HasEmbedGatherQ8_0;
+    }
+
     public unsafe void EmbedGatherDecodeStep(Tensor output, Tensor embedTable, ulong tokenId)
     {
         bool narrow = embedTable.DType == DType.F16 || embedTable.DType == DType.BF16;

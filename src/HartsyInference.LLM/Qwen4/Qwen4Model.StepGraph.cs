@@ -42,8 +42,15 @@ public sealed partial class Qwen4Model
     private ulong _embedToken;
     private IBackend? _embedBackend;
 
-    /// <summary>Embedding table types the device gathers a row of in place: the file's Q8_0 blocks, or a float table.</summary>
-    private static bool DeviceEmbedType(DType dtype) => dtype == DType.Q8_0 || dtype == DType.F32 || dtype == DType.F16 || dtype == DType.BF16;
+    /// <summary>Why the token embedding stays on the host instead of joining the first stage on <paramref name="backend"/>, or null when it
+    /// joins: the stage keeps no expert offload, the backend gathers a <paramref name="width"/>-wide row of <paramref name="tableType"/>
+    /// (<see cref="IBackend.CanGatherEmbedRow"/>), and <paramref name="stageBytes"/> plus <paramref name="tableBytes"/> fit <paramref name="budget"/>.</summary>
+    internal static string? HostEmbedReason(IBackend backend, DType tableType, int width, bool expertsOffloaded, long stageBytes, long tableBytes,
+        long budget) =>
+        expertsOffloaded ? "the stage keeps an expert offload"
+        : !backend.CanGatherEmbedRow(tableType, width) ? $"{backend.Device} has no row gather for a {width}-wide {tableType} table"
+        : stageBytes + tableBytes > budget ? $"the stage budget has {Math.Max(0, budget - stageBytes) >> 20} MB left, the table needs {tableBytes >> 20} MB"
+        : null;
 
     /// <summary>True when <paramref name="be"/> holds the token embedding and gathers the step's row itself.</summary>
     private bool DeviceEmbedFor(IBackend be) => _embedToken != 0 && ReferenceEquals(be, _embedBackend);

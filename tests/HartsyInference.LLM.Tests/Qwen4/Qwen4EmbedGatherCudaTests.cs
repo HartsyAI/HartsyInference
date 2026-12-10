@@ -43,4 +43,17 @@ public sealed class Qwen4EmbedGatherCudaTests
             be.FreeDeviceTokenId(token);
         }
     }
+
+    /// <summary>The load-time check agrees with what the gather accepts: Q8_0 needs whole 32-value blocks per row.</summary>
+    [CudaFact]
+    public void CanGatherEmbedRow_MatchesTheGather()
+    {
+        using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
+        IBackend be = cuda;
+
+        Assert.True(be.CanGatherEmbedRow(DType.Q8_0, 2048));
+        Assert.False(be.CanGatherEmbedRow(DType.Q8_0, 2047));
+        Assert.True(be.CanGatherEmbedRow(DType.BF16, 2047));
+        Assert.False(be.CanGatherEmbedRow(DType.Q4_K, 2048));
+    }
 }

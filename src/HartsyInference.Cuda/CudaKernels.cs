@@ -985,7 +985,8 @@ public sealed partial class CudaKernels : IDisposable
         _lmEmbedGatherModule = LoadOwnedModule(Ptx("lm_embed_gather"));
         _lmEmbedGatherDecodeF16 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_f16");
         _lmEmbedGatherDecodeBF16 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_bf16");
-        _lmEmbedGatherDecodeQ8_0 = _lmEmbedGatherModule.GetFunction("lm_embed_gather_decode_q8_0");
+        // Optional: an older lm_embed_gather.ptx lacks it, and CanGatherEmbedRow then keeps a Q8_0 table on the host.
+        _lmEmbedGatherDecodeQ8_0 = _lmEmbedGatherModule.TryGetFunction("lm_embed_gather_decode_q8_0");
         // The distinct-history append lives in its own module so the hand-tuned lm_f32 PTX is not rebuilt for it.
         _lmHistoryModule = LoadOwnedModule(Ptx("lm_history_f32"));
         _lmHistoryAppendDistinct = _lmHistoryModule.GetFunction("lm_history_append_distinct");
