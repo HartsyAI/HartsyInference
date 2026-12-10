@@ -835,6 +835,10 @@ Reading: at tiny scale both cards are within the stated tolerances, and both fli
 
 Caveat for the packed Q8 test: its top-1 tie-band rule (flip margin below 1e-3) was added after a run showed a flip at a 3.4e-4 margin. It is a post-hoc criterion; it is called out here, not changed.
 
+## Qwen4-35B-A3B sparse selection on the device (long context) — partly verified
+
+The device route of the indexer selection and the paged attention over the selected groups (PR #1776) against the host route it replaced. Tiny `tiny_sparse` on the CPU (budgets of one and two groups): every hidden value within 1e-5 over prefill, step decode, passes, appends and regeneration; the no-selection control differs by more than 1e-3. Real-shape trunk on an RTX 4090 (head dim 256, budget 64, TF32 off): within 2e-3 of the largest value, the control differs by more than 4x that. Real Q4_K_M weights on an RTX A6000, teacher-forced 16 steps on the exact-F32 eager path (`numerics.sdpaNoTf32`, `numerics.noTf32`): 8,192-token prompt, top-1 17/17, mean top-20 KL 0.00056 (passes the 0.01 gate); 2,048-token prompt, top-1 16/17 (a 0.025-nat near-tie), mean KL 0.012 (misses the gate; step 0 there has no selection, so it is the prefill kernel swap). For scale, main's TF32 default against the same reference is 0.011 at 2k and 0.0009 at 8k. Not run: the same-binary A/B on real weights, the two-card split and expert offload.
+
 ## Engine checks (not model parity)
 
 | Check | Result | Notes |
