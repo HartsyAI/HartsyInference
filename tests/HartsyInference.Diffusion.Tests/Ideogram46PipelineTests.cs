@@ -2,16 +2,21 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests;
+using HartsyInference.Tests.Shared;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
@@ -36,9 +41,11 @@ public sealed class Ideogram46PipelineTests : IDisposable
     private readonly LlamaStyleEncoder _encoder;
     private readonly VaeDecoder _decoder;
     private readonly VaeEncoder _vaeEncoder;
+    private readonly ITestOutputHelper output;
 
-    public Ideogram46PipelineTests()
+    public Ideogram46PipelineTests(ITestOutputHelper output)
     {
+        this.output = output;
         _weights.Load(Path.Combine(Dir, "weights.safetensors"));
         LlamaStyleEncoderConfig encoder = LlamaStyleEncoderConfig.Qwen3_VL_8B with
         {
@@ -73,6 +80,37 @@ public sealed class Ideogram46PipelineTests : IDisposable
         Assert.Equal(Expected(transformer, null, preset), plain);
         Assert.NotEqual(edit, plain);
     }
+
+    /// <summary>Encoding a reference frees the device's activations. Text features whose only copy is there would turn to zeros, and the edit
+    /// would ignore its prompt. A weighted prompt makes such a copy.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void TheTextReachesTheTransformerOnCuda()
+    {
+        using Tensor reference = IrisZTestData.Random(new Random(1), 1, 3, 256, 320);
+        Ideogram4SamplerPreset preset = Ideogram4SamplerPreset.V46Turbo12 with { NumSteps = 3 };
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        List<string> wrong = [];
+        foreach ((bool weighted, bool edit) in new[] { (false, false), (true, false), (false, true), (true, true) })
+        {
+            byte[] expected = Run(_backend, Prompt, weighted, edit), other = Run(_backend, [40, 41, 42, 43, 44], weighted, edit);
+            double error = Difference(expected, Run(cuda, Prompt, weighted, edit)), apart = Difference(expected, other);
+            string line = FormattableString.Invariant($"weighted {weighted}, reference {edit}: CUDA {error:F3} levels from the CPU, another prompt {apart:F3}");
+            output.WriteLine(line);
+            if (error >= apart / 10) wrong.Add(line);
+        }
+        Assert.Empty(wrong);
+
+        byte[] Run(Core.Backends.IBackend backend, int[] prompt, bool weighted, bool edit)
+        {
+            using Ideogram4Transformer transformer = Load(Tiny);
+            using Ideogram4Pipeline pipeline = new(backend, _encoder, transformer, null, _decoder, _vaeEncoder, Tiny);
+            WeightedTokenSequence sequence = new(prompt, weighted ? [1f, 3f, 0.2f, 1f, 2f] : [1f, 1f, 1f, 1f, 1f]);
+            return pipeline.GenerateFromTokens(prompt, Request(), preset, promptWeights: sequence, references: edit ? [reference] : null).rgbData;
+        }
+    }
+
+    private static double Difference(byte[] a, byte[] b) => a.Zip(b, (x, y) => (double)Math.Abs(x - y)).Average();
 
     [Fact]
     public void IdeogramFourStillRunsItsGuidedPair()

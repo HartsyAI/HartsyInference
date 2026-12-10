@@ -129,6 +129,7 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
             if (tokens is not null) ids = ids[..^3];   // An edit has no assistant turn.
             Tensor features = pipeline.EncodeRegionText(ids), saved = new(new TensorShape(ids.Length), DType.I32);
             ids.CopyTo(saved.AsSpan<int>());
+            _ = features.AsReadOnlySpan<float>()[0];   // Read back now: encoding the next case's references drops what is only on the device.
             inputs[$"{name}.tokens"] = saved;
             int text = (int)features.Shape[1], referenceTokens = tokens is null ? 0 : (int)tokens.Shape[1];
             int[] roles = Ideogram4SequenceLayout.BuildIndicator(text, referenceTokens, Grid * Grid);

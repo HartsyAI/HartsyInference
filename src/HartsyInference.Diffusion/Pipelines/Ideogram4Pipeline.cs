@@ -101,12 +101,9 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             Backend, [tokenIds], Ideogram4Config.QwenActivationLayersHf, interleavedLayout: true);
         if (weights is null || Prompting.CondTokenWeights.Apply(Backend, cond, null, weights).Cond is not Tensor scaled)
         {
-            // The caller holds this across the base prompt's own encode, whose FreeActivations drops device buffers without reading them back.
-            _ = cond.DataPointer;
             return cond;
         }
         cond.Dispose();
-        _ = scaled.DataPointer;
         return scaled;
     }
 
@@ -257,7 +254,12 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // Weighting lands on a per-request copy, after the cache store, for the reason on the parameter.
         Tensor? weightedText = promptWeights is null
             ? null : Prompting.CondTokenWeights.Apply(Backend, textFeatures, null, promptWeights).Cond;
-        if (weightedText is not null) textFeatures = weightedText;
+        if (weightedText is not null)
+        {
+            // Encoding the references frees the device's activations without a read-back, as above.
+            _ = weightedText.DataPointer;
+            textFeatures = weightedText;
+        }
 
         using Tensor? referenceTokens = EncodeReferences(references, referenceGrids, numReference);
 
