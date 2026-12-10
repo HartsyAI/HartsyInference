@@ -2902,9 +2902,11 @@ public static class ModelCatalog
             DepthPro2Catalog.Base(),
             DepthPro2Catalog.Large(),
             DepthPro2Catalog.HugePlus(),
-            // Depth Anything 3 any-view depth and camera pose: Apache-2.0 SMALL and BASE only (licences in Da3Catalog).
+            // Depth Anything 3: any-view depth and camera pose (SMALL, BASE) and single-image mono/metric large; Apache-2.0 only (licences in Da3Catalog).
             Da3Catalog.Small(),
             Da3Catalog.Base(),
+            Da3Catalog.MonoLarge(),
+            Da3Catalog.MetricLarge(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,

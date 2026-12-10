@@ -125,6 +125,18 @@ def main() -> None:
                 run()
                 print(f"{label} forward {attempt}: {time.perf_counter() - started:.3f} s")
             print(f"{label} peak allocated {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB, reserved {torch.cuda.max_memory_reserved() / 2**20:.0f} MiB")
+        # What the model's own bf16 autocast costs against its F32 path, stage by stage: the yardstick for the engine's default knobs.
+        taps.clear()
+        half_logits = model(pixels.cuda())[-1].float().cpu()
+        half = {**taps, "logits": half_logits}
+        taps.clear()
+        exact = {"logits": forward(), **taps}
+        for name in sorted(exact, key=list(half).index):
+            error = (half[name].float() - exact[name].float()).double()
+            print(f"bf16 autocast {name}: relRMS {float(error.norm() / exact[name].double().norm()):.2e}")
+        levels = [np.asarray(transforms.functional.to_pil_image(value.sigmoid()[0]).resize((rgb.shape[1], rgb.shape[0])), dtype=np.int32)
+                  for value in (half["logits"], exact["logits"])]
+        print(f"bf16 autocast matte: max {np.abs(levels[0] - levels[1]).max()} levels, {(np.abs(levels[0] - levels[1]) > 1).sum()} pixels off by more than one")
         taps.clear()
     logits = forward()
     matte = transforms.functional.to_pil_image(logits.sigmoid()[0]).resize((rgb.shape[1], rgb.shape[0]))

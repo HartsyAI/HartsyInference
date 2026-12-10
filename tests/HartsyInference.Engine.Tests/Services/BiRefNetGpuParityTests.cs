@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>The BiRefNet checkpoints on the GPU against the upstream PyTorch CPU F32 reference, stage by stage: on CUDA once with both TF32 knobs
-/// pinned off (F32) and once with the engine's default knobs, and v2 also on Vulkan (v1 needs <c>LeakyRelu</c>, which Vulkan lacks). Needs <c>BIREFNET_&lt;NAME&gt;_PATH</c> and <c>BIREFNET_&lt;NAME&gt;_REF</c>
+/// pinned off (F32) and once with the engine's default knobs, and one checkpoint of each network on Vulkan. Needs <c>BIREFNET_&lt;NAME&gt;_PATH</c> and <c>BIREFNET_&lt;NAME&gt;_REF</c>
 /// (see <c>BiRefNetMattingParityTests</c>) and the device; otherwise each test is reported as skipped.</summary>
 [Trait("Category", "GpuIntegration")]
 [Collection(Da3GpuKnobsCollection.Name)]
@@ -65,6 +65,9 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
 
     [BiRefNetGpuFact("V2LITE")]
     public void V2Lite_DefaultKnobs_NearUpstream() => Run("V2LITE", fp32: false, stages: 18);
+
+    [BiRefNetGpuFact("GENERAL", vulkan: true)]
+    public void General_Vulkan_MatchesUpstream() => Run("GENERAL", fp32: true, vulkan: true);
 
     [BiRefNetGpuFact("V2", vulkan: true)]
     public void V2_Vulkan_MatchesUpstream() => Run("V2", fp32: true, stages: 18, vulkan: true);
