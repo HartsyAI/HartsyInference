@@ -143,6 +143,9 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 
 TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
 Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).
+- [ ] One VRAM reserve for a streamed model on Windows: `BlockStreamingScope` plans with the model's own activation reserve, and the CUDA preload
+  separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
+  upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
 
 ## 7. Robotics models
 
