@@ -843,7 +843,8 @@ Vulkan: 1024², img2img, inpaint, regions, LoRA, the GGUF checkpoint, a card whe
   base 547 s at 50 steps and 313 s at 28, CFG 4 (two passes a step). A new prompt adds about 47 s for the text encoder. Highest `memory.used` on the card
   11,273 MiB. The process commits about 31 GB of host memory and the 48 GB host was short of RAM during these runs, so they are slow-side times.
 - **Pictures, checked by eye:** the cat-sign prompt (both signs spelled correctly on both builds), a portrait on both, and an edit that recoloured a coat and
-  left the rest alone. The base cat picture has a one-pixel light frame on all four sides; the base portrait and the distilled pictures do not. Cause not traced.
+  left the rest alone. `hartsy image -m flux2-klein-9b` gives the portrait pixel for pixel as the HTTP API does.
+  The base cat picture has a one-pixel light frame on all four sides; the base portrait and the distilled pictures do not. Cause not traced.
 - **Not run:** Vulkan, a LoRA on real 9B weights, SwarmUI, BFL's fp8 files, the KV-cache variant, more than one reference, a card that holds the whole DiT.
 
 ### Flux.2 Dev (32B)
