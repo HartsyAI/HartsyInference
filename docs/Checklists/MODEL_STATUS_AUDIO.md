@@ -105,6 +105,7 @@ oracle (medium.en caught failures base.en concealed). Music requires listening, 
 | **Inworld Voice Isolator** (speech isolation, 48 kHz, `-m voice-isolator` offline 64M and `-m voice-isolator-realtime` causal stream 58M) | 🔬 | Apache-2.0 code and weights. Real weights match the upstream golden fixtures through the renderer and stream classes (CPU F32, 2026-11-26, worst max abs 5.7e-7 at tolerance 1e-4). The engine/CLI path ran on the final build (2026-11-26, 3060): `fx separate sample_14.wav -m voice-isolator -b cuda` exits 0 in 21 s and `-m voice-isolator-realtime -b cuda` exits 0 in 37 s, both on CUDA (2026-11-26, commit f9b2a2178). Transcripts: offline WER 2.8%, realtime WER 0.0%. **Backends:** both models run on CUDA or Vulkan when the engine has one (CPU rerun when the card is full); on the final head the device runs beat the CPU on every golden case. Device golden cases (real weights, 3060, final head, 2026-11-26): CUDA max abs 1.2e-7 to 1.8e-7 and Vulkan 1.7e-7 to 5.7e-7, both at the CPU level. An earlier CUDA run (2.6e-5 to 8.5e-5) was TF32 GEMMs; the network now runs under `ExactGemmScope`. `VoiceIsolatorGoldenParityTests` also passed 12/12 on real weights on an RTX 4090 (2026-12-04, engine main `cd1651d31`, including Vulkan; per-case errors not recorded). The STFT stays on the host (`IBackend.Stft` has no GPU path). The Mamba causal-conv runs on CUDA and Vulkan backend ops; the CPU keeps its host loop, which is faster there. Intelligibility (Whisper medium.en transcription of `fx separate sample_14.wav` output, 2026-11-26, 3060): the offline voice transcribes with 1 error in 36 words (WER 2.8%) and the realtime voice with 0 (WER 0.0%), against Whisper's transcript of the input clip (a reference from the same ASR, not a human transcript). Exit codes alone do not qualify. **Listening check (the user, by ear, 2026-11-26):** the user said "yes sounds great" on five files of `sample_14.wav`. Provenance, as reported by the run owner (not independently re-run): the offline voice `85d9df99…` and offline background `65981dc6…` are the CUDA device-route run from the final batch. The realtime voice `3fce274f…` and realtime background `ac78d4bd…` are from an earlier realtime run that was routed to CPU (before the routing change); the CPU build at `210dfbe09` gives the same hashes. The input `b475f5ce…` is the fixture `sample_14.wav`. A second CUDA offline run at head `c6ebb2f9` gives a byte-identical voice (`cc49623f…`), so the device route is run-to-run deterministic at that head. The listened offline voice `85d9df99…` comes from an earlier build and differs from that head by at most 3 LSB int16 (mean 0.23, about 23% of samples). So the device-route offline pair was heard, and the realtime device route was not. The row stays 🔬 until the device realtime outputs are confirmed by ear. ([parity](PARITY_VERIFICATION.md)) ([details](../Research/VOICE_ISOLATOR_ARCHITECTURE.md)) |
 | **CSM** (Sesame) | ✅ | Fixed 2026-07-21 (unsloth/csm-1b key remap + bundled 32-cb Mimi + I32 codes dtype + real all-zero EOS + `[speaker]text` prompt template); Whisper word-perfect on two independent sentences. `hartsy speak -m csm`. |
 | **Stable Audio Open Small** | ✅ | DiT/VAE/timing-conditioner parity cosine 1.0 each. ([details](#stable-audio-open-small)) |
+| **Stable Audio Open 1.0** (`stable-audio-open-1.0`, text-to-music and effects, up to 47.5 s) | ✅ | Every stage matches stable-audio-tools on the released weights on CPU, CUDA and Vulkan; CLI and `/v1/native/music` give the same file. ([details](#stable-audio-open-10)) |
 | **ControlFoley** (`controlfoley`, text-to-audio) | 🧪 | Generator network, CLIP text/image encoder + tokenizer and VAE + BigVGAN v2 decoder each match the official python on tiny random checkpoints (`tools/controlfoley/`) and on real weights (decoder 7e-5 waveform diff, CLIP 6e-7, network velocity 8.8e-5 on a truncated real network). Full-depth CPU run 2026-10-06 (bf16 matrices, 4 s, 10 steps, 9 min): finite, non-silent, broadband output; no semantic oracle for the audio and no python comparison of the full 54-block network (needs 11 GB fp32). Video (Synchformer, CAV-MAE-ST) and reference-audio (CLAP, MusicGen-Style timbre) encoders match python on real weights (alpha.265) and are wired into `MusicRequest` (`Video`, `MaskAwayClip`, `NegativePrompt`, `ReferenceAudio`; alpha.267/268) and the AudioLab provider; their weights load on first use from the original checkpoints. **Live Swarm runs 2026-10-07 (AudioLab `controlfoley_sfx`, 4090, 10 steps, 4 s):** the official `tc_v2a` example (video + "thunder strike") and the official `ac_v2a` example (video + reference clip, no prompt) each returned 44.1 kHz mono audio (rms 0.11 and 0.06, peaks 0.9); not judged semantically, and no python comparison of the full pipeline output. Weights are CC-BY-NC-4.0. The earlier text-only live run (2026-10-06, alpha.264, "rain falling on a tin roof", 4 s, 10 steps) returned audio with rms 0.06; also not judged semantically. |
 | **DiffRhythm / AudioLDM 2 / ACE-Step XL** | ❌/🔧 | Music roadmap; see the [Remaining work](#remaining-work) section for the per-model build state and ROI order. |
 | **PocketTTS** (continuous-latent) | ✅ | **Swarm-deployed + parity-verified 2026-07-16.** Production voiced path built on the verified cores: `PocketTtsStreamingTransformer.ForwardPrimed` (voice-KV prefix + RoPE offset), `PocketTtsFlowLm.GenerateVoiced` (LUT conditioner + out_eos stop + noise std=√temp), `PocketTtsVoice` (KV-state loader), rewritten `PocketTtsPipeline` (SentencePiece + emb_std/mean denorm). ([details](#pockettts)) |
@@ -219,10 +220,11 @@ nothing while the device-position op variants cost more.
 
 
 ### Music — not built
-- [ ] Stable Audio Open 1.0 / 2 (Small is ✅).
+- [ ] Stable Audio Open 2 and Stable Audio 3 (Open Small and Open 1.0 are ✅).
+- [ ] Stable Audio Open 1.0 in SwarmUI: the AudioLab extension has a provider for Open Small only.
 - [ ] DiffRhythm, AudioLDM 2, ACE-Step XL.
 - [ ] YuE Stage-2 upsampler.
-- [ ] Shared music infra: dpmpp-3m-sde sampler, G2P, MuQ-MuLan, CLAP, GPT-2 continuous decoder.
+- [ ] Shared music infra: G2P, MuQ-MuLan, CLAP, GPT-2 continuous decoder.
 
 ### Music — P2 params
 - [ ] ACE-Step task modes (retake / repaint / edit / audio2audio / LoRA).
@@ -315,6 +317,29 @@ LM corr 0.9996–0.9999 + HeartCodec rewritten: flow-match estimator corr 1.0 + 
 ### Stable Audio Open Small
 
 DiT/VAE/timing-conditioner parity cosine 1.0 each. **Engine-wired 2026-07-20** as `stableaudio` (was built+parity-verified but had no `MusicCatalog` entry, and the AudioLab extension's own binding was also missing — both fixed). **GPU-residency perf pass 2026-07-20**: host RoPE/multi-head-reshape/ping-pong-scheduler loops ported to existing `IBackend` ops (`ApplyRopeSingle`/`Permute0213`/`RepeatKvHeads`/chained `Scale`+`Add`) — no new kernels needed, cosine 1.0 held after rewrite. Swarm `/API/GenerateText2Image` verified: 11.89s stereo 44.1kHz in 2.85s gen time.
+
+### Stable Audio Open 1.0
+
+Stability AI's 1.06B text-to-audio DiT: v-prediction EDM with classifier-free guidance over DPM++ 3M SDE, 100 steps and CFG 7 by
+default. The file is `stabilityai/stable-audio-open-1.0`'s `model.safetensors` from Comfy-Org's ungated copy (identical
+sha256); T5-base is a separate download (`google-t5/t5-base`), because the checkpoint holds no text encoder. Evidence is in
+[PARITY_VERIFICATION.md](PARITY_VERIFICATION.md).
+
+- **Licence.** Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below US$1M annual
+  revenue with registration at Stability AI; above that, an enterprise licence. Redistribution keeps the notice and "Powered by
+  Stability AI".
+- **The prompt's zero rows matter.** The official DiT discards the cross-attention mask, so the rows that pad the prompt to 128
+  stay in the softmax as zeros. Leaving them out moves the DiT output by 34 % (relative L2) for an 8-token prompt.
+- **The full window is always denoised.** 1024 latent frames (47.55 s) whatever the requested length; the timing tokens and a
+  trim set the duration, so a short clip costs as much as a long one.
+- **Guidance** is the plain formula the model was released with. stable-audio-tools has since made APG (`apg_scale=1`) its
+  default; that is not implemented here.
+- **Level.** The decoder often passes full scale. Such a clip is divided by its peak; the model card's script peak-normalizes
+  every clip, quiet ones too.
+- **Precision.** The blocks run in F16 on CUDA (`numerics.ditF16=false` for F32). CPU and Vulkan run F32.
+- **Speed and memory, RTX 3060 12 GB, 2026-12-10**, 30 s clip, 100 steps, same GPU hold: 229 to 231 ms a step against 269 to
+  270 ms for stable-audio-tools in fp16; decode 1.2 s against 26 s; a warm API request 26 s against 53 s. The card rose by
+  6.5 GB against 10.7 GB. Reading the weights from a cold disk is extra (about 40 s once).
 
 ### PocketTTS
 

@@ -88,16 +88,21 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
 
     /// <summary>Runs the vision tower on preprocessed patches <c>[numPatches, patchEmbedInDim]</c> with grid
     /// <c>(t, h, w)</c> in patch units (single image, t = 1).</summary>
+    /// <remarks>Every intermediate is released on every exit, a fault or a cancel inside an op included; only the
+    /// returned merged tokens and deepstack features outlive the call, and the caller owns them.</remarks>
     public VisionOutput Forward(IBackend backend, Tensor pixelValues, int gridT, int gridH, int gridW)
     {
         ThrowIfDisposed();
         int seq = (int)pixelValues.Shape[0];
         int hidden = _config.HiddenSize;
         int merge = _config.SpatialMergeSize;
+        using Scratch scratch = new();
 
         // 1. patch embed (Linear) — treat as [1, seq, hidden].
-        Tensor h0 = new Tensor(new TensorShape(1, seq, hidden), DType.F32);
-        backend.Linear(h0, Reshape2dTo3d(pixelValues), _patchEmbedWeight!, _patchEmbedBias);
+        Tensor h0 = scratch.Add(new Tensor(new TensorShape(1, seq, hidden), DType.F32));
+        Tensor patches = scratch.Add(Reshape2dTo3d(pixelValues));
+        backend.Linear(h0, patches, _patchEmbedWeight!, _patchEmbedBias);
+        scratch.Free(patches);
 
         // 2. + bilinear-interpolated learned position embedding.
         AddPositionEmbedding(h0, gridT, gridH, gridW);
@@ -112,8 +117,8 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
         Tensor[]? rawTaps = _unified is null ? null : new Tensor[_config.DeepstackVisualIndexes.Length];
         for (int i = 0; i < _blocks.Length; i++)
         {
-            Tensor next = _blocks[i].Forward(backend, hidden3d, ropeCos, ropeSin, seq);
-            if (!hiddenIsTap) hidden3d.Dispose();
+            Tensor next = scratch.Add(_blocks[i].Forward(backend, hidden3d, ropeCos, ropeSin, seq));
+            if (!hiddenIsTap) scratch.Free(hidden3d);
             hidden3d = next;
             hiddenIsTap = false;
             int tapPos = Array.IndexOf(_config.DeepstackVisualIndexes, i);
@@ -125,7 +130,7 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
             }
             else
             {
-                deepstack[tapPos] = _deepstackMergers[tapPos].Forward(backend, hidden3d, seq, merge);
+                deepstack[tapPos] = scratch.Add(_deepstackMergers[tapPos].Forward(backend, hidden3d, seq, merge));
             }
         }
 
@@ -133,21 +138,65 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
         if (_unified is not null)
         {
             Tensor[] streams = [hidden3d, .. rawTaps!];
-            merged = _unified.Forward(backend, streams, seq, merge);
-            foreach (Tensor tap in rawTaps!) tap.Dispose();
+            merged = scratch.Add(_unified.Forward(backend, streams, seq, merge));
+            foreach (Tensor tap in rawTaps!) scratch.Free(tap);
         }
         else
         {
-            merged = _merger.Forward(backend, hidden3d, seq, merge);
+            merged = scratch.Add(_merger.Forward(backend, hidden3d, seq, merge));
         }
-        if (!hiddenIsTap) hidden3d.Dispose();
+        if (!hiddenIsTap) scratch.Free(hidden3d);
 
+        foreach (Tensor feature in deepstack)
+        {
+            if (feature is not null) scratch.Keep(feature);
+        }
         return new VisionOutput
         {
-            MergedTokens = merged,
+            MergedTokens = scratch.Keep(merged),
             DeepstackFeatures = deepstack,
             NumMergedTokens = seq / (merge * merge),
         };
+    }
+
+    /// <summary>The tensors a forward holds: each is disposed exactly once, by <see cref="Free"/> or, on any exit that
+    /// did not <see cref="Keep"/> it, by <see cref="Dispose"/>.</summary>
+    private sealed class Scratch : IDisposable
+    {
+        private readonly List<Tensor> _live = [];
+
+        public Tensor Add(Tensor tensor)
+        {
+            _live.Add(tensor);
+            return tensor;
+        }
+
+        /// <summary>Disposes <paramref name="tensor"/> now; a tensor already freed or kept is left alone.</summary>
+        public void Free(Tensor tensor)
+        {
+            if (Remove(tensor)) tensor.Dispose();
+        }
+
+        /// <summary>Stops tracking <paramref name="tensor"/>: it is returned, or another call has taken it over.</summary>
+        public Tensor Keep(Tensor tensor)
+        {
+            Remove(tensor);
+            return tensor;
+        }
+
+        private bool Remove(Tensor tensor)
+        {
+            int index = _live.FindIndex(t => ReferenceEquals(t, tensor));
+            if (index < 0) return false;
+            _live.RemoveAt(index);
+            return true;
+        }
+
+        public void Dispose()
+        {
+            for (int i = _live.Count - 1; i >= 0; i--) _live[i].Dispose();
+            _live.Clear();
+        }
     }
 
     private void AddPositionEmbedding(Tensor h, int gridT, int gridH, int gridW)
@@ -234,9 +283,17 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
         // [N, D] viewed as [1, N, D] without copy semantics — allocate a view-like 3D tensor sharing data is not
         // available, so wrap by constructing a 3D tensor over the same data via a shallow copy.
         Tensor outp = new Tensor(new TensorShape(1, t.Shape[0], t.Shape[1]), DType.F32);
-        long bytes = t.Shape.ElementCount * sizeof(float);
-        Buffer.MemoryCopy((void*)t.DataPointer, (void*)outp.DataPointer, bytes, bytes);
-        return outp;
+        try
+        {
+            long bytes = t.Shape.ElementCount * sizeof(float);
+            Buffer.MemoryCopy((void*)t.DataPointer, (void*)outp.DataPointer, bytes, bytes);
+            return outp;
+        }
+        catch
+        {
+            outp.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Relabels the conv weight as the linear <c>[outDim, inDim]</c> it is multiplied as. Any rank works —
@@ -311,53 +368,60 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
             int H = _c.HiddenSize, heads = _c.NumHeads, hd = _c.HeadDim;
             TensorShape hShape = new TensorShape(1, seq, H);
 
+            using Scratch s = new();
+
             // attn = proj(SDPA(rope(qkv(norm1(x)))))
-            Tensor n1 = new Tensor(hShape, DType.F32);
+            Tensor n1 = s.Add(new Tensor(hShape, DType.F32));
             backend.LayerNorm(n1, hidden, _norm1W!, _norm1B!, _c.NormEps);
-            Tensor qkv = new Tensor(new TensorShape(1, seq, 3 * H), DType.F32);
+            Tensor qkv = s.Add(new Tensor(new TensorShape(1, seq, 3 * H), DType.F32));
             backend.Linear(qkv, n1, _qkvW!, _qkvB);
-            n1.Dispose();
+            s.Free(n1);
 
-            Tensor q = new Tensor(hShape, DType.F32), k = new Tensor(hShape, DType.F32), v = new Tensor(hShape, DType.F32);
+            Tensor q = s.Add(new Tensor(hShape, DType.F32));
+            Tensor k = s.Add(new Tensor(hShape, DType.F32));
+            Tensor v = s.Add(new Tensor(hShape, DType.F32));
             SplitQkv(qkv, q, k, v, seq, H);
-            qkv.Dispose();
+            s.Free(qkv);
 
-            Tensor qMh = DiTUtils.ReshapeToMultiHead(q, 1, seq, heads, hd);
-            Tensor kMh = DiTUtils.ReshapeToMultiHead(k, 1, seq, heads, hd);
-            Tensor vMh = DiTUtils.ReshapeToMultiHead(v, 1, seq, heads, hd);
-            q.Dispose(); k.Dispose(); v.Dispose();
+            Tensor qMh = s.Add(DiTUtils.ReshapeToMultiHead(q, 1, seq, heads, hd));
+            Tensor kMh = s.Add(DiTUtils.ReshapeToMultiHead(k, 1, seq, heads, hd));
+            Tensor vMh = s.Add(DiTUtils.ReshapeToMultiHead(v, 1, seq, heads, hd));
+            s.Free(q); s.Free(k); s.Free(v);
             ApplyRopeSplitHalf(qMh, ropeCos, ropeSin, heads, seq, hd);
             ApplyRopeSplitHalf(kMh, ropeCos, ropeSin, heads, seq, hd);
 
-            Tensor attn = _attention.AttendHeadMajorOperands(backend, qMh, kMh, vMh, default);
+            // The operands stay this block's to release (a fault inside the call can come before it would take them over);
+            // the call's own release after it runs is the same disposal, done here.
+            Tensor attn = s.Add(_attention.AttendHeadMajorOperands(backend, qMh, kMh, vMh, default, OperandOwnership.None));
+            s.Free(qMh); s.Free(kMh); s.Free(vMh);
 
-            Tensor attnFlat = DiTUtils.ReshapeFromMultiHead(attn, 1, seq, heads, hd);
-            attn.Dispose();
-            Tensor proj = new Tensor(hShape, DType.F32);
+            Tensor attnFlat = s.Add(DiTUtils.ReshapeFromMultiHead(attn, 1, seq, heads, hd));
+            s.Free(attn);
+            Tensor proj = s.Add(new Tensor(hShape, DType.F32));
             backend.Linear(proj, attnFlat, _projW!, _projB);
-            attnFlat.Dispose();
+            s.Free(attnFlat);
 
-            Tensor afterAttn = new Tensor(hShape, DType.F32);
+            Tensor afterAttn = s.Add(new Tensor(hShape, DType.F32));
             backend.Add(afterAttn, hidden, proj);
-            proj.Dispose();
+            s.Free(proj);
 
             // mlp = fc2(gelu(fc1(norm2(x))))
-            Tensor n2 = new Tensor(hShape, DType.F32);
+            Tensor n2 = s.Add(new Tensor(hShape, DType.F32));
             backend.LayerNorm(n2, afterAttn, _norm2W!, _norm2B!, _c.NormEps);
-            Tensor fc1 = new Tensor(new TensorShape(1, seq, _c.IntermediateSize), DType.F32);
+            Tensor fc1 = s.Add(new Tensor(new TensorShape(1, seq, _c.IntermediateSize), DType.F32));
             backend.Linear(fc1, n2, _fc1W!, _fc1B);
-            n2.Dispose();
-            Tensor act = new Tensor(new TensorShape(1, seq, _c.IntermediateSize), DType.F32);
+            s.Free(n2);
+            Tensor act = s.Add(new Tensor(new TensorShape(1, seq, _c.IntermediateSize), DType.F32));
             backend.Gelu(act, fc1);
-            fc1.Dispose();
-            Tensor fc2 = new Tensor(hShape, DType.F32);
+            s.Free(fc1);
+            Tensor fc2 = s.Add(new Tensor(hShape, DType.F32));
             backend.Linear(fc2, act, _fc2W!, _fc2B);
-            act.Dispose();
+            s.Free(act);
 
-            Tensor outp = new Tensor(hShape, DType.F32);
+            Tensor outp = s.Add(new Tensor(hShape, DType.F32));
             backend.Add(outp, afterAttn, fc2);
-            afterAttn.Dispose(); fc2.Dispose();
-            return outp;
+            s.Free(afterAttn); s.Free(fc2);
+            return s.Keep(outp);
         }
 
         private static void SplitQkv(Tensor qkv, Tensor q, Tensor k, Tensor v, int seq, int H)
@@ -441,8 +505,9 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
 
             // Row-major [seq, perToken] and [numMerged, mergedDim] are the same bytes, so the concatenation is written
             // straight into the grouped layout.
-            Tensor grouped = new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32);
-            Tensor normed = new Tensor(new TensorShape(1, seq, hidden), DType.F32);
+            using Scratch scratch = new();
+            Tensor grouped = scratch.Add(new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32));
+            Tensor normed = scratch.Add(new Tensor(new TensorShape(1, seq, hidden), DType.F32));
             float* dst = (float*)grouped.DataPointer;
             long rowBytes = (long)hidden * sizeof(float);
             for (int s = 0; s < _streams; s++)
@@ -452,26 +517,26 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
                 for (int t = 0; t < seq; t++)
                     Buffer.MemoryCopy(src + (long)t * hidden, dst + (long)t * perToken + (long)s * hidden, rowBytes, rowBytes);
             }
-            normed.Dispose();
+            scratch.Free(normed);
 
-            Tensor fc1 = new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32);
+            Tensor fc1 = scratch.Add(new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32));
             backend.Linear(fc1, grouped, _fc1W!, _fc1B);
-            grouped.Dispose();
-            Tensor act = new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32);
+            scratch.Free(grouped);
+            Tensor act = scratch.Add(new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32));
             if (_c.MergerExactGelu)
                 backend.GeluErf(act, fc1);
             else
                 backend.Gelu(act, fc1);
-            fc1.Dispose();
-            Tensor proj = new Tensor(new TensorShape(1, numMerged, _c.OutHiddenSize), DType.F32);
+            scratch.Free(fc1);
+            Tensor proj = scratch.Add(new Tensor(new TensorShape(1, numMerged, _c.OutHiddenSize), DType.F32));
             backend.Linear(proj, act, _fc2W!, _fc2B);
-            act.Dispose();
+            scratch.Free(act);
 
-            Tensor outp = new Tensor(new TensorShape(numMerged, _c.OutHiddenSize), DType.F32);
+            Tensor outp = scratch.Add(new Tensor(new TensorShape(numMerged, _c.OutHiddenSize), DType.F32));
             long bytes = (long)numMerged * _c.OutHiddenSize * sizeof(float);
             Buffer.MemoryCopy((void*)proj.DataPointer, (void*)outp.DataPointer, bytes, bytes);
-            proj.Dispose();
-            return outp;
+            scratch.Free(proj);
+            return scratch.Keep(outp);
         }
     }
 
@@ -508,42 +573,43 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
             int H = _c.HiddenSize;
             int numMerged = seq / (merge * merge);
 
+            using Scratch scratch = new();
             Tensor grouped;
             if (_postShuffle)
             {
                 // group first, then LayerNorm over the merged dim.
-                Tensor g = GroupBlocks(hidden3d, seq, H, numMerged);
-                Tensor normed = new Tensor(new TensorShape(1, numMerged, _mergedDim), DType.F32);
+                Tensor g = scratch.Add(GroupBlocks(hidden3d, seq, H, numMerged));
+                Tensor normed = scratch.Add(new Tensor(new TensorShape(1, numMerged, _mergedDim), DType.F32));
                 backend.LayerNorm(normed, g, _normW!, _normB!, 1e-6f);
-                g.Dispose();
+                scratch.Free(g);
                 grouped = normed;
             }
             else
             {
                 // LayerNorm over hidden per patch, then group.
-                Tensor normed = new Tensor(new TensorShape(1, seq, H), DType.F32);
+                Tensor normed = scratch.Add(new Tensor(new TensorShape(1, seq, H), DType.F32));
                 backend.LayerNorm(normed, hidden3d, _normW!, _normB!, 1e-6f);
-                grouped = GroupBlocks(normed, seq, H, numMerged);
-                normed.Dispose();
+                grouped = scratch.Add(GroupBlocks(normed, seq, H, numMerged));
+                scratch.Free(normed);
             }
 
-            Tensor fc1 = new Tensor(new TensorShape(1, numMerged, _mergedDim), DType.F32);
+            Tensor fc1 = scratch.Add(new Tensor(new TensorShape(1, numMerged, _mergedDim), DType.F32));
             backend.Linear(fc1, grouped, _fc1W!, _fc1B);
-            grouped.Dispose();
-            Tensor act = new Tensor(new TensorShape(1, numMerged, _mergedDim), DType.F32);
+            scratch.Free(grouped);
+            Tensor act = scratch.Add(new Tensor(new TensorShape(1, numMerged, _mergedDim), DType.F32));
             if (_c.MergerExactGelu)
                 backend.GeluErf(act, fc1);
             else
                 backend.Gelu(act, fc1);
-            fc1.Dispose();
-            Tensor outp = new Tensor(new TensorShape(numMerged, _c.OutHiddenSize), DType.F32);
-            Tensor outp3d = new Tensor(new TensorShape(1, numMerged, _c.OutHiddenSize), DType.F32);
+            scratch.Free(fc1);
+            Tensor outp = scratch.Add(new Tensor(new TensorShape(numMerged, _c.OutHiddenSize), DType.F32));
+            Tensor outp3d = scratch.Add(new Tensor(new TensorShape(1, numMerged, _c.OutHiddenSize), DType.F32));
             backend.Linear(outp3d, act, _fc2W!, _fc2B);
-            act.Dispose();
+            scratch.Free(act);
             long bytes = (long)numMerged * _c.OutHiddenSize * sizeof(float);
             Buffer.MemoryCopy((void*)outp3d.DataPointer, (void*)outp.DataPointer, bytes, bytes);
-            outp3d.Dispose();
-            return outp;
+            scratch.Free(outp3d);
+            return scratch.Keep(outp);
         }
 
         private static Tensor GroupBlocks(Tensor hidden3d, int seq, int H, int numMerged)
@@ -551,10 +617,18 @@ public sealed unsafe class Qwen3VlVisionEncoder : IDisposable
             int blockSize = seq / numMerged; // = merge²
             int mergedDim = H * blockSize;
             Tensor outp = new Tensor(new TensorShape(1, numMerged, mergedDim), DType.F32);
-            // consecutive blockSize patch tokens are one 2×2 block (merge-block order) → concat their hidden dims.
-            long bytes = (long)mergedDim * sizeof(float);
-            Buffer.MemoryCopy((void*)hidden3d.DataPointer, (void*)outp.DataPointer, (long)numMerged * bytes, (long)numMerged * bytes);
-            return outp;
+            try
+            {
+                // consecutive blockSize patch tokens are one 2×2 block (merge-block order) → concat their hidden dims.
+                long bytes = (long)mergedDim * sizeof(float);
+                Buffer.MemoryCopy((void*)hidden3d.DataPointer, (void*)outp.DataPointer, (long)numMerged * bytes, (long)numMerged * bytes);
+                return outp;
+            }
+            catch
+            {
+                outp.Dispose();
+                throw;
+            }
         }
     }
 }

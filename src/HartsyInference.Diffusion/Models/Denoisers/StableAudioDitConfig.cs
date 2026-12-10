@@ -14,9 +14,9 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 /// 128), symmetric 8/8 cross-attn KV, true per-head QK-LayerNorm (eps 1e-6, weight+bias — <c>qk_norm: "ln"</c>),
 /// RoPE dim 64 (verified <c>rotary_pos_emb.inv_freq</c>, θ=10000, split-half/NeoX pairing — NOT interleaved
 /// pairs), <c>seconds_total</c>-only timing (max 256s, verified from <c>conditioner/config.json</c>), rectified
-/// flow, pingpong 8-step no-CFG. Open 1.0 dims (1536/24L/24h, head_dim 64, 12 cross-attn KV heads,
-/// seconds_start+total max 512s, dpmpp-3m-sde 100-step CFG 7) are NOT weight-verified — carried from
-/// <c>docs/Research/STABLE_AUDIO_ARCHITECTURE.md</c> pending real-checkpoint validation.</para></summary>
+/// flow, pingpong 8-step no-CFG. Open 1.0 dims (1536/24L/24h, head_dim 64, 12 cross-attn KV
+/// heads, no QK-norm, seconds_start+total max 512s) are verified against the released checkpoint and its
+/// <c>model_config.json</c>.</para></summary>
 public sealed record StableAudioDitConfig
 {
     /// <summary>Model width (embed_dim = heads · head_dim).</summary>
@@ -80,8 +80,8 @@ public sealed record StableAudioDitConfig
     public bool HasSecondsStart { get; init; } = false;
 
     /// <summary>Timing scalar clamp/normalization range (seconds): value → clamp[0,max] → /max → Fourier.
-    /// VERIFIED 256 for Open Small (<c>conditioner/config.json</c> <c>seconds_total.max_val</c>); Open 1.0's
-    /// 512 is the unverified <c>stable_audio_tools</c> default.</summary>
+    /// VERIFIED 256 for Open Small (<c>conditioner/config.json</c> <c>seconds_total.max_val</c>); 512 for Open 1.0
+    /// (its <c>model_config.json</c>).</summary>
     public double TimingMaxSeconds { get; init; } = 256.0;
 
     /// <summary>Prompt rows the cross-attention reads (the T5 conditioner's <c>max_length</c>): the prompt's tokens, then zeros.</summary>

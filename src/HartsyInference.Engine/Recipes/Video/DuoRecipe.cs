@@ -325,12 +325,23 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
     }
 
-    private static DuoCodecs LoadCodecs(DuoAssets assets, List<IDisposable> loaders)
+    private static DuoCodecs LoadCodecs(DuoAssets assets, List<IDisposable> loaders) =>
+        LoadCodecs(assets, loaders, MiniMaxH3Recipe.LoadVideoVae, MiniMaxH3Recipe.LoadAudioVae);
+
+    /// <summary><see cref="LoadCodecs(DuoAssets, List{IDisposable})"/> with the two VAE loaders given, so a test can run it on small codecs.
+    /// Everything it loads joins <paramref name="loaders"/>, which the pipeline disposes, or <see cref="Build"/> on a failed build.</summary>
+    internal static DuoCodecs LoadCodecs(DuoAssets assets, List<IDisposable> loaders,
+        Func<string, List<IDisposable>, (MiniMaxH3VideoVaeDecoder Decoder, MiniMaxH3VideoVaeEncoder? Encoder)> loadVideoVae,
+        Func<string?, List<IDisposable>, (MiniMaxH3AudioVaeDecoder? Decoder, MiniMaxH3AudioVaeEncoder? Encoder)> loadAudioVae)
     {
-        // The encoder borrows the same mapped file as the decoder and owns nothing of its own.
-        (MiniMaxH3VideoVaeDecoder video, MiniMaxH3VideoVaeEncoder? encoder) = MiniMaxH3Recipe.LoadVideoVae(assets.VideoVae, loaders);
+        (MiniMaxH3VideoVaeDecoder video, MiniMaxH3VideoVaeEncoder? encoder) = loadVideoVae(assets.VideoVae, loaders);
         loaders.Add(video);
-        (MiniMaxH3AudioVaeDecoder? audio, MiniMaxH3AudioVaeEncoder? audioEncoder) = MiniMaxH3Recipe.LoadAudioVae(assets.AudioVae, loaders);
+        // The encoder's convolutions hold their own weight copies, so it is owned here like the decoder.
+        if (encoder is not null)
+        {
+            loaders.Add(encoder);
+        }
+        (MiniMaxH3AudioVaeDecoder? audio, MiniMaxH3AudioVaeEncoder? audioEncoder) = loadAudioVae(assets.AudioVae, loaders);
         audioEncoder?.Dispose();
         ArgumentNullException.ThrowIfNull(audio);
         loaders.Add(audio);
