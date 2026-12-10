@@ -6675,7 +6675,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <summary>Smallest score tile, in bytes, <see cref="TileRows"/> sizes for however little free memory is reported. <c>cuMemGetInfo</c> can
     /// read far too low: on a Windows card a process past about 8 GiB of device allocations reports no free memory while gigabytes are free, and a
-    /// tile of one query row is one cuBLAS launch per head per row (about 800 thousand per call at 32 thousand tokens, minutes per layer).</summary>
+    /// tile of one query row is a softmax and two cuBLAS launches per row (plus one bias launch per head with a key bias), 32 thousand GEMMs too
+    /// small to fill the card for a 16-thousand-token call.</summary>
     internal const long MinTileScoreBytes = 128L << 20;
 
     /// <summary>What the tiled attention loop remembers of its allocation failures: the tile size in bytes the allocation last had to shrink to
@@ -6754,7 +6755,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     /// <summary>The query-tiled loop of <see cref="SdpaTiledF32"/> over F32 device buffers, shared with the BF16 path
-    /// of <see cref="ScaledDotProductAttention"/>, which runs it on its F32 casts.</summary>
+    /// of <see cref="ScaledDotProductAttention"/>, which runs it on its F32 casts. Each tile issues one strided-batched QKᵀ and one
+    /// strided-batched PV GEMM over every head, in plain F32 even where TF32 is permitted, when the tile is tall enough
+    /// (<see cref="UsesBatchedGemms"/>), and one GEMM per head otherwise; a key bias is still accumulated head by head (its rows need not
+    /// sit at one stride).</summary>
     private unsafe void SdpaTiledF32Core(ulong pQ, ulong pK, ulong pV, ulong pOut, long totalHeads, long sq, long skv,
         long d, float scale, ulong pBias, long heads, AttentionMaskLayout biasLayout)
     {
@@ -6805,29 +6809,38 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
             long strideQ = sq * d, strideK = skv * d, strideV = skv * d, strideOut = sq * d;
             float alpha = scale, beta = 0f, one = 1f, zero = 0f;
+            int batch = checked((int)totalHeads);
+            TiledGemmForm form = ForcedTiledGemmForm();
+            // Plain F32 whatever SdpaF32Compute permits: cuBLAS takes TF32 for a TF32-permitted batched launch at shapes where the per-head
+            // GEMMs it replaced ran plain F32, and which shapes those are cannot be predicted, so plain F32 is the only choice never less
+            // accurate than the per-head loop.
+            const int compute = CublasApi.CUBLAS_COMPUTE_32F;
 
             for (long q0 = 0; q0 < sq; q0 += Br)
             {
                 long curBr = Math.Min(Br, sq - q0);
                 long tileStride = curBr * skv;   // per-head stride within the (packed) tile score buffer
+                ulong qTile = pQ + (ulong)(q0 * d * sizeof(float));
+                ulong oTile = pOut + (ulong)(q0 * d * sizeof(float));
+                bool perHead = form == TiledGemmForm.PerHead || (form == TiledGemmForm.Auto && !UsesBatchedGemms(curBr));
 
-                // QK^T per head: scores[curBr, Skv] = scale · Q[q0:q0+curBr] · Kᵀ
-                for (long bh = 0; bh < totalHeads; bh++)
-                {
-                    ulong qPtr = pQ + (ulong)((bh * strideQ + q0 * d) * sizeof(float));
-                    ulong kPtr = pK + (ulong)(bh * strideK * sizeof(float));
-                    ulong sPtr = scoresBuf + (ulong)(bh * tileStride * sizeof(float));
-                    CublasApi.cublasGemmEx(
+                // QK^T, every head in one strided-batched launch: scores[bh][curBr, Skv] = scale · Q[bh][q0:q0+curBr] · K[bh]ᵀ.
+                // Each head is an independent GEMM at a fixed stride from the last (Q and K by their head stride, the scores by the
+                // tile's), so this is the per-head loop's math in one call instead of totalHeads.
+                if (perHead) TiledQkPerHead(qTile, pK, scoresBuf, batch, curBr, skv, d, strideQ, strideK, tileStride, alpha);
+                else
+                    CublasApi.cublasGemmStridedBatchedEx(
                         _cublasHandle,
                         CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
                         (int)skv, (int)curBr, (int)d,
                         &alpha,
-                        kPtr, CublasApi.CUDA_R_32F, (int)d,
-                        qPtr, CublasApi.CUDA_R_32F, (int)d,
+                        pK, CublasApi.CUDA_R_32F, (int)d, strideK,
+                        qTile, CublasApi.CUDA_R_32F, (int)d, strideQ,
                         &beta,
-                        sPtr, CublasApi.CUDA_R_32F, (int)skv,
-                        SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
-                }
+                        scoresBuf, CublasApi.CUDA_R_32F, (int)skv, tileStride,
+                        batch,
+                        compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
+                SdpaTiledTileProbeForTest?.Invoke(q0);
 
                 // A key-only additive bias needs no [Sq,Skv] duplicate — one rank-1 accumulate covers a whole
                 // head's curBr rows. Looped per head/batch (not one accumulate across totalHeads*curBr) so a
@@ -6846,23 +6859,20 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 // Row-softmax over Skv for the (totalHeads·curBr) packed rows.
                 _kernels!.LaunchAttentionSoftmax(scoresBuf, 0, (int)skv, (int)(totalHeads * curBr), false, _stream.Handle);
 
-                // scores·V per head → out[q0:q0+curBr]
-                for (long bh = 0; bh < totalHeads; bh++)
-                {
-                    ulong sPtr = scoresBuf + (ulong)(bh * tileStride * sizeof(float));
-                    ulong vPtr = pV + (ulong)(bh * strideV * sizeof(float));
-                    ulong oPtr = pOut + (ulong)((bh * strideOut + q0 * d) * sizeof(float));
-                    CublasApi.cublasGemmEx(
+                // scores·V, every head in one strided-batched launch → out[bh][q0:q0+curBr].
+                if (perHead) TiledPvPerHead(pV, scoresBuf, oTile, batch, curBr, skv, d, strideV, tileStride, strideOut);
+                else
+                    CublasApi.cublasGemmStridedBatchedEx(
                         _cublasHandle,
                         CublasApi.CUBLAS_OP_N, CublasApi.CUBLAS_OP_N,
                         (int)d, (int)curBr, (int)skv,
                         &one,
-                        vPtr, CublasApi.CUDA_R_32F, (int)d,
-                        sPtr, CublasApi.CUDA_R_32F, (int)skv,
+                        pV, CublasApi.CUDA_R_32F, (int)d, strideV,
+                        scoresBuf, CublasApi.CUDA_R_32F, (int)skv, tileStride,
                         &zero,
-                        oPtr, CublasApi.CUDA_R_32F, (int)d,
-                        SdpaF32Compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
-                }
+                        oTile, CublasApi.CUDA_R_32F, (int)d, strideOut,
+                        batch,
+                        compute, CublasApi.CUBLAS_GEMM_DEFAULT).ThrowOnCublasError();
             }
             Interlocked.Increment(ref _sdpaTiledExecutionCount);
         }
