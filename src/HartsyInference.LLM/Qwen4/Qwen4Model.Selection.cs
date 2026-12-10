@@ -82,7 +82,9 @@ public sealed partial class Qwen4Model
                 using Tensor q = qRot.IntoShape(new TensorShape(T, Hq, 1, hd));
                 AttentionKvPages pages = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1);
                 AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pages, lengths, causal: true, scale);
-                using (StageProfiler.Begin(be, StageName, "attn.sparse")) be.Attention(in call);
+                using StageProfiler.Scope sparse = StageProfiler.Begin(be, StageName, "attn.sparse");
+                if (be.Device.IsCpu || be.PlanAttention(in call).Row is not null) be.Attention(in call);
+                else AttentionThroughMask(be, cache, q, table, lengths, context, P, T, scale);
             }
             catch
             {
@@ -120,6 +122,31 @@ public sealed partial class Qwen4Model
         Tensor table = new(new TensorShape(T, kept + 1), DType.I32);
         be.MergeWindowTopK(table, topk, limits, 1);
         return table;
+    }
+
+    /// <summary>The selected attention for a backend with no kernel that reads the page table (a head dim no decode kernel is built for):
+    /// the table is read back and turned into an additive mask over the whole cache, which the dense attention takes. The same keys are
+    /// attended; only test checkpoints take this.</summary>
+    private void AttentionThroughMask(IBackend be, Qwen4AttentionCache cache, Tensor q, Tensor table, int[] lengths, Tensor context, int P, int T,
+        float scale)
+    {
+        int G = _cfg.IndexerCompressRatio, Hq = _cfg.NumHeads, hd = _cfg.HeadDim, total = P + T, line = (int)(table.ElementCount / T);
+        ReadOnlySpan<int> pages = table.AsReadOnlySpan<int>();
+        float[] bias = new float[(long)T * total];
+        Array.Fill(bias, float.NegativeInfinity);
+        for (int t = 0; t < T; t++)
+            for (int r = 0; r < lengths[t]; r++) bias[(long)t * total + pages[t * line + r / G] * G + r % G] = 0f;
+        using Tensor qT = new(new TensorShape(1, Hq, T, hd), DType.F32);
+        be.Permute0213(qT, q, T, Hq, hd);
+        (Tensor kHead, Tensor vHead) = cache.Compact(be, total);
+        using (kHead)
+        using (vHead)
+        using (Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total))
+        using (Tensor ctxHead = new(new TensorShape(1, Hq, T, hd), DType.F32))
+        {
+            be.ScaledDotProductAttention(ctxHead, qT, kHead, vHead, maskT, scale);
+            be.Permute0213(context, ctxHead, Hq, T, hd);
+        }
     }
 
     /// <summary><see cref="Project(IBackend, Tensor, int, int, string)"/> with the weight tensor itself.</summary>
