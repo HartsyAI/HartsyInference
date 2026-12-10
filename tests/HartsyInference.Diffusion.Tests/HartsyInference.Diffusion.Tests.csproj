@@ -26,6 +26,7 @@
     <None Include="Fixtures\Flux3\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Fibo2\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Ming\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Ideogram46\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\QwenImageLayered\**\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\fastframes_tiny\*.safetensors" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\LtxVideo2VaeEncoder\*.safetensors" CopyToOutputDirectory="PreserveNewest" />

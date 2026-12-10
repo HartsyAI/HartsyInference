@@ -91,6 +91,27 @@ public sealed class Flux2EditParityTests
         foreach (Tensor weight in converted.Values) weight.Dispose();
     }
 
+    /// <summary>A split that refuses its tensor (an MLP width the file does not have) frees the copy it was given and lets the error out.</summary>
+    [Theory]
+    [InlineData("weights.safetensors")]
+    [InlineData("weights_bfl.safetensors")]
+    public void ACopyWhoseConversionFailsIsFreed(string file)
+    {
+        using SafeTensorsLoader weights = Load(file);
+        Dictionary<string, Tensor> raw = weights.GetAllTensors();
+        string fused = raw.Keys.First(key => key is "transformer_blocks.0.ff.linear_in.weight" or "double_blocks.0.img_mlp.0.weight");
+        // The fused weight comes first; the input projection after it only names the layout.
+        string layout = Flux2CheckpointConverter.IsDiffusersLayout(raw.Keys) ? "x_embedder.weight" : "img_in.weight";
+        Dictionary<string, Tensor> checkpoint = new() { [fused] = raw[fused], [layout] = raw[layout] };
+        Flux2CheckpointConverter converter = new(IrisZTestData.Hidden, IrisZTestData.Mlp + 1);
+        Tensor? copy = null;
+
+        Assert.Throws<InvalidOperationException>(() => converter.ConvertTransformer(checkpoint, stored => copy = Copy(stored)));
+
+        Assert.Throws<ObjectDisposedException>(() => copy!.AsReadOnlySpan<float>().Length);
+        Assert.True(raw[fused].AsReadOnlySpan<float>().Length > 0, "the checkpoint's own tensor must stay readable");
+    }
+
     [Fact]
     public void TheReferenceForwardMatchesDiffusers()
     {

@@ -23,19 +23,17 @@ namespace HartsyInference.Diffusion.Pipelines;
 ///   <item><b>Logit-normal schedule</b> (<see cref="LogitNormalSchedule"/>), resolution-adjusted mean, plain Euler <c>z += v·(s−t)</c>.</item>
 ///   <item><b>Fixed-constant latent norm</b> (<see cref="Ideogram4LatentNorm"/>) applied to the packed token latent before the 2×2 unpatchify — NOT the Flux.2 VAE BatchNorm.</item>
 /// </list>
+/// <para><b>Ideogram 4.6 dev</b> runs through the same pipeline with no unconditional transformer: one pass per step, no guidance (<see cref="Ideogram4SamplerPreset.V46Turbo12"/>), and optional reference images whose VAE latents sit between the text and the image (<c>pipeline_ideogram4_6.py</c>).</para>
 /// <para><b>VRAM:</b> both 9.3B transformers must be resident during the loop (each step runs both), so this needs roughly 2× the DiT footprint plus the VAE. The Qwen encoder is freed before the loop. Realistically a multi-GPU / high-VRAM host; documented in the Phase 4 checklist.</para></summary>
 public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
 {
     private readonly LlamaStyleEncoder _textEncoder;
     private readonly Ideogram4Transformer _conditional;
-    private readonly Ideogram4Transformer _unconditional;
+    private readonly Ideogram4Transformer? _unconditional;
+    private readonly Ideogram4Transformer[] _transformers;
     private readonly VaeDecoder _vaeDecoder;
     private readonly VaeEncoder? _vaeEncoder;
     private readonly Ideogram4Config _config;
-
-    private const int LlmTokenIndicator = 3;
-    private const int OutputImageIndicator = 2;
-    private const int ImagePositionOffset = 65536;
 
     /// <summary>Keeps BOTH 9.3B DiTs GPU-resident across generations (skips the post-loop FreeWeights + next-gen ~4.6 s re-upload). The TE cannot coexist with the resident DiTs (8 + 18.6 GB), so a prompt-cache MISS under this flag frees the DiTs first, encodes, then re-preloads — repeat prompts skip both. Standard-profile default ON (vram.keepModels=false disables) — the miss-path eviction above is what keeps smaller cards viable even with residency on.</summary>
     private bool KeepModelsResident => VramLevers.KeepResident(Backend);
@@ -53,7 +51,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
 
     // Position-id cache keyed on (numText, gridH, gridW): reusing the SAME tensor references keeps both
     // transformers' MRoPE cos/sin caches warm across generations.
-    private (int NumText, int GridH, int GridW) _cachedPosKey = (-1, -1, -1);
+    private (int NumText, string References, int GridH, int GridW) _cachedPosKey = (-1, "", -1, -1);
     private Tensor? _cachedPosIds;
     private Tensor? _cachedPosIdsImageOnly;
 
@@ -72,14 +70,16 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
     }
 
     /// <summary>Creates an Ideogram 4 pipeline with both VAE halves loaded — required for img2img / inpaint (pass an <see cref="ImageToImageRequest"/> to <see cref="GenerateFromTokens"/>). Configure the encoder with <see cref="VaeConfig.Flux2"/> (its scalar scaling is identity; Ideogram's fixed-constant token norm is applied by the pipeline).</summary>
+    /// <remarks>Pass a null <paramref name="unconditional"/> for Ideogram 4.6 dev, which has none. Reference images need the <paramref name="vaeEncoder"/> too.</remarks>
     public Ideogram4Pipeline(IBackend backend, LlamaStyleEncoder textEncoder,
-        Ideogram4Transformer conditional, Ideogram4Transformer unconditional,
+        Ideogram4Transformer conditional, Ideogram4Transformer? unconditional,
         VaeDecoder vaeDecoder, VaeEncoder? vaeEncoder, Ideogram4Config config)
         : base(backend)
     {
         _textEncoder = textEncoder;
         _conditional = conditional;
         _unconditional = unconditional;
+        _transformers = unconditional is null ? [conditional] : [conditional, unconditional];
         _vaeDecoder = vaeDecoder;
         _vaeEncoder = vaeEncoder;
         _config = config;
@@ -116,13 +116,15 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
     /// identical with and without weights, so scaling the cached tensor would hand the next plain request this
     /// one's emphasis. There is no negative counterpart — Ideogram's asymmetric CFG zeroes the text features
     /// rather than encoding a negative prompt.</param>
+    /// <param name="references">Ideogram 4.6 reference images in prompt order, each <c>[1, 3, H, W]</c> in <c>[-1, 1]</c> with sides a multiple of 32. The prompt must then be tokenized without the assistant turn. The caller keeps ownership.</param>
     public (byte[] rgbData, int width, int height, int seed) GenerateFromTokens(
         int[] promptTokenIds,
         TextToImageRequest request,
         Ideogram4SamplerPreset? preset = null,
         Action<GenerationProgress>? onProgress = null,
         RegionalPlan? regionalPlan = null,
-        Prompting.WeightedTokenSequence? promptWeights = null)
+        Prompting.WeightedTokenSequence? promptWeights = null,
+        IReadOnlyList<Tensor>? references = null)
     {
         ThrowIfDisposed();
         if (promptWeights is not null && promptWeights.Weights.Length != promptTokenIds.Length)
@@ -135,7 +137,13 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         }
         // Wrap-pad every conv backend for this call so the output tiles seamlessly; restores on dispose.
         using IDisposable seamlessScope = BeginSeamlessTiling(request.SeamlessTiling);
-        preset ??= Ideogram4SamplerPreset.Default20;
+        preset ??= _unconditional is null ? Ideogram4SamplerPreset.V46Turbo12 : Ideogram4SamplerPreset.Default20;
+        if (preset.UsesGuidance != (_unconditional is not null))
+        {
+            throw new ArgumentException(preset.UsesGuidance
+                ? $"Preset {preset.Name} is guided, but this model has no unconditional transformer."
+                : $"Preset {preset.Name} has no guidance schedule, which this model needs.", nameof(preset));
+        }
         bool isImg2Img = request is ImageToImageRequest;
         if (isImg2Img && _vaeEncoder is null)
             throw new InvalidOperationException("ImageToImageRequest requires a VaeEncoder. Construct the pipeline with the overload that accepts one.");
@@ -156,9 +164,13 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         int gridW = width / patch;
         int numImageTokens = gridH * gridW;
         int numText = promptTokenIds.Length;
-        int seqLen = numText + numImageTokens;
+        (int Rows, int Columns)[] referenceGrids = ReferenceGrids(references, regionalPlan);
+        int numReference = referenceGrids.Sum(grid => grid.Rows * grid.Columns);
+        int seqLen = numText + numReference + numImageTokens;
         int latentDim = _config.InChannels;
         int steps = preset.NumSteps;
+        if (preset.UsesGuidance && preset.GuidanceSchedule.Length != steps)
+            throw new ArgumentException($"Preset {preset.Name} has {preset.GuidanceSchedule.Length} guidance weights for {steps} steps.", nameof(preset));
 
         Img2ImgSetup.Plan plan = Img2ImgSetup.Prepare(request, height, width, steps);
         if (plan.PassThrough)
@@ -176,8 +188,10 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         string opMode = isMaskedInpaint ? $"inpaint (start={startStep}/{steps})"
                       : isImg2Img ? $"img2img (start={startStep}/{steps})"
                       : "t2i";
+        if (referenceGrids.Length > 0) opMode += $" with {referenceGrids.Length} reference image(s), {numReference} tokens";
         Logs.Info($"Ideogram 4 {opMode}: {width}x{height}, preset={preset.Name} ({steps} steps), seed={seed}");
-        Logs.Warning("Ideogram 4 runs TWO 9.3B transformers concurrently (asymmetric CFG) — expect very high VRAM use.");
+        if (_unconditional is not null)
+            Logs.Warning("Ideogram 4 runs TWO 9.3B transformers concurrently (asymmetric CFG) — expect very high VRAM use.");
         Stopwatch sw = Stopwatch.StartNew();
 
         // ── 1. Encode prompt: Qwen3-VL 13-layer concat → [1, numText, llmFeaturesDim] ──
@@ -201,9 +215,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
                 // The 8 GB TE cannot coexist with the 18.6 GB of resident DiTs (vram.keepModels); evict
                 // them for this new-prompt generation and re-preload below.
                 Backend.Sync();
-                Backend.FreeWeights(_conditional.EnumerateWeights());
-                Backend.FreeWeights(_unconditional.EnumerateWeights());
-                _ditResident = false;
+                FreeTransformers();
             }
             Backend.PreloadWeights(_textEncoder.EnumerateWeights());
             // interleavedLayout: true — Ideogram 4 concatenates the 13 taps HIDDEN-MAJOR (c = h*13 + tap), matching
@@ -236,6 +248,8 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             ? null : Prompting.CondTokenWeights.Apply(Backend, textFeatures, null, promptWeights).Cond;
         if (weightedText is not null) textFeatures = weightedText;
 
+        using Tensor? referenceTokens = EncodeReferences(references, referenceGrids, numReference);
+
         // ── 2. Build the unified-sequence conditioning tensors ──
         // Regional conditioning appends each region's encoded features after the base text tokens
         // so image tokens can be biased toward their region's prompt (RegionalAttentionBias). With
@@ -255,10 +269,10 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // the projection keyed on this reference, so pass the cached tensor itself when there are no regions.
         Tensor llmTextRows = hasRegions
             ? BuildLlmFull(textFeatures, numText, effNumText, _config.LlmFeaturesDim, regionalPlan) : textFeatures;
-        (Tensor posIds, Tensor posIdsImageOnly) = GetOrBuildPositionIds(effNumText, gridH, gridW);
-        int[] indicator = BuildIndicator(effNumText, numImageTokens);         // [L]
+        (Tensor posIds, Tensor posIdsImageOnly) = GetOrBuildPositionIds(effNumText, referenceGrids, gridH, gridW);
+        int[] indicator = Ideogram4SequenceLayout.BuildIndicator(effNumText, numReference, numImageTokens);
         int[] indicatorImageOnly = new int[numImageTokens];
-        Array.Fill(indicatorImageOnly, OutputImageIndicator);
+        Array.Fill(indicatorImageOnly, Ideogram4SequenceLayout.OutputImage);
 
         // ── 3. Schedule ──
         // Sampler selection is NOT wired on this family (2026-08-20 audit), and three independent things block it:
@@ -275,7 +289,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
                 + "own logit-normal schedule with a per-step guidance preset and has not been converted to the "
                 + "sampler seam. Leave the sampler unset.");
         }
-        LogitNormalSchedule schedule = LogitNormalSchedule.ForResolution(height, width, preset.Mu, preset.Std);
+        LogitNormalSchedule schedule = LogitNormalSchedule.ForResolution(height, width, preset.Mu, preset.Std, preset.Alpha);
         float[] grid = LogitNormalSchedule.MakeStepIntervals(steps);
 
         // ── 3b. Initial latent (image-token format) [1, nImg, 128] — t2i: pure noise; img2img: encoded source
@@ -302,7 +316,11 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             StepCacheEnv.Resolve(CalibratedStepCache);
         DeviceFeatureCache? condCache = null;
         DeviceFeatureCache? uncondCache = null;
-        if (stepCacheThreshold > 0f && !hasRegions)
+        if (stepCacheThreshold > 0f && _unconditional is null)
+        {
+            Logs.Warning("vram.stepCache is calibrated for Ideogram 4's guided schedule; Ideogram 4.6 runs uncached.");
+        }
+        else if (stepCacheThreshold > 0f && !hasRegions)
         {
             if (Backend.SupportsDeviceStepCacheGate)
             {
@@ -328,13 +346,11 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // sliding windows move one block at a time and keep only (prefetch+1) blocks of each resident.
         // Each transformer gets its OWN controller — they have distinct weights and interleave within a step, so a
         // shared window would thrash.
-        BlockStreamingController? condStreamer = null;
-        BlockStreamingController? uncondStreamer = null;
+        List<BlockStreamingController> streamers = [];
         if (Backend.StreamingCache is not null)
         {
-            long condBytes = SumBlockBytes(_conditional);
-            long uncondBytes = SumBlockBytes(_unconditional);
-            long sharedBytes = WeightBytes.Sum(_conditional.EnumerateSharedWeights()) + WeightBytes.Sum(_unconditional.EnumerateSharedWeights());
+            long blockBytes = _transformers.Sum(SumBlockBytes);
+            long sharedBytes = _transformers.Sum(transformer => WeightBytes.Sum(transformer.EnumerateSharedWeights()));
             // The shared sets stay resident on both paths, so they are part of what the block budget must fit beside.
             long reserve = EstimateActivationReserveBytes(seqLen, _config.EmbDim, _config.IntermediateSize) + sharedBytes;
 
@@ -344,37 +360,29 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             if (planner.ShouldDisplaceResident(_ditResident))
             {
                 Backend.Sync();
-                Backend.FreeWeights(_conditional.EnumerateWeights());
-                Backend.FreeWeights(_unconditional.EnumerateWeights());
-                _ditResident = false;
+                FreeTransformers();
             }
-            PhasePlacement placement = planner.PlanPhase(
-                "denoise", condBytes + uncondBytes, reserve, alreadyResident: _ditResident, canStream: true);
+            PhasePlacement placement = planner.PlanPhase("denoise", blockBytes, reserve, alreadyResident: _ditResident, canStream: true);
             if (placement == PhasePlacement.Resident)
             {
                 if (!_ditResident)
                 {
-                    Backend.PreloadWeights(_conditional.EnumerateWeights());
-                    Backend.PreloadWeights(_unconditional.EnumerateWeights());
+                    foreach (Ideogram4Transformer transformer in _transformers) Backend.PreloadWeights(transformer.EnumerateWeights());
                 }
                 _ditResident = true;
             }
             else
             {
-                Backend.PreloadWeights(_conditional.EnumerateSharedWeights());
-                Backend.PreloadWeights(_unconditional.EnumerateSharedWeights());
-                condStreamer = AttachStreamer(_conditional, reserve);
-                uncondStreamer = AttachStreamer(_unconditional, reserve);
+                foreach (Ideogram4Transformer transformer in _transformers) Backend.PreloadWeights(transformer.EnumerateSharedWeights());
+                foreach (Ideogram4Transformer transformer in _transformers) streamers.Add(AttachStreamer(transformer, reserve));
                 _ditResident = false;
-                Logs.Info($"Ideogram4 streaming: 2 x {_conditional.BlockCount} blocks, " +
-                    $"cond ~{condBytes / (1024 * 1024)} MB + uncond ~{uncondBytes / (1024 * 1024)} MB, " +
+                Logs.Info($"Ideogram4 streaming: {_transformers.Length} x {_conditional.BlockCount} blocks, ~{blockBytes / (1024 * 1024)} MB, " +
                     $"shared ~{sharedBytes / (1024 * 1024)} MB resident, reserve ~{reserve / (1024 * 1024)} MB");
             }
         }
         else
         {
-            Backend.PreloadWeights(_conditional.EnumerateWeights());
-            Backend.PreloadWeights(_unconditional.EnumerateWeights());
+            foreach (Ideogram4Transformer transformer in _transformers) Backend.PreloadWeights(transformer.EnumerateWeights());
             _ditResident = true;
         }
         LogVram("after DiT weight preload");
@@ -386,6 +394,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         _ = llmTextRows.DataPointer;
         _ = posIds.DataPointer;
         _ = posIdsImageOnly.DataPointer;
+        if (referenceTokens is not null) _ = referenceTokens.DataPointer;
         _ = z.DataPointer;
         if (sourceTokens is not null) _ = sourceTokens.DataPointer;
         if (packedMask is not null) _ = packedMask.DataPointer;
@@ -399,7 +408,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             float tVal = schedule.Map(grid[i + 1]);
             float sVal = schedule.Map(grid[i]);
             float delta = sVal - tVal;
-            float gw = preset.GuidanceSchedule[i];
+            float gw = preset.UsesGuidance ? preset.GuidanceSchedule[i] : 1f;
 
             // Positive pass: full sequence, image-token velocity returned directly. Regional bias (when
             // present) steers each image token toward its region's appended conditioning columns.
@@ -415,12 +424,12 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             // the window the forward is byte-identical uncached (first armed step recomputes and snapshots).
             bool cacheEligible = stepCacheLate <= 0f || (steps - i) > steps * (1f - stepCacheLate);
             Tensor posV = _conditional.Forward(Backend, llmTextRows, z, tVal, posIds, indicator, regionBias,
-                cacheEligible ? condCache : null);
+                cacheEligible ? condCache : null, referenceTokens);
             regionBias?.Dispose();
 
             // Negative pass: image-only sequence, unconditional transformer. Null text features — the zeroed
             // text projection is exactly zero, so the transformer skips the text path outright.
-            Tensor negV = _unconditional.Forward(Backend, null, z, tVal, posIdsImageOnly, indicatorImageOnly, null,
+            Tensor? negV = _unconditional?.Forward(Backend, null, z, tVal, posIdsImageOnly, indicatorImageOnly, null,
                 cacheEligible ? uncondCache : null);
 
             // Conditioning-effect probe (profile-gated): relative RMS difference between the conditional
@@ -428,7 +437,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             // a substantial value means text conditioning is live. Reads DataPointer (2 D2H syncs), so
             // it only runs under diagnostics.ditProfile=true to keep real runs fully resident.
             double cfgDelta = -1;
-            if (HartsyInference.Diffusion.Models.Denoisers.DiTBlocks.Ideogram4Profile.Enabled)
+            if (negV is not null && HartsyInference.Diffusion.Models.Denoisers.DiTBlocks.Ideogram4Profile.Enabled)
             {
                 float* pp = (float*)posV.DataPointer;
                 float* np = (float*)negV.DataPointer;
@@ -438,10 +447,10 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
                 cfgDelta = Math.Sqrt(sd / nv) / (Math.Sqrt(sn / nv) + 1e-9);
             }
 
-            // v = gw·pos + (1−gw)·neg ; z = z + v·delta — in-place on the GPU-resident latent.
-            Backend.GuidedEulerStep(z, posV, negV, GuidedEulerSpec.Lerp(gw, delta));
+            // v = gw·pos + (1−gw)·neg ; z = z + v·delta — in-place on the GPU-resident latent. Without guidance v is pos.
+            Backend.GuidedEulerStep(z, posV, negV ?? posV, GuidedEulerSpec.Lerp(gw, delta));
             posV.Dispose();
-            negV.Dispose();
+            negV?.Dispose();
 
             // Masked-inpaint blend: keep the unmasked region on the source's trajectory by re-mixing the source
             // with fresh noise at the step's new time sVal (sigma = 1 − t in Ideogram's t≈0-noise → t≈1-clean
@@ -477,8 +486,8 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             if (onProgress is not null)
             {
                 Tensor previewTokens = CopyTensor(z);
-                ApplyLatentNorm(previewTokens);
-                Tensor previewLatent = Unpatchify(previewTokens, gridH, gridW, _config.PatchSize);
+                Ideogram4LatentOps.ApplyLatentNorm(previewTokens);
+                Tensor previewLatent = Ideogram4LatentOps.Unpatchify(previewTokens, gridH, gridW, _config.PatchSize);
                 previewTokens.Dispose();
                 onProgress.Invoke(new GenerationProgress(steps - i, steps, stepSw.Elapsed.TotalMilliseconds)
                 {
@@ -502,7 +511,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             // Streamed path only, and exactly ONCE per step even though two windows are live: the mempool is
             // device-global, so a second trim in the same step would sync the stream again and find nothing.
             // Rationale and measurements live on BlockStreamingController.TrimAfterStep.
-            (condStreamer ?? uncondStreamer)?.TrimAfterStep();
+            if (streamers.Count > 0) streamers[0].TrimAfterStep();
         }
 
         if (condCache is not null)
@@ -521,32 +530,29 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // ── 6. Free DiT weights before VAE decode (skipped under vram.keepModels — the Flux.2 VAE decode
         // falls back to tiled if the resident DiTs leave too little room for the full-res im2col) ──
         Backend.Sync();
-        if (condStreamer is not null || uncondStreamer is not null)
+        if (streamers.Count > 0)
         {
             // Streamed path always tears down, regardless of KEEP_MODELS: nothing was fully resident to keep, and the
             // VAE decode needs the block window's VRAM back. Detach the hooks first so a later eager generation on
             // these same transformer instances does not call into a disposed controller.
-            _conditional.BeforeBlockForward = null;
-            _unconditional.BeforeBlockForward = null;
-            condStreamer?.EvictAll();
-            condStreamer?.Dispose();
-            uncondStreamer?.EvictAll();
-            uncondStreamer?.Dispose();
-            Backend.FreeWeights(_conditional.EnumerateSharedWeights());
-            Backend.FreeWeights(_unconditional.EnumerateSharedWeights());
+            foreach (Ideogram4Transformer transformer in _transformers) transformer.BeforeBlockForward = null;
+            foreach (BlockStreamingController streamer in streamers)
+            {
+                streamer.EvictAll();
+                streamer.Dispose();
+            }
+            foreach (Ideogram4Transformer transformer in _transformers) Backend.FreeWeights(transformer.EnumerateSharedWeights());
             _ditResident = false;
         }
         else if (!KeepModelsResident)
         {
-            Backend.FreeWeights(_conditional.EnumerateWeights());
-            Backend.FreeWeights(_unconditional.EnumerateWeights());
-            _ditResident = false;
+            FreeTransformers();
         }
 
         // ── 7. Latent un-normalize (fixed constants) + unpatchify → [1, 32, H/8, W/8] ──
         Stopwatch tailSw = Stopwatch.StartNew();
-        ApplyLatentNorm(z);
-        Tensor vaeIn = Unpatchify(z, gridH, gridW, _config.PatchSize);
+        Ideogram4LatentOps.ApplyLatentNorm(z);
+        Tensor vaeIn = Ideogram4LatentOps.Unpatchify(z, gridH, gridW, _config.PatchSize);
         z.Dispose();
         Logs.Verbose($"[Ideogram4] latent-norm + unpatchify in {tailSw.ElapsedMilliseconds}ms");
 
@@ -583,7 +589,67 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         return (rgb, width, height, seed);
     }
 
-    /// <summary>Builds the initial image-token latent <c>[1, nImg, 128]</c>. T2I: pure seeded noise (Ideogram's integrator starts at t≈0). Img2img: the source goes VAE-encode (<c>[1, 32, H/8, W/8]</c>, Flux2 scaling is identity) → 2×2 token patchify (inverse of <see cref="Unpatchify"/>) → inverse fixed-constant latent norm (<c>(x − Shift)/Scale</c>, inverse of <see cref="ApplyLatentNorm"/>) → <c>Img2ImgSetup.MixAtSigma</c> with fresh noise at <c>sigma = 1 − t(startIdx+1)</c> (Ideogram's <c>x_t = t·x0 + (1−t)·ε</c>).
+    private void FreeTransformers()
+    {
+        foreach (Ideogram4Transformer transformer in _transformers) Backend.FreeWeights(transformer.EnumerateWeights());
+        _ditResident = false;
+    }
+
+    /// <summary>The token grid of each reference image, after checking that this model and request can take them.</summary>
+    private (int Rows, int Columns)[] ReferenceGrids(IReadOnlyList<Tensor>? references, RegionalPlan? regionalPlan)
+    {
+        if (references is null || references.Count == 0) return [];
+        if (!_config.SupportsReferences)
+            throw new NotSupportedException("Ideogram 4 takes no reference images; only Ideogram 4.6 does.");
+        if (_vaeEncoder is null)
+            throw new InvalidOperationException("Reference images need a VaeEncoder. Construct the pipeline with the overload that accepts one.");
+        if (regionalPlan is not null)
+            throw new NotSupportedException("Regional prompting and reference images cannot be combined on Ideogram 4.6.");
+        int side = _config.RefPatchSize * _config.VaeScaleFactor;
+        (int Rows, int Columns)[] grids = new (int, int)[references.Count];
+        long tokens = 0;
+        for (int i = 0; i < grids.Length; i++)
+        {
+            int height = (int)references[i].Shape[2], width = (int)references[i].Shape[3];
+            if (height % side != 0 || width % side != 0)
+                throw new ArgumentException($"Reference image {i + 1} is {width}x{height}; its sides must be multiples of {side}.", nameof(references));
+            grids[i] = (height / side, width / side);
+            tokens += (long)grids[i].Rows * grids[i].Columns;
+        }
+        if (tokens > _config.MaxReferenceTokens)
+            throw new ArgumentException($"The reference images need {tokens} tokens; Ideogram 4.6 takes at most {_config.MaxReferenceTokens}.", nameof(references));
+        return grids;
+    }
+
+    /// <summary>VAE-encodes the references (posterior mean), packs each into 4×4-patch tokens in model space, and returns them as one host tensor <c>[1, tokens, refInChannels]</c>.</summary>
+    private Tensor? EncodeReferences(IReadOnlyList<Tensor>? references, (int Rows, int Columns)[] grids, int tokens)
+    {
+        if (grids.Length == 0) return null;
+        Stopwatch sw = Stopwatch.StartNew();
+        Tensor packed = new Tensor(new TensorShape(1, tokens, _config.RefInChannels), DType.F32);
+        try
+        {
+            Span<float> remaining = packed.AsSpan<float>();
+            for (int i = 0; i < grids.Length; i++)
+            {
+                using Tensor latent = _vaeEncoder!.Encode(Backend, references![i]);
+                using Tensor image = Ideogram4LatentOps.PatchifyToTokens(latent, grids[i].Rows, grids[i].Columns, _config.RefPatchSize);
+                Ideogram4LatentOps.ApplyInverseLatentNorm(image, _config.RefPatchSize);
+                image.AsReadOnlySpan<float>().CopyTo(remaining);
+                remaining = remaining[(int)image.ElementCount..];
+            }
+        }
+        catch
+        {
+            packed.Dispose();
+            throw;
+        }
+        Backend.FreeActivations();
+        Logs.Info($"[Ideogram4] {grids.Length} reference image(s) encoded in {sw.ElapsedMilliseconds}ms");
+        return packed;
+    }
+
+    /// <summary>Builds the initial image-token latent <c>[1, nImg, 128]</c>. T2I: pure seeded noise (Ideogram's integrator starts at t≈0). Img2img: the source goes VAE-encode (<c>[1, 32, H/8, W/8]</c>, Flux2 scaling is identity) → 2×2 token patchify (inverse of <see cref="Ideogram4LatentOps.Unpatchify"/>) → inverse fixed-constant latent norm (<c>(x − Shift)/Scale</c>, inverse of <see cref="Ideogram4LatentOps.ApplyLatentNorm"/>) → <c>Img2ImgSetup.MixAtSigma</c> with fresh noise at <c>sigma = 1 − t(startIdx+1)</c> (Ideogram's <c>x_t = t·x0 + (1−t)·ε</c>).
     /// <para>When <paramref name="keepSourceLatent"/> is true (masked inpaint), the clean normalized source tokens
     /// are returned alongside for the per-step blend. Caller disposes both. Source is null for t2i and plain
     /// img2img.</para></summary>
@@ -601,9 +667,9 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         vaeEncSw.Stop();
         Logs.Info($"VAE encode done in {vaeEncSw.ElapsedMilliseconds}ms");
 
-        Tensor sourceTokens = PatchifyToTokens(sourceVae, gridH, gridW, _config.PatchSize);   // [1, nImg, 128]
+        Tensor sourceTokens = Ideogram4LatentOps.PatchifyToTokens(sourceVae, gridH, gridW, _config.PatchSize);   // [1, nImg, 128]
         sourceVae.Dispose();
-        ApplyInverseLatentNorm(sourceTokens);
+        Ideogram4LatentOps.ApplyInverseLatentNorm(sourceTokens);
 
         Tensor z = new Tensor(tokenShape, DType.F32);
         float tStart = schedule.Map(grid[startIdx + 1]);
@@ -615,62 +681,6 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         }
         sourceTokens.Dispose();
         return (z, null);
-    }
-
-    /// <summary>Inverse of <see cref="ApplyLatentNorm"/>, in-place: <c>z[...,c] = (z[...,c] − Shift[c]) / Scale[c]</c> — maps a VAE-space packed latent into the token space the transformers denoise.</summary>
-    private static void ApplyInverseLatentNorm(Tensor z)
-    {
-        int channels = (int)z.Shape[2];
-        if (channels != Ideogram4LatentNorm.Channels)
-            throw new InvalidOperationException($"Latent channels {channels} != {Ideogram4LatentNorm.Channels}.");
-        long tokens = z.Shape[0] * z.Shape[1];
-        float* zp = (float*)z.DataPointer;
-        float[] scale = Ideogram4LatentNorm.Scale;
-        float[] shift = Ideogram4LatentNorm.Shift;
-        for (long tok = 0; tok < tokens; tok++)
-        {
-            long baseOff = tok * channels;
-            for (int c = 0; c < channels; c++)
-                zp[baseOff + c] = (zp[baseOff + c] - shift[c]) / scale[c];
-        }
-    }
-
-    /// <summary>Inverse of <see cref="Unpatchify"/>: VAE latent <c>[1, aeC, gridH·patch, gridW·patch]</c> → packed token latent <c>[1, gridH·gridW, patch²·aeC]</c> with feature <c>f = p1·(aeC·patch) + p2·aeC + ae</c>.</summary>
-    private static Tensor PatchifyToTokens(Tensor vaeLatent, int gridH, int gridW, int patch)
-    {
-        int aeC = (int)vaeLatent.Shape[1];
-        int inH = (int)vaeLatent.Shape[2];
-        int inW = (int)vaeLatent.Shape[3];
-        if (inH != gridH * patch || inW != gridW * patch)
-            throw new ArgumentException(
-                $"VAE latent {inH}x{inW} does not match token grid {gridH}x{gridW} at patch {patch}.", nameof(vaeLatent));
-        int packedC = aeC * patch * patch;
-        Tensor tokens = new Tensor(new TensorShape(1, (long)gridH * gridW, packedC), DType.F32);
-        float* src = (float*)vaeLatent.DataPointer;
-        float* dst = (float*)tokens.DataPointer;
-        for (int gh = 0; gh < gridH; gh++)
-        {
-            for (int gw = 0; gw < gridW; gw++)
-            {
-                long token = (long)gh * gridW + gw;
-                long dstBase = token * packedC;
-                for (int p1 = 0; p1 < patch; p1++)
-                {
-                    for (int p2 = 0; p2 < patch; p2++)
-                    {
-                        int srcH = gh * patch + p1;
-                        int srcW = gw * patch + p2;
-                        for (int ae = 0; ae < aeC; ae++)
-                        {
-                            int f = p1 * (aeC * patch) + p2 * aeC + ae;
-                            long srcOff = ((long)ae * inH + srcH) * inW + srcW;
-                            dst[dstBase + f] = src[srcOff];
-                        }
-                    }
-                }
-            }
-        }
-        return tokens;
     }
 
     /// <summary>Places encoded base text features <c>[1, numText, D]</c> (and any regional features) into a <c>[1, seqLen, D]</c> tensor: base text at the front, region features immediately after, zeros in any remainder.</summary>
@@ -725,32 +735,6 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         return (cursor, ranges, masks);
     }
 
-    /// <summary>Builds <c>[1, L, 3]</c> MRoPE positions: text tokens <c>(i, i, i)</c>; image tokens <c>(0, row, col) + IMAGE_POSITION_OFFSET</c>.</summary>
-    private static Tensor BuildPositionIds(int numText, int gridH, int gridW)
-    {
-        int numImg = gridH * gridW;
-        int seqLen = numText + numImg;
-        Tensor pos = new Tensor(new TensorShape(1, seqLen, 3), DType.F32);
-        float* p = (float*)pos.DataPointer;
-        for (int t = 0; t < numText; t++)
-        {
-            long off = (long)t * 3;
-            p[off + 0] = t;
-            p[off + 1] = t;
-            p[off + 2] = t;
-        }
-        for (int idx = 0; idx < numImg; idx++)
-        {
-            int row = idx / gridW;
-            int col = idx % gridW;
-            long off = (long)(numText + idx) * 3;
-            p[off + 0] = ImagePositionOffset;
-            p[off + 1] = ImagePositionOffset + row;
-            p[off + 2] = ImagePositionOffset + col;
-        }
-        return pos;
-    }
-
     /// <summary>Slices the image-token rows <c>[numText..L)</c> out of a <c>[1, L, 3]</c> position tensor into <c>[1, numImg, 3]</c>.</summary>
     private static Tensor SliceImagePositions(Tensor posIds, int numText, int numImg)
     {
@@ -762,26 +746,20 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         return outP;
     }
 
-    private static int[] BuildIndicator(int numText, int numImg)
-    {
-        int[] ind = new int[numText + numImg];
-        for (int t = 0; t < numText; t++) ind[t] = LlmTokenIndicator;
-        for (int i = 0; i < numImg; i++) ind[numText + i] = OutputImageIndicator;
-        return ind;
-    }
-
     /// <summary>Builds (or returns the cached) MRoPE position tensors for the given layout. Reusing the same tensor references across generations keeps both transformers' cos/sin caches warm.</summary>
-    private (Tensor PosIds, Tensor PosIdsImageOnly) GetOrBuildPositionIds(int numText, int gridH, int gridW)
+    private (Tensor PosIds, Tensor PosIdsImageOnly) GetOrBuildPositionIds(int numText, (int Rows, int Columns)[] references, int gridH, int gridW)
     {
-        if (_cachedPosIds is not null && _cachedPosIdsImageOnly is not null && _cachedPosKey == (numText, gridH, gridW))
+        string referenceKey = string.Join(',', references);
+        if (_cachedPosIds is not null && _cachedPosIdsImageOnly is not null && _cachedPosKey == (numText, referenceKey, gridH, gridW))
         {
             return (_cachedPosIds, _cachedPosIdsImageOnly);
         }
         _cachedPosIds?.Dispose();
         _cachedPosIdsImageOnly?.Dispose();
-        _cachedPosIds = BuildPositionIds(numText, gridH, gridW);
-        _cachedPosIdsImageOnly = SliceImagePositions(_cachedPosIds, numText, gridH * gridW);
-        _cachedPosKey = (numText, gridH, gridW);
+        _cachedPosIds = Ideogram4SequenceLayout.BuildPositionIds(numText, references, gridH, gridW);
+        int imageTokens = gridH * gridW;
+        _cachedPosIdsImageOnly = SliceImagePositions(_cachedPosIds, (int)_cachedPosIds.Shape[1] - imageTokens, imageTokens);
+        _cachedPosKey = (numText, referenceKey, gridH, gridW);
         return (_cachedPosIds, _cachedPosIdsImageOnly);
     }
 
@@ -827,24 +805,6 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             Logs.Info($"[Ideogram4] VRAM {stage}: {(totalB - freeB) / 1073741824.0:F1}/{totalB / 1073741824.0:F1} GiB used ({freeB / 1073741824.0:F1} free)");
     }
 
-    /// <summary>Applies the fixed per-channel latent norm in-place: <c>z[...,c] = z[...,c]·Scale[c] + Shift[c]</c> on a <c>[1, nImg, 128]</c> packed latent.</summary>
-    private void ApplyLatentNorm(Tensor z)
-    {
-        int channels = (int)z.Shape[2];
-        if (channels != Ideogram4LatentNorm.Channels)
-            throw new InvalidOperationException($"Latent channels {channels} != {Ideogram4LatentNorm.Channels}.");
-        long tokens = z.Shape[0] * z.Shape[1];
-        float* zp = (float*)z.DataPointer;
-        float[] scale = Ideogram4LatentNorm.Scale;
-        float[] shift = Ideogram4LatentNorm.Shift;
-        for (long tok = 0; tok < tokens; tok++)
-        {
-            long baseOff = tok * channels;
-            for (int c = 0; c < channels; c++)
-                zp[baseOff + c] = zp[baseOff + c] * scale[c] + shift[c];
-        }
-    }
-
     /// <summary>Copies an F32 tensor for non-mutating preview transforms without evicting the working device tensor.</summary>
     private Tensor CopyTensor(Tensor source)
     {
@@ -871,9 +831,9 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
 
         long avail = Backend.StreamingCache!.QueryAvailableWeightCacheBytes(activationReserve);
         long perBlock = blocks.Length > 0 ? blocks[0].EstimatedWeightBytes : 0;
-        // Budget is split across the two live windows, hence the /2; -2 covers the transient overlap where block
-        // N+1 becomes resident before N-1 is evicted. Cap at 1 rather than Flux's 2 for the same reason.
-        int prefetchAhead = PrefetchDepth.Choose(avail / 2, perBlock, maxDepth: 1);
+        // The budget is split across the live windows. With two of them the depth stays at 1 rather than Flux's 2, to
+        // leave room for the overlap where block N+1 becomes resident before N-1 is evicted.
+        int prefetchAhead = PrefetchDepth.Choose(avail / _transformers.Length, perBlock, maxDepth: _transformers.Length == 1 ? 2 : 1);
 
         BlockStreamingController streamer = new BlockStreamingController(
             Backend.StreamingCache, blocks, prefetchAhead: prefetchAhead, retainBehind: 0, backend: Backend);
@@ -897,40 +857,5 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         long residualBytes = (long)seqLen * embDim * 4;          // F32 block input
         long scratch = swiGluBytes + swiGluOutBytes + qkvBytes + multiHeadBytes + normedBytes + residualBytes;
         return scratch + 1024L * 1024 * 1024;
-    }
-
-    /// <summary>Unpatchifies the packed token latent <c>[1, nImg, patch²·aeC]</c> → <c>[1, aeC, gridH·patch, gridW·patch]</c> (upstream <c>view(B,gh,gw,p,p,ae).permute(0,5,1,3,2,4)</c>). For packed feature <c>f</c>: <c>ae = f % aeC, p2 = (f/aeC) % patch, p1 = f / (aeC·patch)</c>.</summary>
-    private static Tensor Unpatchify(Tensor z, int gridH, int gridW, int patch)
-    {
-        int packedC = (int)z.Shape[2];
-        int aeC = packedC / (patch * patch);
-        int outH = gridH * patch;
-        int outW = gridW * patch;
-        Tensor outT = new Tensor(new TensorShape(1, aeC, outH, outW), DType.F32);
-        float* src = (float*)z.DataPointer;
-        float* dst = (float*)outT.DataPointer;
-        for (int gh = 0; gh < gridH; gh++)
-        {
-            for (int gw = 0; gw < gridW; gw++)
-            {
-                long token = (long)gh * gridW + gw;
-                long srcBase = token * packedC;
-                for (int p1 = 0; p1 < patch; p1++)
-                {
-                    for (int p2 = 0; p2 < patch; p2++)
-                    {
-                        int dstH = gh * patch + p1;
-                        int dstW = gw * patch + p2;
-                        for (int ae = 0; ae < aeC; ae++)
-                        {
-                            int f = p1 * (aeC * patch) + p2 * aeC + ae;
-                            long dstOff = ((long)ae * outH + dstH) * outW + dstW;
-                            dst[dstOff] = src[srcBase + f];
-                        }
-                    }
-                }
-            }
-        }
-        return outT;
     }
 }

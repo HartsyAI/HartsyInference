@@ -842,8 +842,9 @@ Vulkan: 1024², img2img, inpaint, regions, LoRA, the GGUF checkpoint, a card whe
 - **What it has that Klein 4B does not:** reference editing with one photo; the output is the photo's size, at most 1 MP. An init image sent without a mode
   (SwarmUI's Init Image) is therefore a reference edit here, with its creativity ignored, where Klein 4B starts from the noised photo.
 - **What Klein 4B has that it does not:** strength-based image-to-image, inpaint, regions, seamless tiling, variation seed and the refiner (refused by name),
-  and per-step prompt scheduling (`<alternate:>` and `<fromto:>` collapse to their first value). `<segment:>` refinement needs inpaint, so it fails after the
-  base picture. Adding image-to-image and inpaint is a [ROADMAP](ROADMAP.md#6-diffusion--acceleration) item.
+  and per-step prompt scheduling (`<alternate:>` and `<fromto:>` collapse to their first value). `<segment:>` refinement needs inpaint, so it is
+  refused too, as is a `<region:>` or `<object:>` tag, before anything loads. That includes prompts whose refinement would have been skipped (no CLIPSeg
+  model, no match), which used to return the unrefined picture. Adding image-to-image and inpaint is a [ROADMAP](ROADMAP.md#6-diffusion--acceleration) item.
 - **Speed (1024², 26 of 32 blocks streamed, through the HTTP API).** Denoise and decode: distilled 24.5 s at 4 steps and 46.4 s at 8; a 4-step edit 39.8 s;
   base 547 s at 50 steps and 313 s at 28, CFG 4 (two passes a step). A new prompt adds about 47 s for the text encoder. Highest `memory.used` on the card
   11,273 MiB. The process commits about 31 GB of host memory and the 48 GB host was short of RAM during these runs, so they are slow-side times.

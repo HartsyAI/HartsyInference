@@ -1,5 +1,6 @@
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Multimodal;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -53,5 +54,51 @@ public sealed class VisionAnswerTests
         (string reasoning, string content) = TextService.SplitVisionReasoning("Let me describe the bus", reasoningOpen: true, stoppedOnToken: false);
         Assert.Equal("Let me describe the bus", reasoning);
         Assert.Equal("", content);
+    }
+
+    private static (TextService.GenOutcome Outcome, List<TextChunk> Chunks) Outcome(string raw, bool open, bool stopped, bool stream)
+    {
+        List<TextChunk> chunks = [];
+        TextService.GenOutcome outcome = TextService.VisionOutcome(
+            new VisionGeneration(raw, stopped) { PromptTokens = 610, Tokens = 125 }, open, stream ? chunks.Add : null);
+        return (outcome, chunks);
+    }
+
+    /// <summary>The non-streamed result carries the reasoning (the API's <c>reasoning_content</c>), the content has none of it, and a streamed
+    /// reply gives the same two texts as a reasoning chunk, then a content chunk.</summary>
+    [Fact]
+    public void AReasonedImageReply_ReturnsItsReasoningSeparately_StreamedAndNot()
+    {
+        const string Raw = "The picture shows an astronaut.\n</think>\n\nAn astronaut on a horse.";
+        (TextService.GenOutcome plain, _) = Outcome(Raw, open: true, stopped: true, stream: false);
+        (TextService.GenOutcome streamed, List<TextChunk> chunks) = Outcome(Raw, open: true, stopped: true, stream: true);
+
+        Assert.Equal("The picture shows an astronaut.", plain.Reasoning);
+        Assert.Equal("An astronaut on a horse.", plain.Text);
+        Assert.Equal((610, 125), (plain.PromptTokens, plain.CompletionTokens));
+        Assert.Equal(plain, streamed);
+        Assert.Equal([TextChunkKind.Reasoning, TextChunkKind.Chunk], chunks.Select(c => c.Kind));
+        Assert.Equal((plain.Reasoning, plain.Text), (chunks[0].Text, chunks[1].Text));
+    }
+
+    [Fact]
+    public void AnImageReplyWithThinkingOff_HasNoReasoning()
+    {
+        (TextService.GenOutcome outcome, List<TextChunk> chunks) = Outcome("An astronaut.", open: false, stopped: true, stream: true);
+
+        Assert.Equal("", outcome.Reasoning);
+        Assert.Equal("An astronaut.", outcome.Text);
+        Assert.Equal([TextChunkKind.Chunk], chunks.Select(c => c.Kind));
+    }
+
+    [Fact]
+    public void AReasoningBlockThatNeverCloses_IsReasoningWhenTheBudgetRanOut_AndContentOnAStop()
+    {
+        (TextService.GenOutcome cut, List<TextChunk> chunks) = Outcome("Let me look at the picture", open: true, stopped: false, stream: true);
+        Assert.Equal(("Let me look at the picture", "", StopReason.Length), (cut.Reasoning, cut.Text, cut.Stop));
+        Assert.Equal(TextChunkKind.Reasoning, chunks[0].Kind);
+
+        (TextService.GenOutcome stopped, _) = Outcome("An astronaut.", open: true, stopped: true, stream: false);
+        Assert.Equal(("", "An astronaut."), (stopped.Reasoning, stopped.Text));
     }
 }

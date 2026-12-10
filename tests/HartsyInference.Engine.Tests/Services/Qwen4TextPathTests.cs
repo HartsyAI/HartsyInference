@@ -1,19 +1,31 @@
+using System.Collections.Concurrent;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.PlacementChecks;
+using HartsyInference.Engine.Tests.Qwen4;
+using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>The qwen4exp (Qwen4-35B-A3B) GGUF on the Text path: the layer split the engine plans from the header and each device's budget, the refusals
 /// by name, the PLE width in the memory estimate, and a chat reply through <see cref="TextService"/> on the CPU.</summary>
+[Collection(GlobalLogSink.Name)]
 public sealed class Qwen4TextPathTests : IDisposable
 {
     private const long Gib = 1L << 30;
@@ -567,23 +579,279 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.True(result.PrefillMilliseconds > 0, "the SSM route reported no prefill time, so the CLI and the API cannot report a speed");
     }
 
+    /// <summary>Without its mmproj sidecar the model has no tower, so an image is refused by name rather than dropped.</summary>
     [Qwen4TinyFact]
-    public async Task ImageInput_IsRefusedByNameOnTheTextPath()
+    public async Task ImageInput_WithoutASidecar_IsRefusedByName()
     {
-        string path = WriteTokenizedTiny();
+        string path = WriteTokenizedTiny(withMrope: true);
         using InferenceEngine engine = new("cpu");
         ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
-        TextRequest request = new()
+
+        Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => engine.Text.GenerateAsync(spec, ImageRequest("cpu")));
+
+        Assert.False(TextService.InputCapabilities(path).Images);
+        Assert.Contains("needs its Qwen3-VL mmproj sidecar", ex.Message);
+    }
+
+    /// <summary>The tiny trunk with a synthetic Qwen3-VL mmproj beside it: the sidecar loads, the capability reports images, and an image
+    /// request runs through the text service's Qwen4 image path on the CPU.</summary>
+    [Qwen4TinyFact]
+    public async Task ImageInput_WithItsSidecar_RunsThroughTextServiceOnTheCpu()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        ConcurrentQueue<string> log = new();
+        Logs.SetLogger((_, message) => log.Enqueue(message));
+        TextResult result, textOnly;
+        TextUsage streamed = default;
+        try
         {
-            Messages = [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [new ImageData { Rgb = new byte[8 * 8 * 3], Width = 8, Height = 8 }] }],
-            Device = "cpu",
-            Temperature = 0,
-            MaxTokens = 2,
+            result = await engine.Text.GenerateAsync(spec, ImageRequest("cpu"));
+            await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, ImageRequest("cpu")))
+                if (chunk.Kind == TextChunkKind.Usage) streamed = chunk.Usage!.Value;
+            textOnly = await engine.Text.GenerateAsync(spec, ImageRequest("cpu") with { Messages = [new TextMessage { Role = TextRole.User, Content = "what is this?" }] });
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+
+        // The random tiny trunk's reply ids decode to no text (filler vocabulary), so the checks are that the image went through the tower and
+        // the prefill (an 8x8 picture resizes to the 256x256 lower bound, a merged 8x8 grid of 64 placeholders) and that the generated ids are
+        // counted as ids, not re-read from the empty text.
+        Assert.True(TextService.InputCapabilities(path).Images);
+        Assert.True(result.CompletionTokens >= 1, $"the image route reported {result.CompletionTokens} completion tokens (stop {result.Stop})");
+        if (result.Stop == StopReason.Length) Assert.Equal(ImageRequest("cpu").MaxTokens, result.CompletionTokens);
+        Assert.Contains(log, m => m.Contains("vision 'mmproj-tiny-qwen4exp-f32.gguf'", StringComparison.Ordinal));
+        Assert.Contains(log, m => m.Contains("[Qwen4VlGenerator] image grid 8x8 (64 tokens)", StringComparison.Ordinal));
+
+        // The reported prompt length is the row count the prefill consumed (the generator logs it): the text tokens plus the 64 image rows.
+        int prefilled = int.Parse(System.Text.RegularExpressions.Regex.Match(
+            log.First(m => m.Contains("[Qwen4VlGenerator] image grid", StringComparison.Ordinal)), @"prompt (\d+) tokens").Groups[1].Value);
+        Assert.Equal(prefilled, result.PromptTokens);
+        Assert.True(result.PromptTokens > textOnly.PromptTokens + 60, $"image prompt {result.PromptTokens} vs text-only {textOnly.PromptTokens}");
+        Assert.Equal(result.PromptTokens, streamed.PromptTokens);
+        Assert.Equal(result.CompletionTokens, streamed.CompletionTokens);
+    }
+
+    /// <summary>The GGUF mmproj tower and the image prefill on CUDA against the CPU (F32 both sides; tolerance 1e-3, stated before the run): the
+    /// synthetic Qwen3-VL tower's rows, then <see cref="Qwen4SsmModel.PrefillWithImages"/> logits on the tokenized tiny trunk. Then an image
+    /// request runs through the text service on cuda:0. Control: blank image rows move the logits.</summary>
+    [Qwen4TinyCudaFact]
+    [Trait("Category", "GpuIntegration")]
+    public async Task Cuda_GgufTowerAndImagePrefill_MatchTheCpu_AndRunThroughTextService()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        string mmproj = Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf");
+        WriteTinyMmproj(mmproj, TinyHidden);
+        byte[] rgb = BlankImage().Rgb;
+        float[] cpuRows, cpuLogits;
+        using (IBackend cpu = new CpuBackend()) (cpuRows, cpuLogits, _) = ImagePrefill(cpu, path, mmproj, rgb);
+        float[] rows, logits, blank;
+        using (CudaBackend cuda = GpuDevices.OpenCuda()) (rows, logits, blank) = ImagePrefill(cuda, path, mmproj, rgb);
+        Qwen4VisionParityTests.AssertClose("GGUF tower rows, CUDA vs CPU", cpuRows, rows, 1e-3f);
+        Qwen4VisionParityTests.AssertClose("image prefill logits, CUDA vs CPU", cpuLogits, logits, 1e-3f);
+        float moved = 0;
+        for (int i = 0; i < blank.Length; i++) moved = Math.Max(moved, MathF.Abs(blank[i] - logits[i]));
+        Assert.True(moved > 1e-3f, $"blank image rows moved the logits by only {moved:E3}; the image control has no power");
+
+        using InferenceEngine engine = new("cuda:0");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        ConcurrentQueue<string> log = new();
+        Logs.SetLogger((_, message) => log.Enqueue(message));
+        try
+        {
+            TextResult result = await engine.Text.GenerateAsync(spec, ImageRequest("cuda:0"));
+            Assert.True(result.CompletionTokens >= 1, "the CUDA image route produced no reply token");
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+        Assert.Contains(log, m => m.Contains("[Qwen4VlGenerator] image grid 8x8 (64 tokens)", StringComparison.Ordinal));
+    }
+
+    /// <summary>The GGUF tower's rows for <paramref name="rgb"/> (8x8) on <paramref name="backend"/>, and the tokenized tiny trunk's next-token
+    /// logits for a prompt that holds them, then for the same prompt with blank rows.</summary>
+    private static (float[] Rows, float[] Logits, float[] Blank) ImagePrefill(IBackend backend, string path, string mmproj, byte[] rgb)
+    {
+        const int ImagePad = 248056;
+        using Qwen3VlEncoder tower = Qwen3VlEncoder.Load(mmproj);
+        using Tensor px = tower.PreprocessImage(rgb, 8, 8);
+        Qwen4ImageFeatures features = Qwen4VisionInput.Encode(backend, tower, px, tower.PatchSize, tower.Merge);
+        int[] ids = [248053, .. Enumerable.Repeat(ImagePad, features.Tokens), 248054, 104, 105];
+        int[] positions = MRopePositions.Build(ids, ImagePad, [features.Grid], out _);
+        bool device = !backend.Device.IsCpu;
+        using SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ResidentWeights = device, PreloadExperts = device });
+        Qwen4SsmModel model = (Qwen4SsmModel)ssm.Model;
+        float[] logits = model.PrefillWithImages(ids, ImagePad, features.Rows, positions);
+        float[] blank = model.PrefillWithImages(ids, ImagePad, new float[features.Rows.Length], positions);
+        return (features.Rows, logits, blank);
+    }
+
+    /// <summary>A Qwen3-VL sidecar beside the model changes nothing a load plans: the split plan (ranges, which stages cache their experts, each
+    /// cache's budget, the byte split behind the stage lines), the planner's demand and its single-card resident and offload decisions with
+    /// their expert budget, the resident load's options and the expert-cache size. The capability probe still reports images.</summary>
+    [Qwen4TinyFact]
+    public void Placement_WithTheSidecar_IsByteIdenticalToWithout()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        const int Context = 4096;
+        Snapshot without = PlanSnapshot(path, Context);
+        Assert.False(TextService.InputCapabilities(path).Images);
+
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        Snapshot with = PlanSnapshot(path, Context);
+
+        Assert.True(TextService.InputCapabilities(path).Images);
+        Assert.Equal(without.Split, with.Split);
+        Assert.Equal(without.Demand, with.Demand);
+        Assert.Equal(without.Decisions, with.Decisions);
+        Assert.Equal(TextService.Qwen4ResidentLoadOptions(Context), new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = Context });
+        Assert.Equal(3L << 30, TextService.Qwen4ExpertCacheBudget((3L << 30) + Mib, -1));
+        Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
+    }
+
+    /// <summary>Everything a load plans from the model's file: the split over two devices at a roomy and a tight budget, the planner's demand, and
+    /// its decisions for one roomy and one tight card.</summary>
+    private static Snapshot PlanSnapshot(string path, int context)
+    {
+        using GgufLoader header = new();
+        header.Load(path);
+        int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
+        List<string> split = [];
+        foreach (long budget in (long[])[8 * Gib, 512 * Mib + 2 * Mib])
+        {
+            try
+            {
+                (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] cache, long[] dense, long[] expert, long head) =
+                    TextService.PlanQwen4SplitFor(header, layers, ["cuda:0", "cuda:1"], [budget, budget], context);
+                split.Add(string.Join(";", plan.Select(s => $"{s.Device}[{s.StartLayer},{s.EndLayer})")) + $"|{string.Join(",", offloaded)}"
+                    + $"|{string.Join(",", cache)}|{string.Join(",", dense)}|{string.Join(",", expert)}|{head}");
+            }
+            catch (NotSupportedException ex)
+            {
+                split.Add("refused: " + ex.Message);
+            }
+        }
+        TextPlacementDemand demand = TextPlacementDemandReader.FromGguf(path, context, includeRedundantSplits: false, kvF16: false);
+        List<string> decisions = [];
+        foreach (long free in (long[])[24 * Gib, demand.DenseBytes + demand.KvBytesPerToken * context + (1536 + 600) * Mib])
+        {
+            foreach (TextPlacementMode mode in (TextPlacementMode[])[TextPlacementMode.Auto, TextPlacementMode.Offload])
+            {
+                TextPlacement p = TextPlacementPlanner.Plan(demand, [new TextPlacementDevice("cuda:0", free)], 64 * Gib, mode);
+                decisions.Add($"{p.Mode}|{p.Feasible}|{p.ExpertBudgetBytes}|{p.RequiredBytes}|{p.Reason}");
+            }
+        }
+        return new Snapshot(string.Join("\n", split), demand, string.Join("\n", decisions));
+    }
+
+    private sealed record Snapshot(string Split, TextPlacementDemand Demand, string Decisions);
+
+    /// <summary>The SSM backbone loads only a Qwen3-VL tower, so a sidecar of another projector type reports no image input; the same
+    /// sidecar as Qwen3-VL does.</summary>
+    [Qwen4TinyFact]
+    public void Capabilities_ASidecarThatIsNotQwen3Vl_ReportsNoImages()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        string mmproj = Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf");
+        WriteTinyMmproj(mmproj, TinyHidden, projectorType: "qwen2vl_merger");
+        Assert.False(TextService.InputCapabilities(path).Images);
+
+        WriteTinyMmproj(mmproj, TinyHidden);
+        Assert.True(TextService.InputCapabilities(path).Images);
+    }
+
+    /// <summary>A second image is refused by name: the Qwen4 image path takes one per request.</summary>
+    [Fact]
+    public void VisionMessages_TwoImages_AreRefusedByName()
+    {
+        TextRequest request = ImageRequest("cpu") with
+        {
+            Messages = [.. ImageRequest("cpu").Messages, new TextMessage { Role = TextRole.User, Content = "and this?", Images = [BlankImage()] }],
         };
 
-        Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => engine.Text.GenerateAsync(spec, request));
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => TextService.Qwen4VisionMessages(request));
 
-        Assert.Contains("Qwen4 (qwen4exp) image input is not built yet", ex.Message);
+        Assert.Contains("one image per request", ex.Message);
+    }
+
+    /// <summary>The image becomes block 0 ahead of its turn's text, and the system prompt leads the conversation.</summary>
+    [Fact]
+    public void VisionMessages_PutTheImageAheadOfItsText()
+    {
+        TextRequest request = ImageRequest("cpu") with { SystemPrompt = "be brief" };
+
+        IReadOnlyList<LLM.ChatTemplates.ChatMessage> messages = TextService.Qwen4VisionMessages(request);
+
+        Assert.Equal(["system", "user"], messages.Select(m => m.Role));
+        Assert.Equal("be brief", messages[0].Content);
+        LLM.ChatTemplates.ContentBlock[] blocks = [.. messages[1].Blocks!];
+        Assert.Equal(new LLM.ChatTemplates.ImageBlock(0), blocks[0]);
+        Assert.Equal(new LLM.ChatTemplates.TextBlock("what is this?"), blocks[1]);
+    }
+
+    /// <summary>The image route reads the effort as the text route does: <c>max</c> renders xhigh and <c>low</c> renders low, an effort alone asks for
+    /// thinking, an explicit thinking-off drops it, and a numeric effort is refused by name.</summary>
+    [Theory]
+    [InlineData(null, 100, "xhigh")]
+    [InlineData(null, 50, "low")]
+    [InlineData(null, 75, "high")]
+    [InlineData(true, null, "high")]
+    [InlineData(false, 100, "off")]
+    [InlineData(null, null, "off")]
+    public void ImageEffort_RendersAsTheTextRouteDoes(bool? enableThinking, int? effort, string rendered) =>
+        Assert.Equal(rendered, Qwen4ConversationEncoder.EffortOf(
+            LLM.ChatTemplates.ChatTemplateEncoderAdapter.Options(addGenerationPrompt: true, enableThinking, tools: null, effort)));
+
+    /// <summary>Through the text service: an effort with no thinking switch opens the reasoning block, thinking off with an effort does not, and
+    /// a numeric effort is refused by name.</summary>
+    [Qwen4TinyFact]
+    public async Task ImageInput_ReasoningEffort_ReachesThePrompt()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
+        ConcurrentQueue<string> log = new();
+        Logs.SetLogger((_, message) => log.Enqueue(message));
+        try
+        {
+            async Task<string> Run(bool? thinking, int? effort)
+            {
+                log.Clear();
+                await engine.Text.GenerateAsync(spec, ImageRequest("cpu") with { EnableThinking = thinking, ReasoningEffort = effort });
+                return log.Last(m => m.Contains("[Qwen4VlGenerator] image grid", StringComparison.Ordinal));
+            }
+
+            Assert.Contains("reasoning open True", await Run(null, 100));
+            Assert.Contains("reasoning open False", await Run(false, 100));
+            Assert.Contains("reasoning open False", await Run(null, null));
+            Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => Run(null, 60));
+            Assert.Contains("Qwen4 reasoning effort 60 is refused by name", ex.ToString());
+        }
+        finally
+        {
+            Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
+        }
+    }
+
+    private static TextRequest ImageRequest(string device) => new()
+    {
+        Messages = [new TextMessage { Role = TextRole.User, Content = "what is this?", Images = [BlankImage()] }],
+        Device = device,
+        Temperature = 0,
+        MaxTokens = 2,
+    };
+
+    private static ImageData BlankImage()
+    {
+        byte[] rgb = new byte[8 * 8 * 3];
+        for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)(i * 37);
+        return new ImageData { Rgb = rgb, Width = 8, Height = 8 };
     }
 
     /// <summary>Runs only when the tiny qwen4exp fixture is in the repository; otherwise the test reports a skip with the reason.</summary>
@@ -593,6 +861,18 @@ public sealed class Qwen4TextPathTests : IDisposable
         {
             if (!File.Exists(TinyGgufPath()))
                 Skip = "SKIPPED: tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is not in the repository.";
+        }
+    }
+
+    /// <summary>As <see cref="Qwen4TinyFactAttribute"/>, and also skipped, never passed, without a usable CUDA device.</summary>
+    private sealed class Qwen4TinyCudaFactAttribute : FactAttribute
+    {
+        public Qwen4TinyCudaFactAttribute()
+        {
+            if (!File.Exists(TinyGgufPath()))
+                Skip = "SKIPPED: tests/HartsyInference.LLM.Tests/Fixtures/Qwen4/tiny_gguf/tiny_qwen4exp_f32.gguf is not in the repository.";
+            else if (GpuDevices.CudaFailure is { } failure)
+                Skip = $"SKIPPED: no usable CUDA device ({failure}).";
         }
     }
 
@@ -612,7 +892,8 @@ public sealed class Qwen4TextPathTests : IDisposable
     /// <summary>Writes a copy of the tiny fixture with an embedded byte-level tokenizer: every byte is a token, "hi" merges, and the chat encoder's control ids
     /// are the real Qwen4 ones. The token embedding and lm_head are widened to <see cref="Vocab"/> rows with small deterministic values, so the chat
     /// template's ids index real rows. The reply is not checked for content, only that the path runs.</summary>
-    private string WriteTokenizedTiny()
+    /// <param name="withMrope">Adds <c>rope.dimension_sections</c> over the tiny trunk's two rotary pairs, which an image prompt needs.</param>
+    private string WriteTokenizedTiny(bool withMrope = false)
     {
         Directory.CreateDirectory(_root);
         string path = Path.Combine(_root, "tiny_qwen4exp_tokenized_f32.gguf");
@@ -624,6 +905,7 @@ public sealed class Qwen4TextPathTests : IDisposable
         using (GgufWriter writer = new(path))
         {
             CopyMetadata(writer, source.Metadata);
+            if (withMrope) writer.SetMetadata("qwen4exp.rope.dimension_sections", new[] { 1, 1, 0, 0 });
             writer.SetMetadata("tokenizer.ggml.model", "gpt2");
             writer.SetMetadata("tokenizer.ggml.tokens", Vocabulary());
             writer.SetMetadata("tokenizer.ggml.merges", new[] { "h i" });
@@ -684,7 +966,70 @@ public sealed class Qwen4TextPathTests : IDisposable
         tokens[256] = "hi";
         for (int i = 257; i < Vocab; i++) tokens[i] = $"<unused{i}>";
         foreach ((string token, int id) in Qwen4ChatEncoder.Specials) tokens[id] = token;
+        tokens[248053] = "<|vision_start|>";
+        tokens[248054] = "<|vision_end|>";
+        tokens[248056] = "<|image_pad|>";
         return tokens;
+    }
+
+    /// <summary>The tiny trunk's hidden width, which the synthetic tower projects to.</summary>
+    private const int TinyHidden = 64;
+
+    /// <summary>Writes a one-block Qwen3-VL mmproj (<c>qwen3vl_merger</c>, hidden 32, patch 16, merge 2) projecting to <paramref name="projection"/>,
+    /// with small deterministic weights. Shapes are the real mmproj's in row-major order (the writer reverses them into the ggml header).</summary>
+    internal static void WriteTinyMmproj(string path, int projection, string projectorType = "qwen3vl_merger")
+    {
+        const int H = 32, Inter = 64, Patch = 16, Merge = 2, Grid = 8;
+        int mergeDim = H * Merge * Merge;
+        Random rng = new(11);
+        using GgufWriter writer = new(path);
+        writer.SetMetadata("general.architecture", "clip");
+        writer.SetMetadata("clip.projector_type", projectorType);
+        writer.SetMetadata("clip.has_vision_encoder", true);
+        writer.SetMetadata("clip.vision.embedding_length", (uint)H);
+        writer.SetMetadata("clip.vision.block_count", 1u);
+        writer.SetMetadata("clip.vision.attention.head_count", 2u);
+        writer.SetMetadata("clip.vision.feed_forward_length", (uint)Inter);
+        writer.SetMetadata("clip.vision.patch_size", (uint)Patch);
+        writer.SetMetadata("clip.vision.image_size", (uint)(Grid * Patch));
+        writer.SetMetadata("clip.vision.projection_dim", (uint)projection);
+        writer.SetMetadata("clip.vision.spatial_merge_size", (uint)Merge);
+        writer.SetMetadata("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        writer.SetMetadata("clip.vision.image_mean", new[] { 0.5f, 0.5f, 0.5f });
+        writer.SetMetadata("clip.vision.image_std", new[] { 0.5f, 0.5f, 0.5f });
+        List<Tensor> owned = [];
+        void Add(string name, float scale, float offset, params long[] dims)
+        {
+            Tensor t = new(new TensorShape(dims), DType.F32);
+            Span<float> v = t.AsSpan<float>();
+            for (int i = 0; i < v.Length; i++) v[i] = offset + (float)(rng.NextDouble() * 2 - 1) * scale;
+            owned.Add(t);
+            writer.AddTensor(name, t);
+        }
+        Add("v.patch_embd.weight", 0.05f, 0, H, 3, Patch, Patch);
+        Add("v.patch_embd.weight.1", 0.05f, 0, H, 3, Patch, Patch);
+        Add("v.patch_embd.bias", 0.05f, 0, H);
+        Add("v.position_embd.weight", 0.05f, 0, Grid * Grid, H);
+        Add("v.blk.0.ln1.weight", 0.05f, 1, H);
+        Add("v.blk.0.ln1.bias", 0.05f, 0, H);
+        Add("v.blk.0.attn_qkv.weight", 0.1f, 0, 3 * H, H);
+        Add("v.blk.0.attn_qkv.bias", 0.05f, 0, 3 * H);
+        Add("v.blk.0.attn_out.weight", 0.1f, 0, H, H);
+        Add("v.blk.0.attn_out.bias", 0.05f, 0, H);
+        Add("v.blk.0.ln2.weight", 0.05f, 1, H);
+        Add("v.blk.0.ln2.bias", 0.05f, 0, H);
+        Add("v.blk.0.ffn_up.weight", 0.1f, 0, Inter, H);
+        Add("v.blk.0.ffn_up.bias", 0.05f, 0, Inter);
+        Add("v.blk.0.ffn_down.weight", 0.1f, 0, H, Inter);
+        Add("v.blk.0.ffn_down.bias", 0.05f, 0, H);
+        Add("v.post_ln.weight", 0.05f, 1, H);
+        Add("v.post_ln.bias", 0.05f, 0, H);
+        Add("mm.0.weight", 0.05f, 0, mergeDim, mergeDim);
+        Add("mm.0.bias", 0.05f, 0, mergeDim);
+        Add("mm.2.weight", 0.05f, 0, projection, mergeDim);
+        Add("mm.2.bias", 0.05f, 0, projection);
+        writer.Flush();
+        foreach (Tensor t in owned) t.Dispose();
     }
 
     /// <summary>A new F32 tensor of the header shape <paramref name="headerShape"/>, with its vocabulary dimension (the largest) set to <paramref name="vocab"/> rows and small values.</summary>
