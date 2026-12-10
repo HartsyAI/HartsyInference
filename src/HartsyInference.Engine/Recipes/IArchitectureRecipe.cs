@@ -54,6 +54,11 @@ public interface IArchitectureRecipe
     /// even when its family weights; the default is the family-level <see cref="PromptWeighting"/>.</summary>
     Diffusion.Prompting.PromptWeightingMode PromptWeightingFor(ResolvedModelVariant? variant) => PromptWeighting;
 
+    /// <summary>Why <paramref name="variant"/> cannot run <paramref name="prompt"/> (a prompt tag its pipeline refuses), or null when it can.
+    /// Asked before a checkpoint loads, so such a tag costs nothing: a <c>&lt;segment:&gt;</c> pass otherwise fails only after the picture
+    /// it was to refine. The default refuses nothing.</summary>
+    string? PromptRefusalFor(ResolvedModelVariant? variant, string prompt) => null;
+
     /// <summary>This family's officially recommended sampling settings, used to fill the request tunables the caller
     /// left null. Every recipe declares its own; there is no generic fallback.</summary>
     ImageDefaults Defaults { get; }

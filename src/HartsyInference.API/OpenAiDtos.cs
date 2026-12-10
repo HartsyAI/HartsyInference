@@ -253,7 +253,7 @@ public sealed class ChatCompletionChunk
     /// <summary>Set only on the final usage frame of a stream that asked for <c>stream_options.include_usage</c>; that frame's <c>choices</c> is empty.</summary>
     [JsonPropertyName("usage")] [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatUsage? Usage { get; init; }
 
-    /// <summary>llama.cpp-style timings, on the same final usage frame.</summary>
+    /// <summary>llama.cpp-style timings (<c>prompt_ms</c> is the time to first token): on the finish frame of every stream, and on the usage frame.</summary>
     [JsonPropertyName("timings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ChatTimings? Timings { get; init; }
 }
 
