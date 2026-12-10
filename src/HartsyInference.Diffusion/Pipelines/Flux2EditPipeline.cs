@@ -77,6 +77,9 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// <see cref="LowVramMode.ForceOff"/> keeps them all resident. Null (the default) follows the policy.</summary>
     public LowVramMode? StreamingMode { get; set; }
 
+    /// <summary>The DiT, for a parity test that taps its stages.</summary>
+    internal Flux2Transformer Transformer => _transformer;
+
     /// <summary>The blocks the last denoise loop streamed; 0 when it ran fully resident.</summary>
     public int LastStreamedBlocks { get; private set; }
 
@@ -119,7 +122,8 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
     /// the target's size (<paramref name="request"/> width and height, rounded down to the VAE's multiple); none runs
     /// text-to-image. A <paramref name="negative"/> prompt is required when guidance is active (<c>CfgScale &gt; 1</c>).
     /// Honours <see cref="TextToImageRequest.InitialNoise"/>, <see cref="TextToImageRequest.Seed"/>,
-    /// <see cref="TextToImageRequest.Scheduler"/> and <see cref="TextToImageRequest.SigmaShift"/> (the schedule's mu).</summary>
+    /// <see cref="TextToImageRequest.Scheduler"/> and <see cref="TextToImageRequest.SigmaShift"/> (the schedule's mu).
+    /// A prompt's <see cref="IrisZPrompt.Weights"/> scale its tokens' features after the encode (<see cref="Prompting.CondTokenWeights"/>).</summary>
     public (byte[] Rgb, int Width, int Height, int Seed) Edit(IrisZPrompt prompt, IrisZPrompt? negative,
         IReadOnlyList<Tensor> references, TextToImageRequest request, Action<GenerationProgress>? onProgress = null)
     {
@@ -144,8 +148,14 @@ public sealed unsafe class Flux2EditPipeline : DiffusionPipelineBase
             ReclaimAfterFailure(Family);
             throw;
         }
-        return EditEncoded(cond, uncond, references, request, onProgress);
+        // The cache is keyed on token ids alone, which a weighted prompt shares with the plain one, so weights go on a per-request copy.
+        using Tensor? weightedCond = ApplyWeights(cond, prompt.Weights);
+        using Tensor? weightedUncond = ApplyWeights(uncond, negative?.Weights);
+        return EditEncoded(weightedCond ?? cond, weightedUncond ?? uncond, references, request, onProgress);
     }
+
+    private Tensor? ApplyWeights(Tensor? features, Prompting.WeightedTokenSequence? weights) =>
+        features is null || weights is null ? null : Prompting.CondTokenWeights.Apply(Backend, features, null, weights).Cond;
 
     /// <summary><see cref="Edit"/> from already-encoded conditioning: <paramref name="cond"/> and
     /// <paramref name="uncond"/> are <c>[1, L, context]</c> and stay the caller's. <paramref name="uncond"/> is required

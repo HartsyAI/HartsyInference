@@ -169,11 +169,11 @@ public sealed unsafe class SamPipeline : IVisionPipeline
         SamMaskResult[] results = new SamMaskResult[count];
         for (int m = 0; m < count; m++)
         {
-            Tensor srcPlane = new Tensor(new TensorShape(1, 1, mh, mw), DType.F32);
+            using Tensor srcPlane = new Tensor(new TensorShape(1, 1, mh, mw), DType.F32);
             float* sp = (float*)srcPlane.DataPointer;
             for (long i = 0; i < plane; i++) sp[i] = logitsPtr[m * plane + i];
 
-            Tensor upsized = new Tensor(new TensorShape(1, 1, imageH, imageW), DType.F32);
+            using Tensor upsized = new Tensor(new TensorShape(1, 1, imageH, imageW), DType.F32);
             _backend.InterpolateBilinear2D(upsized, srcPlane, alignCorners: false);
 
             float* up = (float*)upsized.DataPointer;

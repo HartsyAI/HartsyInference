@@ -29,6 +29,31 @@ public static class MiniMaxH3Conditioning
         float audioCondTimestep, IReadOnlyList<float>? videoMaskRows, IReadOnlyList<float>? audioMaskRows)
     {
         ArgumentNullException.ThrowIfNull(layout);
+        (IReadOnlyList<float>? effectiveVideoMask, IReadOnlyList<float>? effectiveAudioMask) =
+            ValidateTargetMasks(layout, videoMaskRows, audioMaskRows);
+        return BuildValidatedTimestepRows(layout, tVideo, tAudio, visualCondTimestep, audioCondTimestep,
+            effectiveVideoMask, effectiveAudioMask);
+    }
+
+    /// <summary>Checks the target masks against <paramref name="layout"/>'s target rows and returns them with an
+    /// all-white mask collapsed to null — what <see cref="BuildValidatedTimestepRows"/> takes. The masks are fixed for a
+    /// generation, so a sampler validates once here instead of once per step.</summary>
+    internal static (IReadOnlyList<float>? Video, IReadOnlyList<float>? Audio) ValidateTargetMasks(
+        MiniMaxH3PackedLayout layout, IReadOnlyList<float>? videoMaskRows, IReadOnlyList<float>? audioMaskRows)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        int videoTargetRows = TargetRows(layout, MiniMaxH3SegmentKind.Video);
+        int audioTargetRows = TargetRows(layout, MiniMaxH3SegmentKind.Audio);
+        return (ValidateMask(videoMaskRows, videoTargetRows, nameof(videoMaskRows)),
+            ValidateMask(audioMaskRows, audioTargetRows, nameof(audioMaskRows)));
+    }
+
+    /// <summary><see cref="BuildMaskedTimestepRows"/> for masks <see cref="ValidateTargetMasks"/> already returned.</summary>
+    internal static MiniMaxH3TimestepPlan BuildValidatedTimestepRows(
+        MiniMaxH3PackedLayout layout, float tVideo, float tAudio, float visualCondTimestep,
+        float audioCondTimestep, IReadOnlyList<float>? effectiveVideoMask, IReadOnlyList<float>? effectiveAudioMask)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
         HashSet<MiniMaxH3SegmentKind> kinds = new HashSet<MiniMaxH3SegmentKind>();
         foreach (MiniMaxH3Segment seg in layout.Segments)
         {
@@ -51,10 +76,6 @@ public static class MiniMaxH3Conditioning
             distinct.Add(tRefAudio);
         }
 
-        int videoTargetRows = TargetRows(layout, MiniMaxH3SegmentKind.Video);
-        int audioTargetRows = TargetRows(layout, MiniMaxH3SegmentKind.Audio);
-        IReadOnlyList<float>? effectiveVideoMask = ValidateMask(videoMaskRows, videoTargetRows, nameof(videoMaskRows));
-        IReadOnlyList<float>? effectiveAudioMask = ValidateMask(audioMaskRows, audioTargetRows, nameof(audioMaskRows));
         // Guide augmentation is request-configurable, but the denoise-mask source is injected at H3's fixed training
         // condition strength. Reusing the guide value here would label identical masked content differently merely
         // because an unrelated guide changed its augmentation knob.

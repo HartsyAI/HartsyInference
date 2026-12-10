@@ -22,6 +22,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="HartsyInference.Vision.Tests" />
     <InternalsVisibleTo Include="HartsyInference.Vision.Dinov3.Tests" />
+    <InternalsVisibleTo Include="HartsyInference.Engine.Tests" />
   </ItemGroup>
 
 </Project>

@@ -53,6 +53,7 @@ These produce clean visual output on real weights, confirmed end-to-end.
 | **Flux Dev / Schnell / Krea** | ✅ | Photoreal across all three. ([details](#flux-dev--schnell--krea)) |
 | **Z-Image Turbo / Base** | ✅ | Clean photoreal; 8 plumbing bugs fixed (PHASE_3_DEVIATIONS #25-30). **CLI catalog-path verified 2026-07-21**: `hartsy image -m zimage` (mcmonkey/swarm-models FP8Mix repack), `CliDrivable=true`. **Variant detection 2026-08-11**: Base vs Turbo is resolved from a filename token; the official Base single-file (`Comfy-Org/z_image` → `z_image_bf16.safetensors`) carries NO token and is positively matched via its bare family name — previously it fell through to Turbo's F16 policy, which overflows Base's >83k V range into Inf (silent black/garbage image). Ambiguous names default to the safe Base policy (F32 attention, shift 6) with a warning; only an explicit `turbo` token selects the F16 fast path. Both variants re-verified with real 1024² generations (Base 50st/cfg5 from the official bare-name file, Turbo 8st/cfg1 from the sha256-pinned FP8Mix). |
 | **Flux.2 Klein 4B** | ✅ | Clean astronaut. ([details](#flux2-klein-4b)) |
+| **Flux.2 Klein 9B** (distilled, and the undistilled Base 9B; FLUX Non-Commercial) | ✅ CUDA | `flux2-klein-9b` (8 steps, CFG 1) and `flux2-klein-base-9b` (50 steps, true CFG 4). 1024² text-to-image on both and a one-photo edit on the distilled build, RTX 3060 12 GB with the DiT block-streamed, 2026-12-10. Real-weight layer diff against diffusers ([parity](PARITY_VERIFICATION.md#image-diffusion--see-model_status_imagemd-for-build-detail)). Not for commercial hosting. Fewer features than Klein 4B. ([details](#flux2-klein-9b)) |
 | **AuraFlow v0.3** | ✅ | Clean on-prompt horse+rider @1024 (`calcuis/aura` fp8). ([details](#auraflow-v03)) |
 | **Qwen-Image** (20B MMDiT) | ✅ | Clean photoreal astronaut-on-horse @1024 (Q4_K GGUF + Qwen2.5-VL fp8 TE). ([details](#qwen-image)) |
 | **Qwen-Image 2.1** (7B single-stream DiT) | ✅ | Clean on-prompt apple @512 text-to-image (bf16 DiT + Qwen3-VL-8B bf16 TE + RGBA VAE). Reference-image editing and LoRA not wired. ([details](#qwen-image-21)) |
@@ -177,14 +178,7 @@ class to a family id, so an unmapped class reports "architecture not supported" 
 - [x] ~~LongCat-Image Edit and Edit-Turbo~~ — built with the text-to-image build, see the table above.
 - [ ] Krea 2 non-turbo base/CFG path (researched, not built; Turbo is ✅).
 - [ ] F-Lite Freepik / Fal.ai variant (T5-XXL layer-17, ~29.4 GB checkpoint).
-- [ ] **Flux.2 Klein 9B** — the refusal is gone (it scanned for an FP4 dtype the encoder does not contain,
-  and the loader would have thrown first for one that did). The encoder is 173 nvfp4 groups + 76 fp8 + 149
-  BF16, all formats the engine already dequantizes, and opens through `CheckpointSource` with `Nvfp4ToFp8`.
-  `Flux2Recipe` resolves the variant from hidden size 4096 and `KleinDefaults` carries its 10-step schedule.
-  **Not yet run**: no Klein 9B checkpoint is on this box. An ungated stack exists —
-  `wikeeyang/Flux2-Klein-9B-True-V3-fp8mixed` (8.79 GB, `img_in.weight` `[4096, 128]`), the encoder already
-  staged with a matching sha256, and the VAE present. Note `Flux2Config.Klein9B` (8 double + 24 single) has
-  never been checked against a real file; a mismatch throws in `LoadWeights`.
+- [x] ~~Flux.2 Klein 9B~~ — runs on its real weights, see the table above.
 
 Older families both upstreams carry that this engine has never had: Stable Cascade, SD2, PixArt-Σ,
 NVIDIA Sana, Segmind SSD-1B, Cosmos-Predict2 T2I. No demand recorded; listed so the diff is complete.
@@ -614,7 +608,7 @@ tensor tells them from their base, so the catalog id or a file/folder name carry
 - **Catalog:** zero-shot averaged checkpoints `final_models/4B/zeroshot/checkpoint-87500-95000-w25` (15.5 GB) and `final_models/9B/zeroshot/checkpoint-coco86750-w25` (36.3 GB), shard sha256 pinned from the HF LFS oids.
 - **Licence:** weights FLUX Non-Commercial, outputs covered; code Apache-2.0 (the release's `LICENSE`).
 - **Evidence so far:** the real-weight runs above; [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md#image-diffusion--see-model_status_imagemd-for-build-detail). Not done: layer-diff against `Flux2KleinPipeline`, the depth metric, the VAE
-  posterior-mode check, the 9B and Klein 9B (never run), and the API vision route (the service route exists; the API is not exercised).
+  posterior-mode check, the 9B, and the API vision route (the service route exists; the API is not exercised).
 
 ### Iris-Z
 
@@ -832,6 +826,31 @@ output with the Vulkan assembly and `matmul_coopmat2.spv` of
 capture does not fit this card on Vulkan (it retains 4.3 GB of intermediates beside 7.4 GB of weights), so every
 generation logs one capture out-of-memory warning and reruns that step eagerly; the output is unaffected. Not run on
 Vulkan: 1024², img2img, inpaint, regions, LoRA, the GGUF checkpoint, a card where the capture fits.
+
+### Flux.2 Klein 9B
+
+**Runs on real weights (2026-12-10, RTX 3060 12 GB, CUDA, PR [#1739](https://github.com/HartsyAI/HartsyInference/pull/1739)).** Two builds of the
+`flux2` recipe, `klein-9b` (step-distilled) and `klein-base-9b`, with the Qwen3-8B FP8 text encoder.
+
+- **Licence:** FLUX Non-Commercial License v2.1. Testing and research are allowed. Production use, or serving it to end users, needs a paid BFL licence, so
+  it must not be hosted commercially. BFL's repositories are gated: the catalog points at them, so accept the licence there and set a Hugging Face token, or
+  place the files in `Stable-Diffusion/Flux2` yourself. `Comfy-Org/Flux-2-Klein-9B` carries only text encoders and the VAE.
+- **Which build a file is:** both files have the same 201 BF16 tensors (names and shapes) and no metadata. The catalog id, a `flux.2-klein-base-9b` hint, or
+  `base` in the file name selects the base build; a renamed base file without a hint runs as the distilled one, 8 steps without guidance.
+- **Pipeline:** `Flux2EditPipeline`, the counterpart of diffusers' `Flux2KleinPipeline`: empirical-mu schedule, masked prompt padding, true CFG against the
+  empty prompt (a negative prompt replaces it), and block streaming.
+- **What it has that Klein 4B does not:** reference editing with one photo; the output is the photo's size, at most 1 MP. An init image sent without a mode
+  (SwarmUI's Init Image) is therefore a reference edit here, with its creativity ignored, where Klein 4B starts from the noised photo.
+- **What Klein 4B has that it does not:** strength-based image-to-image, inpaint, regions, seamless tiling, variation seed and the refiner (refused by name),
+  and per-step prompt scheduling (`<alternate:>` and `<fromto:>` collapse to their first value). `<segment:>` refinement needs inpaint, so it fails after the
+  base picture. Adding image-to-image and inpaint is a [ROADMAP](ROADMAP.md#6-diffusion--acceleration) item.
+- **Speed (1024², 26 of 32 blocks streamed, through the HTTP API).** Denoise and decode: distilled 24.5 s at 4 steps and 46.4 s at 8; a 4-step edit 39.8 s;
+  base 547 s at 50 steps and 313 s at 28, CFG 4 (two passes a step). A new prompt adds about 47 s for the text encoder. Highest `memory.used` on the card
+  11,273 MiB. The process commits about 31 GB of host memory and the 48 GB host was short of RAM during these runs, so they are slow-side times.
+- **Pictures, checked by eye:** the cat-sign prompt (both signs spelled correctly on both builds), a portrait on both, and an edit that recoloured a coat and
+  left the rest alone. `hartsy image -m flux2-klein-9b` gives the portrait pixel for pixel as the HTTP API does.
+  The base cat picture has a one-pixel light frame on all four sides; the base portrait and the distilled pictures do not. Cause not traced.
+- **Not run:** Vulkan, a LoRA on real 9B weights, SwarmUI, BFL's fp8 files, the KV-cache variant, more than one reference, a card that holds the whole DiT.
 
 ### Flux.2 Dev (32B)
 

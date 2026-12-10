@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Sampling;
@@ -111,30 +113,16 @@ public sealed class SamplerChain
         }
         float[] probs = _drawProbs;
         SamplerMath.Softmax(logits, probs);
-        float sum = 0.0f;
-        for (int i = 0; i < count; i++)
-        {
-            sum += probs[i];
-        }
+        float sum = SamplerMath.SumSequential(probs.AsSpan(0, count));
         if (sum <= 0.0f)
         {
             return Argmax(logits);
         }
         float r = NextFloat() * sum;
-        float acc = 0.0f;
-        int last = -1;
-        for (int i = 0; i < count; i++)
+        int drawn = Draw(probs.AsSpan(0, count), r, out int last);
+        if (drawn >= 0)
         {
-            if (probs[i] <= 0.0f)
-            {
-                continue;
-            }
-            last = i;
-            acc += probs[i];
-            if (r <= acc)
-            {
-                return i;
-            }
+            return drawn;
         }
         // Floating-point drift can leave r just past the accumulated mass; fall back to the last survivor.
         return last >= 0 ? last : Argmax(logits);
@@ -159,11 +147,7 @@ public sealed class SamplerChain
         if (!_greedy)
         {
             SamplerMath.Softmax(logits, probs);
-            float sum = 0.0f;
-            for (int i = 0; i < probs.Length; i++)
-            {
-                sum += probs[i];
-            }
+            float sum = SamplerMath.SumSequential(probs);
             if (sum > 0.0f)
             {
                 return;
@@ -173,19 +157,50 @@ public sealed class SamplerChain
         probs[Argmax(logits)] = 1.0f;
     }
 
-    private static int Argmax(ReadOnlySpan<float> logits)
+    private static int Argmax(ReadOnlySpan<float> logits) => SamplerMath.ArgMax(logits);
+
+    /// <summary>The first index whose running sum reaches <paramref name="r"/>, or -1 with <paramref name="last"/> set to the last positive entry; blocks of zeros add nothing and are skipped.</summary>
+    private static int Draw(ReadOnlySpan<float> probs, float r, out int last)
     {
-        int best = 0;
-        float bestValue = logits[0];
-        for (int i = 1; i < logits.Length; i++)
+        int width = Vector<float>.Count;
+        float acc = 0.0f;
+        last = -1;
+        ReadOnlySpan<Vector<float>> vectors = MemoryMarshal.Cast<float, Vector<float>>(probs);
+        int end = vectors.Length * width;
+        for (int start = 0; start < end; start += width)
         {
-            if (logits[i] > bestValue)
+            if (Vector.LessThanOrEqualAll(vectors[start / width], Vector<float>.Zero))
             {
-                bestValue = logits[i];
-                best = i;
+                continue;
+            }
+            for (int i = start; i < start + width; i++)
+            {
+                if (probs[i] <= 0.0f)
+                {
+                    continue;
+                }
+                last = i;
+                acc += probs[i];
+                if (r <= acc)
+                {
+                    return i;
+                }
             }
         }
-        return best;
+        for (int i = end; i < probs.Length; i++)
+        {
+            if (probs[i] <= 0.0f)
+            {
+                continue;
+            }
+            last = i;
+            acc += probs[i];
+            if (r <= acc)
+            {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private float NextFloat()

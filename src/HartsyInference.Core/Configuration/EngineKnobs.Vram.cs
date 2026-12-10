@@ -172,6 +172,19 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> ErnieExpertCache =
         Bool("vram.ernieExpertCache", false, KnobScope.Construction, KnobDomain.Vram, "=1 keeps ERNIE-5.5's hottest routed experts in a device cache of the leftover VRAM on a single CUDA device; the rest stream from the checkpoint per use. Off by default.");
 
+    /// <summary>Fixes a single-device qwen4exp load's routed-expert device cache in MiB; 0 runs every expert on the host, -1 sizes it from free VRAM.</summary>
+    public static readonly Knob<int> Qwen4ExpertCacheMb =
+        Int("vram.qwen4ExpertCacheMb", -1, KnobScope.Construction, KnobDomain.Vram,
+            "Fixes a single-device qwen4exp load's expert device cache in MiB (0 = every routed expert on the host); -1 sizes it from free VRAM.",
+            v => Math.Max(-1, v));
+
+    /// <summary>Whether a qwen4exp load brings its n-gram table (<c>per_layer_token_embd</c>, 11 to 14 GB) into host memory in the background: <c>auto</c> (the default: when free host RAM is at least 1.25 times the table), <c>on</c> or <c>off</c>.</summary>
+    /// <remarks>The table stays a view of the mapped file either way; the warm-up only asks the OS to read it ahead, on a low-priority thread, so the first token never waits for it.</remarks>
+    public static readonly Knob<string?> Qwen4PleWarmup =
+        Choice("vram.qwen4PleWarmup", KnobScope.Construction, KnobDomain.Vram,
+            "Reads a qwen4exp load's n-gram table into host memory in the background: auto (the default: when free host RAM is at least 1.25 times the table), on, or off (rows are read from the file on demand).",
+            "auto", "on", "off");
+
     /// <summary>Forces the query-tiled F32 SDPA path on CUDA and Vulkan (CUDA BF16 calls run it on their F32 casts)
     /// instead of materializing the full score matrix.</summary>
     public static readonly Knob<bool> SdpaForceTiled =
@@ -189,6 +202,12 @@ public static partial class EngineKnobs
     public static readonly Knob<long> StreamHostCopyMb =
         Long("vram.streamHostCopyMb", 0L, KnobScope.Runtime, KnobDomain.Vram,
             "Host memory, in MB, for copies of block-streamed weights, read once per denoise; 0 keeps the per-forward file read. The cap is per backend, shared by all its streaming controllers; copies are page-locked when the driver allows.");
+
+    /// <summary>Host memory, in MB, for page-locked copies of the routed experts an expert offload's device cache does not hold; -1 sizes it
+    /// automatically.</summary>
+    public static readonly Knob<long> MoeExpertHostCopyMb =
+        Long("vram.moeExpertHostCopyMb", -1L, KnobScope.Runtime, KnobDomain.Vram,
+            "Host memory, in MB, for page-locked copies of the routed experts an expert offload's device cache does not hold, read from the file once so a miss uploads with one asynchronous copy and no page faults; -1 (default) takes the experts the cache cannot hold, up to the available RAM less 8 GB; 0 keeps every miss reading the mapped file. The cap is the backend's one streamed-copy cap, so with an offload attached it replaces vram.streamHostCopyMb for that backend.");
 
     /// <summary>Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.</summary>
     public static readonly Knob<bool> VaeFullres =
