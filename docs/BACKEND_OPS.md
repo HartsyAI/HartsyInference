@@ -231,6 +231,23 @@ headDim)` are the two forms the models use. The default (`IBackend.ComposeLinear
 the input, the GEMM and the activation; CUDA folds the GELU into its resident int8 dequant epilogue and the F16 head gate
 into the activation quantize that precedes the GEMM, and composes everything else.
 
+## HcGatedRead, HcGatedWrite
+
+```
+xn[t, g, c]  = x[t, g, c] / sqrt(mean_c x[t, g, ·]² + eps) · normScale[g, c]     (Qwen4: 1 + hc_norm)
+low[t]       = silu(down · xn[t] / n)                          down [r, n·d]
+mixed[t, c]  = Σ_g sigmoid(up · low[t])[g·d + c] · xn[t, g, c] / n   up [n·d, r]
+inject[t, g] = 2 · sigmoid(injectWeight · xn[t] / n)[g]         injectWeight [n, n·d], optional
+out[t, g, c] = residual[t, g, c] + inject[t, g] · sub[t, c]      (the write)
+```
+
+The gated residual of a stream of `n` groups of `d` values (Qwen4's `GatedResidual`), F32. Reference and default:
+`HcGatedCompose.Read` and `Write`, which stay on the backend: `RmsNorm` per group and `AffineBroadcastLastDim`, then `Linear`,
+`Scale`, `Silu`, `Sigmoid`, `Mul` and `HcPreMix` (the write as `HcPostMix` with an identity comb); `GatedResidualHost` is the per-row host
+form. CUDA runs up to 8 rows as two launches of `hc_gated.ptx` (the down and inject partial dots per group with the group
+sums of squares, then the gate, up product and group mean), and the write as one; more rows, a `d` or `r` that is not a
+multiple of 4, or a missing module take the composed ops.
+
 ## MoeRoute dense table
 
 `MoeRoute` takes an optional `dense` output `[T, E]` that receives every token's weights at its expert ids and zeros
@@ -314,6 +331,21 @@ Reference: `GridReference.Scatter`, `Gather`. Contract: `GridContract.Validate`.
 coordinate row is read; `GridSpec.Cube(r, 4, 1)` is TRELLIS's `[batch, d, h, w]` table over an `r³` grid. The grid holds
 `channels · Depth · Height · Width` F32 elements (`[1, C, D, H, W]` or `[C, D, H, W]`), features `[voxels, channels]`, coordinates
 I32. Coordinates are range-checked (and, for the scatter, checked for repeated cells) when their host bytes are current.
+
+## InterpolateBilinear2D, GridSample2D
+
+```
+InterpolateBilinear2D  out[n, c, oy, ox] = in[n, c] at (sy, sx)     sy = oy · (H − 1) / (Ho − 1) with alignCorners, else (oy + 0.5) · H / Ho − 0.5
+GridSample2D           out[n, c, i, j]   = in[n, c] at grid[n, i, j] = (x, y), times weights[n, i, j] when given
+```
+
+Both read the four pixels around the position and weigh them by distance. The resize clamps the pixels to the edge. The grid sample follows
+its `GridSampleSpec`: positions in pixels or in PyTorch's two normalized forms, and outside the input either zeros corner by corner
+(`Zeros`, also torchvision's `deform_conv2d` rule) or the position clamped onto the input first (`Border`). A NaN position samples zero.
+
+Reference: the `IBackend.InterpolateBilinear2D` default body and `GridSampleReference.Apply`. Contract: `GridSampleContract.Validate`. F32, `[N, C, H, W]`
+input and output, `[N, Ho, Wo, 2]` grid. The CUDA kernels round every multiply and add as the host does, in its order, so the rule is byte
+equality (`--op resample`, `Resample2dCudaTests`).
 
 ## NeighborhoodAttention
 
@@ -560,6 +592,7 @@ Every implementation of these ops:
 | `TopKGuidedLogits` | reference | `topk_guided_logits.ptx` (`topk_guided_logits_f32`, rows up to 16448 wide) | reference |
 | `GatherRows`, `ScatterAddRows`, `GatherAddRows` | reference | `row_index.ptx` (`gather_rows_f32`, `scatter_add_rows_f32`, `gather_add_rows_f32`) | reference (`TryGatherRowsResident` copies resident rows) |
 | `GridScatter`, `GridGather` | reference | `grid_scatter_f32`, `grid_gather_f32` | reference |
+| `InterpolateBilinear2D`, `GridSample2D` | reference | `resample2d.ptx` (`interpolate_bilinear2d_f32`, `grid_sample2d_f32`) | reference |
 | `NeighborhoodAttention` | reference | `neighborhood_attention.ptx` (`neighborhood_attention_f32`, `_tiled8x8_f32`, `_tiled4x8_f32`) | reference |
 | `BlockSparseAttention` | reference | `block_sparse_attention.ptx` (`bsa_means_f32/bf16`, `bsa_select`, `bsa_attend_<f32\|bf16>_d16/32/64/128`) | `block_sparse_means_f32/bf16`, `block_sparse_select`, `block_sparse_attend_*` |
 | `FakeQuantizeUniform` | reference | `point_ops.ptx` (`fake_quantize_uniform_f32`) | reference |

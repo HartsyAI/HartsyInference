@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends.Cpu.Moe;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Moe.Residency;
 using HartsyInference.Core.Tensors;
@@ -36,7 +38,7 @@ public static class CudaMoeOffload
             MoeExpertOffload? offload = null;
             // The runner reads each projection in its tensor's own format (Q4_K_M mixes Q4_K and Q6_K) through the offload's registry.
             PackedExpertHostRunner runner = new(hidden, intermediate, key => offload!.Resolve(key));
-            offload = new MoeExpertOffload(cache, runner, new DecayedLfuHysteresisPolicy(ScoreDecayPerAccess, VictimHysteresis));
+            offload = CreateOffload(cache, runner);
             return offload;
         }
         catch
@@ -44,6 +46,43 @@ public static class CudaMoeOffload
             cache.Dispose();
             throw;
         }
+    }
+
+    /// <summary>The offload over <paramref name="cache"/> with the admission and eviction rule <see cref="EngineKnobs.MoeAdmitAfterMisses"/>
+    /// selects: the decayed-frequency score by default, or admission after K misses with least-recently-used eviction.</summary>
+    private static MoeExpertOffload CreateOffload(CudaExpertCache cache, IExpertHostRunner? host)
+    {
+        int admitAfter = EngineKnobs.MoeAdmitAfterMisses.Value;
+        if (admitAfter <= 0) return new MoeExpertOffload(cache, host, new DecayedLfuHysteresisPolicy(ScoreDecayPerAccess, VictimHysteresis));
+        return new MoeExpertOffload(cache, host, new LruResidencyPolicy()) { AdmitAfterMisses = admitAfter };
+    }
+
+    /// <summary>Host RAM left to the system when <see cref="EngineKnobs.MoeExpertHostCopyMb"/> sizes the expert host copies itself.</summary>
+    public const long HostCopyReserveBytes = 8L << 30;
+
+    /// <summary>Gives the offload's misses page-locked host copies (<see cref="EngineKnobs.MoeExpertHostCopyMb"/>): a missed expert is read from
+    /// its mapping once into page-locked memory and every later upload of it is one asynchronous copy. Call after the cache is seeded, so the
+    /// seed uploads do not take copies. Automatic sizing takes the expert bytes the cache cannot hold, up to the available RAM less
+    /// <see cref="HostCopyReserveBytes"/>; experts past the cap keep reading the file.</summary>
+    /// <returns>The cap set, in bytes.</returns>
+    public static long EnableMissHostCopies(MoeExpertOffload offload, long expertBytes)
+    {
+        ArgumentNullException.ThrowIfNull(offload);
+        if (offload.CacheBase is not CudaExpertCache cache) return 0;
+        long knob = EngineKnobs.MoeExpertHostCopyMb.Value;
+        long cap;
+        if (knob >= 0)
+        {
+            cap = knob << 20;
+        }
+        else
+        {
+            long beyond = Math.Max(0, expertBytes - cache.BudgetBytes);
+            long available = Math.Max(0, (HostMemoryInfo.AvailableBytes() ?? 0) - HostCopyReserveBytes);
+            cap = Math.Min(beyond + beyond / 16, available);
+        }
+        cache.HostCopyCapBytes = cap;
+        return cap;
     }
 
     /// <summary>Creates an offload with no CPU runner: the cache holds the experts it can, and every miss runs on the device from a copy
@@ -61,7 +100,7 @@ public static class CudaMoeOffload
         {
             if (backend.StreamingCache is CudaStreamingWeightCache streaming)
                 streaming.ExcludeFromAutoPromotion(expertTensors);
-            return new MoeExpertOffload(cache, host: null, new DecayedLfuHysteresisPolicy(ScoreDecayPerAccess, VictimHysteresis));
+            return CreateOffload(cache, host: null);
         }
         catch
         {

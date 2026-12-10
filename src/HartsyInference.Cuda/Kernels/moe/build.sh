@@ -7,10 +7,15 @@ KERNELS=(
     "moe_route"
     "moe_dispatch"
     "moe_id_q4k"
+    "moe_id_q5k"
     "moe_id_q6k"
     "moe_id_q8_0"
     "moe_id_q4_0"
     "moe_combine_slots"
+    "moe_fused_q4k"
+    "moe_fused_q5k"
+    "moe_fused_q6k"
+    "moe_fused_q8_0"
     "moe_prefill"
 )
 # Shipped as CUDA 13.0.88 nvcc output, which the expert GEMV timings were taken on; nvrtc emits different PTX for these.

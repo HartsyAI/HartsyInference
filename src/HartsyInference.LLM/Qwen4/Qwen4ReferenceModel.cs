@@ -145,20 +145,20 @@ public sealed partial class Qwen4ReferenceModel : IDisposable
         {
             MatricesFromFloats(w, cfg, i, matrices, owned);
         }
-        return Assemble(cfg, w, matrices, fileOf, owned, null);
+        return Assemble(cfg, w, matrices, fileOf, owned);
     }
 
     /// <summary>Builds the trunk's weights from the host floats and the matrices already prepared: the PLE layers, which read their
     /// projections from <paramref name="w"/> and the n-gram table from <paramref name="fileOf"/>.</summary>
     internal static Qwen4Weights Assemble(Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, Tensor> matrices,
-        Dictionary<string, IRowTable> fileOf, List<IDisposable> owned, int[]? valueHeadOrder)
+        Dictionary<string, IRowTable> fileOf, List<IDisposable> owned)
     {
         Dictionary<int, Qwen4PleLayer> ple = [];
         foreach (int layer in cfg.PleLayers)
         {
             ple[layer] = Qwen4PleLayer.Create(cfg, layer, w, fileOf);
         }
-        return new Qwen4Weights(cfg, w, matrices, ple, owned, valueHeadOrder);
+        return new Qwen4Weights(cfg, w, matrices, ple, owned);
     }
 
     /// <summary>An F32 matrix copied from <paramref name="values"/>, owned by <paramref name="owned"/>.</summary>

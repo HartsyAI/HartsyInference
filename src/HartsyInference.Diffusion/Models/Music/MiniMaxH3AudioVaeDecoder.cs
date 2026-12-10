@@ -115,36 +115,45 @@ public sealed unsafe class MiniMaxH3AudioVaeDecoder : IDisposable
     private void FoldLatentNorm(IReadOnlyDictionary<string, Tensor> w)
     {
         Tensor srcW = AsF32(w["dec_in_proj.weight"], out bool ownW);
-        int outCh = (int)srcW.Shape[0];
-        int inCh = (int)srcW.Shape[1];
-        if (inCh != _config.LatentChannels)
-            throw new ArgumentException($"dec_in_proj expects {_config.LatentChannels} input channels, got {inCh}.");
-
-        Tensor foldedW = new(new TensorShape(outCh, inCh, 1), DType.F32);
-        Tensor foldedB = new(new TensorShape(outCh), DType.F32);
-        float* sp = (float*)srcW.DataPointer;
-        float* wp = (float*)foldedW.DataPointer;
-        float* bp = (float*)foldedB.DataPointer;
         bool ownB = false;
-        Tensor? srcB = w.TryGetValue("dec_in_proj.bias", out Tensor? rawB) ? AsF32(rawB, out ownB) : null;
-        float* sbp = srcB is null ? null : (float*)srcB.DataPointer;
-        for (int o = 0; o < outCh; o++)
+        Tensor? srcB = null;
+        // The folded tensors join _owned as soon as they exist and the F32 casts are released in the finally, so a fault
+        // partway through leaves nothing that Dispose cannot reach.
+        try
         {
-            double shift = sbp is null ? 0d : sbp[o];
-            for (int c = 0; c < inCh; c++)
+            int outCh = (int)srcW.Shape[0];
+            int inCh = (int)srcW.Shape[1];
+            if (inCh != _config.LatentChannels)
+                throw new ArgumentException($"dec_in_proj expects {_config.LatentChannels} input channels, got {inCh}.");
+
+            Tensor foldedW = new(new TensorShape(outCh, inCh, 1), DType.F32);
+            _owned.Add(foldedW);
+            Tensor foldedB = new(new TensorShape(outCh), DType.F32);
+            _owned.Add(foldedB);
+            float* sp = (float*)srcW.DataPointer;
+            float* wp = (float*)foldedW.DataPointer;
+            float* bp = (float*)foldedB.DataPointer;
+            srcB = w.TryGetValue("dec_in_proj.bias", out Tensor? rawB) ? AsF32(rawB, out ownB) : null;
+            float* sbp = srcB is null ? null : (float*)srcB.DataPointer;
+            for (int o = 0; o < outCh; o++)
             {
-                float v = sp[(long)o * inCh + c];
-                wp[(long)o * inCh + c] = v * _config.LatentsStd[c];
-                shift += (double)v * _config.LatentsMean[c];
+                double shift = sbp is null ? 0d : sbp[o];
+                for (int c = 0; c < inCh; c++)
+                {
+                    float v = sp[(long)o * inCh + c];
+                    wp[(long)o * inCh + c] = v * _config.LatentsStd[c];
+                    shift += (double)v * _config.LatentsMean[c];
+                }
+                bp[o] = (float)shift;
             }
-            bp[o] = (float)shift;
+            _decInW = foldedW;
+            _decInB = foldedB;
         }
-        if (ownW) srcW.Dispose();
-        if (ownB) srcB!.Dispose();
-        _owned.Add(foldedW);
-        _owned.Add(foldedB);
-        _decInW = foldedW;
-        _decInB = foldedB;
+        finally
+        {
+            if (ownW) srcW.Dispose();
+            if (ownB) srcB?.Dispose();
+        }
     }
 
     /// <summary>Builds the <see cref="LtxBigVganGenerator"/>-shaped weight dictionary from the H3 checkpoint names.

@@ -9,12 +9,12 @@ internal sealed unsafe class BiRefNetSimpleConvs
 {
     private Tensor? _w1, _b1, _wOut, _bOut;
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor> owned)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, BiRefNetWeights weights)
     {
-        _w1 = BiRefNetOps.Own(w[$"{prefix}.conv1.weight"], owned);
-        _b1 = BiRefNetOps.Own(w[$"{prefix}.conv1.bias"], owned);
-        _wOut = BiRefNetOps.Own(w[$"{prefix}.conv_out.weight"], owned);
-        _bOut = BiRefNetOps.Own(w[$"{prefix}.conv_out.bias"], owned);
+        _w1 = weights.Take(w[$"{prefix}.conv1.weight"]);
+        _b1 = weights.Take(w[$"{prefix}.conv1.bias"]);
+        _wOut = weights.Take(w[$"{prefix}.conv_out.weight"]);
+        _bOut = weights.Take(w[$"{prefix}.conv_out.bias"]);
     }
 
     public Tensor Forward(IBackend backend, Tensor x)
