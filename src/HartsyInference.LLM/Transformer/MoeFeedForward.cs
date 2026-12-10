@@ -709,6 +709,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             throw new NotSupportedException("Named routers compute their own logits per row; the caller's router logits do not apply.");
 
         if (_offload is not null && CanRunFusedOffload(backend, n)) return ForwardFusedOffload(backend, x, n, routerLogits);
+        if (_offload is not null && CanRunGroupedOffload(backend, n)) return ForwardGroupedOffload(backend, x, n, routerLogits);
         if (n <= IndexedMaxTokens && CanRunIndexed(backend)) return ForwardIndexed(backend, x, n, routerLogits);
         if (n > IndexedMaxTokens && CanRunGrouped(backend)) return ForwardGrouped(backend, x, n, routerLogits);
 
@@ -1213,6 +1214,18 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// (<see cref="IBackend.MoeExpertsGrouped"/>), and one combine that folds in the shared expert.</summary>
     private Tensor ForwardGrouped(IBackend backend, Tensor x, int n, Tensor? routerLogits)
     {
+        (Tensor perm, Tensor pairSlot, Tensor topkWeight) = GroupedDispatch(backend, x, n, routerLogits);
+        Tensor expertOut = new(new TensorShape(1, _groupedOffsets[_moe.NumExperts], _hidden), DType.F32);
+        using (StageProfiler.Begin(backend, "moe", "grouped.experts"))
+            backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+        perm.Dispose();
+        return GroupedCombine(backend, x, n, expertOut, pairSlot, topkWeight);
+    }
+
+    /// <summary>The device router and the expert-major dispatch of a large batch: the permutation, each pair's row in it and the pairs' weights,
+    /// with <see cref="_groupedOffsets"/> holding the E + 1 offsets (the layer's one device-to-host read).</summary>
+    private (Tensor Perm, Tensor PairSlot, Tensor TopkWeight) GroupedDispatch(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    {
         int e = _moe.NumExperts;
         int k = _moe.NumExpertsPerTok;
         Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
@@ -1232,14 +1245,15 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             offsets.AsReadOnlySpan<int>().CopyTo(_groupedOffsets);   // the layer's one device-to-host read
             offsets.Dispose();
         }
+        return (perm, pairSlot, topkWeight);
+    }
 
-        int rows = _groupedOffsets[e];
-        Tensor expertOut = new(new TensorShape(1, rows, _hidden), DType.F32);
-        using (StageProfiler.Begin(backend, "moe", "grouped.experts"))
-            backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+    /// <summary>The routed rows of a large batch combined: the expert-row norm, the shared expert and one weighted combine. Consumes
+    /// <paramref name="expertOut"/>, <paramref name="pairSlot"/> and <paramref name="topkWeight"/>.</summary>
+    private Tensor GroupedCombine(IBackend backend, Tensor x, int n, Tensor expertOut, Tensor pairSlot, Tensor topkWeight)
+    {
+        int k = _moe.NumExpertsPerTok;
         expertOut = NormExpertRows(backend, expertOut);
-        perm.Dispose();
-
         Tensor? shared = null, sharedGate = null;
         if (FoldsSharedExpert)
         {
@@ -1262,7 +1276,146 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         return output;
     }
 
-    private MoeRouteArgs RouteArgs => _moe.SplitFeatureRouting || _moe.LearnedRoutedScale
+    /// <summary>Large-batch calls that took <see cref="ForwardGroupedOffload"/>.</summary>
+    internal long GroupedOffloadCalls { get; private set; }
+
+    /// <summary>Experts <see cref="ForwardGroupedOffload"/> uploaded for one call (misses the cache did not hold), summed over its calls.</summary>
+    internal long GroupedOffloadStreamedExperts { get; private set; }
+
+    /// <summary>True when a batch of <paramref name="n"/> tokens under an attached offload can take <see cref="ForwardGroupedOffload"/>: a
+    /// large batch, the knobs allow it, routing and shapes the device router and the grouped expert GEMMs reproduce, and room on the device
+    /// for every expert of the layer the cache does not hold (a cold cache uploads them all for the call).</summary>
+    internal bool CanRunGroupedOffload(IBackend backend, int n)
+    {
+        if (_offload is null || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
+            || !HartsyInference.Core.Configuration.EngineKnobs.MoeGroupedOffload.Value) return false;
+        if (_packed is not null || UseHostExpertRuntime || _namedRouterW is not null || IsExpertShard) return false;
+        _deviceShapeOk ??= DeviceRoutedShapeOk();
+        if (!_deviceShapeOk.Value || !backend.SupportsMoeExpertsGrouped(_gateW[0].DType) || !backend.SupportsMoeExpertsGrouped(_downW[0].DType))
+            return false;
+        long missing = 0;
+        for (int ex = 0; ex < _gateW.Length; ex++)
+        {
+            foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
+                if (!backend.IsWeightResident(w)) missing += Tensor.ComputeByteSize(w.Shape, w.DType);
+        }
+        if (missing <= GroupedOffloadFreeUploadBytes) return true;
+        (long free, _) = backend.GetVramInfo();
+        return free <= 0 || missing + GroupedOffloadReserveBytes <= free;
+    }
+
+    /// <summary>Miss bytes a grouped offload call uploads without asking the device for its free memory (a mostly warm cache).</summary>
+    private const long GroupedOffloadFreeUploadBytes = 256L << 20;
+
+    /// <summary>Device memory a grouped offload call leaves free after uploading its misses, for the call's own activations.</summary>
+    private const long GroupedOffloadReserveBytes = 512L << 20;
+
+    /// <summary>Writes each routed pair's expert in expert-major order from the dispatch <paramref name="offsets"/> (E + 1 entries) into the
+    /// first <c>offsets[E]</c> entries of <paramref name="ids"/>: the ids <see cref="RunRoutedWithOffload"/> plans from its per-expert token
+    /// lists.</summary>
+    internal static void ExpertMajorIds(ReadOnlySpan<int> offsets, Span<int> ids)
+    {
+        for (int ex = 0; ex + 1 < offsets.Length; ex++) ids[offsets[ex]..offsets[ex + 1]].Fill(ex);
+    }
+
+    /// <summary>The routed stage of a large batch under expert offload. Routing and dispatch run on the device as in
+    /// <see cref="ForwardGrouped"/>; the plan, pins, admissions and stats are those of <see cref="RunRoutedWithOffload"/> for the same pairs
+    /// (the dispatch offsets give its expert-major ids). Every expert the cache holds runs from its cached copy and every miss from a copy
+    /// uploaded in one batch for the call (on an offload with no host runner the admitted misses are uploaded into the cache first, as the
+    /// loop does), all in one grouped expert call over an address table; the uploaded copies are released after it. Nothing runs on the
+    /// host.</summary>
+    private Tensor ForwardGroupedOffload(IBackend backend, Tensor x, int n, Tensor? routerLogits)
+    {
+        MoeExpertOffload offload = _offload!;
+        int e = _moe.NumExperts;
+        (Tensor perm, Tensor pairSlot, Tensor topkWeight) = GroupedDispatch(backend, x, n, routerLogits);
+        Tensor? expertOut = null;
+        bool combined = false;
+        bool admitBeforeRun = offload.Host is null;
+        try
+        {
+            int pairs = _groupedOffsets[e];
+            if (_offIds.Length < pairs) _offIds = new int[Math.Max(pairs, _offIds.Length * 2)];
+            ExpertMajorIds(_groupedOffsets, _offIds);
+            int distinct;
+            using (StageProfiler.Begin(backend, "moe", "plan"))
+            {
+                distinct = ExpertScheduler.Plan(offload.Cache, _offIds.AsSpan(0, pairs), _offloadLayer, 0, e, offload.Policy, _offCounts,
+                    _offResident, _offKeys, _offPlan, _offMisses, _offLease);
+                // As in the loop: with no host runner every miss is uploaded anyway, so the ones admission takes go into the cache now and
+                // run from there, pinned by a second lease.
+                if (admitBeforeRun && offload.AdmitNow(_offMisses, _offAdmit) > 0)
+                {
+                    _offAdmitMissed.Clear();
+                    offload.Cache.AcquireResident(CollectionsMarshal.AsSpan(_offAdmit), _offAdmitMissed, _offAdmitLease);
+                }
+            }
+            // Only the tensors this call uploads; a cached expert's copy (pinned by the lease, resident even while its upload is in flight)
+            // stays the cache's.
+            _fusedStreamed.Clear();
+            int streamedExperts = 0;
+            for (int i = 0; i < distinct; i++)
+            {
+                int ex = _offPlan[i].Key.Expert;
+                int before = _fusedStreamed.Count;
+                foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
+                    if (!backend.IsWeightResident(w)) _fusedStreamed.Add(w);
+                if (_fusedStreamed.Count > before) streamedExperts++;
+            }
+            expertOut = new Tensor(new TensorShape(1, pairs, _hidden), DType.F32);
+            using (StageProfiler.Begin(backend, "moe", "grouped.experts"))
+            {
+                IStreamingWeightCache? streaming = backend.StreamingCache;
+                try
+                {
+                    if (_fusedStreamed.Count > 0)
+                    {
+                        using StageProfiler.Scope uploadScope = StageProfiler.Begin(backend, "moe", "miss_upload");
+                        if (streaming is not null) streaming.AwaitWeights(streaming.BeginUploadAsync(_fusedStreamed));
+                        else backend.PreloadWeights(_fusedStreamed);
+                    }
+                    backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+                }
+                finally
+                {
+                    if (_fusedStreamed.Count > 0)
+                    {
+                        if (streaming is not null) streaming.EvictAsync(_fusedStreamed);
+                        else backend.FreeWeights(_fusedStreamed);
+                    }
+                }
+            }
+            for (int i = 0; i < distinct; i++)
+            {
+                bool cached = _offPlan[i].Placement == ExpertPlacement.Gpu;
+                offload.Record(cached ? ExpertPlacement.Gpu : ExpertPlacement.Cpu, streamed: !cached, _offPlan[i].Rows);
+            }
+            GroupedOffloadCalls++;
+            GroupedOffloadStreamedExperts += streamedExperts;
+            Tensor output = GroupedCombine(backend, x, n, expertOut, pairSlot, topkWeight);
+            combined = true;
+            return output;
+        }
+        finally
+        {
+            perm.Dispose();
+            if (!combined)
+            {
+                expertOut?.Dispose();
+                pairSlot.Dispose();
+                topkWeight.Dispose();
+            }
+            _offLease.Dispose();
+            _offAdmitLease.Dispose();
+            if (!admitBeforeRun)
+            {
+                using (StageProfiler.Begin(backend, "moe", "plan"))
+                    offload.AfterLayer(_offMisses);
+            }
+        }
+    }
+
+    private MoeRouteArgs RouteArgs =>_moe.SplitFeatureRouting || _moe.LearnedRoutedScale
         ? throw new NotSupportedException("The device MoE router takes neither split-feature routing nor a learned per-expert routed scale.")
         : new(_moe.NumExperts, _moe.NumExpertsPerTok, _moe.Scoring == MoeScoring.Softmax ? MoeRouteScoring.Softmax : MoeRouteScoring.Sigmoid,
             Renormalize: _moe.NormTopKProb, RenormEpsilon: _moe.RenormConvention == RenormConvention.AddEpsilon ? _moe.RenormEpsilon : 0f,

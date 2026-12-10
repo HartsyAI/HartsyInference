@@ -19,9 +19,13 @@ public sealed partial class CudaKernels
 
     private CudaModule? _moeGroupedMmaModule;
     private readonly Dictionary<DType, (nint GateUp, nint Down)> _moeGroupedMma = [];
+    private readonly Dictionary<DType, (nint GateUp, nint Down)> _moeGroupedMmaTable = [];
 
     /// <summary>True when moe_grouped_mma.ptx holds the gate/up and down kernels for experts stored as <paramref name="dtype"/>.</summary>
     public bool HasMoeGroupedMma(DType dtype) => _moeGroupedMma.ContainsKey(dtype);
+
+    /// <summary>True when moe_grouped_mma.ptx also holds the entries that read each expert's matrices from a device address table.</summary>
+    public bool HasMoeGroupedMmaTable(DType dtype) => _moeGroupedMmaTable.ContainsKey(dtype);
 
     private void LoadMoeGroupedMmaKernels()
     {
@@ -29,7 +33,42 @@ public sealed partial class CudaKernels
         if (!CanLoad(path)) return;
         _moeGroupedMmaModule = LoadOwnedModule(path);
         foreach ((DType type, string suffix) in new[] { (DType.Q4_K, "q4k"), (DType.Q5_K, "q5k"), (DType.Q6_K, "q6k"), (DType.Q8_0, "q8_0") })
+        {
             _moeGroupedMma[type] = (_moeGroupedMmaModule.GetFunction("moe_grouped_gateup_" + suffix), _moeGroupedMmaModule.GetFunction("moe_grouped_down_" + suffix));
+            _moeGroupedMmaTable[type] = (_moeGroupedMmaModule.GetFunction("moe_grouped_gateup_ptr_" + suffix),
+                _moeGroupedMmaModule.GetFunction("moe_grouped_down_ptr_" + suffix));
+        }
+    }
+
+    /// <summary><see cref="LaunchMoeGroupedGateUp"/> with each expert's gate and up matrices at <c>table[3e]</c> and <c>table[3e + 1]</c>
+    /// (device addresses; entries of experts with no tile are not read).</summary>
+    public unsafe void LaunchMoeGroupedGateUpTable(DType format, ulong act, ulong x, ulong table, long rowBytes, ulong tiles, int tileCount, int n,
+        int k, bool gelu, nint stream)
+    {
+        nint fn = _moeGroupedMmaTable.TryGetValue(format, out (nint GateUp, nint Down) f) ? f.GateUp : 0;
+        if (fn == 0) throw new InvalidOperationException($"moe_grouped_mma has no {format} table kernels in the Ptx folder.");
+        ulong actA = act, xA = x, pA = table, tA = tiles;
+        long rowA = rowBytes;
+        int nA = n, kA = k, geluA = gelu ? 1 : 0;
+        void** a = stackalloc void*[8];
+        a[0] = &actA; a[1] = &xA; a[2] = &pA; a[3] = &rowA; a[4] = &tA; a[5] = &nA; a[6] = &kA; a[7] = &geluA;
+        CudaDriverApi.cuLaunchKernel(fn, (uint)(n / MoeGroupedTileColumns), (uint)tileCount, 1, MoeGroupedThreads, 1, 1, 0, stream, (nint)a, 0)
+            .ThrowOnError();
+    }
+
+    /// <summary><see cref="LaunchMoeGroupedDown"/> with each expert's down matrix at <c>table[3e + 2]</c>.</summary>
+    public unsafe void LaunchMoeGroupedDownTable(DType format, ulong output, ulong act, ulong table, long rowBytes, ulong tiles, int tileCount,
+        int n, int k, nint stream)
+    {
+        nint fn = _moeGroupedMmaTable.TryGetValue(format, out (nint GateUp, nint Down) f) ? f.Down : 0;
+        if (fn == 0) throw new InvalidOperationException($"moe_grouped_mma has no {format} table kernels in the Ptx folder.");
+        ulong oA = output, aA = act, pA = table, tA = tiles;
+        long rowA = rowBytes;
+        int nA = n, kA = k;
+        void** a = stackalloc void*[7];
+        a[0] = &oA; a[1] = &aA; a[2] = &pA; a[3] = &rowA; a[4] = &tA; a[5] = &nA; a[6] = &kA;
+        CudaDriverApi.cuLaunchKernel(fn, (uint)(n / MoeGroupedTileColumns), (uint)tileCount, 1, MoeGroupedThreads, 1, 1, 0, stream, (nint)a, 0)
+            .ThrowOnError();
     }
 
     /// <summary>Gate and up of every tile's rows with the activation fused: <c>act[r] = BF16(act(x[r] · gate[e]ᵀ) * (x[r] · up[e]ᵀ))</c>.</summary>

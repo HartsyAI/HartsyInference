@@ -405,13 +405,19 @@ public sealed unsafe partial class CudaBackend
         if (upExperts[0].DType != gateType || !_kernels!.HasMoeGroupedMma(gateType) || !_kernels.HasMoeGroupedMma(downType)) return false;
         if (hidden % CudaKernels.MoeGroupedTileColumns != 0 || inter % CudaKernels.MoeGroupedTileColumns != 0
             || hidden % gateType.BlockElementCount != 0 || inter % downType.BlockElementCount != 0) return false;
-        if (!TryResolveExpertGroup(gateExperts, out ulong gBase, out long gStride) || !TryResolveExpertGroup(upExperts, out ulong uBase, out long uStride)
-            || !TryResolveExpertGroup(downExperts, out ulong dBase, out long dStride) || uStride != gStride) return false;
         long gateRowBytes = (long)hidden / gateType.BlockElementCount * gateType.BlockByteSize;
         long downRowBytes = (long)inter / downType.BlockElementCount * downType.BlockByteSize;
+        ulong gBase = 0, uBase = 0, dBase = 0;
+        long gStride = 0, dStride = 0;
+        bool stacked = TryResolveExpertGroup(gateExperts, out gBase, out gStride) && TryResolveExpertGroup(upExperts, out uBase, out long uStride)
+            && TryResolveExpertGroup(downExperts, out dBase, out dStride) && uStride == gStride;
         // Q4_K and Q5_K shares are read 16 bytes at a time, so every expert's rows must start 16-byte aligned.
-        if (!MmaAligned(gateType, gBase, gStride, gateRowBytes) || !MmaAligned(gateType, uBase, uStride, gateRowBytes)
-            || !MmaAligned(downType, dBase, dStride, downRowBytes)) return false;
+        if (stacked && (!MmaAligned(gateType, gBase, gStride, gateRowBytes) || !MmaAligned(gateType, uBase, gStride, gateRowBytes)
+            || !MmaAligned(downType, dBase, dStride, downRowBytes))) return false;
+        // Experts that are not one stack (an offload cache's copies and the misses uploaded for this call) are read through a device table of
+        // each active expert's three addresses; every one must already be on the device, since this route never uploads.
+        ulong[]? table = stacked ? null : ExpertAddressTable(offsets, gateExperts, upExperts, downExperts, gateType, downType, gateRowBytes, downRowBytes);
+        if (!stacked && table is null) return false;
 
         int tileRows = CudaKernels.MoeGroupedTileRows, tileCount = 0, active = 0;
         for (int e = 0; e < experts; e++)
@@ -435,22 +441,61 @@ public sealed unsafe partial class CudaBackend
                 tiles[at++] = 0;
             }
         }
-        ulong pTiles = 0, act = 0;
+        ulong pTiles = 0, act = 0, pTable = 0;
         try
         {
             pTiles = GpuTransferHelper.AllocateDevice((nuint)(tiles.Length * sizeof(int)));
             fixed (int* tp = tiles) CudaMemory.CopyHostToDeviceAsync(pTiles, tp, (nuint)(tiles.Length * sizeof(int)), _stream.Handle);
             act = GpuTransferHelper.AllocateDevice((nuint)((long)rows * inter * sizeof(ushort)));
-            _kernels.LaunchMoeGroupedGateUp(gateType, act, permX, gBase, uBase, gStride, gateRowBytes, pTiles, tileCount, inter, hidden, gelu,
-                _stream.Handle);
-            _kernels.LaunchMoeGroupedDown(downType, pOut, act, dBase, dStride, downRowBytes, pTiles, tileCount, hidden, inter, _stream.Handle);
+            if (table is null)
+            {
+                _kernels.LaunchMoeGroupedGateUp(gateType, act, permX, gBase, uBase, gStride, gateRowBytes, pTiles, tileCount, inter, hidden, gelu,
+                    _stream.Handle);
+                _kernels.LaunchMoeGroupedDown(downType, pOut, act, dBase, dStride, downRowBytes, pTiles, tileCount, hidden, inter, _stream.Handle);
+                return true;
+            }
+            nuint tableBytes = (nuint)(table.Length * sizeof(ulong));
+            pTable = GpuTransferHelper.AllocateDevice(tableBytes);
+            fixed (ulong* host = table) CudaMemory.CopyHostToDeviceAsync(pTable, host, tableBytes, _stream.Handle);
+            _kernels.LaunchMoeGroupedGateUpTable(gateType, act, permX, pTable, gateRowBytes, pTiles, tileCount, inter, hidden, gelu, _stream.Handle);
+            _kernels.LaunchMoeGroupedDownTable(downType, pOut, act, pTable, downRowBytes, pTiles, tileCount, hidden, inter, _stream.Handle);
+            GroupedTableCalls++;
             return true;
         }
         finally
         {
+            if (pTable != 0) GpuTransferHelper.FreeDevice(pTable);
             if (act != 0) GpuTransferHelper.FreeDevice(act);
             if (pTiles != 0) GpuTransferHelper.FreeDevice(pTiles);
         }
+    }
+
+    /// <summary>Grouped expert calls that read the experts through an address table (not one resident stack); tests count them.</summary>
+    public long GroupedTableCalls { get; private set; }
+
+    /// <summary>The gate, up and down device addresses of every expert with rows in <paramref name="offsets"/> (<c>[3e]</c>, <c>[3e + 1]</c>,
+    /// <c>[3e + 2]</c>; zero for experts with none), or null when the table kernels are absent, an active expert's weight is not on the
+    /// device, or a Q4_K/Q5_K matrix is not 16-byte aligned.</summary>
+    private ulong[]? ExpertAddressTable(ReadOnlySpan<int> offsets, IReadOnlyList<Tensor> gateExperts, IReadOnlyList<Tensor> upExperts,
+        IReadOnlyList<Tensor> downExperts, DType gateType, DType downType, long gateRowBytes, long downRowBytes)
+    {
+        if (!_kernels!.HasMoeGroupedMmaTable(gateType) || !_kernels.HasMoeGroupedMmaTable(downType)) return null;
+        int experts = gateExperts.Count;
+        ulong[] table = new ulong[3 * experts];
+        for (int e = 0; e < experts; e++)
+        {
+            if (offsets[e + 1] == offsets[e]) continue;
+            Tensor g = gateExperts[e], u = upExperts[e], d = downExperts[e];
+            if (g.DType != gateType || u.DType != gateType || d.DType != downType) return null;
+            if (!GpuTransferHelper.IsWeightCached(g) || !GpuTransferHelper.IsWeightCached(u) || !GpuTransferHelper.IsWeightCached(d)) return null;
+            ulong pg = GpuTransferHelper.CopyToDevice(g), pu = GpuTransferHelper.CopyToDevice(u), pd = GpuTransferHelper.CopyToDevice(d);
+            if (!MmaAligned(gateType, pg, 0, gateRowBytes) || !MmaAligned(gateType, pu, 0, gateRowBytes) || !MmaAligned(downType, pd, 0, downRowBytes))
+                return null;
+            table[3 * e] = pg;
+            table[3 * e + 1] = pu;
+            table[3 * e + 2] = pd;
+        }
+        return table;
     }
 
     /// <summary>True when moe_grouped_mma may read a stack of <paramref name="type"/> at <paramref name="basePtr"/>: Q4_K and Q5_K rows (16-byte

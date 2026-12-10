@@ -8,6 +8,8 @@
 //
 // tiles[i] = {expert, first row, rows (1..MG_BM), 0}; grid = (N / MG_BN, tiles), block = MG_THREADS. N % MG_BN == 0, K % MG_BK == 0,
 // and a K-quant row is whole 256-value super-blocks. Expert e's matrix starts expertStride bytes after expert e - 1's; rows are rowBytes apart.
+// The _ptr entries read expert e's matrices from a device table instead (gate, up and down at ptrs[3e], ptrs[3e + 1], ptrs[3e + 2]), for
+// experts that are not one stack: the copies an expert-offload cache holds and the misses uploaded for one call.
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -219,18 +221,19 @@ __device__ __forceinline__ void mg_step(const unsigned short* __restrict__ As, c
     }
 }
 
-template <int TYPE>
+template <int TYPE, bool PTRS>
 __device__ __forceinline__ void mg_gateup(unsigned short* __restrict__ act, const unsigned short* __restrict__ x,
                                           const unsigned char* __restrict__ gateW, const unsigned char* __restrict__ upW,
-                                          long long expertStride, long long rowBytes, const int4* __restrict__ tiles, int N, int K, int gelu)
+                                          long long expertStride, long long rowBytes, const int4* __restrict__ tiles, int N, int K, int gelu,
+                                          const unsigned long long* __restrict__ ptrs)
 {
     __shared__ __align__(16) unsigned short As[MG_BM * MG_LD];
     __shared__ __align__(16) unsigned short Bg[MG_BN * MG_LD];
     __shared__ __align__(16) unsigned short Bu[MG_BN * MG_LD];
     const int4 tile = tiles[blockIdx.y];
     const int n0 = blockIdx.x * MG_BN;
-    const unsigned char* gw = gateW + (size_t)tile.x * expertStride;
-    const unsigned char* uw = upW + (size_t)tile.x * expertStride;
+    const unsigned char* gw = PTRS ? reinterpret_cast<const unsigned char*>(ptrs[3 * tile.x]) : gateW + (size_t)tile.x * expertStride;
+    const unsigned char* uw = PTRS ? reinterpret_cast<const unsigned char*>(ptrs[3 * tile.x + 1]) : upW + (size_t)tile.x * expertStride;
     float accG[2][4][4], accU[2][4][4];
     #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -290,15 +293,16 @@ __device__ __forceinline__ void mg_gateup(unsigned short* __restrict__ act, cons
             }
 }
 
-template <int TYPE>
+template <int TYPE, bool PTRS>
 __device__ __forceinline__ void mg_down(float* __restrict__ out, const unsigned short* __restrict__ act, const unsigned char* __restrict__ downW,
-                                        long long expertStride, long long rowBytes, const int4* __restrict__ tiles, int N, int K)
+                                        long long expertStride, long long rowBytes, const int4* __restrict__ tiles, int N, int K,
+                                        const unsigned long long* __restrict__ ptrs)
 {
     __shared__ __align__(16) unsigned short As[MG_BM * MG_LD];
     __shared__ __align__(16) unsigned short Bd[MG_BN * MG_LD];
     const int4 tile = tiles[blockIdx.y];
     const int n0 = blockIdx.x * MG_BN;
-    const unsigned char* dw = downW + (size_t)tile.x * expertStride;
+    const unsigned char* dw = PTRS ? reinterpret_cast<const unsigned char*>(ptrs[3 * tile.x + 2]) : downW + (size_t)tile.x * expertStride;
     float acc[2][4][4];
     #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -345,13 +349,25 @@ __device__ __forceinline__ void mg_down(float* __restrict__ out, const unsigned 
         const unsigned char* __restrict__ upW, long long expertStride, long long rowBytes, const int4* __restrict__ tiles, int N, int K, \
         int gelu)                                                                                                                       \
     {                                                                                                                                   \
-        mg_gateup<TYPE>(act, x, gateW, upW, expertStride, rowBytes, tiles, N, K, gelu);                                                \
+        mg_gateup<TYPE, false>(act, x, gateW, upW, expertStride, rowBytes, tiles, N, K, gelu, nullptr);                                \
     }                                                                                                                                   \
     extern "C" __global__ void __launch_bounds__(MG_THREADS) moe_grouped_down_##SUFFIX(                                                \
         float* __restrict__ out, const unsigned short* __restrict__ act, const unsigned char* __restrict__ downW, long long expertStride, \
         long long rowBytes, const int4* __restrict__ tiles, int N, int K)                                                               \
     {                                                                                                                                   \
-        mg_down<TYPE>(out, act, downW, expertStride, rowBytes, tiles, N, K);                                                           \
+        mg_down<TYPE, false>(out, act, downW, expertStride, rowBytes, tiles, N, K, nullptr);                                           \
+    }                                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(MG_THREADS) moe_grouped_gateup_ptr_##SUFFIX(                                          \
+        unsigned short* __restrict__ act, const unsigned short* __restrict__ x, const unsigned long long* __restrict__ ptrs,            \
+        long long rowBytes, const int4* __restrict__ tiles, int N, int K, int gelu)                                                     \
+    {                                                                                                                                   \
+        mg_gateup<TYPE, true>(act, x, nullptr, nullptr, 0, rowBytes, tiles, N, K, gelu, ptrs);                                         \
+    }                                                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(MG_THREADS) moe_grouped_down_ptr_##SUFFIX(                                            \
+        float* __restrict__ out, const unsigned short* __restrict__ act, const unsigned long long* __restrict__ ptrs, long long rowBytes, \
+        const int4* __restrict__ tiles, int N, int K)                                                                                   \
+    {                                                                                                                                   \
+        mg_down<TYPE, true>(out, act, nullptr, 0, rowBytes, tiles, N, K, ptrs);                                                        \
     }
 
 MG_KERNELS(q4k, MG_Q4K)
