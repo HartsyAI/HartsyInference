@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
@@ -35,10 +36,8 @@ public sealed partial class Ideogram4RecipePipeline
         (int width, int height) = Ideogram46Request.OutputSize(settings.Width, settings.Height, edited);
         if (width != settings.Width || height != settings.Height)
             Logs.Info($"[Ideogram4] Generating at {width}x{height} for the requested {settings.Width}x{settings.Height}.");
-        if (request.CfgScale is float cfg && Math.Abs(cfg - 1f) > 1e-6f)
-            Logs.Warning($"[Ideogram4] CFG {cfg} is ignored: Ideogram 4.6 dev runs without guidance.");
-        if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
-            Logs.Warning("[Ideogram4] Negative prompt is ignored: Ideogram 4.6 dev has no negative branch.");
+        foreach (string note in Ideogram46Request.Ignored(request)) Logs.Warning($"[Ideogram4] {note}");
+        Ideogram46Request.RequireNoRegionsWithReferences(request.Prompt, images.Count);
         Ideogram4SamplerPreset preset = Ideogram4SamplerPreset.V46Turbo12 with { NumSteps = settings.Steps };
 
         (WeightedTokenSequence prompt, RegionalPlan? regions) = EncodePrompt(request.Prompt, width, height, preset.NumSteps);
@@ -84,7 +83,13 @@ public sealed partial class Ideogram4RecipePipeline
                 };
             }
             snapback = RequestExtras.Bool(request.Extra, RequestExtras.EditSnapback, true);
-            if (snapback) output = EditSnapback.Apply(output, edited);
+            // As the reference: the first reference image is the one restored, also when the request calls it a reference and not an init image.
+            if (snapback)
+            {
+                Stopwatch time = Stopwatch.StartNew();
+                output = EditSnapback.Apply(output, edited);
+                Logs.Info($"[Ideogram4] Snapback in {time.ElapsedMilliseconds}ms");
+            }
         }
         return new ImageResult
         {
