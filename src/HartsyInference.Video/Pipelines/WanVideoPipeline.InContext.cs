@@ -181,6 +181,7 @@ public sealed unsafe partial class WanVideoPipeline
             Denoiser = expert,
             ModelName = pair ? $"Wan {(ReferenceEquals(expert, _transformer) ? "high" : "low")}-noise expert" : "Wan",
             HeadroomBytes = headroom,
+            StreamingWindowBytes = StreamingWindow.Bytes(expert, BlockStreamingOptions.DefaultPrefetchAhead),
             Policy = pair ? BlockStreamingPolicy.ResidentPrefix : BlockStreamingPolicy.AllOrNothing,
             Pin = pair ? null : _ditPin,
             Mode = InContextStreamingMode,
