@@ -50,6 +50,9 @@ public sealed record TextRequest
     /// <summary>How many of the most recent generated tokens the repetition, presence and frequency penalties look at. Null or negative takes every generated token; 0 turns all three off.</summary>
     public int? PenaltyLastN { get; init; }
 
+    /// <summary>Stop strings: generation ends when any of them appears in the answer, and the answer is cut before it. Reasoning and tool-call text are not searched. Empty strings are ignored.</summary>
+    public IReadOnlyList<string>? StopSequences { get; init; }
+
     /// <summary>Maximum tokens to generate.</summary>
     public int MaxTokens { get; init; } = 4096;
 

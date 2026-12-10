@@ -61,10 +61,11 @@ public sealed class Qwen4VlGenerator
     /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
     /// <param name="tools">The tools the model may call, rendered into the prompt by the same encoder as text; the reply's calls come out of its parser as events.</param>
     /// <param name="onEvent">Receives each reasoning and content delta as its token is decoded, from the reply parser the text route uses. The result holds the same texts whole.</param>
+    /// <param name="halted">Polled after each token's events; true ends the reply there, as a stop token would (a stop string matched in the content).</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
     public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool? enableThinking, int? reasoningEffort, int maxTokens,
-        SamplingOptions sampling, out bool reasoningOpen, IReadOnlyList<ToolSpec>? tools = null, Action<ParsedEvent>? onEvent = null, CancellationToken cancel = default)
+        SamplingOptions sampling, out bool reasoningOpen, IReadOnlyList<ToolSpec>? tools = null, Action<ParsedEvent>? onEvent = null, Func<bool>? halted = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(messages);
@@ -88,7 +89,7 @@ public sealed class Qwen4VlGenerator
         SamplerChain sampler = SamplerChain.FromOptions(sampling, _tok, _model.VocabSize);
         float[] logits = _model.PrefillWithImages(prompt.Ids, _layout.ImagePad, features.Rows, positions);
         IOutputParser parser = encoder.CreateParser(_tok, prompt.InitialParserState.ToParserState(), tools is { Count: > 0 } ? tools : null);
-        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel);
+        return DecodeReply(logits, token => _model.ForwardLastLogits(_backend, [token]), sampler, StopIds(), maxTokens, parser, onEvent, prompt.Ids.Length, cancel, halted);
     }
 
     /// <summary>The decode loop of an image reply. Each generated token goes through <paramref name="parser"/>, so its reasoning and content deltas reach
@@ -97,8 +98,9 @@ public sealed class Qwen4VlGenerator
     /// <param name="step">Feeds one token back and returns the next row of logits.</param>
     /// <param name="promptTokens">The rows the prefill consumed, for the result.</param>
     internal static VisionGeneration DecodeReply(float[] firstLogits, Func<int, float[]> step, SamplerChain sampler, IReadOnlySet<int> stops, int maxTokens,
-        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel)
+        IOutputParser parser, Action<ParsedEvent>? onEvent, int promptTokens, CancellationToken cancel, Func<bool>? halted = null)
     {
+        bool haltedByCaller = false;
         Action<ParsedEvent> emit = onEvent ?? (static _ => { });
         List<int> history = [];
         int token = sampler.Next(firstLogits, history);
@@ -107,11 +109,16 @@ public sealed class Qwen4VlGenerator
             cancel.ThrowIfCancellationRequested();
             parser.Push(token, emit);
             history.Add(token);
+            if (halted?.Invoke() == true)
+            {
+                haltedByCaller = true;
+                break;
+            }
             if (i + 1 == maxTokens) break;
             token = sampler.Next(step(token), history);
         }
         parser.Finish(emit);
-        return new VisionGeneration(parser.Result.Content, StoppedOnToken: stops.Contains(token))
+        return new VisionGeneration(parser.Result.Content, StoppedOnToken: haltedByCaller || stops.Contains(token))
         {
             PromptTokens = promptTokens, Tokens = history.Count, Reasoning = parser.Result.Reasoning,
         };

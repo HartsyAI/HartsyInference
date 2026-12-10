@@ -228,6 +228,7 @@ public static class GenerationDispatch
             TopK = parameters.GetIntOrNull("top-k"),
             MinP = parameters.GetDoubleOrNull("min-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
+            StopSequences = parameters.GetStringOrNull("stop") is { Length: > 0 } stopJson ? System.Text.Json.JsonSerializer.Deserialize<string[]>(stopJson) : null,
             PresencePenalty = parameters.GetDoubleOrNull("presence-penalty"),
             FrequencyPenalty = parameters.GetDoubleOrNull("frequency-penalty"),
             PenaltyLastN = parameters.GetIntOrNull("repeat-last-n"),

@@ -101,6 +101,24 @@ public sealed class Qwen4ImageReplyStreamTests
     }
 
     [Fact]
+    public void AHaltEndsTheReplyAtThatTokenWithoutFeedingAnotherStep()
+    {
+        int[] reply = Reply("Two and two make four.", "The answer is 4.");
+        IOutputParser parser = new Qwen4ConversationEncoder().CreateParser(Tokenizer.Value, OutputParserState.Reasoning, tools: null);
+        int next = 1, steps = 0, tokensSeen = 0;
+        VisionGeneration result = Qwen4VlGenerator.DecodeReply(OneHot(reply[0]), _ =>
+        {
+            steps++;
+            return OneHot(reply[next++]);
+        }, SamplerChain.FromOptions(SamplingOptions.GreedyPreset), new HashSet<int> { ImEnd }, 64, parser, e => { if (e.Kind == ParsedEventKind.ReasoningDelta) tokensSeen++; },
+            70, CancellationToken.None, halted: () => tokensSeen >= 3);
+
+        Assert.Equal(3, result.Tokens);
+        Assert.Equal(2, steps);
+        Assert.True(result.StoppedOnToken);
+    }
+
+    [Fact]
     public void AReplyWithoutThinkingIsContentOnly()
     {
         List<ParsedEvent> events = [];

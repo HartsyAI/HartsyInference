@@ -882,7 +882,7 @@ public sealed partial class TextService : ITextService, IDisposable
             result = slot.SsmPipeline is not null ? slot.SsmPipeline.Generate(run.Request, run.OnToken, run.Generation)
                 : slot.Pipeline!.Generate(run.Request, reuse, run.OnToken, run.Generation);
         }
-        catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
             return run.FilterStopOutcome();
         }
@@ -907,7 +907,7 @@ public sealed partial class TextService : ITextService, IDisposable
             GenerationResult result = await scheduler.SubmitAsync(run.Request, run.OnToken, run.Generation).ConfigureAwait(false);
             outcome = run.Finish(result);
         }
-        catch (OperationCanceledException) when (run.FilterSink is { Stopped: true } && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (run.Halted && !cancel.IsCancellationRequested)
         {
             outcome = run.FilterStopOutcome();
         }
@@ -948,9 +948,11 @@ public sealed partial class TextService : ITextService, IDisposable
         });
         IReadOnlySet<int>? literalIds = ResolveLiteralIds(filter, tokenizer);
         // A filter stops generation through its own linked source so the stop maps to ToolCall, not Cancelled.
-        CancellationTokenSource? stopSource = filter is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        // A stop string uses the same source: its match ends decoding before the next token.
+        IReadOnlyList<string> stopStrings = StopStrings(request);
+        CancellationTokenSource? stopSource = filter is null && stopStrings.Count == 0 ? null : CancellationTokenSource.CreateLinkedTokenSource(cancel);
         GenerationRequestWiring run = new() { Request = genRequest, Generation = stopSource?.Token ?? cancel, StopSource = stopSource, ForcedToolName = request.ForceToolId };
-        if (diagnosticId != 0 || filter is not null)
+        if (diagnosticId != 0 || filter is not null || stopStrings.Count > 0)
         {
             run.Request = genRequest with { OnPrefillCompleted = count =>
             {
@@ -963,7 +965,7 @@ public sealed partial class TextService : ITextService, IDisposable
             // A request that waits behind others says where it stands, as a status chunk.
             run.Request = run.Request with { OnQueued = position => emitStatus(new TextChunk { Kind = TextChunkKind.Status, Status = new TextStatus("queued", position) }) };
         }
-        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null, literalIds);
+        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null || stopStrings.Count > 0, literalIds);
         if (parser is not null)
         {
             run.Parser = parser;
@@ -975,6 +977,11 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             run.Translator = new ParsedEventTranslator(chunkSink, requestId);
             run.Emit = run.Translator.Handle;
+            if (stopStrings.Count > 0)
+            {
+                run.Stops = new StopSequenceGate(stopStrings, run.Translator.Handle, stopSource!.Cancel);
+                run.Emit = run.Stops.Handle;
+            }
             run.OnToken = id =>
             {
                 if (run.Generation.IsCancellationRequested)
@@ -985,8 +992,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.TokenGenerated, ++run.Count);
                 run.Parser!.Push(id, run.Emit!);
-                // A filter stop takes effect on this token, before the next decode step runs.
-                if (!scheduled && run.FilterSink is { Stopped: true }) run.Generation.ThrowIfCancellationRequested();
+                // A filter or stop-string stop takes effect on this token, before the next decode step runs.
+                if (!scheduled && run.Halted) run.Generation.ThrowIfCancellationRequested();
             };
         }
         else if (diagnosticId != 0)
@@ -996,6 +1003,17 @@ public sealed partial class TextService : ITextService, IDisposable
         return run;
     }
 
+    /// <summary>The request's non-empty stop strings.</summary>
+    internal static IReadOnlyList<string> StopStrings(TextRequest request) => request.StopSequences is { Count: > 0 } stops ? [.. stops.Where(static s => s.Length > 0)] : [];
+
+    /// <summary>Refuses stop strings on a route that does not search for them, by name, instead of generating past them.</summary>
+    /// <exception cref="NotSupportedException">The request has stop strings.</exception>
+    internal static void RequireNoStopStrings(TextRequest request, string route)
+    {
+        if (StopStrings(request).Count > 0)
+            throw new NotSupportedException($"Stop strings are not supported on {route} yet; remove 'stop'.");
+    }
+
     /// <summary>One text request's wiring, shared by the pipeline and scheduler routes (see <see cref="BeginText"/>). Disposes its filter's linked cancellation source.</summary>
     private sealed class GenerationRequestWiring : IDisposable
     {
@@ -1003,7 +1021,11 @@ public sealed partial class TextService : ITextService, IDisposable
         public CancellationToken Generation { get; init; }
         public CancellationTokenSource? StopSource { get; init; }
         public TextFilterSink? FilterSink { get; set; }
+        public StopSequenceGate? Stops { get; set; }
         public ParsedEventTranslator? Translator { get; set; }
+
+        /// <summary>True once the filter or a stop string has ended the reply.</summary>
+        public bool Halted => FilterSink is { Stopped: true } || Stops is { Matched: true };
         public IOutputParser? Parser { get; set; }
         public Action<ParsedEvent>? Emit { get; set; }
         public Action<int>? OnToken { get; set; }
@@ -1017,7 +1039,8 @@ public sealed partial class TextService : ITextService, IDisposable
         public GenOutcome Finish(GenerationResult result)
         {
             if (Parser is not null) Parser.Finish(Emit!);
-            StopReason stop = result.StoppedOnStopToken ? StopReason.Stop : StopReason.Length;
+            Stops?.Flush();
+            StopReason stop = result.StoppedOnStopToken || Stops is { Matched: true } ? StopReason.Stop : StopReason.Length;
             // End drains calls the filter still queues, so the call list is read after it.
             FilterSink?.End();
             // Calls from the filter, else from a structured parser (DeepSeek-V4.1): either one ends the turn as a tool call.
@@ -1027,7 +1050,7 @@ public sealed partial class TextService : ITextService, IDisposable
             StopReason resolved = calls.Count > 0 ? StopReason.ToolCall : stop;
             if (FilterSink is null)
             {
-                return new GenOutcome(FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
+                return new GenOutcome(Stops?.Text ?? FinalText(Parser, result.Text), resolved, result.PromptTokens, result.TokenIds.Count, calls,
                     result.PrefillMilliseconds, result.DecodeMilliseconds, Parser?.Result.Reasoning ?? "", ToLogProbs(result.TokenScores));
             }
             return new GenOutcome(FilterSink.Text, resolved, result.PromptTokens, result.TokenIds.Count, calls,
@@ -1037,9 +1060,9 @@ public sealed partial class TextService : ITextService, IDisposable
         /// <summary>The outcome of a request the filter stopped: ToolCall only when a call was completed; a bare filter stop is a natural end of the turn.</summary>
         public GenOutcome FilterStopOutcome()
         {
-            IReadOnlyList<NativeToolCall> calls = FilterSink!.ToolCalls;
+            IReadOnlyList<NativeToolCall> calls = FilterSink?.ToolCalls ?? Translator?.Calls ?? Array.Empty<NativeToolCall>();
             StopReason stop = calls.Count == 0 ? StopReason.Stop : StopReason.ToolCall;
-            return new GenOutcome(FilterSink.Text, stop, PromptTokens, Count, calls, Reasoning: Parser?.Result.Reasoning ?? "");
+            return new GenOutcome(FilterSink?.Text ?? Stops?.Text ?? "", stop, PromptTokens, Count, calls, Reasoning: Parser?.Result.Reasoning ?? "");
         }
 
         public void Dispose() => StopSource?.Dispose();
@@ -1149,6 +1172,8 @@ public sealed partial class TextService : ITextService, IDisposable
     private static GenOutcome RunVision(TextDeviceSlot slot, TextRequest request, ImageData image, Action<TextChunk>? sink, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (slot.SsmModel?.Model is not Qwen4SsmModel || slot.Qwen4Tower is null)
+            RequireNoStopStrings(request, "this model's image route");
         string question = VisionQuestion(request);
         SamplingOptions sampling = BuildVisionSampling(request);
         int maxTokens = request.MaxTokens > 0 ? request.MaxTokens : 512;
@@ -1168,9 +1193,16 @@ public sealed partial class TextService : ITextService, IDisposable
             Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
             // The reply's parser is the text route's, so its deltas stream as the tokens decode, and the result is those deltas joined.
             ParsedEventTranslator translator = new(sink ?? (static _ => { }), requestId: 0);
+            IReadOnlyList<string> stopStrings = StopStrings(request);
+            StopSequenceGate? gate = stopStrings.Count > 0 ? new StopSequenceGate(stopStrings, translator.Handle) : null;
             gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
                 .Generate(features, messages, request.EnableThinking, request.ReasoningEffort, maxTokens, sampling, out reasoningOpen,
-                    ToToolSpecs(request.Tools), translator.Handle, cancel);
+                    ToToolSpecs(request.Tools), gate is null ? translator.Handle : gate.Handle, gate is null ? null : () => gate.Matched, cancel);
+            if (gate is not null)
+            {
+                gate.Flush();
+                gen = gen with { Text = gate.Text };
+            }
             // A call the reply made ends the turn as a tool call, as on the text route; a forced tool keeps only its own calls.
             IReadOnlyList<NativeToolCall> calls = request.ForceToolId is { Length: > 0 } forced ? [.. translator.Calls.Where(c => c.Name == forced)] : translator.Calls;
             GenOutcome parsed = VisionOutcome(gen, reasoningOpen, sink);

@@ -410,13 +410,34 @@ public static class CompatEndpoints
         };
     }
 
-    /// <summary>Refuses, by name, the OpenAI fields the engine cannot honour and a client would otherwise see silently ignored: stop sequences, more than one choice, logit bias and log-probabilities.</summary>
+    /// <summary>OpenAI <c>stop</c>: a string or up to four strings; null or an empty value is no stop string.</summary>
+    /// <exception cref="ArgumentException">The value is another type, has more than four strings, or an item is not a string.</exception>
+    internal static IReadOnlyList<string>? ParseStop(JsonElement? stop)
+    {
+        switch (stop?.ValueKind)
+        {
+            case null or JsonValueKind.Null or JsonValueKind.Undefined:
+                return null;
+            case JsonValueKind.String:
+                return stop.Value.GetString() is { Length: > 0 } one ? [one] : null;
+            case JsonValueKind.Array:
+                List<string> all = [];
+                foreach (JsonElement item in stop.Value.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String) throw new ArgumentException("stop must be a string or an array of up to 4 strings.");
+                    if (item.GetString() is { Length: > 0 } s) all.Add(s);
+                }
+                return all.Count > 4 ? throw new ArgumentException($"stop takes at most 4 strings; this request has {all.Count}.") : all.Count == 0 ? null : all;
+            default:
+                throw new ArgumentException("stop must be a string or an array of up to 4 strings.");
+        }
+    }
+
+    /// <summary>Refuses, by name, the OpenAI fields the engine cannot honour and a client would otherwise see silently ignored: more than one choice, logit bias and log-probabilities.</summary>
     /// <exception cref="ArgumentException">The request sets one of them to a non-default value.</exception>
     internal static void RefuseUnsupported(ChatCompletionRequest req)
+            StopSequences = ParseStop(req.Stop),
     {
-        if (req.Stop is { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) } stop
-            && !(stop.ValueKind == JsonValueKind.Array && stop.GetArrayLength() == 0) && !(stop.ValueKind == JsonValueKind.String && stop.GetString() is { Length: 0 }))
-            throw new ArgumentException("stop sequences are not supported yet: the engine generates until the model's own stop token or max_tokens. Remove 'stop'.");
         if (req.N is { } n && n != 1)
             throw new ArgumentException($"n={n} is not supported: the engine returns one choice per request.");
         if (req.LogitBias is { ValueKind: JsonValueKind.Object } bias && bias.EnumerateObject().Any())

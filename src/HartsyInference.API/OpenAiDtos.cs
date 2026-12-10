@@ -141,7 +141,7 @@ public sealed class ChatCompletionRequest
     [JsonPropertyName("max_tokens")] public int? MaxTokens { get; set; }
     /// <summary>OpenAI's current name for <c>max_tokens</c>, which its SDKs send; <c>max_tokens</c> wins when both are set.</summary>
     [JsonPropertyName("max_completion_tokens")] public int? MaxCompletionTokens { get; set; }
-    /// <summary>OpenAI's stop sequences. The engine has none yet, so a non-empty value is refused rather than ignored.</summary>
+    /// <summary>OpenAI's stop sequences: a string or up to four strings. Generation ends when one appears in the answer, which is cut before it.</summary>
     [JsonPropertyName("stop")] public JsonElement? Stop { get; set; }
     /// <summary>OpenAI's choice count. The engine answers one, so any other value is refused.</summary>
     [JsonPropertyName("n")] public int? N { get; set; }

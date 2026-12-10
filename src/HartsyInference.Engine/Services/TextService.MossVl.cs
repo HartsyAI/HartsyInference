@@ -70,6 +70,7 @@ public sealed partial class TextService
     /// <summary>Answers the last user message about its images on the slot's MOSS-VL model, streaming the reply.</summary>
     private static GenOutcome RunMossVl(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, CancellationToken cancel)
     {
+        RequireNoStopStrings(request, "MOSS-VL");
         if (request.ForcedTokenIds is not null || request.ReturnTokenScores)
             throw new HartsyInferenceException("Teacher forcing and token scores are not served for MOSS-VL.");
         TextMessage? media = LastUserMedia(request);

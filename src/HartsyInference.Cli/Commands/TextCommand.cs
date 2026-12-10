@@ -133,6 +133,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [Description("Repetition penalty; unset uses the model default.")]
         public float? RepetitionPenalty { get; init; }
 
+        /// <summary>Stop strings: generation ends when one appears in the answer.</summary>
+        [CommandOption("--stop")]
+        [Description("Stop string: generation ends when it appears in the answer, which is cut before it. Repeat for more than one.")]
+        public string[] Stop { get; init; } = [];
+
         /// <summary>Presence penalty (llama.cpp semantics); unset is off.</summary>
         [CommandOption("--presence-penalty")]
         [Description("Presence penalty: subtracted once from the logit of every token already generated (see --repeat-last-n). Unset is off.")]
@@ -357,6 +362,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         parameters.PutIfSet("top-k", settings.TopK);
         parameters.PutIfSet("min-p", settings.MinP);
         parameters.PutIfSet("repetition-penalty", settings.RepetitionPenalty);
+        if (settings.Stop.Length > 0) parameters.Put("stop", System.Text.Json.JsonSerializer.Serialize(settings.Stop));
         parameters.PutIfSet("presence-penalty", settings.PresencePenalty);
         parameters.PutIfSet("frequency-penalty", settings.FrequencyPenalty);
         parameters.PutIfSet("repeat-last-n", settings.RepeatLastN);

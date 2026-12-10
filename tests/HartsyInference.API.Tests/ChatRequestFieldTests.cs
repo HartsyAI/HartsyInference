@@ -39,8 +39,12 @@ public sealed class ChatRequestFieldTests
         Assert.Equal(expected, CompatEndpoints.ToTextRequest(Parse(fields)).MaxTokens);
 
     [Theory]
-    [InlineData("\"stop\":\"END\"", "stop sequences")]
-    [InlineData("\"stop\":[\"a\",\"b\"]", "stop sequences")]
+    [InlineData("\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]", "at most 4")]
+    [InlineData("\"stop\":[1]", "stop must be")]
+    [InlineData("\"stop\":5", "stop must be")]
+    [InlineData("\"tool_choice\":\"required\"", "\"required\" is not supported")]
+    [InlineData("\"tool_choice\":\"sometimes\"", "'sometimes'")]
+    [InlineData("\"tool_choice\":{\"type\":\"function\"}", "tool_choice as an object")]
     [InlineData("\"n\":2", "n=2")]
     [InlineData("\"logit_bias\":{\"50256\":-100}", "logit_bias")]
     [InlineData("\"logprobs\":true", "logprobs")]
@@ -51,6 +55,8 @@ public sealed class ChatRequestFieldTests
     }
 
     [Theory]
+    [InlineData("\"tool_choice\":\"auto\"")]
+    [InlineData("\"tool_choice\":null")]
     [InlineData("\"stop\":null")]
     [InlineData("\"stop\":[]")]
     [InlineData("\"stop\":\"\"")]
@@ -58,6 +64,30 @@ public sealed class ChatRequestFieldTests
     [InlineData("\"logit_bias\":{}")]
     [InlineData("\"logprobs\":false")]
     public void TheDefaultValueOfAnUnsupportedFieldPasses(string fields) => CompatEndpoints.ToTextRequest(Parse(fields));
+
+    [Theory]
+    [InlineData("\"stop\":\"END\"", new[] { "END" })]
+    [InlineData("\"stop\":[\"a\",\"\\n\\n\",\"\"]", new[] { "a", "\n\n" })]
+    [InlineData("\"stop\":[]", null)]
+    public void StopReachesTheTextRequest(string fields, string[]? expected) =>
+        Assert.Equal(expected, CompatEndpoints.ToTextRequest(Parse(fields)).StopSequences?.ToArray());
+
+    [Fact]
+    public void ToolChoiceNoneOffersNoTools_AndANamedFunctionForcesThatTool()
+    {
+        string tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{}}}]";
+        TextRequest none = CompatEndpoints.ToTextRequest(Parse(tools + ",\"tool_choice\":\"none\""));
+        Assert.Null(none.Tools);
+        Assert.Null(none.ForceToolId);
+
+        TextRequest named = CompatEndpoints.ToTextRequest(Parse(tools + ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}"));
+        Assert.Single(named.Tools!);
+        Assert.Equal("get_weather", named.ForceToolId);
+
+        TextRequest auto = CompatEndpoints.ToTextRequest(Parse(tools));
+        Assert.Single(auto.Tools!);
+        Assert.Null(auto.ForceToolId);
+    }
 
     [Theory]
     [InlineData("system", TextRole.System)]
