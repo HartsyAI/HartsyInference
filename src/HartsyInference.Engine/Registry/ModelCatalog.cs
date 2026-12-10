@@ -2618,8 +2618,9 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = ok,
-                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen); Swarm-verified 11.89s stereo 44.1kHz in 2.85s gen (2026-07-20)
+                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = vp,
+                // Pending since the 2026-12-10 prompt fix until its output has been listened to; the 2026-07-20 SwarmUI run predates the fix.
+                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen)
             },
             new CatalogEntry
             {

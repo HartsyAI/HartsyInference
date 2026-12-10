@@ -63,6 +63,79 @@ public sealed class StableAudioTests(ITestOutputHelper output)
         AssertClose("latent after 6 guided steps", z, all["latent"], 1e-5);
     }
 
+    /// <summary>Open Small's prompt window: the rows after the real tokens are zeros, so a short prompt and the same prompt with its zero
+    /// rows written out are one request. Passing the short prompt on without them, as the engine once did, gives other audio.</summary>
+    [Fact]
+    public void TinyOpenSmallPadsAShortPromptWithZeroRows()
+    {
+        using SafeTensorsLoader file = new();
+        file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
+        Dictionary<string, Tensor> all = file.GetAllTensors();
+        StableAudioDitConfig config = Tiny with
+        {
+            NumLayers = 1, CrossKvHeads = 2, QkNorm = true, GlobalCondDim = 32, HasSecondsStart = false, MaxLatentTokens = 24, SampleRate = 16, VaeDownsample = 4,
+        };
+        using CpuBackend backend = new();
+        using StableAudioDit dit = new(config);
+        dit.LoadWeights(all.Where(kv => kv.Key.StartsWith("small.model.", StringComparison.Ordinal))
+            .ToDictionary(kv => kv.Key["small.model.".Length..], kv => kv.Value));
+        StableAudioNumberEmbedder total = new(0f, 512f);
+        total.LoadWeights(all, "conditioner.conditioners.seconds_total");
+        using StableAudioPipeline pipeline = new(backend, dit, new FirstChannels(config.VaeDownsample), total, config);
+        Tensor text = all["text"];
+        int width = config.CondTokenDim;
+        using Tensor padded = new(new TensorShape(1, config.PromptTokens, width), DType.F32);
+        text.AsReadOnlySpan<float>().CopyTo(padded.AsSpan<float>());
+
+        (float[] shortLeft, float[] shortRight, _, _) = pipeline.Generate(text, 6, steps: 2, seed: 3);
+        (float[] paddedLeft, float[] paddedRight, _, _) = pipeline.Generate(padded, 6, steps: 2, seed: 3);
+
+        Assert.Equal(paddedLeft, shortLeft);
+        Assert.Equal(paddedRight, shortRight);
+        Assert.Contains(shortLeft, x => x != 0f);
+    }
+
+    /// <summary>The rows themselves: prompt tokens, zeros to the window, then <c>seconds_total</c>, which alone is the global token.</summary>
+    [Fact]
+    public void TinyOpenSmallConditioningIsPromptZerosAndTheTotal()
+    {
+        using SafeTensorsLoader file = new();
+        file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
+        Dictionary<string, Tensor> all = file.GetAllTensors();
+        StableAudioDitConfig config = Tiny with { GlobalCondDim = 32, HasSecondsStart = false };
+        using CpuBackend backend = new();
+        using StableAudioDit dit = new(config);
+        StableAudioNumberEmbedder total = new(0f, 512f);
+        total.LoadWeights(all, "conditioner.conditioners.seconds_total");
+        using StableAudioPipeline pipeline = new(backend, dit, new NoDecoder(), total, config);
+        int width = config.CondTokenDim, real = (int)all["text"].Shape[1];
+
+        (Tensor cross, Tensor global) = pipeline.BuildConditioning(all["text"], 0, 30);
+        using Tensor ownedCross = cross, ownedGlobal = global;
+
+        Assert.Equal((new TensorShape(1, config.PromptTokens + 1, width), new TensorShape(1, 1, width)), (cross.Shape, global.Shape));
+        float[] rows = cross.AsReadOnlySpan<float>().ToArray();
+        Assert.Equal(all["text"].AsReadOnlySpan<float>().ToArray(), rows[..(real * width)]);
+        Assert.All(rows[(real * width)..(config.PromptTokens * width)], x => Assert.Equal(0f, x));
+        Assert.Equal(global.AsReadOnlySpan<float>().ToArray(), rows[(config.PromptTokens * width)..]);
+        // The fixture's own seconds_total row, from the official NumberConditioner.
+        float[] official = all["cross"].AsReadOnlySpan<float>()[^width..].ToArray();
+        Assert.All(official.Zip(rows[(config.PromptTokens * width)..]), p => Assert.Equal(p.First, p.Second, 1e-5f));
+    }
+
+    /// <summary>The prompt ids carry no padding: the pieces and the end token, the same ids T5's own tokenizer gives.</summary>
+    [Fact]
+    public void PromptIdsAreTheRealTokensOnly()
+    {
+        using T5Tokenizer tokenizer = new(maxLength: 64);
+        int[] ids = StableAudioMusicModel.PromptIds(tokenizer, "128 BPM tech house drum loop", 64);
+
+        Assert.Equal(T5Tokenizer.EosTokenId, ids[^1]);
+        Assert.DoesNotContain(T5Tokenizer.PadTokenId, ids);
+        Assert.Equal(tokenizer.Encode("128 BPM tech house drum loop")[..ids.Length], ids);
+        Assert.Equal(64, StableAudioMusicModel.PromptIds(tokenizer, string.Join(' ', Enumerable.Repeat("drum", 200)), 64).Length);
+    }
+
     /// <summary>A config that allows F16 blocks must still run F32 on the CPU, whose kernels read F16 storage as floats and corrupt
     /// memory. The gate is the backend's <see cref="IBackend.SupportsF16Activations"/>.</summary>
     [Fact]
@@ -329,6 +402,42 @@ public sealed class StableAudioTests(ITestOutputHelper output)
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
+    /// <summary>Reproduces the "before" figures in PARITY_VERIFICATION.md: the prompt encoding the engine used until 2026-12-10, which ran
+    /// T5 over the whole padded window without a mask and kept the padding's states. It also shows that the stages above would catch it.</summary>
+    [RealWeightsFact(SmallDit, T5, SmallReference)]
+    [Trait("Category", "Integration")]
+    public void CpuSmall_TheOldUnmaskedPromptIsFarFromTheOfficialCode()
+    {
+        using CpuBackend backend = new();
+        using SafeTensorsLoader reference = new(), ditFile = new(), condFile = new(), t5File = new();
+        string ditPath = Environment.GetEnvironmentVariable(SmallDit)!;
+        reference.Load(Environment.GetEnvironmentVariable(SmallReference)!);
+        ditFile.Load(ditPath);
+        condFile.Load(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(ditPath))!, "conditioner", "diffusion_pytorch_model.safetensors"));
+        t5File.Load(Environment.GetEnvironmentVariable(T5)!);
+        Dictionary<string, Tensor> want = reference.GetAllTensors();
+        using T5Tokenizer tokenizer = new(maxLength: 64);
+        using T5TextEncoder encoder = new(T5TextEncoderConfig.T5Base);
+        encoder.LoadWeights(t5File.GetAllTensors());
+        using Tensor text = encoder.Encode(backend, [tokenizer.Encode("128 BPM tech house drum loop")]);
+        StableAudioDitConfig config = StableAudioDitConfig.OpenSmall;
+        using StableAudioDit dit = new(config);
+        dit.LoadWeights(ditFile.GetAllTensors());
+        StableAudioNumberEmbedder total = new(0f, (float)config.TimingMaxSeconds);
+        total.LoadWeights(condFile.GetAllTensors(), "conditioners.seconds_total");
+        using StableAudioPipeline pipeline = new(backend, dit, new NoDecoder(), total, config);
+
+        (Tensor cross, Tensor global) = pipeline.BuildConditioning(text, 0, 11);
+        using Tensor ownedCross = cross, ownedGlobal = global, wantCross = new(cross.Shape, DType.F32);
+        backend.Concat(wantCross, [want["t5"], want["total"]], dim: 1);
+        using Tensor v = dit.Forward(backend, want["full.x"], cross, global, 0.75f);
+        using Tensor z = pipeline.DenoisePingPong(want["noise"], text, 11, 8, i => Copy(want[$"draw.{i}"]));
+
+        Assert.NotNull(Measure("old prompt: T5 rows and timing token", cross, wantCross, 0.5));
+        Assert.NotNull(Measure("old prompt: DiT forward, 256 frames", v, want["full.out"], 0.5));
+        Assert.NotNull(Measure("old prompt: latent after 8 ping-pong steps", z, want["latent"], 0.5));
+    }
+
     private static SamplerOptions Replay(Dictionary<string, Tensor> recorded) => new() { NoiseFactory = (_, _) => new RecordedNoise(recorded) };
 
     private static Tensor Copy(Tensor source)
@@ -386,6 +495,23 @@ public sealed class StableAudioTests(ITestOutputHelper output)
         public void Dispose()
         {
         }
+    }
+
+    /// <summary>Holds each of the first two latent channels for <paramref name="hop"/> samples: enough to compare two latents as audio.</summary>
+    private sealed class FirstChannels(int hop) : IAudioLatentDecoder
+    {
+        public Tensor Decode(IBackend backend, Tensor latent)
+        {
+            int frames = (int)latent.Shape[2];
+            Tensor pcm = new(new TensorShape(1, 2, frames * hop), DType.F32);
+            ReadOnlySpan<float> source = latent.AsReadOnlySpan<float>();
+            Span<float> samples = pcm.AsSpan<float>();
+            for (int i = 0; i < samples.Length; i++)
+                samples[i] = source[i / hop];
+            return pcm;
+        }
+
+        public IEnumerable<Tensor> EnumerateWeights() => [];
     }
 
     private sealed class NoDecoder : IAudioLatentDecoder
