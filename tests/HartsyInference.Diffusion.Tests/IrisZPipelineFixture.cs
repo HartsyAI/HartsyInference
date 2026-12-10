@@ -9,9 +9,11 @@ using HartsyInference.Diffusion.Pipelines;
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>An <see cref="IrisZPipeline"/>, on the CPU unless given another backend, over <see cref="IrisZTestData"/>'s tiny random transformer and VAE.
-/// The text encoder is built but carries no weights, so only prompt-free runs work.</summary>
+/// The text encoder is a random two-layer one that is as wide as the transformer's context.</summary>
 internal sealed class IrisZPipelineFixture : IDisposable
 {
+    private const int EncoderMlp = 24, EncoderVocabulary = 64;
+
     private readonly CpuBackend _cpu = new();
     private readonly Flux2Transformer _transformer = new(IrisZTestData.Config(modalities: 4));
     private readonly Tensor _bnMean = IrisZTestData.Filled(0f, IrisZTestData.Channels);
@@ -28,9 +30,14 @@ internal sealed class IrisZPipelineFixture : IDisposable
         VaeEncoder encoder = new(IrisZTestData.Vae);
         encoder.LoadWeights(vaeWeights);
         Config = IrisZTestData.Config(modalities: 4);
-        TextEncoder = new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_8B);
+        TextEncoder = new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_8B with
+        {
+            HiddenSize = IrisZTestData.Context, NumLayers = 2, NumQueryHeads = 1, NumKvHeads = 1, HeadDim = IrisZTestData.Context,
+            IntermediateSize = EncoderMlp, VocabSize = EncoderVocabulary,
+        });
+        TextEncoder.LoadWeights(EncoderWeights());
         Pipeline = new IrisZPipeline(device ?? _cpu, TextEncoder, _transformer, decoder, encoder, _bnMean, _bnVar, Config,
-            _emptyPrompt, skyCeiling, [9, 18, 27]);
+            _emptyPrompt, skyCeiling, [1]);
     }
 
     public Flux2Config Config { get; }
@@ -39,10 +46,34 @@ internal sealed class IrisZPipelineFixture : IDisposable
 
     public IrisZPipeline Pipeline { get; }
 
+    private static Dictionary<string, Tensor> EncoderWeights()
+    {
+        const int hidden = IrisZTestData.Context;
+        Random rng = new(12);
+        Dictionary<string, Tensor> weights = new(StringComparer.Ordinal)
+        {
+            ["model.embed_tokens.weight"] = IrisZTestData.Random(rng, EncoderVocabulary, hidden),
+            ["model.norm.weight"] = IrisZTestData.Filled(1f, hidden),
+        };
+        for (int i = 0; i < 2; i++)
+        {
+            string layer = $"model.layers.{i}";
+            foreach (string norm in new[] { "input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm" })
+                weights[$"{layer}.{norm}.weight"] = IrisZTestData.Filled(1f, hidden);
+            foreach (string projection in new[] { "q_proj", "k_proj", "v_proj", "o_proj" })
+                weights[$"{layer}.self_attn.{projection}.weight"] = IrisZTestData.Random(rng, hidden, hidden);
+            weights[$"{layer}.mlp.gate_proj.weight"] = IrisZTestData.Random(rng, EncoderMlp, hidden);
+            weights[$"{layer}.mlp.up_proj.weight"] = IrisZTestData.Random(rng, EncoderMlp, hidden);
+            weights[$"{layer}.mlp.down_proj.weight"] = IrisZTestData.Random(rng, hidden, EncoderMlp);
+        }
+        return weights;
+    }
+
     public void Dispose()
     {
         Pipeline.Dispose();
         _transformer.Dispose();
+        TextEncoder.Dispose();
         _bnMean.Dispose();
         _bnVar.Dispose();
         _emptyPrompt.Dispose();

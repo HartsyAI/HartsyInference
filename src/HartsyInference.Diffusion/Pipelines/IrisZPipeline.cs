@@ -116,6 +116,8 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
                 {
                     latent = both;
                     Backend.Concat(both, [rgbNoise, packedDepthNoise], 1);
+                    // Read back: encoding the prompt sweeps the device's activations before the first step reads this.
+                    _ = both.DataPointer;
                 }
                 packedDepthNoise.Dispose();
                 depthNoise = null;

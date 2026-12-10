@@ -1,6 +1,7 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Tests.Shared;
 using Xunit;
@@ -8,9 +9,9 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Diffusion.Tests;
 
-/// <summary>The Iris-Z tasks that read an image, on CUDA against the CPU, over the tiny random transformer and VAE. The encoded image's tokens are
-/// made on the device; the activation sweep after the VAE phase drops them unless they were read back, and the model then reads zeros. A CPU run
-/// cannot show that.</summary>
+/// <summary>Iris-Z on CUDA against the CPU, over the tiny random transformer and VAE, for the inputs that are made on the device before an
+/// activation sweep: the encoded image's tokens, and the joint task's two noise grids. The sweep drops them unless they were read back, and the
+/// model then reads zeros. A CPU run cannot show that.</summary>
 [Collection(GlobalKnobStore.Name)]
 [Trait("Category", "GpuIntegration")]
 public sealed class IrisZGpuTests(ITestOutputHelper output)
@@ -28,6 +29,17 @@ public sealed class IrisZGpuTests(ITestOutputHelper output)
         });
     }
 
+    /// <summary>The prompt is encoded after the noise is made, and a prompt-cache miss sweeps.</summary>
+    [CudaDeviceFact]
+    public void JointImageAndDepth_StartsFromItsNoise()
+    {
+        Compare((fixture, other) =>
+        {
+            TextToImageRequest request = new() { Prompt = "", Width = Size, Height = Size, Steps = 2, CfgScale = 1f, Seed = other ? 5 : 4 };
+            return Array.ConvertAll(fixture.Pipeline.TextToImage(new IrisZPrompt([7, 8, 9, 10]), null, request, IrisZDepthOutput.Joint).Rgb, static v => (double)v);
+        });
+    }
+
     [CudaDeviceFact]
     public void DepthToImage_ReadsTheDepthMap()
     {
@@ -40,21 +52,21 @@ public sealed class IrisZGpuTests(ITestOutputHelper output)
         });
     }
 
-    /// <summary>CUDA must land far closer to the CPU than a blank input does, and a blank input must matter at all.</summary>
+    /// <summary>CUDA must land far closer to the CPU than a run with the input replaced (true) does, and replacing it must matter at all.</summary>
     private void Compare(Func<IrisZPipelineFixture, bool, double[]> run)
     {
         using IDisposable knobs = KnobProfile.Create("iris-z-gpu").With(EngineKnobs.DitF16, false).Push();
-        double[] expected, blank, actual;
+        double[] expected, replaced, actual;
         using (IrisZPipelineFixture cpu = new(skyCeiling: 1f))
         {
             expected = run(cpu, false);
-            blank = run(cpu, true);
+            replaced = run(cpu, true);
         }
         using (CudaBackend cuda = GpuDevices.OpenCuda())
         using (IrisZPipelineFixture device = new(skyCeiling: 1f, cuda))
             actual = run(device, false);
-        double distance = MeanDifference(actual, expected), effect = MeanDifference(blank, expected);
-        output.WriteLine($"CUDA is {distance:E3} from the CPU; blanking the input moves the CPU's result by {effect:E3}");
+        double distance = MeanDifference(actual, expected), effect = MeanDifference(replaced, expected);
+        output.WriteLine($"CUDA is {distance:E3} from the CPU; replacing the input moves the CPU's result by {effect:E3}");
         Assert.True(effect > 0);
         Assert.True(distance < 0.1 * effect, $"CUDA is {distance:E3} from the CPU, and losing the input is worth {effect:E3}");
     }
