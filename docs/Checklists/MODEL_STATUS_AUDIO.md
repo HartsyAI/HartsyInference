@@ -337,8 +337,8 @@ sha256); T5-base is a separate download (`google-t5/t5-base`), because the check
 - **Level.** The decoder often passes full scale. Such a clip is divided by its peak; the model card's script peak-normalizes
   every clip, quiet ones too.
 - **Precision.** The blocks run in F16 on CUDA (`numerics.ditF16=false` for F32). CPU and Vulkan run F32.
-- **Speed and memory, RTX 3060 12 GB, 2026-12-10**, 30 s clip, 100 steps, same GPU hold: 229 to 231 ms a step against 269 to
-  270 ms for stable-audio-tools in fp16; decode 1.2 s against 26 s; a warm API request 26 s against 53 s. The card rose by
+- **Speed and memory, RTX 3060 12 GB, 2026-12-10**, 30 s clip, 100 steps, 229 to 238 ms a step against 269 to
+  270 ms for stable-audio-tools in fp16 (229 to 231 ms in the same GPU hold); decode 1.2 s against 26 s; a warm API request 26 s against 53 s. The card rose by
   6.5 GB against 10.7 GB. Reading the weights from a cold disk is extra (about 40 s once).
 
 ### PocketTTS
