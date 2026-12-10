@@ -1358,7 +1358,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 for (int j = 0; j < hostExperts; j++)
                 {
                     int ex = _offPlan[_offHostPlan[j]].Key.Expert;
-                    // Only the tensors this call uploads: one already on the device (an expert partly resident) is not the call's to free.
+                    // Only the tensors this call uploads. The one other owner is the expert cache, which registers all three tensors in one
+                    // upload under its lock and reports such an expert resident (pinned by the plan's lease) even while in flight; a resident
+                    // expert the policy sent to the host lands here with all three on the device, and they stay the cache's.
                     foreach (Tensor w in (ReadOnlySpan<Tensor>)[_gateW[ex], _upW[ex], _downW[ex]])
                         if (!backend.IsWeightResident(w)) _fusedStreamed.Add(w);
                     _fusedOnDevice[ex] = true;
