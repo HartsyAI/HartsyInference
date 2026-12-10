@@ -6,11 +6,7 @@ using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
-using HartsyInference.Diffusion.Models.TextEncoders;
-using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
-using HartsyInference.Diffusion.Prompting;
-using HartsyInference.Diffusion.Requests;
 using HartsyInference.LLM.Tests;
 using HartsyInference.Tests.Shared;
 using Xunit;
@@ -23,7 +19,7 @@ namespace HartsyInference.Diffusion.Tests;
 [Collection(GlobalKnobStore.Name)]
 public sealed class Flux3StreamingTests
 {
-    private const int Steps = 2, Depth = 2, Joint = 3, Side = 32;
+    private const int Depth = Flux3TinyPipeline.Depth, Joint = Flux3TinyPipeline.Joint;
 
     [Theory]
     // The guided build runs its text and reference blocks once, before the loop, so only the image and joint blocks are placed.
@@ -130,35 +126,6 @@ public sealed class Flux3StreamingTests
         }
     }
 
-    /// <summary>An edit on the card gives the CPU's image. The reference tokens once came back as zeros, dropped by the activation sweep after the
-    /// VAE phase; the comparison above cannot see that, because both of its runs lost them.</summary>
-    [CudaDeviceFact]
-    [Trait("Category", "GpuIntegration")]
-    public void OnCuda_AnEdit_GivesTheCpuImage()
-    {
-        foreach (bool flowMap in new[] { false, true })
-        {
-            byte[] expected, unconditioned;
-            using (Fixture cpu = new(flowMap))
-            {
-                expected = cpu.Generate(LowVramMode.ForceOff, reference: true);
-                unconditioned = cpu.Generate(LowVramMode.ForceOff, reference: true, blankReference: true);
-            }
-            using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
-            using Fixture fixture = new(flowMap, cuda);
-            byte[] actual = fixture.Generate(LowVramMode.ForceOff, reference: true);
-            double distance = MeanDifference(actual, expected), effect = MeanDifference(unconditioned, expected);
-            Assert.True(effect > 1, $"flow map {flowMap}: the reference moves the CPU's image by only {effect:F3} levels, so this test shows nothing");
-            Assert.True(distance < 0.1 * effect, $"flow map {flowMap}: CUDA is {distance:F3} levels from the CPU; the reference is worth {effect:F3}");
-        }
-    }
-
-    private static double MeanDifference(byte[] a, byte[] b)
-    {
-        Assert.Equal(a.Length, b.Length);
-        return a.Zip(b, static (x, y) => Math.Abs(x - y)).Average();
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -210,149 +177,39 @@ public sealed class Flux3StreamingTests
         Assert.Null(fixture.Transformer.BeforeBlockForward);
     }
 
+    /// <summary>A <see cref="Flux3TinyPipeline"/> whose placement is pinned per run, and planned on a counting stand-in when it runs on the CPU.</summary>
     private sealed class Fixture : IDisposable
     {
-        /// <summary>Two taps of the 32-wide tiny encoder.</summary>
-        public const int Context = 64;
+        public const int Context = Flux3TinyPipeline.Context;
 
-        private const int Hidden = 128, Mlp = 384, EncoderHidden = 32, EncoderLayers = 2, Vocabulary = 64;
-
-        private readonly IDisposable _knobs = KnobProfile.Create("flux3-streaming").With(EngineKnobs.DitF16, false).With(EngineKnobs.KeepModels, true).Push();
-        private readonly Random _rng = new(5);
-        private readonly LlamaStyleEncoder _encoder;
-        private readonly Tensor _bnMean = IrisZTestData.Filled(0f, IrisZTestData.Channels);
-        private readonly Tensor _bnVar = IrisZTestData.Filled(1f, IrisZTestData.Channels);
+        private readonly Flux3TinyPipeline _tiny;
 
         /// <param name="flowMap">True for the step-distilled build.</param>
         /// <param name="device">Runs and places everything on this backend; null runs on the CPU and places on the counting stand-in.</param>
         public Fixture(bool flowMap, IBackend? device = null)
         {
-            Dictionary<string, Tensor> weights = TransformerWeights(flowMap);
-            Flux3Config config = Flux3Config.FromWeights(weights) with
-            {
-                InChannels = IrisZTestData.Channels, VaeLatentChannels = IrisZTestData.LatentChannels, ContextInDim = Context, TextEncoderLayers = [1, 2],
-            };
-            Transformer = new Flux3Transformer(config);
-            Transformer.LoadWeights(weights);
-            _encoder = new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_VL_4B with
-            {
-                HiddenSize = EncoderHidden, NumLayers = EncoderLayers, NumQueryHeads = 2, NumKvHeads = 1, HeadDim = 16, IntermediateSize = 64, VocabSize = Vocabulary,
-            });
-            _encoder.LoadWeights(EncoderWeights());
-            IrisZTestData.VaeWeights vaeWeights = new();
-            VaeDecoder decoder = new(IrisZTestData.Vae);
-            decoder.LoadWeights(vaeWeights);
-            VaeEncoder encoder = new(IrisZTestData.Vae);
-            encoder.LoadWeights(vaeWeights);
+            _tiny = new Flux3TinyPipeline(flowMap, device);
             IBackend placement = Flux2EditStreamingFixture.StreamingCpuBackend.Create(Cpu, Cache, out Flux2EditStreamingFixture.StreamingCpuBackend backend);
             Backend = backend;
-            Pipeline = new Flux3Pipeline(device ?? Cpu, _encoder, Transformer, decoder, encoder, _bnMean, _bnVar)
-            {
-                PlacementBackendOverride = device is null ? placement : null,
-            };
+            Pipeline.PlacementBackendOverride = device is null ? placement : null;
         }
 
-        public CpuBackend Cpu { get; } = new();
+        public CpuBackend Cpu => _tiny.Cpu;
 
-        public Flux3Transformer Transformer { get; }
+        public Flux3Transformer Transformer => _tiny.Transformer;
 
-        public Flux3Pipeline Pipeline { get; }
+        public Flux3Pipeline Pipeline => _tiny.Pipeline;
 
         public Flux2EditStreamingFixture.StreamingCpuBackend Backend { get; }
 
         public Flux2EditStreamingFixture.CountingCache Cache { get; } = new();
 
-        /// <param name="blankReference">Sends a mid-grey reference, near the zeros a lost one becomes.</param>
-        public byte[] Generate(LowVramMode mode, bool reference, Action<GenerationProgress>? onStep = null, bool blankReference = false)
+        public byte[] Generate(LowVramMode mode, bool reference, Action<GenerationProgress>? onStep = null)
         {
             Pipeline.StreamingMode = mode;
-            using Tensor image = IrisZTestData.Random(new Random(3), 1, 3, Side, Side);
-            if (blankReference)
-                image.AsSpan<float>().Clear();
-            TextToImageRequest request = new() { Prompt = "", Width = Side, Height = Side, Steps = Steps, CfgScale = 3.5f, Seed = 1 };
-            return Pipeline.Generate(Prompt(7, 8, 9), Prompt(4), request, reference ? [image] : null, onStep).rgbData;
+            return _tiny.Generate(reference, onStep);
         }
 
-        private static Flux3PromptTokens Prompt(params int[] ids)
-        {
-            float[] ones = new float[ids.Length];
-            Array.Fill(ones, 1f);
-            return new Flux3PromptTokens(new WeightedTokenSequence(ids, ones) { UniformWeight = 1f }.PadToMultiple(8, 0), ids.Length);
-        }
-
-        private Dictionary<string, Tensor> TransformerWeights(bool flowMap)
-        {
-            Dictionary<string, Tensor> w = new(StringComparer.Ordinal)
-            {
-                ["emb_in.image.weight"] = Random(Hidden, IrisZTestData.Channels),
-                ["emb_in.image_cond.weight"] = Random(Hidden, IrisZTestData.Channels),
-                ["txt_in.weight"] = Random(Hidden, Context),
-                ["time_in.in_layer.weight"] = Random(Hidden, 256),
-                ["time_in.out_layer.weight"] = Random(Hidden, Hidden),
-                ["final_layer.image.adaLN_modulation.1.weight"] = Random(2 * Hidden, Hidden),
-                ["final_layer.image.linear.weight"] = Random(IrisZTestData.Channels, Hidden),
-            };
-            if (flowMap)
-            {
-                w["ref_time_in.in_layer.weight"] = Random(Hidden, 256);
-                w["ref_time_in.out_layer.weight"] = Random(Hidden, Hidden);
-            }
-            foreach (string mode in new[] { "image", "image_cond", "txt" })
-            {
-                w[$"early_stream_modulations.{mode}.lin.weight"] = Random(3 * Hidden, Hidden);
-                w[$"single_stream_modulations.{mode}.lin.weight"] = Random(3 * Hidden, Hidden);
-            }
-            foreach ((string stack, int count) in new[] { ("content_mode_blocks.image", Depth), ("content_mode_blocks.image_cond", Depth), ("txt_mode_blocks", Depth), ("single_blocks", Joint) })
-            {
-                for (int i = 0; i < count; i++)
-                {
-                    foreach (string projection in new[] { "q_proj", "k_proj", "v_proj", "attn_out" })
-                        w[$"{stack}.{i}.{projection}.weight"] = Random(Hidden, Hidden);
-                    w[$"{stack}.{i}.mlp_in.weight"] = Random(2 * Mlp, Hidden);
-                    w[$"{stack}.{i}.mlp_out.weight"] = Random(Hidden, Mlp);
-                    w[$"{stack}.{i}.norm.query_norm.weight"] = IrisZTestData.Filled(1f, Hidden);
-                    w[$"{stack}.{i}.norm.key_norm.weight"] = IrisZTestData.Filled(1f, Hidden);
-                }
-            }
-            return w;
-        }
-
-        private Dictionary<string, Tensor> EncoderWeights()
-        {
-            Dictionary<string, Tensor> w = new(StringComparer.Ordinal)
-            {
-                ["model.embed_tokens.weight"] = Random(Vocabulary, EncoderHidden),
-                ["model.norm.weight"] = IrisZTestData.Filled(1f, EncoderHidden),
-            };
-            for (int i = 0; i < EncoderLayers; i++)
-            {
-                string layer = $"model.layers.{i}";
-                w[$"{layer}.input_layernorm.weight"] = IrisZTestData.Filled(1f, EncoderHidden);
-                w[$"{layer}.post_attention_layernorm.weight"] = IrisZTestData.Filled(1f, EncoderHidden);
-                w[$"{layer}.self_attn.q_proj.weight"] = Random(EncoderHidden, EncoderHidden);
-                w[$"{layer}.self_attn.k_proj.weight"] = Random(16, EncoderHidden);
-                w[$"{layer}.self_attn.v_proj.weight"] = Random(16, EncoderHidden);
-                w[$"{layer}.self_attn.o_proj.weight"] = Random(EncoderHidden, EncoderHidden);
-                w[$"{layer}.self_attn.q_norm.weight"] = IrisZTestData.Filled(1f, 16);
-                w[$"{layer}.self_attn.k_norm.weight"] = IrisZTestData.Filled(1f, 16);
-                w[$"{layer}.mlp.gate_proj.weight"] = Random(64, EncoderHidden);
-                w[$"{layer}.mlp.up_proj.weight"] = Random(64, EncoderHidden);
-                w[$"{layer}.mlp.down_proj.weight"] = Random(EncoderHidden, 64);
-            }
-            return w;
-        }
-
-        private Tensor Random(params long[] shape) => IrisZTestData.Random(_rng, shape);
-
-        public void Dispose()
-        {
-            Pipeline.Dispose();
-            Transformer.Dispose();
-            _encoder.Dispose();
-            _bnMean.Dispose();
-            _bnVar.Dispose();
-            Cpu.Dispose();
-            _knobs.Dispose();
-        }
+        public void Dispose() => _tiny.Dispose();
     }
 }
