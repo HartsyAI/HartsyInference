@@ -10,10 +10,10 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 /// image, per corner) and scaled by the mask, and the samples are contracted with the regular kernel. The samples of several taps are stacked as
 /// channels, so the contraction is a 1×1 convolution; a large map takes its taps in passes. The regular conv's BatchNorm is folded at load, so the
 /// output is the post-BN pre-activation map.</summary>
-internal sealed class BiRefNetDeformConv(int kernel, int pad)
+/// <param name="maxPassElements">Sampled values held at once; more taps than that take several passes.</param>
+internal sealed class BiRefNetDeformConv(int kernel, int pad, long maxPassElements = 64L << 20)
 {
     private const float BatchNormEps = 1e-5f;
-    private const long MaxPassElements = 64L << 20;   // sampled values held at once
 
     private static readonly GridSampleSpec _sampling = new(GridSampleCoordinates.Pixels, GridSamplePadding.Zeros);
 
@@ -43,7 +43,7 @@ internal sealed class BiRefNetDeformConv(int kernel, int pad)
         backend.Scale(modulator, gate, 2f);
         using Tensor pixels = PixelPositions(h, w);
 
-        int perPass = (int)Math.Clamp(MaxPassElements / ((long)channels * h * w), 1, taps);
+        int perPass = (int)Math.Clamp(maxPassElements / ((long)channels * h * w), 1, taps);
         Tensor? output = null;
         for (int first = 0; first < taps; first += perPass)
         {

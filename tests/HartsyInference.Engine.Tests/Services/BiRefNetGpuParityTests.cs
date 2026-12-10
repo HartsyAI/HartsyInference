@@ -91,7 +91,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     }
 
     // Both knobs are read when the backend is built; whatever override was there before is put back.
-    private static IBackend Open(bool fp32)
+    internal static CudaBackend Open(bool fp32)
     {
         bool? noTf32 = KnobStore.HasOverride(EngineKnobs.NoTf32) ? EngineKnobs.NoTf32.Value : null;
         bool? sdpaNoTf32 = KnobStore.HasOverride(EngineKnobs.SdpaNoTf32) ? EngineKnobs.SdpaNoTf32.Value : null;
