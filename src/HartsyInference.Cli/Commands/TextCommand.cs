@@ -44,13 +44,13 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>
         [CommandOption("--temperature")]
-        [Description("Sampling temperature; 0 or less means greedy. Default 0.7 (a --realtime run is greedy unless this is given).")]
+        [Description("Sampling temperature; 0 or less means greedy. Unset uses the model recommendation (a --realtime run is greedy unless this is given).")]
         public float? Temperature { get; init; }
 
         /// <summary>Nucleus sampling cutoff.</summary>
         [CommandOption("--top-p")]
-        [Description("Nucleus (top-p) sampling cutoff.")]
-        public float TopP { get; init; } = 0.95f;
+        [Description("Nucleus (top-p) sampling cutoff; unset uses the model recommendation.")]
+        public float? TopP { get; init; }
 
         /// <summary>RNG seed; &lt; 0 uses a reproducible default.</summary>
         [CommandOption("--seed")]
@@ -110,7 +110,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         /// <summary>Prints the model's silence markers in a live run.</summary>
         [CommandOption("--show-silence")]
-        [Description("With --realtime: print [silence] when the model stays quiet, and its other control markers (e.g. [response]).")]
+        [Description("With --realtime: print [[silence]] when the model stays quiet, and its other control markers (e.g. [[response]]).")]
         public bool ShowSilence { get; init; }
 
         /// <summary>Top-K sampling cutoff; unset uses the model default.</summary>
@@ -137,6 +137,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--no-thinking")]
         [Description("Disable chat-template reasoning/\"thinking\" mode.")]
         public bool NoThinking { get; init; }
+
+        /// <summary>Streams the answer without the model's reasoning; the reasoning still runs.</summary>
+        [CommandOption("--hide-thinking")]
+        [Description("Print only the answer of a reasoning model; its thinking still runs but is not shown (streamed runs show it dimmed by default).")]
+        public bool HideThinking { get; init; }
 
         /// <summary>Reasoning effort for models that take one (DeepSeek-V4.1 thinking mode): <c>low</c>, <c>high</c>, <c>max</c>, or an integer in [1, 100]. Unset uses the template default.</summary>
         [CommandOption("--reasoning-effort")]
@@ -272,8 +277,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             return 1;
         }
 
-        float temperature = settings.Temperature ?? 0.7f;
-        if (settings.GraphDecode && temperature > 0f)
+        float? temperature = settings.Temperature;
+        if (settings.GraphDecode && temperature is not <= 0f)
         {
             AnsiConsole.MarkupLine("[yellow]--graph-decode requires greedy sampling; forcing --temperature to 0.[/]");
             temperature = 0f;
@@ -282,9 +287,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         ParamState parameters = new ParamState(Modality.Text) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
         parameters.Put("max-tokens", settings.MaxTokens.ToString(CultureInfo.InvariantCulture));
-        // A live run is greedy like the reference unless a temperature is asked for; the one-shot default (0.7) does not apply.
-        if (!settings.Realtime || settings.Temperature is not null || settings.GraphDecode)
-            parameters.Put("temperature", temperature.ToString(CultureInfo.InvariantCulture));
+        // Unset stays unset so the engine applies the model recommendation; a live run is greedy unless a temperature is asked for.
+        if (temperature is { } setTemperature)
+            parameters.Put("temperature", setTemperature.ToString(CultureInfo.InvariantCulture));
         if (settings.Realtime)
         {
             parameters.Put("realtime", "true");
@@ -292,7 +297,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             parameters.PutIfSet("tokens-per-second", settings.TokensPerSecond);
             parameters.Put("show-silence", settings.ShowSilence ? "true" : "false");
         }
-        parameters.Put("top-p", settings.TopP.ToString(CultureInfo.InvariantCulture));
+        parameters.PutIfSet("top-p", settings.TopP);
         parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
         parameters.Put("graph-decode", settings.GraphDecode ? "true" : "false");
         if (settings.System is { Length: > 0 } system)
@@ -316,6 +321,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             parameters.Put("thinking", "false");
         if (settings.ReasoningEffort is { Length: > 0 } effort)
             parameters.Put("reasoning-effort", effort);
+        parameters.Put("hide-thinking", settings.HideThinking ? "true" : "false");
         if (settings.Loops is { } loops)
         {
             if (loops < 1)
