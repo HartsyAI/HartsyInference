@@ -151,7 +151,10 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         IBackend backend = ForwardingBackend.Create(fixture.Backend, intercept: proxy,
             intercepted: new HashSet<string> { nameof(IBackend.PreloadWeights), nameof(IBackend.FreeWeights) });
 
-        Assert.Throws<OperationCanceledException>(() => Denoise(fixture, backend, BerniniTask.VideoEdit, 1, 0, pair: true, onProgress: progress =>
+        // Kept open past the check: the engine caches a pipeline after a stopped request, and disposing it frees the weights anyway.
+        using WanVideoPipeline pipeline = OpenPipeline(fixture, backend, pair: true);
+
+        Assert.Throws<OperationCanceledException>(() => Denoise(fixture, pipeline, BerniniTask.VideoEdit, 1, 0, progress =>
         {
             if (progress.Step == stopAfterStep) throw new OperationCanceledException();
         }));
@@ -166,20 +169,28 @@ public sealed class BerniniParityTests(ITestOutputHelper output)
         Assert.Empty(loaded);
     }
 
-    private static Tensor Denoise(Fixture fixture, IBackend backend, BerniniTask task, int videos, int images, bool pair,
-        LowVramMode? streaming = null, Action<GenerationProgress>? onProgress = null)
-    {
-        WanVideoConfig config = pair ? Tiny with { BoundaryRatio = 0.875f } : Tiny;
-        using WanVideoPipeline pipeline = new(backend, fixture.High, vae: null!, config, transformer2: pair ? fixture.Low : null)
+    private static WanVideoPipeline OpenPipeline(Fixture fixture, IBackend backend, bool pair, LowVramMode? streaming = null) =>
+        new(backend, fixture.High, vae: null!, pair ? Tiny with { BoundaryRatio = 0.875f } : Tiny, transformer2: pair ? fixture.Low : null)
         {
             InContextStreamingMode = streaming,
         };
+
+    private static Tensor Denoise(Fixture fixture, IBackend backend, BerniniTask task, int videos, int images, bool pair,
+        LowVramMode? streaming = null)
+    {
+        using WanVideoPipeline pipeline = OpenPipeline(fixture, backend, pair, streaming);
+        return Denoise(fixture, pipeline, task, videos, images);
+    }
+
+    private static Tensor Denoise(Fixture fixture, WanVideoPipeline pipeline, BerniniTask task, int videos, int images,
+        Action<GenerationProgress>? onProgress = null)
+    {
         WanInContextGuidance guidance = BerniniRequestRules.BuildGuidance(task, Enumerable.Repeat(fixture.Video, videos).ToList(),
             fixture.Images.Take(images).ToList(), textScale: 4f);
-
         return pipeline.DenoiseInContext(fixture.Prompt, fixture.Negative, fixture.Noise.To(fixture.Noise.Device), new VideoGenerationRequest
         {
-            Prompt = "", CfgScale = 4f, Width = 48, Height = 32, Steps = Meta.GetProperty("steps").GetInt32(), FlowShift = Meta.GetProperty("shift").GetSingle(),
+            Prompt = "", CfgScale = 4f, Width = 48, Height = 32, Steps = Meta.GetProperty("steps").GetInt32(),
+            FlowShift = Meta.GetProperty("shift").GetSingle(),
         }, guidance, onProgress);
     }
 
