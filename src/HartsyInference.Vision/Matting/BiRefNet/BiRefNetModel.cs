@@ -7,7 +7,7 @@ namespace HartsyInference.Vision.Matting.BiRefNet;
 /// once on the image and once on its half-resolution copy, and each stage pair is concatenated on channels (the
 /// upstream <c>mul_scl_ipt='cat'</c>). The three shallower stages are then resized to the deepest map and prepended to it
 /// (<c>cxt_num=3</c>) before the squeeze block. Output is the raw logit map; the caller applies the sigmoid.</summary>
-internal sealed class BiRefNetModel : IDisposable
+internal sealed class BiRefNetModel : IBiRefNetNetwork
 {
     private readonly BiRefNetSwinBackbone _backbone = new();
     private readonly BiRefNetBasicDecBlk _squeeze = new();
@@ -15,7 +15,7 @@ internal sealed class BiRefNetModel : IDisposable
     private readonly BiRefNetWeights _weights = new();
     private int _disposed;
 
-    /// <summary>Loads the converted checkpoint (see <c>BiRefNetCheckpointConverter</c>).</summary>
+    /// <inheritdoc/>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> converted)
     {
         ArgumentNullException.ThrowIfNull(converted);
@@ -24,8 +24,7 @@ internal sealed class BiRefNetModel : IDisposable
         _decoder.LoadWeights(converted, _weights);
     }
 
-    /// <summary>Maps a normalized <c>[1,3,H,W]</c> image (H and W multiples of 32) to logits <c>[1,1,H,W]</c>.</summary>
-    /// <param name="tap">Receives each stage's output by the reference dump's name; the tensor is only valid during the call.</param>
+    /// <inheritdoc/>
     public Tensor Forward(IBackend backend, Tensor image, Action<string, Tensor>? tap = null)
     {
         int h = (int)image.Shape[2], w = (int)image.Shape[3];

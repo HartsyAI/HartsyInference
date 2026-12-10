@@ -61,7 +61,7 @@ public static partial class EngineKnobs
     /// <c>numerics.noTf32</c> does not reach them.</summary>
     public static readonly Knob<bool> SdpaNoTf32 =
         Bool("numerics.sdpaNoTf32", false, KnobScope.Construction, KnobDomain.Numerics,
-            "Runs CUDA's F32 attention GEMMs in plain FP32 instead of TF32: the exact attention arm.");
+            "Runs CUDA's F32 attention GEMMs in plain FP32 instead of TF32: the exact attention arm. BiRefNet-v2, whose backbone attention is F16 by default, reads it when it loads and keeps that attention in F32.");
 
     /// <summary>Diagnostic: the GEMM form of CUDA's query-tiled F32 attention for every tile, whatever its height. <c>perhead</c> is the
     /// form before the strided-batched one (one GEMM per head, TF32 unless <c>numerics.sdpaNoTf32</c>); <c>batched</c> is one
