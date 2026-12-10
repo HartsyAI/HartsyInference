@@ -145,13 +145,10 @@ public sealed class Int8ScaleFactorTests
     private static void AssertFactorApplied(IBackend backend, int group, DType io, bool withBias,
         Func<IBackend, Tensor, Tensor, Tensor?, DType, float[]> run)
     {
-        using Tensor values = LongCatTestData.Random(new TensorShape(Rows, Columns), 3, 0.05f);
-        (Tensor plain, Tensor scale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
-        (Tensor damped, Tensor dampedScale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
+        (Tensor plain, Tensor? scale) = Int8Weight(group);
+        (Tensor damped, Tensor? dampedScale) = Int8Weight(group);
         using (plain) using (scale) using (damped) using (dampedScale)
         {
-            plain.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
-            damped.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = dampedScale, ConvRotGroupSize = group };
             damped.Fp8ScaleFactor = Factor;
             using Tensor input = Random(new TensorShape(Tokens, Columns), 4, io);
             using Tensor? bias = withBias ? Random(new TensorShape(Rows), 5, io) : null;
