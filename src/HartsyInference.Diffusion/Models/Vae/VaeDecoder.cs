@@ -322,7 +322,7 @@ public sealed class VaeDecoder
         // Fast path: latent already fits in one tile. Match the latent dtype to the VAE weight
         // dtype (callers now pass an F32 latent; Decode's per-op dispatch needs the input to match
         // the weights — F32 latent on BF16 weights would read garbage). No-op when already equal.
-        DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        DType weightDtype = Utilities.DtypeCastHelper.ActivationDtype(backend, EnumerateWeights());
         if (latentH <= tileLatentSize && latentW <= tileLatentSize)
         {
             Tensor single = Utilities.DtypeCastHelper.EnsureDtype(backend, latent, weightDtype, disposeSourceOnCast: false);
@@ -418,7 +418,7 @@ public sealed class VaeDecoder
         ArgumentNullException.ThrowIfNull(backend);
         if (latentH <= tileLatentSize && latentW <= tileLatentSize)
             return false;
-        DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        DType weightDtype = Utilities.DtypeCastHelper.ActivationDtype(backend, EnumerateWeights());
         long workspace = FullResolutionWorkspaceBytes(backend, weightDtype, latentH, latentW);
         if (!FullResEnabled || (long)batch * latentH * latentW >= _fullResFailedArea || workspace > FullResWorkspaceCapBytes)
             return false;

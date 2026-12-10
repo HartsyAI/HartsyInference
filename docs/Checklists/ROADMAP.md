@@ -81,6 +81,8 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Broaden native FP8 end-to-end validation and document default policy per GPU/model; existing paths are built.
 - [ ] W8A8: meet the existing end-to-end quality gate (SmoothQuant previously failed SSIM 0.95).
   Investigate grouped-K, mixed-precision layer selection, or timestep-aware calibration; do not weaken the gate.
+- [ ] Ideogram 4.6's magic prompt loads the Qwen3-VL-8B for every image and takes the transformer off the device first. Keep it open between
+  images where memory allows, under the same planner as `vram.keepModels`.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
 - [ ] A LoRA adjunct ignores its base weight's `Tensor.Fp8ScaleFactor`: `LowRankAdjunctGemm.Accumulate` adds the
   delta unscaled, so on a weight an F16 loop damps (`numerics.ditF16`, a LoRA that cannot merge into the base) the
@@ -206,6 +208,9 @@ Dedicated CPU/GPU CI was removed by project decision; do not recreate it as rout
 - [ ] `Qwen3VlEncoder` widens every mmproj tensor to F32 on load (`LoadDequantized`), so the 614 MB Q8_0 Qwen4 tower takes about 1.7 GB of weights on the device it encodes on. No existing owner runs this encoder on packed or BF16 weights; reading them packed (the CUDA quantized GEMM the trunk uses) would cut that, and needs a parity check against the F32 tower.
 - [ ] Re-run analyzer diagnostics before acting on the historical snapshot; judge config/API mirrors individually.
 - [ ] LtGemmExecutor consolidation only after Fp4 block-scale attributes are supported.
+- [ ] GPU convolutions that read an operand without checking its dtype, as the CPU kernels did before #1768: the bias in CUDA
+  `Conv3d` and `ConvTranspose2d`; every operand in Vulkan `Conv1d`; input, weight and bias in Vulkan `Conv2dDepthwise`. Read in the source, not run.
+- [ ] The SD 1.5 and SDXL UNet runs the tanh GELU where diffusers runs the exact one. On one SD 1.5 forward it is 3.0e-4 relative RMS.
 - [ ] Vulkan spec/push-constant builders only if parameterization improves the actual differing contracts.
 - [ ] QwenImageVaeOps.FlattenGamma: clarify borrowed-vs-owned return behavior across dtypes.
 - [ ] VocosConfig.AdaNormNumEmbeddings/Padding: unused options must not imply supported behavior.

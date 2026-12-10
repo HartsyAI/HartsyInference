@@ -22,6 +22,8 @@ public static class AttentionKernels
         Tensor? mask,
         float scale)
     {
+        CpuF32Operands.Require(nameof(ScaledDotProductAttention), output, query, key);
+        CpuF32Operands.Require(nameof(ScaledDotProductAttention), output, value, mask);
         long B = query.Shape[0];
         long H = query.Shape[1];
         long Sq = query.Shape[2];   // Query sequence length
