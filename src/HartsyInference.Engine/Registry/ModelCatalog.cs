@@ -2639,10 +2639,13 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                // Stable Audio Open 1.0 (Stability AI Community licence): v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to
-                // ~47.55 s of 44.1 kHz stereo. Comfy-Org's all-in-one stable-audio-tools file (DiT, Oobleck VAE, T5-base, timing
-                // conditioners); the hash is its LFS object id at Comfy-Org/stable-audio-open-1.0 @3eb100708b. Not yet run on
-                // real weights. `hartsy music -m stable-audio-open-1.0`.
+                // Stable Audio Open 1.0: v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to ~47.55 s of 44.1 kHz stereo.
+                // Every stage matches the official code; pending until the generated clips have been listened to.
+                // `hartsy music -m stable-audio-open-1.0`. The file is stabilityai's own model.safetensors (DiT, Oobleck VAE,
+                // timing conditioners), byte for byte, from Comfy-Org's ungated copy @3eb100708b; T5-base is a separate download.
+                // Licence: Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below
+                // US$1M annual revenue with registration; above that, an enterprise licence. Redistribution keeps the notice and
+                // "Powered by Stability AI".
                 Id = "stable-audio-open-1.0", Modality = mus, DisplayName = "Stable Audio Open 1.0",
                 Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
@@ -2650,6 +2653,9 @@ public static class ModelCatalog
                     new() { Repo = "Comfy-Org/stable-audio-open-1.0", RepoPath = "stable-audio-open-1.0.safetensors",
                         TargetSubdir = "music", AudioCategory = "music", Role = "transformer",
                         Sha256 = "7b20458a071231aaf32613b6fbc7945f28f34dbba4f295bb49bad56f5f66b57e" },
+                    new() { Repo = "google-t5/t5-base", RepoPath = "model.safetensors",
+                        TargetSubdir = "music", AudioCategory = "music", Role = "text encoder",
+                        Sha256 = "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4" },
                 },
             },
             new CatalogEntry
