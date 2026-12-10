@@ -176,7 +176,9 @@ public sealed class MovieRollSampler
 
         // The text stream takes the first frame's timestep, which is the queue's head (slot 0), as MovieRoll's rolling forward does.
         using Tensor window = Concat(queue);
+        System.Diagnostics.Stopwatch forwardWatch = System.Diagnostics.Stopwatch.StartNew();
         using Tensor velocity = _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], qwen, byt5, cache, options.FullHistoryBlocks);
+        HartsyInference.Core.Logging.Logs.Info($"[MovieRollHarness] forward {forwardWatch.Elapsed.TotalSeconds:F1} s (chunks {chunks}, window frames {frameTimesteps.Length})");
         Tensor? unconditional = options.Cfg is null
             ? null
             : _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], negativeQwen!, negativeByt5, cache, options.FullHistoryBlocks);
