@@ -66,6 +66,7 @@ internal static class Qwen4GgufWeights
         w[Prefix + "hyper_connection_mixer.hc_norm.weight"] = MinusOne(F(t, "output_hc_norm.weight"));
         w[Prefix + "hyper_connection_mixer.input_mix_weight_down.weight"] = F(t, "output_hc_down.weight");
         w[Prefix + "hyper_connection_mixer.input_mix_weight_up.weight"] = F(t, "output_hc_up.weight");
+        PackedGatedResidual(m, Prefix + "hyper_connection_mixer.", Raw(t, "output_hc_down.weight"), null, Raw(t, "output_hc_up.weight"));
 
         for (int i = 0; i < cfg.NumLayers; i++)
         {
@@ -77,6 +78,8 @@ internal static class Qwen4GgufWeights
                 w[p + hc + "input_mix_weight_down.weight"] = downInject[..(r * W)];
                 w[p + hc + "block_inject_weight.weight"] = downInject[(r * W)..];
                 w[p + hc + "input_mix_weight_up.weight"] = F(t, b + $"hc_{tag}_up.weight");
+                Tensor packedDownInject = Raw(t, b + $"hc_{tag}_down_inject.weight");
+                PackedGatedResidual(m, p + hc, packedDownInject.SliceRows(0, r), packedDownInject.SliceRows(r, n), Raw(t, b + $"hc_{tag}_up.weight"));
             }
 
             m[p + "mlp.gate.weight"] = Raw(t, b + "ffn_gate_inp.weight");
@@ -138,6 +141,17 @@ internal static class Qwen4GgufWeights
             w[p + "norm_query.weight"] = MinusOne(F(t, b + "ple_norm_query.weight"));
             w[p + "norm_conv.weight"] = MinusOne(F(t, b + "ple_norm_conv.weight"));
         }
+    }
+
+    /// <summary>A gated residual's projections as the file stores them, when that is Q8_0 (<see cref="Qwen4Model.PackedSuffix"/> keys): a device
+    /// stage reads them packed, which gives the values of the F32 decode in <c>w</c> from a quarter of the bytes. Other types keep the F32
+    /// tensors only.</summary>
+    private static void PackedGatedResidual(Dictionary<string, Tensor> m, string hc, Tensor down, Tensor? inject, Tensor up)
+    {
+        if (down.DType != DType.Q8_0 || up.DType != DType.Q8_0 || inject is not null && inject.DType != DType.Q8_0) return;
+        m[hc + "input_mix_weight_down" + Qwen4Model.PackedSuffix] = down;
+        m[hc + "input_mix_weight_up" + Qwen4Model.PackedSuffix] = up;
+        if (inject is not null) m[hc + "block_inject_weight" + Qwen4Model.PackedSuffix] = inject;
     }
 
     /// <summary>The stacked expert tensors as per-expert packed views (<see cref="StackedExperts.Split"/>), under the names the trunk reads.

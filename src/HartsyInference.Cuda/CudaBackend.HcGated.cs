@@ -17,15 +17,94 @@ public sealed partial class CudaBackend
     /// <inheritdoc />
     /// <remarks>Up to <see cref="CudaKernels.HcGatedMaxRows"/> rows run as two fused launches (hc_gated.ptx); more rows, a group or rank
     /// width that is not a multiple of 4, a low-rank row block past the shared-memory budget, or a missing module take the composed ops.</remarks>
+    /// <remarks>Q8_0 down, up and inject projections (as a GGUF stores them) are read packed: the fused kernels decode each weight as they
+    /// read it (hc_gated_q8_0.ptx), and a read too wide for them decodes the projections to F32 first. Either way the result is the read of the
+    /// decoded F32 weights.</remarks>
     public void HcGatedRead(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps)
     {
         using NvtxRange _nvtx = NvtxRange.Push("HcGatedRead");
+        if (down.DType == DType.Q8_0)
+        {
+            HcGatedReadQ8(mixed, inject, x, normScale, down, up, injectWeight, eps);
+            return;
+        }
         (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, normScale, down, up, injectWeight);
         if (!HcGatedReadIsFused(rows, n, d, r))
         {
             HcGatedCompose.Read(this, mixed, inject, x, normScale, down, up, injectWeight, eps);
             return;
         }
+        HcGatedReadFused(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r, q8: false);
+    }
+
+    /// <summary><see cref="HcGatedRead"/> with Q8_0 projections: the fused kernels when they serve the rows, otherwise the composed read on the
+    /// projections decoded to F32 for the call.</summary>
+    private void HcGatedReadQ8(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps)
+    {
+        if (up.DType != DType.Q8_0 || injectWeight is not null && injectWeight.DType != DType.Q8_0)
+            throw new NotSupportedException("A Q8_0 gated residual read takes Q8_0 down, up and inject projections together.");
+        // The checks of the F32 read, on F32-shaped stand-ins (no storage is touched).
+        using Tensor downShape = new(down.Shape, DType.F32);
+        using Tensor upShape = new(up.Shape, DType.F32);
+        using Tensor? injectShape = injectWeight is null ? null : new Tensor(injectWeight.Shape, DType.F32);
+        (int rows, int n, int d, int r) = HcGatedCompose.ValidateRead(mixed, inject, x, normScale, downShape, upShape, injectShape);
+        EnsureKernels();
+        if (!_kernels!.HasHcGatedQ8Kernels)
+            throw new NotSupportedException("A Q8_0 gated residual read needs hc_gated_q8_0.ptx, which is not in the Ptx folder.");
+        if ((n * d) % 32 != 0 || r % 32 != 0)
+            throw new NotSupportedException($"A Q8_0 gated residual read needs whole 32-value blocks per row; the rows are {n * d} and {r} wide.");
+        if (HcGatedReadIsFused(rows, n, d, r))
+        {
+            HcGatedReadFused(mixed, inject, x, normScale, down, up, injectWeight, eps, rows, n, d, r, q8: true);
+            return;
+        }
+        Tensor downF = DecodeQ8(down), upF = DecodeQ8(up);
+        Tensor? injectF = injectWeight is null ? null : DecodeQ8(injectWeight);
+        try
+        {
+            HcGatedCompose.Read(this, mixed, inject, x, normScale, downF, upF, injectF, eps);
+        }
+        finally
+        {
+            downF.Dispose();
+            upF.Dispose();
+            injectF?.Dispose();
+        }
+    }
+
+    /// <summary>A Q8_0 tensor decoded to a new F32 activation on the device (scale times each value, as the host decode gives).</summary>
+    private Tensor DecodeQ8(Tensor packed)
+    {
+        Tensor wide = new(packed.Shape, DType.F32);
+        using OpScope _op = EnterOp();
+        ulong pIn = 0, pOut = 0;
+        bool cached = false;
+        try
+        {
+            pIn = GpuTransferHelper.CopyToDevice(packed);
+            nuint bytes = GpuTransferHelper.ByteSize(wide);
+            pOut = GpuTransferHelper.AllocateDevice(bytes);
+            _kernels!.LaunchHcDequantQ8_0(pOut, pIn, packed.ElementCount, _stream.Handle);
+            GpuTransferHelper.CacheActivation(wide, pOut, bytes);
+            cached = true;
+            return wide;
+        }
+        catch
+        {
+            wide.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (!cached && pOut != 0) GpuTransferHelper.FreeDevice(pOut);
+            if (pIn != 0) GpuTransferHelper.FreeDevice(pIn);
+        }
+    }
+
+    /// <summary>The two fused launches of the read, on F32 or (<paramref name="q8"/>) Q8_0 projections.</summary>
+    private void HcGatedReadFused(Tensor mixed, Tensor? inject, Tensor x, Tensor normScale, Tensor down, Tensor up, Tensor? injectWeight, float eps,
+        int rows, int n, int d, int r, bool q8)
+    {
         using OpScope _op = EnterOp();
         int projRows = r + (injectWeight is null ? 0 : n);
         nuint scratchBytes = CudaKernels.HcGatedReadScratchBytes(rows, n, projRows);
@@ -45,7 +124,7 @@ public sealed partial class CudaBackend
             nuint injectBytes = inject is null ? 0 : GpuTransferHelper.ByteSize(inject);
             if (inject is not null) pInject = GpuTransferHelper.AllocateDevice(injectBytes);
             _kernels!.LaunchHcGatedRead(pMixed, pInject, pX, pNorm, pDown, pUp, pInjW, persistent != 0 ? persistent : pScratch, rows, n, d, r,
-                eps, _stream.Handle);
+                eps, _stream.Handle, q8);
             GpuTransferHelper.CacheActivation(mixed, pMixed, mixedBytes);
             cachedMixed = true;
             if (inject is not null)

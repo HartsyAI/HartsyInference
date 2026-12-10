@@ -278,7 +278,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         foreach (KeyValuePair<string, Tensor> kv in loaded.Matrices)
         {
-            if (!kv.Value.DType.IsQuantized) continue;
+            // A packed gated residual projection is read only by a device stage; a CPU stage reads its F32 decode.
+            if (!kv.Value.DType.IsQuantized || kv.Key.EndsWith(PackedSuffix, StringComparison.Ordinal)) continue;
             int layer = LayerOf(kv.Key);
             bool mine = kv.Key == "lm_head.weight" ? last : layer >= stage.StartLayer && layer < stage.EndLayer;
             if (mine)
@@ -529,7 +530,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         foreach (KeyValuePair<string, Tensor> kv in _m)
         {
             int layer = LayerOf(kv.Key);
-            bool mine = kv.Key == "lm_head.weight" ? last : layer >= start && layer < end;
+            // lm_head and the final mixer's packed projections run on the last stage.
+            bool outputStage = kv.Key == "lm_head.weight" || kv.Key.StartsWith(Prefix + "hyper_connection_mixer.", StringComparison.Ordinal);
+            bool mine = outputStage ? last : layer >= start && layer < end;
             if (!mine || (!includeExperts && IsExpertWeight(kv.Key))) continue;
             matrices.Add(kv);
         }
@@ -601,8 +604,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             string p = Prefix + $"layers.{i}.";
-            AddGatedResidualTensors(p + "attn_hyper_connection.", true);
-            AddGatedResidualTensors(p + "mlp_hyper_connection.", true);
+            AddGatedResidualTensors(p + "attn_hyper_connection.", true, _layerBackends[i]);
+            AddGatedResidualTensors(p + "mlp_hyper_connection.", true, _layerBackends[i]);
             if (_cfg.IsLinear(i))
             {
                 string la = p + "linear_attn.";
@@ -621,7 +624,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 _tensors[sa + "k_norm.weight"] = Folded(_w[sa + "k_norm.weight"], _cfg.HeadDim);
             }
         }
-        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false, _outBackend);
         BuildSelectionWeights();
         // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
         foreach (int layer in _ple.Keys)
@@ -1022,18 +1025,27 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// and, except for the final mixer, the write weights <c>[T, n]</c>. <paramref name="x"/> is read, not consumed.</summary>
     private (Tensor Mixed, Tensor? Inject) ReadGatedResidual(IBackend backend, Tensor x, int T, string hc)
     {
-        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight");
+        // A device stage of a GGUF load reads the projections packed (Q8_0), the others their F32 decode; one of the two sets exists.
+        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight") ?? _m.GetValueOrDefault(hc + "block_inject_weight" + PackedSuffix);
         return Qwen4GatedRead.Read(backend, x, T, _n, _d, _cfg.RmsNormEps, _tensors[hc + HcFoldedNormKey],
-            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight);
+            _tensors.GetValueOrDefault(hc + "input_mix_weight_down.weight") ?? _m[hc + "input_mix_weight_down" + PackedSuffix],
+            _tensors.GetValueOrDefault(hc + "input_mix_weight_up.weight") ?? _m[hc + "input_mix_weight_up" + PackedSuffix], injectWeight);
     }
 
-    /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
-    private void AddGatedResidualTensors(string hc, bool withInject)
+    /// <summary>The suffix of a gated residual projection the checkpoint stores packed (Q8_0) under its matrix key without <c>.weight</c>:
+    /// a device stage reads it in place of the F32 decode (<see cref="IBackend.HcGatedRead"/> takes Q8_0 projections on CUDA), with the same
+    /// values from a quarter of the bytes.</summary>
+    internal const string PackedSuffix = ".packed";
+
+    /// <summary>The backend tensors of one gated residual: its folded norm, and its projections as F32 unless <paramref name="backend"/> is a
+    /// device that reads the packed ones the checkpoint keeps; the final mixer has no inject weight.</summary>
+    private void AddGatedResidualTensors(string hc, bool withInject, IBackend backend)
     {
+        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
+        if (!backend.Device.IsCpu && _m.ContainsKey(hc + "input_mix_weight_down" + PackedSuffix)) return;
         _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
         _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
         if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
-        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
     }
 
     /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's <see cref="IBackend.HcGatedWrite"/>.
