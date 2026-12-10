@@ -99,6 +99,7 @@ public sealed partial class Ideogram4RecipePipeline
             snapback = RequestExtras.Bool(request.Extra, RequestExtras.EditSnapback, true);
             if (snapback) output = EditSnapback.Apply(output, edited);
         }
+        (double Text, double Upload, double Denoise, double Decode) time = _pipeline.LastTimings;
         Dictionary<string, string> meta = new(StringComparer.OrdinalIgnoreCase)
         {
             ["arch"] = "ideogram4",
@@ -111,6 +112,7 @@ public sealed partial class Ideogram4RecipePipeline
             ["snapback"] = snapback ? "on" : "off",
             ["transformer"] = CheckpointName,
             ["weights"] = _pipeline.LastDenoiseStreamed ? "streamed" : "resident",
+            ["seconds"] = string.Create(CultureInfo.InvariantCulture, $"text {time.Text / 1000:F1}, upload {time.Upload / 1000:F1}, denoise {time.Denoise / 1000:F1}, decode {time.Decode / 1000:F1}"),
         };
         if (caption is not null)
         {

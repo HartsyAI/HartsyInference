@@ -42,6 +42,10 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
     /// <summary>Whether the last generation streamed the transformer's blocks instead of keeping them on the device.</summary>
     public bool LastDenoiseStreamed { get; private set; }
 
+    /// <summary>What each stage of the last generation took, in milliseconds, each measured to the point where the device has finished. The text stage and
+    /// the upload include reading the weights: a checkpoint is a file mapping, so its first use is what loads it.</summary>
+    public (double Text, double Upload, double Denoise, double Decode) LastTimings { get; private set; }
+
     /// <summary>Calibrated step-cache ship point (vram.stepCache=1): raw budget 0.3 confined to the LATE half of the schedule — 1.39× at SSIM 0.9530 on the 4090 A/B. No poly: Ideogram's block-0 indicator is schedule-flat while true residual drift falls 0.72→0.15, so a fitted map inverts the relationship (results doc 2026-07-22_accel_stepcache_ideogram_4090.md).</summary>
     private static readonly StepCacheProfile CalibratedStepCache =
         new(Threshold: 0.3f, Cap: 3, Poly: null, LateWindow: 0.5f);
@@ -242,6 +246,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             _cachedTextFeatures = textFeatures;
             _cachedPromptKey = (int[])promptTokenIds.Clone();
         }
+        double textMs = sw.Elapsed.TotalMilliseconds;
         Logs.Info($"Prompt encoded in {sw.ElapsedMilliseconds}ms");
 
         // Weighting lands on a per-request copy, after the cache store, for the reason on the parameter.
@@ -347,6 +352,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // sliding windows move one block at a time and keep only (prefetch+1) blocks of each resident.
         // Each transformer gets its OWN controller — they have distinct weights and interleave within a step, so a
         // shared window would thrash.
+        Stopwatch uploadSw = Stopwatch.StartNew();
         List<BlockStreamingController> streamers = [];
         if (Backend.StreamingCache is not null)
         {
@@ -386,6 +392,8 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             foreach (Ideogram4Transformer transformer in _transformers) Backend.PreloadWeights(transformer.EnumerateWeights());
             _ditResident = true;
         }
+        Backend.Sync();
+        uploadSw.Stop();
         LastDenoiseStreamed = streamers.Count > 0;
         LogVram("after DiT weight preload");
 
@@ -402,6 +410,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         if (packedMask is not null) _ = packedMask.DataPointer;
         Backend.FreeActivations();
 
+        Stopwatch denoiseSw = Stopwatch.StartNew();
         for (int i = startIdx; i >= 0; i--)
         {
             Stopwatch stepSw = Stopwatch.StartNew();
@@ -477,6 +486,15 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
                 if (noisedSource != sourceTokens) noisedSource.Dispose();
             }
 
+            // The work above is only queued. The preview reads the latent back, which waits for the device, so with one the time is the step's own;
+            // without one it is the time to issue the step.
+            Tensor? previewLatent = null;
+            if (onProgress is not null)
+            {
+                using Tensor previewTokens = CopyTensor(z);
+                Ideogram4LatentOps.ApplyLatentNorm(previewTokens);
+                previewLatent = Ideogram4LatentOps.Unpatchify(previewTokens, gridH, gridW, _config.PatchSize);
+            }
             stepSw.Stop();
             (long freeB, long totalB) = Backend.GetVramInfo();
             long syncs = Backend.GetD2hSyncCount();
@@ -484,19 +502,15 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
             string profile = HartsyInference.Diffusion.Models.Denoisers.DiTBlocks.Ideogram4Profile.Enabled
                 ? $" | attn {HartsyInference.Diffusion.Models.Denoisers.DiTBlocks.Ideogram4Profile.AttentionMs:F0}ms mlp {HartsyInference.Diffusion.Models.Denoisers.DiTBlocks.Ideogram4Profile.MlpMs:F0}ms (both passes) | cfgΔ {cfgDelta:F3}"
                 : "";
-            Logs.Info($"[Ideogram4] step {steps - i}/{steps} t={tVal:F3} gw={gw:F1} {stepSw.ElapsedMilliseconds}ms | VRAM {vram} | D2H syncs {syncs}{profile}");
+            Logs.Info($"[Ideogram4] step {steps - i}/{steps} t={tVal:F3} gw={gw:F1} {stepSw.ElapsedMilliseconds}ms{(onProgress is null ? " issued" : "")} | VRAM {vram} | D2H syncs {syncs}{profile}");
             if (onProgress is not null)
             {
-                Tensor previewTokens = CopyTensor(z);
-                Ideogram4LatentOps.ApplyLatentNorm(previewTokens);
-                Tensor previewLatent = Ideogram4LatentOps.Unpatchify(previewTokens, gridH, gridW, _config.PatchSize);
-                previewTokens.Dispose();
                 onProgress.Invoke(new GenerationProgress(steps - i, steps, stepSw.Elapsed.TotalMilliseconds)
                 {
                     Latent = previewLatent,
                     LatentArch = LatentArchitecture.Flux2,
                 });
-                previewLatent.Dispose();
+                previewLatent!.Dispose();
             }
 
             // Masked inpaint is the one path that must read z on the host every step (the blend above already
@@ -532,6 +546,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         // ── 6. Free DiT weights before VAE decode (skipped under vram.keepModels — the Flux.2 VAE decode
         // falls back to tiled if the resident DiTs leave too little room for the full-res im2col) ──
         Backend.Sync();
+        denoiseSw.Stop();
         if (streamers.Count > 0)
         {
             // Streamed path always tears down, regardless of KEEP_MODELS: nothing was fully resident to keep, and the
@@ -565,6 +580,7 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         Backend.Sync();
         vaeSw.Stop();
         Logs.Info($"[Ideogram4] VAE decode in {vaeSw.ElapsedMilliseconds}ms");
+        LastTimings = (textMs, uploadSw.Elapsed.TotalMilliseconds, denoiseSw.Elapsed.TotalMilliseconds, vaeSw.Elapsed.TotalMilliseconds);
         vaeIn.Dispose();
 
         // Pixel-space recomposite for masked inpaint: paste decoded over source where mask=1.
