@@ -835,11 +835,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
-        // Muse Spark frames every reply in message headers with a reasoning channel, so its parser runs even without a stream.
-        bool museSpark = !rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer);
-        // A model whose tokenizer_config names its reply markers is parsed on them by token id, whatever the markers are called.
-        bool controlTokens = !rawCompletion && genRequest.EffectiveMessages() is not null && ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer);
-        bool structured = (!rawCompletion && template is ChatTemplateEncoderAdapter) || museSpark || controlTokens;
+        bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
         ITextStreamFilter? filter = _engine.CreateTextStreamFilter(new TextStreamFilterContext
         {
             Request = request,
@@ -869,13 +865,10 @@ public sealed partial class TextService : ITextService, IDisposable
             // A request that waits behind others says where it stands, as a status chunk.
             run.Request = run.Request with { OnQueued = position => emitStatus(new TextChunk { Kind = TextChunkKind.Status, Status = new TextStatus("queued", position) }) };
         }
-        // A structured parser also runs without a stream when the request offers tools: its tool calls are the only way a non-streaming reply can end on a call.
-        bool structuredTools = structured && request.Tools is { Count: > 0 };
-        // A prompt that ends inside a think block needs the parser without a stream too, or the reasoning would come back merged into the answer.
-        int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, run.Request, request, rawCompletion);
-        if (sink is not null || filter is not null || structuredTools || museSpark || controlTokens || reasoningClose is not null)
+        IOutputParser? parser = ParserFor(template, tokenizer, run.Request, request, rawCompletion, streamed: sink is not null || filter is not null, literalIds);
+        if (parser is not null)
         {
-            run.Parser = CreateParser(template, tokenizer, run.Request, request, rawCompletion, literalIds, reasoningClose);
+            run.Parser = parser;
             Action<TextChunk> chunkSink = sink ?? (_ => { });
             if (filter is not null)
             {
@@ -958,6 +951,28 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static string FinalText(IOutputParser? parser, int callCount, string decoded)
         => parser is PassthroughOutputParser or MuseSparkOutputParser or ControlTokenOutputParser || (parser is not null && callCount > 0) ? parser.Result.Content : decoded;
 
+    /// <summary>The parser a request's tokens go through, or null when the raw decode is the answer. A structured parser always runs, streamed or not:
+    /// it is what splits reasoning from the answer (a prompt that ends inside a think block starts the reply in reasoning) and what reports tool calls.
+    /// A plain template runs the passthrough parser for a stream, or without one when its prompt ends inside a think block.</summary>
+    internal static IOutputParser? ParserFor(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest, TextRequest request,
+        bool rawCompletion, bool streamed, IReadOnlySet<int>? literalIds)
+    {
+        bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
+        int? reasoningClose = structured ? null : OpenReasoningCloseId(template, tokenizer, genRequest, request, rawCompletion);
+        if (!streamed && !structured && reasoningClose is null) return null;
+        return CreateParser(template, tokenizer, genRequest, request, rawCompletion, literalIds, reasoningClose);
+    }
+
+    /// <summary>True when the template's replies have a structured parser: an encoder's own format, Muse Spark's message headers, or the control
+    /// tokens a model's <c>tokenizer_config.json</c> names. A raw completion has none.</summary>
+    private static bool HasStructuredParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest, bool rawCompletion)
+    {
+        if (rawCompletion) return false;
+        if (template is ChatTemplateEncoderAdapter) return true;
+        return genRequest.EffectiveMessages() is not null
+            && (MuseSparkOutputParser.Handles(template, tokenizer) || ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer));
+    }
+
     /// <summary>The structured parser when the model's template exposes one, else the passthrough that keeps plain-decode streaming.</summary>
     private static IOutputParser CreateParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest,
         TextRequest request, bool rawCompletion, IReadOnlySet<int>? literalSpecialIds, int? reasoningClose)
@@ -978,9 +993,10 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             try
             {
-                return adapter.CreateParser(tokenizer, messages, request.EnableThinking, genRequest.Tools);
+                return adapter.CreateParser(tokenizer, messages, request.EnableThinking, genRequest.Tools, request.ReasoningEffort);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // With tools offered, plain text would drop every call the model makes: the failure stands instead.
+            catch (Exception ex) when (ex is not OperationCanceledException && genRequest.Tools is not { Count: > 0 })
             {
                 Logs.Warning($"Structured output parser unavailable, streaming plain text: {ex.Message}");
             }
