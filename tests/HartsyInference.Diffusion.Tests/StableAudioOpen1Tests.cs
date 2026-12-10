@@ -131,14 +131,14 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
             CheckStages(backend);
         });
 
-    /// <summary>The shipped settings. TF32 operands keep 10 mantissa bits (5e-4 each): the bounds allow four such roundings on one DiT
-    /// forward or one decode, and ten times that after 8 guided steps.</summary>
+    /// <summary>The shipped settings: an F16 block loop, and TF32 in the audio convolutions. The bounds keep the engine closer to the
+    /// fp32 reference than the official code's own fp16 run is (RTX 3060: 4.4e-3 and 5.8e-3 on the two forwards, 1.2e-1 on the latent).</summary>
     [CudaRealWeightsFact(Checkpoint, T5, Reference)]
     [Trait("Category", "GpuIntegration")]
-    public void CudaDefault_EveryStageStaysWithinTf32Rounding()
+    public void CudaDefault_EveryStageStaysCloserThanTheOfficialFp16Run()
     {
         using IBackend backend = GpuDevices.OpenCuda();
-        CheckStages(backend, ditTolerance: 2e-3, latentTolerance: 2e-2, decodeTolerance: 2e-3);
+        CheckStages(backend, ditTolerance: 4e-3, latentTolerance: 1e-1, decodeTolerance: 2e-3);
     }
 
     [VulkanRealWeightsFact(Checkpoint, T5, Reference)]
