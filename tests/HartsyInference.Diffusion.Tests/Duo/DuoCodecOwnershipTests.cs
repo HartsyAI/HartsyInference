@@ -24,7 +24,7 @@ public sealed class DuoCodecOwnershipTests : IDisposable
     private readonly List<Tensor> _widened = [];
     private readonly Dictionary<string, Tensor> _audioWeights;
     private TensorFaultProbe? _probe;
-    private bool _audioLoading, _failAudioAtEntry;
+    private bool _audioLoading, _failAudioAtEntry, _audioMissing;
 
     public DuoCodecOwnershipTests() => _audioWeights = DuoCodecFixture.WidenedAudioWeights(_codecs, _widened);
 
@@ -94,6 +94,28 @@ public sealed class DuoCodecOwnershipTests : IDisposable
         Assert.True(leaks.Count == 0, $"{leaks.Count} of {probe.Created.Count} tensors:{Environment.NewLine}{string.Join(Environment.NewLine, leaks)}");
     }
 
+    [Fact]
+    public void AnAudioVaeFileWithoutADecoderReleasesEveryCodecTensorTheEncodersIncluded()
+    {
+        // LoadCodecs refuses a missing audio decoder after the video halves are loaded.
+        using TensorFaultProbe probe = new();
+        _audioMissing = true;
+        List<IDisposable> loaders = [];
+        try
+        {
+            Assert.Throws<ArgumentNullException>(() => DuoRecipe.LoadCodecs(Assets, loaders, LoadVideoVae, LoadAudioVae));
+        }
+        finally
+        {
+            _audioMissing = false;
+        }
+        Assert.Contains(loaders, loader => loader is MiniMaxH3VideoVaeEncoder);
+        new CompositeDisposable([.. loaders]).Dispose();
+
+        List<string> leaks = probe.Leaks();
+        Assert.True(leaks.Count == 0, $"{leaks.Count} of {probe.Created.Count} tensors:{Environment.NewLine}{string.Join(Environment.NewLine, leaks)}");
+    }
+
     public void Dispose()
     {
         _widened.ForEach(tensor => tensor.Dispose());
@@ -123,6 +145,10 @@ public sealed class DuoCodecOwnershipTests : IDisposable
         if (_failAudioAtEntry)
         {
             throw new InjectedTensorFault("The audio VAE file could not be read.");
+        }
+        if (_audioMissing)
+        {
+            return (null, null);
         }
         _audioLoading = _probe is not null;
         return (DuoCodecFixture.AudioDecoder(_audioWeights), null);

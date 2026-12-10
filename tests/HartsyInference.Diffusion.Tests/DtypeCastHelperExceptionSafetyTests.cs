@@ -139,6 +139,10 @@ public sealed class DtypeCastHelperExceptionSafetyTests
             using (TensorFaultProbe probe = new() { FailWhen = (creation, tensor) => !creation && tensor.DType == DType.F32 && tensor.Shape.Equals(shape) })
             {
                 Assert.Throws<InjectedTensorFault>(() => decoder.Decode(backend, latent));
+                // Pin that the failed buffer is the cast output: the first tensor Decode creates, faulted at its second event (its
+                // host buffer, right after its creation), so a change to Decode cannot move the fault onto another allocation unseen.
+                Assert.Same(probe.Created[0].Tensor, probe.FaultTensor);
+                Assert.Equal(2, probe.Events);
                 List<string> leaks = probe.Leaks();
                 Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
             }
