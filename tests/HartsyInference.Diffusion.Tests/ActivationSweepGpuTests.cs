@@ -54,7 +54,7 @@ public sealed class ActivationSweepGpuTests
         using Tensor held = new(latent.Shape, DType.F32);
         cuda.AddScalar(held, latent, 1f);
         using Tensor image = decoder.DecodeTiled(cuda, latent, tileLatentSize: 8, overlapLatent: 2);
-        Assert.Equal(1, failures);
+        Assert.True(failures == 1, "the full-resolution decode was not attempted, so nothing was tested; is 1.5 GB of video memory free?");
         float[] source = latent.AsReadOnlySpan<float>().ToArray(), kept = held.AsReadOnlySpan<float>().ToArray();
         Assert.All(source.Zip(kept), static pair => Assert.Equal(pair.First + 1f, pair.Second, 1e-5f));
     }
