@@ -832,6 +832,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
         GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt);
+        Logs.Info($"[TextService] Sampling: {DescribeSampling(genRequest.Sampling)}");
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
@@ -2984,7 +2985,21 @@ public sealed partial class TextService : ITextService, IDisposable
     };
 
     /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
-    private static SamplingOptions BuildVisionSampling(TextRequest request) => SamplingOptions.Default with
+    private static SamplingOptions BuildVisionSampling(TextRequest request)
+    {
+        SamplingOptions sampling = VisionSampling(request);
+        Logs.Info($"[TextService] Sampling: {DescribeSampling(sampling)}");
+        return sampling;
+    }
+
+    /// <summary>The effective sampling values of a request, for its log line: greedy, or each filter's value (off when disabled).</summary>
+    internal static string DescribeSampling(SamplingOptions s) => s.Greedy
+        ? "greedy"
+        : string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"temperature={s.Temperature} top_p={(s.TopP < 1f ? s.TopP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} top_k={(s.TopK > 0 ? s.TopK.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} "
+            + $"min_p={(s.MinP > 0f ? s.MinP.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} repetition_penalty={(s.RepetitionPenalty != 1f ? s.RepetitionPenalty.ToString(System.Globalization.CultureInfo.InvariantCulture) : "off")} seed={s.Seed}");
+
+    private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
     {
         Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature),
         TopP = (float)(request.TopP > 0 ? request.TopP : 0.9),
