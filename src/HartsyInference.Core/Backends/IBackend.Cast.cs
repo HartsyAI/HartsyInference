@@ -9,6 +9,8 @@ public partial interface IBackend
     /// <summary>Cast tensor from FP32 to FP16. Default: CPU scalar loop.</summary>
     unsafe void CastToF16(Tensor output, Tensor input)
     {
+        if (input.DType != DType.F32 || output.DType != DType.F16)
+            throw new NotSupportedException($"The host CastToF16 takes F32 to F16; got {input.DType} to {output.DType}.");
         float* src = (float*)input.DataPointer;
         Half* dst = (Half*)output.DataPointer;
         int count = (int)input.Shape.ElementCount;
@@ -19,6 +21,8 @@ public partial interface IBackend
     /// <summary>Cast tensor from FP16 or BF16 to FP32. Default: CPU scalar loop.</summary>
     unsafe void CastToF32(Tensor output, Tensor input)
     {
+        if ((input.DType != DType.F16 && input.DType != DType.BF16) || output.DType != DType.F32)
+            throw new NotSupportedException($"The host CastToF32 takes F16 or BF16 to F32; got {input.DType} to {output.DType}.");
         if (input.DType == DType.BF16)
         {
             ushort* bits = (ushort*)input.DataPointer;
