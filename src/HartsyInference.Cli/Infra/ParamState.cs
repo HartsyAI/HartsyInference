@@ -106,8 +106,9 @@ public sealed class ParamState
                 break;
             case Modality.Text:
                 _values["max-tokens"] = "256";
-                _values["temperature"] = "0.7";
-                _values["top-p"] = "0.95";
+                // Empty = the model family recommendation, applied by the engine.
+                _values["temperature"] = "";
+                _values["top-p"] = "";
                 _values["seed"] = "-1";
                 _values["graph-decode"] = "false";
                 _values["system"] = "";
@@ -116,6 +117,7 @@ public sealed class ParamState
                 _values["min-p"] = "";
                 _values["repetition-penalty"] = "";
                 _values["thinking"] = "";
+                _values["hide-thinking"] = "false";
                 _values["low-vram-quant"] = "false";
                 _values["always-free-memory"] = "false";
                 break;

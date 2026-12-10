@@ -17,4 +17,8 @@ public interface IConversationEncoder
 
     /// <summary>Creates the parser for completions of this format, starting in <paramref name="state"/>.</summary>
     IOutputParser CreateParser(ILlmTokenizer tokenizer, OutputParserState state);
+
+    /// <summary>Creates the parser for completions of a prompt that offered <paramref name="tools"/>; a format whose calls are typed by the tool
+    /// schemas reads them here. Formats that do not need the schemas ignore them (this default).</summary>
+    IOutputParser CreateParser(ILlmTokenizer tokenizer, OutputParserState state, IReadOnlyList<ToolSpec>? tools) => CreateParser(tokenizer, state);
 }
