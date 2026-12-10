@@ -3220,7 +3220,7 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
         TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
-        TopK = 0,
+        TopK = Math.Max(0, request.TopK ?? 0),
         MinP = (float)Math.Max(0, request.MinP ?? 0),
         // 1.1 (not 1.0/off) matches MultimodalGenerator's own intended fallback — its doc comment says small
         // quantized VLMs are repetition-prone, but that fallback (`sampling ?? new SamplingOptions { ... 1.1 }`)

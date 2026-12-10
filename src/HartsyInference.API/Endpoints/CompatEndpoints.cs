@@ -376,6 +376,7 @@ public static class CompatEndpoints
             forceToolId = nameEl.GetString();
         }
 
+        RefuseUnsupported(req);
         ImageBudget imageBudget = new();
         return new TextRequest
         {
@@ -409,12 +410,29 @@ public static class CompatEndpoints
         };
     }
 
+    /// <summary>Refuses, by name, the OpenAI fields the engine cannot honour and a client would otherwise see silently ignored: stop sequences, more than one choice, logit bias and log-probabilities.</summary>
+    /// <exception cref="ArgumentException">The request sets one of them to a non-default value.</exception>
+    internal static void RefuseUnsupported(ChatCompletionRequest req)
+    {
+        if (req.Stop is { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) } stop
+            && !(stop.ValueKind == JsonValueKind.Array && stop.GetArrayLength() == 0) && !(stop.ValueKind == JsonValueKind.String && stop.GetString() is { Length: 0 }))
+            throw new ArgumentException("stop sequences are not supported yet: the engine generates until the model's own stop token or max_tokens. Remove 'stop'.");
+        if (req.N is { } n && n != 1)
+            throw new ArgumentException($"n={n} is not supported: the engine returns one choice per request.");
+        if (req.LogitBias is { ValueKind: JsonValueKind.Object } bias && bias.EnumerateObject().Any())
+            throw new ArgumentException("logit_bias is not supported yet. Remove 'logit_bias'.");
+        if (req.Logprobs == true)
+            throw new ArgumentException("logprobs is not supported on the chat route yet; /v1/native/text returns token scores. Remove 'logprobs'.");
+    }
+
+    // A role the chat templates do not know is refused, not read as the user: its text would reach the model under the wrong author. "developer" is OpenAI's new name for the system role.
     private static TextRole ParseRole(string role) => role.ToLowerInvariant() switch
     {
-        "system" => TextRole.System,
+        "system" or "developer" => TextRole.System,
+        "user" => TextRole.User,
         "assistant" => TextRole.Assistant,
         "tool" => TextRole.Tool,
-        _ => TextRole.User,
+        _ => throw new ArgumentException($"Message role '{role}' is not supported; use system, user, assistant or tool."),
     };
 
     /// <summary>One OpenAI message → native <see cref="TextMessage"/>, carrying an assistant turn's <c>tool_calls</c> and a tool turn's <c>tool_call_id</c>/<c>name</c>.</summary>
