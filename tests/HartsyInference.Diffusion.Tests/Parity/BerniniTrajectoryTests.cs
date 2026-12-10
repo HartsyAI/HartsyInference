@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -7,6 +8,7 @@ using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -51,22 +53,33 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
         foreach (IDisposable loader in loaders) loader.Dispose();
 
         using Tensor clip = WanVideoRecipePipeline.DecodeSource(new() { Data = File.ReadAllBytes(video), Format = "mp4" }, Fps, LongEdge, Frames, default);
-        using Tensor source = WithVae(weights =>
-        {
-            Wan21VaeEncoder encoder = new();
-            encoder.LoadWeights(weights);
-            return encoder.Encode(backend, clip);
-        });
-        using Tensor noise = SeedGenerator.CreateNoise(source.Shape, Seed);
+        using Tensor noise = SeedGenerator.CreateNoise(new TensorShape([1L, 16, (clip.Shape[2] - 1) / 4 + 1, clip.Shape[3] / 8, clip.Shape[4] / 8]), Seed);
 
         string path = Environment.GetEnvironmentVariable("HARTSY_BERNINI_INPUTS") ?? throw new InvalidOperationException("Set HARTSY_BERNINI_INPUTS.");
         SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
         {
-            ["prompt"] = prompt, ["negative"] = negative, ["clip"] = clip, ["engine_source"] = source, ["noise"] = noise,
+            ["prompt"] = prompt, ["negative"] = negative, ["clip"] = clip, ["noise"] = noise,
         });
-        output.WriteLine($"wrote {path}: clip {clip.Shape}, source latent {source.Shape}");
+        output.WriteLine($"wrote {path}: clip {clip.Shape}, noise {noise.Shape}");
         prompt.Dispose();
         negative.Dispose();
+    }
+
+    /// <summary>The VAE is causal, so the first latent frame depends on the first picture alone; a whole clip takes minutes here.</summary>
+    [RealWeightsFact("HARTSY_WAN21_VAE", "HARTSY_BERNINI_TRAJECTORY")]
+    public void TheFirstFrameEncodeMatchesDiffusersOnTheCpu()
+    {
+        using CpuBackend backend = new();
+        using SafeTensorsLoader reference = new();
+        reference.Load(Env("HARTSY_BERNINI_TRAJECTORY"));
+        using Tensor clip = reference.GetTensor("clip"), source = reference.GetTensor("source");
+
+        using Tensor firstPicture = Vae3dLayout.SliceFrames(clip, 0, 1), firstLatent = Vae3dLayout.SliceFrames(source, 0, 1);
+        using Tensor encoded = EncodeWithTheEngine(backend, firstPicture);
+
+        double error = RelativeRms(firstLatent, encoded);
+        output.WriteLine($"first source latent on the CPU: {error:E2}");
+        Assert.True(error <= 2e-2, $"source latent {error:E2}");
     }
 
     [Trait("Category", "GpuIntegration")]
@@ -77,8 +90,9 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
         using SafeTensorsLoader reference = new();
         reference.Load(Env("HARTSY_BERNINI_TRAJECTORY"));
         using Tensor prompt = reference.GetTensor("prompt"), negative = reference.GetTensor("negative"), noise = reference.GetTensor("noise");
-        using Tensor source = reference.GetTensor("source"), engineSource = reference.GetTensor("engine_source");
+        using Tensor source = reference.GetTensor("source"), clip = reference.GetTensor("clip");
         using Tensor expected = reference.GetTensor("latent"), expectedPixels = reference.GetTensor("pixels");
+        using Tensor engineSource = EncodeWithTheEngine(backend, clip);
         double encode = RelativeRms(source, engineSource);
         output.WriteLine($"source latent, engine encoder against diffusers': {encode:E2}");
 
@@ -115,12 +129,23 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
 
     private static int Number(string name, int fallback) => int.TryParse(Environment.GetEnvironmentVariable(name), out int value) ? value : fallback;
 
+    private static Tensor EncodeWithTheEngine(IBackend backend, Tensor clip) => WithVae(vae =>
+    {
+        Wan21VaeEncoder encoder = new();
+        encoder.LoadWeights(vae);
+        Tensor encoded = encoder.Encode(backend, clip);
+        backend.Sync();
+        backend.FreeWeights(encoder.EnumerateWeights());
+        return encoded;
+    });
+
     private static Tensor WithVae(Func<Dictionary<string, Tensor>, Tensor> run)
     {
         (Dictionary<string, Tensor> weights, CheckpointSource source) = LanceCheckpointConverter.LoadVae(Env("HARTSY_WAN21_VAE"));
         using (source)
         {
-            Tensor result = run(weights);
+            // The engine's own load: the mid-block attention reads its weights as they come, and the file is BF16.
+            Tensor result = run(VaePrecisionHelper.CastVaeWeights(weights, DType.F32));
             _ = result.AsReadOnlySpan<float>().Length;   // read back before the weights' file is closed
             return result;
         }

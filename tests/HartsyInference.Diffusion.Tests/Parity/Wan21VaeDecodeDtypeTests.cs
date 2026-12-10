@@ -2,6 +2,7 @@ using System.Diagnostics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Engine.Features;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Tests.Shared;
@@ -22,10 +23,11 @@ public sealed class Wan21VaeDecodeDtypeTests(ITestOutputHelper output)
     public void ABf16DecodeStaysCloseToTheF32One()
     {
         using CudaBackend backend = GpuDevices.OpenCuda();
-        (Dictionary<string, Tensor> weights, CheckpointSource source) =
+        (Dictionary<string, Tensor> stored, CheckpointSource source) =
             LanceCheckpointConverter.LoadVae(Environment.GetEnvironmentVariable("HARTSY_WAN21_VAE")!);
         using (source)
         {
+            Dictionary<string, Tensor> weights = VaePrecisionHelper.CastVaeWeights(stored, DType.F32);   // as the engine loads it
             Wan21VaeEncoder encoder = new();
             encoder.LoadWeights(weights);
             using Tensor clip = Pattern();
