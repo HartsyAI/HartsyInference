@@ -475,6 +475,26 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>As <see cref="GenerateWithVramCleanup"/>, for work that needs the card to itself: the cached image and video pipelines no request
+    /// holds are disposed first, and a later request builds them again. A pipeline a request still holds keeps its device memory.</summary>
+    internal T GenerateWithIdlePipelinesReleased<T>(Func<T> generate, CancellationToken cancel)
+    {
+        // The turn comes before the device gate, as in a construction. It keeps a pipeline that is built but not cached yet out of the sweep.
+        using IDisposable turn = AcquireConstructionTurn(cancel);
+        return GenerateWithVramCleanup(() =>
+        {
+            EvictedPipelines idle;
+            lock (_pipelineCacheLock)
+            {
+                idle = RemoveVictims([.. _recipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))],
+                    [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
+            }
+            ReleaseEvicted(idle);
+            turn.Dispose();
+            return generate();
+        });
+    }
+
     /// <summary>An out-of-VRAM failure, alone or as one branch of two concurrent ones (<c>CfgBranchRunner</c>).</summary>
     internal static bool IsOutOfVram(Exception error)
     {
