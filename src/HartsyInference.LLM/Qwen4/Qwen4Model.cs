@@ -625,6 +625,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        // After an image the text positions run behind the row index, so they are spelled out on all three axes.
+        if (positions is null && st.PositionDelta != 0) positions = TextPositions(start + st.PositionDelta, T);
         try
         {
             st.Ids.AddRange(ids);
@@ -657,6 +659,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
             float[] final = new float[T * _d];
             ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
+            if (positions is not null) st.PositionDelta = NextPosition(positions) - st.Length;
             return final;
         }
         catch
@@ -665,6 +668,24 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             st.Faulted = true;
             throw;
         }
+    }
+
+    /// <summary>Axis-major positions of <paramref name="count"/> text rows from <paramref name="first"/>: the same index on all three axes.</summary>
+    private static int[] TextPositions(int first, int count)
+    {
+        int[] positions = new int[3 * count];
+        for (int a = 0; a < 3; a++)
+            for (int t = 0; t < count; t++) positions[a * count + t] = first + t;
+        return positions;
+    }
+
+    /// <summary>The position the next text row takes after rows rotated by <paramref name="positions"/>: one past the highest on any axis,
+    /// as the reference's <c>get_rope_index</c> resumes text after an image.</summary>
+    private static int NextPosition(int[] positions)
+    {
+        int max = -1;
+        foreach (int p in positions) max = Math.Max(max, p);
+        return max + 1;
     }
 
     /// <summary><c>lm_head</c> over <paramref name="rows"/> hidden rows, <c>[rows, vocab]</c> row-major.</summary>

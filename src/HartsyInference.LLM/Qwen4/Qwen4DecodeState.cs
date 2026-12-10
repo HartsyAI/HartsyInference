@@ -22,6 +22,10 @@ internal sealed class Qwen4DecodeState : IDisposable
     /// <summary>The number of positions processed; the next token is at this absolute position.</summary>
     internal int Length => Ids.Count;
 
+    /// <summary>What the next text token's rotary position is ahead of <see cref="Length"/>: zero for text, and after an image the
+    /// difference its M-RoPE run left (the run is <c>T · H · W</c> rows but advances the position by <c>max(T, H, W)</c>).</summary>
+    internal int PositionDelta { get; set; }
+
     /// <summary>Per-layer state, indexed by decoder layer.</summary>
     internal Qwen4LayerState[] Layers { get; }
 
