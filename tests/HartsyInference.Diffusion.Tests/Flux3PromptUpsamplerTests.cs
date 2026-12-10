@@ -61,6 +61,9 @@ public sealed class Flux3PromptUpsamplerTests
         // 3 - 1.5 = 1.5 however often token 0 was written, so the unseen token 2 wins.
         Assert.Equal(2, sampler.Next((float[])logits.Clone(), history));
         Assert.Equal(0, sampler.Next([3.4f, 2f, 1.8f], history));
+
+        // Edits use no penalty: a written token keeps its lead.
+        Assert.Equal(0, SamplerChain.FromSteps([new PresencePenaltyStep(0f)], greedy: true, seed: 0).Next((float[])logits.Clone(), history));
     }
 
     [Fact]

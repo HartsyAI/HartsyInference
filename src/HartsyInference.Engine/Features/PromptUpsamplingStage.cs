@@ -55,18 +55,21 @@ public static class PromptUpsamplingStage
         string folder = ResolveFolder(recipe, RequestExtras.String(request.Extra, RequestExtras.PromptUpsampler, null)!);
         // A kept image model and the upsampler need not fit together; a pipeline uploads its weights again when it next runs. It goes before
         // the upsampler opens, because the automatic precision is the widest that fits what is free.
-        FreeDevice();
-        // Reading and converting the files takes minutes the first time and touches no device, so it does not hold the device gate.
-        using IPromptUpsampler upsampler = recipe.OpenPromptUpsampler(folder, engine.Backend,
-            RequestExtras.String(request.Extra, RequestExtras.PromptUpsamplerPrecision, null));
-        string caption = engine.GenerateWithVramCleanup(() => upsampler.Upsample(engine.Backend, request.Prompt, recipe.ReferencesOf(request), cancel));
-        Logs.Debug($"[Features][PromptUpsampler] {caption}");
-        return request with { Prompt = caption };
-
-        void FreeDevice() => engine.GenerateWithVramCleanup(() =>
+        engine.GenerateWithVramCleanup(() =>
         {
             engine.Backend.FreeAllDeviceMemory();
             return true;
         });
+        // Reading and converting the files takes minutes the first time and touches no device, so it does not hold the device gate.
+        using IPromptUpsampler upsampler = recipe.OpenPromptUpsampler(folder, engine.Backend,
+            RequestExtras.String(request.Extra, RequestExtras.PromptUpsamplerPrecision, null));
+        string caption = engine.GenerateWithVramCleanup(() =>
+        {
+            // Another request may have used the gate while the files were read.
+            engine.Backend.FreeAllDeviceMemory();
+            return upsampler.Upsample(engine.Backend, request.Prompt, recipe.ReferencesOf(request), cancel);
+        });
+        Logs.Debug($"[Features][PromptUpsampler] {caption}");
+        return request with { Prompt = caption };
     }
 }
