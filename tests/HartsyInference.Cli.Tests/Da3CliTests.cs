@@ -20,6 +20,7 @@ namespace HartsyInference.Cli.Tests;
 public sealed class Da3CliTests : IDisposable
 {
     private const string WeightsVariable = "HARTSY_DA3_WEIGHTS";
+    private const string MonoVariable = "HARTSY_DA3_MONO_WEIGHTS", MetricVariable = "HARTSY_DA3_METRIC_WEIGHTS";
     private const int Width = 100, Height = 70;
 
     private readonly string _folder = Directory.CreateTempSubdirectory("hartsy-da3-").FullName;
@@ -30,6 +31,8 @@ public sealed class Da3CliTests : IDisposable
     [InlineData("da3-s", "depth")]
     [InlineData("DA3-B", "depth")]
     [InlineData("depth-anything", "depth")]
+    [InlineData("da3-mono-l", "depth")]
+    [InlineData("da3-metric-l", "metric-depth")]   // the metric model's point is metres
     public void TheModelIdImpliesDepth(string model, string mode) => Assert.Equal(mode, VisionCommand.InferMode(model));
 
     [Fact]
@@ -50,6 +53,50 @@ public sealed class Da3CliTests : IDisposable
         Assert.False(VisionCommand.IsDepthAnything3File(other));
         Assert.False(VisionCommand.IsDepthAnything3File(Path.Combine(_folder, "missing.safetensors")));
         Assert.False(VisionCommand.IsDepthAnything3File(null));
+    }
+
+    [Fact]
+    public void AModelPathToASingleViewFileIsFoundByItsTensors()
+    {
+        string single = Path.Combine(_folder, "single.safetensors");
+        using (Tensor sky = new(new TensorShape(32, 128, 3, 3), DType.F32))
+        using (Tensor project = new(new TensorShape(256, 1024, 1, 1), DType.F32))
+        {
+            SafeTensorsWriter.Save(single, new Dictionary<string, Tensor>
+            {
+                ["model.head.scratch.sky_output_conv2.0.weight"] = sky, ["model.head.projects.0.weight"] = project,
+            });
+        }
+
+        Assert.True(VisionCommand.IsDepthAnything3File(single));
+    }
+
+    [RealWeightsFact(MonoVariable)]
+    public async Task MonoGivesRelativeDepthAndASkyMaskAndNoCamera()
+    {
+        using InferenceEngine engine = new("cpu");
+
+        string dir = await RunAsync(engine, WriteScene("scene.png", mirror: false), Environment.GetEnvironmentVariable(MonoVariable), "da3-mono-l");
+
+        JsonElement root = Result(dir, "");
+        Assert.Equal("relative", root.GetProperty("depthKind").GetString(), ignoreCase: true);
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("camera").ValueKind);
+        Assert.Equal(Width * Height, Depth(dir, "").Length);
+        Assert.True(File.Exists(Path.Combine(dir, "depth-valid.npy")));
+    }
+
+    [RealWeightsFact(MetricVariable)]
+    public async Task MetricGivesMetresWithAFocalLength_AndIsRefusedWithoutOne()
+    {
+        string image = WriteScene("scene.png", mirror: false);
+        using InferenceEngine engine = new("cpu");
+
+        string dir = await RunAsync(engine, image, Environment.GetEnvironmentVariable(MetricVariable), "da3-metric-l", focalPx: 120);
+
+        JsonElement root = Result(dir, "");
+        Assert.Equal("metricMeters", root.GetProperty("depthKind").GetString(), ignoreCase: true);
+        Assert.Equal(120.0, root.GetProperty("camera").GetProperty("fx").GetDouble());
+        await Assert.ThrowsAsync<ArgumentException>(() => RunAsync(engine, image, Environment.GetEnvironmentVariable(MetricVariable), "da3-metric-l"));
     }
 
     [RealWeightsFact(WeightsVariable)]
@@ -123,11 +170,12 @@ public sealed class Da3CliTests : IDisposable
         return path;
     }
 
-    private async Task<string> RunAsync(InferenceEngine engine, string input, string? weights = null)
+    private async Task<string> RunAsync(InferenceEngine engine, string input, string? weights = null, string model = "da3-s", double? focalPx = null)
     {
-        ModelSpec spec = ModelResolver.Resolve("da3-s", weights ?? Environment.GetEnvironmentVariable(WeightsVariable), Modality.Vision);
+        ModelSpec spec = ModelResolver.Resolve(model, weights ?? Environment.GetEnvironmentVariable(WeightsVariable), Modality.Vision);
         ParamState parameters = new(Modality.Vision);
-        parameters.Put("mode", VisionCommand.InferMode("da3-s"));
+        parameters.Put("mode", VisionCommand.InferMode(model));
+        if (focalPx is double focal) parameters.Put("focal-px", focal.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
         string output = Directory.CreateDirectory(Path.Combine(_folder, "run-" + Guid.NewGuid().ToString("N"))).FullName;
 
         await GenerationDispatch.RunAsync(engine, spec, input, parameters, output, quiet: true, CancellationToken.None);

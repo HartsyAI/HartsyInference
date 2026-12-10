@@ -16,6 +16,7 @@ namespace HartsyInference.API.Tests;
 public sealed class Da3VisionRouteTests : IAsyncLifetime
 {
     private const string WeightsVariable = "HARTSY_DA3_WEIGHTS";
+    private const string MonoVariable = "HARTSY_DA3_MONO_WEIGHTS", MetricVariable = "HARTSY_DA3_METRIC_WEIGHTS";
     private const int Width = 64, Height = 48;
 
     private WebApplication? _app;
@@ -65,6 +66,54 @@ public sealed class Da3VisionRouteTests : IAsyncLifetime
             new { model = "da3-s", request = new { image = Image(), mode = "MetricDepth" } });
 
         Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task MetricDepthOnTheMetricModelNeedsAFocalLength_A400BeforeAnyLoad()
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision",
+            new { model = "da3-metric-l", request = new { image = Image(), mode = "MetricDepth" } });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("focal length", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task ViewsOnASingleViewModelAreA501()
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision/sequence",
+            new { model = "da3-mono-l", request = new { images = new[] { Image(), Image() }, mode = "Depth", kind = "Views" } });
+
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+    }
+
+    [RealWeightsFact(MonoVariable)]
+    public async Task MonoReturnsRelativeDepthWithASkyMaskAndNoCamera()
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision",
+            new { model = "da3-mono-l", modelPath = Environment.GetEnvironmentVariable(MonoVariable), request = new { image = Image(), mode = "Depth" } });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using JsonDocument body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        JsonElement depthMap = body.RootElement.GetProperty("depthMap");
+        Assert.Equal("Relative", depthMap.GetProperty("kind").GetString(), ignoreCase: true);
+        Assert.Equal([Height, Width], depthMap.GetProperty("validMask").GetProperty("shape").EnumerateArray().Select(e => e.GetInt32()));
+        Assert.True(!body.RootElement.TryGetProperty("camera", out JsonElement camera) || camera.ValueKind == JsonValueKind.Null);
+    }
+
+    [RealWeightsFact(MetricVariable)]
+    public async Task MetricReturnsMetresWithTheFocalLengthGiven()
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision", new
+        {
+            model = "da3-metric-l", modelPath = Environment.GetEnvironmentVariable(MetricVariable),
+            request = new { image = Image(), mode = "MetricDepth", focalLengthPx = 60.0 },
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using JsonDocument body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("MetricMeters", body.RootElement.GetProperty("depthMap").GetProperty("kind").GetString(), ignoreCase: true);
+        Assert.Equal(60.0, body.RootElement.GetProperty("camera").GetProperty("fx").GetDouble());
     }
 
     [RealWeightsFact(WeightsVariable)]
