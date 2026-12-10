@@ -3,14 +3,15 @@
 Black Forest Labs' open-weights FLUX.3 image model (released 2026-10-15), about 5.6B parameters: text-to-image,
 instruction editing with up to 10 reference images, and native layout boxes, in one set of weights.
 
-**State on 2026-12-09.** The port landed in PRs #424 and #441. It has never run on real weights. Its tests, parity
-fixture and this document were deleted in `e9474bb06` ("clean house") and are restored here. BFL's reference code,
-diffusers' pipeline and the released repositories appeared after the port, so the next section compares the engine with them.
+**State on 2026-12-10.** The port landed in PRs #424 and #441. Its tests, parity fixture and this document were deleted in
+`e9474bb06` ("clean house") and restored in #1744. It first ran on real weights on 2026-12-10; see [Real weights](#real-weights-2026-12-10).
+BFL's reference code, diffusers' pipeline and the released repositories appeared after the port, so the next section compares
+the engine with them.
 
 ## Gap analysis (2026-12-09)
 
 Read from BFL's code (`black-forest-labs/flux-3-image-klein` on GitHub, bfc8889, Apache-2.0), ComfyUI 9d1abc0, diffusers
-7db8167 and the model cards. Nothing in this section has been run on real weights.
+7db8167 and the model cards. This section was written before the first run on real weights.
 
 ### What matches
 
@@ -53,7 +54,9 @@ check with BFL before hosting it commercially. Copies may be redistributed under
 (3.a, 3.b).
 
 `flux-3-image-klein`, `-base` and `-comfy` are gated (automatic approval after agreeing). There is no Comfy-Org repack. The
-upsampler `flux-3-image-klein-pup` is ungated and Apache-2.0.
+upsampler `flux-3-image-klein-pup` is ungated and Apache-2.0. `ml-resources/flux-3-image-klein-comfy` (read at 3ba0f7064) is an
+ungated third-party copy of `-comfy`: all twelve weight files had the sha256 BFL's repository lists. The catalog still points at
+BFL's repository.
 
 ### Files and the RTX 3060
 
@@ -172,6 +175,52 @@ On 2026-12-09 BFL's Hugging Face page lists no FLUX 3 Dev or other larger FLUX 3
   targets `to_q`, `to_k`, `to_v`, `to_out.0`). Applied to the full build it approximates the distilled weights on the
   guided path; the steps and CFG are the user's to set. ComfyUI a5e95e6 does not map that extract's diffusers names
   for FLUX.3.
+
+## Real weights (2026-12-10)
+
+RTX 3060 12 GB, Windows. Files from the copy named above, each checked against BFL's own sha256 after the download:
+
+| File | sha256 |
+|---|---|
+| `flux3-image-klein-bf16` | `c3e9813cdd049c831c836b2e9db61150e49a93fc1a4c63b256494642fee0bd7c` |
+| `flux3-image-klein-int8-convrot` | `847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2` |
+| `flux3-image-klein-base-int8-convrot` | `8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92` |
+| `qwen3vl_4b_bf16` | `f0b24fc5c8d7c0ea6ca909da14c20af5cac53f22506be942c6c956f838b9630f` |
+| `qwen3vl_4b_int8_convrot` | `32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c` |
+| `flux2-vae` | `868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3` |
+
+Engine commit 95477e8c6, the head of the prompt-upsampler PR at the time (#1755, which holds this code and block streaming).
+Captions, seeds, pictures and code from BFL's repository at bfc8889.
+
+**BFL's code on the engine's inputs** (`tests/python-reference/compare_flux3_real.py`). BFL's text encoder needs a newer
+transformers than the PC has, so the text and reference tokens are the engine's:
+
+| Check | Result |
+|---|---|
+| BFL's DiT, sampler and VAE from BFL's noise at shift 6.93, against BFL's published edit `distilled/3_bandana.png` | PSNR 58.1 dB, mean difference 0.10 levels |
+| The same, against the published text-to-image `distilled/man_dog.png` | PSNR 40.8 dB, mean difference 0.72 levels |
+| The engine's velocities against BFL's DiT on the same latents, that edit, 16 steps, BF16 | relative L2 0.62e-2 to 0.91e-2 at steps 0 to 14, 1.89e-2 at step 15 |
+| Text states against ComfyUI 9d1abc0's encoder, BF16 on the CPU, one 246-token prompt | relative L2 1.4e-3 over the eight taps, 6.4e-3 on the padding rows |
+
+The published pictures were made at shift 6.93, before BFL changed the default to 16, so they cannot settle row 1.
+
+**Generations at 1024x1024.** The edits keep the photo and add only what was asked:
+
+| Build | Request | Steps | Wall clock | Peak VRAM, net of the desktop |
+|---|---|---|---|---|
+| Distilled, int8 | edit, one reference | 16 | 136 s | 8.8 GB |
+| Distilled, int8 | edit, two references | 16 | 221 s | 9.2 GB |
+| Base, int8 | edit, one reference | 25, CFG 3.5 | 331 s | 7.6 GB |
+| Distilled, BF16, partly streamed | edit, one reference | 16 | 490 s | 10.5 GB |
+
+The int8 distilled edit takes about 3.1 s a step; the rest of the wall clock is loading from a hard disk on a PC two other jobs were using.
+
+**Defect found by this run.** With one reference on a GPU, the encoded reference existed only on the device, and the activation
+sweep after the VAE phase dropped it, so the edit was conditioned on zeros and drew a different dog. The same comparison with BFL's
+published edit gave 14 dB. `Flux3EditGpuTests` guards the fix.
+
+**Not run:** the Base BF16 and both nvfp4 files, the shift and step-count A/B of rows 1 and 2, LoRA, layout boxes and inpainting on
+real weights, and Vulkan.
 
 ## Engine mapping
 
