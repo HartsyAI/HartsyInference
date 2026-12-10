@@ -32,13 +32,18 @@ public sealed partial class Qwen4Model
 
         using Tensor xT = h;
         StageProfiler.Scope qkvScope = StageProfiler.Begin(be, StageName, "attn.qkv");
-        using Tensor qgRows = Project(be, xT, T, Hq * 2 * hd, sa + "q_proj.weight").IntoShape(new TensorShape(T * Hq, 2 * hd));   // per head: query, then gate
+        // The three projections of one input as one group: a backend that shares the activation's preprocessing does it once.
+        using Tensor qgFlat = new(new TensorShape(T, Hq * 2 * hd), DType.F32);
+        using Tensor kFlat = new(new TensorShape(T, Hkv * hd), DType.F32);
+        using Tensor vT = new(new TensorShape(T, Hkv * hd), DType.F32);
+        be.LinearMulti(xT, [new LinearOp(qgFlat, _m[sa + "q_proj.weight"], null), new LinearOp(kFlat, _m[sa + "k_proj.weight"], null),
+            new LinearOp(vT, _m[sa + "v_proj.weight"], null)]);
+        using Tensor qgRows = qgFlat.IntoShape(new TensorShape(T * Hq, 2 * hd));   // per head: query, then gate
         using Tensor qRows = new(new TensorShape(T * Hq, hd), DType.F32);
         using Tensor gateRows = new(new TensorShape(T * Hq, hd), DType.F32);
         be.SliceLastDim(qRows, qgRows, 0);
         be.SliceLastDim(gateRows, qgRows, hd);
-        using Tensor kRows = Project(be, xT, T, Hkv * hd, sa + "k_proj.weight").IntoShape(new TensorShape(1, T, Hkv, hd));
-        using Tensor vT = Project(be, xT, T, Hkv * hd, sa + "v_proj.weight");
+        using Tensor kRows = kFlat.IntoShape(new TensorShape(1, T, Hkv, hd));
 
         using Tensor qNorm = new(new TensorShape(T * Hq, hd), DType.F32);
         using Tensor kNorm = new(new TensorShape(1, T, Hkv, hd), DType.F32);
@@ -202,9 +207,11 @@ public sealed partial class Qwen4Model
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
         using Tensor xT = h;
-        using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
-        using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
-        using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
+        using Tensor qkRaw = new(new TensorShape(T, 2 * keyDim), DType.F32);
+        using Tensor vRaw = new(new TensorShape(T, valueDim), DType.F32);
+        using Tensor zT = new(new TensorShape(T, valueDim), DType.F32);
+        be.LinearMulti(xT, [new LinearOp(qkRaw, _m[la + "in_proj_qk.weight"], null), new LinearOp(vRaw, _m[la + "in_proj_v.weight"], null),
+            new LinearOp(zT, _m[la + "in_proj_z.weight"], null)]);
         using Tensor alphaT = Project(be, xT, T, Hv, la + "in_proj_a.weight");
         using Tensor betaT = Project(be, xT, T, Hv, la + "in_proj_b.weight");
         if (T == 1)

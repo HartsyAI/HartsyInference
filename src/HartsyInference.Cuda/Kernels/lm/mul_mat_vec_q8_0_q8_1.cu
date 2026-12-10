@@ -150,17 +150,17 @@ __device__ __forceinline__ void q8_0_q8_1_block_accumulate(
     }
 }
 
-// One warp per output row; grid = (ceil(N / WARPS_PER_BLOCK), ceil(M / Q8_MB)).
-extern "C" __global__ void mul_mat_vec_q8_0_q8_1_mb(
+// The warp-per-row body of the multi-row kernel for block column bx.
+__device__ __forceinline__ void q8_0_q8_1_mb_rows(
     float* __restrict__ output,
     const signed char* __restrict__ xq,
     const float* __restrict__ xd,
     const unsigned char* __restrict__ weight,
-    const float* __restrict__ bias,     // may be nullptr
-    int N, int K, int M)
+    const float* __restrict__ bias,
+    int N, int K, int M, int bx)
 {
     const int lane = threadIdx.x;
-    const int n = blockIdx.x * blockDim.y + threadIdx.y;
+    const int n = bx * blockDim.y + threadIdx.y;
     const int mBase = blockIdx.y * Q8_MB;
     if (n >= N) return;
     const int nblk = K / BLK_ELEMS;
@@ -185,6 +185,43 @@ extern "C" __global__ void mul_mat_vec_q8_0_q8_1_mb(
             output[(size_t)(mBase + j) * N + n] = a;
         }
     }
+}
+
+// One warp per output row; grid = (ceil(N / WARPS_PER_BLOCK), ceil(M / Q8_MB)).
+extern "C" __global__ void mul_mat_vec_q8_0_q8_1_mb(
+    float* __restrict__ output,
+    const signed char* __restrict__ xq,
+    const float* __restrict__ xd,
+    const unsigned char* __restrict__ weight,
+    const float* __restrict__ bias,     // may be nullptr
+    int N, int K, int M)
+{
+    q8_0_q8_1_mb_rows(output, xq, xd, weight, bias, N, K, M, blockIdx.x);
+}
+
+// Several weights of the same K against the same activation rows in one launch (a layer's projections of one input): the block
+// columns of weight s are [start[s], start[s + 1]), and each row runs the warp-per-row body above, so every output is bit-identical
+// to a launch of mul_mat_vec_q8_0_q8_1_mb on that weight alone.
+#define Q8_MULTI_MAX 4
+struct Q8MultiWeights
+{
+    unsigned long long output[Q8_MULTI_MAX];
+    unsigned long long weight[Q8_MULTI_MAX];
+    int rows[Q8_MULTI_MAX];
+    int start[Q8_MULTI_MAX + 1];
+};
+
+// grid = (start[count], ceil(M / Q8_MB)), block = (32, WARPS_PER_BLOCK).
+extern "C" __global__ void mul_mat_vec_q8_0_q8_1_mb_multi(
+    const Q8MultiWeights w,
+    const signed char* __restrict__ xq,
+    const float* __restrict__ xd,
+    int count, int K, int M)
+{
+    int s = 0;
+    while (s + 1 < count && (int)blockIdx.x >= w.start[s + 1]) ++s;
+    q8_0_q8_1_mb_rows((float*)w.output[s], xq, xd, (const unsigned char*)w.weight[s], nullptr, w.rows[s], K, M,
+        (int)blockIdx.x - w.start[s]);
 }
 
 // Block per output row with a K-split across the block's warps; grid = (N, ceil(M / Q8_MB)).
