@@ -476,7 +476,8 @@ public sealed class InferenceEngine : IInferenceEngine
     }
 
     /// <summary>As <see cref="GenerateWithVramCleanup"/>, for work that needs the card to itself: the cached image and video pipelines no request
-    /// holds are disposed first, and a later request builds them again. A pipeline a request still holds keeps its device memory.</summary>
+    /// holds are disposed first, and a later request builds them again. A pipeline a request still holds keeps its weights on the device, and its
+    /// activations are copied to the host, so a sweep inside <paramref name="generate"/> cannot lose them.</summary>
     internal T GenerateWithIdlePipelinesReleased<T>(Func<T> generate, CancellationToken cancel)
     {
         // The turn comes before the device gate, as in a construction. It keeps a pipeline that is built but not cached yet out of the sweep.
@@ -490,6 +491,8 @@ public sealed class InferenceEngine : IInferenceEngine
                     [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
             }
             ReleaseEvicted(idle);
+            if (HasCachedPipelines())
+                _backend?.OffloadActivations(long.MaxValue);
             turn.Dispose();
             return generate();
         });
