@@ -1271,9 +1271,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private static PreparedVideo PrepareReferenceVideo(ReferenceVideo reference, int frameCount,
         int targetWidth, int targetHeight, VideoReferenceSizing sizing, CancellationToken cancel)
     {
-        FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
-        FfmpegProcessDecoder.Result decoded =
-            decoder.DecodeAsync(reference.Video.Data, reference.Video.Format, cancel).GetAwaiter().GetResult();
+        FfmpegProcessDecoder.Result decoded = DecodeClip(reference.Video, null, null, null, cancel);
         (int kept, int canvasWidth, int canvasHeight) = ReferenceClipShape(decoded.Frames.Count, decoded.Width,
             decoded.Height, frameCount, targetWidth, targetHeight, sizing);
 
@@ -2091,13 +2089,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         }
         else if (mask.MaskVideo is not null)
         {
-            FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
-            FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(mask.MaskVideo.Data, mask.MaskVideo.Format,
-                maxFrames: null, scaleWidth: latentW, scaleHeight: latentH, cancel).GetAwaiter().GetResult();
-            if (decoded.Frames.Count == 0)
-            {
-                throw new ArgumentException("MiniMax-H3 video mask clip decoded to zero frames.", nameof(mask));
-            }
+            FfmpegProcessDecoder.Result decoded = DecodeClip(mask.MaskVideo, null, latentW, latentH, cancel,
+                "MiniMax-H3 video mask clip decoded to zero frames.", nameof(mask));
             grayscale = new List<byte[]>(decoded.Frames.Count);
             foreach (byte[] frame in decoded.Frames)
             {
@@ -2121,11 +2114,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         int plane = checked(latentH * latentW);
         for (int frame = 0; frame < latentT; frame++)
         {
-            double position = grayscale.Count == 1 || latentT == 1 ? 0.0
-                : frame * (grayscale.Count - 1.0) / (latentT - 1.0);
-            int leftFrame = (int)Math.Floor(position);
-            int rightFrame = Math.Min(grayscale.Count - 1, leftFrame + 1);
-            float fraction = (float)(position - leftFrame);
+            (int leftFrame, int rightFrame, float fraction) = TemporalSample(frame, grayscale.Count, latentT);
             byte[] left = grayscale[leftFrame];
             byte[] right = grayscale[rightFrame];
             int offset = frame * plane;
@@ -2181,15 +2170,24 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         int plane = checked(latentH * latentW);
         for (int frame = 0; frame < latentT; frame++)
         {
-            double position = values.Count == 1 || latentT == 1 ? 0.0
-                : frame * (values.Count - 1.0) / (latentT - 1.0);
-            int left = (int)Math.Floor(position);
-            int right = Math.Min(values.Count - 1, left + 1);
-            float value = values[left] + (values[right] - values[left]) * (float)(position - left);
+            (int left, int right, float fraction) = TemporalSample(frame, values.Count, latentT);
+            float value = values[left] + (values[right] - values[left]) * fraction;
             latentMask.AsSpan(frame * plane, plane).Fill(value);
         }
         return MiniMaxH3Masking.PackVideoMaskRows(latentMask, latentT, latentH, latentW,
             out featureMaskValues, patchHeight: 2, patchWidth: 2);
+    }
+
+    /// <summary>Where latent frame <paramref name="frame"/> of <paramref name="targetFrames"/> lands on a
+    /// <paramref name="sourceCount"/>-entry timeline stretched end to end: the two entries either side and the
+    /// linear weight of the right one. A single source entry or a single target frame always reads entry zero.</summary>
+    private static (int Left, int Right, float Fraction) TemporalSample(int frame, int sourceCount, int targetFrames)
+    {
+        double position = sourceCount == 1 || targetFrames == 1 ? 0.0
+            : frame * (sourceCount - 1.0) / (targetFrames - 1.0);
+        int left = (int)Math.Floor(position);
+        int right = Math.Min(sourceCount - 1, left + 1);
+        return (left, right, (float)(position - left));
     }
 
     private static IReadOnlyList<byte[]> PrepareVideoMaskSource(
@@ -2224,13 +2222,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             throw new ArgumentException("MiniMax-H3 video mask source is missing.", nameof(mask));
         }
 
-        FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
-        FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(mask.SourceVideo.Data, mask.SourceVideo.Format,
-            maxFrames: frames, scaleWidth: width, scaleHeight: height, cancel).GetAwaiter().GetResult();
-        if (decoded.Frames.Count == 0)
-        {
-            throw new ArgumentException("MiniMax-H3 video mask source decoded to zero frames.", nameof(mask));
-        }
+        FfmpegProcessDecoder.Result decoded = DecodeClip(mask.SourceVideo, frames, width, height, cancel,
+            "MiniMax-H3 video mask source decoded to zero frames.", nameof(mask));
         List<byte[]> sourceFrames = new List<byte[]>(frames);
         for (int i = 0; i < frames; i++)
         {
@@ -2437,9 +2430,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             }
             else if (guide.Video is not null)
             {
-                FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
-                FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(
-                    guide.Video.Data, guide.Video.Format, cancel).GetAwaiter().GetResult();
+                FfmpegProcessDecoder.Result decoded = DecodeClip(guide.Video, null, null, null, cancel);
                 int keep = MiniMaxH3Masking.GuideFrameCount(decoded.Frames.Count);
                 List<byte[]> visual = new List<byte[]>(keep);
                 for (int i = 0; i < keep; i++)
@@ -2657,19 +2648,30 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         return modelIndex;
     }
 
+    /// <summary>Decodes <paramref name="clip"/> through ffmpeg synchronously, frame-capped and scaled there when those are
+    /// given. A non-null <paramref name="emptyMessage"/> refuses a clip that decodes to no frames, naming
+    /// <paramref name="paramName"/>.</summary>
+    private static FfmpegProcessDecoder.Result DecodeClip(VideoClip clip, int? maxFrames, int? scaleWidth,
+        int? scaleHeight, CancellationToken cancel, string? emptyMessage = null, string? paramName = null)
+    {
+        FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
+        FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(clip.Data, clip.Format,
+            maxFrames, scaleWidth, scaleHeight, cancel).GetAwaiter().GetResult();
+        if (emptyMessage is not null && decoded.Frames.Count == 0)
+        {
+            throw new ArgumentException(emptyMessage, paramName);
+        }
+        return decoded;
+    }
+
     /// <summary>Fits an already-preprocessed stream to the target canvas, truncating long clips and holding the
     /// last frame for short clips. Control kind never enters this path: it is provenance metadata, not a weight or
     /// pixel transform selector.</summary>
     private static IReadOnlyList<byte[]> DecodeControlFrames(VideoClip clip, int width, int height, int frames,
         CancellationToken cancel)
     {
-        FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
-        FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(clip.Data, clip.Format,
-            maxFrames: frames, scaleWidth: width, scaleHeight: height, cancel).GetAwaiter().GetResult();
-        if (decoded.Frames.Count == 0)
-        {
-            throw new ArgumentException("MiniMax-H3 control video decoded to zero frames.", nameof(clip));
-        }
+        FfmpegProcessDecoder.Result decoded = DecodeClip(clip, frames, width, height, cancel,
+            "MiniMax-H3 control video decoded to zero frames.", nameof(clip));
         byte[] last = decoded.Frames[^1];
         while (decoded.Frames.Count < frames)
         {
@@ -2683,14 +2685,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private static Tensor DecodeVisibilityLatent(VideoClip clip, int pixelFrames, int latentFrames,
         int latentHeight, int latentWidth, CancellationToken cancel)
     {
-        FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
-        FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(clip.Data, clip.Format,
-            maxFrames: pixelFrames, scaleWidth: latentWidth, scaleHeight: latentHeight, cancel)
-            .GetAwaiter().GetResult();
-        if (decoded.Frames.Count == 0)
-        {
-            throw new ArgumentException("MiniMax-H3 inpaint visibility video decoded to zero frames.", nameof(clip));
-        }
+        FfmpegProcessDecoder.Result decoded = DecodeClip(clip, pixelFrames, latentWidth, latentHeight, cancel,
+            "MiniMax-H3 inpaint visibility video decoded to zero frames.", nameof(clip));
 
         Tensor visibility = new Tensor(
             new TensorShape([1L, 1, latentFrames, latentHeight, latentWidth]), DType.F32);

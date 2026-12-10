@@ -620,8 +620,8 @@ public static class ModelCatalog
         const ModelStatus vp = ModelStatus.ValidationPending;
         const ModelStatus st = ModelStatus.Structural;
 
-        return new List<CatalogEntry>
-        {
+        return
+        [
             // Text / LLM
             E("qwen2", txt, "Qwen2.5 (0.5B → 7B)", "Qwen2 dense transformer", ok, cli: true),
             new CatalogEntry
@@ -2629,10 +2629,13 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                // Stable Audio Open 1.0 (Stability AI Community licence): v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to
-                // ~47.55 s of 44.1 kHz stereo. Comfy-Org's all-in-one stable-audio-tools file (DiT, Oobleck VAE, T5-base, timing
-                // conditioners); the hash is its LFS object id at Comfy-Org/stable-audio-open-1.0 @3eb100708b. Not yet run on
-                // real weights. `hartsy music -m stable-audio-open-1.0`.
+                // Stable Audio Open 1.0: v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to ~47.55 s of 44.1 kHz stereo.
+                // Every stage matches the official code; pending until the generated clips have been listened to.
+                // `hartsy music -m stable-audio-open-1.0`. The file is stabilityai's own model.safetensors (DiT, Oobleck VAE,
+                // timing conditioners), byte for byte, from Comfy-Org's ungated copy @3eb100708b; T5-base is a separate download.
+                // Licence: Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below
+                // US$1M annual revenue with registration; above that, an enterprise licence. Redistribution keeps the notice and
+                // "Powered by Stability AI".
                 Id = "stable-audio-open-1.0", Modality = mus, DisplayName = "Stable Audio Open 1.0",
                 Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
@@ -2640,6 +2643,9 @@ public static class ModelCatalog
                     new() { Repo = "Comfy-Org/stable-audio-open-1.0", RepoPath = "stable-audio-open-1.0.safetensors",
                         TargetSubdir = "music", AudioCategory = "music", Role = "transformer",
                         Sha256 = "7b20458a071231aaf32613b6fbc7945f28f34dbba4f295bb49bad56f5f66b57e" },
+                    new() { Repo = "google-t5/t5-base", RepoPath = "model.safetensors",
+                        TargetSubdir = "music", AudioCategory = "music", Role = "text encoder",
+                        Sha256 = "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4" },
                 },
             },
             new CatalogEntry
@@ -2908,9 +2914,11 @@ public static class ModelCatalog
             DepthPro2Catalog.Base(),
             DepthPro2Catalog.Large(),
             DepthPro2Catalog.HugePlus(),
-            // Depth Anything 3 any-view depth and camera pose: Apache-2.0 SMALL and BASE only (licences in Da3Catalog).
+            // Depth Anything 3: any-view depth and camera pose (SMALL, BASE) and single-image mono/metric large; Apache-2.0 only (licences in Da3Catalog).
             Da3Catalog.Small(),
             Da3Catalog.Base(),
+            Da3Catalog.MonoLarge(),
+            Da3Catalog.MetricLarge(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,
@@ -2974,9 +2982,7 @@ public static class ModelCatalog
                         Sha256 = "46ef7fe46f2ae284d8f1aaa24bfa5fca5ef25a34e2c7caa890a0029eb100e87f" },
                 },
             },
-            BiRefNetCatalog.Matting(),
-            BiRefNetCatalog.General(),
-            BiRefNetCatalog.Lucida(),
+            .. BiRefNetCatalog.Rows(),
 
             // Bria RMBG 3.0 (background removal, image). Not a segmentation net: Fibo 2.0 (8B flow-matching DiT, Qwen3-VL-4B, FLUX.2 VAE)
             // tuned to draw an alpha matte as an edit of the source image in 4 steps, so it runs through Fibo2Recipe's edit path and
@@ -3693,6 +3699,6 @@ public static class ModelCatalog
                         Sha256 = "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340" },
                 },
             },
-        };
+        ];
     }
 }
