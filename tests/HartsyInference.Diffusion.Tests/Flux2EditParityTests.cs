@@ -62,7 +62,7 @@ public sealed class Flux2EditParityTests
     }
 
     /// <summary>The load narrows every tensor into a copy. A copy that only fed a split is freed as soon as it is split, in both layouts: for a
-    /// 9B those add up to 12 GB that would otherwise wait for the garbage collector beside the weights in use.</summary>
+    /// 9B those add up to 12 GB that would otherwise sit beside the converted weights until the garbage collector runs.</summary>
     [Theory]
     [InlineData("weights.safetensors")]
     [InlineData("weights_bfl.safetensors")]

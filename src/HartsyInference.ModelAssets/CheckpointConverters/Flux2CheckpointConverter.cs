@@ -24,8 +24,8 @@ public sealed class Flux2CheckpointConverter(int hiddenSize, int mlpInner)
     /// <summary>Converts a transformer-only single-file Flux.2 checkpoint (BFL format) into the canonical key layout consumed by <see cref="Flux2Transformer"/>.</summary>
     /// <param name="allWeights">The checkpoint's tensors; they stay the caller's.</param>
     /// <param name="prepare">Applied to each tensor just before it is converted (a dtype cast); it returns its argument or a fresh tensor.
-    /// A fresh one that only fed a split is freed at once: the fused projections are two thirds of a 9B, and holding them until the
-    /// garbage collector runs kept 12 GB of dead copies beside the 18 GB the transformer keeps.</param>
+    /// A fresh one that only fed a split is freed at once, so the load peaks at the converted weights alone: 7.2 GiB for Klein 4B, where
+    /// leaving the fused copies to the garbage collector peaked at 12.0.</param>
     public Dictionary<string, Tensor> ConvertTransformer(IReadOnlyDictionary<string, Tensor> allWeights, Func<Tensor, Tensor>? prepare = null)
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(Flux2CheckpointConverter));
