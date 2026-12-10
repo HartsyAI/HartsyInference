@@ -47,12 +47,13 @@ public sealed class IrisZGpuTests(ITestOutputHelper output)
         {
             float[] depth = new float[Size * Size];
             for (int i = 0; i < depth.Length && !blank; i++) depth[i] = -1f + 2f * (i % Size) / (Size - 1);
-            TextToImageRequest request = new() { Prompt = "", Width = Size, Height = Size, Steps = 2, CfgScale = 4f, Seed = 4 };
+            TextToImageRequest request = new() { Prompt = "", Width = Size, Height = Size, Steps = 2, CfgScale = 1f, Seed = 4 };
             return Array.ConvertAll(fixture.Pipeline.DepthToImage(depth, null, null, request).Rgb, static v => (double)v);
         });
     }
 
-    /// <summary>CUDA must land far closer to the CPU than a run with the input replaced (true) does, and replacing it must matter at all.</summary>
+    /// <summary>CUDA must land far closer to the CPU than a run with the input replaced (true) does, and replacing it must matter at all. The
+    /// replacement sets a scale; it is not the failure itself, since a blank image does not encode to zero tokens.</summary>
     private void Compare(Func<IrisZPipelineFixture, bool, double[]> run)
     {
         using IDisposable knobs = KnobProfile.Create("iris-z-gpu").With(EngineKnobs.DitF16, false).Push();
