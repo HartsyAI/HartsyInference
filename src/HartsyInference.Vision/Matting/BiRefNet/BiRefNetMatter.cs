@@ -5,7 +5,7 @@ using HartsyInference.Vision.Codec;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
-/// <summary>Trimap-free person/foreground matting with BiRefNet (<c>ZhengPeng7/BiRefNet-matting</c>, matting variant):
+/// <summary>Trimap-free person/foreground matting with BiRefNet (any Swin-L checkpoint: matting, general, Lucida):
 /// an image in, a soft alpha matte out at the source resolution. Pre- and post-processing follow the upstream
 /// BiRefNet usage: bilinear resize to 1024² (antialiased, as torchvision does on PIL images), 8-bit quantization,
 /// ImageNet normalization; sigmoid of the logits, truncated to 8 bits, then a bicubic resize back to the source size.
@@ -110,7 +110,8 @@ public sealed class BiRefNetMatter : IDisposable
     }
 
     /// <summary>Raw logits <c>[1,1,1024,1024]</c> for a preprocessed input. Exposed for parity checks against the reference.</summary>
-    internal Tensor Logits(IBackend backend, Tensor pixels) => _model.Forward(backend, pixels);
+    /// <param name="tap">Receives each stage's output (see <see cref="BiRefNetModel.Forward"/>).</param>
+    internal Tensor Logits(IBackend backend, Tensor pixels, Action<string, Tensor>? tap = null) => _model.Forward(backend, pixels, tap);
 
     public void Dispose()
     {
