@@ -53,7 +53,19 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     [BiRefNetGpuFact("DYNAMIC")]
     public void Dynamic_Fp32_MatchesUpstream() => Run("DYNAMIC", fp32: true);
 
-    private void Run(string name, bool fp32)
+    [BiRefNetGpuFact("V2")]
+    public void V2_Fp32_MatchesUpstream() => Run("V2", fp32: true, stages: 18);
+
+    [BiRefNetGpuFact("V2LITE")]
+    public void V2Lite_Fp32_MatchesUpstream() => Run("V2LITE", fp32: true, stages: 18);
+
+    [BiRefNetGpuFact("V2")]
+    public void V2_DefaultKnobs_NearUpstream() => Run("V2", fp32: false, stages: 18);
+
+    [BiRefNetGpuFact("V2LITE")]
+    public void V2Lite_DefaultKnobs_NearUpstream() => Run("V2LITE", fp32: false, stages: 18);
+
+    private void Run(string name, bool fp32, int stages = 14)
     {
         using IBackend device = Open(fp32);
         BiRefNetStageParity.Report report = BiRefNetStageParity.Run(device,
@@ -66,7 +78,7 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
             + $"whole-image seconds {string.Join(", ", report.MatteSeconds.Select(s => s.ToString("0.00")))}");
 
         double tolerance = fp32 ? Fp32Tolerance : Tf32Tolerance;
-        Assert.Equal(14, report.Stages.Count);
+        Assert.Equal(stages, report.Stages.Count);
         Assert.All(report.Stages, stage => Assert.True(stage.RelativeRms < tolerance, $"{stage.Stage}: relRMS {stage.RelativeRms:E2}"));
         Assert.True(report.PixelsOffByMoreThanOneLevel <= report.Pixels / 1000, $"{report.PixelsOffByMoreThanOneLevel} pixels off by more than one level");
     }

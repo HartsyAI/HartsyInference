@@ -5,7 +5,7 @@ using HartsyInference.Vision.Codec;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
-/// <summary>Trimap-free person/foreground matting with BiRefNet v1 (any checkpoint, Swin-L or Swin-T):
+/// <summary>Trimap-free person/foreground matting with BiRefNet, v1 (Swin) or v2 (DINOv3), told apart by the checkpoint:
 /// an image in, a soft alpha matte out at the source resolution. Pre- and post-processing follow the upstream
 /// BiRefNet usage: bilinear resize to the checkpoint's input size (antialiased, as torchvision does on PIL images), 8-bit quantization,
 /// ImageNet normalization; sigmoid of the logits, truncated to 8 bits, then a bicubic resize back to the source size.
@@ -17,11 +17,17 @@ public sealed class BiRefNetMatter(BiRefNetInputSize? inputSize = null) : IDispo
     private static readonly float[] ImageNetStd = [0.229f, 0.224f, 0.225f];
 
     private readonly BiRefNetInputSize _inputSize = inputSize ?? BiRefNetInputSize.Default;
-    private readonly BiRefNetModel _model = new();
+    private IBiRefNetNetwork? _network;
     private int _disposed;
 
     /// <summary>Loads the converted weight dictionary. Call once before <see cref="Matte"/>.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> converted) => _model.LoadWeights(converted);
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> converted)
+    {
+        ArgumentNullException.ThrowIfNull(converted);
+        _network?.Dispose();
+        _network = BiRefNetV2Model.Matches(converted) ? new BiRefNetV2Model() : new BiRefNetModel();
+        _network.LoadWeights(converted);
+    }
 
     /// <summary>Foreground alpha for interleaved RGB24 pixels, row-major <c>height × width</c>, in [0, 1].</summary>
     public float[] Matte(IBackend backend, ReadOnlySpan<byte> rgb, int width, int height)
@@ -34,7 +40,7 @@ public sealed class BiRefNetMatter(BiRefNetInputSize? inputSize = null) : IDispo
 
         (int inputWidth, int inputHeight) = _inputSize.For(width, height);
         using Tensor pixels = Preprocess(rgb, width, height, inputWidth, inputHeight);
-        using Tensor logits = _model.Forward(backend, pixels);
+        using Tensor logits = Network.Forward(backend, pixels);
         return Postprocess(logits, width, height);
     }
 
@@ -62,7 +68,7 @@ public sealed class BiRefNetMatter(BiRefNetInputSize? inputSize = null) : IDispo
                 op[c * plane + i] = (resized[i] - ImageNetMean[c]) / ImageNetStd[c];
         }
 
-        using Tensor logits = _model.Forward(backend, pixels);
+        using Tensor logits = Network.Forward(backend, pixels);
         float* lp = (float*)logits.DataPointer;
         for (int i = 0; i < plane; i++)
             resized[i] = 1f / (1f + MathF.Exp(-lp[i]));
@@ -110,12 +116,14 @@ public sealed class BiRefNetMatter(BiRefNetInputSize? inputSize = null) : IDispo
 
     /// <summary>Raw logits <c>[1,1,H,W]</c> for a preprocessed input. Exposed for parity checks against the reference.</summary>
     /// <param name="tap">Receives each stage's output (see <see cref="BiRefNetModel.Forward"/>).</param>
-    internal Tensor Logits(IBackend backend, Tensor pixels, Action<string, Tensor>? tap = null) => _model.Forward(backend, pixels, tap);
+    internal Tensor Logits(IBackend backend, Tensor pixels, Action<string, Tensor>? tap = null) => Network.Forward(backend, pixels, tap);
+
+    private IBiRefNetNetwork Network => _network ?? throw new InvalidOperationException("Call LoadWeights first.");
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _model.Dispose();
+        _network?.Dispose();
         GC.SuppressFinalize(this);
     }
 }
