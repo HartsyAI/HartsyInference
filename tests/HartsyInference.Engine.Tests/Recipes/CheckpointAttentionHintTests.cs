@@ -5,9 +5,9 @@ using HartsyInference.ModelAssets.Quant;
 
 namespace HartsyInference.Engine.Tests;
 
-/// <summary>The ComfyUI attention hints in the Fibo 2.0 Comfy-Org int8 builds. The 35-byte blob matches the real
+/// <summary>The ComfyUI attention hints ComfyUI int8 builds carry. The 35-byte blob matches the real
 /// <c>layers.0.attention.comfy_attention.config</c> of <c>briaai/RMBG-3.0-Comfy</c> (read from its header and data, 2026-11-24).</summary>
-public sealed class Fibo2AttentionHintTests
+public sealed class CheckpointAttentionHintTests
 {
     private const string Hint = "layers.0.attention.comfy_attention.config";
 
@@ -27,7 +27,7 @@ public sealed class Fibo2AttentionHintTests
         Assert.Equal(35, Encoding.UTF8.GetByteCount(real));
 
         using Tensor blob = Blob(real);
-        Assert.Equal("comfy_kitchen_int8", Fibo2AttentionHints.Read(blob, Hint));
+        Assert.Equal("comfy_kitchen_int8", CheckpointAttentionHints.Read(blob, Hint));
     }
 
     [Fact]
@@ -41,7 +41,7 @@ public sealed class Fibo2AttentionHintTests
             ["layers.1.attention.comfy_attention.config"] = b,
         };
 
-        Assert.Equal(new[] { "comfy_kitchen_int8" }, Fibo2AttentionHints.Requested(weights));
+        Assert.Equal(new[] { "comfy_kitchen_int8" }, CheckpointAttentionHints.Requested(weights));
     }
 
     [Fact]
@@ -50,7 +50,7 @@ public sealed class Fibo2AttentionHintTests
         using Tensor weight = new(new TensorShape(2, 2), DType.F16);
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal) { ["layers.0.attention.qkv.weight"] = weight };
 
-        Assert.Empty(Fibo2AttentionHints.Requested(weights));
+        Assert.Empty(CheckpointAttentionHints.Requested(weights));
     }
 
     [Fact]
@@ -58,7 +58,7 @@ public sealed class Fibo2AttentionHintTests
     {
         using Tensor blob = Blob("{\"attention\": \"comfy_kitchen_int8\"}", padding: 5);
 
-        Assert.Equal("comfy_kitchen_int8", Fibo2AttentionHints.Read(blob, Hint));
+        Assert.Equal("comfy_kitchen_int8", CheckpointAttentionHints.Read(blob, Hint));
     }
 
     [Fact]
@@ -67,17 +67,17 @@ public sealed class Fibo2AttentionHintTests
         using Tensor blob = Blob("{\"attention\": \"sage_fp8\"}");
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal) { [Hint] = blob };
 
-        IReadOnlyList<string> names = Fibo2AttentionHints.Requested(weights);
+        IReadOnlyList<string> names = CheckpointAttentionHints.Requested(weights);
 
         Assert.Equal(new[] { "sage_fp8" }, names);
-        Assert.Contains("sage_fp8", Fibo2AttentionHints.Describe("sage_fp8"));
-        Assert.Contains("float attention by default", Fibo2AttentionHints.Describe("sage_fp8"));
+        Assert.Contains("sage_fp8", CheckpointAttentionHints.Describe("sage_fp8"));
+        Assert.Contains("float attention by default", CheckpointAttentionHints.Describe("sage_fp8"));
     }
 
     [Fact]
     public void Describe_NamesComfyKitchenInt8AsTheInt8AttentionDifference()
     {
-        string text = Fibo2AttentionHints.Describe("comfy_kitchen_int8");
+        string text = CheckpointAttentionHints.Describe("comfy_kitchen_int8");
 
         Assert.Contains("comfy_kitchen_int8", text);
         Assert.Contains("float attention by default", text);
@@ -95,7 +95,7 @@ public sealed class Fibo2AttentionHintTests
     {
         using Tensor blob = Blob(text);
 
-        Assert.Throws<InvalidDataException>(() => Fibo2AttentionHints.Read(blob, Hint));
+        Assert.Throws<InvalidDataException>(() => CheckpointAttentionHints.Read(blob, Hint));
     }
 
     [Fact]
@@ -103,7 +103,7 @@ public sealed class Fibo2AttentionHintTests
     {
         using Tensor wrong = new(new TensorShape(35), DType.F16);
 
-        Assert.Throws<InvalidDataException>(() => Fibo2AttentionHints.Read(wrong, Hint));
+        Assert.Throws<InvalidDataException>(() => CheckpointAttentionHints.Read(wrong, Hint));
     }
 
     [Fact]

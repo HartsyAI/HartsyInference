@@ -103,6 +103,7 @@ public sealed class Flux3Recipe : IArchitectureRecipe
             CheckpointSource source = CheckpointSource.OpenShards(ShardSetDiscovery.Resolve(context.CheckpointPath),
                 CheckpointOpenOptions.ForNvfp4Consumer(context.Backend) with { WidenRowScaledFp8 = true });
             owned.Add(source);
+            CheckpointAttentionHints.Warn(source.Weights, "Flux3Recipe");
             Dictionary<string, Tensor> converted = Flux3CheckpointConverter.ConvertTransformer(source.Weights);
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             owned.Add(QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends));

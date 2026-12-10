@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
+using HartsyInference.ModelAssets.Quant;
 
 namespace HartsyInference.ModelAssets.CheckpointConverters;
 
@@ -47,7 +48,8 @@ public static class Flux3CheckpointConverter
         foreach (KeyValuePair<string, Tensor> entry in allWeights)
         {
             string key = CheckpointConvertUtils.StripTransformerPrefix(entry.Key);
-            if (StartsWithAny(key, BundledRoots))
+            // ComfyUI's attention hint is not a weight; the recipe reports it.
+            if (StartsWithAny(key, BundledRoots) || ComfyAttentionHint.IsHint(key))
                 continue;
             if (key.EndsWith(WeightSuffix, StringComparison.Ordinal) && Flux3KeyNames.FromDiffusers(key[..^WeightSuffix.Length]) is { } module)
             {
