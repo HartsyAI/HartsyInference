@@ -102,7 +102,9 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         (float[] logits, _, float[] decode) = Run(withAdapter, prompt, []);
         Measure("INT8 + adapter vs hand merge, prefill logits", wantLogits, logits, 1e-5);
         Measure("INT8 + adapter vs hand merge, decode logits", wantDecode, decode, 1e-5);
-        Assert.True(RelRms(Run(plain, prompt, []).Logits, logits) > 1e-2, "the adapter changed nothing");
+        double effect = RelRms(Run(plain, prompt, []).Logits, logits);
+        output.WriteLine($"the adapter moves the logits by {effect:E2}");
+        Assert.True(effect > 1e-2, "the adapter changed nothing");
     }
 
     public static TheoryData<string, double> Quants => new()
@@ -453,7 +455,8 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>ComfyUI's INT8 encoder on CUDA, with and without a LoRA: the projections stay packed on the device, and the logits track the CPU's, which
-    /// widens them to F32. The adapter has the magic prompt's shape: deltas on the projections, none on the head.</summary>
+    /// widens them to F32. The adapter has the magic prompt's shape: deltas on the projections, none on the head. The bound leaves room for the 8-bit
+    /// activations of the device route, which the CPU load does not have: 1.1e-2 without the adapter on an RTX 3060.</summary>
     [CudaDeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void Cuda_Int8BaseWithAndWithoutAdapter_TracksTheCpuLoad()
@@ -464,6 +467,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         PackInt8(int8, groupSize: 256);
         int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
         using IBackend cuda = GpuDevices.OpenCuda();
+        float[] plainLogits = [];
         foreach (bool adapted in new[] { false, true })
         {
             using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: adapted ? ProjectionAdapter(config, 47) : null);
@@ -473,9 +477,11 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             (float[] wantLogits, float[] wantRows, float[] wantDecode) = Run(cpu, prompt, []);
             (float[] logits, float[] rows, float[] decode) = Run(device, prompt, [], cuda);
             string what = $"CUDA int8_tensorwise{(adapted ? "+adapter" : "")}";
-            Measure($"{what} prefill logits vs CPU", wantLogits, logits, 1e-2, requireDifference: false);
-            Measure($"{what} layer-2 rows vs CPU", wantRows, rows, 1e-2, requireDifference: false);
-            Measure($"{what} decode logits vs CPU", wantDecode, decode, 1e-2, requireDifference: false);
+            if (adapted) Assert.True(RelRms(plainLogits, wantLogits) > 2e-1, "the adapter is too weak to show a wrong scale");
+            plainLogits = wantLogits;
+            Measure($"{what} prefill logits vs CPU", wantLogits, logits, 3e-2, requireDifference: false);
+            Measure($"{what} layer-2 rows vs CPU", wantRows, rows, 3e-2, requireDifference: false);
+            Measure($"{what} decode logits vs CPU", wantDecode, decode, 3e-2, requireDifference: false);
         }
     }
 

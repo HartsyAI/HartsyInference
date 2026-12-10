@@ -6,6 +6,7 @@ using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Requests;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -25,12 +26,17 @@ namespace HartsyInference.Diffusion.Tests;
 [Trait("Category", "GpuIntegration")]
 public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
 {
-    /// <summary>The two checkpoints, two raw 512 x 512 RGB images in one file, and the folder for the results (a temporary one when unset).</summary>
+    /// <summary>The two checkpoints, two raw square RGB images of one size (512 or 1024) in one file, and the folder for the results (a temporary one when unset).</summary>
+    /// <remarks><see cref="Seed"/> is optional: with it the noise is the one a request with that seed starts from.</remarks>
     private const string Int8 = "HARTSY_IDEOGRAM46_INT8", Bf16 = "HARTSY_IDEOGRAM46_BF16", ReferenceRgb = "HARTSY_IDEOGRAM46_RGB",
-        Folder = "HARTSY_IDEOGRAM46_OUT";
+        Folder = "HARTSY_IDEOGRAM46_OUT", Seed = "HARTSY_IDEOGRAM46_SEED";
 
     private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
-    private const int Side = 512, Grid = Side / 16, ReferenceGrid = Side / 32;
+    /// <summary>The side of both reference images and of the output, read off the RGB file's size.</summary>
+    private static readonly int Side = Environment.GetEnvironmentVariable(ReferenceRgb) is { Length: > 0 } path && File.Exists(path)
+        ? (int)Math.Round(Math.Sqrt(new FileInfo(path).Length / 6.0)) : 512;
+
+    private static readonly int Grid = Side / 16, ReferenceGrid = Side / 32;
 
     [RealWeightsFact(Int8, ReferenceRgb)]
     public void SaveInt8() => Save(Int8, "int8", saveInputs: true);
@@ -137,7 +143,8 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
             roles.CopyTo(indicator.AsSpan<int>());
             time.AsSpan<float>()[0] = timestep;
             inputs[$"{name}.features"] = features;
-            inputs[$"{name}.noise"] = LongCatTestData.Random(new TensorShape(1, Grid * Grid, 128), name.Length, 1f);
+            inputs[$"{name}.noise"] = int.TryParse(Environment.GetEnvironmentVariable(Seed), out int seed)
+                ? SeedGenerator.CreateNoise(new TensorShape(1, Grid * Grid, 128), seed) : LongCatTestData.Random(new TensorShape(1, Grid * Grid, 128), name.Length, 1f);
             inputs[$"{name}.positions"] = Ideogram4SequenceLayout.BuildPositionIds(text, layout, Grid, Grid);
             inputs[$"{name}.indicator"] = indicator;
             inputs[$"{name}.timestep"] = time;

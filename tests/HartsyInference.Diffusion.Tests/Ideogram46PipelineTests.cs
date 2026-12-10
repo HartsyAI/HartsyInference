@@ -182,7 +182,7 @@ public sealed class Ideogram46PipelineTests : IDisposable
 
         ImageResult image = Generate(recipe, request, steps: 12);
 
-        Assert.Equal(("ideogram4", "V4_TURBO_12", Seed), (image.Meta["arch"], image.Meta["preset"], image.Seed));
+        Assert.Equal(("ideogram4", "V4_TURBO_12", "tiny.safetensors", Seed), (image.Meta["arch"], image.Meta["preset"], image.Meta["transformer"], image.Seed));
         Assert.Equal(Generate(recipe, plain, steps: 12).Rgb, image.Rgb);
         Assert.NotEqual(Generate(recipe, plain with { Prompt = "a street at night" }, steps: 12).Rgb, image.Rgb);
         Assert.Contains("Ideogram 4.6", Ideogram4RecipePipeline.IgnoredMagicPrompt(request));
@@ -201,7 +201,7 @@ public sealed class Ideogram46PipelineTests : IDisposable
         Ideogram4Transformer conditional = Load(config);
         Ideogram4Transformer? unconditional = config.SupportsReferences ? null : Load(config, scale: 0.5f);
         Ideogram4Pipeline pipeline = new(_backend, encoder, conditional, unconditional, _decoder, _vaeEncoder, config);
-        return new Ideogram4RecipePipeline(pipeline, new Qwen3Tokenizer(config.MaxTextTokens), encoder, conditional, unconditional, []) { OpenMagicPrompt = open };
+        return new Ideogram4RecipePipeline(pipeline, new Qwen3Tokenizer(config.MaxTextTokens), encoder, conditional, unconditional, []) { OpenMagicPrompt = open, CheckpointName = "tiny.safetensors" };
     }
 
     private sealed class StubMagicPrompt(string caption) : IIdeogram46MagicPrompt

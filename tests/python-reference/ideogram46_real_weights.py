@@ -147,7 +147,7 @@ def forward(args: argparse.Namespace) -> None:
                     print(f"{case}: {path.stem} against the reference {rel(engine.get_tensor(case + '.velocity')):.2e}", flush=True)
 
 
-SIDE, AE_CHANNELS = 512, 32
+AE_CHANNELS = 32
 PROMPTS = {
     "t2i": "A red fox standing in fresh snow at dawn, photograph.",
     "edit": "Change the horse from brown to white. Keep everything else the same.",
@@ -158,6 +158,13 @@ TAPS = (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35)
 
 def relative(ours: torch.Tensor, expected: torch.Tensor) -> float:
     return float((ours.double() - expected.double()).norm() / expected.double().norm())
+
+
+def source_images(path: str) -> torch.Tensor:
+    """The two square images of the test's RGB file."""
+    data = torch.frombuffer(bytearray(Path(path).read_bytes()), dtype=torch.uint8)
+    side = math.isqrt(data.numel() // 6)
+    return data.view(2, side, side, 3)
 
 
 def reference_package(source: str) -> None:
@@ -221,6 +228,8 @@ def sample(args: argparse.Namespace) -> None:
     from PIL import Image
 
     folder, case = Path(args.dir), args.case
+    sources = source_images(args.rgb)
+    side = sources.shape[1]
     ae, shift, scale = load_autoencoder(args)
     scheduler = importlib.import_module("ideogram4.scheduler")
     weights = "int8" if args.int8 else "bf16"
@@ -234,7 +243,7 @@ def sample(args: argparse.Namespace) -> None:
         if f"{case}.references" in inputs.keys():
             refs[:, text : total - image] = get("references")
         # The loop and the decode of the reference's `__call__` and `_decode`, with its own schedule and its default sampler.
-        schedule = scheduler.get_schedule_for_resolution((SIDE, SIDE), known_mean=1.25, std=2.25, alpha=0.25)
+        schedule = scheduler.get_schedule_for_resolution((side, side), known_mean=1.25, std=2.25, alpha=0.25)
         steps = scheduler.make_step_intervals(12)
         for i in range(11, -1, -1):
             start, t, s = time.time(), float(schedule(steps[i + 1].unsqueeze(0))), float(schedule(steps[i].unsqueeze(0)))
@@ -243,10 +252,10 @@ def sample(args: argparse.Namespace) -> None:
                 llm_features=llm, x=x, ref_latents=refs, t=torch.tensor([t], device=args.device), position_ids=get("positions"),
                 segment_ids=torch.ones_like(indicator), indicator=indicator)[:, -image:]
             print(f"{case}: step {12 - i}, t {t:.4f} to {s:.4f}, {time.time() - start:.0f} s", flush=True)
-        grid, z = SIDE // 16, z.cpu()
+        grid, z = side // 16, z.cpu()
         latent = (z * scale + shift).view(1, grid, grid, 2, 2, AE_CHANNELS).permute(0, 5, 1, 3, 2, 4).reshape(1, AE_CHANNELS, grid * 2, grid * 2)
         expected = ((ae.decoder(latent).clamp(-1.0, 1.0) + 1.0) * 127.5).round()[0].permute(1, 2, 0)
-    source = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)[0].float()
+    source = sources[0].float()
     own = f"reference_{weights}"
     pictures = {own: expected}
     for path in sorted(folder.glob("engine_*.safetensors")):
@@ -265,7 +274,7 @@ def encoders(args: argparse.Namespace) -> None:
 
     ae, shift, scale = load_autoencoder(args)
     with safe_open(str(Path(args.dir) / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
-        rgb = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)
+        rgb = source_images(args.rgb)
         images = []
         for image in rgb:
             # The body of the reference's `_encode_reference_image`, which needs the whole pipeline to call.

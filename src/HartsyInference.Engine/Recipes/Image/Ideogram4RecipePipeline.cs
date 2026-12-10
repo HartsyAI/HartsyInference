@@ -136,6 +136,7 @@ public sealed partial class Ideogram4RecipePipeline(Ideogram4Pipeline pipeline, 
                 ["seed"] = usedSeed.ToString(CultureInfo.InvariantCulture),
                 ["steps"] = preset.NumSteps.ToString(CultureInfo.InvariantCulture),
                 ["preset"] = preset.Name,
+                ["transformer"] = CheckpointName,
             },
         };
     }
