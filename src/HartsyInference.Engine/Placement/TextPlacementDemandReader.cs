@@ -1,6 +1,8 @@
 using HartsyInference.Core.Backends.Cpu.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -10,7 +12,8 @@ namespace HartsyInference.Engine.Placement;
 /// <param name="Name">GGUF tensor name (<c>blk.3.ffn_gate_exps.weight</c>).</param>
 /// <param name="DType">Stored type.</param>
 /// <param name="Elements">Element count.</param>
-public readonly record struct TextTensorInfo(string Name, DType DType, long Elements);
+/// <param name="Width">The first dimension of the tensor as the header lists it (the row width of the per-layer PLE table, 128 for the 35B-A3B); 0 when not known.</param>
+public readonly record struct TextTensorInfo(string Name, DType DType, long Elements, long Width = 0);
 
 /// <summary>Reads a <see cref="TextPlacementDemand"/> from a GGUF header, following what the CUDA load path keeps on the device.</summary>
 /// <remarks>
@@ -35,8 +38,9 @@ public static class TextPlacementDemandReader
         probe.Load(path);
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
-        TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount))];
-        TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16);
+        TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
+        TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16,
+            architecture: arch);
         ActivationKind activation = GgufConfigFactory.MoeExpertActivation(arch);
         if (demand.ExpertBytes == 0 || !demand.ExpertsHostRunnable || MoeFeedForward.HostRunsExpertActivation(activation)) return demand;
         return demand with
@@ -47,9 +51,10 @@ public static class TextPlacementDemandReader
     }
 
     /// <summary>The same reading over parsed header facts; <paramref name="archValue"/> looks up an architecture key such as
-    /// <c>block_count</c>.</summary>
+    /// <c>block_count</c>. <paramref name="architecture"/> is the checkpoint's architecture name when the caller knows it; without it
+    /// qwen4exp is recognized by its <c>hyper_connection.count</c> metadata key.</summary>
     public static TextPlacementDemand FromHeader(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        int contextTokens, bool includeRedundantSplits, bool kvF16)
+        int contextTokens, bool includeRedundantSplits, bool kvF16, string? architecture = null)
     {
         ArgumentNullException.ThrowIfNull(tensors);
         ArgumentNullException.ThrowIfNull(archValue);
@@ -75,12 +80,19 @@ public static class TextPlacementDemandReader
         long hidden = archValue("embedding_length") ?? 0;
         long keyLength = archValue("attention.key_length") ?? (heads > 0 ? hidden / heads : 0);
         long valueLength = archValue("attention.value_length") ?? keyLength;
-        long kvPerToken = layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
-        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength);
+        // qwen4exp keeps every layer's carried state — attention K/V rows, indexer keys, PLE gated values, the Gated DeltaNet
+        // conv and recurrent state — in host arrays, so a token adds no device KV; its prefill instead holds the gated
+        // residual stream, hyper_connection.count times wider than hidden.
+        bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
+            || archValue("hyper_connection.count") is not null;
+        long hcCount = archValue("hyper_connection.count") ?? 1;
+        long kvPerToken = qwen4 ? 0 : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+        long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
         {
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
+            SplitExpertOffload = qwen4 && experts > 0,
         };
     }
 
@@ -92,7 +104,7 @@ public static class TextPlacementDemandReader
     /// per-layer embeddings are built for the whole prompt before the first layer and held across the layers: the direct gather,
     /// the projection and the per-layer results, each a token by per-layer-width by layer count, so three of them at the peak.</summary>
     private static long PrefillBytesPerToken(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength)
+        long hidden, long layers, long heads, long kvHeads, long keyLength, long valueLength, long residualGroups = 1)
     {
         bool mla = archValue("attention.key_length_mla") is not null;
         long keyWidth = archValue("attention.key_length_mla") ?? keyLength;
@@ -113,8 +125,20 @@ public static class TextPlacementDemandReader
                     ffnWidth = Math.Max(ffnWidth, t.Elements / hidden);
             }
         }
-        long pleWidth = archValue("embedding_length_per_layer_input") ?? 0;
-        return (hidden * 4 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
+        long pleWidth = PleEmbedDim(tensors, archValue);
+        // The residual stream is one hidden-wide buffer per hyper-connection group (qwen4exp); other models keep one.
+        return (residualGroups * hidden + hidden * 3 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
+    }
+
+    /// <summary>The PLE layer's total embedding width. A qwen4exp file stores the per-head row width under <c>embedding_length_per_layer_input</c>,
+    /// so its total is the table's row width times the heads (the rule <c>Qwen4GgufConfig.PleEmbedDimOf</c> applies). Other PLE models keep their key.</summary>
+    private static long PleEmbedDim(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue)
+    {
+        long? ngramSize = archValue("ple.ngram_size");
+        long? headsPerNgram = archValue("ple.heads_per_ngram");
+        if (ngramSize is null || headsPerNgram is null) return archValue("embedding_length_per_layer_input") ?? 0;
+        long width = tensors.FirstOrDefault(static t => t.Name == "per_layer_token_embd.weight").Width;
+        return width * Qwen4Config.PleHeadsOf((int)ngramSize.Value, (int)headsPerNgram.Value);
     }
 
     /// <summary>Why the packed CPU kernels cannot run this model's experts in place, or null when they can: every <c>*_exps</c>

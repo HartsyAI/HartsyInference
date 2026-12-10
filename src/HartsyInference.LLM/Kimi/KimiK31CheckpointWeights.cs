@@ -15,7 +15,10 @@ public sealed class KimiK31CheckpointWeights : IKimiK31WeightStore
 
     /// <summary>Opens the checkpoint's shards.</summary>
     /// <exception cref="HartsyInference.Core.HartsyInferenceException">The index is missing or a shard file is absent.</exception>
-    public static KimiK31CheckpointWeights Open(string directory) => new(ShardedSafeTensorSet.OpenIndex(directory));
+    /// <remarks>Packed routed experts stay views of the mapping and are touched per routed token, so the shards are advised
+    /// <c>MADV_RANDOM</c>.</remarks>
+    public static KimiK31CheckpointWeights Open(string directory) =>
+        new(ShardedSafeTensorSet.OpenIndex(directory, new ShardSetOptions { AdviseRandom = true }));
 
     /// <inheritdoc/>
     public bool Has(string name) => Set.Inventory.ContainsKey(name);
@@ -71,7 +74,7 @@ public sealed class KimiK31CheckpointWeights : IKimiK31WeightStore
         }
     }
 
-    private ShardedSafeTensorSet Set => _set ?? throw new ObjectDisposedException(nameof(KimiK31CheckpointWeights));
+    internal ShardedSafeTensorSet Set => _set ?? throw new ObjectDisposedException(nameof(KimiK31CheckpointWeights));
 
     /// <inheritdoc/>
     public void Dispose()

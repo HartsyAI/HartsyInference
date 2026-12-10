@@ -1,5 +1,7 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 
 namespace HartsyInference.Diffusion.Models.Vae;
 
@@ -199,30 +201,99 @@ public sealed class HunyuanVideo15Vae : IDisposable
     }
 
     /// <summary>Decodes an unscaled latent <c>[1, Z, T', H', W']</c> (already divided by <see cref="HunyuanVideo15VaeConfig.ScalingFactor"/>)
-    /// to <c>[1, 3, 4·(T'−1)+1, 16·H', 16·W']</c>.</summary>
+    /// to <c>[1, 3, 4·(T'−1)+1, 16·H', 16·W']</c>, the whole clip in one pass.</summary>
     public Tensor Decode(IBackend backend, Tensor latent)
     {
         RequireLoaded();
         HunyuanVideo15VaeShuffle.Dims(latent);
+        return DecodeCore(backend, latent, null, null);
+    }
+
+    /// <summary>The same decode, <paramref name="chunkFrames"/> latent frames at a time, as MovieRoll's streaming T-cache decode: each causal conv keeps the
+    /// tail of its input, the mid attention keeps the keys and values of every earlier frame, and a temporal upsample treats only the stream's first frame
+    /// alone. The result equals <see cref="Decode"/>'s up to float rounding, but no layer holds more than a chunk's activations, so a clip whose
+    /// whole-clip activations would not fit the device, or would pass the int index limit, decodes.</summary>
+    public Tensor Decode(IBackend backend, Tensor latent, int chunkFrames)
+    {
+        RequireLoaded();
+        ArgumentOutOfRangeException.ThrowIfLessThan(chunkFrames, 1);
+        (int z, int t, int h, int w) = HunyuanVideo15VaeShuffle.Dims(latent);
+        if (chunkFrames >= t) return DecodeCore(backend, latent, null, null);
+        int pixelHeight = h * _config.SpatialCompression, pixelWidth = w * _config.SpatialCompression;
+        int pixelFrames = _config.TemporalCompression * (t - 1) + 1;
+        Tensor output = new(new TensorShape([1L, 3L, pixelFrames, pixelHeight, pixelWidth]), DType.F32);
+        using CausalStreamCache cache = new(backend, 2);
+        using HunyuanVideo15VaeShuffle.AttentionHistory history = new();
+        int written = 0;
+        try
+        {
+            for (int start = 0; start < t; start += chunkFrames)
+            {
+                int frames = Math.Min(chunkFrames, t - start);
+                using Tensor chunk = new(new TensorShape([1L, (long)z, (long)frames, (long)h, (long)w]), DType.F32);
+                StridedCopies.SliceAxis(backend, chunk, latent, 2, start, frames);
+                cache.BeginPass();
+                try
+                {
+                    using Tensor decoded = DecodeCore(backend, chunk, cache, history);
+                    cache.Commit();
+                    int outFrames = (int)decoded.Shape[2];
+                    StridedCopies.ScatterAxis(backend, output, decoded, 2, written);
+                    written += outFrames;
+                }
+                catch
+                {
+                    cache.Discard();
+                    throw;
+                }
+            }
+            if (written != pixelFrames) throw new InvalidOperationException($"Streaming decode wrote {written} frames, expected {pixelFrames}.");
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The most latent frames per chunk for which no decoder activation exceeds <paramref name="maxActivationBytes"/>, at least 1. The largest
+    /// activation is the last level's, at the full output size: <c>channels · frames · H · W</c> F32 values, with <c>4 · chunk</c> frames after the temporal upsamples.</summary>
+    public int ChunkFramesFor(int latentHeight, int latentWidth, long maxActivationBytes)
+    {
+        long perLatentFrame = LargestActivationBytesPerLatentFrame(latentHeight, latentWidth);
+        return (int)Math.Clamp(maxActivationBytes / Math.Max(1, perLatentFrame), 1, int.MaxValue);
+    }
+
+    /// <summary>The bytes of the decoder's largest activation for one latent frame at a latent grid of <paramref name="latentHeight"/> x <paramref name="latentWidth"/>: the last
+    /// level's, <c>channels · 4 · H · W</c> F32 values at the full output size (a latent frame decodes to <c>TemporalCompression</c> frames).</summary>
+    public long LargestActivationBytesPerLatentFrame(int latentHeight, int latentWidth)
+    {
+        long pixels = (long)latentHeight * _config.SpatialCompression * latentWidth * _config.SpatialCompression;
+        return _config.BlockOutChannels[0] * (long)_config.TemporalCompression * pixels * sizeof(float);
+    }
+
+    private Tensor DecodeCore(IBackend backend, Tensor latent, CausalStreamCache? cache, HunyuanVideo15VaeShuffle.AttentionHistory? history)
+    {
         int c0 = _config.BlockOutChannels[^1];
-        Tensor conv = _decConvIn!.Forward(backend, latent);
+        Tensor conv = _decConvIn!.ForwardStreaming(backend, latent, cache);
         Tensor repeat = HunyuanVideo15VaeShuffle.RepeatToChannels(backend, latent, c0);
         Tensor h = new(conv.Shape, DType.F32);
         backend.Add(h, conv, repeat);
         conv.Dispose();
         repeat.Dispose();
 
-        h = Next(h, _decMid1!.Forward(backend, h));
-        h = Next(h, _decAttn!.Forward(backend, h));
-        h = Next(h, _decMid2!.Forward(backend, h));
+        h = Next(h, _decMid1!.Forward(backend, h, cache));
+        h = Next(h, _decAttn!.Forward(backend, h, history));
+        h = Next(h, _decMid2!.Forward(backend, h, cache));
         foreach (DecoderLevel level in _decLevels)
         {
-            foreach (HunyuanVideo15VaeResnet resnet in level.Resnets) h = Next(h, resnet.Forward(backend, h));
-            if (level.Upsample is not null) h = Next(h, level.Upsample.Forward(backend, h));
+            foreach (HunyuanVideo15VaeResnet resnet in level.Resnets) h = Next(h, resnet.Forward(backend, h, cache));
+            if (level.Upsample is not null) h = Next(h, level.Upsample.Forward(backend, h, cache));
         }
         Tensor normed = HunyuanVideo15VaeResnet.Silu(backend, _decNormOut!.Forward(backend, h));
         h.Dispose();
-        Tensor output = _decConvOut!.Forward(backend, normed);
+        Tensor output = _decConvOut!.ForwardStreaming(backend, normed, cache);
         normed.Dispose();
         return output;
     }

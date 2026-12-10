@@ -41,7 +41,10 @@ public static unsafe class MappedTensorReads
         mapping.Advise(start, checked((int)count), MmapAdvice.WillNeed);
     }
 
-    private static MmapHandle? FindMapping(Tensor tensor)
+    /// <summary>Whether the tensor was a view of an <see cref="MmapHandle"/> (a safetensors mapping) that has since been released.</summary>
+    public static bool IsMappingClosed(Tensor tensor) => FindMapping(tensor) is { IsDisposed: true };
+
+    internal static MmapHandle? FindMapping(Tensor tensor)
     {
         object? owner = tensor.KeepAliveOwner;
         // A view roots its parent tensor, which roots the mapping, so follow the chain to the mapping itself.

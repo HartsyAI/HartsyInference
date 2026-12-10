@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
@@ -18,9 +20,10 @@ namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>Duo v1 (inclusionAI) recipe: MiniMax-H3's Ref2VA video and audio DiT with the Duo LoRA merged at load, the H3 video and
 /// audio VAE decoders, and a <see cref="DuoSession"/> per generation. One instance serves the causal releases (Euler steps) and one the
-/// distilled release (<paramref name="distilled"/>: clean estimate and re-noise). No Intent model and no speech recognizer run: the Intent rows, the
-/// reference latent and the noise come from a run folder (see <see cref="DuoRecipePipeline.RunFolderKey"/>), so no text encoder is loaded.
-/// Not verified on released weights.</summary>
+/// distilled release (<paramref name="distilled"/>: clean estimate and re-noise). No Intent model and no speech recognizer run: the Intent rows and
+/// the noise come from a run folder (see <see cref="DuoRecipePipeline.RunFolderKey"/>), so no text encoder is loaded. The reference is the
+/// folder's encoded rows, or a portrait (the request's one reference image, or the folder's <c>referenceImage</c>) that the video VAE's
+/// encoder encodes. Not verified on released weights.</summary>
 public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 {
     /// <summary>The LoRA key prefix of a causal checkpoint.</summary>
@@ -31,7 +34,7 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 
     private const string FamilyId = "duo-v1";
     private const string DistilledId = "duo-v1-distill";
-    private const long HugeDitBytes = 40L << 30;
+    private const long HugeDitBytes = 30L << 30;
 
     private static readonly string[] _causalIds = [FamilyId, "duo-v1-causal", "duo-v1-2-causal"];
     private static readonly string[] _distilledIds = [DistilledId];
@@ -58,7 +61,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
     public VideoConstraints Constraints { get; } = new VideoConstraints { Frames = new FrameGrid(17, 17, FrameNormalization.Reject) };
 
     /// <inheritdoc/>
-    public VideoFeatures Supports => VideoFeatures.None;
+    /// <remarks>One reference image: the assistant's portrait, encoded into the reference rows.</remarks>
+    public VideoFeatures Supports => VideoFeatures.ReferenceImages;
 
     /// <inheritdoc/>
     /// <remarks>The run folder, its keys and the history size are checked when the pipeline reads them.</remarks>
@@ -96,7 +100,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             return null;
         }
         string backbone = DuoAssets.BackboneFolder(path);
-        return Directory.Exists(backbone)
+        string merged = Path.Combine(Path.GetDirectoryName(backbone)!, DuoAssets.MergedFolderName);
+        return Directory.Exists(backbone) || Directory.Exists(merged)
             ? null
             : $"{entry.Id} reads the MiniMax-H3 Ref2VA backbone (about 66 GB) from '{backbone}', which is not there and no download "
                 + "provides it. Put the release's shards there, or name a release folder that holds them with --model-path.";
@@ -130,12 +135,52 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
                 throw new NotSupportedException(
                     "Duo needs the full MiniMax-H3 Ref2VA backbone with audio and unpruned adaLN; this checkpoint is a different build.");
             }
-            CheckPlannedRequest(context, config);
-            using (DuoLoraSource lora = OpenLora(assets.LoraDirectory))
+            // The codecs are mapped, not uploaded, so they cost nothing here; the plan check below needs their size.
+            DuoCodecs codecs = loadCodecs(assets, loaders);
+            CheckPlannedRequest(context, config, codecs);
+            if (assets.MergedGeometry is { } geometry && geometry != (config.NumAttentionHeads, config.AttentionHeadDim))
             {
+                throw new NotSupportedException(
+                    $"The merged repack reordered qkv as {geometry.Heads} heads of {geometry.HeadDim}; the model has {config.NumAttentionHeads} of {config.AttentionHeadDim}.");
+            }
+            // The tables replace every block adaln_proj (13.0B parameters), so those weights leave the dictionary and are never read again.
+            Dictionary<string, Tensor> tables = LoadAdalnTables(assets, weights, loaders);
+            try
+            {
+                transformer.UseDuoAdalnTables(tables);
+            }
+            catch
+            {
+                foreach (Tensor table in tables.Values)
+                {
+                    table.Dispose();
+                }
+                throw;
+            }
+            foreach (string key in weights.Keys.Where(IsBlockAdalnProj).ToList())
+            {
+                weights.Remove(key);
+            }
+            if (assets.Merged)
+            {
+                Logs.Info($"[DuoRecipe] Reading the {(assets.Quantized ? "int8 quantized" : "merged")} repack in "
+                    + $"'{Path.GetDirectoryName(assets.BackboneShards[0])}'; no load-time merge.");
+            }
+            else
+            {
+                using DuoLoraSource lora = OpenLora(assets.LoraDirectory);
                 // Merged before LoadWeights, since device caches are keyed on the tensor a layer captured.
                 DuoMergeOptions options = new() { Heads = config.NumAttentionHeads, HeadDim = config.AttentionHeadDim };
                 loaders.AddRange(DuoRepacker.MergeInto(weights, lora, options, line => Logs.Info($"[DuoRecipe] {line}")));
+            }
+            if (assets.Quantized)
+            {
+                PrepareQuantized(context, weights, config.NumLayers, loaders);
+            }
+            else if (weights.FirstOrDefault(w => w.Value.DType == DType.I8).Key is { } packed)
+            {
+                throw new InvalidDataException(
+                    $"'{packed}' is int8, but the folder's manifest does not name 'DuoRepack quantize'; it was changed after the repack.");
             }
             transformer.LoadWeights(weights);
 
@@ -146,10 +191,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
             }
             if (weightBytes >= HugeDitBytes)
             {
-                // Cached casts of a build this size grow without bound.
+                // Cached casts of a build this size grow without bound. The released DiT without its block adaln_proj is about 40 GB.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe");
             }
-            DuoCodecs codecs = loadCodecs(assets, loaders);
             long residentBytes = weightBytes + MiniMaxH3Recipe.MinimumActivationReserveBytes(config, context.Backend);
             return new DuoRecipePipeline(context.Backend, transformer, config, codecs, residentBytes, loaders, distilled);
         }
@@ -161,9 +205,9 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
     }
 
-    /// <summary>Runs the request and history checks of a service-bound plan before the merge, so a request that cannot run does not cost
+    /// <summary>Runs the request and memory checks of a service-bound plan before the merge, so a request that cannot run does not cost
     /// one. <see cref="DuoRecipePipeline.Generate"/> repeats them, since the pipeline is cached.</summary>
-    private void CheckPlannedRequest(RecipeContext context, MiniMaxH3Config config)
+    private void CheckPlannedRequest(RecipeContext context, MiniMaxH3Config config, DuoCodecs codecs)
     {
         if (context.VideoPlan?.RequestBinding is null)
         {
@@ -171,8 +215,100 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         }
         VideoPlan plan = VideoRequestExecutionBinding.RequirePlannedState(context.VideoPlan);
         VideoRequest planned = plan.EffectiveSettings.Apply(plan.RequestBinding!.Request);
+        // A conversation reads no run folder; its history is checked by its own memory plan when it opens.
+        if (planned.Extra.ContainsKey(DuoRecipePipeline.ConversationKey))
+        {
+            return;
+        }
         DuoRunInput input = DuoRunInput.Read(planned, plan.EffectiveSettings, config, distilled);
-        input.RequireHistoryFits(config, context.Backend.GetDeviceMemoryUsage());
+        input.RequireMemory(config, codecs, plan.EffectiveSettings.Width, plan.EffectiveSettings.Height, context.Backend);
+    }
+
+    /// <summary>The flow times of this release's sampler (<see cref="DuoRunInput.StageTimes"/>), which the AdaLN tables hold.</summary>
+    internal float[] StageTimes => DuoRunInput.StageTimes(distilled);
+
+    /// <summary>The AdaLN tables for <see cref="StageTimes"/>: the release's <c>DuoRepack tables</c> file when it has one (borrowed from its mapping,
+    /// which joins <paramref name="loaders"/>), else computed here from the block <c>adaln_proj</c> weights with <see cref="DuoAdalnPrecision.Bf16Reference"/> rounding (read from upstream's
+    /// code, not compared against an upstream dump). Computing reads
+    /// each block weight once (26 GB from the mapped shards) and holds only the tables (about 1 GB for 51 times, 0.1 GB for 5).</summary>
+    /// <exception cref="NotSupportedException">The weights hold no block adaln_proj (a <c>--drop-adaln</c> merge) and there is no table file, or the file
+    /// lacks a time of the stage.</exception>
+    private Dictionary<string, Tensor> LoadAdalnTables(DuoAssets assets, Dictionary<string, Tensor> weights, List<IDisposable> loaders)
+    {
+        float[] stage = StageTimes;
+        if (assets.AdalnTables is { } file)
+        {
+            CheckpointSource source = CheckpointSource.Open(file);
+            loaders.Add(source);
+            IReadOnlyDictionary<string, string> metadata = source.Header.Metadata;
+            string precision = metadata.GetValueOrDefault(DuoRepacker.PrecisionMetadata) ?? "unrecorded";
+            string backbone = metadata.GetValueOrDefault(DuoRepackManifest.BackboneIdentitySource) ?? "unrecorded";
+            if (precision != nameof(DuoAdalnPrecision.Bf16Reference) || backbone != assets.BackboneIdentity)
+            {
+                throw new NotSupportedException(
+                    $"'{file}' holds {precision} tables of backbone {backbone}; this release needs {nameof(DuoAdalnPrecision.Bf16Reference)} tables of "
+                    + $"{assets.BackboneIdentity}, as the load-time route computes them. Write it with DuoRepack tables --precision bf16 from this release's backbone.");
+            }
+            Dictionary<string, Tensor> read = new(source.Weights, StringComparer.Ordinal);
+            float[] held = read.TryGetValue(DuoRepacker.AdalnTimesKey, out Tensor? times) && times.DType == DType.F32
+                ? times.AsReadOnlySpan<float>().ToArray()
+                : throw new InvalidDataException($"'{file}' has no F32 '{DuoRepacker.AdalnTimesKey}'; it is not a DuoRepack tables file.");
+            if (DuoRunInput.MissingTime(stage, held) is float missing)
+            {
+                throw new NotSupportedException(string.Create(CultureInfo.InvariantCulture,
+                    $"'{file}' holds no table for time {missing:R} of this release's {stage.Length - 1}-step grid; write it with DuoRepack tables --stage {(distilled ? "distill" : "causal")}."));
+            }
+            Logs.Info($"[DuoRecipe] AdaLN tables: {held.Length} times from '{file}'.");
+            return read;
+        }
+        if (!weights.ContainsKey("blocks.0.adaln_proj.linear.weight"))
+        {
+            throw new NotSupportedException(
+                $"The weights hold no block adaln_proj (a --drop-adaln merge) and the release has no realization/{DuoAssets.AdalnTablesRelativePath.Replace('\\', '/')}; "
+                + $"write it with DuoRepack tables --stage {(distilled ? "distill" : "causal")}.");
+        }
+        Stopwatch watch = Stopwatch.StartNew();
+        Dictionary<string, Tensor> built = DuoAdalnTables.Build(weights, stage, DuoAdalnPrecision.Bf16Reference);
+        Logs.Info($"[DuoRecipe] AdaLN tables: {stage.Length} times computed at load in {watch.ElapsedMilliseconds} ms ({nameof(DuoAdalnPrecision.Bf16Reference)} rounding).");
+        return built;
+    }
+
+    private static bool IsBlockAdalnProj(string key) =>
+        key.StartsWith("blocks.", StringComparison.Ordinal) && key.Contains(".adaln_proj.", StringComparison.Ordinal);
+
+    /// <summary>Checks that every block linear of a quantized repack loaded as int8 with its scale folded on, then widens on the host what the
+    /// backend cannot hold packed (CUDA keeps the int8 rows; a backend without an int8 path gets BF16). The widened copies join
+    /// <paramref name="loaders"/>.</summary>
+    /// <exception cref="InvalidDataException">A block linear is not an <c>int8_tensorwise</c> weight with a row scale, or the repack does not hold
+    /// the four linears of every block.</exception>
+    private static void PrepareQuantized(RecipeContext context, Dictionary<string, Tensor> weights, int layers, List<IDisposable> loaders)
+    {
+        int int8 = 0;
+        foreach ((string key, Tensor weight) in weights)
+        {
+            if (!DuoQuantizer.IsQuantizedLinear(key, out _))
+            {
+                continue;
+            }
+            if (weight.DType != DType.I8 || weight.QuantInfo is not { Format: DuoQuantizer.QuantFormat, RowScale: not null })
+            {
+                throw new InvalidDataException(
+                    $"'{key}' of the quantized repack loaded as {weight.DType} without an {DuoQuantizer.QuantFormat} row scale; the folder is not a "
+                    + "DuoRepack quantize output.");
+            }
+            int8++;
+        }
+        int expected = DuoQuantizer.BlockLinears.Count * layers;
+        if (int8 != expected)
+        {
+            throw new InvalidDataException($"The quantized repack holds {int8} int8 block linears; {layers} blocks need {expected}.");
+        }
+        // BF16, the backbone's own dtype, rather than the policy's F16 default, so a widened weight adds no rounding beyond the int8 step.
+        QuantizedWeightPolicy.PreparedWeights prepared = QuantizedWeightPolicy.PrepareForBackend(weights, context.Backend, DType.BF16);
+        loaders.Add(prepared);
+        RecipeBackendFlags.DisableCacheWeightCasts(context, "DuoRecipe", onlyWithoutNativeFp8Gemm: true);
+        Logs.Info($"[DuoRecipe] Quantized repack: {int8} int8 block linears, {prepared.WidenedCount} widened to BF16 on the host for "
+            + $"{context.Backend.Capabilities.Name}.");
     }
 
     private DuoLoraSource OpenLora(string directory)
@@ -191,7 +327,8 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
 
     private static DuoCodecs LoadCodecs(DuoAssets assets, List<IDisposable> loaders)
     {
-        (MiniMaxH3VideoVaeDecoder video, _) = MiniMaxH3Recipe.LoadVideoVae(assets.VideoVae, loaders);
+        // The encoder borrows the same mapped file as the decoder and owns nothing of its own.
+        (MiniMaxH3VideoVaeDecoder video, MiniMaxH3VideoVaeEncoder? encoder) = MiniMaxH3Recipe.LoadVideoVae(assets.VideoVae, loaders);
         loaders.Add(video);
         (MiniMaxH3AudioVaeDecoder? audio, MiniMaxH3AudioVaeEncoder? audioEncoder) = MiniMaxH3Recipe.LoadAudioVae(assets.AudioVae, loaders);
         audioEncoder?.Dispose();
@@ -201,6 +338,19 @@ public sealed class DuoRecipe(bool distilled = false) : IVideoRecipe
         // Upstream decodes each audio block on its own, so the stream takes no context and no lookahead.
         return new DuoCodecs(backend => DuoVideoStreamDecoder.ForH3(video, backend),
             backend => DuoAudioStreamDecoder.ForH3(audio, backend, spec, lookaheadSteps: 0, contextSteps: 0),
-            () => video.EnumerateWeights().Concat(audio.EnumerateWeights()));
+            video.EnumerateWeights, audio.EnumerateWeights)
+        {
+            ReferenceEncoder = encoder,
+            DecodeBytes = (width, height) => DecodeBytes(video, width, height),
+        };
+    }
+
+    /// <summary>Device bytes the largest Duo decode of a <paramref name="width"/> x <paramref name="height"/> run holds beside the codec weights:
+    /// the video decoder's longest window and the published block's RGB crop. The audio decode runs on its own and is far smaller.</summary>
+    internal static long DecodeBytes(MiniMaxH3VideoVaeDecoder video, int width, int height)
+    {
+        int ratio = video.Config.VaeRatio;
+        return video.EstimateDecodeBytes(DuoVideoDecodePlan.MaxWindowLatents, height / ratio, width / ratio)
+            + ((long)video.Config.OutChannels * DuoCodecSpec.Get("duo_5_17").Frames * width * height * sizeof(float));
     }
 }

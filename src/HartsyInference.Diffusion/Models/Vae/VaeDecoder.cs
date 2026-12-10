@@ -338,17 +338,7 @@ public sealed class VaeDecoder
         // budget, decode the whole latent in one pass (the same code path the single-tile case runs). OOM falls
         // back to tiles for this latent size and larger for the rest of the session — the allocator already syncs
         // + trims the pool before giving up, so a genuine failure means the VRAM truly isn't there.
-        int gemmElemSize = Math.Max(2, weightDtype.SizeInBytes);   // fp8 weights GEMM at 16-bit
-        long fullResWorkspace = EstimateDecodeWorkspaceBytes(latentH, latentW, gemmElemSize);
-        // A banding backend caps every conv's im2col at its workspace cap — the naive per-conv estimate above
-        // then overstates the real peak (e.g. Flux.2's 512-ch conv at 1024²: 9.2 GB naive vs a 2 GB band).
-        if (backend.Capabilities.BandsIm2Col && backend.Capabilities.Im2ColWorkspaceCapBytes > 0)
-            fullResWorkspace = Math.Min(fullResWorkspace, backend.Capabilities.Im2ColWorkspaceCapBytes);
-        // Post-trim headroom the attempt needs beyond the single worst im2col: neighboring layer activations
-        // plus a second in-flight im2col whose async free hasn't recycled yet. Below this, skip to tiled for
-        // THIS generation only — a resident-DiT host (vram.keepModels) may free VRAM later, and a skipped
-        // attempt costs nothing, unlike an OOM-failed one (~0.5 s + tiled at that size for the session).
-        const long FullResHeadroomBytes = 3L << 29;   // 1.5 GB
+        long fullResWorkspace = FullResolutionWorkspaceBytes(backend, weightDtype, latentH, latentW);
         long latentArea = (long)batch * latentH * latentW;
         if (FullResEnabled && latentArea < _fullResFailedArea && fullResWorkspace <= FullResWorkspaceCapBytes)
         {
@@ -396,7 +386,45 @@ public sealed class VaeDecoder
 
         return VaeTileAccumulator.Decode(backend, latent, tileLatentSize, overlapLatent, weightDtype, SpatialScale,
             t => Decode(backend, t),
-            (h, w) => EstimateDecodeWorkspaceBytes(h, w, gemmElemSize));
+            (h, w) => EstimateDecodeWorkspaceBytes(h, w, Math.Max(2, weightDtype.SizeInBytes)));
+    }
+
+    /// <summary>Post-trim headroom a full-resolution decode needs beyond the single worst im2col: neighboring layer activations plus a second
+    /// in-flight im2col whose async free has not recycled yet. Below this, <see cref="DecodeTiled"/> skips to tiles for THIS generation only —
+    /// a resident-DiT host (vram.keepModels) may free VRAM later, and a skipped attempt costs nothing, unlike an OOM-failed one (~0.5 s + tiled
+    /// at that size for the session).</summary>
+    private const long FullResHeadroomBytes = 3L << 29;   // 1.5 GB
+
+    /// <summary>The worst im2col workspace a one-pass decode of this latent size asks for.</summary>
+    private long FullResolutionWorkspaceBytes(IBackend backend, DType weightDtype, int latentH, int latentW)
+    {
+        int gemmElemSize = Math.Max(2, weightDtype.SizeInBytes);   // fp8 weights GEMM at 16-bit
+        long workspace = EstimateDecodeWorkspaceBytes(latentH, latentW, gemmElemSize);
+        // A banding backend caps every conv's im2col at its workspace cap — the naive per-conv estimate then overstates the real peak
+        // (e.g. Flux.2's 512-ch conv at 1024²: 9.2 GB naive vs a 2 GB band).
+        if (backend.Capabilities.BandsIm2Col && backend.Capabilities.Im2ColWorkspaceCapBytes > 0)
+            workspace = Math.Min(workspace, backend.Capabilities.Im2ColWorkspaceCapBytes);
+        return workspace;
+    }
+
+    /// <summary>Whether a decode of a <paramref name="latentH"/> x <paramref name="latentW"/> latent would be tiled only for lack of free device
+    /// memory: a one-pass decode is allowed (switched on, not failed before at this size, workspace within its cap) but the memory free after a
+    /// pool trim is below the workspace plus headroom. A latent that fits one <paramref name="tileLatentSize"/> tile is always decoded in one pass
+    /// (<see cref="DecodeTiled"/> takes that shortcut before any memory check), so it is never blocked. A tiled decode is not the one-pass decode: GroupNorm and the mid-block attention see one tile
+    /// instead of the picture, which lifts the black level of a Fibo 2.0 / RMBG 3.0 picture by about 0.014 (1.7 of 255 levels). A caller that needs
+    /// the exact decode frees memory when this is true and decodes again. The pool is trimmed as a side effect, as the decode itself would.</summary>
+    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = 64)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        if (latentH <= tileLatentSize && latentW <= tileLatentSize)
+            return false;
+        DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
+        long workspace = FullResolutionWorkspaceBytes(backend, weightDtype, latentH, latentW);
+        if (!FullResEnabled || (long)batch * latentH * latentW >= _fullResFailedArea || workspace > FullResWorkspaceCapBytes)
+            return false;
+        if (backend.FreeMemoryBytes() < workspace + FullResHeadroomBytes)
+            backend.TrimMemoryPool();
+        return backend.FreeMemoryBytes() < workspace + FullResHeadroomBytes;
     }
 
     /// <summary>Walks the decoder's conv plan (mid → up-blocks with 2× upsamples → conv_out) and returns the

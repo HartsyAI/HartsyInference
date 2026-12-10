@@ -54,6 +54,38 @@ internal sealed class MovieRollSamplerScenarios(ITestOutputHelper output)
         Assert.True(failures.Count == 0, $"Bound {tolerance:E0}: {string.Join("; ", failures)}");
     }
 
+    /// <summary>The whole sampler on a device with an F16 KV cache against the CPU run with an F32 one (same noise): no device read, the same recomputes, and the
+    /// relative RMS of the latents within <paramref name="bound"/>. The F32 cache's own run is <see cref="Run"/>.</summary>
+    public void RunF16Kv(Func<IBackend> open, double bound)
+    {
+        using Fixture cpuFixture = new(new CpuBackend());
+        using Tensor expected = cpuFixture.Sample(SeededNoise(7));
+
+        using Fixture device = new(open());
+        device.Backend.HighPrecisionGemm = true;
+        device.Backend.ResetD2hSyncCount();
+        using Tensor actual = device.Sample(SeededNoise(7), DType.F16);
+        long reads = device.Backend.GetD2hSyncCount();
+
+        ReadOnlySpan<float> e = expected.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> a = actual.AsReadOnlySpan<float>();
+        double diff = 0, norm = 0;
+        for (int i = 0; i < e.Length; i++)
+        {
+            double d = (double)e[i] - a[i];
+            diff += d * d;
+            norm += (double)e[i] * e[i];
+        }
+        double relative = Math.Sqrt(diff / norm);
+        output.WriteLine($"D2H_SYNCS F16Kv: {reads}");
+        output.WriteLine($"RECOMPUTES cpu={cpuFixture.LastRecomputeCount} device={device.LastRecomputeCount}");
+        output.WriteLine($"F16KV_REL_RMS device F16-KV against cpu F32-KV: {relative:E3}");
+        Assert.Equal(expected.Shape, actual.Shape);
+        Assert.Equal(cpuFixture.LastRecomputeCount, device.LastRecomputeCount);
+        Assert.Equal(0, reads);
+        Assert.True(relative <= bound, $"relative RMS {relative:E3} exceeds {bound:E0}");
+    }
+
     /// <summary>Prints the GEMM switch a run used, so its numbers can be read with the path that produced them.</summary>
     private void ReportSwitches(IBackend backend, string run) =>
         output.WriteLine($"SWITCHES {run}: HighPrecisionGemm={backend.HighPrecisionGemm}");
@@ -129,9 +161,9 @@ internal sealed class MovieRollSamplerScenarios(ITestOutputHelper output)
         public int LastRecomputeCount { get; private set; }
 
         /// <summary>The sampler on its own: one cache for the run, the schedule the pipeline tests use. The caller owns the returned latents.</summary>
-        public Tensor Sample(Func<int, Tensor> noise)
+        public Tensor Sample(Func<int, Tensor> noise, DType? kvStorage = null)
         {
-            using MovieRollKvCache cache = new(Backend);
+            using MovieRollKvCache cache = new(Backend, long.MaxValue, kvStorage ?? DType.F32);
             cache.Init(Dit.StreamLayerNames(), Height, Width);
             MovieRollSampler sampler = new(Backend, Dit, MovieRollSchedule.Base(4, 2, 5.0));
             Tensor latents = sampler.Sample(cache, Options, Qwen, ByT5, NegativeQwen, NegativeByt5, noise);

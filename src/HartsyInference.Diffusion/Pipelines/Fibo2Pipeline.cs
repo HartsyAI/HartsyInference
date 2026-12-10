@@ -240,9 +240,10 @@ public sealed unsafe partial class Fibo2Pipeline : DiffusionPipelineBase
 
     /// <summary>Normalised 32-channel latent to pixels: 2×2 patchify, BatchNorm denormalisation on the 128 channels, unpatchify, then the
     /// VAE decoder.</summary>
-    private Tensor DecodeLatent(Tensor latent)
+    private Tensor DecodeLatent(Tensor latent, Fibo2StageDump? dump = null)
     {
         using Tensor vaeLatent = Flux2LatentOps.UnnormalizePatchified(Backend, latent, _bnMean, _bnVar, _bnEps, _config.PatchSize);
+        dump?.Write("vae_latent", vaeLatent);
         return _vaeDecoder.DecodeTiled(Backend, vaeLatent);
     }
 

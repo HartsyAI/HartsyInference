@@ -2,6 +2,7 @@ using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Duo;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Duo;
@@ -9,11 +10,16 @@ using HartsyInference.ModelAssets.Duo;
 namespace HartsyInference.Engine.Recipes.Video;
 
 /// <summary>One Duo generation's input, checked against the request before anything is computed: the packed sample, the run read from its
-/// folder, and the history rows the cache must hold.</summary>
+/// folder, and the history rows the cache must hold. The reference comes one of three ways: pre-encoded rows in the folder
+/// (<c>referenceVideo</c>, the expert and parity input), a portrait the folder names (<c>referenceImage</c>), or the request's one reference image.
+/// For a portrait, <see cref="Portrait"/> holds it decoded upright and <see cref="DuoRun.ReferenceVideo"/> is empty until the pipeline encodes it.</summary>
 internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheRows)
 {
     private const int PixelsPerLatent = 16;
     private const int SizeMultiple = 32;
+
+    /// <summary>The portrait to encode into the reference rows, or null when the folder holds them.</summary>
+    public ImageData? Portrait { get; init; }
 
     /// <summary>Reads the run folder named by the request. The geometry comes from the settings and the Intent row counts from the folder's
     /// file lengths; <see cref="DuoRunFiles.Read"/> then checks every file.</summary>
@@ -48,7 +54,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         DuoBlockInput[] inputs = new DuoBlockInput[blocks];
         for (int block = 0; block < blocks; block++)
         {
-            inputs[block] = Block(codec, block, shape.BodyRows[block], reference with { Frames = codec.Latents });
+            inputs[block] = DuoBlockStream.BlockInput(block, shape.BodyRows[block], reference with { Frames = codec.Latents });
         }
         // The two shared spans take the same positions and see the same rows as one, so the whole span is passed as the description.
         DuoSampleInput sample = new()
@@ -57,8 +63,9 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
             CleanBlocks = 0, NoisyBlocks = [],
         };
 
-        int cacheRows = HistoryRows(sample, window == -1 ? blocks : Math.Min((window / codec.Frames) - 1, blocks));
-        DuoRun run = DuoRunFiles.Read(folder, sample, config.TextDim, config.VideoPatchDim, config.AudioLatentsDim);
+        int cacheRows = WindowCacheRows(sample, window, blocks);
+        ImageData? portrait = ResolvePortrait(request, shape);
+        DuoRun run = DuoRunFiles.Read(folder, sample, config.TextDim, config.VideoPatchDim, config.AudioLatentsDim, encodedReference: portrait is null);
         if (distilled != (run.Renoise is not null))
         {
             throw new ArgumentException(distilled
@@ -72,53 +79,132 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
                 $"The run folder was made for {run.Steps} steps at shift {run.Shift}; the request asks for {settings.Steps} at {shift}."),
                 nameof(settings));
         }
-        return new DuoRunInput(sample, run, cacheRows);
+        RequireStageGrid(run.Steps, run.Shift, distilled);
+        return new DuoRunInput(sample, run, cacheRows) { Portrait = portrait };
     }
 
-    /// <summary>Bytes of the history this run keeps on the backend: F32 keys and values for every row of every block.</summary>
-    public long HistoryBytes(MiniMaxH3Config config) =>
-        (long)CacheRows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
-
-    /// <summary>Refuses a history that cannot fit the memory the backend can still hand out (free plus its pool's unused reserve). A
-    /// backend that reports no memory figure is not checked.</summary>
-    /// <exception cref="ArgumentException">The history is larger than that.</exception>
-    public void RequireHistoryFits(MiniMaxH3Config config, DeviceMemoryUsage memory)
+    /// <summary>The portrait to encode, from the request or the folder; null when the folder holds encoded rows. Exactly one source is accepted.</summary>
+    /// <exception cref="ArgumentException">No reference, or more than one.</exception>
+    /// <exception cref="InvalidDataException">The folder's portrait is not a PNG or JPEG the engine decodes.</exception>
+    private static ImageData? ResolvePortrait(VideoRequest request, DuoRunShape shape)
     {
-        if (memory.TotalBytes <= 0)
+        ImageData? requested = request.ReferenceImages is { Count: > 0 } images ? images[0] : null;
+        int sources = (requested is null ? 0 : 1) + (shape.ReferenceImage is null ? 0 : 1) + (shape.ReferenceLatent ? 1 : 0);
+        if (sources != 1)
+        {
+            throw new ArgumentException(sources == 0
+                ? "Duo needs a reference: a reference image on the request, or referenceImage or referenceVideo in the run folder's manifest."
+                : "Duo takes one reference; the request's reference image, the folder's referenceImage and its referenceVideo are alternatives. Give one.",
+                nameof(request));
+        }
+        if (requested is not null)
+        {
+            return requested;
+        }
+        if (shape.ReferenceImage is not { } path)
+        {
+            return null;
+        }
+        try
+        {
+            return ImageDataCodec.DecodeUpright(File.ReadAllBytes(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or InvalidDataException)
+        {
+            throw new InvalidDataException($"referenceImage: '{Path.GetFileName(path)}' is not an image this engine can decode (8-bit RGB or RGBA PNG, or baseline JPEG). {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>The flow times of the release's own sampler, which the AdaLN tables hold: <c>grid(51, shift 1)</c> for the causal releases,
+    /// <c>grid(5, shift 5)</c> for the distilled one.</summary>
+    public static float[] StageTimes(bool distilled) => distilled
+        ? DuoSchedule.Grid(DuoSchedule.DistillSteps, DuoSchedule.DistillShift)
+        : DuoSchedule.Grid(DuoSchedule.CausalSteps, DuoSchedule.CausalShift);
+
+    /// <summary>The first of <paramref name="needed"/> that <paramref name="held"/> lacks, compared by bits, or null.</summary>
+    public static float? MissingTime(IEnumerable<float> needed, IEnumerable<float> held)
+    {
+        HashSet<int> bits = [.. held.Select(BitConverter.SingleToInt32Bits)];
+        foreach (float time in needed)
+        {
+            if (!bits.Contains(BitConverter.SingleToInt32Bits(time)))
+            {
+                return time;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The step counts up to the release's own whose F32 grid at <paramref name="shift"/> lies on the stage grid bit for bit. Rounding
+    /// decides, not divisibility: at shift 1 the causal stage takes 1, 2, 5, 25 and 50, and the distilled stage at shift 5 takes 1, 2 and 4.</summary>
+    public static IReadOnlyList<int> StepsOnStageGrid(double shift, bool distilled)
+    {
+        float[] stage = StageTimes(distilled);
+        List<int> steps = [];
+        for (int n = 1; n < stage.Length; n++)
+        {
+            if (MissingTime(DuoSchedule.Grid(n, shift), stage) is null)
+            {
+                steps.Add(n);
+            }
+        }
+        return steps;
+    }
+
+    /// <summary>Refuses a run whose flow times the AdaLN tables cannot hold. The service checks a planned request before the weights load.</summary>
+    /// <exception cref="ArgumentException">A time of the run's grid is not on the stage grid.</exception>
+    internal static void RequireStageGrid(int steps, double shift, bool distilled)
+    {
+        if (MissingTime(DuoSchedule.Grid(steps, shift), StageTimes(distilled)) is not float missing)
         {
             return;
         }
-        long available = memory.FreeBytes + Math.Max(0, memory.PoolReservedBytes - memory.PoolUsedBytes);
-        long history = HistoryBytes(config);
-        if (history > available)
-        {
-            throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
-                $"The Duo history needs {history / 1e9:F1} GB on the device and {available / 1e9:F1} GB is available. Lower "
-                + $"Extra[\"{DuoRecipePipeline.WindowFramesKey}\"] or the resolution."));
-        }
+        IReadOnlyList<int> fitting = StepsOnStageGrid(shift, distilled);
+        throw new ArgumentException(string.Create(CultureInfo.InvariantCulture,
+            $"{steps} steps at shift {shift} reach time {missing:R}, which is not on this release's {StageTimes(distilled).Length - 1}-step grid that the AdaLN tables hold. At shift {shift} the steps that fit are: {(fitting.Count == 0 ? "none" : string.Join(", ", fitting))}."),
+            nameof(steps));
     }
 
-    /// <summary>Block <paramref name="index"/> on the 24 fps clock: each latent frame starts where the frames before it end.</summary>
-    private static DuoBlockInput Block(DuoCodecSpec codec, int index, int bodyRows, DuoGrid video)
+    /// <summary>Bytes of the history this run keeps on the backend: F32 keys and values for every row of every block.</summary>
+    public long HistoryBytes(MiniMaxH3Config config) => HistoryBytes(CacheRows, config);
+
+    /// <summary>Bytes of <paramref name="rows"/> history rows on the backend: F32 keys and values in every block.</summary>
+    public static long HistoryBytes(int rows, MiniMaxH3Config config) =>
+        (long)rows * config.NumLayers * 2 * config.NumAttentionHeads * config.AttentionHeadDim * sizeof(float);
+
+    /// <summary>Refuses a run whose memory plan (<see cref="DuoMemoryPlan"/>) cannot fit what the backend can still hand out, and returns the plan.
+    /// <paramref name="memory"/> is the caller's reading, so its log line and its placement decision read the same figures (null reads the
+    /// backend).</summary>
+    /// <exception cref="ArgumentException">The run does not fit.</exception>
+    public DuoMemoryPlan RequireMemory(MiniMaxH3Config config, DuoCodecs codecs, int width, int height, IBackend backend,
+        DeviceMemoryUsage? memory = null)
     {
-        int first = index * codec.Frames;
-        double[] starts = new double[codec.Latents];
-        int frame = first;
-        for (int latent = 0; latent < starts.Length; latent++)
-        {
-            starts[latent] = frame * 1000.0 / DuoCodecSpec.Fps;
-            frame += codec.FrameSpans[latent];
-        }
-        return new DuoBlockInput
-        {
-            StartMs = first * 1000.0 / DuoCodecSpec.Fps, BodyTextRows = bodyRows, Video = video, AudioSteps = codec.AudioLatents,
-            FrameStartsMs = starts,
-        };
+        ArgumentNullException.ThrowIfNull(codecs);
+        ArgumentNullException.ThrowIfNull(backend);
+        DuoMemoryPlan plan = DuoMemoryPlan.For(this, config, codecs, width, height, backend);
+        plan.RequireFits(memory ?? backend.GetDeviceMemoryUsage(), width, height);
+        return plan;
     }
+
+
+    /// <summary>The history capacity, in rows, of a window of <paramref name="windowFrames"/> frames counting the current block (-1 keeps all
+    /// <paramref name="runBlocks"/> blocks of the run). Every route sizes its <see cref="DuoStreamCache"/> here. The capacity holds every block of
+    /// the window, the current one included: upstream (<c>MediaSession.current</c> @068e357) evicts to <c>window_start</c> before the denoise and
+    /// commits the block beside the clean blocks it was denoised with, so the cache holds the whole window right after a commit.</summary>
+    internal static int WindowCacheRows(DuoSampleInput sample, int windowFrames, int runBlocks)
+    {
+        DuoCodecSpec codec = DuoCodecSpec.Get("duo_5_17");
+        int window = windowFrames == -1 ? runBlocks : Math.Min(windowFrames / codec.Frames, runBlocks);
+        // A forward reads at most window - 1 clean blocks; the capacity adds room for the current block's commit.
+        return HistoryRows(sample, Math.Max(0, window - 1)) + BlockRows(sample);
+    }
+
+    /// <summary>The rows one committed block takes in the history: its video rows and both audio channels.</summary>
+    internal static int BlockRows(DuoSampleInput sample) => sample.Blocks[0].Video.VideoRows + (2 * sample.Blocks[0].AudioSteps);
 
     /// <summary>The reference, the shared rows and <paramref name="historyBlocks"/> clean blocks. Refuses a run whose history plus current
     /// block passes the cached forward's row limit, before any work.</summary>
-    private static int HistoryRows(DuoSampleInput sample, int historyBlocks)
+    internal static int HistoryRows(DuoSampleInput sample, int historyBlocks)
     {
         DuoBlockInput first = sample.Blocks[0];
         int blockRows = first.Video.VideoRows + (2 * first.AudioSteps);
@@ -159,6 +245,16 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         {
             return "Duo returns audio on the video clock; trim and boomerang would break the sync.";
         }
+        if (request.ReferenceImages is { Count: > 1 })
+        {
+            return $"Duo takes one reference image, the assistant's portrait; got {request.ReferenceImages.Count}.";
+        }
+        // A relative folder is resolved later (under the models root over HTTP), so only an absolute one is read here.
+        if (request.ReferenceImages is { Count: 1 } && Option(request, DuoRecipePipeline.RunFolderKey) is { } folder && Path.IsPathRooted(folder)
+            && DuoRunFiles.NamesReference(folder) == true)
+        {
+            return "Duo takes one reference; the run folder already names referenceVideo or referenceImage, so leave the request's reference image out.";
+        }
         if (settings.Width <= 0 || settings.Height <= 0 || settings.Width % SizeMultiple != 0 || settings.Height % SizeMultiple != 0)
         {
             return $"Duo sizes are multiples of {SizeMultiple}; got {settings.Width}x{settings.Height}.";
@@ -177,7 +273,7 @@ internal sealed record DuoRunInput(DuoSampleInput Sample, DuoRun Run, int CacheR
         {
             return DuoRecipePipeline.DefaultWindowFrames;
         }
-        // A window of one block keeps no room to commit the block, so two is the smallest.
+        // Two blocks, so at least one clean block of history; upstream also accepts one (no history at all), which the engine does not offer.
         int smallest = 2 * DuoCodecSpec.Get("duo_5_17").Frames;
         return int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int frames)
             && (frames == -1 || frames >= smallest)

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
@@ -59,12 +60,27 @@ public sealed class HunyuanVideo15BlockLoader : IDisposable
     private List<Tensor> _blockOwned = [];
     private int _loaded = -1;
     private bool _disposed;
+    private long _readTicks;
+    private long _convertTicks;
+    private long _uploadTicks;
 
     /// <summary>Block loads that completed. Each forward loads every block once, so this counts forwards times blocks.</summary>
     public int BlockLoads { get; private set; }
 
     /// <summary>Block releases so far. Equal to <see cref="BlockLoads"/> whenever no block is loaded.</summary>
     public int BlockReleases { get; private set; }
+
+    /// <summary>Wall time spent reading blocks from the checkpoint file (positional reads), over every load so far.</summary>
+    public TimeSpan ReadTime => Stopwatch.GetElapsedTime(0, _readTicks);
+
+    /// <summary>Wall time spent converting and casting blocks to F16 on the host, over every load so far.</summary>
+    public TimeSpan ConvertTime => Stopwatch.GetElapsedTime(0, _convertTicks);
+
+    /// <summary>Wall time spent uploading blocks to the device, over every load so far.</summary>
+    public TimeSpan UploadTime => Stopwatch.GetElapsedTime(0, _uploadTicks);
+
+    /// <summary>Bytes read from the checkpoint file by block loads so far.</summary>
+    public long BytesRead { get; private set; }
 
     /// <summary>The block now loaded, or -1 when none is.</summary>
     public int LoadedBlock => _loaded;
@@ -142,6 +158,7 @@ public sealed class HunyuanVideo15BlockLoader : IDisposable
                     input["double_blocks.0." + pair.Key[prefix.Length..]] = ReadBlockTensor(pair.Value, created);
                 else if (!pair.Key.StartsWith("double_blocks.", StringComparison.Ordinal)) input[pair.Key] = pair.Value;
             }
+            long convertStart = Stopwatch.GetTimestamp();
             Dictionary<string, Tensor> converted = HunyuanVideo15CheckpointConverter.Convert(input, numBlocks: 1, hidden: _config.HiddenSize);
             created.AddRange(converted.Values);
             Dictionary<string, Tensor> blockWeights = new(StringComparer.Ordinal);
@@ -152,12 +169,15 @@ public sealed class HunyuanVideo15BlockLoader : IDisposable
             }
             Dictionary<string, Tensor> cast = Cast(blockWeights);
             created.AddRange(cast.Values);
+            _convertTicks += Stopwatch.GetTimestamp() - convertStart;
 
             // The block is recorded as loaded before the upload, so a failing upload is rolled back through the same path as a failing release.
             _blockOwned = Settle(created, cast);
             _loaded = index;
             _dit.LoadBlockWeights(index, cast);
+            long uploadStart = Stopwatch.GetTimestamp();
             _placement.Preload(_dit.GetBlock(index).EnumerateWeights());
+            _uploadTicks += Stopwatch.GetTimestamp() - uploadStart;
             BlockLoads++;
         }
         catch
@@ -266,7 +286,10 @@ public sealed class HunyuanVideo15BlockLoader : IDisposable
         if (!_readBlocksFromFile || view.DType != DType.F32 || !TensorFileExtents.TryGet(view, out MmapHandle? owner, out long fileOffset)) return view;
         Tensor tensor = new(view.Shape, DType.F32);
         created.Add(tensor);
+        long readStart = Stopwatch.GetTimestamp();
         owner.ReadAt(fileOffset, MemoryMarshal.AsBytes(tensor.AsSpan<float>()));
+        _readTicks += Stopwatch.GetTimestamp() - readStart;
+        BytesRead += Tensor.ComputeByteSize(tensor.Shape, DType.F32);
         return tensor;
     }
 

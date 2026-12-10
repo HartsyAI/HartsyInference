@@ -96,7 +96,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     /// <summary>Decodes a normalized latent <c>[1, 24, T, H, W]</c> to RGB <c>[1, 3, F, H·16, W·16]</c> in [-1, 1],
     /// denormalizing with <c>latent · std + mean</c> first. Spatial tiling and temporal chunking both run internally,
     /// so 2K clips never materialize a whole-frame token sequence.</summary>
-    public Tensor Decode(IBackend backend, Tensor latent, bool blockMajor = false)
+    /// <param name="cancel">Checked before each temporal chunk and each row of tiles.</param>
+    public Tensor Decode(IBackend backend, Tensor latent, bool blockMajor = false, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(latent);
@@ -111,14 +112,40 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         if (_config.Decoder2D && zt != 1)
             throw new ArgumentException($"The 2D decoder takes one latent frame; got {zt}.", nameof(latent));
         using Tensor z = Denormalize(backend, latent, zt, zh, zw);
+        Tensor pixels;
         if (zt > 1)
         {
-            return DecodeTemporal(backend, z, zt, zh, zw);
+            pixels = DecodeTemporal(backend, z, zt, zh, zw, cancel);
         }
+        else
+        {
+            int height = zh * _config.VaeRatio, width = zw * _config.VaeRatio;
+            using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor, cancel);
+            pixels = SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
+        }
+        try
+        {
+            // Clamped once, after the tile and frame blends, as upstream reverts and clamps the assembled decode.
+            ClampAssembled(pixels);
+        }
+        catch
+        {
+            pixels.Dispose();
+            throw;
+        }
+        return pixels;
+    }
 
-        int height = zh * _config.VaeRatio, width = zw * _config.VaeRatio;
-        using Tensor single = AdaptiveDecode(backend, z, 1, zh, zw, blockMajor: blockMajor);
-        return SliceFrames(single, _config.TemporalPatch, height, width, _config.TemporalPatch - 1, 1, asRank5: true);
+    /// <summary>Clamps the assembled pixels to [-1, 1] in place on the host, where the blends left them. It takes no backend, so it never uploads
+    /// the clip or allocates a device copy of it.</summary>
+    private static void ClampAssembled(Tensor pixels)
+    {
+        float* p = (float*)pixels.DataPointer;
+        long n = pixels.ElementCount;
+        for (long i = 0; i < n; i++)
+        {
+            p[i] = Math.Clamp(p[i], -1f, 1f);
+        }
     }
 
     /// <summary>Frames <see cref="Decode"/> emits for a latent of <paramref name="latentFrames"/> tokens.</summary>
@@ -130,6 +157,34 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         }
         (int numChunks, int padTokens) = PlanChunks(latentFrames);
         return FramePlan(latentFrames + padTokens, numChunks, padTokens);
+    }
+
+    /// <summary>Device bytes a <see cref="Decode"/> of a <c>[1, 24, latentFrames, latentHeight, latentWidth]</c> latent holds at its peak beside
+    /// the decoder's weights, read from the tile-major code path, not measured: the output clip, one temporal chunk's canvas with its sliced part
+    /// and carried overlap (at most a second canvas), and the largest tile's block step, its attention scores counted as if materialized.</summary>
+    public long EstimateDecodeBytes(int latentFrames, int latentHeight, int latentWidth)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(latentFrames);
+        int ratio = _config.VaeRatio;
+        long plane = (long)latentHeight * ratio * latentWidth * ratio;
+        int tokens = latentFrames <= 1 ? 1 : Math.Min(latentFrames + PlanChunks(latentFrames).PadTokens, _config.TokensChunkSize + _config.TokenOverlap);
+        long output = (long)_config.OutChannels * OutputFrames(latentFrames) * plane * sizeof(float);
+        long canvas = (long)_config.OutChannels * tokens * _config.TemporalPatch * plane * sizeof(float);
+        int tileH = TileLatents(latentHeight), tileW = TileLatents(latentWidth);
+        long seq = (long)tokens * tileH * tileW + _config.NumSuffixTokens;
+        // The attention step holds 16 rows of the width (state, norm, qkv, q k v and their norms, head-major copies, output) and the scores;
+        // the feed-forward step holds three of the width and three of the inner width (gate and up, then the activation).
+        long attention = (seq * _config.Dim * 16 + (long)_config.Heads * seq * seq) * sizeof(float);
+        long feedForward = seq * (3L * _config.Dim + 3L * _config.FfnInner) * sizeof(float);
+        long tilePixels = (long)_config.OutChannels * tokens * _config.TemporalPatch * tileH * ratio * tileW * ratio * sizeof(float);
+        return output + (2 * canvas) + Math.Max(attention, feedForward) + (2 * tilePixels);
+    }
+
+    /// <summary>Latent cells along one axis of the largest tile the decode cuts.</summary>
+    private int TileLatents(int latents)
+    {
+        int pixels = latents * _config.VaeRatio;
+        return _config.DecoderTiling && _config.TileSize < pixels ? _config.TileSize / _config.VaeRatio : latents;
     }
 
     // ── Latent normalization ────────────────────────────────────────────
@@ -144,7 +199,15 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         backend.Transpose2D(rows, latent, c, n);
         backend.AffineBroadcastLastDim(rows, rows, _latentsStd!, _latentsMean);
         Tensor outT = new Tensor(new TensorShape([1L, c, zt, zh, zw]), DType.F32);
-        backend.Transpose2D(outT, rows, n, c);
+        try
+        {
+            backend.Transpose2D(outT, rows, n, c);
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
         return outT;
     }
 
@@ -154,7 +217,7 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     /// <c>tokens_chunk_size</c> 5, <c>token_overlap</c> 2, <c>frame_pre_padding</c> 3, <c>frame_overlap</c> 5 — each
     /// chunk reads 7 tokens, decodes 28 frames, emits frames 3..20 and carries frames 23..28 forward as the overlap
     /// that the next chunk's leading 5 frames are ramp-blended against.</summary>
-    private Tensor DecodeTemporal(IBackend backend, Tensor z, int zt, int zh, int zw)
+    private Tensor DecodeTemporal(IBackend backend, Tensor z, int zt, int zh, int zw, CancellationToken cancel)
     {
         int ratioT = _config.VaeRatioT, chunkTokens = _config.TokensChunkSize;
         int chunkDec = chunkTokens * ratioT;
@@ -173,10 +236,11 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         {
             for (int i = 0; i < numChunks; i++)
             {
+                cancel.ThrowIfCancellationRequested();
                 int start = Math.Min(i * chunkTokens, zLen);
                 int stop = Math.Min(start + chunkTokens + _config.TokenOverlap, zLen);
                 using Tensor clipZ = SliceTokens(padded, zh, zw, start, stop - start);
-                using Tensor clipDec = AdaptiveDecode(backend, clipZ, stop - start, zh, zw);
+                using Tensor clipDec = AdaptiveDecode(backend, clipZ, stop - start, zh, zw, cancel: cancel);
                 int clipFrames = (stop - start) * ratioT;
 
                 for (int j = 0; j < splitCount; j++)
@@ -190,14 +254,21 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
                     Tensor part = SliceFrames(clipDec, clipFrames, height, width, from, to - from, asRank5: false);
                     if (j == 0)
                     {
-                        if (overlap is not null)
+                        try
                         {
-                            BlendFrames(overlap, part, to - from, height * width);
-                            overlap.Dispose();
-                            overlap = null;
+                            if (overlap is not null)
+                            {
+                                BlendFrames(overlap, part, to - from, height * width);
+                                overlap.Dispose();
+                                overlap = null;
+                            }
+                            WritePart(ref dec, part, to - from, height, width, outputFrames, ref writePos);
                         }
-                        WritePart(ref dec, part, to - from, height, width, outputFrames, ref writePos);
-                        part.Dispose();
+                        finally
+                        {
+                            // Disposed when the blend or the write fails too: only the overlap is carried on.
+                            part.Dispose();
+                        }
                     }
                     else
                     {
@@ -294,12 +365,16 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
     // ── Spatial tiling ──────────────────────────────────────────────────
 
-    private Tensor AdaptiveDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor = false) =>
-        _config.DecoderTiling ? TiledDecode(backend, z, zt, zh, zw, blockMajor && EngineKnobs.VaeBlockMajorTiles.Value) : DecodePixels(backend, z, zt, zh, zw);
+    private Tensor AdaptiveDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor = false,
+        CancellationToken cancel = default) =>
+        _config.DecoderTiling
+            ? TiledDecode(backend, z, zt, zh, zw, blockMajor && EngineKnobs.VaeBlockMajorTiles.Value, cancel)
+            : DecodePixels(backend, z, zt, zh, zw);
 
     /// <summary>Decodes tile by tile into one canvas, ramp-blending each tile against the RAW (unblended) overlap of
     /// its top and left neighbours, then cropping the overlap away — matching the reference's tile bookkeeping.</summary>
-    private Tensor TiledDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor)
+    private Tensor TiledDecode(IBackend backend, Tensor z, int zt, int zh, int zw, bool blockMajor,
+        CancellationToken cancel)
     {
         int ratio = _config.VaeRatio;
         int height = zh * ratio, width = zw * ratio;
@@ -312,14 +387,18 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
         int planes = _config.OutChannels * zt * _config.TemporalPatch;
         int latentPlanes = _config.LatentChannels * zt;
-        Tensor canvas = new Tensor(new TensorShape(1, planes, height, width), DType.F32);
         using Tensor zView = new Tensor((void*)z.DataPointer, new TensorShape(1, latentPlanes, zh, zw), DType.F32);
+        // Every tensor a fault can strand is held here, so the cleanup below releases it wherever the fault lands.
+        Tensor? canvas = null;
         Tensor?[] rowTails = new Tensor?[xs.Length];
+        Tensor?[]? newTails = null;
+        Tensor? leftTail = null, nextLeft = null;
         TileState?[,]? states = null;
         int outY = 0;
 
         try
         {
+            canvas = new Tensor(new TensorShape(1, planes, height, width), DType.F32);
             if (blockMajor)
             {
                 states = EmbedAllTiles(backend, zView, zt, latentPlanes, ratio, ys, yLen, xs, xLen);
@@ -328,8 +407,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
 
             for (int i = 0; i < ys.Length; i++)
             {
-                Tensor?[] newTails = new Tensor?[xs.Length];
-                Tensor? leftTail = null;
+                cancel.ThrowIfCancellationRequested();
+                newTails = new Tensor?[xs.Length];
                 int outX = 0, cropH = 0;
                 for (int j = 0; j < xs.Length; j++)
                 {
@@ -343,23 +422,32 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
                     {
                         newTails[j] = VaeTiling.ExtractTile(tile, 1, planes, tileH - yOverlap[i], 0, yOverlap[i], tileW);
                     }
-                    Tensor? nextLeft = j < xs.Length - 1
+                    nextLeft = j < xs.Length - 1
                         ? VaeTiling.ExtractTile(tile, 1, planes, 0, tileW - xOverlap[j], tileH, xOverlap[j]) : null;
                     if (i > 0) VaeTiling.BlendVertical(rowTails[j]!, tile, yOverlap[i - 1]);
                     if (j > 0) VaeTiling.BlendHorizontal(leftTail!, tile, xOverlap[j - 1]);
                     leftTail?.Dispose();
                     leftTail = nextLeft;
+                    nextLeft = null;
 
                     cropH = i < ys.Length - 1 ? tileH - yOverlap[i] : tileH;
                     int cropW = j < xs.Length - 1 ? tileW - xOverlap[j] : tileW;
                     Tensor cropped = cropH == tileH && cropW == tileW ? tile : VaeTiling.CropTile(tile, 1, planes, cropH, cropW);
-                    WriteInto(canvas, cropped, planes, height, width, outY, outX, cropH, cropW);
-                    if (!ReferenceEquals(cropped, tile)) cropped.Dispose();
+                    try
+                    {
+                        WriteInto(canvas, cropped, planes, height, width, outY, outX, cropH, cropW);
+                    }
+                    finally
+                    {
+                        if (!ReferenceEquals(cropped, tile)) cropped.Dispose();
+                    }
                     outX += cropW;
                 }
                 leftTail?.Dispose();
+                leftTail = null;
                 foreach (Tensor? t in rowTails) t?.Dispose();
                 rowTails = newTails;
+                newTails = null;
                 outY += cropH;
                 // A short row would leave an unwritten band in the canvas rather than throwing.
                 if (outX != width)
@@ -370,18 +458,24 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         }
         catch
         {
-            canvas.Dispose();
+            canvas?.Dispose();
             throw;
         }
         finally
         {
             foreach (Tensor? t in rowTails) t?.Dispose();
+            if (newTails is not null)
+            {
+                foreach (Tensor? t in newTails) t?.Dispose();
+            }
+            leftTail?.Dispose();
+            nextLeft?.Dispose();
             if (states is not null)
             {
                 foreach (TileState? state in states) state?.Dispose();
             }
         }
-        return canvas;
+        return canvas!;
     }
 
     /// <summary>Block-major tiles: every tile's embedding and RoPE tables are built before any block runs.</summary>
@@ -510,7 +604,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         }
     }
 
-    /// <summary>The per-tile suffix: the final norm, the projection head, the clamp to [-1, 1], and the unpatchify to pixels.</summary>
+    /// <summary>The per-tile suffix: the final norm, the projection head mapped to [-1, 1] (unclamped; <see cref="Decode"/> clamps after the
+    /// blends), and the unpatchify to pixels.</summary>
     private Tensor FinishTile(IBackend backend, Tensor h, int zt, int zh, int zw)
     {
         int n = zt * zh * zw;
@@ -522,7 +617,6 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         backend.Linear(projFull, normed, _projOutW!, _projOutB);
         using Tensor patches = new Tensor(new TensorShape(n, _config.PatchDim), DType.F32);
         backend.SliceRows(patches, projFull, 0);
-        backend.Clamp(patches, patches, 0f, 1f);
         backend.Scale(patches, patches, 2f);
         backend.AddScalar(patches, patches, -1f);
         return Unpatchify(patches, zt, zh, zw);
@@ -579,9 +673,9 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     {
         int c = _config.OutChannels, pt = _config.TemporalPatch, p = _config.VaeRatio, patchDim = _config.PatchDim;
         int frames = zt * pt, height = zh * p, width = zw * p;
-        Tensor outT = new Tensor(new TensorShape(1, (long)c * frames, height, width), DType.F32);
         float* src = (float*)patches.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        Tensor outT = new Tensor(new TensorShape(1, (long)c * frames, height, width), DType.F32);
+        float* dst = HostPointerOrDispose(outT);
         long plane = (long)height * width;
         long rowBytes = (long)p * sizeof(float);
         for (int t = 0; t < zt; t++)
@@ -617,9 +711,9 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int c = _config.LatentChannels;
         long cell = (long)zh * zw;
         int total = (int)(z.ElementCount / (c * cell));
-        Tensor outT = new Tensor(new TensorShape([1L, c, count, zh, zw]), DType.F32);
         float* src = (float*)z.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        Tensor outT = new Tensor(new TensorShape([1L, c, count, zh, zw]), DType.F32);
+        float* dst = HostPointerOrDispose(outT);
         long bytes = count * cell * sizeof(float);
         for (int ci = 0; ci < c; ci++)
         {
@@ -633,9 +727,9 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         int c = _config.LatentChannels;
         long cell = (long)zh * zw;
         int total = zt + padTokens;
-        Tensor outT = new Tensor(new TensorShape([1L, c, total, zh, zw]), DType.F32);
         float* src = (float*)z.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        Tensor outT = new Tensor(new TensorShape([1L, c, total, zh, zw]), DType.F32);
+        float* dst = HostPointerOrDispose(outT);
         for (int ci = 0; ci < c; ci++)
         {
             long head = (long)zt * cell * sizeof(float);
@@ -649,6 +743,22 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         return outT;
     }
 
+    /// <summary>A new output's host buffer. The tensor is disposed when the buffer cannot be had, so a failed slice or
+    /// scatter never hands its caller a tensor it does not know it owns. Callers read the source before allocating the
+    /// output, so the source's own failure leaves nothing to release.</summary>
+    private static float* HostPointerOrDispose(Tensor tensor)
+    {
+        try
+        {
+            return (float*)tensor.DataPointer;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Frame sub-range of a folded plane stack; <paramref name="asRank5"/> emits the public
     /// <c>[1, C, F, H, W]</c> shape instead of the internal <c>[1, C·F, H, W]</c>.</summary>
     private Tensor SliceFrames(Tensor tile, int frames, int height, int width, int start, int count, bool asRank5)
@@ -657,9 +767,9 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         long plane = (long)height * width;
         TensorShape shape = asRank5 ? new TensorShape([1L, c, count, height, width])
             : new TensorShape(1, (long)c * count, height, width);
-        Tensor outT = new Tensor(shape, DType.F32);
         float* src = (float*)tile.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        Tensor outT = new Tensor(shape, DType.F32);
+        float* dst = HostPointerOrDispose(outT);
         long bytes = count * plane * sizeof(float);
         for (int ci = 0; ci < c; ci++)
         {

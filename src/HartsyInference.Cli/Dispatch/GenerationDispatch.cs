@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text;
+using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Diagnostics;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Services;
@@ -92,7 +94,7 @@ public static class GenerationDispatch
                 ? new IpAdapter { PromptImages = [.. promptPaths.Select(LoadImage)] } : null,
             ReferenceImages = SplitPaths(parameters.GetStringOrNull("reference-images")) is { Length: > 0 } refPaths
                 ? [.. refPaths.Select(LoadImage)] : null,
-            Components = BuildImageComponents(parameters),
+            Components = BuildImageComponents(parameters, spec),
             Extra = BuildImageExtra(parameters),
         };
 
@@ -527,6 +529,7 @@ public static class GenerationDispatch
             TargetWidth = parameters.GetIntOrNull("width"),
             TargetHeight = parameters.GetIntOrNull("height"),
             FocalLengthPx = parameters.GetDoubleOrNull("focal-px"),
+            Seed = parameters.GetIntOrNull("seed"),
         };
         VisionRequestValidator.Validate(request);
         VisionResult result = await engine.Vision.RunAsync(spec, request, cancel).ConfigureAwait(false);
@@ -750,6 +753,13 @@ public static class GenerationDispatch
             Components = BuildVideoComponents(parameters),
         };
 
+        if (parameters.GetStringOrNull("preset") is { } preset)
+        {
+            return VideoPresetGate.IsOrbit(preset)
+                ? await H3SplatOrbitAsync(engine, spec, request, parameters, outputDir, quiet, cancel).ConfigureAwait(false)
+                : throw new ArgumentException($"Unknown preset '{preset}'. Available: {H3SplatOrbit.PresetId}.");
+        }
+
         ConsoleStepProgress? progress = quiet ? null
             : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
         VideoGenerationResult generated;
@@ -813,6 +823,61 @@ public static class GenerationDispatch
         return artifact;
     }
 
+    /// <summary><c>hartsy video --preset h3-splat-orbit</c>: the H3 orbit of the subject still with a BiRefNet matte per frame
+    /// (<see cref="H3SplatOrbit"/>). Writes the usual frame folder and video, then <c>still.png</c>, <c>rgba/</c> and
+    /// <c>cameras.json</c> beside them.</summary>
+    private static async Task<GeneratedArtifact> H3SplatOrbitAsync(IInferenceEngine engine, ModelSpec spec, VideoRequest request,
+        ParamState parameters, string? outputDir, bool quiet, CancellationToken cancel)
+    {
+        ImageData input = request.InitImage
+            ?? throw new ArgumentException($"--preset {H3SplatOrbit.PresetId} needs --init-image: the subject still.");
+        using AcquiredModel matterFiles = ModelAcquisition.EnsurePresent(
+            ModelResolver.Resolve(H3SplatOrbit.MattingModelId, null, Modality.Vision));
+        ModelSpec matter = matterFiles.Spec;
+        ConsoleStepProgress? progress = quiet ? null
+            : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
+        H3SplatOrbitResult result;
+        try
+        {
+            result = await H3SplatOrbit.GenerateAsync(engine.VideoPlanning, engine.Video, spec, engine.Vision, matter, request, input,
+                voidPrep: !parameters.GetBool("no-void-prep", false), engine.FreeMemory, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
+        IReadOnlyList<VideoFrame> frames = result.Generated.Frames;
+        if (frames.Count == 0)
+        {
+            throw new InvalidOperationException("The orbit produced no frames.");
+        }
+        // The RGB frames, the video and the orbit files go to disk before matting, so a matte failure keeps the orbit. The
+        // soundtrack H3 generates with the frames is left out, as the upstream workflow leaves it out.
+        VideoOutputWriter.Written written = VideoOutputWriter.Write([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height,
+            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, audio: null, result.Generated.Fps ?? H3SplatOrbit.Fps);
+        H3SplatOrbit.WriteOrbitFiles(result, written.Directory);
+        ConsoleStepProgress? matteProgress = quiet ? null : new ConsoleStepProgress("matte");
+        try
+        {
+            await H3SplatOrbit.MatteFramesAsync(engine.Vision, matter, frames, written.Directory, matteProgress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            matteProgress?.Finish();
+        }
+        GeneratedArtifact artifact = DescribeFrames(frames.Count, frames[0].Width, frames[0].Height, frames[0].Rgb, written, audio: null);
+        artifact.Meta["orbit_files"] = "rgba/, still.png, cameras.json";
+        artifact.Meta["preset"] = H3SplatOrbit.PresetId;
+        artifact.Meta["matte_model"] = matter.Catalog?.Id ?? H3SplatOrbit.MattingModelId;
+        if (result.Generated.Execution is { } execution)
+        {
+            artifact.Meta["model_profile"] = execution.ProfileId;
+            artifact.Meta["seed"] = execution.Seed.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["steps"] = execution.Steps.ToString(CultureInfo.InvariantCulture);
+        }
+        return artifact;
+    }
+
     /// <summary>The family keys <c>hartsy video</c> adds to the request: the Duo run folder, made absolute, and its history window.</summary>
     internal static IReadOnlyDictionary<string, object> BuildVideoExtra(ParamState parameters)
     {
@@ -840,15 +905,27 @@ public static class GenerationDispatch
         return duo ? null : "blurry, low quality, distorted, watermark";
     }
 
-    /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.</summary>
-    private static ComponentOverrides? BuildImageComponents(ParamState parameters)
+    /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
+    /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies
+    /// it); every other family keeps the Qwen slot.</summary>
+    internal static ComponentOverrides? BuildImageComponents(ParamState parameters, ModelSpec spec)
     {
         string? vae = parameters.GetStringOrNull("vae");
         string? textEncoder = parameters.GetStringOrNull("text-encoder");
         string? vision = parameters.GetStringOrNull("vision-encoder");
-        return vae is null && textEncoder is null && vision is null
-            ? null
-            : new ComponentOverrides { Vae = vae, Qwen = textEncoder, TextEncoderVision = vision };
+        if (vae is null && textEncoder is null && vision is null)
+        {
+            return null;
+        }
+        bool ming = string.Equals(spec.Catalog?.Id, "ming-image", StringComparison.Ordinal)
+            || (textEncoder is not null && spec.LocalPath is not null && MingImagePackageResolver.IsMingImagePath(spec.LocalPath));
+        return new ComponentOverrides
+        {
+            Vae = vae,
+            Qwen = ming ? null : textEncoder,
+            Ling = ming ? textEncoder : null,
+            TextEncoderVision = vision,
+        };
     }
 
     private static ComponentOverrides? BuildVideoComponents(ParamState parameters)
@@ -1461,6 +1538,22 @@ public static class GenerationDispatch
         if (parameters.GetDoubleOrNull("redux-apply-start") is { } reduxApplyStart)
         {
             extra[HartsyInference.Engine.Features.RequestExtras.ReduxApplyStart] = reduxApplyStart;
+        }
+        (string Flag, string Key)[] layeredNumbers =
+        [
+            ("layers", HartsyInference.Engine.Features.RequestExtras.LayeredLayers),
+            ("layer-resolution", HartsyInference.Engine.Features.RequestExtras.LayeredResolution),
+        ];
+        foreach ((string flag, string key) in layeredNumbers)
+        {
+            if (parameters.GetDoubleOrNull(flag) is { } value)
+            {
+                extra[key] = value;
+            }
+        }
+        if (parameters.GetBool("no-layer-cfg-normalize", false))
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.LayeredCfgNormalize] = false;
         }
         (string Flag, string Key)[] slgLists =
         [

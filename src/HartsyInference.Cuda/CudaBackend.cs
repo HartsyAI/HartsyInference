@@ -10,6 +10,7 @@ using HartsyInference.Core.Backends.Gpu;
 using HartsyInference.Cuda.Profiling;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Memory.Host;
@@ -28,6 +29,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <c>cuStreamWaitEvent</c> inside the streaming cache.</remarks>
     private readonly CudaStream _uploadStream;
     private readonly CudaStreamingWeightCache _streamingCache;
+    private readonly CudaHostRowTransfer _hostRowTransfer;
     /// <summary>This backend's transfer state — its identity in <see cref="GpuTransferHelper"/>, bound to the calling thread by <see cref="EnterOp"/> at every op entry. Two same-device backends share a primary context but never a state.</summary>
     private readonly GpuTransferHelper.State _transferState;
     private readonly CudaKernels? _kernels;
@@ -65,6 +67,15 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     private CudnnConv? _cudnnConv;
     private bool _cudnnConvDead;   // any cuDNN conv failure → session fallback to the im2col path
+    // The F32 route's own failure state: an F32 failure must not switch off the F16/BF16 2-D route, the 3-D route or the audio routes, which share _cudnnConvDead.
+    private bool _cudnnConvF32Dead;
+    private readonly HashSet<string> _cudnnConvF32Unsupported = new();   // F32 shapes cuDNN has no plan for: they run im2col without searching again
+    /// <summary>Test hook: when it returns true the next F32 cuDNN convolution fails planning as if cuDNN had no engine for the shape.</summary>
+    internal Func<bool>? TestCudnnConvF32PlanFailure { get; set; }
+    /// <summary>Whether the F16/BF16 and shared cuDNN convolution routes are off for the session (tests).</summary>
+    internal bool CudnnConvDead => _cudnnConvDead;
+    /// <summary>Whether the F32 cuDNN convolution route is off for the session (tests).</summary>
+    internal bool CudnnConvF32Dead => _cudnnConvF32Dead;
     private static bool ConvChannelsLast => EngineKnobs.ConvChannelsLast.Value;
 
     // Input size (elements) from which a cuDNN conv runs channels-last. Measured on a 4090, BF16 3×3: 2.0-2.6× faster
@@ -151,6 +162,25 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         return ((long)reserved, (long)used);
     }
+
+    /// <summary>The default pool's high-water marks of reserved and used bytes since the last reset, read and then reset to the current figures
+    /// when <paramref name="reset"/> is set: a caller resets before a call and reads after it to get that call's peak.</summary>
+    public unsafe (long ReservedHighBytes, long UsedHighBytes) GetMemPoolHighWater(bool reset)
+    {
+        _context.EnsureCurrent();
+        CudaDriverApi.cuDeviceGetDefaultMemPool(out nint pool, _context.DeviceOrdinal).ThrowOnError();
+        ulong reserved = 0, used = 0;
+        CudaDriverApi.cuMemPoolGetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH, &reserved).ThrowOnError();
+        CudaDriverApi.cuMemPoolGetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_USED_MEM_HIGH, &used).ThrowOnError();
+        if (reset)
+        {
+            ulong zero = 0;
+            CudaDriverApi.cuMemPoolSetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH, &zero).ThrowOnError();
+            CudaDriverApi.cuMemPoolSetAttribute(pool, CudaDriverApi.CU_MEMPOOL_ATTR_USED_MEM_HIGH, &zero).ThrowOnError();
+        }
+        return ((long)reserved, (long)used);
+    }
+
     private readonly string? _ptxDir;
 
     private const int LifecycleActive = 0;
@@ -282,6 +312,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// asks for is the one it gets.</remarks>
     public string DeviceKey => $"cuda:{_context.DeviceOrdinal}";
 
+    /// <inheritdoc/>
+    public GpuLaunchLimits? LaunchLimits => new(_context.MultiprocessorCount, _context.MaxThreadsPerMultiprocessor);
+
     /// <summary>The default compute stream.</summary>
     public CudaStream Stream => _stream;
 
@@ -317,6 +350,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
     /// <inheritdoc/>
     public IStreamingWeightCache? StreamingCache => _streamingCache;
+
+    /// <inheritdoc/>
+    public IHostRowTransfer? HostRowTransfer => _hostRowTransfer;
 
     /// <summary>Opt-in: page-lock weight host sources before streaming uploads so async H2D overlaps compute. Defaults to <c>false</c>.</summary>
     /// <remarks>See <see cref="CudaStreamingWeightCache.PinUploadSource"/>. Beneficial for block-swap workloads
@@ -707,31 +743,62 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Whether the IMMA chain can serve this resident int8 weight; false routes it through the dequant fallback.</summary>
     private bool CanRunResidentInt8(Tensor output, Tensor input, Tensor weight, QuantWeightInfo info,
         int weightRowOffset, int weightRowCount)
+        => ResidentInt8Refusal(output, input, weight, info, weightRowOffset, weightRowCount) == Int8Refusal.None;
+
+    /// <summary>The first condition of the resident int8 (IMMA) gate a call fails, in gate order; <see cref="Int8Refusal.None"/> when the chain
+    /// serves it. An enum rather than a message, so the per-call gate allocates nothing; the host-dequant warning words it.</summary>
+    private enum Int8Refusal
+    {
+        None, Format, FullPrecision, NoKernels, NoConvRotKernels, ConvRotShared, Rank, Alignment, RowRangeAlignment, ConvRotGroup,
+        RowScaleDType, RowScaleCount, Input, Output,
+    }
+
+    /// <summary>The byte alignment a row range's first weight row must keep for the IMMA chain. <see cref="Int8GemmExecutor"/> sets no
+    /// <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c>, so the cuBLASLt heuristic assumes its default of 256 bytes for the weight operand
+    /// (CUDA 13.0 <c>cublasLt.h</c>, the <c>CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES</c> doc: "uint32_t, default: 256"; an algorithm
+    /// picked under that assumption "will fail if e.g. buffers are not correctly aligned"); every resident weight starts on a 256-byte boundary (a whole driver allocation, or <c>GroupMemberAlignment</c> inside a weight group),
+    /// so an offset of a multiple of 256 bytes keeps that promise. The other consumers are looser: the fused mma kernel's 16-byte
+    /// <c>cp.async</c> needs k % 64, which it already requires, and both dequant epilogues read the row scale and the bias as scalars.</summary>
+    private const int Int8RowRangeByteAlignment = 256;
+
+    /// <summary>The resident int8 gate itself (see <see cref="CanRunResidentInt8"/>), returning which condition refused the call.</summary>
+    private Int8Refusal ResidentInt8Refusal(Tensor output, Tensor input, Tensor weight, QuantWeightInfo info,
+        int weightRowOffset, int weightRowCount)
     {
         // A future format that also stores I8 with a per-row scale must not silently inherit this chain's
         // int8_tensorwise-specific dequant arithmetic.
-        if (info.Format != "int8_tensorwise") return false;
-        if (info.FullPrecisionMatMul || weightRowOffset != 0 || weightRowCount >= 0) return false;
-        if (_kernels is null || !_kernels.HasW8A8Kernels || !Int8Gemm.IsSupported) return false;
-        if (info.ConvRotGroupSize > 0 && !_kernels.HasConvRotKernels) return false;
+        if (info.Format != "int8_tensorwise") return Int8Refusal.Format;
+        if (info.FullPrecisionMatMul) return Int8Refusal.FullPrecision;
+        if (_kernels is null || !_kernels.HasW8A8Kernels || !Int8Gemm.IsSupported) return Int8Refusal.NoKernels;
+        if (info.ConvRotGroupSize > 0 && !_kernels.HasConvRotKernels) return Int8Refusal.NoConvRotKernels;
         // The rotate kernel stages a group per block; past the no-opt-in shared limit the launch fails opaquely. A weight
         // without a rotation stages nothing.
-        if (info.ConvRotGroupSize > 0 && CudaKernels.ConvRotRotateSharedBytes(info.ConvRotGroupSize) > _kernels.DefaultDynamicSharedBytes) return false;
-        if (weight.Shape.Rank != 2) return false;
+        if (info.ConvRotGroupSize > 0 && CudaKernels.ConvRotRotateSharedBytes(info.ConvRotGroupSize) > _kernels.DefaultDynamicSharedBytes)
+            return Int8Refusal.ConvRotShared;
+        if (weight.Shape.Rank != 2) return Int8Refusal.Rank;
 
         int n = (int)weight.Shape[0];
         int k = (int)weight.Shape[1];
-        // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor).
-        if (k % 4 != 0 || n % 4 != 0) return false;
+        // K and N multiples of 4 are the cuBLASLt int8 TN lda/ldc requirement (see Int8GemmExecutor). For a row range the GEMM's N is
+        // the range count, checked below, not the whole weight's.
+        bool rowRange = weightRowOffset != 0 || weightRowCount >= 0;
+        if (k % 4 != 0 || (!rowRange && n % 4 != 0)) return Int8Refusal.Alignment;
+        // A row range is the same chain on offset pointers: the rows are contiguous in the [N, K] weight and the row scale and bias are
+        // indexed from the same row. Its count is the GEMM's N (the same multiple-of-4 rule) and its first row must keep the weight
+        // operand's alignment (see Int8RowRangeByteAlignment). Anything else takes the host fallback rather than a misaligned operand.
+        if (rowRange && (weightRowCount % 4 != 0 || (long)weightRowOffset * k % Int8RowRangeByteAlignment != 0))
+        {
+            return Int8Refusal.RowRangeAlignment;
+        }
         if (info.ConvRotGroupSize > 0
             && (!Int8ConvRotCodec.IsValidGroupSize(info.ConvRotGroupSize) || k % info.ConvRotGroupSize != 0))
         {
-            return false;
+            return Int8Refusal.ConvRotGroup;
         }
-        if (info.RowScale!.DType != DType.F32) return false;
-        if (info.RowScale.ElementCount != n && info.RowScale.ElementCount != 1) return false;
-        return (input.DType == DType.F16 || input.DType == DType.F32)
-            && (output.DType == DType.F16 || output.DType == DType.F32);
+        if (info.RowScale!.DType != DType.F32) return Int8Refusal.RowScaleDType;
+        if (info.RowScale.ElementCount != n && info.RowScale.ElementCount != 1) return Int8Refusal.RowScaleCount;
+        if (input.DType != DType.F16 && input.DType != DType.F32) return Int8Refusal.Input;
+        return output.DType == DType.F16 || output.DType == DType.F32 ? Int8Refusal.None : Int8Refusal.Output;
     }
 
     /// <summary>Frees every resident-int8 device wScale buffer (mirrors FreeW8A8Cache's scope/callers).</summary>
@@ -793,10 +860,22 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// as for that dense weight. A rotated (ConvRot) weight, and a fused epilogue or prologue, stay on the fallback. A float32-forced weight
     /// takes the device unpack only with the reference rounding (its mode 2); another family's forced-float32 weight keeps the host fallback.</summary>
     private bool CanDequantInt8OnDevice(Tensor weight, QuantWeightInfo info, bool fuseGelu, Tensor? preGate)
-        => info is { Format: "int8_tensorwise", FullPrecisionMatMul: true, ConvRotGroupSize: 0, RowScale: not null }
-            && (info.ReferenceRounding || !weight.ForceF32Gemm)
-            && _kernels is { HasInt8DequantKernels: true } && weight.Shape.Rank == 2 && !fuseGelu && preGate is null
-            && weight.Fp8ScaleFactor == 1f;
+        => Int8DeviceUnpackRefusal(weight, info, fuseGelu, preGate) == Int8UnpackRefusal.None;
+
+    /// <summary>The first condition of the int8 device-unpack gate a call fails; <see cref="Int8UnpackRefusal.None"/> when it takes the call.</summary>
+    private enum Int8UnpackRefusal { None, NotFullPrecisionInt8, Rotated, ForcedF32, NoKernel, Rank, Fused, Fp8Scale }
+
+    /// <summary>The device-unpack gate itself (see <see cref="CanDequantInt8OnDevice"/>), returning which condition refused the call.</summary>
+    private Int8UnpackRefusal Int8DeviceUnpackRefusal(Tensor weight, QuantWeightInfo info, bool fuseGelu, Tensor? preGate)
+    {
+        if (info is not { Format: "int8_tensorwise", FullPrecisionMatMul: true, RowScale: not null }) return Int8UnpackRefusal.NotFullPrecisionInt8;
+        if (info.ConvRotGroupSize != 0) return Int8UnpackRefusal.Rotated;
+        if (!info.ReferenceRounding && weight.ForceF32Gemm) return Int8UnpackRefusal.ForcedF32;
+        if (_kernels is not { HasInt8DequantKernels: true }) return Int8UnpackRefusal.NoKernel;
+        if (weight.Shape.Rank != 2) return Int8UnpackRefusal.Rank;
+        if (fuseGelu || preGate is not null) return Int8UnpackRefusal.Fused;
+        return weight.Fp8ScaleFactor == 1f ? Int8UnpackRefusal.None : Int8UnpackRefusal.Fp8Scale;
+    }
 
     /// <summary>The unpack mode of an int8 weight's linear: 0 for the default truncation; for a reference-rounded weight, 2 (the exact float32
     /// product) when the layer is a float32-input one (ForceF32Gemm, set at load from the reference's dtype rule), 1 (BF16 nearest-even) otherwise.</summary>
@@ -875,6 +954,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     private void FreeBlockScaleCache(GpuTransferHelper.State? explicitState = null)
     {
         FlushBlockScaledDispatchCounts();
+        FlushFp8Bf16CastCounts();
         List<Exception>? failures = null;
         lock (_blockScaleLock)
         {
@@ -895,7 +975,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     // Native-vs-unpack accounting for the resident block-scaled weights, reported once per model rather than per
     // layer: FreeBlockScaleCache flushes it. Calls are counted here, weights on their cached scales entry, and the first
     // refusal is kept whichever route the first dispatch took.
-    private int _blockScaledDispatchLogged, _blockScaledHostUnpackLogged, _blockScaledDeclineLogged;
+    private int _blockScaledDispatchLogged, _blockScaledDeclineLogged;
     private long _blockScaledNativeCalls, _blockScaledUnpackCalls;
     private string? _blockScaledFirstRefusal;
 
@@ -988,22 +1068,87 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return "no gate condition refused — the dispatch and this explanation have drifted";
     }
 
-    /// <summary>Warns once when a block-scaled weight cannot even be unpacked on the device and falls back to a HOST
-    /// dequant per GEMM, which is orders of magnitude slower than either device path.</summary>
-    private void NoteBlockScaledHostUnpack(Tensor weight, QuantWeightInfo info, int weightRowOffset, int weightRowCount)
+    // Host-dequant accounting for the int8 and block-scaled fallbacks in LinearCore: every fallback GEMM is counted, and
+    // each weight is warned about once. The table holds its keys weakly, and FlushBlockScaledDispatchCounts clears it
+    // at the unload, so a reloaded model warns again.
+    private long _hostDequantCalls;
+    private readonly ConditionalWeakTable<Tensor, object> _hostDequantWarned = new();
+    private static readonly object HostDequantWarnedMark = new();
+
+    /// <summary>Linear calls that dequantized their weight on the HOST (the int8 and block-scaled fallbacks in <c>LinearCore</c>) since
+    /// the last <see cref="ResetHostDequantCount"/>. A resident quantized model whose every layer has a device route reports zero.</summary>
+    public long HostDequantCount => Interlocked.Read(ref _hostDequantCalls);
+
+    /// <summary>Resets <see cref="HostDequantCount"/>, so a caller can measure one region rather than a whole run.</summary>
+    public void ResetHostDequantCount() => Interlocked.Exchange(ref _hostDequantCalls, 0);
+
+    private long _fusedInt8MmaLaunches;
+
+    /// <summary>Launches of the fused int8 mma GEMM+dequant kernel by the resident int8 chain (one per target per row chunk) since the last
+    /// <see cref="ResetFusedInt8MmaCount"/>, so a caller can tell that route from the cuBLASLt GEMM plus dequant pair.</summary>
+    public long FusedInt8MmaCount => Interlocked.Read(ref _fusedInt8MmaLaunches);
+
+    /// <summary>Resets <see cref="FusedInt8MmaCount"/>.</summary>
+    public void ResetFusedInt8MmaCount() => Interlocked.Exchange(ref _fusedInt8MmaLaunches, 0);
+
+    /// <summary>Counts a Linear that dequantizes its weight on the HOST, which is orders of magnitude slower than either device path,
+    /// and warns the first time each weight does so, naming its shape, format and the condition that refused the device routes.</summary>
+    private void NoteHostDequant(Tensor weight, QuantWeightInfo info, Tensor input, Tensor output, int weightRowOffset,
+        int weightRowCount, bool fuseGelu, Tensor? preGate)
     {
-        if (Volatile.Read(ref _blockScaledHostUnpackLogged) != 0
-            || Interlocked.Exchange(ref _blockScaledHostUnpackLogged, 1) != 0)
+        Interlocked.Increment(ref _hostDequantCalls);
+        if (!_hostDequantWarned.TryAdd(weight, HostDequantWarnedMark))
         {
             return;
         }
-        string reason = _kernels is null ? "no kernels are loaded"
+        string reason = info.BlockScale is null
+            ? Int8HostDequantReason(weight, info, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate)
+            : _kernels is null ? "no kernels are loaded"
             : weight.Shape.Rank != 2 ? $"the weight is rank-{weight.Shape.Rank}, not a matrix"
             : info.BlockScale is not { Shape.Rank: 2 } ? "the block-scale companion is not rank-2"
             : "the companion's dtype or shape does not describe this weight (see CanRunResidentBlockScaled)";
         HartsyInference.Core.Logging.Logs.Warning(
-            $"[Cuda] resident {info.Format} weight {weight.Shape} unpacks on the HOST every GEMM: {reason}. "
-            + "Further layers are not logged.");
+            $"[Cuda] resident {info.Format} weight {weight.Shape} dequantizes on the HOST every GEMM: {reason}.");
+    }
+
+    /// <summary>Why a resident int8 weight took the host fallback, read from the two gates themselves: the first condition
+    /// <see cref="ResidentInt8Refusal"/> fails, and for a full-precision layer the one <see cref="Int8DeviceUnpackRefusal"/> fails.</summary>
+    private string Int8HostDequantReason(Tensor weight, QuantWeightInfo info, Tensor input, Tensor output, int weightRowOffset,
+        int weightRowCount, bool fuseGelu, Tensor? preGate)
+    {
+        Int8Refusal imma = ResidentInt8Refusal(output, input, weight, info, weightRowOffset, weightRowCount);
+        if (imma == Int8Refusal.FullPrecision)
+        {
+            string unpack = Int8DeviceUnpackRefusal(weight, info, fuseGelu, preGate) switch
+            {
+                Int8UnpackRefusal.Rotated => $"it is rotated (ConvRot group {info.ConvRotGroupSize})",
+                Int8UnpackRefusal.ForcedF32 => "it forces a float32 GEMM without the reference rounding",
+                Int8UnpackRefusal.NoKernel => "the int8 dequant kernel is not loaded",
+                Int8UnpackRefusal.Rank => $"the weight is rank-{weight.Shape.Rank}, not a matrix",
+                Int8UnpackRefusal.Fused => "the call fuses an epilogue or prologue",
+                Int8UnpackRefusal.Fp8Scale => $"it carries an fp8 scale factor ({weight.Fp8ScaleFactor})",
+                _ => "no unpack condition refused; the dispatch and this explanation have drifted",
+            };
+            return $"the layer's full_precision_matrix_mult policy asks for a dense GEMM and the device unpack refuses it: {unpack}";
+        }
+        return imma switch
+        {
+            Int8Refusal.Format => $"the format {info.Format} is not int8_tensorwise",
+            Int8Refusal.RowRangeAlignment => $"a row range (offset {weightRowOffset}, count {weightRowCount}) is not aligned for the IMMA chain: "
+                + $"the count must be a multiple of 4 and the first row's byte offset (offset x k = {(long)weightRowOffset * weight.Shape[1]}) "
+                + $"a multiple of {Int8RowRangeByteAlignment}",
+            Int8Refusal.NoKernels => "the W8A8 kernels or the cuBLASLt int8 GEMM are unavailable",
+            Int8Refusal.NoConvRotKernels => "the ConvRot kernels are not loaded",
+            Int8Refusal.ConvRotShared => $"the ConvRot group {info.ConvRotGroupSize} needs more shared memory than a block may take",
+            Int8Refusal.Rank => $"the weight is rank-{weight.Shape.Rank}, not a matrix",
+            Int8Refusal.Alignment => "k or n is not a multiple of 4",
+            Int8Refusal.ConvRotGroup => $"the ConvRot group {info.ConvRotGroupSize} does not divide k={weight.Shape[1]}",
+            Int8Refusal.RowScaleDType => $"the row scale is {info.RowScale!.DType.Name}, not F32",
+            Int8Refusal.RowScaleCount => $"the row scale has {info.RowScale!.ElementCount} entries for {weight.Shape[0]} rows",
+            Int8Refusal.Input => $"the activation is {input.DType.Name}, not F16/F32",
+            Int8Refusal.Output => $"the output is {output.DType.Name}, not F16/F32",
+            _ => "no gate condition refused; the dispatch and this explanation have drifted",
+        };
     }
 
     /// <summary>Logs how the model's block-scaled Linears were dispatched and resets the counters, at the unload that frees their scales.</summary>
@@ -1013,7 +1158,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         long unpacked = Interlocked.Exchange(ref _blockScaledUnpackCalls, 0);
         string? refusal = Interlocked.Exchange(ref _blockScaledFirstRefusal, null);
         Volatile.Write(ref _blockScaledDispatchLogged, 0);
-        Volatile.Write(ref _blockScaledHostUnpackLogged, 0);
+        _hostDequantWarned.Clear();
         Volatile.Write(ref _blockScaledDeclineLogged, 0);
         int nativeWeights = 0, unpackWeights = 0;
         lock (_blockScaleLock)
@@ -1070,7 +1215,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         if (scales.BlockScaleDevice == 0)
         {
-            CastOnGpu(destination, source, weight.DType, gemmDtype, (int)weight.ElementCount);
+            CastOnGpu(destination, source, weight.DType, gemmDtype, weight.ElementCount);
             return;
         }
         if (scales.Format == BlockScaleFormat.Mxfp8)
@@ -1089,7 +1234,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 _kernels!.LaunchNvfp4Dequant(half, source, scales.BlockScaleDevice,
                     (int)weight.Shape[0], (int)(weight.Shape[1] / 2), scales.PaddedCols,
                     scales.ScaleFactor, scales.GlobalScale, _stream.Handle, outBf16: false);
-                CastOnGpu(destination, half, DType.F16, DType.F32, (int)weight.ElementCount);
+                CastOnGpu(destination, half, DType.F16, DType.F32, weight.ElementCount);
             }
             finally
             {
@@ -1110,7 +1255,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         in ResidentBlockScales scales)
     {
         if (scales.BlockScaleDevice == 0)
-            return CastIfNeeded(source, weight.DType, gemmDtype, (int)weight.ElementCount, out castOut);
+            return CastIfNeeded(source, weight.DType, gemmDtype, weight.ElementCount, out castOut);
         castOut = CudaMemory.Allocate((nuint)(weight.ElementCount * gemmDtype.SizeInBytes));
         MaterializeWeight(castOut, source, weight, gemmDtype, scales);
         return castOut;
@@ -1298,6 +1443,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <summary>Routes F16/BF16 NCHW convolutions through cuDNN conv-forward engines instead of the im2col→cuBLAS GEMM path.</summary>
     /// <remarks>Standard-profile default ON; numerics.convCudnn=false disables. Failures self-disable for the session and fall back to im2col.</remarks>
     private readonly bool _convCudnnRequested;
+    /// <summary>numerics.convCudnnF32: F32 convolutions with a real kernel may run through cuDNN too (plain F32, or TF32 where the GEMM would); off keeps them on im2col + GEMM.</summary>
+    private readonly bool _convCudnnF32Requested;
     /// <summary>cuDNN convolution is on: requested, and cuDNN is available. The first call resolves cuDNN, fetching it if needed.</summary>
     private bool ConvCudnnOn => _convCudnnRequested && CudnnRuntime.EnsureAvailable();
 
@@ -1402,6 +1549,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         EnableNativeFp4Gemm = EngineKnobs.Fp4Native.Value ?? false;
         CacheResidentCasts = EngineKnobs.ResidentCastCache.Value;
         EnableStaticFp8InputScale = EngineKnobs.Fp8StaticInputScale.Value;
+        _fp8CastLadderKnob = EngineKnobs.Fp8CastLadder.Value;
         EnableModulateEmitFp8 = EngineKnobs.ModulateEmitFp8.Value;
         EnableW8A8 = EngineKnobs.W8a8.Value;
         HighPrecisionGemm = EngineKnobs.HighPrecisionGemm.Value;
@@ -1426,6 +1574,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // cuDNN convolution forward: default ON — replaces im2col→GEMM for F16/BF16 NCHW convs (the SDXL
         // UNet/VAE cost). Same self-disable-on-failure contract as the fused SDPA path.
         _convCudnnRequested = EngineKnobs.ConvCudnn.Value;
+        _convCudnnF32Requested = EngineKnobs.ConvCudnnF32.Value;
         // Audio conv1d cuDNN (1D→2D, H=1, F32 output via TF32 tensor cores): default ON. The Oobleck/EnCodec
         // vocoder decoders are conv-bound — routing their forward convs through cuDNN is ~1.6-2× on ACE-Step
         // end-to-end (bigger on longer audio, where the VAE decode dominates) with corr 0.9999 vs the direct
@@ -1483,6 +1632,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // Persistent weights/workspaces stay on the sync allocator.
         _transferState = GpuTransferHelper.Register(_context, _stream.Handle, _streamingCache);
         _streamingCache.BindState(_transferState);
+        _hostRowTransfer = new CudaHostRowTransfer(this, _context, _stream.Handle, _uploadStream.Handle, _transferState);
         GpuTransferHelper.SetAmbient(_transferState);
 
         // Two-stage argmax partials (64 float + 64 int slots). Allocated EAGERLY: ArgMaxInto is captured
@@ -1605,8 +1755,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
             // Joint dtype resolution — see ResolveGemmDtype(a, b) docs. Fp8 forces F16.
             DType gemmDtype = ResolveGemmDtype(a.DType, b.DType);
-            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, (int)a.ElementCount, out pACast);
-            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, (int)b.ElementCount, out pBCast);
+            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, a.ElementCount, out pACast);
+            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, b.ElementCount, out pBCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
             int cType = output.DType == DType.F16 ? CublasApi.CUDA_R_16F : CublasApi.CUDA_R_32F;
@@ -1863,6 +2013,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                             using (NvtxRange.PushFine("Int8.GemmDequant"))
                                 _kernels!.LaunchInt8MmaGemmDequant(outputChunk, pAct8, t.Weight, pRowScale,
                                     t.RowScaleDev, t.BiasF32, rows, n, k, actMode, _stream.Handle);
+                            Interlocked.Increment(ref _fusedInt8MmaLaunches);
                             continue;
                         }
                         using (NvtxRange.PushFine("Int8.Gemm"))
@@ -1998,7 +2149,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 {
                     pBiases[slot] = GpuTransferHelper.CopyToDevice(op.Bias);
                     biasF32 = CastIfNeeded(pBiases[slot], op.Bias.DType, DType.F32,
-                        (int)op.Bias.ElementCount, out biasCasts[slot]);
+                        op.Bias.ElementCount, out biasCasts[slot]);
                 }
                 targets[slot] = targets[slot] with
                 {
@@ -2094,13 +2245,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
         // A resident int8 weight has no dtype cast the generic path below could take — CastOnGpu has no I8 source. A
         // full_precision_matrix_mult layer is unpacked on the device into the float GEMM below; any other layer the IMMA
-        // chain cannot serve (a shape the cuBLASLt int8 TN config rejects, a row range), and a full-precision one the
+        // chain cannot serve (a shape the cuBLASLt int8 TN config rejects, a misaligned row range), and a full-precision one the
         // device unpack does not take, has to be un-rotated and dequantized here or it cannot run at all.
         bool int8Unpack = weight.DType == DType.I8 && weight.QuantInfo is { RowScale: not null } unpackInfo
             && CanDequantInt8OnDevice(weight, unpackInfo, fuseGelu, preGate);
         if (!int8Unpack && weight.DType == DType.I8 && weight.QuantInfo is { RowScale: not null } int8Info
             && !CanRunResidentInt8(output, input, weight, int8Info, weightRowOffset, weightRowCount))
         {
+            NoteHostDequant(weight, int8Info, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate);
             // A reference-rounded weight on a float32-input layer keeps its exact float32 product; the other layers take BF16.
             using Tensor dequantized = Int8RoundingMode(weight) == 2
                 ? FloatDequantKeepingGemm(Int8ConvRotCodec.DequantToF32Exact(weight, int8Info.RowScale))
@@ -2126,7 +2278,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             && BlockScaleFormats.FromQuantFormat(packedInfo.Format) is { } packedFormat
             && !CanRunResidentBlockScaled(weight, packedInfo, weightRowOffset, weightRowCount))
         {
-            NoteBlockScaledHostUnpack(weight, packedInfo, weightRowOffset, weightRowCount);
+            NoteHostDequant(weight, packedInfo, input, output, weightRowOffset, weightRowCount, fuseGelu, preGate);
             using Tensor dequantized = packedFormat == BlockScaleFormat.Mxfp8
                 ? Mxfp8ResidentCodec.DequantToBf16(weight, packedInfo.BlockScale)
                 : packedInfo.DenseDType is { } dense
@@ -2148,8 +2300,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         // A row range is applied as a byte offset after cast resolution (see the offset below), so a block-quantized
         // weight is served by the ordinary dequant-then-GEMM path: the whole weight materializes to gemmDtype and the
         // range indexes that, never the packed bytes. What a range still cannot do is address the packed layout
-        // directly, so every branch that does — the W8A8 int8 cache keyed on the whole weight, the resident int8 and
-        // nvfp4 chains, the fused quantized GEMVs — excludes itself on rowRange rather than silently mis-slicing.
+        // directly, so every branch that does — the W8A8 int8 cache keyed on the whole weight, the nvfp4 chain, the fused
+        // quantized GEMVs — excludes itself on rowRange rather than silently mis-slicing. The resident int8 chain is the
+        // exception: its weight is one byte per element in whole rows, so the branch below offsets its own pointers.
         bool rowRange = weightRowOffset != 0 || weightRowCount >= 0;
         if (rowRange)
         {
@@ -2419,7 +2572,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // halves as one float and the timestep conditioning explodes → black frames. Transient
                     // F32 cast; F32 biases (the common LLM case) pass straight through.
                     ulong gemvBias = bias is null ? 0
-                        : CastIfNeeded(pBias, bias.DType, DType.F32, (int)bias.ElementCount, out pBiasCast);
+                        : CastIfNeeded(pBias, bias.DType, DType.F32, bias.ElementCount, out pBiasCast);
                     ulong gemvWeight;
                     if (int8Unpack)
                     {
@@ -2576,7 +2729,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     // Bias rides the dequant epilogue as F32 (transient cast for 16-bit checkpoint biases).
                     ulong biasF32 = 0;
                     if (bias is not null)
-                        biasF32 = CastIfNeeded(pBias, bias.DType, DType.F32, (int)bias.ElementCount, out pBiasCast);
+                        biasF32 = CastIfNeeded(pBias, bias.DType, DType.F32, bias.ElementCount, out pBiasCast);
                     _kernels!.LaunchW8A8DequantBias(pOutput, pOut32, pRowScale, wScaleDev, biasF32,
                         m, n, _stream.Handle, outF16: output.DType == DType.F16);
                 }
@@ -2599,9 +2752,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // back out as x·Wᵀ — H is its own inverse. See RunResidentInt8 for the chain itself.
             if (int8Resident)
             {
-                Int8ResidentTarget target = new(pWeight, pOutput, bias is null ? 0
-                        : CastIfNeeded(pBias, bias!.DType, DType.F32, (int)bias.ElementCount, out pBiasCast),
-                    int8RowScaleDev, n, output.DType == DType.F16, fuseGelu);
+                // A row range (gated in ResidentInt8Refusal) is the same chain on offset pointers into the resident buffers: rows
+                // [off, off + n) of the [N, K] weight are contiguous, and the per-row scale and the whole-weight bias index from the same
+                // row. Nothing is copied; n is already the range count. The bias, when not F32, is cast whole, then offset.
+                ulong firstRow = rowRange ? (ulong)weightRowOffset : 0;
+                ulong biasF32 = bias is null ? 0
+                    : CastIfNeeded(pBias, bias!.DType, DType.F32, bias.ElementCount, out pBiasCast) + firstRow * sizeof(float);
+                Int8ResidentTarget target = new(pWeight + firstRow * (ulong)k, pOutput, biasF32,
+                    int8RowScaleDev + firstRow * sizeof(float), n, output.DType == DType.F16, fuseGelu);
                 Int8PreGate gate = preGate is null ? default
                     : new(GpuTransferHelper.CopyToDevice(preGate), preGateHeads, preGateHeadDim);
                 try
@@ -2635,7 +2793,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // The 16-bit path rounds both operands to F16; ForceF32Gemm weights skip it.
             bool forceF32 = weight.ForceF32Gemm;
             DType gemmDtype = forceF32 ? DType.F32 : ResolveGemmDtype(input.DType, int8Unpack ? DType.BF16 : UnpackedWeightDType(weight));
-            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, (int)input.ElementCount, out pInputCast);
+            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, input.ElementCount, out pInputCast);
 
             // Weight cast (fp8/quant → BF16/F16): identical every forward, so for a preloaded weight we
             // compute it once and cache it. Re-casting the whole 9.3B weight set per Linear per step was the
@@ -2738,7 +2896,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (output.DType != bias!.DType)
                 {
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasDevicePtr = pBiasCast;
                 }
             }
@@ -2897,8 +3055,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             float beta = 0.0f;
 
             DType gemmDtype = plan.GemmDtype;
-            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, (int)a.ElementCount, out pACast);
-            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, (int)b.ElementCount, out pBCast);
+            ulong aPtr = CastIfNeeded(pA, a.DType, gemmDtype, a.ElementCount, out pACast);
+            ulong bPtr = CastIfNeeded(pB, b.DType, gemmDtype, b.ElementCount, out pBCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
             int cType = CublasApi.DataTypeOf(plan.OutputDtype);
@@ -2979,6 +3137,17 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             return;
         }
 
+        // F32 convolutions with a real kernel (not 1x1: that is already one GEMM) take cuDNN too, where it has a plan: no im2col matrix, and no TF32 unless the cuBLAS
+        // route would use it (the same switches as the GEMM: HighPrecisionGemm and numerics.noTf32). A shape it cannot plan, or room it cannot find for the workspace,
+        // falls through to im2col + GEMM for that call.
+        if (!_cudnnConvDead && !_cudnnConvF32Dead && _convCudnnF32Requested && input.DType == DType.F32 && weight.DType == DType.F32 && output.DType == DType.F32
+            && kH * kW > 1 && !(inH == 1 && kH == 1)
+            && input.Fp8ScaleFactor == 1.0f && weight.Fp8ScaleFactor == 1.0f
+            && ConvCudnnOn && TryCudnnConv(output, input, weight, bias, batch, inCh, inH, inW, outCh, kH, kW, outH, outW, strideH, strideW, padH, padW))
+        {
+            return;
+        }
+
         int colRows = inCh * kH * kW;
         int colCols = outH * outW;
 
@@ -2997,7 +3166,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pInput = GpuTransferHelper.CopyToDevice(input);
             pWeight = GpuTransferHelper.CopyToDevice(weight);
 
-            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, (int)input.ElementCount, out pInputCast);
+            ulong inputPtr = CastIfNeeded(pInput, input.DType, gemmDtype, input.ElementCount, out pInputCast);
             if (bias is not null)
             {
                 pBias = GpuTransferHelper.CopyToDevice(bias);
@@ -3025,7 +3194,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             float alpha = input.Fp8ScaleFactor * weight.Fp8ScaleFactor;
             float beta = 0.0f;
 
-            ulong weightPtr = CastIfNeeded(pWeight, weight.DType, gemmDtype, (int)weight.ElementCount, out pWeightCast);
+            ulong weightPtr = CastIfNeeded(pWeight, weight.DType, gemmDtype, weight.ElementCount, out pWeightCast);
 
             int gemmType = CublasApi.DataTypeOf(gemmDtype);
             int gemmOutType = CublasApi.DataTypeOf(output.DType);
@@ -3115,7 +3284,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (output.DType != bias!.DType)
                 {
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasPtr = pBiasCast;
                 }
 
@@ -3294,7 +3463,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 {
                     stage.Enter("bias cast");
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasPtr = pBiasCast;
                 }
                 stage.Enter("bias add");
@@ -3342,22 +3511,39 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         ulong pInput = 0, pWeight = 0, pBias = 0, pOutput = 0, pBiasCast = 0;
         bool cachedOutput = false;
+        bool f32Call = input.DType == DType.F32;
+        bool f32Exact = f32Call && (HighPrecisionGemm || !_allowTf32);
+        string f32Shape = f32Call ? $"{batch},{inCh},{inH},{inW},{outCh},{kH},{kW},{strideH},{strideW},{padH},{padW},{(f32Exact ? "x" : "t")}" : "";
+        if (f32Call)
+        {
+            // A shape cuDNN had no plan for runs im2col from then on. While a stream capture is open a plan is not built (building one may allocate or synchronise,
+            // which a capture forbids): a shape without a plan yet runs im2col in the captured graph, and gets its plan the next time it runs outside a capture.
+            if (_cudnnConvF32Unsupported.Contains(f32Shape)) return false;
+            if (StreamIsCapturing()
+                && (_cudnnConv is null || !_cudnnConv.HasForwardPlan(batch, inCh, inH, inW, outCh, kH, kW, strideH, strideW, padH, padW, CudnnApi.CUDNN_DATA_FLOAT, f32Exact)))
+                return false;
+        }
         try
         {
             _cudnnConv ??= new CudnnConv(_stream.Handle);
+            if (f32Call && TestCudnnConvF32PlanFailure?.Invoke() == true)
+                throw new InvalidOperationException("cuDNN conv: no engine config produced a valid execution plan (test hook)");
 
             pInput = GpuTransferHelper.CopyToDevice(input);
             pWeight = GpuTransferHelper.CopyToDevice(weight);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOutput = GpuTransferHelper.AllocateDevice(outBytes);
 
-            int dataType = input.DType == DType.F16 ? CudnnApi.CUDNN_DATA_HALF : CudnnApi.CUDNN_DATA_BFLOAT16;
-            if (!TryConvChannelsLast(pInput, pWeight, pOutput, batch, inCh, (long)inH * inW, outCh, kH * kW, batch,
+            bool f32 = input.DType == DType.F32;
+            int dataType = f32 ? CudnnApi.CUDNN_DATA_FLOAT : input.DType == DType.F16 ? CudnnApi.CUDNN_DATA_HALF : CudnnApi.CUDNN_DATA_BFLOAT16;
+            // The layout copies of the channels-last route are for the 16-bit tensor-core engines; F32 runs NCHW. Plain F32 unless the cuBLAS route would use TF32.
+            if (f32 || !TryConvChannelsLast(pInput, pWeight, pOutput, batch, inCh, (long)inH * inW, outCh, kH * kW, batch,
                     (long)outH * outW, [batch, inCh, inH, inW], [outCh, inCh, kH, kW], [batch, outCh, outH, outW],
                     [strideH, strideW], [padH, padW], dataType, sizeof(ushort)))
             {
                 _cudnnConv.Execute(pInput, pWeight, pOutput,
-                    batch, inCh, inH, inW, outCh, kH, kW, outH, outW, strideH, strideW, padH, padW, padW, dataType);
+                    batch, inCh, inH, inW, outCh, kH, kW, outH, outW, strideH, strideW, padH, padW, padW, dataType,
+                    exactFloat: f32Exact);
             }
 
             if (bias is not null)
@@ -3367,11 +3553,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (output.DType != bias.DType)
                 {
                     pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+                    CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
                     biasPtr = pBiasCast;
                 }
                 int totalElements = batch * outCh * outH * outW;
-                if (output.DType == DType.F16)
+                if (output.DType == DType.F32)
+                    _kernels!.LaunchBiasAdd(pOutput, biasPtr, outCh, outH * outW, totalElements, _stream.Handle);
+                else if (output.DType == DType.F16)
                     _kernels!.LaunchBiasAddF16(pOutput, biasPtr, outCh, outH * outW, totalElements, _stream.Handle);
                 else
                     _kernels!.LaunchBiasAddBf16(pOutput, biasPtr, outCh, outH * outW, totalElements, _stream.Handle);
@@ -3385,6 +3573,24 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 HartsyInference.Core.Logging.Logs.Info($"[cuDNN conv] convolution-forward engine engaged (cuDNN {CudnnApi.cudnnGetVersion()})");
             }
             return true;
+        }
+        catch (Exception ex) when (f32Call && (ex is InvalidOperationException || ex is CudnnStatusException { IsPermanent: true }))
+        {
+            // cuDNN has no plan for this F32 shape: it runs im2col, now and on every later call, and no other route is affected.
+            _cudnnConvF32Unsupported.Add(f32Shape);
+            HartsyInference.Core.Logging.Logs.Info($"[cuDNN conv] no F32 plan for [{f32Shape}] ({ex.Message}); this shape runs im2col.");
+            return false;
+        }
+        catch (Exception ex) when (f32Call && (ex is OutOfVramException || ex is CudaException || ex is CudnnStatusException))
+        {
+            // No room for the workspace or output right now, an asynchronous pool failure, or a transient cuDNN status: this call runs im2col, and the route stays on.
+            return false;
+        }
+        catch (Exception ex) when (f32Call)
+        {
+            _cudnnConvF32Dead = true;
+            HartsyInference.Core.Logging.Logs.Warning($"[cuDNN conv] F32 route disabled for the session (the other cuDNN routes stay on; falling back to im2col): {ex.Message}");
+            return false;
         }
         catch (Exception ex)
         {
@@ -3418,13 +3624,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (wDType != target)
         {
             wCast = CudaMemory.Allocate((nuint)(wCount * target.SizeInBytes));
-            CastOnGpu(wCast, pW, wDType, target, (int)wCount);
+            CastOnGpu(wCast, pW, wDType, target, wCount);
             wPtr = wCast;
         }
         if (bDType != target)
         {
             bCast = CudaMemory.Allocate((nuint)(bCount * target.SizeInBytes));
-            CastOnGpu(bCast, pB, bDType, target, (int)bCount);
+            CastOnGpu(bCast, pB, bDType, target, bCount);
             bPtr = bCast;
         }
         return (wPtr, bPtr, wCast, bCast);
@@ -3481,13 +3687,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (weight.DType != DType.F32)
                 {
                     pWCast = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    CastOnGpu(pWCast, pW, weight.DType, DType.F32, (int)weight.ElementCount);
+                    CastOnGpu(pWCast, pW, weight.DType, DType.F32, weight.ElementCount);
                     wPtr = pWCast;
                 }
                 if (bias.DType != DType.F32)
                 {
                     pBCast = CudaMemory.Allocate((nuint)(bias.ElementCount * 4));
-                    CastOnGpu(pBCast, pB, bias.DType, DType.F32, (int)bias.ElementCount);
+                    CastOnGpu(pBCast, pB, bias.DType, DType.F32, bias.ElementCount);
                     bPtr = pBCast;
                 }
                 _kernels!.LaunchGroupNorm(
@@ -3770,14 +3976,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (input.DType != DType.F32)
                 {
                     pInF32 = CudaMemory.Allocate((nuint)(input.ElementCount * 4));
-                    CastOnGpu(pInF32, pIn, input.DType, DType.F32, (int)input.ElementCount);
+                    CastOnGpu(pInF32, pIn, input.DType, DType.F32, input.ElementCount);
                     inF32 = pInF32;
                 }
                 ulong wF32 = pWeight;
                 if (weight.DType != DType.F32)
                 {
                     pWeightF32 = CudaMemory.Allocate((nuint)(weight.ElementCount * 4));
-                    CastOnGpu(pWeightF32, pWeight, weight.DType, DType.F32, (int)weight.ElementCount);
+                    CastOnGpu(pWeightF32, pWeight, weight.DType, DType.F32, weight.ElementCount);
                     wF32 = pWeightF32;
                 }
 
@@ -3795,7 +4001,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                     _kernels!.LaunchRmsNorm(pOutF32, inF32, wF32, (int)lastDim, (int)outerSize, eps, _stream.Handle);
                     nuint outBytes = GpuTransferHelper.ByteSize(output);
                     pOut = GpuTransferHelper.AllocateDevice(outBytes);
-                    CastOnGpu(pOut, pOutF32, DType.F32, output.DType, (int)output.ElementCount);
+                    CastOnGpu(pOut, pOutF32, DType.F32, output.DType, output.ElementCount);
                     GpuTransferHelper.CacheActivation(output, pOut, outBytes);
                     cachedOutput = true;
                 }
@@ -6026,6 +6232,81 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Only a call the planner would run on a cuDNN row whose plan depends on the shape alone (<see cref="CudnnPrepareTarget"/>) is
+    /// prepared: its execution plan is built ahead on a worker thread (<see cref="CudnnSdpa.BuildAhead"/>), so the call's own first run does not
+    /// finalize it. The plan is the one that run would build, so the output is the same. A shape the breaker or the health state would refuse is
+    /// not built. Nothing is prepared before the session's first fused call has created the cuDNN session.</remarks>
+    public void PrepareAttention(in AttentionCall call)
+    {
+        if (_cudnnSdpaDead || !SdpaCudnnOn || _cudnnSdpa is null)
+            return;
+        AttentionCall prepared;
+        AttentionPlan plan;
+        try
+        {
+            prepared = AttentionExecution.Prepare(in call);
+            plan = AttentionExecution.PlanValidated(RowsFor(prepared.Route), in prepared);
+        }
+        catch (Exception error) when (error is AttentionUnsupportedException or ArgumentException or NotSupportedException)
+        {
+            return;
+        }
+        if (plan.Row?.Capability.Id is not { } id || CudnnPrepareTarget(id) is not { } castTarget)
+            return;
+        CudnnSdpa.View q = CudnnSdpa.View.Of(prepared.Query), k = CudnnSdpa.View.Of(prepared.Key), v = CudnnSdpa.View.Of(prepared.Value);
+        CudnnSdpa.View o = CudnnSdpa.View.Of(prepared.Output);
+        long d = prepared.QkHeadDim;
+        lock (_cudnnSdpaLock)
+        {
+            if (_cudnnSdpa is not { } session || Volatile.Read(ref _lifecycleState) != LifecycleActive
+                || !CudnnBias.TryFrom(prepared.Mask.Bias, q.B, q.H, q.S, k.S, out CudnnBias bias))
+                return;
+            CudnnSdpaSignature signature = CudnnSdpaSignature.For(CudnnSdpaRows.Compute(prepared.Query.DType, castTarget), q.H, k.H, d, bias,
+                CudnnSdpa.IsStrided(d, q, k, v, o, CudnnSdpa.Offsets.Of(in prepared)));
+            CudnnSdpa.PlanKey key = CudnnSdpa.PlanKey.Of(signature.Dtype, d, q, k, v, o, bias);
+            if (!_cudnnSdpaHealth.Eligible(signature, Environment.TickCount64)
+                || _cudnnSdpaHealth.Refused(new CudnnSdpaShape(signature, prepared.Query.DType, key)))
+                return;
+            session.BuildAhead(key, _context.EnsureCurrent);
+        }
+    }
+
+    /// <summary>The cast target of a cuDNN row that runs <see cref="TryCudnnSdpa(in AttentionCall, CudnnSdpa.SdpaDtype)"/> on the call's own
+    /// views, whose plan is then a function of the call's shape; null for every other row (the causal row builds a mask of its own).</summary>
+    private static CudnnSdpa.SdpaDtype? CudnnPrepareTarget(string rowId) => rowId switch
+    {
+        "cudnn.f16" or "cudnn.f32.sat" or "cudnn.tokenmajor" or "cudnn.tokenmajor.gqa" => CudnnSdpa.SdpaDtype.F16,
+        "cudnn.f32.bf16" => CudnnSdpa.SdpaDtype.BF16,
+        _ => null,
+    };
+
+    /// <summary>Plans the cuDNN session finished ahead of their first call (<see cref="PrepareAttention"/>), for tests.</summary>
+    internal int CudnnPlansBuiltAhead => _cudnnSdpa?.PlansBuiltAhead ?? 0;
+
+    /// <summary>The cuDNN engine config this backend's SDPA plans take instead of the heuristic's pick (<see cref="CudnnSdpa.ForcedChoice"/>),
+    /// for benchmarks and tests; it reaches a session created later too. Null asks the heuristic.</summary>
+    internal EngineChoice? CudnnSdpaForcedChoice
+    {
+        get => _cudnnSdpaForcedChoice;
+        set
+        {
+            lock (_cudnnSdpaLock)
+            {
+                _cudnnSdpaForcedChoice = value;
+                if (_cudnnSdpa is not null) _cudnnSdpa.ForcedChoice = value;
+            }
+        }
+    }
+
+    private EngineChoice? _cudnnSdpaForcedChoice;
+
+    /// <summary>Plan keys whose build ahead failed and are not asked for again, for tests.</summary>
+    internal int CudnnPlansFailedAhead => _cudnnSdpa?.PlansFailedAhead ?? 0;
+
+    /// <summary>Execution plans the cuDNN session holds, for tests.</summary>
+    internal int CudnnPlanCount => _cudnnSdpa?.PlanCount ?? 0;
+
     private unsafe bool TryCudnnSdpaLocked(
         Tensor output, Tensor query, Tensor key, Tensor value, Tensor? mask, float scale,
         in CudnnSdpa.PlanKey plan, in CudnnSdpa.Offsets offsets, CudnnSdpaSignature signature)
@@ -6038,7 +6319,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             if (_cudnnSdpa is null)
             {
-                _cudnnSdpa = new CudnnSdpa(_stream.Handle);
+                _cudnnSdpa = new CudnnSdpa(_stream.Handle) { ForcedChoice = _cudnnSdpaForcedChoice };
             }
 
             // Checked right after real (or already-cached) engine construction, so an injected failure is
@@ -6839,9 +7120,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
             pB = bias is null ? 0 : GpuTransferHelper.CopyToDevice(bias);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
-            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
+            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -6876,8 +7157,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             _cudnnConv ??= new CudnnConv(_stream.Handle);
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // 1D → 2D: N,C,H=1,W=tIn ; filter K,C,R=1,S=kernel ; strideW=stride, padW=padLeft/padRight, dilationW=dilation.
@@ -6886,7 +7167,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
-                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
                 _kernels!.LaunchBiasAdd(pOut, bF32, cOut, tOut, batch * cOut * tOut, _stream.Handle);
             }
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
@@ -6948,9 +7229,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
             pB = bias is null ? 0 : GpuTransferHelper.CopyToDevice(bias);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
-            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
+            ulong bF32 = bias is null ? 0 : CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -6986,8 +7267,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             _cudnnConv ??= new CudnnConv(_stream.Handle);
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
-            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, (int)input.ElementCount, out inCast);
-            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, (int)weight.ElementCount, out wCast);
+            ulong inF32 = CastIfNeeded(pIn, input.DType, DType.F32, input.ElementCount, out inCast);
+            ulong wF32 = CastIfNeeded(pW, weight.DType, DType.F32, weight.ElementCount, out wCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             // DY = input [N, C_in, 1, tIn], W = [C_in, C_out, 1, K], DX = output [N, C_out, 1, tOut].
@@ -6996,7 +7277,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (bias is not null)
             {
                 pB = GpuTransferHelper.CopyToDevice(bias);
-                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, (int)bias.ElementCount, out bCast);
+                ulong bF32 = CastIfNeeded(pB, bias.DType, DType.F32, bias.ElementCount, out bCast);
                 _kernels!.LaunchBiasAdd(pOut, bF32, cOut, tOut, batch * cOut * tOut, _stream.Handle);
             }
             GpuTransferHelper.CacheActivation(output, pOut, outBytes);
@@ -7076,7 +7357,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             ulong inTyped = input.DType == output.DType ? pIn
-                : CastIfNeeded(pIn, input.DType, output.DType, (int)input.ElementCount, out inCast);
+                : CastIfNeeded(pIn, input.DType, output.DType, input.ElementCount, out inCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -7222,9 +7503,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             pIn = GpuTransferHelper.CopyToDevice(input);
             pW = GpuTransferHelper.CopyToDevice(weight);
             pB = bias is null ? 0 : GpuTransferHelper.CopyToDevice(bias);
-            ulong inTyped = CastIfNeeded(pIn, input.DType, output.DType, (int)input.ElementCount, out inCast);
-            ulong wTyped = CastIfNeeded(pW, weight.DType, output.DType, (int)weight.ElementCount, out wCast);
-            ulong bTyped = bias is null ? 0 : CastIfNeeded(pB, bias.DType, output.DType, (int)bias.ElementCount, out bCast);
+            ulong inTyped = CastIfNeeded(pIn, input.DType, output.DType, input.ElementCount, out inCast);
+            ulong wTyped = CastIfNeeded(pW, weight.DType, output.DType, weight.ElementCount, out wCast);
+            ulong bTyped = bias is null ? 0 : CastIfNeeded(pB, bias.DType, output.DType, bias.ElementCount, out bCast);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
 
@@ -7510,20 +7791,43 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// <remarks>Returns the existing pointer if no cast is needed, or allocates + casts and writes the new dptr to
     /// <paramref name="castOut"/> (which the caller is responsible for freeing with <c>cuMemFreeAsync</c>). Hides
     /// the F8 special case so the four GEMM call sites all look the same.</remarks>
-    private unsafe ulong CastIfNeeded(ulong srcPtr, DType srcDtype, DType dstDtype, int elementCount, out ulong castOut)
+    private unsafe ulong CastIfNeeded(ulong srcPtr, DType srcDtype, DType dstDtype, long elementCount, out ulong castOut)
     {
         if (srcDtype == dstDtype)
         {
             castOut = 0;
             return srcPtr;
         }
-        castOut = CudaMemory.Allocate((nuint)((long)elementCount * dstDtype.SizeInBytes));
+        castOut = CudaMemory.Allocate((nuint)(elementCount * dstDtype.SizeInBytes));
         CastOnGpu(castOut, srcPtr, srcDtype, dstDtype, elementCount);
         return castOut;
     }
 
+    /// <summary>Largest element count one cast launch takes: the kernels count in <c>int</c>, so a bigger tensor (Ergo's 2^31-element head) is cast in pieces.</summary>
+    private const int CastChunkElements = 1 << 30;
+
+    /// <summary>Casts <paramref name="count"/> elements in launches of at most <see cref="CastChunkElements"/>, so no kernel count overflows <c>int</c>.
+    /// A block-quantized source dequantizes in one launch (pieces would have to be block aligned), so it must fit an <c>int</c>.</summary>
+    private void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, long count)
+    {
+        if (srcDtype == dstDtype) return;
+        // A block-quantized source is one launch (its pieces would have to be block aligned): up to what an int counts, as before.
+        if (count <= CastChunkElements || (srcDtype.IsQuantized && count <= int.MaxValue))
+        {
+            CastOnGpuChunk(output, input, srcDtype, dstDtype, (int)count);
+            return;
+        }
+        if (srcDtype.IsQuantized)
+            throw new NotSupportedException($"GPU dequantization of {count} {srcDtype} elements exceeds the {int.MaxValue}-element launch limit.");
+        for (long done = 0; done < count; done += CastChunkElements)
+        {
+            int piece = (int)Math.Min(CastChunkElements, count - done);
+            CastOnGpuChunk(output + (ulong)(done * dstDtype.SizeInBytes), input + (ulong)(done * srcDtype.SizeInBytes), srcDtype, dstDtype, piece);
+        }
+    }
+
     /// <summary>Casts GPU data between dtypes via PTX kernels: F8↔F16, F16↔F32, and GGUF quantized → F16/F32 dequant (Q8_0/Q4_K/Q5_K/Q6_K).</summary>
-    private void CastOnGpu(ulong output, ulong input, DType srcDtype, DType dstDtype, int count)
+    private void CastOnGpuChunk(ulong output, ulong input, DType srcDtype, DType dstDtype, int count)
     {
         if (srcDtype == dstDtype) return;
 
@@ -7586,16 +7890,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             CudaMemory.FreeAsync(temp, _stream.Handle);
         }
         else if (srcDtype.IsFp8 && dstDtype == DType.BF16)
-        {
-            // F8 → F32 → BF16 (the values FP8 represents are within F16 range, so we could go
-            // F8→F16 first, but the F16→BF16 path also goes via F32; folding them avoids a
-            // redundant intermediate). FP8 max ≈ 448, well within BF16's range.
-            ulong temp = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
-            // F8 → F32 (re-uses the two-step F8→F16→F32 ladder via recursion).
-            CastOnGpu(temp, input, srcDtype, DType.F32, count);
-            _kernels!.LaunchCastF32ToBf16(output, temp, count, _stream.Handle);
-            CudaMemory.FreeAsync(temp, _stream.Handle);
-        }
+            CastFp8ToBf16(output, input, srcDtype, count);
         else if (srcDtype == DType.BF16 && dstDtype.IsFp8)
         {
             // BF16 → F32 → F16 → F8. BF16 represents values up to 3.4e38; FP8's max is 448.
@@ -7646,6 +7941,193 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             throw new NotSupportedException($"GPU cast from {srcDtype} to {dstDtype} not supported.");
     }
 
+    /// <summary>How <see cref="CastFp8ToBf16"/> turns fp8 into BF16.</summary>
+    internal enum Fp8Bf16CastRoute
+    {
+        /// <summary>fp8 to F16 straight into the destination, then F16 to BF16 in place: two launches, no staging buffer.</summary>
+        InPlace,
+
+        /// <summary>fp8 to F16 to F32 to BF16 through an F16 and an F32 staging buffer: three launches, six bytes per element staged.</summary>
+        Ladder,
+    }
+
+    /// <summary>The route an fp8 to BF16 cast takes. Only a card without native fp8 tensor cores (SM below 8.9) takes the in-place route,
+    /// so a native-fp8 card keeps the ladder it had; the in-place kernel is optional (<c>moe_prefill.ptx</c>, SM 8.0+) and reads 16 bytes
+    /// at a time, so the destination must be 16-byte aligned. Both routes produce the same bits: every e4m3 value is exact in F16 and in
+    /// BF16 (at most three mantissa bits, magnitude at most 480), so neither BF16 rounding has anything to round.</summary>
+    internal static Fp8Bf16CastRoute PlanFp8Bf16Cast(bool nativeFp8Device, bool hasInPlaceKernel, ulong destination, bool forceLadder) =>
+        !nativeFp8Device && hasInPlaceKernel && !forceLadder && destination % 16 == 0 ? Fp8Bf16CastRoute.InPlace : Fp8Bf16CastRoute.Ladder;
+
+    /// <summary>Test seam: forces <see cref="CastFp8ToBf16"/> onto the ladder, so a test can run both routes on one card.</summary>
+    internal bool ForceFp8Bf16CastLadderForTest { get; set; }
+
+    /// <summary><c>numerics.fp8CastLadder</c>, read at construction: the old ladder on every card, so one build can A/B the two routes.</summary>
+    private readonly bool _fp8CastLadderKnob;
+
+    private long _fp8Bf16InPlaceCasts, _fp8Bf16LadderCasts;
+
+    // Route visibility: the first route of a model logs at info, a fallback to the ladder on a card that should take the in-place route
+    // warns once, and the unload logs the model's counts. The flags and baselines reset at that unload.
+    private int _fp8Bf16RouteLogged, _fp8Bf16FallbackWarned;
+    private long _fp8Bf16InPlaceAtFlush, _fp8Bf16LadderAtFlush;
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.InPlace"/> on this backend, counted per launch piece.</summary>
+    public long Fp8Bf16InPlaceCastCount => Interlocked.Read(ref _fp8Bf16InPlaceCasts);
+
+    /// <summary>fp8 to BF16 casts that took <see cref="Fp8Bf16CastRoute.Ladder"/> on this backend, counted per launch piece.</summary>
+    public long Fp8Bf16LadderCastCount => Interlocked.Read(ref _fp8Bf16LadderCasts);
+
+    /// <summary>The line that names an fp8 to BF16 cast route, and whether it is a warning: a ladder on a card without native fp8, outside
+    /// the test seam, is the slower fallback the in-place route should have replaced.</summary>
+    internal static (string Line, bool Warning) DescribeFp8Bf16Cast(Fp8Bf16CastRoute route, int sm, bool nativeFp8Device, bool hasInPlaceKernel,
+        ulong destination, bool forceLadder)
+    {
+        string device = $"SM {sm / 10}.{sm % 10}";
+        if (route == Fp8Bf16CastRoute.InPlace)
+            return ($"[Cuda] fp8->BF16 weight cast: in-place ({device}).", false);
+        string reason = nativeFp8Device ? "native fp8 card" : forceLadder ? "forced by numerics.fp8CastLadder or the test seam" : !hasInPlaceKernel ? "no moe_prefill kernel"
+            : destination % 16 != 0 ? "unaligned destination" : "unknown";
+        if (nativeFp8Device || forceLadder)
+            return ($"[Cuda] fp8->BF16 weight cast: ladder ({device}; {reason}).", false);
+        return ($"[Cuda] fp8->BF16 weight cast fell back to the slower ladder ({device}; {reason}): it stages 6 bytes per element "
+            + "through F16 and F32 buffers.", true);
+    }
+
+    // Per-model cost of the casts, logged and reset at the unload: host time around each cast (allocation and enqueue; the kernels run
+    // asynchronously, so this is not GPU time) and the largest staging the ladder allocated. The in-place route stages nothing.
+    private long _fp8Bf16InPlaceTicks, _fp8Bf16LadderTicks, _fp8Bf16LadderPeakStagingBytes;
+
+    /// <summary>The unload summary of one model's fp8 to BF16 casts.</summary>
+    internal static string DescribeFp8Bf16CastCounts(long inPlace, long ladder, double inPlaceHostMs, double ladderHostMs,
+        long ladderPeakStagingBytes) =>
+        FormattableString.Invariant($"[Cuda] fp8->BF16 weight casts this model: {inPlace} in-place ({inPlaceHostMs:F1} ms host, ")
+        + FormattableString.Invariant($"peak staging 0 MB), {ladder} ladder ({ladderHostMs:F1} ms host, ")
+        + FormattableString.Invariant($"peak staging {ladderPeakStagingBytes / (1024.0 * 1024.0):F1} MB); host time is allocation and enqueue, not GPU time.");
+
+    /// <summary>Logs the model's fp8 to BF16 cast counts and costs by route and resets the route log, at the unload.</summary>
+    private void FlushFp8Bf16CastCounts()
+    {
+        long inPlace = Interlocked.Read(ref _fp8Bf16InPlaceCasts), ladder = Interlocked.Read(ref _fp8Bf16LadderCasts);
+        long newInPlace = inPlace - Interlocked.Exchange(ref _fp8Bf16InPlaceAtFlush, inPlace);
+        long newLadder = ladder - Interlocked.Exchange(ref _fp8Bf16LadderAtFlush, ladder);
+        long inPlaceTicks = Interlocked.Exchange(ref _fp8Bf16InPlaceTicks, 0), ladderTicks = Interlocked.Exchange(ref _fp8Bf16LadderTicks, 0);
+        long peakStaging = Interlocked.Exchange(ref _fp8Bf16LadderPeakStagingBytes, 0);
+        Volatile.Write(ref _fp8Bf16RouteLogged, 0);
+        Volatile.Write(ref _fp8Bf16FallbackWarned, 0);
+        if (newInPlace == 0 && newLadder == 0) return;
+        HartsyInference.Core.Logging.Logs.Info(DescribeFp8Bf16CastCounts(newInPlace, newLadder,
+            inPlaceTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency, ladderTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+            peakStaging));
+    }
+
+    /// <summary>Casts <paramref name="count"/> fp8 values to BF16 by the route <see cref="PlanFp8Bf16Cast"/> picks.</summary>
+    /// <remarks>The fp8 decoder is the e4m3 one for every fp8 source, as before. Only the first cast of a route class formats a line; every
+    /// cast adds a timestamp pair and a few interlocked counters.</remarks>
+    private void CastFp8ToBf16(ulong output, ulong input, DType srcDtype, int count)
+    {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool nativeFp8Device = CudaArch.HasFp8TensorCores(_context.Sm);
+        bool hasKernel = _kernels!.HasCastF16ToBf16InPlace;
+        bool force = ForceFp8Bf16CastLadderForTest || _fp8CastLadderKnob;
+        Fp8Bf16CastRoute route = PlanFp8Bf16Cast(nativeFp8Device, hasKernel, output, force);
+        bool fallback = route == Fp8Bf16CastRoute.Ladder && !nativeFp8Device && !force;
+        if (fallback ? Interlocked.CompareExchange(ref _fp8Bf16FallbackWarned, 1, 0) == 0
+                : Interlocked.CompareExchange(ref _fp8Bf16RouteLogged, 1, 0) == 0)
+        {
+            (string line, bool warning) = DescribeFp8Bf16Cast(route, _context.Sm, nativeFp8Device, hasKernel, output, force);
+            if (warning) HartsyInference.Core.Logging.Logs.Warning(line);
+            else HartsyInference.Core.Logging.Logs.Info(line);
+        }
+        if (route == Fp8Bf16CastRoute.InPlace)
+        {
+            Interlocked.Increment(ref _fp8Bf16InPlaceCasts);
+            _kernels.LaunchCastF8E4M3ToF16(output, input, count, _stream.Handle);
+            _kernels.LaunchCastF16ToBf16InPlace(output, count, _stream.Handle);
+            Interlocked.Add(ref _fp8Bf16InPlaceTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+            return;
+        }
+        Interlocked.Increment(ref _fp8Bf16LadderCasts);
+        long staging = (long)count * (DType.F16.SizeInBytes + DType.F32.SizeInBytes);
+        for (long peak = Interlocked.Read(ref _fp8Bf16LadderPeakStagingBytes); staging > peak;
+             peak = Interlocked.Read(ref _fp8Bf16LadderPeakStagingBytes))
+        {
+            if (Interlocked.CompareExchange(ref _fp8Bf16LadderPeakStagingBytes, staging, peak) == peak) break;
+        }
+        ulong temp16 = 0, temp32 = 0;
+        try
+        {
+            temp16 = CudaMemory.Allocate((nuint)((long)count * DType.F16.SizeInBytes));
+            temp32 = CudaMemory.Allocate((nuint)((long)count * DType.F32.SizeInBytes));
+            _kernels.LaunchCastF8E4M3ToF16(temp16, input, count, _stream.Handle);
+            _kernels.LaunchCastF16ToF32(temp32, temp16, count, _stream.Handle);
+            _kernels.LaunchCastF32ToBf16(output, temp32, count, _stream.Handle);
+        }
+        finally
+        {
+            if (temp16 != 0) CudaMemory.FreeAsync(temp16, _stream.Handle);
+            if (temp32 != 0) CudaMemory.FreeAsync(temp32, _stream.Handle);
+            Interlocked.Add(ref _fp8Bf16LadderTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    /// <summary>Test-only (benchmark): the mean wall time in milliseconds of one fp8 to BF16 cast of <paramref name="count"/> elements on the
+    /// given route, the stream drained before and after <paramref name="reps"/> casts, so it is GPU time plus enqueue. Device buffers only;
+    /// the source holds e4m3 1.0 everywhere.</summary>
+    internal double TimeFp8ToBf16CastForTest(long count, bool forceLadder, int reps)
+    {
+        EnsureKernels();
+        ulong pIn = 0, pOut = 0;
+        bool previous = ForceFp8Bf16CastLadderForTest;
+        try
+        {
+            pIn = CudaMemory.AllocatePersistent((nuint)count);
+            pOut = CudaMemory.AllocatePersistent((nuint)(count * DType.BF16.SizeInBytes));
+            CudaDriverApi.cuMemsetD8(pIn, 0x38, (nuint)count).ThrowOnError();
+            ForceFp8Bf16CastLadderForTest = forceLadder;
+            _stream.Synchronize();
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (int i = 0; i < reps; i++)
+                CastOnGpu(pOut, pIn, DType.F8E4M3, DType.BF16, count);
+            _stream.Synchronize();
+            return (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / reps;
+        }
+        finally
+        {
+            ForceFp8Bf16CastLadderForTest = previous;
+            if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
+    }
+
+    /// <summary>Test-only: casts <paramref name="codes"/> (fp8 of <paramref name="srcDtype"/>) to BF16 on the device and returns the raw BF16
+    /// bits. The destination starts <paramref name="destinationOffsetElements"/> BF16 elements into its allocation, so an unaligned
+    /// destination can be tried.</summary>
+    internal unsafe ushort[] CastFp8ToBf16BitsForTest(byte[] codes, DType srcDtype, int destinationOffsetElements = 0)
+    {
+        EnsureKernels();
+        ulong pIn = 0, pOut = 0;
+        nuint outBytes = (nuint)((long)(codes.Length + destinationOffsetElements) * DType.BF16.SizeInBytes);
+        try
+        {
+            pIn = CudaMemory.AllocatePersistent((nuint)codes.Length);
+            pOut = CudaMemory.AllocatePersistent(outBytes);
+            fixed (byte* src = codes)
+                CudaMemory.CopyHostToDevice(pIn, src, (nuint)codes.Length);
+            ulong destination = pOut + (ulong)((long)destinationOffsetElements * DType.BF16.SizeInBytes);
+            CastOnGpu(destination, pIn, srcDtype, DType.BF16, codes.Length);
+            _stream.Synchronize();
+            ushort[] bits = new ushort[codes.Length];
+            fixed (ushort* dst = bits)
+                CudaMemory.CopyDeviceToHost(dst, destination, (nuint)((long)codes.Length * DType.BF16.SizeInBytes));
+            return bits;
+        }
+        finally
+        {
+            if (pIn != 0) CudaMemory.Free(pIn);
+            if (pOut != 0) CudaMemory.Free(pOut);
+        }
+    }
+
     /// <summary>Dispatches the GGUF dequant kernel for <paramref name="srcDtype"/>; the kernel set knows which types it has.</summary>
     private void LaunchGgufDequantToF16(ulong output, ulong input, DType srcDtype, int count)
         => _kernels!.LaunchGgufDequantToF16(srcDtype, output, input, count, _stream.Handle);
@@ -7659,7 +8141,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         if (output.DType != bias.DType)
         {
             pBiasCast = CudaMemory.Allocate((nuint)(bias.ElementCount * output.DType.SizeInBytes));
-            CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, (int)bias.ElementCount);
+            CastOnGpu(pBiasCast, pBias, bias.DType, output.DType, bias.ElementCount);
             biasPtr = pBiasCast;
             elementBytes = output.DType.SizeInBytes;
         }
@@ -8642,7 +9124,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         {
             for (int t = 0; t < inputs.Length; t++)
             {
-                gpuInputs[t] = GpuTransferHelper.CopyToDevice(inputs[t]);
+                // An empty input has no host buffer to upload and contributes nothing; its pointer stays 0.
+                if (inputs[t].ElementCount > 0)
+                    gpuInputs[t] = GpuTransferHelper.CopyToDevice(inputs[t]);
             }
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
@@ -8655,6 +9139,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 for (int t = 0; t < inputs.Length; t++)
                 {
                     nuint byteSize = (nuint)(inputs[t].ElementCount * elemSize);
+                    if (byteSize == 0)
+                        continue;
                     // Stream-ordered (async) DtoD: the sync cuMemcpyDtoD serialized the host against the null
                     // stream per slice AND invalidated CUDA-graph capture (the Krea2 step-graph 901).
                     CudaMemory.CopyDeviceToDeviceAsync(pOut + offset, gpuInputs[t], byteSize, _stream.Handle);
@@ -8693,6 +9179,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
 
                 long outDimStride = output.Shape[dim] * innerSize;
 
+                // Many rows: one strided-copy kernel per input instead of one memcpy per row and input.
+                if (outerSize * inputs.Length > 16 && CopyStridedConcat(pOut, gpuInputs, output, inputs, outerSize, innerSize, outDimStride, dim))
+                {
+                    GpuTransferHelper.CacheActivation(output, pOut, outBytes);
+                    cachedOutput = true;
+                    return;
+                }
+
                 for (long outer = 0; outer < outerSize; outer++)
                 {
                     long dimOffset = 0;
@@ -8701,6 +9195,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                         long inputDimSize = inputs[t].Shape[dim];
                         long sliceSize = inputDimSize * innerSize;
                         nuint sliceBytes = (nuint)(sliceSize * elemSize);
+                        if (sliceBytes == 0)
+                            continue;
 
                         long inDimStride = inputDimSize * innerSize;
                         ulong srcOffset = (ulong)((outer * inDimStride) * elemSize);
@@ -8723,6 +9219,42 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             }
             if (!cachedOutput) GpuTransferHelper.FreeDevice(pOut);
         }
+    }
+
+    /// <summary>Writes each input into its column band of the concat output with one strided-copy kernel: the band is
+    /// <c>[outer, inputDim·inner]</c> rows of <paramref name="outRowStride"/>, offset by the bands before it. False, with nothing
+    /// launched, when an input's dtype differs from the output's or is not a 1, 2, 4 or 8-byte element.</summary>
+    private bool CopyStridedConcat(ulong pOut, ulong[] gpuInputs, Tensor output, ReadOnlySpan<Tensor> inputs, long outerSize, long innerSize,
+        long outRowStride, int dim)
+    {
+        int size = output.DType.SizeInBytes;
+        if (output.DType.IsQuantized || (size != 1 && size != 2 && size != 4 && size != 8))
+            return false;
+        foreach (Tensor input in inputs)
+        {
+            if (input.DType != output.DType)
+                return false;
+        }
+        EnsureKernels();
+        long columnOffset = 0;
+        Span<long> dims = stackalloc long[2];
+        Span<long> strides = stackalloc long[2];
+        for (int t = 0; t < inputs.Length; t++)
+        {
+            long band = inputs[t].Shape[dim] * innerSize;
+            // An empty input has no band to write, and a zero-extent launch is refused.
+            if (band == 0)
+                continue;
+            dims[0] = outerSize;
+            dims[1] = band;
+            strides[0] = outRowStride;
+            strides[1] = 1;
+            StridedCopySpec spec = StridedCopySpec.Scatter(new StridedView(dims, strides, columnOffset));
+            StridedCopyGeometry g = StridedCopyContract.ValidateCopy(output, inputs[t], spec);
+            _kernels!.LaunchCopyStrided(pOut, gpuInputs[t], g, _stream.Handle);
+            columnOffset += band;
+        }
+        return true;
     }
 
     /// <summary>Splits <paramref name="input"/> into device-resident <paramref name="outputs"/> along <paramref name="dim"/>, preserving every F32/F16/BF16 payload bit.</summary>
@@ -9100,12 +9632,29 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         (long skippedBefore, long skippedBytesBefore) = GpuTransferHelper.PreloadSkipped();
         // The weights that went up from the host, the only ones a full device may take back: an activation promoted in place has no host copy.
         List<Tensor> fromHostWeights = [];
+        bool trace = HartsyInference.Core.Logging.Logs.MinLevel <= HartsyInference.Core.Logging.LogLevel.Debug;
+        int index = 0;
         foreach (Tensor weight in weights)
         {
             // Only weights this call actually uploaded are rollback candidates — one already resident from
             // an earlier phase (or from vram.keepModels) is not ours to free. PreloadWeight reports this
             // itself so ownership is decided by the same lookup that does the registration.
-            if (GpuTransferHelper.PreloadWeight(weight, out bool fromHost))
+            bool ours, fromHost;
+            try
+            {
+                ours = GpuTransferHelper.PreloadWeight(weight, out fromHost);
+            }
+            catch (Exception) when (TracePreloadFailure(index, weight, uploaded.Count))
+            {
+                throw;   // unreachable: the filter logs and declines
+            }
+            if (trace)
+            {
+                HartsyInference.Core.Logging.Logs.Debug(DescribePreloadStep($"[Cuda] preload #{index}", weight,
+                    ours ? fromHost ? "uploaded" : "promoted" : "already resident", ReadDeviceMemoryForTrace(), _transferState.CachedCastBytes));
+            }
+            index++;
+            if (ours)
             {
                 uploaded.Add(weight);
                 if (fromHost)
@@ -9162,6 +9711,39 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     }
 
     private static int _preloadSkipWarned;
+
+    /// <summary>One preload trace line: the weight (tensors carry no name, so its position in the batch, dtype and shape), the bytes it asked
+    /// for, what happened, and the device reading after it: driver free, the stream-ordered pool's reserved and handed-out bytes, and the
+    /// residency cache's weight and activation bytes. Grep <c>[Cuda] preload #</c>.</summary>
+    internal static string DescribePreloadStep(string prefix, Tensor weight, string outcome, DeviceMemoryUsage memory, long castBytes) =>
+        $"{prefix} {weight.DType.Name} {weight.Shape} requested {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(weight.DType.ComputeByteCount(weight.ElementCount))}"
+        + $" ({weight.DType.ComputeByteCount(weight.ElementCount)} B), {outcome}; {memory.Describe()}"
+        + $"; weights include cached casts {HartsyInference.Core.Memory.Vram.ByteFormat.Mb(castBytes)}"
+        + $" [free {memory.FreeBytes} B, pool reserved {memory.PoolReservedBytes} B, pool used {memory.PoolUsedBytes} B, weights {memory.WeightBytes} B, casts {castBytes} B]";
+
+    /// <summary>The device reading for the preload trace, read without entering an op (the preload may already be inside one).</summary>
+    private DeviceMemoryUsage ReadDeviceMemoryForTrace()
+    {
+        (long free, long total) = CudaMemory.GetMemInfo();
+        (long reserved, long used) = GetMemPoolUsage();
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+    }
+
+    /// <summary>Exception filter for a failed preload: logs the weight that failed with the same figures as the trace, then declines, so the
+    /// exception propagates untouched to the rollback. At Info: a failure is rare and this is the line an A/B compares.</summary>
+    private bool TracePreloadFailure(int index, Tensor weight, int uploadedCount)
+    {
+        try
+        {
+            HartsyInference.Core.Logging.Logs.Info(DescribePreloadStep($"[Cuda] preload FAILED at #{index} after {uploadedCount} uploaded:",
+                weight, "allocation refused", ReadDeviceMemoryForTrace(), _transferState.CachedCastBytes));
+        }
+        catch
+        {
+            // A diagnostic must never replace the real failure.
+        }
+        return false;
+    }
 
     /// <summary>Runs a preload pass; if it throws, frees every weight it reported as uploaded, then rethrows.</summary>
     private static void PreloadWithRollback(Action<List<Tensor>> pass)
@@ -9368,6 +9950,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         (long free, long total) = CudaMemory.GetMemInfo();
         (long reserved, long used) = GetMemPoolUsage();
         return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Bytes are the weight buffer plus its cached dtype casts, read against this backend's own transfer state.</remarks>
+    public long WeightDeviceBytes(Tensor weight)
+    {
+        using OpScope _op = EnterOp();
+        return GpuTransferHelper.WeightDeviceBytes(weight);
     }
 
     /// <inheritdoc/>

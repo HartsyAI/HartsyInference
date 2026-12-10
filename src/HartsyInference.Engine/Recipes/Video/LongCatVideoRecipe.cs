@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
@@ -69,6 +70,9 @@ public sealed class LongCatVideoRecipe : IVideoRecipe, IVideoDeviceCheck
 
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+
+    /// <inheritdoc/>
+    public HostMemoryModel? DescribeHostMemory => LongCatRecipeSupport.HostMemory;
 
     /// <inheritdoc/>
     string? IVideoDeviceCheck.DeviceRefusal(IBackend backend, string checkpointPath) =>

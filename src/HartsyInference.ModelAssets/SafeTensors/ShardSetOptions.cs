@@ -15,6 +15,8 @@ public sealed record ShardSetOptions
     /// <summary>A byte total the tensors must sum to regardless of what the index claims, or null for no pin.</summary>
     public long? ExpectedTotalBytes { get; init; }
 
-    /// <summary>Whether a mapped shard is advised <c>MADV_RANDOM</c> to suppress readahead.</summary>
-    public bool AdviseRandom { get; init; } = true;
+    /// <summary>Whether a mapped shard is advised <c>MADV_RANDOM</c> to suppress readahead (Linux only). Off by default: with it on, a CPU
+    /// walk of a whole mapped tensor faults one page at a time, a few MB/s on spinning disks. Turn it on only for a checkpoint too large to
+    /// page in whose mapped tensors are touched sparsely (routed experts, row-gathered tables).</summary>
+    public bool AdviseRandom { get; init; }
 }

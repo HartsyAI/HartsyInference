@@ -12,6 +12,14 @@ public static partial class EngineKnobs
     public static readonly Knob<string?> AnimateDump =
         Str("diagnostics.animateDump", null, KnobScope.Runtime, KnobDomain.Diagnostics, "Directory where Wan-Animate's first forward writes per-stage tensor dumps; unset disables dumping.");
 
+    /// <summary>File where a MovieRoll run writes its text features, for a reference run that cannot run the text encoders itself.</summary>
+    public static readonly Knob<string?> MovieRollDumpText =
+        Str("diagnostics.movieRollDumpText", null, KnobScope.Runtime, KnobDomain.Diagnostics, "File where a MovieRoll run writes its text features as safetensors (qwen [1, tokens, 3584], and byt5 [1, tokens, 1472] when the prompt has quoted glyph text), so a reference run can use them; unset writes nothing.");
+
+    /// <summary>File where a MovieRoll run writes the clean latents it sampled, so the decode can be rerun on its own.</summary>
+    public static readonly Knob<string?> MovieRollDumpLatents =
+        Str("diagnostics.movieRollDumpLatents", null, KnobScope.Runtime, KnobDomain.Diagnostics, "File where a MovieRoll run writes its sampled latents ([1, 32, T, H, W], before the VAE's unscale) as safetensors under the key latents, so the decode can be rerun alone (MovieRollDecodeLatentsTests); unset writes nothing.");
+
     /// <summary>Directory to write the Wan-Animate rendered pose-skeleton frames as PPMs before they are VAE-encoded.</summary>
     public static readonly Knob<string?> AnimatePoseDump =
         Str("diagnostics.animatePoseDump", null, KnobScope.Runtime, KnobDomain.Diagnostics, "Directory to write the Wan-Animate rendered pose-skeleton frames as PPMs before they are VAE-encoded.");
@@ -207,6 +215,13 @@ public static partial class EngineKnobs
     public static readonly Knob<string?> Fibo2NoiseNpy =
         Str("diagnostics.fibo2NoiseNpy", null, KnobScope.Runtime, KnobDomain.Diagnostics,
             "Path to a float32 C-order .npy that replaces the seeded starting noise of Fibo 2.0 generations (diffusers parity). Unset draws the seeded noise.");
+
+    /// <summary>Directory where a Fibo 2.0 edit (RMBG 3.0 included) writes its stages as float32 <c>.npy</c> for the diffusers comparison:
+    /// <c>text_bundles</c> (<c>[1, tokens, 6 · 3 · 2560]</c>, bundle-major), <c>reference_latent_{i}</c>, <c>sigmas</c>, <c>step{i}_velocity</c>,
+    /// <c>step{i}_latent</c> and <c>decoded</c> (<c>[1, 3, H, W]</c>). Each write reads a tensor back to the host. Unset writes nothing.</summary>
+    public static readonly Knob<string?> Fibo2StageDump =
+        Str("diagnostics.fibo2StageDump", null, KnobScope.Runtime, KnobDomain.Diagnostics,
+            "Directory for a Fibo 2.0 edit's stages as float32 .npy (text_bundles, reference_latent_N, sigmas, stepN_velocity, stepN_latent, decoded), for the diffusers comparison; unset writes nothing.");
 
     /// <summary>A float32 C-order <c>.npy</c> that replaces the initial noise of a LongCat video or avatar generation, for reference comparisons.
     /// A path containing <c>{segment}</c> names one file per segment of an avatar chain, 0 the first, and every one is required. A later segment's

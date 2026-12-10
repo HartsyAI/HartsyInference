@@ -769,6 +769,42 @@ internal static unsafe class GpuTransferHelper
             }
         }
 
+        /// <summary>The part of <see cref="CachedBytes"/> that is cached dtype casts rather than weight buffers.</summary>
+        public long CachedCastBytes
+        {
+            get
+            {
+                long total = 0;
+                foreach (Dictionary<DType, (ulong Buffer, long Bytes)> casts in WeightCasts.Values)
+                {
+                    foreach ((ulong _, long bytes) in casts.Values)
+                    {
+                        total += bytes;
+                    }
+                }
+                return total;
+            }
+        }
+
+        /// <summary>Device bytes held for one cached weight — its buffer plus every cached dtype cast — or -1 when the
+        /// weight is not resident. Lets a caller replace a packed-size estimate with what the device actually holds.</summary>
+        internal long WeightDeviceBytes(Tensor weight)
+        {
+            if (!Weights.ContainsKey(weight))
+            {
+                return -1;
+            }
+            long bytes = (long)GpuTransferHelper.ByteSize(weight);
+            if (WeightCasts.TryGetValue(weight, out Dictionary<DType, (ulong Buffer, long Bytes)>? casts))
+            {
+                foreach ((ulong _, long castBytes) in casts.Values)
+                {
+                    bytes += castBytes;
+                }
+            }
+            return bytes;
+        }
+
         /// <summary>Step-graph capture-window alloc/free tracker. Per-State: this used to be process-wide statics on <see cref="CudaMemory"/>, so a second backend beginning its own capture cleared the first backend's in-flight window and folded its own non-capturing allocations into the wrong backend's report. <para>Not diagnostic-only any more: the recorded stream is what lets <see cref="GpuTransferHelper"/> tell a GRAPH-PRIVATE allocation (made on the capturing stream — a virtual address the driver releases the instant an aborted capture is discarded) apart from an ordinary allocation that merely happened while capture was active (the streaming weight cache's uploads run on a separate, non-capturing upload stream and are real regardless of the compute stream's capture outcome). See <see cref="PurgeAbortedCaptureAllocs"/>.</para></summary>
         public bool TrackCaptureWindow;
         public readonly Dictionary<ulong, (nuint bytes, nint stream)> CaptureAllocs = new();
@@ -781,7 +817,7 @@ internal static unsafe class GpuTransferHelper
     }
 
     /// <summary>Per-tensor H2D upload bookkeeping for weight auto-promotion.</summary>
-    internal sealed class UploadState { public int Count; public bool Promoted; public bool Blocked; }
+    internal sealed class UploadState { public int Count; public bool Promoted; public bool Blocked; public bool RefusalTraced; }
 
     /// <summary>Auto-promotion kill switch: set <c>vram.noAutopromote=true</c> to reproduce the old always-re-upload behavior (A/B benchmarking, or if a pipeline mutates host weight data through a stashed raw pointer that bypasses <c>DataPointer</c>/<c>AsSpan</c> and so can't be seen by the demote-on-host-access hook).</summary>
     public static bool AutoPromoteWeights => !EngineKnobs.NoAutopromote.Value;
@@ -1080,6 +1116,31 @@ internal static unsafe class GpuTransferHelper
     /// transient exists, <c>AllocateDevice</c> serves the arena during a graph capture, and <c>Upload</c> carries
     /// the stream-ordered copy and the H2D profiling.</remarks>
     public static ulong CopyToDevice(Tensor cpuTensor) => Resolve().CopyToDevice(cpuTensor);
+
+    /// <summary>The device buffer a PARTIAL write into <paramref name="output"/> starts from, which must hold the output's current contents (the write keeps the rest). A tensor with no device buffer
+    /// whose host storage was never materialised (<see cref="Tensor.HostStorageNeverMaterialized"/>) holds exactly zeros, so it gets a device buffer zero-filled on <paramref name="stream"/>
+    /// instead of an upload of its zeroed host buffer (tens of MB of zeros per call, and the host buffer itself, avoided). A later host read still sees the written data: the output is bound as a
+    /// cached activation afterwards, so the host read syncs it back as it does for any op output. Everything else (a cached or host-touched tensor) takes <see cref="CopyToDevice"/>.</summary>
+    public static ulong CopyToDeviceForPartialWrite(Tensor output, nint stream)
+    {
+        State state = Resolve();
+        long bytes = GpuResidencyCache<ulong>.ByteSize(output);
+        if (bytes > 0 && output.HostStorageNeverMaterialized && !state.TryGetCached(output, out _))
+        {
+            ulong zeroed = AllocateDeviceFor(state, (nuint)bytes);
+            try
+            {
+                CudaDriverApi.cuMemsetD8Async(zeroed, 0, (nuint)bytes, stream).ThrowOnError();
+            }
+            catch
+            {
+                FreeDevice(zeroed);
+                throw;
+            }
+            return zeroed;
+        }
+        return state.CopyToDevice(output);
+    }
 
 
     /// <summary>Copies data from a GPU buffer back into a CPU tensor.</summary>
@@ -1466,6 +1527,10 @@ internal static unsafe class GpuTransferHelper
     /// <summary>True if the weight is currently cached on the device. Streaming uploads check this to skip already-resident tensors.</summary>
     internal static bool IsWeightCached(Tensor weight) => Resolve().WeightCache.ContainsKey(weight);
 
+    /// <summary>Device bytes held for <paramref name="weight"/> on the calling thread's backend — its buffer plus every
+    /// cached dtype cast — or -1 when the weight is not resident there.</summary>
+    internal static long WeightDeviceBytes(Tensor weight) => Resolve().WeightDeviceBytes(weight);
+
     internal static bool IsActivationCached(Tensor tensor) => Resolve().ActivationCache.ContainsKey(tensor);
 
     /// <summary>The Windows 8 GiB guard is on: Windows only (it is the WDDM per-process video-memory budget that collapses; a full card elsewhere
@@ -1645,13 +1710,30 @@ internal static unsafe class GpuTransferHelper
             return false;
         }
         NoteUsage(s, free, total);
+        bool trace = Logs.MinLevel <= LogLevel.Debug;
         if ((long)free - (long)byteSize < _autoPromoteHeadroomBytes || !UnderOvercommitLimit(s, (long)byteSize))
         {
+            // Once per tensor: a streamed model refuses the same weights on every call.
+            if (trace && !tracker.RefusalTraced)
+            {
+                tracker.RefusalTraced = true;
+                Logs.Debug(DescribeAutoPromote("refused", cpuTensor, byteSize, free, total));
+            }
             return false;
         }
         tracker.Promoted = true;
+        if (trace)
+        {
+            Logs.Debug(DescribeAutoPromote("promoted", cpuTensor, byteSize, free, total));
+        }
         return true;
     }
+
+    /// <summary>The auto-promotion trace line (debug level): grep <c>[Cuda] auto-promote</c>. Free is the driver's figure before the promotion,
+    /// which counts the stream-ordered pool's reservations as used.</summary>
+    internal static string DescribeAutoPromote(string outcome, Tensor tensor, nuint byteSize, nuint free, nuint total) =>
+        $"[Cuda] auto-promote {outcome}: {tensor.DType.Name} {tensor.Shape} {(ulong)byteSize >> 20} MB ({byteSize} B); free {(ulong)free >> 20} MB "
+        + $"of {(ulong)total >> 20} MB, headroom {_autoPromoteHeadroomBytes >> 20} MB";
 
     /// <summary>Marks a tensor as never to be auto-promoted into the weight cache on this backend, for tensors whose residency something else owns (the expert cache): a promoted copy would outlive the eviction that was meant to free it.</summary>
     public static void ExcludeFromAutoPromotion(Tensor tensor)

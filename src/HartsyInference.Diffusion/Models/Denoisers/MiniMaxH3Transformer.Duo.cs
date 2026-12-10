@@ -125,6 +125,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(forcedRows);
         }
+        int[]? adalnRows = DuoAdalnTableRows(times);
 
         int hidden = _config.HiddenSize;
         int seq = layout.Length;
@@ -153,7 +154,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             for (int i = 0; i < _config.NumLayers; i++)
             {
-                ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention);
+                ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention, adalnRows);
             }
 
             // norm_out and the output heads: shared with the cached forward.

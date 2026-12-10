@@ -69,17 +69,22 @@ internal static class CudnnPlanSearch
     /// (an atomic-accumulation reduction whose float summation order varies run to run -- see issue #20). False on
     /// any read failure, so a cuDNN version without this attribute, or a transient read error, behaves like today:
     /// engines are never filtered out for a reason this build cannot see.</summary>
-    private static unsafe bool IsNondeterministic(nint cfg, out long engineGlobalIndex)
+    private static unsafe bool IsNondeterministic(nint cfg, out long engineGlobalIndex) =>
+        (ReadNotes(cfg, out engineGlobalIndex) & (1 << CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC)) != 0;
+
+    /// <summary>The numerical notes of the engine behind <paramref name="cfg"/> as a bit mask (bit <c>n</c> set for note <c>n</c>); 0 on any read failure, so an
+    /// engine is never filtered out for a reason this build cannot see.</summary>
+    private static unsafe int ReadNotes(nint cfg, out long engineGlobalIndex)
     {
         engineGlobalIndex = -1;
         if (cudnnBackendCreateDescriptor(CUDNN_BACKEND_ENGINE_DESCRIPTOR, out nint engine) != CUDNN_STATUS_SUCCESS)
-            return false;
+            return 0;
         try
         {
             nint target = engine;
             if (cudnnBackendGetAttribute(cfg, CUDNN_ATTR_ENGINECFG_ENGINE, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1,
                     out long engines, &target) != CUDNN_STATUS_SUCCESS || engines < 1)
-                return false;
+                return 0;
             long index = -1;
             if (cudnnBackendGetAttribute(engine, CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64, 1, out _, &index)
                 == CUDNN_STATUS_SUCCESS)
@@ -88,17 +93,25 @@ internal static class CudnnPlanSearch
             int* notes = stackalloc int[maxNotes];
             if (cudnnBackendGetAttribute(engine, CUDNN_ATTR_ENGINE_NUMERICAL_NOTE, CUDNN_TYPE_NUMERICAL_NOTE, maxNotes,
                     out long noteCount, notes) != CUDNN_STATUS_SUCCESS)
-                return false;
+                return 0;
+            int mask = 0;
             for (int i = 0; i < noteCount && i < maxNotes; i++)
-                if (notes[i] == CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC)
-                    return true;
-            return false;
+                if (notes[i] >= 0 && notes[i] < 31) mask |= 1 << notes[i];
+            return mask;
         }
         finally
         {
             cudnnBackendDestroyDescriptor(engine);
         }
     }
+
+    /// <summary>The notes that mean an engine's F32 result is not plain F32 (the exact lane skips these engines): tensor-core math (TF32 for F32 operands), down-converted
+    /// inputs, a reduced-precision reduction, and the FFT and Winograd algorithms, which round differently from a direct convolution (FFT error grows with the size).</summary>
+    private const int ExactExcludedNotes = (1 << CUDNN_NUMERICAL_NOTE_TENSOR_CORE) | (1 << CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS)
+        | (1 << CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION) | (1 << CUDNN_NUMERICAL_NOTE_FFT) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD)
+        | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_4x4) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_6x6) | (1 << CUDNN_NUMERICAL_NOTE_WINOGRAD_TILE_13x13);
+
+    private static bool IsReducedPrecision(nint cfg) => (ReadNotes(cfg, out _) & ExactExcludedNotes) != 0;
 
     /// <summary>Logs once per (<paramref name="what"/>, engine, shape) the first time this process sees a
     /// nondeterministic engine land for it, whether it was picked (knob off, or no deterministic alternative) or
@@ -117,9 +130,9 @@ internal static class CudnnPlanSearch
         }
     }
 
-    /// <summary>Asks heuristics (mode A = recommended runtime-compiled fused engines first, FALLBACK second) for engine configs and finalizes the first that yields a valid plan whose workspace fits <paramref name="maxWorkspaceBytes"/>. When <see cref="EngineKnobs.CudnnDeterministic"/> is on, an engine carrying <c>CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC</c> is skipped in favor of the next candidate (across both heuristic modes); if every candidate is nondeterministic, this throws and the caller's existing direct-kernel fallback takes over, same as any other "no engine config" failure. <paramref name="shape"/> identifies the op/shape/dtype for the nondeterminism log line only (see <see cref="LogNondeterministicOnce"/>); null logs as "unknown-shape" rather than failing. A non-null <paramref name="probe"/> records the time per phase and the chosen engine.</summary>
+    /// <summary>Asks heuristics (mode A = recommended runtime-compiled fused engines first, FALLBACK second) for engine configs and finalizes the first that yields a valid plan whose workspace fits <paramref name="maxWorkspaceBytes"/>. When <see cref="EngineKnobs.CudnnDeterministic"/> is on, an engine carrying <c>CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC</c> is skipped in favor of the next candidate (across both heuristic modes); if every candidate is nondeterministic, this throws and the caller's existing direct-kernel fallback takes over, same as any other "no engine config" failure. <paramref name="shape"/> identifies the op/shape/dtype for the nondeterminism log line only (see <see cref="LogNondeterministicOnce"/>); null logs as "unknown-shape" rather than failing. A non-null <paramref name="probe"/> records the time per phase and the chosen engine. With <paramref name="exactFloat"/> an engine whose numerical notes say tensor-core math, down-converted inputs or a reduced-precision reduction is skipped, so an F32 plan is plain F32 (no TF32).</summary>
     internal static unsafe (nint exec, long wsBytes) BuildExecutionPlan(nint handle, nint graph, List<nint> owned, long maxWorkspaceBytes,
-        string what, string? shape = null, PlanBuildProbe? probe = null)
+        string what, string? shape = null, PlanBuildProbe? probe = null, bool exactFloat = false)
     {
         string shapeOrUnknown = shape ?? "unknown-shape";
         bool deterministic = EngineKnobs.CudnnDeterministic.Value;
@@ -174,6 +187,11 @@ internal static class CudnnPlanSearch
                             probe.ConfigsTried++;
                         }
                         if (ok && ws > maxWorkspaceBytes)
+                        {
+                            cudnnBackendDestroyDescriptor(exec);
+                            ok = false;
+                        }
+                        if (ok && exactFloat && IsReducedPrecision(cfgs[i]))
                         {
                             cudnnBackendDestroyDescriptor(exec);
                             ok = false;

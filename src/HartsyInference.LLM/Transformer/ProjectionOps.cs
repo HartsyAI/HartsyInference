@@ -13,21 +13,6 @@ internal static class ProjectionOps
         else backend.Linear(output, input, weight, bias);
     }
 
-    /// <summary><see cref="Project"/> with <see cref="IBackend.HighPrecisionGemm"/> forced on for this call, so F32 operands skip TF32; the previous setting is restored even when the projection throws.</summary>
-    public static void ProjectPrecise(IBackend backend, Tensor output, Tensor input, Tensor weight, Tensor? bias, bool lowVram)
-    {
-        bool previous = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
-        try
-        {
-            Project(backend, output, input, weight, bias, lowVram);
-        }
-        finally
-        {
-            backend.HighPrecisionGemm = previous;
-        }
-    }
-
     /// <summary>F32 view-or-copy: dequantizes quantized tensors, casts 16-bit floats, returns the SAME reference when already F32 (callers check <c>ReferenceEquals</c> before disposing).</summary>
     /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight is plain I8 whose scale — and, under ConvRot, whose basis —
     /// lives on <see cref="Tensor.QuantInfo"/>, so it is not <c>IsQuantized</c> and a cast would read a different
@@ -53,15 +38,17 @@ internal static class ProjectionOps
         if (layerNorm) backend.LayerNorm(output, input, weight, bias!, eps);
         else backend.RmsNorm(output, input, weight, eps);
     }
-    /// <summary>True when every part can be byte-concatenated without losing a quantization companion.</summary>
+    /// <summary>True when every part can be byte-concatenated without losing a quantization companion or a LoRA adjunct.</summary>
     /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight keeps its dequant scale on <see cref="Tensor.QuantInfo"/>,
-    /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale.
-    /// Fusion is a decode-time dispatch saving; the separate projections are already the packed-weight fast path.</remarks>
+    /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale. A weight carrying a
+    /// <see cref="Tensor.LowRankAdjunct"/> would lose it the same way: the concatenation copies bytes, not the adjunct, and the LoRA would
+    /// silently drop out of the projection. Fusion is a decode-time dispatch saving; the separate projections are already the
+    /// packed-weight fast path, and each applies its own adjunct.</remarks>
     public static bool Fusable(params Tensor?[] parts)
     {
         foreach (Tensor? part in parts)
         {
-            if (part?.QuantInfo is not null) return false;
+            if (part?.QuantInfo is not null || part?.LowRankAdjunct is not null) return false;
         }
         return true;
     }

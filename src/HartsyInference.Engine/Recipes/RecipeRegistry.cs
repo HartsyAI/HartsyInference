@@ -5,7 +5,9 @@ namespace HartsyInference.Engine.Recipes;
 /// surfaces a clear not-yet-wired error). One place to register every family as it lands.</summary>
 public static class RecipeRegistry
 {
-    private static readonly List<IArchitectureRecipe> _recipes = Validated(BuildDefaults());
+    // Resolve walks an immutable snapshot; Register swaps in a new one under the lock, so neither sees a half-done change.
+    private static readonly object _registerLock = new();
+    private static IArchitectureRecipe[] _recipes = [.. Validated(BuildDefaults())];
 
     /// <summary>The families this build ships, captured before <see cref="Register"/> can add to them —
     /// a catalogue-wide invariant must not be widened by a recipe a test or an out-of-tree package registered
@@ -15,7 +17,7 @@ public static class RecipeRegistry
     /// <summary>The recipe that handles <paramref name="familyId"/>, or null when none is registered yet.</summary>
     public static IArchitectureRecipe? Resolve(string familyId)
     {
-        foreach (IArchitectureRecipe recipe in _recipes)
+        foreach (IArchitectureRecipe recipe in Volatile.Read(ref _recipes))
         {
             if (recipe.Matches(familyId))
                 return recipe;
@@ -32,11 +34,14 @@ public static class RecipeRegistry
         {
             throw new ArgumentException($"Recipe '{recipe.Name}' is invalid: {string.Join(" ", problems)}", nameof(recipe));
         }
-        _recipes.Insert(0, recipe);
+        lock (_registerLock)
+        {
+            Volatile.Write(ref _recipes, [recipe, .. _recipes]);
+        }
     }
 
     /// <summary>The architectures a lifted recipe currently covers.</summary>
-    public static IReadOnlyCollection<string> RegisteredNames => _recipes.Select(r => r.Name).ToList();
+    public static IReadOnlyCollection<string> RegisteredNames => Volatile.Read(ref _recipes).Select(r => r.Name).ToList();
 
     /// <summary>Refuses to serve a built-in registry whose declarations break their own contract.</summary>
     private static List<IArchitectureRecipe> Validated(List<IArchitectureRecipe> recipes)
@@ -67,6 +72,8 @@ public static class RecipeRegistry
         new Image.Krea2Recipe(),
         new Image.MiniMaxH3ImageRecipe(),
         new Image.MageFlowRecipe(),
+        new Image.LongCatImageRecipe(),
+        new Image.OvisImageRecipe(),
         new Image.HiDreamRecipe(),
         new Image.Ideogram4Recipe(),
         new Image.ErnieImageRecipe(),
@@ -78,5 +85,6 @@ public static class RecipeRegistry
         new Image.BooguImageRecipe(),
         new Image.LensRecipe(),
         new Image.Fibo2Recipe(),
+        new Image.MingImageRecipe(),
     };
 }

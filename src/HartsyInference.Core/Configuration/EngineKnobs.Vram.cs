@@ -34,7 +34,18 @@ public static partial class EngineKnobs
     /// backend can. Audio decoders and other cache users follow <see cref="KvF16"/> only. Writes into an F16 cache saturate at the F16 maximum, so an extreme key
     /// or value cannot become infinity. The paged KV pool of the opt-in continuous-batching scheduler stays F32.</remarks>
     public static readonly Knob<bool?> TextKvF16 =
-        BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type.");
+        BoolOverride("vram.textKvF16", KnobScope.Runtime, KnobDomain.Vram, "KV cache element type of text LLMs: unset = F16 on CUDA and F32 elsewhere, false = F32, true = F16 where the backend supports it. vram.kvF16 forces F16 for every model type. Qwen3.5-family models (Qwen3.5, Clef, SenseNova-Loop) keep F32 for any prompt that fits their built 8 192 tokens, take F16 past it where the backend supports it, and false keeps F32 at every length. A KV cache too large for a 12 GB Windows card does not always fail with an out-of-memory error: the driver can page it into shared system memory and every attention step then runs 10 to 100 times slower; the Qwen3.5-family reservation checks the cache size against the free device memory first, other model types do not.");
+
+    /// <summary>The element type of MovieRoll's KV cache: unset or <c>auto</c>, <c>f32</c> or <c>f16</c>.</summary>
+    /// <remarks>Auto keeps F32 (the parity lane) and narrows to F16 only to fit: for a clip over the flat 6 GiB margin MovieRoll always kept free (17 and 33 frames at 480x272 stay F32 on any
+    /// card), when the F32 headroom alone does not fit the card, with free memory measured as the block streamer measures it (shared weights placed, pool trimmed). Streaming every block is
+    /// cheaper than F16's widening of the cache on every read (measured: 81 frames at 864x480, F32 with nothing resident 354 s, F16 with 23 blocks resident 384 s), so a card that can run the
+    /// F32 plan, even with every block streamed, keeps F32. A parity or reference run of a clip that did get F16 (a card too small or too busy for the F32 headroom) needs
+    /// <c>vram.movieRollKv=f32</c> to reproduce the F32 cache. <c>f32</c> and <c>f16</c> force the choice on any card.</remarks>
+    public static readonly Knob<string?> MovieRollKv =
+        Choice("vram.movieRollKv", KnobScope.Runtime, KnobDomain.Vram,
+            "Element type of MovieRoll's KV cache: auto (the default: F32; F16 only when the F32 headroom alone does not fit the card; set f32 to reproduce F32 numbers for a clip that got F16), f32, or f16.",
+            "auto", "f32", "f16");
 
     /// <summary>Makes LLMs keep GGUF weights compressed and use QuantizedMatMul instead of caching an F16 dequant.</summary>
     public static readonly Knob<bool> LowvramQuant =
@@ -114,6 +125,32 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> NoAutopromote =
         Bool("vram.noAutopromote", false, KnobScope.Runtime, KnobDomain.Vram, "=1 disables promoting repeatedly-uploaded weights to resident device copies, restoring re-upload per use.");
 
+    /// <summary>Where a Duo run keeps its video decoder. Unset or <c>auto</c>: the memory plan keeps it resident for the run only on CUDA, where it
+    /// fits and the DiT keeps its residency, and places it per call otherwise. <c>per-call</c> places it for each decode call on any backend.
+    /// <c>resident</c> lets the plan keep it resident on any backend that reports a memory figure, under the same fit tests (other backends'
+    /// figures can overstate what is free, so auto leaves them per call).</summary>
+    public static readonly Knob<string?> DuoDecoderPlacement =
+        Choice("vram.duoDecoderPlacement", KnobScope.Runtime, KnobDomain.Vram,
+            "Where a Duo run keeps its video decoder: auto (the default: resident for the run on CUDA when the memory plan fits it beside the denoise "
+            + "without making a DiT that would stay resident stream, else per call), per-call (placed for each decode call), or resident (as auto, on any backend that reports "
+            + "a memory figure).",
+            "auto", "per-call", "resident");
+
+    /// <summary>Advises away the host file pages of weights once they are resident on their device: unset = only for the routes that opt in (the
+    /// Qwen3-VL packed-cache route, the Duo Intent's), true = every staged LLM preload and the single-device Qwen3-VL preload, false = never.</summary>
+    /// <remarks>The mapping stays valid, so a weight read on the host later (a re-upload after eviction) faults its pages back from disk.</remarks>
+    public static readonly Knob<bool?> DropResidentFilePages =
+        BoolOverride("vram.dropResidentFilePages", KnobScope.Runtime, KnobDomain.Vram,
+            "Advises away the host page-cache pages of mapped weights once they are resident on their device (and of the split gate/up and q/k/v "
+            + "originals a fused copy replaces). Unset = on for the Qwen3-VL packed-cache route (the Duo Intent), true = every staged LLM preload and "
+            + "the single-device Qwen3-VL preload, false = never. A weight read on the host later faults back from disk.");
+
+    /// <summary>Refuses a streamed run, before it loads, whose measured host weight copies exceed the machine's RAM less a 4 GiB reserve.</summary>
+    public static readonly Knob<bool> HostRamRefuse =
+        Bool("vram.hostRamRefuse", true, KnobScope.Runtime, KnobDomain.Vram,
+            "Refuses a streamed run, before it loads, whose measured host weight copies exceed the machine's RAM less a 4 GiB reserve. "
+            + "Off, the shortfall is a warning and the run pages.");
+
     /// <summary>Kill-switch for freeing activation buffers displaced by a cache rebind; 0 restores the pre-fix leak.</summary>
     public static readonly Knob<bool> OrphanSweep =
         Bool("vram.orphanSweep", true, KnobScope.Runtime, KnobDomain.Vram, "Kill-switch for freeing activation buffers displaced by a cache rebind; 0 restores the pre-fix leak.");
@@ -162,10 +199,10 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> VaeFullres =
         Bool("vram.vaeFullres", true, KnobScope.Runtime, KnobDomain.Vram, "Kill-switch for the VAE decoder's full-resolution direct-decode attempt; 0 forces always-tiled decoding.");
 
-    /// <summary>Weights stay resident on the device between generations. The <c>Auto</c> tier's fallback answer.</summary>
+    /// <summary>Weights stay resident on the device between generations. The <c>Auto</c> tier's fallback answer. MovieRoll's VAE decoder is exempt.</summary>
     public static readonly Knob<bool> KeepModels =
         Bool("vram.keepModels", true, KnobScope.Runtime, KnobDomain.Vram,
-            "Weights stay resident on the device between generations.");
+            "Weights stay resident on the device between generations. MovieRoll's VAE decoder is not kept between requests: its 0.2-1 s upload is cheaper than holding 3.3 GB.");
 
     /// <summary>How a text model is placed when the request does not say: <c>auto</c> (the default: one GPU, else a layer split
     /// across GPUs, else expert offload), <c>gpu</c>, <c>split</c> or <c>offload</c>.</summary>

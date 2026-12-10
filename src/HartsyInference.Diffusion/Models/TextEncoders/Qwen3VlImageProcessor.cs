@@ -91,6 +91,25 @@ public sealed unsafe class Qwen3VlImageProcessor
         int temporal = _config.TemporalPatchSize;
         if (frames.Count != temporal)
             throw new ArgumentException($"A vision block takes exactly {temporal} frames, got {frames.Count}.", nameof(frames));
+        if (frames[0].Shape.Rank != 3 || frames[0].Shape[0] != 3)
+            throw new ArgumentException($"Expected RGB [3, H, W], got {frames[0].Shape}.", nameof(frames));
+        (int dstH, int dstW) = SmartResize((int)frames[0].Shape[1], (int)frames[0].Shape[2]);
+        return Preprocess(frames, dstH, dstW);
+    }
+
+    /// <summary>As <see cref="Preprocess(IReadOnlyList{Tensor})"/>, resized to a size the caller chose (a video's frames share one size,
+    /// picked for the whole clip by <see cref="VideoSmartResize"/>).</summary>
+    /// <param name="height">The output height, a multiple of <c>patch · merge</c>.</param>
+    /// <param name="width">The output width, a multiple of <c>patch · merge</c>.</param>
+    public (Tensor pixelValues, int gridT, int gridH, int gridW) Preprocess(IReadOnlyList<Tensor> frames, int height, int width)
+    {
+        ArgumentNullException.ThrowIfNull(frames);
+        int block = _config.PatchSize * _config.SpatialMergeSize;
+        if (height <= 0 || width <= 0 || height % block != 0 || width % block != 0)
+            throw new ArgumentException($"{height}x{width} is not a whole number of {block}-pixel merged patches.", nameof(height));
+        int temporal = _config.TemporalPatchSize;
+        if (frames.Count != temporal)
+            throw new ArgumentException($"A vision block takes exactly {temporal} frames, got {frames.Count}.", nameof(frames));
 
         Tensor first = frames[0];
         if (first.Shape.Rank != 3 || first.Shape[0] != 3)
@@ -106,13 +125,41 @@ public sealed unsafe class Qwen3VlImageProcessor
 
         int srcH = (int)first.Shape[1];
         int srcW = (int)first.Shape[2];
-        (int dstH, int dstW) = SmartResize(srcH, srcW);
-
         float[][] imgs = new float[temporal][];
         for (int i = 0; i < temporal; i++)
-            imgs[i] = ResizeAndNormalize(frames[i], srcH, srcW, dstH, dstW, _mean, _std);
-        Tensor pixelValues = VisionPatchPreprocessor.Patchify(imgs, dstH, dstW, Spec);
-        return (pixelValues, 1, dstH / _config.PatchSize, dstW / _config.PatchSize);
+            imgs[i] = ResizeAndNormalize(frames[i], srcH, srcW, height, width, _mean, _std);
+        Tensor pixelValues = VisionPatchPreprocessor.Patchify(imgs, height, width, Spec);
+        return (pixelValues, 1, height / _config.PatchSize, width / _config.PatchSize);
+    }
+
+    /// <summary>transformers' Qwen3-VL video <c>smart_resize</c>: one size for every frame of a clip, sides snapped to
+    /// <paramref name="factor"/>, with the pixel budget counted over all <paramref name="numFrames"/> frames (rounded to whole temporal
+    /// patches) rather than per frame.</summary>
+    public static (int Height, int Width) VideoSmartResize(int numFrames, int height, int width, int temporalFactor, int factor,
+        long minPixels, long maxPixels)
+    {
+        if (numFrames < temporalFactor)
+            throw new ArgumentException($"{numFrames} frames is fewer than one {temporalFactor}-frame temporal patch.", nameof(numFrames));
+        if (height < factor || width < factor)
+            throw new ArgumentException($"{height}x{width} is smaller than one {factor}-pixel merged patch.", nameof(height));
+        if (Math.Max(height, width) / (double)Math.Min(height, width) > 200)
+            throw new ArgumentException($"{height}x{width} has an aspect ratio above 200.", nameof(height));
+        int hBar = (int)Math.Round(height / (double)factor, MidpointRounding.ToEven) * factor;
+        int wBar = (int)Math.Round(width / (double)factor, MidpointRounding.ToEven) * factor;
+        long tBar = (long)Math.Round(numFrames / (double)temporalFactor, MidpointRounding.ToEven) * temporalFactor;
+        if (tBar * hBar * wBar > maxPixels)
+        {
+            double beta = Math.Sqrt((double)numFrames * height * width / maxPixels);
+            hBar = Math.Max(factor, (int)Math.Floor(height / beta / factor) * factor);
+            wBar = Math.Max(factor, (int)Math.Floor(width / beta / factor) * factor);
+        }
+        else if (tBar * hBar * wBar < minPixels)
+        {
+            double beta = Math.Sqrt(minPixels / ((double)numFrames * height * width));
+            hBar = (int)Math.Ceiling(height * beta / factor) * factor;
+            wBar = (int)Math.Ceiling(width * beta / factor) * factor;
+        }
+        return (hBar, wBar);
     }
 
     private static float[] ResizeAndNormalize(Tensor rgb, int srcH, int srcW, int dstH, int dstW,

@@ -1,0 +1,31 @@
+namespace HartsyInference.LLM.Qwen4;
+
+public sealed partial class Qwen4Model
+{
+    /// <summary>The final hidden rows, <c>[seq, hidden]</c> row-major, of a prompt whose image placeholders take image feature rows. The
+    /// placeholder ids stay in <paramref name="ids"/>, so the per-layer n-gram embedding hashes them as the reference does; only the embedding
+    /// rows change. Full recompute over <paramref name="ids"/>.</summary>
+    /// <param name="ids">The prompt ids. Every <paramref name="imageTokenId"/> is one image row, in order.</param>
+    /// <param name="imageTokenId">The placeholder id.</param>
+    /// <param name="imageRows">The feature rows, <c>[placeholders, hidden]</c> host F32.</param>
+    /// <param name="positions">Axis-major M-RoPE positions, <c>[3 · ids.Length]</c> (temporal, height, width), e.g. from <c>MRopePositions.Build</c>.</param>
+    /// <exception cref="ArgumentException">The rows or positions do not fit the ids.</exception>
+    /// <exception cref="NotSupportedException">The checkpoint has no <c>mrope_section</c>, so an image's height and width axes are not defined.</exception>
+    public float[] HiddenWithImages(int[] ids, int imageTokenId, float[] imageRows, int[] positions)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        ArgumentNullException.ThrowIfNull(imageRows);
+        ArgumentNullException.ThrowIfNull(positions);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (positions.Length != 3 * ids.Length)
+            throw new ArgumentException($"Expected {3 * ids.Length} axis-major positions, got {positions.Length}.", nameof(positions));
+        int placeholders = 0;
+        foreach (int id in ids) if (id == imageTokenId) placeholders++;
+        if (imageRows.Length != placeholders * _d)
+            throw new ArgumentException($"The prompt holds {placeholders} image placeholders; {imageRows.Length} feature values is not {placeholders} rows of {_d}.", nameof(imageRows));
+        if (placeholders > 0 && _cfg.MropeSection.Length != 3)
+            throw new NotSupportedException("This checkpoint has no mrope_section, so an image's height and width positions are not defined.");
+        using Qwen4DecodeState fresh = NewState();
+        return Advance(fresh, ids, null, imageTokenId, imageRows, positions);
+    }
+}

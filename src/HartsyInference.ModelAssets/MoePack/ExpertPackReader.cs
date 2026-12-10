@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using System.IO.MemoryMappedFiles;
 using HartsyInference.Core.Backends.Experts;
@@ -35,7 +36,7 @@ public sealed class ExpertPackReader : IExpertSource, IDisposable
         _gateBytes = _dtype.ComputeByteCount((long)Intermediate * Hidden);
         _downBytes = _dtype.ComputeByteCount((long)Hidden * Intermediate);
         long expectedLength = 2 * _gateBytes + _downBytes;
-        long fileLength = new FileInfo(Path.Combine(directory, "experts.bin")).Length;
+        long fileLength = LinkedFileLength.Of(Path.Combine(directory, "experts.bin"));
         foreach (ExpertPackRecord record in manifest.Records)
         {
             ExpertKey recordKey = new(record.Layer, record.Expert, record.Bank);

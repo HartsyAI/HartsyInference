@@ -1,0 +1,525 @@
+{
+ "tokenizers_version": "0.19.1",
+ "encode": [
+  {
+   "text": "",
+   "ids": [],
+   "decoded_skip": "",
+   "decoded_keep": ""
+  },
+  {
+   "text": " ",
+   "ids": [
+    263
+   ],
+   "decoded_skip": " ",
+   "decoded_keep": " "
+  },
+  {
+   "text": "  ",
+   "ids": [
+    318
+   ],
+   "decoded_skip": "  ",
+   "decoded_keep": "  "
+  },
+  {
+   "text": "   ",
+   "ids": [
+    319
+   ],
+   "decoded_skip": "   ",
+   "decoded_keep": "   "
+  },
+  {
+   "text": "hello",
+   "ids": [
+    307,
+    313,
+    275
+   ],
+   "decoded_skip": "hello",
+   "decoded_keep": "hello"
+  },
+  {
+   "text": "the thing",
+   "ids": [
+    279,
+    307,
+    306,
+    271,
+    310
+   ],
+   "decoded_skip": "the thing",
+   "decoded_keep": "the thing"
+  },
+  {
+   "text": " the  thing",
+   "ids": [
+    308,
+    318,
+    316,
+    310
+   ],
+   "decoded_skip": " the  thing",
+   "decoded_keep": " the  thing"
+  },
+  {
+   "text": "the thing ",
+   "ids": [
+    279,
+    307,
+    306,
+    271,
+    310,
+    263
+   ],
+   "decoded_skip": "the thing ",
+   "decoded_keep": "the thing "
+  },
+  {
+   "text": "   leading and trailing   ",
+   "ids": [
+    319,
+    273,
+    268,
+    264,
+    267,
+    310,
+    312,
+    274,
+    267,
+    306,
+    277,
+    264,
+    272,
+    273,
+    310,
+    319
+   ],
+   "decoded_skip": "   leading and trailing   ",
+   "decoded_keep": "   leading and trailing   "
+  },
+  {
+   "text": "a         b",
+   "ids": [
+    264,
+    338,
+    263,
+    265
+   ],
+   "decoded_skip": "a         b",
+   "decoded_keep": "a         b"
+  },
+  {
+   "text": "a                                        b",
+   "ids": [
+    264,
+    338,
+    338,
+    338,
+    338,
+    338,
+    265
+   ],
+   "decoded_skip": "a                                        b",
+   "decoded_keep": "a                                        b"
+  },
+  {
+   "text": "line one\nline two",
+   "ids": [
+    273,
+    309,
+    268,
+    263,
+    321,
+    268,
+    326,
+    273,
+    309,
+    268,
+    306,
+    281,
+    275
+   ],
+   "decoded_skip": "line one\nline two",
+   "decoded_keep": "line one\nline two"
+  },
+  {
+   "text": "line one\n\n\nline two\n",
+   "ids": [
+    273,
+    309,
+    268,
+    263,
+    321,
+    268,
+    328,
+    273,
+    309,
+    268,
+    306,
+    281,
+    275,
+    326
+   ],
+   "decoded_skip": "line one\n\n\nline two\n",
+   "decoded_keep": "line one\n\n\nline two\n"
+  },
+  {
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+   "ids": [
+    333,
+    333,
+    333,
+    333,
+    328
+   ],
+   "decoded_skip": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+   "decoded_keep": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+  },
+  {
+   "text": "\t\ttabbed\t\t\tcode",
+   "ids": [
+    339,
+    279,
+    323,
+    265,
+    268,
+    267,
+    340,
+    266,
+    275,
+    267,
+    268
+   ],
+   "decoded_skip": "\t\ttabbed\t\t\tcode",
+   "decoded_keep": "\t\ttabbed\t\t\tcode"
+  },
+  {
+   "text": "x\n  indented\n    more",
+   "ids": [
+    127,
+    326,
+    318,
+    309,
+    267,
+    268,
+    274,
+    279,
+    268,
+    267,
+    326,
+    334,
+    116,
+    275,
+    277,
+    268
+   ],
+   "decoded_skip": "x\n  indented\n    more",
+   "decoded_keep": "x\n  indented\n    more"
+  },
+  {
+   "text": "<table><tr><td>cell</td></tr></table>",
+   "ids": [
+    343,
+    345,
+    347,
+    320,
+    313,
+    348,
+    346,
+    344
+   ],
+   "decoded_skip": "<table><tr><td>cell</td></tr></table>",
+   "decoded_keep": "<table><tr><td>cell</td></tr></table>"
+  },
+  {
+   "text": "<ctrl0>hello<ctrl1>",
+   "ids": [
+    4,
+    307,
+    313,
+    275,
+    5
+   ],
+   "decoded_skip": "hello",
+   "decoded_keep": "<ctrl0>hello<ctrl1>"
+  },
+  {
+   "text": "<ctrl100>",
+   "ids": [
+    6
+   ],
+   "decoded_skip": "",
+   "decoded_keep": "<ctrl100>"
+  },
+  {
+   "text": "before<ctrl0>mid<ctrl1>after",
+   "ids": [
+    265,
+    268,
+    269,
+    275,
+    277,
+    268,
+    4,
+    116,
+    272,
+    267,
+    5,
+    264,
+    269,
+    279,
+    311
+   ],
+   "decoded_skip": "beforemidafter",
+   "decoded_keep": "before<ctrl0>mid<ctrl1>after"
+  },
+  {
+   "text": "<bos>hi<eos>",
+   "ids": [
+    2,
+    271,
+    272,
+    1
+   ],
+   "decoded_skip": "hi",
+   "decoded_keep": "<bos>hi<eos>"
+  },
+  {
+   "text": "<ctrl0><ctrl0>",
+   "ids": [
+    4,
+    4
+   ],
+   "decoded_skip": "",
+   "decoded_keep": "<ctrl0><ctrl0>"
+  },
+  {
+   "text": "text with <unknown> angle",
+   "ids": [
+    279,
+    268,
+    127,
+    279,
+    263,
+    281,
+    272,
+    316,
+    263,
+    297,
+    280,
+    274,
+    114,
+    274,
+    275,
+    281,
+    274,
+    298,
+    312,
+    274,
+    270,
+    273,
+    268
+   ],
+   "decoded_skip": "text with <unknown> angle",
+   "decoded_keep": "text with <unknown> angle"
+  },
+  {
+   "text": "café",
+   "ids": [
+    266,
+    264,
+    269,
+    202,
+    176
+   ],
+   "decoded_skip": "café",
+   "decoded_keep": "café"
+  },
+  {
+   "text": "日本語",
+   "ids": [
+    237,
+    158,
+    172,
+    237,
+    163,
+    179,
+    239,
+    177,
+    165
+   ],
+   "decoded_skip": "日本語",
+   "decoded_keep": "日本語"
+  },
+  {
+   "text": "emoji 😀 here",
+   "ids": [
+    268,
+    116,
+    275,
+    113,
+    272,
+    263,
+    247,
+    166,
+    159,
+    135,
+    263,
+    307,
+    277,
+    268
+   ],
+   "decoded_skip": "emoji 😀 here",
+   "decoded_keep": "emoji 😀 here"
+  },
+  {
+   "text": "😀😀",
+   "ids": [
+    247,
+    166,
+    159,
+    135,
+    247,
+    166,
+    159,
+    135
+   ],
+   "decoded_skip": "😀😀",
+   "decoded_keep": "😀😀"
+  },
+  {
+   "text": "mixed 日本 😀 text\n\n  end",
+   "ids": [
+    116,
+    272,
+    127,
+    268,
+    267,
+    263,
+    237,
+    158,
+    172,
+    237,
+    163,
+    179,
+    263,
+    247,
+    166,
+    159,
+    135,
+    306,
+    268,
+    127,
+    279,
+    327,
+    318,
+    268,
+    274,
+    267
+   ],
+   "decoded_skip": "mixed 日本 😀 text\n\n  end",
+   "decoded_keep": "mixed 日本 😀 text\n\n  end"
+  },
+  {
+   "text": "\u0000\u0001 control",
+   "ids": [
+    7,
+    8,
+    263,
+    266,
+    321,
+    279,
+    277,
+    275,
+    273
+   ],
+   "decoded_skip": "\u0000\u0001 control",
+   "decoded_keep": "\u0000\u0001 control"
+  },
+  {
+   "text": "a▁b",
+   "ids": [
+    264,
+    263,
+    265
+   ],
+   "decoded_skip": "a b",
+   "decoded_keep": "a b"
+  },
+  {
+   "text": "▁▁ literal meta",
+   "ids": [
+    319,
+    273,
+    272,
+    279,
+    311,
+    264,
+    273,
+    263,
+    116,
+    268,
+    279,
+    264
+   ],
+   "decoded_skip": "   literal meta",
+   "decoded_keep": "   literal meta"
+  },
+  {
+   "text": "ing ing ing",
+   "ids": [
+    310,
+    315,
+    315
+   ],
+   "decoded_skip": "ing ing ing",
+   "decoded_keep": "ing ing ing"
+  },
+  {
+   "text": "the the the the",
+   "ids": [
+    279,
+    307,
+    308,
+    308,
+    308
+   ],
+   "decoded_skip": "the the the the",
+   "decoded_keep": "the the the the"
+  }
+ ],
+ "decode": [
+  {
+   "ids": [
+    1,
+    2,
+    3
+   ],
+   "decoded_skip": "",
+   "decoded_keep": "<eos><bos><unk>"
+  },
+  {
+   "ids": [
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "decoded_skip": "\u0003\u0004\u0005\u0006\u0007",
+   "decoded_keep": "\u0003\u0004\u0005\u0006\u0007"
+  },
+  {
+   "ids": [
+    4,
+    4,
+    4
+   ],
+   "decoded_skip": "",
+   "decoded_keep": "<ctrl0><ctrl0><ctrl0>"
+  }
+ ]
+}

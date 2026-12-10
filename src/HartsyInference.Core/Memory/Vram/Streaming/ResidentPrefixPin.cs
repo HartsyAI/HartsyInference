@@ -19,4 +19,14 @@ public sealed class ResidentPrefixPin
 
     /// <summary>Set when a later phase freed only the prefix's tail: the pin stands, but the pool must be trimmed before the next generation tops it back up.</summary>
     public bool TailEvicted { get; set; }
+
+    /// <summary>Forgets the sizing, for a caller that freed the prefix's weights and places again under another headroom: the next scope
+    /// sizes the prefix from free memory as on a first generation.</summary>
+    public void Forget()
+    {
+        PinnedBlocks = -1;
+        SizedTokens = -1;
+        Resident = false;
+        TailEvicted = false;
+    }
 }

@@ -86,7 +86,8 @@ public sealed partial class Fibo2RecipePipeline
             images[0] = Fibo2EditImages.GreyOut(images[0], mask);
         }
 
-        using Fibo2EditImages.Prepared prepared = Fibo2EditImages.Prepare(images, width, height, support.Processor, support.VisionFactor);
+        using Fibo2EditImages.Prepared prepared = Fibo2EditImages.Prepare(images, width, height, support.Processor, support.VisionFactor,
+            pilResampling: rmbg3);
         string editJson = Fibo2EditPrompt.Build(rmbg3 ? Rmbg3Matte.Instruction : request.Prompt, images.Length);
         int[] conditional = Fibo2EditPrompt.Tokenize(_tokenizer, editJson, prepared.PadCounts);
         int[] unconditional = Fibo2PromptTemplate.Tokenize(_tokenizer, Fibo2PromptTemplate.NullCaption);
@@ -105,7 +106,7 @@ public sealed partial class Fibo2RecipePipeline
         int? seed = RecipeRequestMapper.MapSeed(request.Seed);
         Action<GenerationProgress> bridge = RecipeProgressAdapter.Create(progress, cancel, totalSteps: steps);
         (byte[] rgb, int outWidth, int outHeight, int usedSeed) = _pipeline.GenerateEdit(edit, unconditional, width, height, steps, guidance,
-            shift, seed, bridge);
+            shift, seed, bridge, exactDecode: rmbg3, seededNoise: rmbg3 ? Rmbg3Matte.Noise : null);
         return new ImageResult
         {
             Rgb = rgb,

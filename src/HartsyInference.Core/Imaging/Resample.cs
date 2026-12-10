@@ -35,6 +35,39 @@ public static class Resample
             BuildWeights(srcW, dstW, a, antialias), BuildWeights(srcH, dstH, a, antialias), quantizeU8);
     }
 
+    /// <summary>Resizes interleaved 8-bit pixels by pixel-area averaging, as OpenCV <c>INTER_AREA</c> does for a shrink: each output pixel is the mean of the source
+    /// area it covers, partial pixels weighted by their overlap, rounded to the nearest 8-bit value (ties to even). An enlargement averages the one or two source pixels
+    /// under each output pixel, which is not what OpenCV's area mode does there (it falls back to bilinear); use <see cref="BicubicHwc8"/> to enlarge.</summary>
+    public static void AreaHwc8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH)
+    {
+        ValidateArgs(src.Length, srcW, srcH, dst.Length, dstW, dstH, channels);
+        double scaleX = (double)srcW / dstW, scaleY = (double)srcH / dstH;
+        double[] sums = new double[channels];
+        for (int oy = 0; oy < dstH; oy++)
+        {
+            double y0 = oy * scaleY, y1 = Math.Min((oy + 1) * scaleY, srcH);
+            for (int ox = 0; ox < dstW; ox++)
+            {
+                double x0 = ox * scaleX, x1 = Math.Min((ox + 1) * scaleX, srcW);
+                Array.Clear(sums);
+                double total = 0;
+                for (int y = (int)y0; y < Math.Ceiling(y1); y++)
+                {
+                    double weightY = Math.Min(y + 1, y1) - Math.Max(y, y0);
+                    for (int x = (int)x0; x < Math.Ceiling(x1); x++)
+                    {
+                        double weight = weightY * (Math.Min(x + 1, x1) - Math.Max(x, x0));
+                        long at = ((long)y * srcW + x) * channels;
+                        for (int c = 0; c < channels; c++) sums[c] += weight * src[(int)at + c];
+                        total += weight;
+                    }
+                }
+                long to = ((long)oy * dstW + ox) * channels;
+                for (int c = 0; c < channels; c++) dst[(int)to + c] = (byte)Math.Clamp((int)Math.Round(sums[c] / total, MidpointRounding.ToEven), 0, 255);
+            }
+        }
+    }
+
     /// <summary>Separable triangle (bilinear) resize of interleaved 8-bit pixels with PIL <c>BILINEAR</c> semantics,
     /// which is what torchvision <c>Resize</c> applies to PIL images: antialiased (kernel stretched by the downscale
     /// factor) when <paramref name="antialias"/> is set, half-pixel centers, border taps clipped and renormalized.
@@ -168,15 +201,63 @@ public static class Resample
     /// <summary>PIL's <c>Image.resize(..., LANCZOS)</c> for interleaved 8-bit pixels, reproduced in its integer arithmetic:
     /// double-precision taps normalized per output pixel, converted to 22-bit fixed point, a horizontal pass rounded and clipped
     /// to 8 bits, then the vertical pass. A pass whose size does not change is skipped, as PIL skips it.</summary>
-    public static void LanczosPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH)
+    public static void LanczosPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 3.0, PilLanczos);
+
+    /// <summary>PIL's <c>Image.resize(size, LANCZOS, box=...)</c>: the source region <paramref name="box"/> (left, top, right, bottom in
+    /// source pixels, fractional allowed; PIL passes it to C as single precision) is resampled to the destination size. The filter is
+    /// centred on the box, but taps near its edges still read the pixels just outside it, as PIL's do. <c>ImageOps.fit</c> crops this way.</summary>
+    public static void LanczosPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
+        (float Left, float Top, float Right, float Bottom) box)
+    {
+        if (!(box.Left >= 0 && box.Top >= 0 && box.Right <= srcW && box.Bottom <= srcH && box.Right > box.Left && box.Bottom > box.Top))
+        {
+            throw new ArgumentOutOfRangeException(nameof(box), box, $"The box must lie inside the {srcW}x{srcH} source and not be empty.");
+        }
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, box, 3.0, PilLanczos);
+    }
+
+    /// <summary>PIL's <c>Image.resize(..., BICUBIC)</c> (the <c>a = -0.5</c> cubic, support 2) for interleaved 8-bit pixels, in the same
+    /// integer arithmetic as <see cref="LanczosPil8"/>. <c>Image.thumbnail</c> resizes this way too when its pre-shrink (<c>reducing_gap</c>) does not apply.</summary>
+    public static void BicubicPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 2.0, static x => CubicKernel(x, -0.5));
+
+    private static void ResizePil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
+        (float Left, float Top, float Right, float Bottom) box, double supportRadius, Func<double, double> kernel)
     {
         ValidateArgs(src.Length, srcW, srcH, dst.Length, dstW, dstH, channels);
-        byte[]? horizontal = null;
-        ReadOnlySpan<byte> rows = src;
-        if (dstW != srcW)
+        // Pillow (Resample.c, ImagingResampleInner) runs a pass only when its axis changes: a new size, or a box that is not the whole axis
+        // (its right/bottom edge compared with the destination size, as Pillow does).
+        bool needHorizontal = dstW != srcW || box.Left != 0 || box.Right != dstW;
+        bool needVertical = dstH != srcH || box.Top != 0 || box.Bottom != dstH;
+        // It runs the vertical pass first when the height shrinks by more than twice what the width does, so that the horizontal pass has
+        // fewer rows; the 8-bit rounding between the passes makes the order visible in the output.
+        bool horizontalFirst = !(srcH - dstH > 0 && srcH - dstH > (srcW - dstW) * 2);
+        ReadOnlySpan<byte> pixels = src;
+        int width = srcW, height = srcH;
+        foreach (bool horizontal in horizontalFirst ? new[] { true, false } : new[] { false, true })
         {
-            (int[] xStart, int[] xCount, int[] xWeights, int xTaps) = BuildPilLanczosWeights(srcW, dstW);
-            horizontal = new byte[srcH * dstW * channels];
+            if (horizontal ? !needHorizontal : !needVertical)
+            {
+                continue;
+            }
+            int outW = horizontal ? dstW : width, outH = horizontal ? height : dstH;
+            pixels = ResamplePassPil8(pixels, width, height, channels, outW, outH, horizontal,
+                horizontal ? (box.Left, box.Right) : (box.Top, box.Bottom), supportRadius, kernel);
+            (width, height) = (outW, outH);
+        }
+        pixels.CopyTo(dst);
+    }
+
+    /// <summary>One PIL resample pass over interleaved 8-bit pixels: the taps of one axis over the source span <paramref name="span"/> in 22-bit
+    /// fixed point, rounded and clipped to 8 bits.</summary>
+    private static byte[] ResamplePassPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, int dstW, int dstH, bool horizontal,
+        (float In0, float In1) span, double supportRadius, Func<double, double> kernel)
+    {
+        byte[] result = new byte[(long)dstW * dstH * channels];
+        if (horizontal)
+        {
+            (int[] start, int[] count, int[] weights, int taps) = BuildPilWeights(srcW, span.In0, span.In1, dstW, supportRadius, kernel);
             for (int y = 0; y < srcH; y++)
             {
                 ReadOnlySpan<byte> row = src.Slice(y * srcW * channels, srcW * channels);
@@ -185,20 +266,15 @@ public static class Resample
                     for (int c = 0; c < channels; c++)
                     {
                         int acc = PilRounding;
-                        for (int t = 0; t < xCount[x]; t++)
-                            acc += row[(xStart[x] + t) * channels + c] * xWeights[x * xTaps + t];
-                        horizontal[(y * dstW + x) * channels + c] = PilClip8(acc);
+                        for (int t = 0; t < count[x]; t++)
+                            acc += row[(start[x] + t) * channels + c] * weights[x * taps + t];
+                        result[(y * dstW + x) * channels + c] = PilClip8(acc);
                     }
                 }
             }
-            rows = horizontal;
+            return result;
         }
-        if (dstH == srcH)
-        {
-            rows.CopyTo(dst);
-            return;
-        }
-        (int[] yStart, int[] yCount, int[] yWeights, int yTaps) = BuildPilLanczosWeights(srcH, dstH);
+        (int[] yStart, int[] yCount, int[] yWeights, int yTaps) = BuildPilWeights(srcH, span.In0, span.In1, dstH, supportRadius, kernel);
         for (int y = 0; y < dstH; y++)
         {
             for (int x = 0; x < dstW; x++)
@@ -207,11 +283,12 @@ public static class Resample
                 {
                     int acc = PilRounding;
                     for (int t = 0; t < yCount[y]; t++)
-                        acc += rows[((yStart[y] + t) * dstW + x) * channels + c] * yWeights[y * yTaps + t];
-                    dst[(y * dstW + x) * channels + c] = PilClip8(acc);
+                        acc += src[((yStart[y] + t) * dstW + x) * channels + c] * yWeights[y * yTaps + t];
+                    result[(y * dstW + x) * channels + c] = PilClip8(acc);
                 }
             }
         }
+        return result;
     }
 
     /// <summary>Two-pass separable filter over interleaved 8-bit pixels: horizontal into an F32 intermediate, then vertical.</summary>
@@ -329,13 +406,16 @@ public static class Resample
         return (starts, counts, weights, taps);
     }
 
-    /// <summary>PIL <c>precompute_coeffs</c> plus <c>normalize_coeffs_8bpc</c> for its Lanczos filter: taps in double, normalized by
-    /// their sum, then scaled to <see cref="PilPrecisionBits"/>-bit fixed point rounding half away from zero.</summary>
-    private static (int[] Starts, int[] Counts, int[] Weights, int Taps) BuildPilLanczosWeights(int srcLen, int dstLen)
+    /// <summary>PIL <c>precompute_coeffs</c> plus <c>normalize_coeffs_8bpc</c> over the source span <c>[in0, in1)</c>: taps in double,
+    /// normalized by their sum, then scaled to <see cref="PilPrecisionBits"/>-bit fixed point rounding half away from zero. The span is
+    /// single precision and its width is taken in single precision, as PIL's C code does.</summary>
+    private static (int[] Starts, int[] Counts, int[] Weights, int Taps) BuildPilWeights(int srcLen, float in0, float in1, int dstLen,
+        double supportRadius, Func<double, double> kernel)
     {
-        double scale = (double)srcLen / dstLen;
+        float width = in1 - in0;
+        double scale = (double)width / dstLen;
         double filterScale = Math.Max(scale, 1.0);
-        double support = 3.0 * filterScale;
+        double support = supportRadius * filterScale;
         int taps = (int)Math.Ceiling(support) * 2 + 1;
         int[] starts = new int[dstLen];
         int[] counts = new int[dstLen];
@@ -344,13 +424,13 @@ public static class Resample
         double inverseScale = 1.0 / filterScale;
         for (int i = 0; i < dstLen; i++)
         {
-            double center = (i + 0.5) * scale;
+            double center = in0 + (i + 0.5) * scale;
             int lo = Math.Max((int)(center - support + 0.5), 0);
             int count = Math.Min((int)(center + support + 0.5), srcLen) - lo;
             double sum = 0.0;
             for (int t = 0; t < count; t++)
             {
-                k[t] = PilLanczos((t + lo - center + 0.5) * inverseScale);
+                k[t] = kernel((t + lo - center + 0.5) * inverseScale);
                 sum += k[t];
             }
             for (int t = 0; t < count; t++)

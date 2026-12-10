@@ -14,6 +14,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// step and window, with KV recompute on, so the streamed run loads and releases its blocks on every forward, the recompute and the encode passes
 /// included; the second generation reuses the same pipeline and DiT. The pool drains are counted through a fake streaming cache.</summary>
 [Trait("Category", "SyntheticSmoke")]
+[Collection(MovieRollGenerateCollection.Name)]
 public sealed class MovieRollPipelineStreamingTests
 {
     private const int Blocks = 2;

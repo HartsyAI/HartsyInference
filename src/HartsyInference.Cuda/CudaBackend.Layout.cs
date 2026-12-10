@@ -59,7 +59,9 @@ public sealed partial class CudaBackend
         {
             pIn = GpuTransferHelper.CopyToDevice(input);
             nuint outBytes = GpuTransferHelper.ByteSize(output);
-            pOut = fresh ? GpuTransferHelper.AllocateDevice(outBytes) : GpuTransferHelper.CopyToDevice(output);
+            // A scatter into part of the output keeps the rest, so the output's current contents come along: its cached device buffer, a zero-filled one when it was never touched on the host
+            // (no upload of zeros), else an upload. Accumulate needs the current contents too.
+            pOut = fresh ? GpuTransferHelper.AllocateDevice(outBytes) : GpuTransferHelper.CopyToDeviceForPartialWrite(output, _stream.Handle);
             switch (op)
             {
                 case LayoutOp.Copy: _kernels!.LaunchCopyStrided(pOut, pIn, strided, _stream.Handle); break;

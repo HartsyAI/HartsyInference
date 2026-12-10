@@ -57,9 +57,10 @@ download path and no repo LICENSE file, so there is nothing to repack. Its code 
 
 ## Open questions
 
-- Real-weight parity against the diffusers pipeline (and ComfyUI) on saved noise: token ids, text taps, reference latents, the sigma list, per-step velocity,
-  the decoded picture and the 8-bit matte. Nothing has run on real weights or a GPU, and neither has the Fibo 2.0 edit path it uses.
-- Whether `Fibo2EditImages` (ComfyUI's crop and 768 px grid) equals diffusers' `image_processor.py` to a few 8-bit levels.
+- Real-weight parity against the diffusers pipeline (and ComfyUI) on saved noise beyond one photo. On 2026-12-03 one photo was compared stage by stage (velocity 1.2 to 1.6 %,
+  matte Pearson 0.9995) against a conversion of the ungated Comfy weights, not the gated original, and the CPU-checkable stages were compared too:
+  [RMBG3_EVALUATION.md](RMBG3_EVALUATION.md). No pass line is set.
+- RMBG 3.0 prepares its images as diffusers' `image_processor.py` does (PIL Lanczos cover-crop, PIL thumbnail and bicubic, `Fibo2EditImages.Prepare(pilResampling: true)`), byte-equal on the CPU fixture: RMBG3_EVALUATION.md. Fibo 2.0's other builds keep ComfyUI's bicubic form, unverified against either reference.
 - Memory and speed on a 12 GB card; the int8 ConvRot kernels on sm_86.
 - The `bria-fibo` licence name against the CC BY-NC 4.0 text.
 - `ImageRequest.RemoveBackgroundModel = rmbg3` runs after the generating pipeline's lease is released (`ImagesService`), so the 8B matter can load; whether the

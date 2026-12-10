@@ -2,11 +2,13 @@ using Xunit;
 
 namespace HartsyInference.LLM.Tests.Parity;
 
-/// <summary>A <see cref="FactAttribute"/> reported as skipped (never passed) when no CUDA device opens or the block-op PTX is missing.</summary>
+/// <summary>A <see cref="FactAttribute"/> reported as skipped (never passed) when the CUDA devices it needs do not open. Skips with a reason
+/// rather than returning early, so a one-GPU machine reports a multi-device test as skipped.</summary>
 public sealed class CudaFactAttribute : FactAttribute
 {
-    public CudaFactAttribute()
+    /// <param name="devices">CUDA devices the test needs.</param>
+    public CudaFactAttribute(int devices = 1)
     {
-        if (!DeviceProbe.CudaReady) Skip = $"SKIPPED: no usable CUDA device or block-op PTX ({DeviceProbe.CudaFailure}); GPU check did not run.";
+        Skip = DeviceProbe.CudaSkipReason(devices);
     }
 }

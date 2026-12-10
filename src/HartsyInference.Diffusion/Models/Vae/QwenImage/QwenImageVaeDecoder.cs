@@ -96,12 +96,16 @@ public sealed class QwenImageVaeDecoder : IDisposable
     // 15 upsample stages — built per the fixed schedule above.
     private readonly object[] _upStages;
 
-    // Output head: RMSNorm(96) → SiLU → Conv3D-collapsed-to-2D (3-ch RGB output).
+    // Output head: RMSNorm(96) → SiLU → Conv3D-collapsed-to-2D (3-ch RGB output, 4-ch RGBA for Ming-Image).
     private Tensor? _headGamma;
-    private Tensor? _headConvWeight;  // [3, 96, 3, 3] (from [3, 96, 3, 3, 3])
+    private Tensor? _headConvWeight;  // [OutChannels, 96, 3, 3] (from [OutChannels, 96, 3, 3, 3])
     private Tensor? _headConvBias;
 
     private int _disposed;
+
+    /// <summary>Output channels, read from the head conv weight: 3 for Qwen-Image's RGB head, 4 for Ming-Image's RGBA head.
+    /// Returns 3 before weights are loaded (the RGB default); the decode paths require loaded weights.</summary>
+    public int OutChannels => _headConvWeight is null ? 3 : (int)_headConvWeight.Shape[0];
 
     public QwenImageVaeDecoder(VaeConfig config)
     {
@@ -264,7 +268,7 @@ public sealed class QwenImageVaeDecoder : IDisposable
 
         int finalH = (int)headSilu.Shape[2];
         int finalW = (int)headSilu.Shape[3];
-        TensorShape rgbShape = new TensorShape(batch, 3, finalH, finalW);
+        TensorShape rgbShape = new TensorShape(batch, OutChannels, finalH, finalW);
         Tensor rgb = new Tensor(rgbShape, DType.F32);
         backend.Conv2D(rgb, headSilu, _headConvWeight!, _headConvBias, strideH: 1, strideW: 1, padH: 1, padW: 1);
         headSilu.Dispose();
@@ -347,7 +351,7 @@ public sealed class QwenImageVaeDecoder : IDisposable
         DType weightDtype = EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32;
         return VaeTileAccumulator.Decode(backend, latent, tileLatentSize, overlapLatent, weightDtype, SpatialScale,
             t => Decode(backend, t),
-            (h, w) => EstimateWorkspaceBytes(h, w));
+            (h, w) => EstimateWorkspaceBytes(h, w), OutChannels);
     }
 
     /// <summary>Peak device bytes of a full decode at this latent size: the worst conv workspace (banded at

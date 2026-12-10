@@ -68,6 +68,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
             keyGroups.Add(g with { Start = g.Start + past, End = g.End + past });
         }
         KeyRangeSegment[] segments = DuoMask.Segments(DuoMask.Build(layout.Groups, keyGroups, DuoAttentionMode.Causal), seq, past + seq);
+        int[]? adalnRows = DuoAdalnTableRows(times);
 
         using Tensor tEmb = BuildTimeEmbedding(backend, times);
         using Tensor modIndex = BuildDuoModulationIndex(layout);
@@ -77,9 +78,10 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
         Tensor stream = BuildDuoStream(backend, layout, refinerGroups, DuoAttentionMode.Causal, textStates, videoRows, audioRows,
             hidden, layout.TextRows.Length, layout.VideoRows.Length, layout.AudioRows.Length);
-        // The rows this forward keeps for a commit, per block, as head-major device tensors the commit slices and then frees.
-        Tensor?[] keptKeys = new Tensor?[_config.NumLayers];
-        Tensor?[] keptValues = new Tensor?[_config.NumLayers];
+        // Sliced as each block finishes and its full keys and values freed, so a commit holds one copy of the rows it keeps.
+        List<DuoGroup> keptGroups = commit ? layout.Groups.Where(g => IsRetained(g.Kind)).ToList() : [];
+        List<(Tensor Keys, Tensor Values)>?[] kept = new List<(Tensor Keys, Tensor Values)>?[_config.NumLayers];
+        bool committed = false;
         try
         {
             for (int i = 0; i < _config.NumLayers; i++)
@@ -93,10 +95,25 @@ public sealed unsafe partial class MiniMaxH3Transformer
                     {
                         Tensor attn = CachedAttention(backend, x, $"{p}.attn", cos, sin, cache.Store, block, segments, commit,
                             out Tensor? keys, out Tensor? values);
-                        keptKeys[block] = keys;
-                        keptValues[block] = values;
+                        if (commit)
+                        {
+                            try
+                            {
+                                kept[block] = cache.SliceGroups(keys!, values!, keptGroups);
+                            }
+                            catch
+                            {
+                                attn.Dispose();
+                                throw;
+                            }
+                            finally
+                            {
+                                keys!.Dispose();
+                                values!.Dispose();
+                            }
+                        }
                         return attn;
-                    }));
+                    }), adalnRows);
             }
 
             (Tensor video, Tensor? audio) = DuoHead(backend, stream, tEmb, layout, times.Length, audioRows is not null);
@@ -104,7 +121,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
             {
                 try
                 {
-                    cache.Commit(keptKeys!, keptValues!, layout.Groups.Where(g => IsRetained(g.Kind)).ToList());
+                    committed = true;
+                    cache.CommitSliced(kept!, keptGroups);
                 }
                 catch
                 {
@@ -118,13 +136,10 @@ public sealed unsafe partial class MiniMaxH3Transformer
         finally
         {
             stream.Dispose();
-            foreach (Tensor? kept in keptKeys)
+            // A commit takes the slices, also when it throws; a forward that failed before it frees them here.
+            if (!committed)
             {
-                kept?.Dispose();
-            }
-            foreach (Tensor? kept in keptValues)
-            {
-                kept?.Dispose();
+                DuoStreamCache.DisposeSlices(kept);
             }
         }
     }

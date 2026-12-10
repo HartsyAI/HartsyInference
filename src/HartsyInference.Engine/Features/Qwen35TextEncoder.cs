@@ -254,20 +254,11 @@ public sealed class Qwen35TextEncoder : IMultimodalFinalHiddenStateEncoder, IDis
         try
         {
             backend.PreloadWeights(vision.Encoder.EnumerateWeights());
-            int merge = vision.Config.SpatialMergeSize;
             for (; done < images.Count; done++)
             {
                 Tensor image = images[done];
                 Tensor rgb = image.Reshape(new TensorShape(3, image.Shape[2], image.Shape[3]));
-                (Tensor pixels, int gridT, int gridH, int gridW) = vision.Processor.Preprocess(rgb);
-                Qwen3VlVisionEncoder.VisionOutput output;
-                using (pixels)
-                {
-                    output = vision.Encoder.Forward(backend, pixels, gridT, gridH, gridW);
-                }
-                foreach (Tensor tap in output.DeepstackFeatures) tap?.Dispose();
-                tokens[done] = output.MergedTokens;
-                grids[done] = new MRopeImageGrid(gridT, gridH / merge, gridW / merge);
+                (tokens[done], grids[done]) = vision.EncodeImage(backend, rgb);
             }
             backend.Sync();
             foreach (Tensor t in tokens) _ = t.DataPointer;

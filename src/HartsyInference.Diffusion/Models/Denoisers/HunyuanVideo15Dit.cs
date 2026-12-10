@@ -359,12 +359,12 @@ public sealed unsafe class HunyuanVideo15Dit : IDisposable, IStreamableDenoiser
                     break;
                 }
 
-                (Tensor Keys, Tensor Values)? history = cache.Get(layer);
+                KvHistory? history = cache.GetHistory(layer);
                 int cachedFrames = cache.FrameRanges(layer).Sum(range => range.End - range.Start);
                 float[] positions = HunyuanImagePosEmbed.GridRows([cachedFrames + frames, height, width]);
 
                 MovieRollWindowOutput output = _blocks[i].ForwardWindow(backend, img!, txt, txtTemb, frameTemb!, layout, _rope, positions,
-                    history?.Keys, history?.Values, returnKv: encode);
+                    history, returnKv: encode);
                 // The output takes over the image and text streams before any cache write can throw, so nothing leaks on that path.
                 Tensor nextImg = output.Image;
                 Tensor? nextTxt = output.Text;
@@ -450,7 +450,7 @@ public sealed unsafe class HunyuanVideo15Dit : IDisposable, IStreamableDenoiser
 
         // Checked before the cache is cleared, and against what this pass keeps, so a refusal leaves the cache as it was and no later layer
         // write can exceed the budget.
-        cache.RequireFits(RecomputeBytes(chunkFrames, frames, fullHistoryBlocks, height, width));
+        cache.RequireFits(RecomputeBytes(chunkFrames, frames, fullHistoryBlocks, height, width, cache.StorageDType));
         cache.SoftClear();
         using Tensor image = EmbedImage(backend, latent, null, frames * perFrame);
         Tensor[]? chunks = null;
@@ -573,9 +573,9 @@ public sealed unsafe class HunyuanVideo15Dit : IDisposable, IStreamableDenoiser
     }
 
     /// <summary>The K and V bytes a recompute keeps: full-history blocks keep every frame, sink-recent blocks keep the sink chunk and the most recent chunk.</summary>
-    private long RecomputeBytes(int[] chunkFrames, int frames, int fullHistoryBlocks, int height, int width)
+    private long RecomputeBytes(int[] chunkFrames, int frames, int fullHistoryBlocks, int height, int width, DType storage)
     {
-        long perLayerFrame = MovieRollKvCache.BytesPerFrame(1, height, width, _config.HiddenSize);
+        long perLayerFrame = MovieRollKvCache.BytesPerFrame(1, height, width, _config.HiddenSize, storage);
         int sinkRecentFrames = chunkFrames[0] + (chunkFrames.Length > 1 ? chunkFrames[^1] : 0);
         return (fullHistoryBlocks * (long)frames + (long)(_blocks.Length - fullHistoryBlocks) * sinkRecentFrames) * perLayerFrame;
     }
@@ -982,6 +982,9 @@ public sealed unsafe class HunyuanVideo15Dit : IDisposable, IStreamableDenoiser
 
     private static Tensor F32(IReadOnlyDictionary<string, Tensor> w, string key) =>
         w.TryGetValue(key, out Tensor? tensor) ? TensorCasts.EnsureF32(tensor) : throw new KeyNotFoundException($"HunyuanVideo-1.5 DiT is missing '{key}'.");
+
+    /// <summary>Frees the RoPE tables this DiT placed on <paramref name="backend"/> (see <see cref="HunyuanImageRope.ReleaseDeviceTables"/>); the next forward places them again.</summary>
+    public void ReleaseRopeTables(IBackend backend) => _rope.ReleaseDeviceTables(backend);
 
     /// <inheritdoc/>
     public void Dispose()

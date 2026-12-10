@@ -46,7 +46,7 @@ verify() {
   for entry in "${WEIGHTS[@]}"; do
     IFS="|" read -r path bytes sha <<< "$entry"
     if [ ! -f "$path" ]; then echo "MISSING $path"; failed=1; continue; fi
-    got_bytes=$(stat -c %s "$path")
+    got_bytes=$(stat -L -c %s "$path")
     if [ "$got_bytes" != "$bytes" ]; then echo "SIZE $path: $got_bytes, expected $bytes"; failed=1; continue; fi
     got_sha=$(sha256sum "$path" | cut -c1-64)
     if [ "$got_sha" != "$sha" ]; then echo "SHA256 $path"; failed=1; continue; fi

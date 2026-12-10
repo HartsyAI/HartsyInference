@@ -54,6 +54,18 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
     /// <summary>The geometry.</summary>
     public LongCatConfig Config => _config;
 
+    /// <summary>Whether the blocks' self-attention may narrow to F16 (see <see cref="LongCatBlock.AllowF16Attention"/>). False by default; set before
+    /// <see cref="LoadWeights"/>, which builds the attention layers.</summary>
+    internal bool AllowF16Attention
+    {
+        get => _blocks.Length > 0 && _blocks[0].AllowF16Attention;
+        set
+        {
+            foreach (LongCatBlock block in _blocks)
+                block.AllowF16Attention = value;
+        }
+    }
+
     /// <summary>Receives named intermediate stages (<c>x_embedder</c>, <c>t_embedder</c>, <c>y_embedder</c>, <c>rope_cos</c>,
     /// <c>blockN.*</c>, <c>final_layer</c>, <c>velocity</c>) when set.</summary>
     public Action<string, Tensor>? Probe { get; set; }

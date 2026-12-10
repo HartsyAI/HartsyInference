@@ -14,7 +14,7 @@ public sealed record DuoDecodedBlock(int Block, int Frames, int Height, int Widt
 /// and crop logic with a fake; <see cref="ForH3"/> wires the released H3 decoder.
 /// <para>The decoder returns <c>[1, 3, F, H, W]</c> pixels in [-1, 1], as <see cref="MiniMaxH3VideoVaeDecoder.Decode"/> does. Upstream's
 /// ImageNet denormalize then clamp to [0, 1] is the same map as <c>(x + 1) / 2</c> clamped, so RGB is <c>round(255 · clamp((x + 1) / 2))</c>,
-/// with round-half-to-even as torch does. This equivalence is derived; parity against upstream is not run.</para></summary>
+/// with round-half-to-even as torch does. Checked against upstream's native backend on a tiny decoder (<c>DuoCodecStreamParityTests</c>).</para></summary>
 public sealed class DuoVideoStreamDecoder : IDisposable
 {
     private const int Channels = 24;
@@ -30,6 +30,12 @@ public sealed class DuoVideoStreamDecoder : IDisposable
     private int _width;
     private bool _ended;
     private bool _disposed;
+
+    /// <summary>Whether the next <see cref="OnChunk"/> runs the decoder (every chunk but the first does).</summary>
+    internal bool NextChunkDecodes => DuoVideoDecodePlan.OnChunk(_received) is not null;
+
+    /// <summary>Whether <see cref="End"/> runs the decoder (it does once a chunk arrived).</summary>
+    internal bool EndDecodes => _received > 0;
 
     /// <summary>Chunks held between calls: at most two. A call briefly holds the new chunk as well, and removes it if the decode throws.</summary>
     internal int RetainedChunks => _recent.Count;

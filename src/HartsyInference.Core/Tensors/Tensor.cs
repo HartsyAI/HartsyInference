@@ -285,7 +285,11 @@ public sealed unsafe class Tensor : IDisposable
         Device = device;
         _byteSize = dtype.ComputeByteCount(shape.ElementCount);
         _ownsLazy = true;
+        LifetimeProbe?.OnCreated(this);
     }
+
+    /// <summary>Test seam, null in production; see <see cref="TensorLifetimeProbe"/>. A plain static field: reading it is one load.</summary>
+    internal static TensorLifetimeProbe? LifetimeProbe;
 
     /// <summary>Creates a tensor that borrows memory from an external pointer (e.g., mmap'd weights).</summary>
     public Tensor(void* dataPointer, TensorShape shape, DType dtype, DeviceKind device = default)
@@ -304,6 +308,9 @@ public sealed unsafe class Tensor : IDisposable
 
     /// <summary>The owner object (if any) kept alive for this tensor's lifetime. See <see cref="SetKeepAlive"/>.</summary>
     internal object? KeepAliveOwner => _keepAlive;
+
+    /// <summary>The address a borrowed tensor views, read without the host sync <see cref="DataPointer"/> runs; 0 for owned storage not yet allocated.</summary>
+    internal nint BorrowedAddress => _ownsLazy ? 0 : _dataPointer;
 
     /// <summary>The device write of a view that this tensor's host bytes do not show yet, 0 when none. An id, not the view: a reference would keep
     /// an abandoned view, and its device buffer, alive as long as its owner. See <see cref="MarkViewedOwnersStale"/>.</summary>
@@ -400,6 +407,20 @@ public sealed unsafe class Tensor : IDisposable
     /// <remarks>True even before the lazy host buffer is allocated, since it reflects how the tensor was constructed.</remarks>
     public bool OwnsMemory => _ownsLazy;
 
+    /// <summary>True while this tensor owns its memory lazily, no host buffer has ever been allocated for it, and no backend holds a device copy that was written since: nothing has read or
+    /// written it anywhere, so its contents are exactly the zeros the first host access would see (<see cref="EnsureHostBuffer"/> zeroes). A tensor last written on ANOTHER backend (a second
+    /// device, CFG-parallel, Vulkan) has no host buffer either but carries a pending sync callback or an extra binding: its device copy is the data, so it is not "never materialised" and a
+    /// host read would copy that copy back first. A backend uses this to give a never-materialised tensor a zero-filled device buffer instead of uploading those zeros.</summary>
+    internal bool HostStorageNeverMaterialized
+    {
+        get
+        {
+            if (_dataPointer != 0 || !_ownsLazy || _disposed || _gpuSyncCallback is not null || _gpuDisposeCallback is not null || _staleBehindWrite != 0) return false;
+            lock (this)
+                return _extraGpuBindings is not { Count: > 0 } && _gpuSyncCallback is null;
+        }
+    }
+
     /// <summary>Ensures the owned host buffer exists (zeroed on first call) and returns its pointer; borrowed tensors return as-is.</summary>
     /// <remarks>This is the single lazy-allocation chokepoint: GPU activations that are never read on the host
     /// skip it entirely and so never allocate host memory. The CUDA D2H sync callback also calls this to obtain a
@@ -412,6 +433,7 @@ public sealed unsafe class Tensor : IDisposable
             return (void*)ptr;
         if (_disposed || !_ownsLazy)
             throw new ObjectDisposedException(nameof(Tensor));
+        LifetimeProbe?.OnMaterializing(this);
         NativeBuffer buffer = new NativeBuffer((nuint)_byteSize);
         _ownedBuffer = buffer;
         ptr = (nint)buffer.Pointer;
@@ -605,6 +627,7 @@ public sealed unsafe class Tensor : IDisposable
             _dataPointer = 0;
             _keepAlive = result;
         }
+        LifetimeProbe?.OnDisposed(this, alreadyDisposed: false);
     }
 
     /// <summary>Creates a view over the same bytes under a different dtype and shape — no copy, no reinterpretation of the bytes themselves, only of what they are declared to mean.</summary>
@@ -1062,6 +1085,7 @@ public sealed unsafe class Tensor : IDisposable
     /// <summary>Frees owned memory via atomic pointer exchange; frees cached GPU data (on every owning backend) without D2H copy. Borrowed tensors are no-ops. Every independent owner is attempted even if an earlier backend callback fails; the first cleanup error is rethrown only after the host buffer is released.</summary>
     public void Dispose()
     {
+        LifetimeProbe?.OnDisposed(this, _disposed);
         Action? gpuDispose;
         GpuBinding[]? extras;
         lock (this)

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Audio;
@@ -14,6 +15,12 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
 
     /// <summary>Optional score-transcription delegate; left null by every model but SheetSage2.</summary>
     internal Func<IBackend, float[], AudioRequest, ScoreTranscriptResult>? Scored { get; init; }
+
+    /// <summary>Lists the model's device weights; null for a model that does not list them.</summary>
+    internal Func<IEnumerable<Tensor>>? WeightSource { get; init; }
+
+    /// <inheritdoc/>
+    public IEnumerable<Tensor> Weights => WeightSource?.Invoke() ?? [];
 
     /// <inheritdoc/>
     public string Transcribe(IBackend backend, float[] audioMono, AudioRequest request) => transcribe(backend, audioMono, request);

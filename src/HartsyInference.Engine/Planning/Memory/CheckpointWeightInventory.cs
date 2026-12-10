@@ -33,7 +33,18 @@ internal sealed class CheckpointWeightInventory
         @"(?:^|\.)(blocks|transformer_blocks|double_blocks|single_blocks|single_transformer_blocks|joint_blocks|layers)\.(\d+)\.",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    /// <summary>Token-embedding tables the text-encoder loaders copy to F32, by the key suffixes their checkpoints use.</summary>
+    private static readonly string[] EmbeddingSuffixes =
+        ["embed_tokens.weight", "shared.weight", "token_embedding.weight", "wte.weight", "word_embeddings.weight"];
+
     private readonly Dictionary<MemoryComponent, Dictionary<DType, DTypeBucket>> _buckets = [];
+
+    /// <summary>Packed U8 <c>.weight</c> tensors and the <c>.weight_scale</c> names seen, to tell NVFP4 groups from plain U8.</summary>
+    private readonly Dictionary<MemoryComponent, Dictionary<string, long>> _packedCandidates = [];
+
+    private readonly HashSet<string> _blockScaleNames = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<MemoryComponent, long> _embeddingElements = [];
 
     private CheckpointWeightInventory()
     {
@@ -44,6 +55,9 @@ internal sealed class CheckpointWeightInventory
 
     /// <summary>On-disk bytes of the denoiser's repeated blocks.</summary>
     public long DenoiserBlockBytes { get; private set; }
+
+    /// <summary>On-disk bytes of the largest of those blocks; zero when none was recognised.</summary>
+    public long DenoiserWidestBlockBytes { get; private set; }
 
     /// <summary>Whether any weight was attributed to <paramref name="component"/>.</summary>
     public bool Has(MemoryComponent component) => _buckets.ContainsKey(component);
@@ -62,7 +76,7 @@ internal sealed class CheckpointWeightInventory
     {
         ArgumentNullException.ThrowIfNull(files);
         CheckpointWeightInventory inventory = new();
-        HashSet<(string Group, int Index)> blocks = [];
+        Dictionary<(string Group, int Index), long> blocks = [];
         foreach ((IEnumerable<SafeTensorDescriptor> descriptors, MemoryComponent defaultComponent) in files)
         {
             foreach (SafeTensorDescriptor descriptor in descriptors)
@@ -76,12 +90,14 @@ internal sealed class CheckpointWeightInventory
                 Match block = BlockKey.Match(descriptor.Name);
                 if (block.Success)
                 {
-                    blocks.Add((block.Groups[1].Value, int.Parse(block.Groups[2].ValueSpan, CultureInfo.InvariantCulture)));
+                    (string, int) id = (block.Groups[1].Value, int.Parse(block.Groups[2].ValueSpan, CultureInfo.InvariantCulture));
+                    blocks[id] = blocks.GetValueOrDefault(id) + descriptor.ByteLength;
                     inventory.DenoiserBlockBytes += descriptor.ByteLength;
                 }
             }
         }
         inventory.DenoiserBlockCount = blocks.Count;
+        inventory.DenoiserWidestBlockBytes = blocks.Count == 0 ? 0 : blocks.Values.Max();
         return inventory;
     }
 
@@ -95,7 +111,9 @@ internal sealed class CheckpointWeightInventory
     /// cannot hold packed — and every non-matrix quantized tensor, which no GEMM reads — are widened to F16.</summary>
     /// <param name="supportsResidentQuant">The target backend's <c>SupportsResidentQuant</c>; always-true sizes the
     /// weights as stored.</param>
-    public long ResidentBytes(MemoryComponent component, Func<DType, bool> supportsResidentQuant)
+    /// <param name="loadedAs">The dtype a stored float tensor is held in after load, when the recipe narrows on load; null
+    /// sizes it as stored.</param>
+    public long ResidentBytes(MemoryComponent component, Func<DType, bool> supportsResidentQuant, Func<DType, DType>? loadedAs = null)
     {
         ArgumentNullException.ThrowIfNull(supportsResidentQuant);
         if (!_buckets.TryGetValue(component, out Dictionary<DType, DTypeBucket>? byDtype))
@@ -107,7 +125,8 @@ internal sealed class CheckpointWeightInventory
         {
             if (!dtype.IsQuantized)
             {
-                total += bucket.StoredBytes;
+                DType loaded = loadedAs?.Invoke(dtype) ?? dtype;
+                total += loaded == dtype ? bucket.StoredBytes : loaded.ComputeByteCount(bucket.MatrixElements + bucket.NonMatrixElements);
                 continue;
             }
             total += supportsResidentQuant(dtype)
@@ -117,21 +136,61 @@ internal sealed class CheckpointWeightInventory
         return total;
     }
 
-    /// <summary>Denoiser bytes that must stay resident while its blocks stream: the shared (non-block) weights plus
-    /// <paramref name="windowBlocks"/> blocks, scaled by the same stored-to-resident ratio as the whole denoiser.
-    /// Equal to the full resident size when no repeated blocks were recognised.</summary>
-    public long DenoiserStreamFloorBytes(Func<DType, bool> supportsResidentQuant, int windowBlocks)
+    /// <summary>Bytes of NVFP4 groups (a U8 <c>.weight</c> with a <c>.weight_scale</c> companion) in <paramref name="component"/>, as stored.</summary>
+    public long Nvfp4PackedBytes(MemoryComponent component) =>
+        _packedCandidates.TryGetValue(component, out Dictionary<string, long>? packed)
+            ? packed.Where(kv => _blockScaleNames.Contains(kv.Key + "_scale")).Sum(kv => kv.Value)
+            : 0;
+
+    /// <summary>The host memory <paramref name="component"/> takes once loaded: owned copies (process commit) and bytes left as views of
+    /// the file (page cache).</summary>
+    /// <param name="copiedAs">The dtype a stored float tensor is copied to at load; a tensor whose dtype it keeps stays mapped. Null copies nothing.</param>
+    /// <param name="nvfp4As">The dtype NVFP4 groups are unpacked to (two values per stored byte); null keeps them packed and mapped.</param>
+    /// <param name="embeddingToF32">Whether a non-F32 token-embedding table is copied to F32, as the text-encoder loaders do.</param>
+    public (long Owned, long Mapped) HostBytes(MemoryComponent component, Func<DType, DType>? copiedAs, DType? nvfp4As, bool embeddingToF32)
     {
-        long resident = ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant);
+        if (!_buckets.TryGetValue(component, out Dictionary<DType, DTypeBucket>? byDtype))
+        {
+            return (0, 0);
+        }
+        long owned = 0, mapped = 0;
+        foreach ((DType dtype, DTypeBucket bucket) in byDtype)
+        {
+            DType copied = dtype.IsQuantized ? dtype : copiedAs?.Invoke(dtype) ?? dtype;
+            if (copied == dtype)
+                mapped += bucket.StoredBytes;
+            else
+                owned += copied.ComputeByteCount(bucket.MatrixElements + bucket.NonMatrixElements);
+        }
+        if (nvfp4As is DType unpacked && Nvfp4PackedBytes(component) is > 0 and long packed)
+        {
+            mapped -= packed;
+            owned += unpacked.ComputeByteCount(2 * packed);
+        }
+        if (embeddingToF32)
+        {
+            owned += 4 * _embeddingElements.GetValueOrDefault(component);
+        }
+        return (owned, Math.Max(0, mapped));
+    }
+
+    /// <summary>Denoiser bytes that must stay resident while its blocks stream: the shared (non-block) weights plus
+    /// <paramref name="windowBlocks"/> blocks at the widest block's size, scaled by the same stored-to-resident ratio as the whole
+    /// denoiser. The widest block, not the average, because that is what the streaming window holds (<c>StreamingWindow.Bytes</c>): a
+    /// Flux-style double block is about twice a single block. Never more than the full resident size, and equal to it when no repeated
+    /// blocks were recognised.</summary>
+    public long DenoiserStreamFloorBytes(Func<DType, bool> supportsResidentQuant, int windowBlocks, Func<DType, DType>? loadedAs = null)
+    {
+        long resident = ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant, loadedAs);
         long stored = StoredBytes(MemoryComponent.Denoiser);
         if (DenoiserBlockCount == 0 || stored == 0)
         {
             return resident;
         }
         long sharedStored = stored - DenoiserBlockBytes;
-        long windowStored = DenoiserBlockBytes / DenoiserBlockCount * Math.Min(windowBlocks, DenoiserBlockCount);
+        long windowStored = DenoiserWidestBlockBytes * Math.Min(windowBlocks, DenoiserBlockCount);
         // Int128 keeps the scale exact: a double loses the low bits of a 20 GB byte count.
-        return (long)((Int128)(sharedStored + windowStored) * resident / stored);
+        return Math.Min(resident, (long)((Int128)(sharedStored + windowStored) * resident / stored));
     }
 
     private static MemoryComponent Classify(string key, MemoryComponent defaultComponent)
@@ -170,6 +229,21 @@ internal sealed class CheckpointWeightInventory
             byDtype[descriptor.DType] = bucket;
         }
         bucket.StoredBytes += descriptor.ByteLength;
+        if (descriptor.DType == DType.U8 && descriptor.Name.EndsWith(".weight", StringComparison.Ordinal))
+        {
+            if (!_packedCandidates.TryGetValue(component, out Dictionary<string, long>? packed))
+                _packedCandidates[component] = packed = new Dictionary<string, long>(StringComparer.Ordinal);
+            packed[descriptor.Name] = descriptor.ByteLength;
+        }
+        else if (descriptor.Name.EndsWith(".weight_scale", StringComparison.Ordinal))
+        {
+            _blockScaleNames.Add(descriptor.Name);
+        }
+        if (descriptor.DType != DType.F32 && !descriptor.DType.IsQuantized
+            && EmbeddingSuffixes.Any(suffix => descriptor.Name.EndsWith(suffix, StringComparison.Ordinal)))
+        {
+            _embeddingElements[component] = _embeddingElements.GetValueOrDefault(component) + descriptor.Shape.ElementCount;
+        }
         if (descriptor.Shape.Rank == 2)
         {
             bucket.MatrixBytes += descriptor.ByteLength;

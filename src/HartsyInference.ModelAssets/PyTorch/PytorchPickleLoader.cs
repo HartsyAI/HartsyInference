@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.IO.MemoryMappedFiles;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ModelAssets.PyTorch;
@@ -228,7 +229,7 @@ public sealed class PytorchPickleLoader : IDisposable
         // Memory-map instead of File.ReadAllBytes: a legacy T5 encoder (e.g. t5-large's 2.9 GB pytorch_model.bin)
         // exceeds the 2 GB managed-array cap ReadAllBytes enforces. The mapped pointer has no such limit and the
         // storage-table walk below needs 64-bit offsets into the multi-GB tail anyway.
-        long length = new FileInfo(filePath).Length;
+        long length = LinkedFileLength.Of(filePath);
         using MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(filePath, FileMode.Open, mapName: null, capacity: 0, MemoryMappedFileAccess.Read);
         using MemoryMappedViewAccessor acc = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
         byte* pAll = null;

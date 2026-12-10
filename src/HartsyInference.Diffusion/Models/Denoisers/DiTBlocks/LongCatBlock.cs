@@ -136,19 +136,26 @@ public sealed partial class LongCatBlock : IStreamingBlock
     }
 
 
+    /// <summary>Whether the self-attention call may narrow to F16 (the CUDA cuDNN row casts the F32 operands; the QK RMS norm bounds the scores). Read when
+    /// the weights load. False by default: the recipe grants it on CUDA under <c>numerics.longcatAttentionF16</c>. The text cross-attention stays F32.</summary>
+    internal bool AllowF16Attention { get; set; }
+
+    /// <summary>The self- and text cross-attention configs the last load built (null before a load); for tests.</summary>
+    internal (AttentionLayerConfig? Self, AttentionLayerConfig? Cross) AttentionConfigs => (_selfAttention?.Config, _crossAttention?.Config);
+
     private void BuildAttention()
     {
         AttentionLayerConfig self = new()
         {
             Heads = _config.NumHeads, KvHeads = _config.NumHeads, HeadDim = _config.HeadDim, Projection = AttentionProjection.FusedSplitNorm,
-            QkNorm = AttentionQkNorm.PerHead, ComputeDType = DType.F32,
+            QkNorm = AttentionQkNorm.PerHead, ComputeDType = DType.F32, AllowF16 = AllowF16Attention,
         };
         _selfAttention = new AttentionLayer(self, new AttentionLayerWeights
         {
             Qkv = _qkv, QkvBias = _qkvBias, Output = _proj, OutputBias = _projBias, QueryNorm = _qNorm, KeyNorm = _kNorm,
             QueryNormEps = LongCatConfig.NormEps, KeyNormEps = LongCatConfig.NormEps,
         });
-        AttentionLayerConfig cross = self with { Projection = AttentionProjection.PerWeight };
+        AttentionLayerConfig cross = self with { Projection = AttentionProjection.PerWeight, AllowF16 = false };
         _crossAttention = new AttentionLayer(cross, new AttentionNormWeights(_crossQNorm, _crossKNorm, LongCatConfig.NormEps, LongCatConfig.NormEps));
     }
 

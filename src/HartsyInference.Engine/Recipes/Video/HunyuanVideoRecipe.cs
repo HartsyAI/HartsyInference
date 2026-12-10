@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.ModelAssets.Checkpoints;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.Core.Logging;
@@ -68,6 +69,14 @@ public sealed class HunyuanVideoRecipe : IVideoRecipe
     /// <inheritdoc/>
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+
+    /// <inheritdoc/>
+    /// <remarks>Every BF16 DiT tensor is copied to F16 at load on every backend, and the default open unpacks NVFP4 to F16.</remarks>
+    public HostMemoryModel? DescribeHostMemory => new()
+    {
+        DenoiserCopiedAs = stored => stored == DType.BF16 ? DType.F16 : stored,
+        DenoiserNvfp4As = DType.F16,
+    };
 
     public IVideoRecipePipeline Construct(RecipeContext context)
     {

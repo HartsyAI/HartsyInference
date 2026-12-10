@@ -169,9 +169,9 @@ public sealed record VideoRequest
     /// generation already covers) generates once. MiniMax-H3 only.</summary>
     public int? ChainTotalFrames { get; init; }
 
-    /// <summary>Frames of the previous segment carried into the next as fixed context; must be on H3's <c>17k+5</c>
-    /// grid so the protected head covers whole latent tokens. Longer holds continuity better and costs that many
-    /// re-denoised frames per segment.</summary>
+    /// <summary>Frames of the previous segment carried into the next as fixed context; must be a <c>17k+5</c> length
+    /// that is also a whole number of 40 Hz audio rows (39, 90, 141, …), so the protected head covers whole latent
+    /// tokens and audio rows. Longer holds continuity better and costs that many re-denoised frames per segment.</summary>
     public int ChainContextFrames { get; init; } = MiniMaxH3ChainPlanner.DefaultContextFrames;
 
     /// <summary>Frames to trim from the start of the generated sequence.</summary>

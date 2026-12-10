@@ -92,7 +92,7 @@ public sealed record MuseSparkHfConfig
             FirstDenseLayers = firstDense,
             LatentSize = Int(t, "moe_hidden_size", 4096),
             LatentNormEps = rmsEps,
-            PostExpertNorm = true,
+            ExpertOutputNorm = ExpertOutputNorm.ScaleThenRms,
             PostExpertNormEps = postEps,
         };
         float outputMultiplier = Float(t, "output_multiplier", 0.1767766952966369f);

@@ -1,0 +1,89 @@
+{
+  "about": "Texts the Qwen4 tokenizer-parity check encodes on both sides (llamacpp_reference.py --tokenize, then the engine's Tokenizer_MatchesReferenceIds fact). parse_special true maps literal control tokens to their ids.",
+  "cases": [
+    {
+      "text": "Hello, world!",
+      "parse_special": false
+    },
+    {
+      "text": "  leading spaces and trailing  ",
+      "parse_special": false
+    },
+    {
+      "text": "multiple   spaces\tand\ttabs\nand\n\nnewlines\r\n",
+      "parse_special": false
+    },
+    {
+      "text": "   \n\n\n   ",
+      "parse_special": false
+    },
+    {
+      "text": "def add(a, b):\n    return a + b  # sum\n\tif a:\n\t\tpass\n",
+      "parse_special": false
+    },
+    {
+      "text": "1234567890 3.14159 -42 1e10 0x1F",
+      "parse_special": false
+    },
+    {
+      "text": "The year 2026, 12,345 people, $1.10 and 99.5%.",
+      "parse_special": false
+    },
+    {
+      "text": "I'm sure they'll say we've done what you'd expect; it's fine, isn't it?",
+      "parse_special": false
+    },
+    {
+      "text": "日本の首都は東京です。中文测试：你好，世界！",
+      "parse_special": false
+    },
+    {
+      "text": "한국어 문장입니다. Привет, мир! مرحبا بالعالم. नमस्ते दुनिया",
+      "parse_special": false
+    },
+    {
+      "text": "Emoji: 😀👍🏽🇺🇸 and symbols ∑∫√∞ ©®™",
+      "parse_special": false
+    },
+    {
+      "text": "Café naïve résumé coöperate Ångström",
+      "parse_special": false
+    },
+    {
+      "text": "non breaking thin​zero-width",
+      "parse_special": false
+    },
+    {
+      "text": "https://example.com/path?query=1&b=two#frag user@example.org",
+      "parse_special": false
+    },
+    {
+      "text": "supercalifragilisticexpialidocious antidisestablishmentarianism",
+      "parse_special": false
+    },
+    {
+      "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parse_special": false
+    },
+    {
+      "text": "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}",
+      "parse_special": false
+    },
+    {
+      "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+      "parse_special": true
+    },
+    {
+      "text": "<think>\nLet me think.\n</think>\n\nThe answer is 4.",
+      "parse_special": true
+    },
+    {
+      "text": "<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nName a colour.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+      "parse_special": true
+    },
+    {
+      "text": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+      "parse_special": false
+    }
+  ]
+}

@@ -45,8 +45,9 @@ public enum KnobDomain
 public sealed class Knob<T>
 {
     internal Knob(string id, T defaultValue, KnobScope scope, KnobDomain domain, string summary,
-        Func<T, T>? coerce = null)
+        Func<T, T>? coerce = null, IReadOnlyList<string>? choices = null)
     {
+        Choices = choices;
         Id = id;
         Default = defaultValue;
         Scope = scope;
@@ -62,6 +63,10 @@ public sealed class Knob<T>
     /// both survive here. Some rejected it (<c>gb &gt; 0 ? gb : 14</c>); others clamped it
     /// (<c>Math.Clamp(w, 1, 16)</c>), where <c>17</c> means 16 and emphatically not the default 4.</remarks>
     internal Func<T, T>? Coerce { get; }
+
+    /// <summary>The values a text setting takes, matched ignoring case; null for a setting that takes any value. A value outside
+    /// them is refused where it is set (<see cref="KnobRegistry.Rejection"/>), not where it is first used. Unset is always allowed.</summary>
+    public IReadOnlyList<string>? Choices { get; }
 
     /// <summary>Dotted id, e.g. <c>numerics.sageAttention</c>. The name used by CLI <c>--set</c> and the API.</summary>
     public string Id { get; }

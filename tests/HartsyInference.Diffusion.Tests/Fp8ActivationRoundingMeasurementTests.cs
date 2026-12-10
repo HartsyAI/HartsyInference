@@ -1,14 +1,14 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Reflection;
-using System.Reflection.Emit;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -44,7 +44,7 @@ public sealed class Fp8ActivationRoundingMeasurementTests(ITestOutputHelper outp
         IReadOnlyList<OvbLegendEntry> legend = OvbLegend.Build(["person", "car", "bus", "bicycle", "dog"], 0);
         using Qwen3Tokenizer tokenizer = new(maxLength: 512);
         (int[] ids, int realLength) = tokenizer.EncodeChatWithLength(OvbPrompts.SemanticSegmentation(legend, OvbSemsegStyle.Quickstart));
-        TextEncoderPadding? padding = realLength < ids.Length ? TextEncoderPadding.Transformers(realLength) : null;
+        TextEncoderPadding? padding = new IrisZPrompt(ids, realLength < ids.Length ? realLength : 0).Padding;
 
         // Opened as a card without block-scaled GEMM opens it: the nvfp4 groups become FP8 and join the native-eligible set.
         using CheckpointSource source = CheckpointSource.Open(path, new CheckpointOpenOptions { Nvfp4ToFp8 = true });
@@ -193,67 +193,6 @@ public sealed class Fp8ActivationRoundingMeasurementTests(ITestOutputHelper outp
             float scale = absMax > 0f ? absMax / 448f : 1f;
             float reciprocal = 1f / scale;
             for (int i = 0; i < exact.Length; i++) rounded[i] = RoundE4M3(exact[i] * reciprocal) * scale;
-        }
-    }
-
-    /// <summary>Offered each Linear before the target backend; true means it was handled.</summary>
-    public delegate bool LinearHook(Tensor output, Tensor input, Tensor weight, Tensor? bias);
-
-    /// <summary>An <see cref="IBackend"/> emitted at run time that forwards every public member to a target and offers each Linear to a hook
-    /// first. <see cref="DispatchProxy"/> cannot stand in: the interface has span parameters, which a proxy cannot box. The members are
-    /// read by reflection, so a new backend op needs no change here.</summary>
-    private static class ForwardingBackend
-    {
-        private const MethodAttributes ExplicitImplementation = MethodAttributes.Private | MethodAttributes.Virtual
-            | MethodAttributes.HideBySig | MethodAttributes.NewSlot | MethodAttributes.Final;
-
-        public static IBackend Create(IBackend target, LinearHook hook)
-        {
-            AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Fp8RoundingForwarder"), AssemblyBuilderAccess.Run);
-            TypeBuilder type = assembly.DefineDynamicModule("main").DefineType("ForwardingBackend", TypeAttributes.Public | TypeAttributes.Sealed);
-            FieldBuilder targetField = type.DefineField("Target", typeof(IBackend), FieldAttributes.Public);
-            FieldBuilder hookField = type.DefineField("Hook", typeof(LinearHook), FieldAttributes.Public);
-            type.DefineDefaultConstructor(MethodAttributes.Public);
-            int ordinal = 0;
-            foreach (Type contract in (Type[])[typeof(IBackend), .. typeof(IBackend).GetInterfaces()])
-            {
-                type.AddInterfaceImplementation(contract);
-                foreach (MethodInfo method in contract.GetMethods(BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (!method.IsVirtual) continue;
-                    if (method.IsGenericMethodDefinition)
-                        throw new NotSupportedException($"{contract.Name}.{method.Name} is generic; the forwarder emits closed signatures only.");
-                    ParameterInfo[] parameters = method.GetParameters();
-                    MethodBuilder body = type.DefineMethod($"{method.Name}_{ordinal++}", ExplicitImplementation,
-                        method.CallingConvention, method.ReturnType, method.ReturnParameter.GetRequiredCustomModifiers(),
-                        method.ReturnParameter.GetOptionalCustomModifiers(), parameters.Select(p => p.ParameterType).ToArray(),
-                        parameters.Select(p => p.GetRequiredCustomModifiers()).ToArray(),
-                        parameters.Select(p => p.GetOptionalCustomModifiers()).ToArray());
-                    ILGenerator il = body.GetILGenerator();
-                    if (contract == typeof(IBackend) && method.Name == nameof(IBackend.Linear) && parameters.Length == 4)
-                    {
-                        Label forward = il.DefineLabel();
-                        il.Emit(OpCodes.Ldarg_0);
-                        il.Emit(OpCodes.Ldfld, hookField);
-                        for (int i = 1; i <= 4; i++) il.Emit(OpCodes.Ldarg, (short)i);
-                        il.Emit(OpCodes.Callvirt, typeof(LinearHook).GetMethod(nameof(LinearHook.Invoke))!);
-                        il.Emit(OpCodes.Brfalse, forward);
-                        il.Emit(OpCodes.Ret);
-                        il.MarkLabel(forward);
-                    }
-                    il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Ldfld, targetField);
-                    for (int i = 1; i <= parameters.Length; i++) il.Emit(OpCodes.Ldarg, (short)i);
-                    il.Emit(OpCodes.Callvirt, method);
-                    il.Emit(OpCodes.Ret);
-                    type.DefineMethodOverride(body, method);
-                }
-            }
-            Type built = type.CreateType();
-            object instance = Activator.CreateInstance(built)!;
-            built.GetField("Target")!.SetValue(instance, target);
-            built.GetField("Hook")!.SetValue(instance, hook);
-            return (IBackend)instance;
         }
     }
 }

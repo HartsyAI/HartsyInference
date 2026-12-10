@@ -26,4 +26,10 @@ public sealed class MovieRollSamplerGpuTests(ITestOutputHelper output)
     [CudaDeviceFact]
     public void Cuda_FullSampler_Tf32Gemms_ReadsNothingBackAndMatchesTheCpuLatents() =>
         new MovieRollSamplerScenarios(output).Run(GpuDevices.OpenCuda, exactGemm: false, Tf32Tolerance);
+
+    /// <summary>The F16 KV cache on CUDA (clamp, cast, widen into the joined keys, per-chunk storage) against the CPU run with an F32 cache: zero device reads
+    /// and relative RMS within 5e-4, the exact lane's bound above (the CPU runs of F16 and F32 caches differ by 6e-6 here).</summary>
+    [CudaDeviceFact]
+    public void Cuda_FullSampler_F16KvCache_ReadsNothingBackAndStaysNearTheF32CacheLatents() =>
+        new MovieRollSamplerScenarios(output).RunF16Kv(GpuDevices.OpenCuda, 5e-4);
 }

@@ -13,6 +13,8 @@ How one layer's routed experts run across the GPU and the CPU. This document cov
   the CPU work overlaps the device's. Each CPU expert is combined with its own scatter-add, because the combine kernel needs
   distinct rows per call. Admission after each layer fills free cache room with misses, and once full admits only hot experts
   (decayed-LFU score at least `AdmitMinScore`), one per layer per step.
+- **Split stages.** `qwen4exp` attaches one `MoeExpertOffload` per split stage (`Qwen4Model.AttachStageExpertOffload`), each
+  registering only the MoE layers that stage owns; the planner's `SplitOffload` mode gives every stage its own budget.
 
 - **Plan.** `ExpertScheduler.Plan` assigns each routed expert a placement (`Gpu` or `Cpu`) and a row count, and pins the
   resident experts so they cannot be evicted before they run. Planning never uploads.

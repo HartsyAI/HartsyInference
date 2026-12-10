@@ -1,0 +1,14 @@
+# GPU reference image for tools/rmbg3-parity/dump_reference.py: diffusers at the pinned commit, torch with CUDA 12.6 wheels, a transformers
+# that has Qwen3-VL. Run with `docker run --gpus all` (Docker Desktop's nvidia runtime). Does not contain any token or weights.
+#   docker build -f tools/rmbg3-parity/Dockerfile.gpu -t hartsy-ref:rmbg3-gpu tools/rmbg3-parity
+FROM python:3.12-slim
+ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126 \
+ && pip install https://github.com/huggingface/diffusers/archive/98dfc1aa4146e0d8bcbdb2d00ff68e698ce3304c.zip \
+      "transformers>=5,<6" "huggingface-hub>=1.32,<3" accelerate safetensors pillow numpy sentencepiece protobuf \
+ && pip freeze | grep -i -E "^(torch|diffusers|transformers|huggingface|accelerate|safetensors|pillow|numpy)" > /versions.txt \
+ && cat /versions.txt
+# The Qwen3-VL processor builds its video processor too, which needs torchvision.
+RUN pip install torchvision==0.22.1 torch==2.7.1 --extra-index-url https://download.pytorch.org/whl/cu126 \
+ && pip freeze | grep -i -E "^(torch|torchvision)" >> /versions.txt && cat /versions.txt
+WORKDIR /work

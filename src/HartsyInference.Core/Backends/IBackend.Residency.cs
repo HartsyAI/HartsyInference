@@ -100,4 +100,8 @@ public partial interface IBackend
 
     /// <summary>Streaming cache overlapping weight uploads with compute; <c>null</c> means fall back to <see cref="PreloadWeights"/>.</summary>
     IStreamingWeightCache? StreamingCache => null;
+
+    /// <summary>Copies between host memory and rows of a device tensor, page-locked and beside compute where the backend can; <c>null</c> means
+    /// <see cref="BackendHostRowTransfer"/> serves them through ordinary ops.</summary>
+    IHostRowTransfer? HostRowTransfer => null;
 }

@@ -27,6 +27,9 @@ public sealed record BlockStreamingOptions
     /// <summary>Bytes to keep free for activations, the prefetch window and pool slack. Scale it with the geometry: a flat margin lets the prefix eat the VRAM the activations need at exactly the sizes streaming exists for.</summary>
     public required long HeadroomBytes { get; init; }
 
+    /// <summary>Bytes of the streaming window, kept free beyond <see cref="HeadroomBytes"/> only when a block streams. A denoiser whose blocks all fit beside the headroom stays resident and holds no window, so the window is not charged against it. Zero (the default) charges nothing extra: a caller that already put the window in its headroom leaves this unset.</summary>
+    public long StreamingWindowBytes { get; init; }
+
     /// <summary>Placement policy; <see cref="BlockStreamingPolicy.ResidentPrefix"/> by default.</summary>
     public BlockStreamingPolicy Policy { get; init; } = BlockStreamingPolicy.ResidentPrefix;
 

@@ -29,7 +29,8 @@ public sealed class Dinov3VisionEncoder : IDisposable
     private readonly List<Tensor> _owned = [];   // the F32 copies made at load
     private bool _loaded, _disposed;
 
-    public Dinov3VisionEncoder(Dinov2Preset preset)
+    /// <param name="attention">The precision the attention may run in; <see cref="Dinov3AttentionPrecision.Exact"/> keeps F32.</param>
+    public Dinov3VisionEncoder(Dinov2Preset preset, Dinov3AttentionPrecision attention = Dinov3AttentionPrecision.Exact)
     {
         ArgumentNullException.ThrowIfNull(preset);
         if (!preset.UsesRotaryPositionEmbedding)
@@ -39,7 +40,7 @@ public sealed class Dinov3VisionEncoder : IDisposable
         _preset = preset;
         _layers = new Dinov3Layer[preset.NumLayers];
         for (int i = 0; i < preset.NumLayers; i++)
-            _layers[i] = new Dinov3Layer(preset.HiddenSize, preset.NumHeads, preset.IntermediateSize, preset.LayerNormEps, preset.GatedMlp, preset.AttentionQkvBias);
+            _layers[i] = new Dinov3Layer(preset.HiddenSize, preset.NumHeads, preset.IntermediateSize, preset.LayerNormEps, preset.GatedMlp, preset.AttentionQkvBias, attention);
     }
 
     public Dinov2Preset Preset => _preset;
@@ -139,11 +140,13 @@ public sealed class Dinov3VisionEncoder : IDisposable
 
     /// <summary><see cref="EncodeIntermediates(IBackend, Tensor, ReadOnlySpan{int})"/>, where the blocks in <paramref name="prefixResetBlocks"/> keep the CLS
     /// and storage tokens they were given, so only the patch tokens move on: a lone frame through Depth Pro 2's cross-frame blocks.</summary>
-    public Tensor[] EncodeIntermediates(IBackend backend, Tensor pixelValues, ReadOnlySpan<int> blockIndices, ReadOnlySpan<int> prefixResetBlocks)
+    /// <remarks>A <paramref name="rope"/> cache keeps the RoPE tables on the device for the next call of the same shape; without one they are built and uploaded for this call.</remarks>
+    public Tensor[] EncodeIntermediates(IBackend backend, Tensor pixelValues, ReadOnlySpan<int> blockIndices, ReadOnlySpan<int> prefixResetBlocks,
+        Dinov3RopeCache? rope = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         int last = CheckTaps(blockIndices, prefixResetBlocks, nameof(prefixResetBlocks));
-        return CollectTaps(backend, pixelValues, last, blockIndices, prefixResetBlocks, crossFrameBlocks: default, ring: null);
+        return CollectTaps(backend, pixelValues, last, blockIndices, prefixResetBlocks, crossFrameBlocks: default, ring: null, rope);
     }
 
     /// <summary>
@@ -314,7 +317,7 @@ public sealed class Dinov3VisionEncoder : IDisposable
             throw;
         }
 
-        AttentionLayer attention = layer.Attention;
+        AttentionLayer attention = layer.AttentionFor(backend);
         Tensor attended = attention.AttendHeadMajorOperands(backend, qMh, keys, values, default);
         Tensor flat = attention.MergeHeads(backend, attended, new TensorShape(1, patches, hidden));
         using Tensor patchOut = layer.FinishAttention(backend, patchRows, flat);

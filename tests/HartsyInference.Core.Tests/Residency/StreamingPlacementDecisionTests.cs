@@ -62,6 +62,35 @@ public sealed class StreamingPlacementDecisionTests
         Assert.True(short1.StreamedBlocks > 0, "one byte short of the headroom must stream a block");
     }
 
+    /// <summary>A caller that passes the window apart from its headroom is charged for it only when a block streams: a model that fits
+    /// beside its activations stays resident on a card that has no room for a window it would never open.</summary>
+    [Fact]
+    public void AWindowPassedApartIsNotChargedToAModelThatFitsBesideItsActivations()
+    {
+        long free = 10 * BlockBytes + ActivationAllowanceBytes;
+
+        using BlockStreamingScope apart = OpenScope(free, 10, BlockBytes, windowInHeadroom: false);
+        Assert.Equal(10, apart.ResidentPrefixBlocks);
+        Assert.False(apart.Streaming);
+
+        using BlockStreamingScope folded = OpenScope(free, 10, BlockBytes);
+        Assert.True(folded.StreamedBlocks > 0, "the same card streams when the window is part of the headroom");
+    }
+
+    [Fact]
+    public void AWindowPassedApartIsStillKeptFreeOnceABlockStreams()
+    {
+        long free = 10 * BlockBytes + ActivationAllowanceBytes - 1;
+
+        using BlockStreamingScope apart = OpenScope(free, 10, BlockBytes, windowInHeadroom: false);
+        Assert.True(apart.StreamedBlocks > 0, "one byte short of fitting resident must stream");
+        Assert.True((long)apart.ResidentPrefixBlocks * BlockBytes + ActivationAllowanceBytes + WindowBytes(10) <= free,
+            "the prefix leaves the activations and the window free");
+
+        using BlockStreamingScope folded = OpenScope(free, 10, BlockBytes);
+        Assert.Equal(folded.ResidentPrefixBlocks, apart.ResidentPrefixBlocks);
+    }
+
     /// <summary>The window the placement reserves: <c>DefaultPrefetchAhead + 2</c> blocks of the widest size.</summary>
     private static long WindowBytes(int blocks)
     {
@@ -69,7 +98,7 @@ public sealed class StreamingPlacementDecisionTests
         return (BlockStreamingOptions.DefaultPrefetchAhead + 2) * BlockBytes;
     }
 
-    private static BlockStreamingScope OpenScope(long freeBytes, int blocks, long blockBytes)
+    private static BlockStreamingScope OpenScope(long freeBytes, int blocks, long blockBytes, bool windowInHeadroom = true)
     {
         IStreamableDenoiser denoiser = DispatchProxy.Create<IStreamableDenoiser, FakeDenoiser>();
         ((FakeDenoiser)(object)denoiser).BlockCount = blocks;
@@ -80,13 +109,14 @@ public sealed class StreamingPlacementDecisionTests
         ((FakeBackend)(object)backend).Cache = cache;
         ((FakeBackend)(object)backend).FreeBytes = freeBytes;
 
-        long headroom = ActivationAllowanceBytes + StreamingWindow.Bytes(denoiser, BlockStreamingOptions.DefaultPrefetchAhead);
+        long window = StreamingWindow.Bytes(denoiser, BlockStreamingOptions.DefaultPrefetchAhead);
         return BlockStreamingScope.Open(new BlockStreamingOptions
         {
             Backend = backend,
             Denoiser = denoiser,
             ModelName = "fastframes-l-placement-test",
-            HeadroomBytes = headroom,
+            HeadroomBytes = windowInHeadroom ? ActivationAllowanceBytes + window : ActivationAllowanceBytes,
+            StreamingWindowBytes = windowInHeadroom ? 0 : window,
             Mode = LowVramMode.Auto,
         });
     }

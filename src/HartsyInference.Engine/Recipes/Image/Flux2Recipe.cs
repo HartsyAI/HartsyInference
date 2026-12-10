@@ -1,6 +1,8 @@
+using HartsyInference.Engine.Planning.Memory;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -20,7 +22,7 @@ using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>Flux.2 recipe (BFL; Klein 4B / Klein 9B / Dev). Variant comes from <see cref="Flux2Variants"/>, which reads the transformer's hidden size (3072 → Klein 4B, 4096 → Klein 9B, 6144 → Dev). Lifted from the SwarmUI backend's <c>Flux2Loader</c>: the checkpoint is the transformer; the matching text encoder — Qwen3-4B (<see cref="SideModels.Qwen3_4B"/>), Qwen3-8B (<see cref="SideModels.Qwen3_8B_Fp4Mixed"/>), or Mistral-Small-3 (<see cref="SideModels.MistralSmallFlux2"/>) — and the Flux.2 VAE (<see cref="SideModels.Flux2Vae"/>, 32-channel latent + BatchNorm stats) resolve as side models. Constructs and drives through <see cref="Flux2RecipePipeline"/>.</summary>
+/// <summary>Flux.2 recipe (BFL; Klein 4B / Klein 9B / Dev). Variant comes from <see cref="Flux2Variants"/>, which reads the transformer's hidden size (3072 → Klein 4B, 4096 → Klein 9B, 6144 → Dev). Lifted from the SwarmUI backend's <c>Flux2Loader</c>: the checkpoint is the transformer; the matching text encoder — Qwen3-4B (<see cref="SideModels.Qwen3_4B"/>), Qwen3-8B (<see cref="SideModels.Qwen3_8B"/>), or Mistral-Small-3 (<see cref="SideModels.MistralSmallFlux2"/>) — and the Flux.2 VAE (<see cref="SideModels.Flux2Vae"/>, 32-channel latent + BatchNorm stats) resolve as side models. Constructs and drives through <see cref="Flux2RecipePipeline"/>.</summary>
 public sealed class Flux2Recipe : IArchitectureRecipe
 {
     /// <summary>Refuses the CFG-parallel, DiT-shard and context-parallel placements before the memory report (see IArchitectureRecipe).</summary>
@@ -82,6 +84,55 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         || string.Equals(familyId, Flux2Variants.OpenVisionBanana9B.Id, StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "iris-z-small", StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "iris-z-big", StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc/>
+    /// <remarks>Only the Open Vision Banana builds place their DiT through the streaming scope (<see cref="Flux2EditPipeline"/>). The plain
+    /// FLUX.2 and Iris-Z pipelines preload the whole DiT, so they declare nothing and the family-level answer stays none.</remarks>
+    public MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant) =>
+        Flux2Variants.IsOpenVisionBanana(variant) ? MemoryCapabilities.BlockStreaming : MemoryCapabilities.None;
+
+    /// <inheritdoc/>
+    /// <remarks>Open Vision Banana only: the activation term is <see cref="Flux2EditPipeline.ActivationReserveBytes"/>, the formula the
+    /// pipeline hands its block placement, for the prompt and two grids (the target and the photo) at the size the pipeline runs
+    /// (<see cref="Flux2EditRecipePipeline.ReferenceSize"/>). The release is FP32 and is held at F16, so the weights are sized at F16.</remarks>
+    public Planning.Memory.RecipeMemoryModel? DescribeMemoryFor(ResolvedModelVariant? variant, CheckpointHeader header)
+    {
+        if (!Flux2Variants.IsOpenVisionBanana(variant))
+        {
+            return null;
+        }
+        Flux2Config config = Flux2Variants.ConfigFor(variant!);
+        return new Planning.Memory.RecipeMemoryModel
+        {
+            DenoiserActivationBytes = request =>
+            {
+                (int width, int height) = Flux2EditRecipePipeline.ReferenceSize(request.Width, request.Height);
+                long gridTokens = (long)Math.Max(1, width / config.VaeDownscaleFactor) * Math.Max(1, height / config.VaeDownscaleFactor);
+                // No transformer is loaded when a plan is made; the load reads this same knob to pick the block loop's dtype.
+                return Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * gridTokens, config,
+                    EngineKnobs.DitF16.Value);
+            },
+            DenoiserLoadedDType = stored => LoadedDType(variant!, stored),
+            // The build in use now, as the load picks it: the three Qwen3-8B builds hold different amounts.
+            TextEncoder = TextEncoderFor(config, variant!).Files,
+            Vae = SideModels.Flux2Vae,
+        };
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Every build narrows its DiT into F16 copies at load (<see cref="LoadedDType"/>) and opens the checkpoint with the default
+    /// options, which unpack NVFP4 to F16. The text encoder opens for an NVFP4 consumer: fp8 copies on a card without FP4 tensor cores.
+    /// Only Open Vision Banana's copies were checked against measured runs, so only they refuse; every other build warns.</remarks>
+    public HostMemoryModel? DescribeHostMemoryFor(ResolvedModelVariant? variant) => new()
+    {
+        DenoiserCopiedAs = stored => LoadedDType(variant, stored),
+        DenoiserNvfp4As = DType.F16,
+        TextEncoderNvfp4As = DType.F8E4M3,
+        Refuses = Flux2Variants.IsOpenVisionBanana(variant),
+    };
+
+    /// <summary>The length the Qwen3 tokenizer pads every prompt to (diffusers' <c>max_sequence_length</c>).</summary>
+    public const int QwenPromptTokens = 512;
 
     /// <summary>What the Iris-Z builds apply: the init image is a given grid (the photo for <c>depth</c>, the depth map for
     /// <c>paint</c>), never a noised start, and LoRAs merge as for their FLUX.2 bases. Image-to-image, inpaint, regions,
@@ -182,22 +233,15 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             int mlpInner = (int)(config.HiddenSize * config.MlpRatio);
             Flux2CheckpointConverter converter = new Flux2CheckpointConverter(config.HiddenSize, mlpInner);
             Dictionary<string, Tensor> converted = converter.ConvertTransformer(castWeights);
-            bool borrowsSource = castWeights.Any(kvp => ReferenceEquals(kvp.Value, source.Weights[kvp.Key]));
-            castWeights.Clear();
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
             // first GEMM, minutes into a generation.
             QuantizedWeightPolicy.PreparedWeights prepared =
                 QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends);
-            // Tracked immediately so a failure further down frees the widened copies rather than
-            // leaving them to the finalizer.
+            // Tracked before the source can be released, so a failure there or further down frees the widened copies.
             checkpoint = new CompositeDisposable(source, prepared);
-            if (!borrowsSource)
-            {
-                // Every tensor was narrowed into a copy; a held mapping would crowd the encoder's file out of the page cache.
-                source.Dispose();
-                checkpoint = prepared;
-            }
+            checkpoint = ReleaseUnborrowedSource(source, castWeights, prepared);
+            castWeights.Clear();
 
             // The release's empty-prompt tensor loads first: it can need a download, and nothing heavier exists yet to strand.
             Tensor? irisEmptyPrompt = Flux2Variants.IsIrisZ(variant) ? LoadIrisZEmptyPrompt(context, variant, loaders) : null;
@@ -219,15 +263,23 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             transformer.LoadWeights(converted);
             converted.Clear();
 
-            // Resolve + load the variant's text encoder. Opened through the container so the nvfp4 groups land where
-            // the backend can use them — packed on a card that multiplies them natively, at fp8 elsewhere (Klein 9B's
-            // encoder is 173 nvfp4 groups plus 76 fp8; the F16 expansion costs ~3 GB more for no accuracy the fp8
-            // GEMM path does not already give). The container also OWNS what it allocates, which the raw loader route
+            // Resolve + load the variant's text encoder. Opened through the container so any nvfp4 groups land where
+            // the backend can use them — packed on a card that multiplies them natively, at fp8 elsewhere (the
+            // fp4-mixed Qwen3-8B is 173 nvfp4 groups plus 76 fp8; the F16 expansion costs ~3 GB more for no accuracy the
+            // fp8 GEMM path does not already give). The container also OWNS what it allocates, which the raw loader route
             // did not: LlamaStyleEncoder.Dispose never frees projection tensors, so every dequantized weight leaked.
-            (LlamaStyleEncoderConfig encoderConfig, ModelAsset encoderAsset, string encoderLabel) = ResolveTextEncoderForVariant(config);
-            string encoderPath = ModelDownloader.EnsureSideModelAsync(encoderAsset, onProgress: null, context.Cancel).GetAwaiter().GetResult();
-            CheckpointSource encoderSource = CheckpointSource.Open(
-                encoderPath, CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
+            (LlamaStyleEncoderConfig encoderConfig, SideModelSet encoderFiles, SideModelChoice? encoderChoice) = TextEncoderFor(config, variant);
+            // A side model with several builds loads the one in use; an install that holds only the older build keeps it.
+            SideModelSelection? encoderBuild = encoderChoice is null
+                ? null
+                : ModelDownloader.EnsureSideModelSetAsync(encoderChoice, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+            IReadOnlyList<string> encoderPaths = encoderBuild?.Paths
+                ?? ModelDownloader.EnsureSideModelSetAsync(encoderFiles, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+            Logs.Info($"[Flux2Recipe] Text encoder: {string.Join(" + ", encoderPaths.Select(Path.GetFileName))}"
+                + (encoderBuild is null ? "." : $", build {encoderBuild.Describe()}."));
+            // A shard set folds its companions once over the whole: a weight and its scale may sit in different shards.
+            CheckpointSource encoderSource = CheckpointSource.OpenShards(
+                encoderPaths, CheckpointOpenOptions.ForNvfp4Consumer(context.Backend));
             loaders.Add(encoderSource);
             Dictionary<string, Tensor> qwenRaw = new Dictionary<string, Tensor>(encoderSource.Weights, StringComparer.Ordinal);
 
@@ -250,7 +302,7 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             }
             else
             {
-                qwenTokenizer = new Qwen3Tokenizer(maxLength: 512);
+                qwenTokenizer = new Qwen3Tokenizer(maxLength: QwenPromptTokens);
             }
 
             if (irisEmptyPrompt is not null)
@@ -279,7 +331,10 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                     context.Backend, encoder, transformer, vae.Decoder, vae.Encoder, vae.BnMean, vae.BnVar, config,
                     TextEncoderLayers(config), bnEps: 1e-4f);
                 Logs.Info($"[Flux2Recipe] Open Vision Banana ready ({DescribeConfig(config)}, {variant.Id}).");
-                return new Flux2EditRecipePipeline(editPipeline, qwenTokenizer!, variant.Id, encoder, loaders, checkpoint, loraStack);
+                return new Flux2EditRecipePipeline(editPipeline, qwenTokenizer!, variant.Id, encoder, loaders, checkpoint, loraStack)
+                {
+                    TextEncoderBuild = encoderBuild?.Describe(),
+                };
             }
 
             Flux2Pipeline pipeline = new Flux2Pipeline(
@@ -288,7 +343,11 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                 hiddenLayers: null,
                 bnEps: 1e-5f);
             Logs.Info($"[Flux2Recipe] Flux.2 ready ({DescribeConfig(config)}).");
-            return new Flux2RecipePipeline(pipeline, config, qwenTokenizer, mistralTokenizer, MistralDevSystemPrompt, encoder, loaders, checkpoint, loraStack);
+            return new Flux2RecipePipeline(
+                pipeline, config, qwenTokenizer, mistralTokenizer, MistralDevSystemPrompt, encoder, loaders, checkpoint, loraStack)
+            {
+                TextEncoderBuild = encoderBuild?.Describe(),
+            };
         }
         catch (Exception ex)
         {
@@ -302,26 +361,69 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     /// <summary>The dtype a checkpoint tensor is held in after load: BF16 narrows to F16 (same footprint, supported by every op),
     /// and an Open Vision Banana FP32 tensor does too, since its release is fp32 and was trained and evaluated in bf16, so a 4B
     /// DiT stays 7.75 GB resident instead of 15.5 GB. Everything else, quantized tensors included, is kept as read.</summary>
-    internal static DType LoadedDType(ResolvedModelVariant variant, DType stored) =>
+    internal static DType LoadedDType(ResolvedModelVariant? variant, DType stored) =>
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
 
-    private static Tensor NarrowOnLoad(ResolvedModelVariant variant, Tensor tensor)
+    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no cast weight borrows from the source.</summary>
+    /// <remarks>Call with every weight of <paramref name="source"/> cast, before the dictionary is cleared. A weight borrows when it
+    /// is the source's own tensor (which catches the source-owned decodes) or any view of a file mapping.</remarks>
+    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyDictionary<string, Tensor> castWeights,
+        IDisposable prepared)
+    {
+        if (castWeights.Count != source.Weights.Count)
+        {
+            throw new InvalidOperationException(
+                $"{castWeights.Count} cast weights for a checkpoint of {source.Weights.Count}: the borrow check needs every weight.");
+        }
+        foreach (KeyValuePair<string, Tensor> kvp in castWeights)
+        {
+            if (ReferenceEquals(kvp.Value, source.Weights[kvp.Key]) || MappedTensorReads.IsMappedView(kvp.Value))
+            {
+                return new CompositeDisposable(source, prepared);
+            }
+        }
+        // Every weight was narrowed into a copy; a held mapping would crowd the text encoder's file out of the page cache.
+        source.Dispose();
+        return prepared;
+    }
+
+    /// <summary>The tensor as <see cref="LoadedDType"/> holds it: <paramref name="tensor"/> itself when its dtype is kept,
+    /// otherwise a fresh owned allocation, never a view of it.</summary>
+    internal static Tensor NarrowOnLoad(ResolvedModelVariant variant, Tensor tensor)
     {
         DType target = LoadedDType(variant, tensor.DType);
         return target == tensor.DType ? tensor : tensor.CastTo(target);
     }
 
-    /// <summary>Picks the LlamaStyleEncoder preset + side-model asset for the variant. Klein 4B → Qwen3-4B; Klein 9B → Qwen3-8B (nvfp4-mixed, dequantized at load); Dev → Mistral-Small-3.</summary>
-    private static (LlamaStyleEncoderConfig encoder, ModelAsset sideModel, string label) ResolveTextEncoderForVariant(Flux2Config config)
+    /// <summary>The LlamaStyleEncoder preset and the side model for the variant, with the choice of builds when it has one.
+    /// Klein 4B: Qwen3-4B. Klein 9B and Open Vision Banana 9B: Qwen3-8B, the build <see cref="SideModels.Qwen3_8B"/> has in use
+    /// (FP8 unless <c>numerics.flux2Qwen8bEncoder</c> names another, or only the fp4-mixed file is on disk). Iris-Z-small: the
+    /// fp4-mixed Qwen3-8B. Dev and Iris-Z-big: Mistral-Small-3.</summary>
+    internal static (LlamaStyleEncoderConfig Encoder, SideModelSet Files, SideModelChoice? Choice) TextEncoderFor(
+        Flux2Config config, ResolvedModelVariant variant)
     {
         return config.HiddenSize switch
         {
-            3072 => (LlamaStyleEncoderConfig.Qwen3_4B, SideModels.Qwen3_4B, "Qwen3-4B encoder"),
-            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B_Fp4Mixed, "Qwen3-8B encoder (Klein 9B)"),
-            6144 => (LlamaStyleEncoderConfig.MistralSmall3, SideModels.MistralSmallFlux2, "Mistral-Small-3 encoder (Flux.2 Dev)"),
+            3072 => (LlamaStyleEncoderConfig.Qwen3_4B, SideModelSet.Of(SideModels.Qwen3_4B), null),
+            // Iris-Z-small keeps the build it was wired with until its reference's encoder has been compared.
+            4096 when Flux2Variants.IsIrisZ(variant) =>
+                (LlamaStyleEncoderConfig.Qwen3_8B, SideModelSet.Of(SideModels.Qwen3_8B_Fp4Mixed), null),
+            4096 => (LlamaStyleEncoderConfig.Qwen3_8B, SideModels.Qwen3_8B.Selected.Set, SideModels.Qwen3_8B),
+            6144 => (LlamaStyleEncoderConfig.MistralSmall3, SideModelSet.Of(SideModels.MistralSmallFlux2), null),
             _ => throw new NotSupportedException(
                 $"Flux.2 {DescribeConfig(config)} (hidden={config.HiddenSize}) is not a recognized variant. Expected hidden ∈ {{3072, 4096, 6144}}."),
         };
+    }
+
+    /// <summary><paramref name="meta"/> with the text encoder build recorded under <c>text_encoder_build</c> when there is one to
+    /// record, so two results made with different builds can be told apart.</summary>
+    internal static Dictionary<string, string> WithTextEncoderBuild(string? build, Dictionary<string, string> meta)
+    {
+        if (build is not null)
+        {
+            meta["text_encoder_build"] = build;
+        }
+        return meta;
     }
 
     /// <summary>The sky ceiling each Iris-Z build was trained with (its <c>config.json</c>): Iris-Z-big keeps the top of

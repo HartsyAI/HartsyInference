@@ -1,0 +1,43 @@
+{
+  "torch": "2.6.0+cu124",
+  "diffusers": "0.35.1",
+  "sigma": 0.6,
+  "low_sigma": 0.001,
+  "guidance": 4.0,
+  "heads": 2,
+  "head_dim": 16,
+  "channels": 16,
+  "context": 24,
+  "text_len": 512,
+  "grid": [
+    2,
+    3
+  ],
+  "axes": [
+    4,
+    6,
+    6
+  ],
+  "double_blocks": 2,
+  "single_blocks": 3,
+  "schedules": {
+    "base_6": {
+      "mu": 0.4576822916666667
+    },
+    "base_1024": {
+      "mu": 0.63
+    },
+    "base_4096": {
+      "mu": 1.15
+    },
+    "turbo_6": {
+      "mu": 1.15
+    },
+    "turbo_1024": {
+      "mu": 1.15
+    },
+    "turbo_4096": {
+      "mu": 1.15
+    }
+  }
+}

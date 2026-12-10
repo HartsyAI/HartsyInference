@@ -19,7 +19,7 @@ public static class AttentionPlanner
         foreach (AttentionKernelRow row in rows)
         {
             AttentionExclusion ex = row.Capability.Excludes(in call);
-            string? why = ex != AttentionExclusion.None ? ex.ToString() : row.Admits(in call) ? null : "not admitted";
+            string? why = !Pinned(row, in call) ? "not the pinned row" : ex != AttentionExclusion.None ? ex.ToString() : row.Admits(in call) ? null : "not admitted";
             if (why is null)
             {
                 AttentionPreparationCost? cost = row.Preparation(in call);
@@ -42,7 +42,7 @@ public static class AttentionPlanner
         foreach (AttentionKernelRow row in rows)
         {
             if (ReferenceEquals(row, chosen)) { after = true; continue; }
-            if (!after || row.Capability.Excludes(in call) != AttentionExclusion.None || !row.Admits(in call)) continue;
+            if (!after || !Pinned(row, in call) || row.Capability.Excludes(in call) != AttentionExclusion.None || !row.Admits(in call)) continue;
             if (row.Preparation(in call) is not { } cost || cost.Total >= bestBytes) continue;
             best = row;
             bestCost = cost;
@@ -60,7 +60,7 @@ public static class AttentionPlanner
         for (int i = 0; i < rows.Count; i++)
         {
             AttentionKernelRow row = rows[i];
-            if (row.Capability.Excludes(in call) != AttentionExclusion.None || !row.Admits(in call)) continue;
+            if (!Pinned(row, in call) || row.Capability.Excludes(in call) != AttentionExclusion.None || !row.Admits(in call)) continue;
             try
             {
                 if (row.Run(in call)) return row;
@@ -76,6 +76,10 @@ public static class AttentionPlanner
             throw new AttentionRecoverableException($"Every admitted attention row declined without serving this call: {explanation}");
         throw new AttentionUnsupportedException($"No attention row covers and admits this call: {explanation}");
     }
+
+    /// <summary>True unless the call pins another row (<see cref="AttentionCall.PinnedRowId"/>). Allocation-free: an ordinal compare.</summary>
+    private static bool Pinned(AttentionKernelRow row, in AttentionCall call) =>
+        call.PinnedRowId is not { } pin || string.Equals(row.Capability.Id, pin, StringComparison.Ordinal);
 
     /// <summary>Logs, once per row and exception type, which row a sticky failure came from; the exception propagates
     /// unchanged (always false, so the filter never catches). Out-of-memory is the caller's to retry and is not reported.</summary>
@@ -96,7 +100,7 @@ public static class AttentionPlanner
         foreach (AttentionKernelRow row in rows)
         {
             AttentionExclusion ex = row.Capability.Excludes(in call);
-            string why = ex != AttentionExclusion.None ? ex.ToString() : row.Admits(in call) ? "declined" : "not admitted";
+            string why = !Pinned(row, in call) ? "not the pinned row" : ex != AttentionExclusion.None ? ex.ToString() : row.Admits(in call) ? "declined" : "not admitted";
             sb.Append(sb.Length > 0 ? ", " : "").Append(row.Capability.Id).Append(" (").Append(why).Append(')');
         }
         return sb.ToString();

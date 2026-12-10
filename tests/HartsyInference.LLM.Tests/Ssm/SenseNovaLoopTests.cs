@@ -97,7 +97,7 @@ public sealed class SenseNovaLoopTests
         Qwen35HfConfig cfg = Qwen35HfConfig.FromJson(TinyConfig(streams));
         using Qwen35Model model = Qwen35Model.FromHuggingFace(weights, cfg, maxSequenceLength: 32, loop: loop);
         Assert.Equal(6, model.NumLayers);
-        Assert.False(model.GraphDecodeReady);
+        Assert.True(model.GraphDecodeReady);   // graph decode captures the slot loop and the device hyper-connections (the pipeline still needs a backend that captures)
         float[] got = model.ForwardHiddenStates(backend, ids);
 
         double[] flat = want.SelectMany(r => r).ToArray();

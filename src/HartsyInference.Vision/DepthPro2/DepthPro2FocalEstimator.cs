@@ -26,6 +26,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     private readonly Dinov2Preset _trunkPreset;
     private readonly Dinov3VisionEncoder _trunk;
     private readonly DepthPro2FovHead _head;
+    private readonly Dinov3RopeCache _rope = new();   // the trunk's RoPE tables of the last frame shape, kept on the device
 
     /// <param name="weights">The tensors by upstream name (<c>trunk.*</c>, <c>head.*</c>).</param>
     /// <exception cref="InvalidOperationException">A weight is missing or has the wrong shape.</exception>
@@ -33,7 +34,7 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     {
         ArgumentNullException.ThrowIfNull(weights);
         _trunkPreset = DepthPro2Preset.TimmBackbone(Dinov2Preset.V3Small16);
-        _trunk = new Dinov3VisionEncoder(_trunkPreset);
+        _trunk = new Dinov3VisionEncoder(_trunkPreset, DepthPro2Attention.FromKnob());
         _trunk.LoadWeights(Dinov3TimmKeys.ToHuggingFace(weights, "trunk.", _trunkPreset));
         try
         {
@@ -46,7 +47,12 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         }
     }
 
-    public void Dispose() => _trunk.Dispose();
+    public void Dispose()
+    {
+        try { _rope.Dispose(); }
+        catch (ObjectDisposedException) { }   // the backend the tables were preloaded on is already gone
+        _trunk.Dispose();
+    }
 
     /// <summary>The trunk's and the head's tensors.</summary>
     public IEnumerable<Tensor> EnumerateWeights() => _trunk.EnumerateWeights().Concat(_head.EnumerateWeights());
@@ -65,13 +71,19 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         (int fullH, int fullW) = InputSize(height, width);
         (int cropH, int cropW, int offH, int offW) = CenterCrop(fullH, fullW);
 
-        using ExactGemmScope exact = new(backend);
-        using Tensor input = ResizeAndCrop(pixels, fullH, fullW, cropH, cropW, offH, offW);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
+        Tensor input;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.resize")) input = ResizeAndCrop(pixels, fullH, fullW, cropH, cropW, offH, offW);
+        using Tensor inputOwner = input;
         observe?.Invoke("fov_input", input);
         int patch = _trunkPreset.PatchSize, gridH = cropH / patch, gridW = cropW / patch;
-        using Tensor taps = EncodeTaps(backend, input);
+        Tensor taps;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.trunk")) taps = EncodeTaps(backend, input);
+        using Tensor tapsOwner = taps;
         observe?.Invoke("fov_taps", taps);
-        using Tensor logits = _head.Forward(backend, taps, gridH, gridW, observe);
+        Tensor logits;
+        using (StageProfiler.Begin(backend, DepthPro2Model.StagePrefix, "focal.head")) logits = _head.Forward(backend, taps, gridH, gridW, observe);
+        using Tensor logitsOwner = logits;
         observe?.Invoke("fov_logits", logits);
 
         ReadOnlySpan<float> l = logits.AsReadOnlySpan<float>();
@@ -142,8 +154,8 @@ public sealed class DepthPro2FocalEstimator : IDisposable
     /// <summary>The four tapped trunk outputs concatenated on channels: <c>[1, 5 + patches, 4·384]</c>.</summary>
     public Tensor EncodeTaps(IBackend backend, Tensor input)
     {
-        using ExactGemmScope exact = new(backend);
-        Tensor[] taps = _trunk.EncodeIntermediates(backend, input, TappedBlocks, PrefixResetBlocks);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
+        Tensor[] taps = _trunk.EncodeIntermediates(backend, input, TappedBlocks, PrefixResetBlocks, _rope);
         try
         {
             int tokens = (int)taps[0].Shape[1], hidden = _trunkPreset.HiddenSize, width = hidden * taps.Length;
@@ -161,20 +173,22 @@ public sealed class DepthPro2FocalEstimator : IDisposable
         }
     }
 
-    // F.interpolate(bilinear, antialias=True) per channel to the full target, then the centre crop.
+    // F.interpolate(bilinear, antialias=True) per channel to the full target, then the centre crop. The three planes are independent, so they resize in parallel.
     private static Tensor ResizeAndCrop(Tensor pixels, int fullH, int fullW, int cropH, int cropW, int offH, int offW)
     {
         int height = (int)pixels.Shape[2], width = (int)pixels.Shape[3];
-        float[] resized = new float[fullH * fullW];
         Tensor output = new(new TensorShape(1, 3, cropH, cropW), DType.F32);
-        ReadOnlySpan<float> src = pixels.AsReadOnlySpan<float>();
-        Span<float> dst = output.AsSpan<float>();
-        for (int c = 0; c < 3; c++)
+        _ = pixels.AsReadOnlySpan<float>();   // materialise both host buffers on this thread before the planes fan out
+        _ = output.AsSpan<float>();
+        Parallel.For(0, 3, c =>
         {
+            ReadOnlySpan<float> src = pixels.AsReadOnlySpan<float>();
+            Span<float> dst = output.AsSpan<float>();
+            float[] resized = new float[fullH * fullW];
             Resample.BilinearPlaneAntialias(src.Slice(c * height * width, height * width), width, height, resized, fullW, fullH);
             for (int y = 0; y < cropH; y++)
                 resized.AsSpan((offH + y) * fullW + offW, cropW).CopyTo(dst.Slice((c * cropH + y) * cropW, cropW));
-        }
+        });
 
         return output;
     }

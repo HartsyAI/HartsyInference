@@ -4,7 +4,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
-/// <summary>Z-Image context refiner block. Refines Qwen3-encoded caption tokens before they enter the main DiT. Same shape as <see cref="ZImageBlock"/> minus AdaLN — caption refinement is timestep-independent. Fused QKV like the main block. No attention biases.</summary>
+/// <summary>Z-Image context refiner block. Refines Qwen3-encoded caption tokens before they enter the main DiT. Same shape as <see cref="ZImageBlock"/> minus AdaLN — caption refinement is timestep-independent. Fused QKV like the main block. Takes an optional additive key bias (the ZeroMasked pad mask) like <see cref="ZImageBlock"/>.</summary>
 public sealed unsafe class ZImageContextRefinerBlock
 {
     private readonly int _hiddenSize;
@@ -93,7 +93,9 @@ public sealed unsafe class ZImageContextRefinerBlock
     }
 
     /// <summary>Forward pass on caption tokens (no AdaLN). x: [B, capLen, hidden]. <paramref name="rope"/> is the caption-token RoPE — diffusers' ZImageTransformerBlock always applies the freqs_cis it receives, even with modulation=False, so context_refiner DOES apply RoPE to caption tokens. Caption pos IDs run frame=1..capPaddedLen on axis 0 (h=w=0).</summary>
-    public Tensor Forward(IBackend backend, Tensor x, ZImageRope? rope)
+    /// <param name="attnBias">Optional additive key bias <c>[B, 1, 1, capLen]</c> (F32): masked caption keys get −∞ and
+    /// are excluded from attention (docs/ATTENTION_CONTRACT.md §4). Null for the learned-pad route, which is byte-identical to before.</param>
+    public Tensor Forward(IBackend backend, Tensor x, ZImageRope? rope, Tensor? attnBias = null)
     {
         int batch = (int)x.Shape[0];
         int seqLen = (int)x.Shape[1];
@@ -109,7 +111,7 @@ public sealed unsafe class ZImageContextRefinerBlock
         // Q/K normalization bounds the scores but not V: Base keeps every attention call in F32, Turbo its fused path.
         AttentionCallContext context = new()
         {
-            Rotation = batch == 1 ? rope : null, HeadMajorRotation = batch == 1 ? null : rope, ReleaseInputs = true,
+            Rotation = batch == 1 ? rope : null, HeadMajorRotation = batch == 1 ? null : rope, Bias = attnBias, ReleaseInputs = true,
         };
         Tensor projected = _attention!.Forward(backend, pre, pre, in context);
 

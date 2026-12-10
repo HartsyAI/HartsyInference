@@ -229,7 +229,8 @@ public static class ModelAcquisition
         foreach (ModelAsset a in missing)
         {
             string target = showTargetDir ? $" [#9aa4af]→ Models/{Markup.Escape(a.TargetSubdir)}/[/]" : "";
-            AnsiConsole.MarkupLine($"  [#9aa4af]{a.Role}:[/] {Markup.Escape(a.Repo)}/{Markup.Escape(a.RepoPath)}{target}");
+            string part = a.Tensors.Count > 0 ? $" [#9aa4af]({a.Tensors.Count} tensors of it)[/]" : "";
+            AnsiConsole.MarkupLine($"  [#9aa4af]{a.Role}:[/] {Markup.Escape(a.Repo)}/{Markup.Escape(a.RepoPath)}{part}{target}");
         }
     }
 

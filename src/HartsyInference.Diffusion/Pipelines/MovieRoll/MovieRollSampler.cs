@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 
@@ -57,6 +58,10 @@ public sealed class MovieRollSampler
 
     /// <summary>Called after each denoise step of the queue; the block streamer's per-step trim hooks here.</summary>
     public Action? StepCompleted { get; init; }
+
+    /// <summary>Called with each forward's window (the queue's chunks joined) and its per-frame timesteps just before the DiT runs; the tensor is borrowed.
+    /// For tests that compare the rollout with a reference forward by forward.</summary>
+    public Action<Tensor, float[]>? WindowObserver { get; init; }
 
     /// <summary>KV recomputes that fired in the most recent <see cref="Sample"/> call (reset at its start).</summary>
     public int RecomputeCount { get; private set; }
@@ -151,8 +156,12 @@ public sealed class MovieRollSampler
             int[] sizes = picked.Select(part => (int)part.Shape[2]).ToArray();
             using Tensor joined = Concat(picked);
             using Tensor noisy = ContextNoise(joined, options.ContextNoise, noise);
+            (int chunksBefore, int tokensBefore) = FirstLayerHeld(cache);
             int recomputed = _dit.StreamRecompute(_backend, noisy, sizes, cache, options.FullHistoryBlocks);
             RecomputeCount++;
+            (int chunksAfter, int tokensAfter) = FirstLayerHeld(cache);
+            Logs.Info($"[MovieRollPipeline] KV recompute at chunk {outputs.Count - 1}: cache {chunksBefore} chunks, {tokensBefore} tokens -> "
+                + $"{chunksAfter} chunks, {tokensAfter} tokens (first, middle and last {options.KvRecomputeRecentK} of {outputs.Count} decoded chunks).");
             return recomputed;
         }
 
@@ -176,6 +185,7 @@ public sealed class MovieRollSampler
 
         // The text stream takes the first frame's timestep, which is the queue's head (slot 0), as MovieRoll's rolling forward does.
         using Tensor window = Concat(queue);
+        WindowObserver?.Invoke(window, frameTimesteps);
         using Tensor velocity = _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], qwen, byt5, cache, options.FullHistoryBlocks);
         Tensor? unconditional = options.Cfg is null
             ? null
@@ -244,6 +254,13 @@ public sealed class MovieRollSampler
         Tensor output = new(clean.Shape, DType.F32);
         _backend.AffineMix(output, clean, eps, 1f - sigma, sigma);
         return output;
+    }
+
+    /// <summary>The chunks and tokens the cache's first layer holds, the layer whose chunk count triggers a recompute.</summary>
+    private static (int Chunks, int Tokens) FirstLayerHeld(MovieRollKvCache cache)
+    {
+        IReadOnlyList<int> frames = cache.CachedChunkSizes(cache.FirstLayer!);
+        return (frames.Count, frames.Sum() * cache.Height * cache.Width);
     }
 
     /// <summary>MovieRoll's recompute selection with one event: the first chunk, the middle of the run, and the most recent <paramref name="recentK"/>.</summary>

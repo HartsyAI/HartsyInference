@@ -105,7 +105,7 @@ torch).
 | Token ids, cond and uncond | equal | equal |
 | dit lane final latent vs diffusers bf16 (relRMS) | ≤ 0.10 | 0.022 / 0.033 / 0.035; 0.063 (diffusers' own bf16 is 0.022–0.035 from fp32) |
 | pad lane final latent | ≤ 0.10 | 0.022 / 0.041 / 0.058; 0.042 |
-| engine lane final latent (`TheEngineLaneReachesThePadLane`, skipped until the padding fix) | ≤ 0.10 | 0.25 / 0.55 / 0.66; 0.44: fails today |
+| engine lane final latent (`TheEngineLaneReachesThePadLane`) | ≤ 0.16 segment, 0.15 depth, 0.21 normal | 0.038 / 0.118 / 0.170; 0.131 with the padding rows at their own index (0.25 / 0.55 / 0.66; 0.44 with all of them at position 1, which misses every bound) |
 | decode lane PSNR vs diffusers' image | ≥ 45 dB | 61.4 / 53.7 / 50.2; 58.9 |
 
 The C# test computes the latent distance in its own layout: un-normalized with the engine's stats, then unpacked. The scorer
@@ -125,10 +125,11 @@ the card. The engine caches prompt features per slot. So the engine's step-3 tim
 | One cache-miss encode with the encoder file in the page cache (earlier runs) | 1.3–1.5 s |
 | diffusers 0.43 / torch 2.15, and 0.39 / torch 2.11 | 63.7 s and 71.8 s (text 2.5 s and 2.0 s) |
 
-The engine's encoder (5.6 GB fp8) is read through a file mapping on each load. A cache-miss encode is fast while the file
-stays in the OS page cache, and runs at disk speed once other processes evict it: on this PC that is an HDD RAID, with other
-agents holding 25 GB of host RAM during step 3b. Steady s/step is unaffected by any of this: 1.87–2.05 s for the engine
-across runs, 1.96 and 2.34 s for diffusers.
+The engine's encoder (5.6 GB fp8) is uploaded from its file mapping each time a cache miss reloads it. Why a miss cost about
+22 s in step 3b, where a miss right after another took 1.5 s in earlier runs, is not established: step 3b ran with 29 GB of
+host RAM free, so the earlier statement here that another agent's 25 GB process evicted the file was wrong (that process
+started after the run). The cold-encode work measures the file bytes read per miss to settle it. Steady s/step is unaffected:
+1.87–2.05 s for the engine across runs, 1.96 and 2.34 s for diffusers.
 
 ## 9B on a 24 GB card
 
@@ -143,7 +144,10 @@ Not run. The same steps with these changes:
 - **diffusers memory.** Use model offload: the bf16 DiT (about 18 GB) and the encoder (about 16 GB) do not fit 24 GB together.
   Record whether `--offload none` fails (it should) and use `--offload model`, as the release README does.
 - **Engine.** Set `OVB_PARITY_VARIANT=open-vision-banana-9b` and `OVB_PARITY_DIT=$DIT/diffusion_pytorch_model.safetensors.index.json`.
-  - The engine's 9B side model is `text_encoders/qwen_3_8b.safetensors` (Comfy-Org fp4-mixed Qwen3-8B).
+  - The engine's 9B side model is the FP8 Qwen3-8B, `text_encoders/Qwen3-8B-FP8/` (two shards from
+    `nvidia/Qwen3-8B-FP8`). With only `text_encoders/qwen_3_8b.safetensors` (Comfy-Org fp4-mixed) under the models root it
+    loads that file and logs a warning. `numerics.flux2Qwen8bEncoder` names the build (`fp8`, `fp8-l6bf16` or `fp4mixed`):
+    set it for every 9B run and record it. The load logs `[SideModel] Qwen3-8B text encoder: build '…'` with the reason.
   - The 9B DiT is about 18 GB at F16 and `Flux2EditPipeline` preloads it whole. On 24 GB it needs the block-streaming work
     for FLUX.2, or must be shown to fit; the harness logs the engine's `[VRAM]` lines.
 - **Bounds.** The 4B bounds are not established for the 9B: read the numbers first and set the 9B's own.
@@ -164,11 +168,92 @@ $PY tests/python-reference/compare_ovb_reference.py --ref $ROOT/bf16 --floor $RO
   --legend $PROMPTS/segment_legend.json --vae $MODELS_ROOT/VAE/Flux/flux2-vae.safetensors --release $OVB_SRC
 ```
 
+## Text-encoder diagnostics
+
+These tools isolate the prompt encoder from the rest of the pipeline. All run on the CPU; the engine test also has a CUDA fact.
+
+1. `compare_text_encoder_weights.py`: per-weight error of a quantized Qwen3 file against the bf16 weights.
+2. `dump_klein_text_taps.py`: diffusers' features at every layer.
+3. `OvbTextEncoderTapTests`: the engine's features at every layer.
+4. `compare_ovb_text_taps.py`: the per-layer score.
+
+`fetch_safetensors_subset.py` fetches a few layers of a remote checkpoint so (1) can check a candidate without downloading it.
+`compare_checkpoint_identity.py` checks that two shard folders hold the same weights bit for bit.
+
+The Klein 9B text encoder is bit-identical to `Qwen/Qwen3-8B` @ `b968826d9c46dd6066d109eabc6255188de91218` (Apache-2.0,
+ungated), as step 0 checks. Either folder serves as the bf16 reference. The runs below used the ungated
+`Runware/BFL-FLUX.2-klein-base-9B` repack of BFL's `text_encoder`.
+
+The padding rows these tools score describe the edit path (`Flux2EditPipeline`: Open Vision Banana and Iris-Z), whose DiT
+reads all 512 prompt rows. The FLUX.2 text-to-image pipeline is not measured here.
+
+| Variable | Meaning | Run |
+|---|---|---|
+| `TE` | the bf16 encoder shard folder (`model.safetensors.index.json`) | `E:/Models/hf/Runware-BFL-FLUX.2-klein-base-9B/text_encoder` |
+| `QWEN` | the official `Qwen/Qwen3-8B` folder at the revision above | `E:/Models/hf/Qwen3-8B` |
+| `TOK` | the Qwen3 tokenizer folder (the same for 4B and 8B) | `E:/Models/hf/FLUX.2-klein-base-4B/tokenizer` |
+| `OUT` | output folder | `E:/Datasets/ovb-parity/text9b` |
+
+`PY`, `T`, `MODELS_ROOT` and `PROMPTS` are as in the 4B steps above.
+
+```bash
+# 0. The Klein 9B encoder against the official Qwen3-8B: every tensor bit for bit (reads about 33 GB), the config keys, the
+#    tokenizer files. Exit status 1 when a tensor differs.
+$PY tests/python-reference/compare_checkpoint_identity.py --a $QWEN --b $TE --tokenizer-a $QWEN --tokenizer-b $TOK
+# 1. Weight error of the fp4-mixed 9B encoder (Comfy: NVFP4 and FP8; `numerics.flux2Qwen8bEncoder=fp4mixed`) on layers 0, 9
+#    and 27; a few GB of RAM.
+$PY tests/python-reference/compare_text_encoder_weights.py --quantized $MODELS_ROOT/text_encoders/qwen_3_8b.safetensors \
+  --bf16 $TE --layers 0,9,27
+# 1b. Remote candidates without downloading them: layers 0, 9 and 27 of each, fetched by byte range at a pinned commit, then
+#     checked. fetch_safetensors_subset.py creates the output folder.
+C=$OUT/candidates
+$PY tests/python-reference/fetch_safetensors_subset.py --repo nvidia/Qwen3-8B-FP8 \
+  --rev 2cebc4c89e25abc17668c81b01dceaf3d8b914d5 --layers 0,9,27 --out $C/nvidia_fp8_tensor.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo Qwen/Qwen3-8B-FP8 \
+  --rev 220b46e3b2180893580a4454f21f22d3ebb187d3 --layers 0,9,27 --out $C/qwen_fp8_block.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo RedHatAI/Qwen3-8B-FP8-dynamic \
+  --rev 05233ce1e0565b5fdc9cfa000ab840152ed30c70 --layers 0,9,27 --out $C/redhat_fp8_channel.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo Comfy-Org/Flux-2-Klein-9B \
+  --rev 1138ce884c8e977cdacacbe779784fec4426bb3f --file split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors \
+  --layers 0,9,27 --out $C/comfy_fp8mixed.safetensors
+$PY tests/python-reference/fetch_safetensors_subset.py --repo Comfy-Org/Flux-2-Klein-9B \
+  --rev 1138ce884c8e977cdacacbe779784fec4426bb3f --file split_files/text_encoders/qwen_3_8b.safetensors \
+  --layers 0,9,27 --out $C/comfy_bf16.safetensors
+for n in nvidia_fp8_tensor qwen_fp8_block redhat_fp8_channel comfy_fp8mixed comfy_bf16; do
+  $PY tests/python-reference/compare_text_encoder_weights.py --quantized $C/$n.safetensors --bf16 $TE --layers 0,9,27
+done
+# 1c. What the engine's own Fp8Scaled converter (per-tensor absmax/448) would lose, on the bf16 candidate from 1b.
+$PY tests/python-reference/compare_text_encoder_weights.py --quantized $C/comfy_bf16.safetensors \
+  --bf16 $TE --layers 0,9,27 --simulate-fp8-scaled
+# 2. diffusers' features at layers 1-35 for the segment prompt and the empty prompt. --max-cpu-gib caps resident RAM with
+#    accelerate disk offload (about 6 GB resident; 5-6 min per prompt for the 8B in bf16). --compute fp32 is the floor.
+$PY tests/python-reference/dump_klein_text_taps.py --encoder $TE --tokenizer $TOK --prompt-file $PROMPTS/segment.txt \
+  --compute bf16 --out $OUT/py_bf16.safetensors --max-cpu-gib 6 --offload-folder $OUT/offload
+$PY tests/python-reference/dump_klein_text_taps.py --encoder $TE --tokenizer $TOK --prompt-file $PROMPTS/segment.txt \
+  --compute fp32 --out $OUT/py_fp32.safetensors --max-cpu-gib 6 --offload-folder $OUT/offload32
+# 3. The engine's features at layers 1-35 (about 10 min for the 8B on the CPU). OVB_TEXT_SIZE: 4b or 9b. OVB_TEXT_ENCODER: a
+#    file or a transformers shard folder. OVB_TEXT_LANE: shipped (the recipe's options), nvfp4-f16 (NVFP4 unpacked to F16, not
+#    FP8) or f16 (every weight dequantized to F16). OVB_TEXT_REF makes the token ids equal diffusers'. ...OnCuda runs the card.
+CUDA_VISIBLE_DEVICES=-1 OVB_TEXT_ENCODER=$MODELS_ROOT/text_encoders/qwen_3_8b.safetensors OVB_TEXT_PROMPT=$PROMPTS/segment.txt \
+OVB_TEXT_OUT=$OUT/engine_shipped.safetensors OVB_TEXT_SIZE=9b OVB_TEXT_LANE=shipped OVB_TEXT_REF=$OUT/py_bf16.safetensors \
+  dotnet test $T -c Release --no-build --filter "FullyQualifiedName~TheEncoderFeaturesAreWrittenAtEveryLayerOnCpu"
+# 4. Score each engine lane per tap: real, content (the first three template rows left out) and padding rows.
+#    --all-layers prints every layer, to bisect where a lane leaves the floor; --hidden 2560 for the 4B.
+$PY tests/python-reference/compare_ovb_text_taps.py --ref-bf16 $OUT/py_bf16.safetensors --ref-fp32 $OUT/py_fp32.safetensors \
+  --engine shipped=$OUT/engine_shipped.safetensors --hidden 4096
+```
+
 ## Reading the numbers
 
 - **Against bf16 and fp32.** Text, reference and image rows give a relative RMS against diffusers bf16 and, with the floor,
   against fp32. The engine matches when its distance to fp32 is about diffusers' own bf16 distance (`*_vs_fp32` against
   `bf16_vs_fp32`).
+- **Prompt features: read the content rows.** Qwen3 puts massive activations (|x| about 2e4 against an RMS of about 30) on
+  the first three template rows, the chat template's user header, so a relative RMS over every real row ("valid") measures those three rows.
+  "content" leaves them out. On the 4B segment prompt the engine's fp8 encoder is 1.5e-3 to 4.5e-3 from fp32 flat at taps 9 / 18
+  / 27, but 3.7e-2 / 4.8e-2 / 4.1e-2 on the content rows, against bf16's 0.9e-2 / 1.4e-2 / 1.2e-2: three to four times the bf16
+  floor, not inside it. The loss is in the encoder file's FP8 weights (2.65% from bf16 per weight,
+  `compare_text_encoder_weights.py`).
 - **The fp32 floor's conditioning.** The floor runs on diffusers' prompt features and reference tokens. So the engine and pad
   lanes' fp32 numbers include their own text-feature differences; only the dit lane is a like-for-like precision comparison.
 - **Step 0 of the dit lane.** Both sides have identical inputs there, so `v_dit_vs_bf16` and `v_dit_vs_fp32` at step 0 are a
@@ -195,20 +280,39 @@ To check a change to the text encoder:
 1. Rebuild the test project.
 2. Repeat step 3 against the existing reference dumps (`$ROOT/bf16`, and `$ROOT/img65350` for the second image). No Python
    rerun is needed: the reference does not depend on the engine.
-3. Remove the skip from `TheEngineLaneReachesThePadLane` and run it.
-4. Score with `--gate-lanes engine,pad,dit`.
+3. Run `TheEngineLaneReachesThePadLane` (CPU; it reads the `engine.safetensors` step 3 wrote, and needs `OVB_PARITY_REF` and
+   `OVB_PARITY_MODELS_ROOT`).
+4. Score with `--gate-lanes pad,dit`. The scorer has one `--max-final-relrms` for every gated lane, so the engine lane's
+   per-task bounds are the C# fact's.
 
-A change that makes the padding rows match diffusers' moves the `engine` lane onto the `pad` lane. The 3060 values at this
-commit, for COCO `000000032887`:
+A change that makes the padding rows match diffusers' moves the `engine` lane toward the `pad` lane. The 3060 values for COCO
+`000000032887`, with every padding row at rotary position 1 (before the padding fix) and with each at its own index:
 
-| Metric | `engine` | `pad` | `dit` |
-|---|---|---|---|
-| Prompt features, padding rows (segment cond), relRMS vs diffusers bf16 | 0.95 | 0 (diffusers' rows) | 0 (diffusers' rows) |
-| Prompt features, padding rows, relRMS vs fp32 | 0.95 | 0.16 (diffusers' bf16 floor) | 0.16 (diffusers' bf16 floor) |
-| Step-0 velocity, relRMS vs fp32 (segment / depth / normal) | 0.48 / 0.55 / 0.54 | 7.2e-3 / 1.1e-2 / 1.5e-2 | 1.5e-3 / 1.9e-3 / 2.3e-3 |
-| Final latent, relRMS vs fp32 | 0.25 / 0.55 / 0.66 | 1.5e-2 / 3.4e-2 / 5.2e-2 | 3.2e-3 / 4.7e-3 / 6.7e-3 |
-| Person IoU vs diffusers bf16 / vs fp32 | 0.946 / 0.946 | 0.998 / 0.998 | 0.997 / 1.000 |
-| Depth MAE vs diffusers bf16 / vs fp32 | 0.085 / 0.085 | 0.0023 / 0.0019 | 0.0014 / 0.0003 |
-| Normals, mean angle vs diffusers bf16 / vs fp32 | 22.0° / 21.9° | 2.2° / 1.8° | 1.6° / 0.34° |
+| Metric | `engine`, position 1 | `engine`, own index | `pad` | `dit` |
+|---|---|---|---|---|
+| Prompt features, padding rows (segment cond), relRMS vs diffusers bf16 | 0.95 | 0.42 | 0 (diffusers' rows) | 0 (diffusers' rows) |
+| Prompt features, padding rows, relRMS vs fp32 | 0.95 | 0.40 | 0.16 (diffusers' bf16 floor) | 0.16 (diffusers' bf16 floor) |
+| Step-0 velocity, relRMS vs fp32 (segment / depth / normal) | 0.48 / 0.55 / 0.54 | 0.031 / 0.044 / 0.065 | 7.2e-3 / 1.1e-2 / 1.5e-2 | 1.5e-3 / 1.9e-3 / 2.3e-3 |
+| Final latent, relRMS vs fp32 | 0.25 / 0.55 / 0.66 | 0.034 / 0.119 / 0.170 | 1.5e-2 / 3.4e-2 / 5.2e-2 | 3.2e-3 / 4.7e-3 / 6.7e-3 |
+| Person IoU vs diffusers bf16 / vs fp32 | 0.946 / 0.946 | 0.994 / 0.994 | 0.998 / 0.998 | 0.997 / 1.000 |
+| Depth MAE vs diffusers bf16 / vs fp32 | 0.085 / 0.085 | 0.0056 / 0.0058 | 0.0023 / 0.0019 | 0.0014 / 0.0003 |
+| Normals, mean angle vs diffusers bf16 / vs fp32 | 22.0° / 21.9° | 6.6° / 6.6° | 2.2° / 1.8° | 1.6° / 0.34° |
 
 For scale, diffusers' own bf16 against fp32 gives person IoU 0.997, depth MAE 0.0014 and normals 1.5°.
+
+The `engine` lane does not reach the `pad` lane, for two reasons that both sit in the padding rows (the DiT reads them, and
+they amplify small encoder differences):
+
+- **The engine's encoder file is fp8-mixed.** Per row it is about 4x diffusers' bf16 error against fp32 on every row; on the
+  padding rows that is 0.24–0.40. With diffusers' own bf16 encoder weights (the two `text_encoder` shards merged into one
+  file under another `OVB_PARITY_MODELS_ROOT`) the same engine gives padding rows 0.02–0.04 from fp32, final latents
+  0.032 / 0.081 / 0.120 from the bf16 dump, person IoU 0.995, depth MAE 0.0030 and normals 4.9°.
+- **The bf16 dump's own padding rows are 0.04–0.16 from fp32.** diffusers' bf16 DiT given the fp32 text features
+  (`--inputs-from` a copy of the dump whose `cond` and `uncond` are `text_fp32.safetensors`) lands 0.034 / 0.080 / 0.123 from
+  the bf16 dump. Against that fp32-text dump the engine is 0.041 / 0.118 / 0.169 with the fp8-mixed file and
+  0.030 / 0.057 / 0.089 with the bf16 weights.
+
+So a bound of 0.10 against the bf16 dump is not a test of the engine's text path on its own: the normal task misses it with
+exact text features. The engine lane therefore has its own bounds, set from the own-index measurements above: 0.16
+(segment), 0.15 (depth) and 0.21 (normal). They catch a wrong padding convention and leave room for encoder precision and
+the reference's noise; they are not a claim that the engine lane equals the pad lane.

@@ -35,8 +35,15 @@ public static class MemorySupportReport
         string card = total > 0 ? $"{ByteFormat.Mb(free)} free of {ByteFormat.Mb(total)}" : "no VRAM report";
         Logs.Info($"[VRAM] {recipeName}: policy {policy?.Describe() ?? "inherited (env)"}, "
             + $"device {context.Backend.Device} ({card}), "
-            + $"model supports {(declared == MemoryCapabilities.None ? "nothing" : declared.ToString())}.");
+            + $"model supports {(declared == MemoryCapabilities.None ? "nothing" : declared.ToString())}"
+            + $"{BackendStreamingNote(context.Backend, declared)}.");
     }
+
+    /// <summary>The suffix that keeps the model's declared streaming from reading as this backend's: empty unless the model streams and the backend cannot.</summary>
+    internal static string BackendStreamingNote(IBackend backend, MemoryCapabilities declared) =>
+        declared.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is null
+            ? $"; the {backend.Device} backend has no streaming weight cache, so every block is uploaded and stays resident"
+            : "";
 
     /// <summary>The same report for a modality that has no recipe layer — audio, vision, world, 3D and text all construct in their service rather than through a <see cref="RecipeContext"/>.</summary>
     /// <remarks>Those modalities are where a policy is currently LEAST likely to do anything, so leaving them out

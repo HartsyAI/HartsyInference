@@ -20,6 +20,7 @@ git preserves removed history.
 | Open Vision Banana 9B completion: the tasks, owners and pass rules; the GPU run list is in `tools/ovb/GPU_JOB.md` | [Checklists/OVB9B_COMPLETION_SPEC.md](Checklists/OVB9B_COMPLETION_SPEC.md) |
 | DeepSeek-V4.1-Flash rented-GPU runbook and frozen gates | [Checklists/DSV41_RENTAL_RUNBOOK.md](Checklists/DSV41_RENTAL_RUNBOOK.md) |
 | ERNIE-5.5-Flash-Base one-pod real-weight run: pod, volume, pinned download, checks, expected output | [Checklists/ERNIE55_POD_RUNBOOK.md](Checklists/ERNIE55_POD_RUNBOOK.md) |
+| Qwen4-35B-A3B pod run plan: features covered, pod spec, pinned downloads, stages of `scripts/qwen4_pod_run.sh`, fixed gates | [Checklists/QWEN4_POD_RUNBOOK.md](Checklists/QWEN4_POD_RUNBOOK.md) |
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |
@@ -38,11 +39,15 @@ git preserves removed history.
 | Mesh post-processing and PBR baking toolkit: algorithms, conventions, limits against cumesh and xatlas | [Research/MESH_POSTPROCESS.md](Research/MESH_POSTPROCESS.md) |
 | What a 3D host needs from the engine: today's mesh contract, the additive API proposal | [Research/HARTSY3D_ENGINE_PREREQS.md](Research/HARTSY3D_ENGINE_PREREQS.md) |
 | MiniMax-H3-Image architecture: header facts, ComfyUI reference constants, plan corrections, open items | [Research/MINIMAX_H3_IMAGE_ARCHITECTURE.md](Research/MINIMAX_H3_IMAGE_ARCHITECTURE.md) |
+| H3-Image-to-Splat (ComfyUI workflow pack): what it is, the ring 1 orbit preset, differences from upstream, evidence | [Research/H3_IMAGE_TO_SPLAT.md](Research/H3_IMAGE_TO_SPLAT.md) |
+| H3-Image-to-Splat, the splat half (on hold): phases, reusable owners, the failed DA3 camera-pose check, recommendation | [Research/H3_SPLAT_HALF_PLAN.md](Research/H3_SPLAT_HALF_PLAN.md) |
 | Bria RMBG 3.0 (background removal as a Fibo 2.0 edit): pins, weights layout, fixed instruction, dynamic shift, licence, why VRMBG-3.0 is out | [Research/RMBG3_ARCHITECTURE.md](Research/RMBG3_ARCHITECTURE.md) |
+| RMBG 3.0 evaluation: the parity protocol, image set, matte metrics and what has been measured against diffusers | [Research/RMBG3_EVALUATION.md](Research/RMBG3_EVALUATION.md) |
 | Idol, Idol-turbo and Budget3D (image to Gaussian splats, token budget): pins, files and hashes, pipeline constants, licences, settled reference questions | [Research/IDOL_BUDGET3D_ARCHITECTURE.md](Research/IDOL_BUDGET3D_ARCHITECTURE.md) |
 | SAM 3D Objects (image + mask to Gaussian splats with pose; the mesh decoder is not ported): licence text, stage map, constants, checkpoint layouts of the ungated mirror, MoGe, device memory at 8 GiB, CPU parity against upstream, colour-path trace | [Research/SAM3D_OBJECTS_ARCHITECTURE.md](Research/SAM3D_OBJECTS_ARCHITECTURE.md) |
 | Hy4 Flash (Tencent, 220B MoE with Engram, iHC and indexed attention): pins, licence terms, architecture constants, weight sizes, key map, open questions | [Research/HY4_FLASH_ARCHITECTURE.md](Research/HY4_FLASH_ARCHITECTURE.md) |
 | Sage S2.1 Flash (`glm5_next`: KDA + NoPE compressed-pool DSA layers under mHC, 288-expert clamped-SwiGLU MoE, MTP, vision, SciPerception projectors): pins, licence, key layout traps, FP8 quantized set | [Research/SAGE_S21_FLASH_ARCHITECTURE.md](Research/SAGE_S21_FLASH_ARCHITECTURE.md) |
+| Amazon Ergo (1.1T MoE, sandwich norms + residual gates, ungated relu² experts, MXFP4): pins, licence terms, architecture constants, checkpoint layout and sizes, key map, tokenizer and template, what the engine reuses and lacks | [Research/ERGO_ARCHITECTURE.md](Research/ERGO_ARCHITECTURE.md) |
 | Debugging traps | [Checklists/TROUBLESHOOTING.md](Checklists/TROUBLESHOOTING.md) |
 | Multi-GPU configuration | [MULTI_GPU.md](MULTI_GPU.md) |
 | Embedding the engine in a host application: the public entry points | [HOST_INTEGRATION.md](HOST_INTEGRATION.md) |

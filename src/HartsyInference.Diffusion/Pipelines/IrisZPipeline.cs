@@ -35,8 +35,8 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
     private const int GivenDepthModality = 3;
     private const float DepthTimeCoordinate = 1f;
     private const int DepthNoiseSalt = 0x3D0F1A2B;
-    private const int CondSlot = 0;
-    private const int UncondSlot = 1;
+    internal const int CondSlot = 0;
+    internal const int UncondSlot = 1;
 
     private readonly Flux2Transformer _transformer;
     private readonly VaeDecoder _vaeDecoder;
@@ -228,8 +228,8 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
         averageLast = Math.Clamp(averageLast, 0, steps);
         Logs.Info($"{Family} image to depth: {width}x{height}, {steps} steps, {seeds.Count} seed(s)");
         Stopwatch sw = Stopwatch.StartNew();
-        FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(
-            MathF.Exp(FlowMatchEulerDiscreteScheduler.EmpiricalMu(patH * patW, steps)));
+        FlowMatchEulerDiscreteScheduler scheduler =
+            FlowMatchEulerDiscreteScheduler.FromMu(FlowMatchEulerDiscreteScheduler.EmpiricalMu(patH * patW, steps));
         scheduler.SetTimesteps(steps);
         float[] sigmas = scheduler.Sigmas();
         TensorShape noiseShape = new TensorShape(1, _config.InChannels, patH, patW);
@@ -302,6 +302,9 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
     /// <inheritdoc/>
     protected override void DisposeCore() => _prompts.Dispose();
 
+    /// <summary>The <c>[1, L, context]</c> features of <paramref name="prompt"/> in cache <paramref name="slot"/>, owned by the cache.</summary>
+    internal Tensor EncodePrompt(int slot, IrisZPrompt prompt) => _prompts.Encode(slot, prompt.Tokens, prompt.Padding, _denoiser);
+
     /// <summary>Denoises <paramref name="latent"/> in place: the RGB grid alone when <paramref name="fixedDepth"/> holds
     /// the depth grid's tokens (at <paramref name="fixedDepthSigma"/>, never stepped), or both grids when it is null.</summary>
     private void SampleRgb(Tensor latent, Tensor? fixedDepth, float fixedDepthSigma, int depthModality, IrisZPrompt? prompt,
@@ -311,15 +314,15 @@ public sealed unsafe class IrisZPipeline : DiffusionPipelineBase
         float cfg = request.CfgScale;
         int gridTokens = patH * patW;
         // An explicit shift is the schedule's mu, as for FLUX.2.
-        float mu = request.SigmaShift ?? FlowMatchEulerDiscreteScheduler.EmpiricalMu(gridTokens, steps);
-        FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(MathF.Exp(mu));
+        double mu = request.SigmaShift ?? FlowMatchEulerDiscreteScheduler.EmpiricalMu(gridTokens, steps);
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
         scheduler.SetTimesteps(steps);
         ISampler sampler = FlowMatchSampling.Resolve(request.Scheduler, scheduler, seed, Family);
 
         bool guided = prompt is not null && CfgHelper.IsGuidanceActive(cfg);
-        Tensor cond = prompt is null ? _emptyPrompt : _prompts.Encode(CondSlot, prompt.Tokens, prompt.Padding, _denoiser);
+        Tensor cond = prompt is null ? _emptyPrompt : EncodePrompt(CondSlot, prompt);
         Tensor? uncond = !guided ? null
-            : emptyPrompt is null ? _emptyPrompt : _prompts.Encode(UncondSlot, emptyPrompt.Tokens, emptyPrompt.Padding, _denoiser);
+            : emptyPrompt is null ? _emptyPrompt : EncodePrompt(UncondSlot, emptyPrompt);
         Tensor? weighted = null;
         try
         {

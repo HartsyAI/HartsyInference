@@ -43,6 +43,16 @@ public readonly record struct AttentionOperand(Tensor Storage, AttentionLayout L
         return new(t, AttentionLayout.TokenMajor, batch, heads, tokens, headDim, 0, tokens * row, headDim, row);
     }
 
+    /// <summary>The first <paramref name="tokens"/> rows of a token-major <c>[rows, heads·headDim]</c> tensor, read in place: a
+    /// buffer that holds more rows than the call attends over.</summary>
+    public static AttentionOperand LeadingRows(Tensor t, int tokens, int heads, int headDim)
+    {
+        long row = (long)heads * headDim;
+        if (tokens <= 0 || row <= 0 || (long)tokens * row > t.ElementCount)
+            throw new ArgumentException($"{tokens} rows of {heads}x{headDim} do not fit a {t.Shape} tensor.");
+        return new(t, AttentionLayout.TokenMajor, 1, heads, tokens, headDim, 0, tokens * row, headDim, row);
+    }
+
     /// <summary>Heads <c>[columnOffset, columnOffset + heads·headDim)</c> of each <paramref name="rowWidth"/>-wide row;
     /// <paramref name="rows"/> holds <paramref name="batch"/> × <paramref name="tokens"/> rows.</summary>
     public static AttentionOperand Packed(Tensor rows, int tokens, int rowWidth, int columnOffset, int heads, int headDim, int batch = 1)

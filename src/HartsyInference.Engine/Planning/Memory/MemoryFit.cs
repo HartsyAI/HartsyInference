@@ -23,4 +23,8 @@ public sealed record MemoryFit
 
     /// <summary>A one-line, user-facing explanation of the verdict.</summary>
     public required string Reason { get; init; }
+
+    /// <summary>How the generation's host memory fits this machine; null when it was not judged. An infeasible host fit makes
+    /// <see cref="Verdict"/> infeasible whatever the device offers.</summary>
+    public HostMemoryFit? Host { get; init; }
 }

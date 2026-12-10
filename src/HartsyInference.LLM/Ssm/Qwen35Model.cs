@@ -9,6 +9,7 @@ using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Gguf.Codecs;
 
 namespace HartsyInference.LLM.Ssm;
 
@@ -37,6 +38,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             if (untiedHead && kv.Key == "token_embd.weight") continue;
             if (yielded.Add(kv.Value)) yield return kv.Value;
         }
+        foreach (Tensor t in _mhcDeviceTensors) yield return t;   // the mHC routers and their constants
         if (_moe is not null)
             foreach (MoeFeedForward? ff in _moe)
                 if (ff is not null)
@@ -103,7 +105,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly MoeFeedForward?[] _moe;
     private readonly bool _isMoe;
     /// <inheritdoc/>
-    public bool GraphDecodeReady => !_isMoe && _loop is null;
+    public bool GraphDecodeReady => !_isMoe;
 
     // Gated DeltaNet per-layer recurrent state (null for regular-attention layers). Carried across calls so
     // ForwardLastLogits can be fed only the NEW tokens each call, same contract as every other ISsmModel.
@@ -119,7 +121,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     // Regular-attention layers' KV cache (unused slots for linear-attn layers are simply never touched).
     // ISsmModel has no "expected max length" input, so this is a practical fixed cap, not a general solution.
     private const int MaxAttnSeqLen = 8192;
-    private readonly FixedKvCache _kvCache;
+    private FixedKvCache _kvCache;
+    private readonly int _baseContext;   // the capacity the model was built with: a reservation never goes below it, so a request that fits it runs on the cache it always had
     private readonly AttentionLayer? _attn;   // the attention operator and KV stage of every full-attention layer; null when there are none
     private int _pos;
     private int _disposed;
@@ -189,6 +192,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             _deltaState[i] = new float[NumVHeads * HeadVDim * HeadVDim];
         }
         _kvCache = new FixedKvCache(layers, 1, numKvHeads, attnHeadDim, maxAttnSeqLen);
+        _baseContext = maxAttnSeqLen;
         if (Array.Exists(_isLinear, linear => !linear))
         {
             _attn = new AttentionLayer(new AttentionLayerConfig
@@ -210,6 +214,94 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         RopePositionOffset = 0;
     }
 
+    /// <summary>Tokens the full-attention KV cache holds now: the capacity the model was built with (8 192 for a GGUF load) until <see cref="ReserveContext"/> raised it for a longer request.</summary>
+    public int ContextCapacity => _kvCache.MaxSequenceLength;
+
+    /// <summary>The element type of the KV cache now (F32, or F16 after a long prompt on a backend that attends over F16).</summary>
+    public DType KvStorageDType => _kvCache.StorageDType;
+
+    /// <summary>The context length the GGUF declares (<c>context_length</c>); a reservation never goes past it. <see cref="int.MaxValue"/> when the model has none (a checkpoint loaded from tensors).</summary>
+    public int ContextLimit { get; internal set; } = int.MaxValue;
+
+    /// <summary>The capacity the model was built with (8 192 for a GGUF load): the context graph decode runs in, because it captures fixed buffers and cannot grow them.</summary>
+    public int BuiltContext => _baseContext;
+
+    private int EffectiveLimit => Math.Max(ContextLimit, _baseContext);
+
+    private InvalidOperationException PastTheContext(long tokens) =>
+        new($"The conversation is {tokens:N0} tokens, past this model's context of {EffectiveLimit:N0}. Shorten the prompt or the reply limit (max tokens).");
+
+    /// <summary>Sizes the KV cache for a generation from a prompt of <paramref name="promptTokens"/> tokens that may go on for <paramref name="replyTokens"/> more (0 when the caller leaves it
+    /// to <see cref="EnsureRoom"/> to grow the cache as the reply needs it; a reply budget is counted up to 8 192 tokens, so a request asking for a million does not size the cache for it).
+    /// <list type="bullet"><item>A prompt that fits the built capacity keeps the F32 cache it always had, so the output of a request that stays within it is unchanged whatever its reply budget.</item>
+    /// <item>A longer prompt gets a cache of its own size (to a multiple of 1 024) in F16 where the backend can attend over F16 (a 12 GB card holds about 4x the context of the F32
+    /// cache). <c>vram.textKvF16=true</c> asks for F16 at every length and <c>false</c> keeps F32 at every length.</item>
+    /// <item>The cache returns to the built size on the next short request (the freed device buffers go back to the allocator pool, not to the driver); the rope tables of graph decode only grow.</item></list>
+    /// Call after <see cref="ResetState"/>: the cache must be empty. The size is checked against the free device memory before anything is allocated, and a context the card cannot hold is
+    /// refused in plain words instead of paging into shared memory.</summary>
+    public void ReserveContext(int promptTokens, int replyTokens, IBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        if (_pos != 0 || _kvCache.CurrentLength != 0) throw new InvalidOperationException("The context is reserved on an empty cache: call ResetState first.");
+        if ((long)promptTokens + 8 > EffectiveLimit) throw PastTheContext(promptTokens);
+        long wanted = (long)promptTokens + Math.Clamp(replyTokens, 0, 8192) + 8;
+        long rounded = wanted <= _baseContext ? _baseContext : (wanted + 1023) / 1024 * 1024;
+        int capacity = (int)Math.Min(rounded, EffectiveLimit);
+        bool longPrompt = (long)promptTokens + 8 > _baseContext;
+        bool? preference = EngineKnobs.TextKvF16.Value;
+        bool f16 = backend.SupportsF16KvCache && preference != false && (longPrompt || preference == true);
+        DType dtype = f16 ? DType.F16 : DType.F32;
+        if (capacity == _kvCache.MaxSequenceLength && _kvCache.StorageDType == dtype) return;
+        ReplaceCache(backend, capacity, dtype, copy: false);
+    }
+
+    /// <summary>Makes room for <paramref name="tokens"/> more tokens in the KV cache, growing it (to 1.5 times, at least what is needed, in the dtype it has) when the reply outgrows what
+    /// <see cref="ReserveContext"/> sized. The committed rows move on the backend; a context past the model's limit is refused in plain words.</summary>
+    private void EnsureRoom(IBackend backend, int tokens)
+    {
+        int needed = _kvCache.CurrentLength + tokens;
+        if (needed <= _kvCache.MaxSequenceLength) return;
+        if (needed > EffectiveLimit) throw PastTheContext(needed);
+        long grown = Math.Max(needed, (long)_kvCache.MaxSequenceLength * 3 / 2);
+        int capacity = (int)Math.Min(Math.Min((grown + 1023) / 1024 * 1024, EffectiveLimit), int.MaxValue / 2);
+        ReplaceCache(backend, Math.Max(capacity, needed), _kvCache.StorageDType, copy: true);
+    }
+
+    /// <summary>Refuses a KV cache that does not fit the <paramref name="freeBytes"/> of device memory (0 or less means the backend does not report any, so nothing is refused).</summary>
+    internal static void RequireKvFits(int capacity, DType dtype, long bytes, long freeBytes)
+    {
+        if (freeBytes > 0 && bytes > freeBytes)
+            throw new InvalidOperationException(
+                $"A context of {capacity:N0} tokens needs {bytes / 1073741824.0:F1} GiB of KV cache ({(dtype == DType.F16 ? "F16" : "F32")}) and the device has {freeBytes / 1073741824.0:F1} GiB free. " +
+                "Shorten the prompt or the reply limit (max tokens), or free GPU memory.");
+    }
+
+    private void ReplaceCache(IBackend backend, int capacity, DType dtype, bool copy)
+    {
+        int attentionLayers = 0;
+        for (int i = 0; i < _isLinear.Length; i++) if (!_isLinear[i]) attentionLayers++;
+        long bytes = (long)attentionLayers * 2 * NumKvHeads * AttnHeadDim * capacity * (dtype == DType.F16 ? 2 : 4);
+        if (!copy)
+        {
+            // Nothing is in the old cache: free it first, and give its buffers back to the driver, so the free figure below is what the new cache really has.
+            _kvCache.Dispose();
+            backend.TrimMemoryPool();
+            try { RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes()); }
+            catch
+            {
+                _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, _baseContext);   // a model that refused a request stays usable for the next one
+                throw;
+            }
+            _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, capacity, dtype);
+            return;
+        }
+        // A growth keeps the old cache until the rows are copied, so the new one must fit beside it; a refusal leaves the old cache as it was.
+        RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes());
+        FixedKvCache grown = _kvCache.CopyWithCapacity(capacity);
+        _kvCache.Dispose();
+        _kvCache = grown;
+    }
+
     /// <summary>Gathers token embeddings for <paramref name="ids"/> into <paramref name="dst"/> (<c>[1, ids.Count, DModel]</c>, host F32) from the F32 embedding copy — the text-token half of a VLM's spliced <c>[pre][image][post]</c> embedding sequence (image rows are memcpy'd in by the caller).</summary>
     public void EmbedLookup(Tensor dst, IReadOnlyList<int> ids)
     {
@@ -217,10 +309,16 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         float* dp = (float*)dst.DataPointer;
         // A GGUF load keeps an F32 copy for the gather; a HuggingFace load reads the stored table's rows directly.
         Tensor table = _w.TryGetValue("__embed_f32", out Tensor? f32) ? f32 : W("token_embd.weight");
+        // A table kept in its GGUF quantization (SenseNova-Loop) is decoded one row at a time: rows are whole blocks of the codec.
+        IGgufCodec? codec = table.DType.IsQuantized ? GgufCodecRegistry.Get(table.DType) : null;
+        long rowBytes = codec is null ? 0 : (long)d / table.DType.BlockElementCount * table.DType.BlockByteSize;
+        if (codec is not null && d % table.DType.BlockElementCount != 0)
+            throw new NotSupportedException($"The {table.DType} embedding rows of {d} values are not whole blocks.");
         for (int s = 0; s < ids.Count; s++)
         {
             if ((uint)ids[s] >= (uint)VocabSize) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[s]} is outside the {VocabSize}-token vocabulary.");
-            CopyEmbeddingRow(table, ids[s], d, dp + (long)s * d);
+            if (codec is not null) codec.DequantizeToF32((byte*)table.DataPointer + ids[s] * rowBytes, dp + (long)s * d, d);
+            else CopyEmbeddingRow(table, ids[s], d, dp + (long)s * d);
         }
     }
 
@@ -337,11 +435,18 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             // Embedding gather runs host-side over F32 rows: keep a dedicated F32 copy; the dict
             // entry stays QUANT so the (tied) lm-head Linear uses the fused quant GEMV.
+            // A SenseNova-Loop model never graph-decodes (its mHC runs on the host), so nothing else needs the whole table in F32 and a gather
+            // dequantizes just the rows it reads: 4 GB of host memory the 9B file does not take.
             Tensor embQ = w["token_embd.weight"];
-            Tensor embF32 = embQ.DType == DType.F32 ? embQ
-                : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
-                : embQ.CastTo(DType.F32);
-            w["__embed_f32"] = embF32;
+            bool gatherQuantizedRows = embQ.DType.IsQuantized
+                && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
+            if (!gatherQuantizedRows)
+            {
+                Tensor embF32 = embQ.DType == DType.F32 ? embQ
+                    : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
+                    : embQ.CastTo(DType.F32);
+                w["__embed_f32"] = embF32;
+            }
             GgufMetadata m = handle.Metadata;
             // "qwen35" (dense) or "qwen35moe" — the same hybrid GDN/full-attention trunk; qwen35moe adds a routed MoE
             // FFN + gated shared expert on every trunk layer (built below) and appends an MTP/NextN draft block.
@@ -438,6 +543,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             int[]? sections = m.GetIntArray($"{arch}.rope.dimension_sections");
             if (sections is { Length: > 0 })
                 model.MropeSection = Array.FindAll(sections, static s => s > 0);
+            model.ContextLimit = (int)Math.Min(int.MaxValue / 2, m.GetUInt32($"{arch}.context_length", uint.MaxValue));
             return model;
         }
         catch { foreach (Tensor t in expanded) t.Dispose(); handle.Dispose(); throw; }
@@ -508,9 +614,17 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         return logits;
     }
 
+    /// <summary>Receives each slot's output after a trunk pass: the hidden state <c>[seq, DModel]</c>, or inside the hyper-connection range the residual
+    /// streams <c>[seq, streams, DModel]</c>. A diagnostic for comparing a model with a reference layer by layer; null in normal use.</summary>
+    internal delegate void SlotTapHandler(int slot, ReadOnlySpan<float> state);
+
+    /// <summary>The slot-output observer of <see cref="SlotTapHandler"/>; set only by tests that bisect a numerical difference.</summary>
+    internal SlotTapHandler? SlotTap { get; set; }
+
     private Tensor RunTrunk(IBackend backend, Tensor h, int seq, Tensor? ropeCos = null, Tensor? ropeSin = null)
     {
         int d = DModel;
+        EnsureRoom(backend, seq);
         // seq==1 decode: one rope table for the token position, shared by every attention layer
         // (previously rebuilt host-side per layer per token).
         Tensor? stepCos = null, stepSin = null;
@@ -527,7 +641,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             BuildRope(stepCos, stepSin, 1, _pos, AttnHeadDim, RotaryDim, RopeTheta);
             ownsStep = true;
         }
-        float[]? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
+        Tensor? streams = null;   // the mHC residual streams while inside the hyper-connection range of a Loop checkpoint
         for (int i = 0; i < NumLayers; i++)
         {
             if (_loop is { } loop && loop.IsMhcSlot(i))
@@ -537,10 +651,21 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
                 {
                     h.Dispose(); h = left;
                 }
+                if (SlotTap is { } mhcTap)
+                {
+                    backend.Sync();
+                    ReadOnlySpan<float> state = streams is null ? new ReadOnlySpan<float>((void*)h.DataPointer, seq * d) : streams.AsReadOnlySpan<float>();
+                    mhcTap(i, state);
+                }
                 continue;
             }
             Tensor next = _isLinear[i] ? BlockLinear(backend, h, i, seq) : BlockAttn(backend, h, i, seq, stepCos, stepSin, ropeCos, ropeSin);
             h.Dispose(); h = next;
+            if (SlotTap is { } tap)
+            {
+                backend.Sync();
+                tap(i, new ReadOnlySpan<float>((void*)h.DataPointer, seq * d));
+            }
         }
         if (ownsStep)
         {
@@ -774,10 +899,32 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private Tensor? _graphCos, _graphSin;
     private int _graphRopeCapacity;
 
+    private Tensor? _graphEmbedF16;
+
+    private Tensor BuildGraphEmbedF16()
+    {
+        Tensor table = W("token_embd.weight");
+        // The device gather reads F32, F16 and BF16 tables as they are (a Hugging Face load keeps its BF16 table: no copy, and no overflow from narrowing it); only a quantized table is widened.
+        if (table.DType == DType.F32 || table.DType == DType.F16 || table.DType == DType.BF16) return table;
+        Tensor f16 = table.DType.IsQuantized ? GgufDequantizer.Dequantize(table, DType.F16) : table.CastTo(DType.F16);
+        _ownedTensors.Add(f16);
+        return f16;
+    }
+
+    /// <inheritdoc/>
+    public void ReleaseGraphDecodeTables()
+    {
+        Tensor? copy = _graphEmbedF16;
+        _graphEmbedF16 = null;
+        if (copy is null || !_ownedTensors.Remove(copy)) return;
+        copy.Dispose();
+    }
+
     /// <summary>Uploads the F32 embed table and builds device rope tables for graph decode.</summary>
     public (Tensor cos, Tensor sin, Tensor embed) EnsureGraphDecodeResident(IBackend backend, int minCapacity)
     {
-        Tensor embed = W("__embed_f32");
+        // A Loop GGUF keeps its embedding quantized (no F32 copy): graph decode gathers from an F16 copy of it (2 GB for the 248 K-token vocabulary, half of the F32 table), built once.
+        Tensor embed = _w.TryGetValue("__embed_f32", out Tensor? f32Table) ? f32Table : _graphEmbedF16 ??= BuildGraphEmbedF16();
         backend.PreloadWeights([embed]);
         if (_graphCos is null || _graphRopeCapacity < minCapacity)
         {
@@ -796,8 +943,15 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         Tensor h = new(new TensorShape(1, 1, d), DType.F32);
         backend.EmbedGatherDecodeStep(h, embedTable, deviceTokenId);
 
+        Tensor? streams = null;   // the mHC residual streams of a Loop checkpoint, on the device for the whole step
         for (int i = 0; i < NumLayers; i++)
         {
+            if (_loop is { } loop && loop.IsMhcSlot(i))
+            {
+                Tensor? left = MhcBlock(backend, h, ref streams, i, 1, null, null, new GraphStepContext(cosTable, sinTable, devicePos));
+                if (left is not null) { h.Dispose(); h = left; }
+                continue;
+            }
             Tensor next = _isLinear[i] ? BlockLinearDeviceStep(backend, h, i)
                 : BlockAttnGraphStep(backend, h, i, cosTable, sinTable, devicePos);
             h.Dispose(); h = next;
@@ -815,6 +969,24 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 
     /// <summary>Attention layer for the captured step: identical to <see cref="BlockAttnDeviceStep"/> except rope/append/attention read the position from the device buffer (the decode rope kernel is head-major, so the relabel copies disappear too).</summary>
     private Tensor BlockAttnGraphStep(IBackend backend, Tensor hIn, int i, Tensor cosTable, Tensor sinTable, ulong devicePos)
+    {
+        string p = $"blk.{i}";
+        TensorShape flat = new(1, 1, DModel);
+        Tensor attnOut = AttnGraphCore(backend, hIn, i, cosTable, sinTable, devicePos);
+        Tensor afterAttn = new(flat, DType.F32);
+        Tensor preFfn = new(flat, DType.F32);
+        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
+        attnOut.Dispose();
+        Tensor ffnOut = DenseSwiGlu(backend, preFfn, p, 1);
+        preFfn.Dispose();
+        Tensor result = new(flat, DType.F32);
+        backend.Add(result, afterAttn, ffnOut);
+        afterAttn.Dispose(); ffnOut.Dispose();
+        return result;
+    }
+
+    /// <summary>The full-attention sublayer of one captured token: input norm, q/k/v, rope and the KV append at the device position, attention, gate and output projection.</summary>
+    private Tensor AttnGraphCore(IBackend backend, Tensor hIn, int i, Tensor cosTable, Tensor sinTable, ulong devicePos)
     {
         int d = DModel, hq = NumHeads, hkv = NumKvHeads, hd = AttnHeadDim;
         string p = $"blk.{i}";
@@ -866,16 +1038,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         Tensor attnOut = new(flat, DType.F32);
         backend.Linear(attnOut, gated, W($"{p}.attn_output.weight"), null);
         gated.Dispose();
-        Tensor afterAttn = new(flat, DType.F32);
-        Tensor preFfn = new(flat, DType.F32);
-        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
-        attnOut.Dispose();
-        Tensor ffnOut = DenseSwiGlu(backend, preFfn, p, 1);
-        preFfn.Dispose();
-        Tensor result = new(flat, DType.F32);
-        backend.Add(result, afterAttn, ffnOut);
-        afterAttn.Dispose(); ffnOut.Dispose();
-        return result;
+        return attnOut;
     }
 
     /// <summary>Advances the host position counter after a graph-decode session (the replay loop moved the device position; host bookkeeping must follow for any subsequent prefill).</summary>
@@ -902,6 +1065,26 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 
     /// <summary>Device-side seq=1 decode step for a gated-DeltaNet layer — replaces the per-layer host conv/recurrence/gated-norm round-trip (a per-layer Sync + PCIe ping-pong that capped decode at ~26 tok/s). Reductions reorder float sums vs the host loops, so outputs are tolerance-equivalent (dp4a numerics class), not byte-identical.</summary>
     private Tensor BlockLinearDeviceStep(IBackend backend, Tensor hIn, int i)
+    {
+        int d = DModel;
+        string p = $"blk.{i}";
+        TensorShape flat = new(1, 1, d);
+        Tensor attnOut = LinearDeviceCore(backend, hIn, i);
+        // Fused residual add + pre-FFN norm, sidecar shared by the gate/up projections.
+        Tensor afterAttn = new(flat, DType.F32);
+        Tensor preFfn = new(flat, DType.F32);
+        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
+        attnOut.Dispose();
+        Tensor mlpOut = Ffn(backend, preFfn, p, i, 1);
+        preFfn.Dispose();
+        Tensor result = new(flat, DType.F32);
+        backend.Add(result, afterAttn, mlpOut);
+        afterAttn.Dispose(); mlpOut.Dispose();
+        return result;
+    }
+
+    /// <summary>The gated-DeltaNet sublayer of one decoded token, on the device: input norm, projections, conv, recurrence and output projection (the part of <see cref="BlockLinearDeviceStep"/> before the residual add).</summary>
+    private Tensor LinearDeviceCore(IBackend backend, Tensor hIn, int i)
     {
         int d = DModel;
         string p = $"blk.{i}";
@@ -938,17 +1121,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         Tensor attnOut = new(flat, DType.F32);
         backend.Linear(attnOut, oT, W($"{p}.ssm_out.weight"), null);
         oT.Dispose();
-        // Fused residual add + pre-FFN norm, sidecar shared by the gate/up projections.
-        Tensor afterAttn = new(flat, DType.F32);
-        Tensor preFfn = new(flat, DType.F32);
-        backend.AddRmsNormEmitQ8(afterAttn, preFfn, hIn, attnOut, W($"{p}.post_attention_norm.weight"), Eps);
-        attnOut.Dispose();
-        Tensor mlpOut = Ffn(backend, preFfn, p, i, 1);
-        preFfn.Dispose();
-        Tensor result = new(flat, DType.F32);
-        backend.Add(result, afterAttn, mlpOut);
-        afterAttn.Dispose(); mlpOut.Dispose();
-        return result;
+        return attnOut;
     }
 
     /// <summary>Gated DeltaNet layer over a token sequence: fused QKV projection → causal depthwise Conv1d+SiLU → per-head L2-norm on Q/K → delta-rule recurrence per token → gated RMSNorm(o, silu(z)) → output projection + residual. The conv and recurrence run as the backend's <see cref="IBackend.SsmConvSplitPrefill"/>/<see cref="IBackend.SsmDeltaPrefill"/> (device kernels on CUDA and Vulkan, the parallel host reference elsewhere) against the layer's carried state, so a prefill never leaves the device; <c>numerics.ssmDevicePrefill=0</c> forces the host reference.</summary>
@@ -1069,7 +1242,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _kvCache.Dispose();
-        _hostBackend?.Dispose();
+        foreach (Tensor t in _mhcDeviceTensors) t.Dispose();
         _handle?.Dispose();
         foreach (Tensor t in _ownedTensors) t.Dispose();
     }

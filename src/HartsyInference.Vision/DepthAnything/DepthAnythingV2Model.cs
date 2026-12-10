@@ -64,7 +64,7 @@ public sealed unsafe class DepthAnythingV2Model
 
     /// <summary>Drops the CLS (+ register) rows: <c>[B, prefix+N, C]</c> → <c>[B, N, C]</c>. Host memcpy —
     /// once per tap, outside the per-block compute path.</summary>
-    private static Tensor SlicePatchTokens(Tensor sequence, int prefixTokens)
+    internal static Tensor SlicePatchTokens(Tensor sequence, int prefixTokens)
     {
         int batch = (int)sequence.Shape[0];
         int seqLen = (int)sequence.Shape[1];

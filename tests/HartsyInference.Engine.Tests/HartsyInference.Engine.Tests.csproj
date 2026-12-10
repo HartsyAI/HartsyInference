@@ -24,6 +24,12 @@
   <ItemGroup>
     <None Include="Fixtures\ovb_decoders\*" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\ovb_instances\*" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\rmbg3_prep_diffusers.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The tiny Qwen4 vision checkpoint and its transformers dump (tests/python-reference/qwen4/dump_tiny_vision.py). -->
+    <None Include="Fixtures\Qwen4\tiny_vision\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- One spoken sentence (16 kHz mono) and Whisper-base's word times for it; the user-speech stand-in tests stream it. -->
+    <None Include="Fixtures\Duo\user_speech_16k.*" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Duo\duo_intent_*.json" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -33,8 +39,19 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The tiny Ergo checkpoints (both repo layouts), the tiny tokenizer, the shipped chat template and tokenizer config the LLM tests carry; the Text path test loads them as a directory. -->
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Ergo\tiny\bf16\*" Link="Fixtures\Ergo\tiny\bf16\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Ergo\tiny\mxfp4\*" Link="Fixtures\Ergo\tiny\mxfp4\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Ergo\tokenizer_tiny.json" Link="Fixtures\Ergo\tokenizer_tiny.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Ergo\chat_template.jinja" Link="Fixtures\Ergo\chat_template.jinja" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Ergo\tokenizer_config.json" Link="Fixtures\Ergo\tokenizer_config.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- The tiny glm5_next reference checkpoint and the real Sage chat template the LLM tests carry; the Text path test loads them as a directory. -->
     <None Include="..\HartsyInference.LLM.Tests\Fixtures\Glm5Next\tiny\*" Link="Fixtures\Glm5Next\tiny\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The tiny Qwen3-VL reference model and transformers' outputs; the chat-model tests load it as a folder. -->
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Qwen3Vl\*" Link="Fixtures\Qwen3Vl\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\HartsyInference.LLM.Tests\Fixtures\Glm5Next\sage-s21-flash-chat_template.jinja" Link="Fixtures\Glm5Next\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
@@ -51,10 +68,27 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The emitted forwarder that lets a CPU backend stand in for a device whose memory books a test keeps (the Duo decode memory tests). -->
+    <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <!-- The one-class word-time bound the Qwen3-ASR real-weight check shares with the Audio tests. -->
+    <Compile Include="..\HartsyInference.Audio.Tests\Qwen3Asr\WordTimeBound.cs" Link="Shared\WordTimeBound.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="..\Shared\GpuRunKnobs.cs" Link="Shared\GpuRunKnobs.cs" />
+    <Compile Include="..\Shared\SymbolicLinkFactAttribute.cs" Link="Shared\SymbolicLinkFactAttribute.cs" />
+    <Compile Include="..\Shared\PresentFileFactAttribute.cs" Link="Shared\PresentFileFactAttribute.cs" />
+    <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
   </ItemGroup>
 </Project>

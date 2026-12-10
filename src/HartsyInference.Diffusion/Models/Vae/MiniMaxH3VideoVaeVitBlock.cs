@@ -103,7 +103,15 @@ internal sealed class MiniMaxH3VideoVaeVitBlock
         using Tensor merged = new Tensor(new TensorShape(seq, dim), DType.F32);
         backend.Permute0213(merged, attn, heads, seq, hd);
         Tensor outT = new Tensor(new TensorShape(seq, dim), DType.F32);
-        backend.Linear(outT, merged, _outW!, _outB);
+        try
+        {
+            backend.Linear(outT, merged, _outW!, _outB);
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
         return outT;
     }
 
@@ -115,7 +123,15 @@ internal sealed class MiniMaxH3VideoVaeVitBlock
         using Tensor act = new Tensor(new TensorShape(seq, inner), DType.F32);
         backend.Glu(act, gateUp, GluSpec.SwiGlu);
         Tensor outT = new Tensor(new TensorShape(seq, _config.Dim), DType.F32);
-        backend.Linear(outT, act, _w2W!, _w2B);
+        try
+        {
+            backend.Linear(outT, act, _w2W!, _w2B);
+        }
+        catch
+        {
+            outT.Dispose();
+            throw;
+        }
         return outT;
     }
 }
