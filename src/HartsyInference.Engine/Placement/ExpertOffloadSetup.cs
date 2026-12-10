@@ -77,8 +77,10 @@ public static class ExpertOffloadSetup
             long perExpert = Math.Max(1, expertBytes / Math.Max(1, totalExperts));
             int perLayer = (int)Math.Min(numExperts, budgetBytes / perExpert / Math.Max(1, layers.Count));
             offload.Seed(layers, perLayer);
+            long hostCopies = CudaMoeOffload.EnableMissHostCopies(offload, expertBytes);
             Logs.Info($"{logTag} Expert offload: {ByteFormat.GbF1(budgetBytes)} cache, seeded {perLayer} of {numExperts} experts in "
-                + $"each of {layers.Count} layers.");
+                + $"each of {layers.Count} layers; misses upload from up to {ByteFormat.GbF1(hostCopies)} of page-locked host copies"
+                + (hostCopies > 0 ? "." : " (none: every miss reads the mapped file)."));
             return offload;
         }
         catch

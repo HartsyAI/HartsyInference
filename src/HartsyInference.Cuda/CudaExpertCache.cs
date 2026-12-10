@@ -14,6 +14,7 @@ public sealed class CudaExpertCache : ExpertCacheBase
 
     private readonly bool _previousPinUploadSource;
     private readonly int _previousStagingSlots;
+    private readonly long _previousHostCopyCapBytes;
 
     /// <summary>Creates a cache of at most <paramref name="budgetBytes"/> resident expert bytes on <paramref name="backend"/>'s device.</summary>
     /// <param name="stagingSlots">Pinned staging slots, one per upload that can be in flight before the host waits; at least the prefetch depth.</param>
@@ -27,6 +28,7 @@ public sealed class CudaExpertCache : ExpertCacheBase
             throw new InvalidOperationException("A CudaExpertCache is already active on this backend; the streaming cache settings it changes are not shareable.");
         _previousPinUploadSource = _streaming.PinUploadSource;
         _previousStagingSlots = _streaming.StagingSlotCount;
+        _previousHostCopyCapBytes = _streaming.HostCopyCapBytes;
         try
         {
             _streaming.PinUploadSource = false;
@@ -37,6 +39,14 @@ public sealed class CudaExpertCache : ExpertCacheBase
             RestoreStreamingSettings();
             throw;
         }
+    }
+
+    /// <summary>Host bytes for page-locked copies of mapped expert weights on this backend's streaming cache: an upload of a weight with a copy is
+    /// one asynchronous copy from it, without reading the file. Restored on dispose.</summary>
+    public long HostCopyCapBytes
+    {
+        get => _streaming.HostCopyCapBytes;
+        set => _streaming.HostCopyCapBytes = value;
     }
 
     /// <inheritdoc/>
@@ -81,6 +91,7 @@ public sealed class CudaExpertCache : ExpertCacheBase
         {
             _streaming.PinUploadSource = _previousPinUploadSource;
             _streaming.StagingSlotCount = _previousStagingSlots;
+            _streaming.HostCopyCapBytes = _previousHostCopyCapBytes;
         }
         finally { Active.Remove(_streaming); }
     }

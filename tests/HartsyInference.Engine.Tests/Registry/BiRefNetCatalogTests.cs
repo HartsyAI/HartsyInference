@@ -1,0 +1,94 @@
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Requests;
+
+namespace HartsyInference.Engine.Tests.Registry;
+
+/// <summary>The BiRefNet rows download only their own checkpoint and reach the BiRefNet network in both cutout modes.</summary>
+public sealed class BiRefNetCatalogTests
+{
+    [Theory]
+    [InlineData("birefnet-matting", "ZhengPeng7/BiRefNet-matting", "model.safetensors", "Vision/BiRefNet-matting", "a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb")]
+    [InlineData("birefnet", "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", "Vision/BiRefNet", "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154")]
+    [InlineData("birefnet-lucida", "Comfy-Org/BiRefNet", "background_removal/lucida.safetensors", "Vision/BiRefNet-lucida", "a43e3dd84cbe84db76bd2015ef8f7034c9503c50d9b56fa2155803b69bd2f408")]
+    public void EachRowListsItsOwnCheckpointOnlyWithItsPin(string id, string repo, string file, string folder, string sha256)
+    {
+        CatalogEntry entry = ModelCatalog.Find(id)!;
+
+        Assert.Equal(id, entry.Id);
+        Assert.Equal(Modality.Vision, entry.Modality);
+        Assert.True(entry.CliDrivable);
+        ModelAsset asset = Assert.Single(entry.Assets);
+        Assert.Equal((repo, file, folder, sha256), (asset.Repo, asset.RepoPath, asset.TargetSubdir, asset.Sha256));
+    }
+
+    /// <summary>A row is Verified only when its own file was compared with upstream on real weights; docs/Checklists/PARITY_VERIFICATION.md holds the figures.</summary>
+    [Fact]
+    public void OnlyTheRowsComparedWithUpstreamAreVerified()
+    {
+        string[] compared = ["birefnet", "birefnet-512", "birefnet-dynamic", "birefnet-hr", "birefnet-lite", "birefnet-lite-2k", "birefnet-lucida", "birefnet-matting"];
+        string[] headerOnly =
+        [
+            "birefnet-cod", "birefnet-dis5k", "birefnet-dynamic-matting", "birefnet-hr-matting", "birefnet-hrsod", "birefnet-legacy", "birefnet-lite-matting", "birefnet-portrait",
+        ];
+
+        Assert.Equal(compared, WithStatus(ModelStatus.Verified));
+        Assert.Equal(headerOnly, WithStatus(ModelStatus.ValidationPending));
+
+        static IEnumerable<string> WithStatus(ModelStatus status) =>
+            BiRefNetCatalog.Ids.Where(id => ModelCatalog.Find(id)!.Status == status).Order(StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("birefnet", 1024, 1024)]
+    [InlineData("birefnet-512", 512, 512)]
+    [InlineData("birefnet-hr", 2048, 2048)]
+    [InlineData("birefnet-hr-matting", 2048, 2048)]
+    [InlineData("birefnet-lite", 1024, 1024)]
+    [InlineData("birefnet-lite-2k", 2560, 1440)]
+    [InlineData("birefnet-dynamic", 640, 416)]
+    [InlineData("birefnet-dynamic-matting", 640, 416)]
+    public void EachRowRunsAtTheSizeItsCardNames(string id, int width, int height)
+    {
+        Assert.Equal((width, height), BiRefNetCatalog.InputSizeOf(id).For(640, 427));
+    }
+
+    [Fact]
+    public void EveryRowIsInTheCatalogWithItsOwnFolderAndPin()
+    {
+        CatalogEntry[] rows = [.. BiRefNetCatalog.Ids.Select(id => ModelCatalog.Find(id)!)];
+
+        Assert.Equal(16, rows.Length);
+        Assert.All(rows, row => Assert.Equal(64, Assert.Single(row.Assets).Sha256!.Length));
+        Assert.Equal(16, rows.Select(row => row.Assets[0].TargetSubdir).Distinct().Count());
+        Assert.Equal(16, rows.Select(row => row.Assets[0].Sha256).Distinct().Count());
+    }
+
+    [Theory]
+    [InlineData("birefnet", VisionMode.Matting)]
+    [InlineData("birefnet-lucida", VisionMode.Matting)]
+    [InlineData("birefnet", VisionMode.BackgroundRemoval)]
+    [InlineData("birefnet-matting", VisionMode.BackgroundRemoval)]
+    public async Task AMissingCheckpointIsNamedByItsOwnRow(string id, VisionMode mode)
+    {
+        using InferenceEngine engine = new("cpu");
+
+        FileNotFoundException missing = await Assert.ThrowsAsync<FileNotFoundException>(() => engine.Vision.RunAsync(Spec(id), Request(mode)));
+
+        Assert.Contains($"resolved to the '{id}' family", missing.Message);
+    }
+
+    [Fact]
+    public async Task MattingOnAnotherModelIsRefusedByName()
+    {
+        using InferenceEngine engine = new("cpu");
+
+        NotSupportedException refused = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Vision.RunAsync(Spec("rmbg"), Request(VisionMode.Matting)));
+
+        Assert.Contains("rmbg", refused.Message);
+    }
+
+    private static ModelSpec Spec(string id) => new() { Requested = id, Modality = Modality.Vision, Catalog = ModelCatalog.Find(id) };
+
+    private static VisionRequest Request(VisionMode mode) => new() { Mode = mode, Image = new ImageData { Rgb = new byte[8 * 8 * 3], Width = 8, Height = 8 } };
+}
