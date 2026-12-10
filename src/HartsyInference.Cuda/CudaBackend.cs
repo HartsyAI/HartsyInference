@@ -8698,7 +8698,25 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         RunAttentionRows(FlashAttentionDeviceRows, in call);
     }
 
-    /// <summary>The device-position kernels (V.2-V.5) for an F32-query call with a device position buffer.</summary>
+    /// <summary>True when a device-position decode of one query row over a grouped F32 cache runs the decode-lengths kernel (V.6): one batch,
+    /// causal with the query at the last key (the step's own row, as the position buffer holds it), no soft-cap or window, and a head dim
+    /// and group the kernel is built for.</summary>
+    private bool GroupedDeviceDecodeServes(int b, int tq, int group, int d, bool causal, int kvLen, int qOffset, float softcap, int slidingWindow,
+        DType keyType, DType valueType) =>
+        b == 1 && tq == 1 && group > 1 && causal && qOffset == kvLen - 1 && softcap == 0f && slidingWindow == 0 && keyType == DType.F32
+        && valueType == DType.F32 && _kernels is { HasDecodeLengths: true } kernels && kernels.DecodeLengthsSupports(d, group, keyType);
+
+    /// <summary>The split geometry of <see cref="GroupedDeviceDecodeServes"/>'s route: the decode-lengths rule over the cache capacity, so it
+    /// does not change with the position (splits past the current length are empty).</summary>
+    private (int Splits, int Chunk) DeviceDecodeLengthSplits(int kvHeads, int capacity)
+    {
+        int target = 2 * _context.MultiprocessorCount;
+        int splits = Math.Clamp((target + kvHeads - 1) / kvHeads, 1, Math.Min(64, Math.Max(1, capacity / 64)));
+        int chunk = (capacity + splits - 1) / splits;
+        return ((capacity + chunk - 1) / chunk, chunk);
+    }
+
+    /// <summary>The device-position kernels (V.2-V.6) for an F32-query call with a device position buffer.</summary>
     private unsafe void FlashAttentionDeviceDecode(Tensor output, Tensor query, Tensor key, Tensor value, int kvLen, int kvGroup, bool causal,
         int qOffset, float scale, ulong devicePos, float softcap, int slidingWindow)
     {
@@ -8753,7 +8771,28 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             nuint outBytes = GpuTransferHelper.ByteSize(output);
             pOut = GpuTransferHelper.AllocateDevice(outBytes);
             int grp = kvGroup <= 0 ? 1 : kvGroup;
-            if (DecodeGqaEligible(b, tq, causal, hq, hkv, grp, d))
+            bool gqaDecode = DecodeGqaEligible(b, tq, causal, hq, hkv, grp, d);
+            if (!gqaDecode && GroupedDeviceDecodeServes(b, tq, grp, d, causal, kvLen, qOffset, softcap, slidingWindow, key.DType, value.DType))
+            {
+                // One query row over a grouped cache the GQA decode kernel is not built for (head dim 256): the decode-lengths kernel reads
+                // each key once per group, where the split kernel below reads it once per query head. Its length is the position buffer's
+                // first value; the split geometry comes from the capacity, so the launch is the same at every step.
+                t_attentionRoute = "V.6";
+                (int lengthSplits, int lengthChunk) = DeviceDecodeLengthSplits(hkv, lk);
+                DecodePartials partials = default;
+                try
+                {
+                    partials = RentDecodePartials(hq, lengthSplits, d, "cuda.flash.device.lengths.partials");
+                    _kernels!.LaunchFlashDecodeLengths(partials.M, partials.L, partials.Acc, pQ, pK, pV, devicePos, 1, 1, hq, d, hkv, lk, grp,
+                        causal: true, scale, lengthSplits, lengthChunk, key.DType, _stream.Handle, 0, 0, 0);
+                    _kernels.LaunchFlashDecodeLengthsCombine(pOut, 0, partials.M, partials.L, partials.Acc, 1, 1, hq, d, lengthSplits, _stream.Handle);
+                }
+                finally
+                {
+                    ReturnDecodePartials(in partials);
+                }
+            }
+            else if (gqaDecode)
             {
                 t_attentionRoute = "V.2";
                 attnSidecar = TryAllocAttnCombineSidecar(b, tq, hq, d);
