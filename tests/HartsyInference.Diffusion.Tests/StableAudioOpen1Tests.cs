@@ -90,6 +90,14 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         CheckStages(backend);
     }
 
+    [VulkanRealWeightsFact(Checkpoint, T5, Reference)]
+    [Trait("Category", "GpuIntegration")]
+    public void Vulkan_EveryStageMatchesStableAudioTools()
+    {
+        using IBackend backend = GpuDevices.OpenVulkan();
+        CheckStages(backend);
+    }
+
     private void CheckStages(IBackend backend)
     {
         using SafeTensorsLoader reference = new(), checkpoint = new(), t5File = new();
