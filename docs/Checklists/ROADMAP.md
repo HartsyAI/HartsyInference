@@ -227,6 +227,10 @@ with its first consumer and is removed here once it ships.
   pending). Hunyuan-Video-1.5 reuses them in P8.
 - [x] A Stable Audio CFG path, a v-prediction EDM sampler and the `seconds_start` timing token: Open 1.0 (#1743, `MODEL_STATUS_AUDIO.md`).
 - [ ] Stable Audio 3 on the same owners, with its T5Gemma2 conditioner.
+- [ ] Stable Audio Open Small: the listening check after the 2026-12-10 prompt fix (#1769). To judge, `stableaudio` at its defaults on
+  an RTX 3060, 11 s, seed 1: "128 BPM tech house drum loop" (md5 `6e423351ccac8f55d3e1c2bc6e91ade6`) and "glass bottle breaking on a
+  stone floor" (`e7fadff33c2ab026260d5504231d1082`). On approval, `MODEL_STATUS_AUDIO.md`, `PARITY_VERIFICATION.md`, the catalog status
+  and `StableAudioCatalogTests` move together.
 - [ ] A generalized `ControlNetBaseModel`/`DetectMode` (the extension mirror included) and a ComfyUI `model_patches`
   loader: SD3.5 ControlNet, DiffSynth, USO, T2I-Adapter, MiniMax-H3 Fun ControlNet.
 - [ ] An SD2 path: SD2.1, unCLIP, Lotus and SDPose.
