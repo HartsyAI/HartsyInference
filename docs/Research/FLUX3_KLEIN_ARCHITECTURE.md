@@ -230,6 +230,9 @@ The published pictures were made at shift 6.93, before BFL changed the default t
 | Base, int8 | edit, one reference | 25, CFG 3.5 | 331 s | 7.6 GB |
 | Distilled, BF16, partly streamed | edit, one reference | 16 | 490 s | 10.5 GB |
 
+`hartsy image -m flux3` with the catalog's own files (int8 transformer, the fp8 `qwen3vl_4b` encoder) gives the one-reference edit 0.25 levels
+from the int8 encoder's.
+
 The int8 distilled edit takes about 3.1 s a step; the rest of the wall clock is loading from a hard disk on a PC two other jobs were using.
 
 **RTX 4090, everything resident, 2026-12-10** (engine 7dcb3f4ba, Linux, 1024x1024, one process per picture). The step time is the mean from the

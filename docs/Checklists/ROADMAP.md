@@ -153,6 +153,10 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] FLUX.3 Klein: choose the schedule shift and the Base steps and CFG. BFL's code moved to shift 16 and runs Base for 50 steps at CFG 4; the
   engine, ComfyUI and diffusers use 6.93, and the engine runs Base for 25 steps at CFG 3.5. The RTX 4090 pictures for both settings exist; the choice is open
   ([gap table, rows 1 and 2](../Research/FLUX3_KLEIN_ARCHITECTURE.md#what-differs)). Also unrun on real weights: Vulkan, LoRA, layout boxes, inpainting.
+- [ ] Tiled VAE decoding shifts the colours. FLUX.2 Klein 4B at 768², RTX 3060, 2026-12-10: the same latent decoded whole and in tiles
+  (`vram.vaeFullres` true and false) differs by 6.98 levels on average, mean RGB 104.3/164.4/133.3 against 110.6/164.0/127.9. `VaeDecoder` picks
+  by free memory, so a loaded model can change colour from one run to the next: the third of three identical requests did. Suspect: GroupNorm
+  takes its statistics per tile. Decode whole whenever freeing the denoiser makes room, and share the statistics between tiles otherwise.
 
 TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
 Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).

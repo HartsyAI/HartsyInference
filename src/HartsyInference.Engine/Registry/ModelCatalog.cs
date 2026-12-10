@@ -778,7 +778,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 // FLUX.3 Klein's prompt upsampler: BFL's Qwen3.5-9B vision-language fine-tune, BF16, 18.8 GB, ungated, Apache-2.0. Not a chat
-                // model: `hartsy image --prompt-upsampler default` reads the folder these files land in. q4_k has run on an RTX 3060.
+                // model: `hartsy image --prompt-upsampler default` reads the folder these files land in. q4_k and q6_k have run on an RTX 3060.
                 Id = "flux3-klein-upsampler", Modality = txt, DisplayName = "FLUX.3 Klein prompt upsampler",
                 Architecture = "Qwen3.5 Gated-DeltaNet hybrid + vision tower", Status = vp, CliDrivable = false,
                 HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-pup",
@@ -1519,8 +1519,8 @@ public static class ModelCatalog
             // FLUX.3 Klein. BFL's repository is gated: accept the FLUX Kommunity License on its page and set HF_TOKEN, or place the file
             // yourself (the sha256 is BFL's; docs/Research/FLUX3_KLEIN_ARCHITECTURE.md names an ungated copy with the same hashes).
             // Licence: non-commercial, plus commercial use of outputs below US$5M revenue with content filters or output review.
-            // Both int8 files and the distilled BF16 one have run on an RTX 3060, with the int8 and BF16 builds of the text encoder; the fp8
-            // encoder listed here, the one SwarmUI uses, and Vulkan have not, so the status stays validation-pending.
+            // Both int8 files and both BF16 ones have run on CUDA, and `-m flux3` with the fp8 text encoder listed here, the one SwarmUI uses.
+            // Vulkan has not, so the status stays validation-pending.
             new CatalogEntry
             {
                 Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, 16-step flow map",
