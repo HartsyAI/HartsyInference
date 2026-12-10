@@ -69,6 +69,8 @@ Video supports preflight at POST /v1/native/video/plan and SSE generation at POS
 Plans govern compatibility, artifacts, defaults, and release gates before loading weights. H3 expansion
 features remain subject to their individual
 [release gates](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#minimax-h3).
+`hartsy video --preset h3-splat-orbit --init-image subject.png -m minimax-h3` runs ring 1 of H3-Image-to-Splat: a matted
+360-degree orbit of the subject (frames, `rgba/` mattes, nominal `cameras.json`), not a splat.
 
 ## HairDeck: hair cards from one image
 

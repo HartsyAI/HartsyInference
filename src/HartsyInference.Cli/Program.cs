@@ -151,7 +151,8 @@ public static class Program
             });
             config.AddCommand<VideoCommand>("video")
                 .WithDescription("Generate a video (frame sequence) from a prompt with any registered video family (CUDA).")
-                .WithExample("video", "a cat walking through a sunlit garden", "-m", "ltx-video");
+                .WithExample("video", "a cat walking through a sunlit garden", "-m", "ltx-video")
+                .WithExample("video", "--preset", "h3-splat-orbit", "--init-image", "subject.png", "-m", "minimax-h3");
             config.AddCommand<DuoCommand>("duo")
                 .WithDescription("Run a scripted Duo conversation offline: timestamped user turns in, the avatar's reply video and audio out.")
                 .WithExample("duo", "script-folder", "--model-path", "/models/Duo-1.2-causal-base", "--intent-quant", "q6_k",
