@@ -2,7 +2,6 @@ using System.Text;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
-using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Sampling;
@@ -11,34 +10,30 @@ using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Qwen4;
 
-/// <summary>Image chat on a <c>qwen4exp</c> GGUF trunk (<see cref="Qwen4SsmModel"/>) with its Qwen3-VL mmproj tower: the tower's merged rows fill
+/// <summary>Image chat on a <c>qwen4exp</c> GGUF trunk (<see cref="Qwen4SsmModel"/>) from its Qwen3-VL mmproj tower's rows: the merged rows fill
 /// the placeholder run <see cref="Qwen4ConversationEncoder"/> renders, the prompt prefills once with its M-RoPE positions, and decode continues
-/// on the carried state one token at a time.</summary>
+/// on the carried state one token at a time. The caller encodes the image, so it decides where the tower runs and when it is freed.</summary>
 public sealed class Qwen4VlGenerator
 {
     private const string VisionStart = "<|vision_start|>", ImagePad = "<|image_pad|>", VisionEnd = "<|vision_end|>";
 
     private readonly Qwen4SsmModel _model;
     private readonly ILlmTokenizer _tok;
-    private readonly Qwen3VlEncoder _vision;
-    private readonly IBackend _visionBackend;
+    private readonly IBackend _backend;
     private readonly Qwen4ChatEncoder.VisionLayout _layout;
 
     /// <param name="model">The loaded trunk.</param>
     /// <param name="tokenizer">The GGUF's tokenizer; it must hold the three image control tokens.</param>
-    /// <param name="vision">The mmproj tower; its merged rows must be the trunk's hidden width.</param>
-    /// <param name="visionBackend">The backend the tower runs on.</param>
+    /// <param name="backend">The trunk's output backend, which the decode steps name.</param>
     /// <exception cref="NotSupportedException">The tokenizer lacks an image control token, or the GGUF names a different placeholder.</exception>
-    public Qwen4VlGenerator(Qwen4SsmModel model, ILlmTokenizer tokenizer, Qwen3VlEncoder vision, IBackend visionBackend)
+    public Qwen4VlGenerator(Qwen4SsmModel model, ILlmTokenizer tokenizer, IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(tokenizer);
-        ArgumentNullException.ThrowIfNull(vision);
-        ArgumentNullException.ThrowIfNull(visionBackend);
+        ArgumentNullException.ThrowIfNull(backend);
         _model = model;
         _tok = tokenizer;
-        _vision = vision;
-        _visionBackend = visionBackend;
+        _backend = backend;
         _layout = ResolveLayout(tokenizer, model.Metadata);
     }
 
@@ -56,8 +51,8 @@ public sealed class Qwen4VlGenerator
         return new Qwen4ChatEncoder.VisionLayout(start, pad, end);
     }
 
-    /// <summary>Answers <paramref name="messages"/>, whose one <see cref="ImageBlock"/> (index 0) is <paramref name="pixelValues"/>.</summary>
-    /// <param name="pixelValues">The preprocessed image, <c>[1, 3, H, W]</c>, a whole number of merged patches.</param>
+    /// <summary>Answers <paramref name="messages"/>, whose one <see cref="ImageBlock"/> (index 0) is the image <paramref name="features"/> encode.</summary>
+    /// <param name="features">The tower's merged rows and grid for the image.</param>
     /// <param name="messages">The conversation; one user turn carries the image block.</param>
     /// <param name="thinking">Reasoning on (effort high) or off.</param>
     /// <param name="maxTokens">The most tokens to generate.</param>
@@ -65,16 +60,14 @@ public sealed class Qwen4VlGenerator
     /// <param name="reasoningOpen">Whether the rendered prompt leaves a reasoning block open, so the output starts inside it.</param>
     /// <param name="cancel">Checked before the prefill and between decode steps.</param>
     /// <exception cref="NotSupportedException">The tower's rows are not the trunk's hidden width.</exception>
-    public VisionGeneration Generate(Tensor pixelValues, IReadOnlyList<ChatMessage> messages, bool thinking, int maxTokens, SamplingOptions sampling,
-        out bool reasoningOpen, CancellationToken cancel = default)
+    public VisionGeneration Generate(Qwen4ImageFeatures features, IReadOnlyList<ChatMessage> messages, bool thinking, int maxTokens,
+        SamplingOptions sampling, out bool reasoningOpen, CancellationToken cancel = default)
     {
-        ArgumentNullException.ThrowIfNull(pixelValues);
+        ArgumentNullException.ThrowIfNull(features);
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(sampling);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTokens);
         int hidden = _model.Trunk.Config.HiddenSize;
-
-        Qwen4ImageFeatures features = Qwen4VisionInput.Encode(_visionBackend, _vision, pixelValues, _vision.PatchSize, _vision.Merge);
         if (features.Hidden != hidden)
             throw new NotSupportedException($"The vision tower emits {features.Hidden}-wide rows; the Qwen4 trunk is {hidden} wide, so this mmproj is not its tower.");
         EncodeOptions options = new() { Thinking = thinking, AddGenerationPrompt = true, Images = [new ImageGrid(features.Grid.W, features.Grid.H)] };
@@ -100,7 +93,7 @@ public sealed class Qwen4VlGenerator
             text.Append(Qwen35VlGenerator.PieceText(_tok, token, openId, closeId));
             history.Add(token);
             if (step + 1 == maxTokens) break;
-            logits = _model.ForwardLastLogits(_visionBackend, [token]);
+            logits = _model.ForwardLastLogits(_backend, [token]);
             token = sampler.Next(logits, history);
         }
         return new VisionGeneration(text.ToString(), StoppedOnToken: stops.Contains(token));

@@ -223,22 +223,6 @@ public sealed class Qwen4TextPathTests : IDisposable
         Assert.Equal(4 * Gib - 512 * Mib - Gib, cache[0]);
     }
 
-    /// <summary>The image tower rides with lm_head as last-stage bytes (what <c>LoadQwen4Split</c> passes): the last stage's expert cache shrinks
-    /// by exactly the tower, once, and the first stage's does not move.</summary>
-    [Fact]
-    public void Residency_TheTowerBytesComeOutOfTheLastStageCacheOnce()
-    {
-        long[] dense = [Gib, Gib];
-        long[] expert = [3 * Gib, 3 * Gib];
-        const long Tower = 512 * Mib;
-
-        (_, _, long[] bare) = TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [4 * Gib, 4 * Gib], dense, expert, headBytes: 0);
-        (_, _, long[] withTower) = TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [4 * Gib, 4 * Gib], dense, expert, headBytes: Tower);
-
-        Assert.Equal(bare[0], withTower[0]);
-        Assert.Equal(bare[1] - Tower, withTower[1]);
-    }
-
     [Fact]
     public void Residency_AStageWhoseDenseWeightsDoNotFit_IsRefusedByName()
     {
@@ -690,6 +674,66 @@ public sealed class Qwen4TextPathTests : IDisposable
         float[] blank = model.PrefillWithImages(ids, ImagePad, new float[features.Rows.Length], positions);
         return (features.Rows, logits, blank);
     }
+
+    /// <summary>A Qwen3-VL sidecar beside the model changes nothing a load plans: the split plan (ranges, which stages cache their experts, each
+    /// cache's budget, the byte split behind the stage lines), the planner's demand and its single-card resident and offload decisions with
+    /// their expert budget, the resident load's options and the expert-cache size. The capability probe still reports images.</summary>
+    [Qwen4TinyFact]
+    public void Placement_WithTheSidecar_IsByteIdenticalToWithout()
+    {
+        string path = WriteTokenizedTiny(withMrope: true);
+        const int Context = 4096;
+        Snapshot without = PlanSnapshot(path, Context);
+        Assert.False(TextService.InputCapabilities(path).Images);
+
+        WriteTinyMmproj(Path.Combine(_root, "mmproj-tiny-qwen4exp-f32.gguf"), TinyHidden);
+        Snapshot with = PlanSnapshot(path, Context);
+
+        Assert.True(TextService.InputCapabilities(path).Images);
+        Assert.Equal(without.Split, with.Split);
+        Assert.Equal(without.Demand, with.Demand);
+        Assert.Equal(without.Decisions, with.Decisions);
+        Assert.Equal(TextService.Qwen4ResidentLoadOptions(Context), new Qwen4LoadOptions { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = Context });
+        Assert.Equal(3L << 30, TextService.Qwen4ExpertCacheBudget((3L << 30) + Mib, -1));
+        Assert.Equal(700 * Mib, TextService.Qwen4ExpertCacheBudget(3L << 30, 700));
+    }
+
+    /// <summary>Everything a load plans from the model's file: the split over two devices at a roomy and a tight budget, the planner's demand, and
+    /// its decisions for one roomy and one tight card.</summary>
+    private static Snapshot PlanSnapshot(string path, int context)
+    {
+        using GgufLoader header = new();
+        header.Load(path);
+        int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
+        List<string> split = [];
+        foreach (long budget in (long[])[8 * Gib, 512 * Mib + 2 * Mib])
+        {
+            try
+            {
+                (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] cache, long[] dense, long[] expert, long head) =
+                    TextService.PlanQwen4SplitFor(header, layers, ["cuda:0", "cuda:1"], [budget, budget], context);
+                split.Add(string.Join(";", plan.Select(s => $"{s.Device}[{s.StartLayer},{s.EndLayer})")) + $"|{string.Join(",", offloaded)}"
+                    + $"|{string.Join(",", cache)}|{string.Join(",", dense)}|{string.Join(",", expert)}|{head}");
+            }
+            catch (NotSupportedException ex)
+            {
+                split.Add("refused: " + ex.Message);
+            }
+        }
+        TextPlacementDemand demand = TextPlacementDemandReader.FromGguf(path, context, includeRedundantSplits: false, kvF16: false);
+        List<string> decisions = [];
+        foreach (long free in (long[])[24 * Gib, demand.DenseBytes + demand.KvBytesPerToken * context + (1536 + 600) * Mib])
+        {
+            foreach (TextPlacementMode mode in (TextPlacementMode[])[TextPlacementMode.Auto, TextPlacementMode.Offload])
+            {
+                TextPlacement p = TextPlacementPlanner.Plan(demand, [new TextPlacementDevice("cuda:0", free)], 64 * Gib, mode);
+                decisions.Add($"{p.Mode}|{p.Feasible}|{p.ExpertBudgetBytes}|{p.RequiredBytes}|{p.Reason}");
+            }
+        }
+        return new Snapshot(string.Join("\n", split), demand, string.Join("\n", decisions));
+    }
+
+    private sealed record Snapshot(string Split, TextPlacementDemand Demand, string Decisions);
 
     /// <summary>The SSM backbone loads only a Qwen3-VL tower, so a sidecar of another projector type reports no image input; the same
     /// sidecar as Qwen3-VL does.</summary>

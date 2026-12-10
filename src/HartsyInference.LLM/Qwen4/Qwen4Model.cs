@@ -404,7 +404,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
             need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer);
-            if (last) need += options.LastStageReserveBytes;
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)

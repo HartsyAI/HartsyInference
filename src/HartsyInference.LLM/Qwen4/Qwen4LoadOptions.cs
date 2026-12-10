@@ -4,7 +4,6 @@ namespace HartsyInference.LLM.Qwen4;
 public sealed record Qwen4LoadOptions
 {
     private readonly int _reservedContextTokens;
-    private readonly long _lastStageReserveBytes;
 
     /// <summary>Keep each stage's weights on its device (non-expert weights only for a stage flagged in
     /// <see cref="OffloadedStages"/>). Without it every weight uploads lazily on first use and is never released — on CUDA a
@@ -30,18 +29,6 @@ public sealed record Qwen4LoadOptions
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
             _reservedContextTokens = value;
-        }
-    }
-
-    /// <summary>Device bytes the last stage keeps free beside its weights for work that runs there after the load (the image tower);
-    /// the resident budget check charges them to that stage.</summary>
-    public long LastStageReserveBytes
-    {
-        get => _lastStageReserveBytes;
-        init
-        {
-            ArgumentOutOfRangeException.ThrowIfNegative(value);
-            _lastStageReserveBytes = value;
         }
     }
 }

@@ -524,7 +524,7 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 ImageData? image = LastImage(request);
                 // Without its tower the text route would drop the image silently, so the request is refused by name.
-                if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.SpliceVision is not Qwen3VlEncoder)
+                if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
                     throw new NotSupportedException(Qwen4NoVisionMessage);
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
@@ -532,7 +532,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 outcome = slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
-                    : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null)
+                    : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
                     ? RunVision(slot, request, image, sink, cancel)
                     : RunText(slot, request, sink, diagnosticId, cancel);
             }
@@ -818,6 +818,20 @@ public sealed partial class TextService : ITextService, IDisposable
             (bool[] offloaded, long[] expertBudgets) = PlanQwen4ExpertOffload(plan, usable, perLayerDense, perLayerExpert, headBytes);
             return (plan, offloaded, expertBudgets);
         }
+    }
+
+    /// <summary>The split plan of the qwen4exp checkpoint whose header is <paramref name="header"/> over <paramref name="devices"/>: each layer's
+    /// dense, attention-cache and expert bytes from the header, lm_head on the last stage, then <see cref="PlanQwen4Residency"/>. Reads nothing
+    /// but the header, so a sidecar mmproj beside the model changes nothing here (the image tower loads on the first image).</summary>
+    internal static (IReadOnlyList<LlmStagePlan> Plan, bool[] Offloaded, long[] ExpertBudgets, long[] PerLayerDense, long[] PerLayerExpert,
+        long HeadBytes) PlanQwen4SplitFor(GgufLoader header, int layers, IReadOnlyList<string> devices, IReadOnlyList<long> budgets, int contextTokens)
+    {
+        (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens));
+        long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
+        (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] expertBudgets) =
+            PlanQwen4Residency(devices, budgets, perLayerResident, perLayerExpert, headBytes);
+        return (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes);
     }
 
     /// <summary>Architectures that load on one device only: the state-space models without a layer split and the looped decoders,
@@ -1127,14 +1141,14 @@ public sealed partial class TextService : ITextService, IDisposable
                 slot.MllamaVision.ImageSize, MllamaMean, MllamaStd);
             gen = new MllamaGenerator(slot.Model!, slot.MllamaVision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
         }
-        else if (slot.SsmModel?.Model is Qwen4SsmModel qwen4)
+        else if (slot.SsmModel?.Model is Qwen4SsmModel qwen4 && slot.Qwen4Tower is { } tower)
         {
-            // RunPipeline refuses a Qwen4 image without a Qwen3-VL tower, so the cast holds here.
-            Qwen3VlEncoder vision = (Qwen3VlEncoder)slot.SpliceVision!;
-            bool thinking = request.EnableThinking ?? false;
-            using Tensor px = vision.PreprocessImage(image.Rgb, image.Width, image.Height);
-            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, vision, slot.Backend!)
-                .Generate(px, Qwen4VisionMessages(request), thinking, maxTokens, sampling, out reasoningOpen, cancel);
+            // The tower loads and is placed here, on the first image. Single-threaded by construction: this runs inside RunPipeline, under
+            // slot.Lock (taken in RunAsync, TextService.cs:457) and the device gate, the same lock every generation on the slot holds.
+            IReadOnlyList<ChatMessage> messages = Qwen4VisionMessages(request);
+            Qwen4ImageFeatures features = tower.Encode(image.Rgb, image.Width, image.Height);
+            gen = new Qwen4VlGenerator(qwen4, slot.SsmModel.Tokenizer, slot.Backend!)
+                .Generate(features, messages, request.EnableThinking ?? false, maxTokens, sampling, out reasoningOpen, cancel);
         }
         else if (slot.SsmModel is not null)
         {
@@ -1386,25 +1400,17 @@ public sealed partial class TextService : ITextService, IDisposable
         int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
-        (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
-        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens));
-        long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
-        // The image tower encodes on the last stage, so its bytes are charged there with lm_head; the planners read the sum.
-        long visionReserve = Qwen4SidecarVisionBytes(path);
-        if (visionReserve > 0)
-            Logs.Info($"[TextService] Qwen4 split charges {visionReserve >> 20} MB for the image tower to the last stage.");
-        long lastStageBytes = headBytes + visionReserve;
-
         // The budgets come from live backends, so a context's own memory is already out of the free figure the plan reads.
         List<IBackend> backends = new(shardDevices.Length);
         IReadOnlyList<LlmStagePlan> plan;
         bool[] offloaded;
-        long[] expertBudgets, budgets;
+        long[] expertBudgets, budgets, perLayerDense, perLayerExpert;
+        long headBytes;
         try
         {
             foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
             budgets = BudgetsFor(backends);
-            (plan, offloaded, expertBudgets) = PlanQwen4Residency(shardDevices, budgets, perLayerResident, perLayerExpert, lastStageBytes);
+            (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = PlanQwen4SplitFor(header, layers, shardDevices, budgets, contextTokens);
             if (offloaded.Any(static b => b))
             {
                 // Fail before any weight is read: the planner's route refuses this combination, and an explicit device
@@ -1440,7 +1446,7 @@ public sealed partial class TextService : ITextService, IDisposable
         Qwen4LoadOptions options = new()
         {
             ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null,
-            ReservedContextTokens = contextTokens, LastStageReserveBytes = visionReserve,
+            ReservedContextTokens = contextTokens,
         };
         try
         {
@@ -1448,6 +1454,7 @@ public sealed partial class TextService : ITextService, IDisposable
             slot.SsmModel = ssm;
             slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
 
+            MoeExpertOffload?[] stageOffloads = new MoeExpertOffload?[plan.Count];
             if (expertsOffloaded)
             {
                 Qwen4Model trunk = ((Qwen4SsmModel)ssm.Model).Trunk;
@@ -1459,17 +1466,18 @@ public sealed partial class TextService : ITextService, IDisposable
                     if (expertBudgets[s] < TextPlacementPlanner.MinExpertBudgetBytes)
                         Logs.Warning($"[TextService] Qwen4 stage {stagePlan.Device} expert cache is {expertBudgets[s] >> 20} MB, under the "
                             + $"{TextPlacementPlanner.MinExpertBudgetBytes >> 20} MB floor; cache misses all run on the host.");
-                    slot.ExpertOffloads.Add(ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
+                    stageOffloads[s] = ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
                         trunk.EnumerateStageDenseGroups(stagePlan.StartLayer, stagePlan.EndLayer, s == plan.Count - 1),
                         Math.Max(HostOnlyExpertCacheBytes, StableExpertBudget(expertBudgets[s])), stagePlan.StartLayer, stagePlan.EndLayer,
-                        $"[TextService] Qwen4 stage {stagePlan.Device}"));
+                        $"[TextService] Qwen4 stage {stagePlan.Device}");
+                    slot.ExpertOffloads.Add(stageOffloads[s]!);
                 }
                 slot.CacheWeightCastsApplied = false;
             }
 
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            LoadVisionInto(slot, path, ssmBackbone: true);
+            AttachQwen4Tower(slot, path, [.. stages.Select((stage, s) => new Qwen4ImageTower.Device(stage.Backend, stageOffloads[s]))]);
         }
         catch
         {
@@ -1953,9 +1961,16 @@ public sealed partial class TextService : ITextService, IDisposable
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
-            // qwen35 and qwen4exp ship a Qwen3-VL mmproj sidecar; the tower loads on the host before the expert cache takes the device.
-            LoadVisionInto(slot, path, ssmBackbone: true);
-            if (qwen4 && !qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
+            // qwen35 ships a Qwen3-VL mmproj sidecar it loads now; qwen4exp's loads on the first image, so its placement is the text-only one.
+            if (qwen4)
+            {
+                if (!qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
+                AttachQwen4Tower(slot, path, [new Qwen4ImageTower.Device(backend, slot.ExpertOffloads.Count > 0 ? slot.ExpertOffloads[^1] : null)]);
+            }
+            else
+            {
+                LoadVisionInto(slot, path, ssmBackbone: true);
+            }
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
             slot.PlannedPlacement = placement;
@@ -2161,17 +2176,17 @@ public sealed partial class TextService : ITextService, IDisposable
     /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
     /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
     /// model when the resident load took.</summary>
+    /// <summary>The options of a single-device resident qwen4exp load: every weight resident and preloaded, the attention caches reserved for
+    /// <paramref name="reservedContext"/>. Nothing for the image tower, which loads on the first image.</summary>
+    internal static Qwen4LoadOptions Qwen4ResidentLoadOptions(int reservedContext) =>
+        new() { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext };
+
     private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext)
     {
         if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
         try
         {
-            // The image tower encodes on this device after the load, so the resident budget keeps its bytes free.
-            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions
-            {
-                ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext,
-                LastStageReserveBytes = Qwen4SidecarVisionBytes(path),
-            });
+            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, Qwen4ResidentLoadOptions(reservedContext));
             Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
             return model;
         }
@@ -2182,16 +2197,32 @@ public sealed partial class TextService : ITextService, IDisposable
         }
     }
 
-    /// <summary>Device bytes the qwen4exp image tower at <paramref name="mmprojPath"/> takes where it encodes
-    /// (<see cref="Qwen3VlEncoder.EstimateDeviceBytes"/>); 0 when the model has no tower.</summary>
-    internal static long Qwen4VisionReserveBytes(string? mmprojPath) => mmprojPath is null ? 0 : Qwen3VlEncoder.EstimateDeviceBytes(mmprojPath);
-
-    /// <summary>Device bytes of the Qwen3-VL tower the qwen4exp checkpoint at <paramref name="modelPath"/> will load beside it
-    /// (<see cref="LoadVisionInto"/>), read before the load; 0 without such a sidecar.</summary>
-    private static long Qwen4SidecarVisionBytes(string modelPath)
+    /// <summary>The single-device qwen4exp expert cache size from the planner's or the trunk's live figure (<paramref name="plannedBytes"/>):
+    /// <paramref name="fixedCacheMb"/> when the knob fixes it (0 or more), else the figure rounded down to 256 MiB; a one-byte host-only
+    /// cache when nothing is left. The image tower takes no part: it loads on the first image (<see cref="Qwen4ImageTower"/>).</summary>
+    internal static long Qwen4ExpertCacheBudget(long plannedBytes, int fixedCacheMb)
     {
-        string? mmproj = FindMmproj(modelPath);
-        return mmproj is not null && IsQwen3Vl(mmproj) ? Qwen4VisionReserveBytes(mmproj) : 0;
+        long budget = fixedCacheMb >= 0 ? (long)fixedCacheMb << 20 : StableExpertBudget(plannedBytes);
+        return budget > 0 ? budget : HostOnlyExpertCacheBytes;
+    }
+
+    /// <summary>Records the qwen4exp model's Qwen3-VL sidecar, when there is one, as a tower that loads on the first image
+    /// (<see cref="Qwen4ImageTower"/>) on one of <paramref name="devices"/> (stage 0 first). Nothing is read past the sidecar's header and
+    /// nothing is placed now. Another projector leaves the model text-only, as <see cref="LoadVisionInto"/> does for the SSM backbone.</summary>
+    private static void AttachQwen4Tower(TextDeviceSlot slot, string textPath, IReadOnlyList<Qwen4ImageTower.Device> devices)
+    {
+        string? mmproj = FindMmproj(textPath);
+        if (mmproj is null) return;
+        if (!IsQwen3Vl(mmproj))
+        {
+            Logs.Warning($"[TextService] '{Path.GetFileName(mmproj)}' is not a Qwen3-VL projector, which the Qwen4 trunk needs. Model stays text-only.");
+            return;
+        }
+        List<Qwen4ImageTower.Device> distinct = [];
+        foreach (Qwen4ImageTower.Device device in devices)
+            if (!distinct.Exists(d => ReferenceEquals(d.Backend, device.Backend))) distinct.Add(device);
+        slot.Qwen4Tower = new Qwen4ImageTower(mmproj, distinct);
+        slot.VisionPath = mmproj;
     }
 
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
@@ -2202,32 +2233,15 @@ public sealed partial class TextService : ITextService, IDisposable
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
         Logs.Info("[TextService] Qwen4 load: expert offload (dense weights resident, routed experts cached on the device with host fallback).");
         Qwen4Model trunk = qwen4Model.Trunk;
-        long budget = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
-        // The image tower encodes on this device, so its bytes stay out of the expert cache, whether or not a request sends an image.
-        long visionReserve = Qwen4VisionReserveBytes(slot.VisionPath);
+        long planned = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
         // vram.qwen4ExpertCacheMb fixes the size: the one read from free VRAM moves between loads, and the card/host split of experts with it.
-        if (EngineKnobs.Qwen4ExpertCacheMb.Value is >= 0 and int fixedMb)
-        {
-            budget = (long)fixedMb << 20;
-            Logs.Info($"[TextService] Qwen4 expert cache fixed at {fixedMb} MiB (vram.qwen4ExpertCacheMb)"
-                + (visionReserve > 0 ? $"; the {visionReserve >> 20} MB the image tower needs is not taken out of it." : "."));
-        }
-        else
-        {
-            if (visionReserve > 0)
-            {
-                Logs.Info($"[TextService] Qwen4 expert cache leaves {visionReserve >> 20} MB for the image tower ({Path.GetFileName(slot.VisionPath)}); "
-                    + "text-only runs pay it too. Move the mmproj out of the model's folder to give that memory to the experts.");
-            }
-            budget = StableExpertBudget(budget - visionReserve);
-        }
-        if (budget <= 0)
-        {
-            // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an
-            // out-of-memory mid-generation. A one-byte cache holds nothing and runs every expert on the host instead.
+        int fixedMb = EngineKnobs.Qwen4ExpertCacheMb.Value;
+        if (fixedMb >= 0) Logs.Info($"[TextService] Qwen4 expert cache fixed at {fixedMb} MiB (vram.qwen4ExpertCacheMb).");
+        long budget = Qwen4ExpertCacheBudget(planned, fixedMb);
+        // No offload means MoeFeedForward would lazy-upload every routed expert and never release it — an out-of-memory mid-generation.
+        // A one-byte cache holds nothing and runs every expert on the host instead.
+        if (budget == HostOnlyExpertCacheBytes)
             Logs.Warning("[TextService] Qwen4 expert offload has no device memory for a cache; every routed expert runs on the host.");
-            budget = HostOnlyExpertCacheBytes;
-        }
         try
         {
             MoeExpertOffload offload = ExpertOffloadSetup.Attach(backend, trunk,
@@ -2645,6 +2659,9 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         slot.SpliceVision?.Dispose();
         slot.SpliceVision = null;
+        // Frees the tower's device copies while its backend is still alive.
+        slot.Qwen4Tower?.Dispose();
+        slot.Qwen4Tower = null;
         slot.MllamaVision?.Dispose();
         slot.MllamaVision = null;
         slot.VisionPath = null;

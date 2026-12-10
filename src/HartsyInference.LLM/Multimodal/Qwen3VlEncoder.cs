@@ -145,6 +145,24 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         return side;
     }
 
+    /// <summary>The tensors <see cref="Encode"/> reads on a backend, for a caller that places the tower on a device and frees it: the summed
+    /// patch embedding and every block, norm and merger tensor. The fused QKV they were split from, the two patch frames and the position
+    /// table (read on the host) are left out.</summary>
+    public IEnumerable<Tensor> DeviceWeights
+    {
+        get
+        {
+            yield return _patchWSum;
+            foreach (KeyValuePair<string, Tensor> kv in _w)
+            {
+                if (kv.Key.Contains("attn_qkv", StringComparison.Ordinal) || kv.Key.StartsWith("v.patch_embd.weight", StringComparison.Ordinal)
+                    || kv.Key == "v.position_embd.weight")
+                    continue;
+                yield return kv.Value;
+            }
+        }
+    }
+
     private Tensor W(string key) => _w[key];
     private bool Has(string key) => _w.ContainsKey(key);
 
