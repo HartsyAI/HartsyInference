@@ -209,14 +209,11 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             MiniMaxH3TextEncoder textEncoder = MiniMaxH3Components.LoadTextEncoder(assets.TextEncoder, loaders);
             constructedTextEncoder = textEncoder;
 
-            // A real check, not the file-size proxy: the fp8 build normally fits, but a box that's already tight on
-            // this card (another tenant, a prior leaked allocation) should stream rather than have PreloadWeights
-            // fail and fall back anyway — this just makes that outcome the first attempt instead of a caught
-            // exception. VramPlanner's cache-based Resident/Streamed decision doesn't fit here: it returns Resident
-            // whenever there's no IStreamingWeightCache, and H3 has none — its "streaming" is a per-call
-            // PreloadWeights/FreeWeights toggle, not a windowed cache — so this is a direct comparison of the same
-            // weight-bytes-vs-free-VRAM shape rather than a VramPlanner.PlanPhase call. Only gates the SINGLE-backend
-            // preload flag below; sharding eligibility is a different, build-size question (see ditIsHugeBf16Build).
+            // The load-time ceiling: whether this DiT may stay resident at all on this card right now. Each request
+            // then decides against its own activation floor through VramPlanner.PlanPhase (MiniMaxH3DitPlacement,
+            // in the recipe pipeline's pre-flight), streaming per call when only its activations fit. H3's streaming
+            // is that per-call upload, not an IStreamingBlock window. Only gates the SINGLE-backend preload flag
+            // below; sharding eligibility is a different, build-size question (see ditIsHugeBf16Build).
             long ditWeightBytes = 0;
             foreach (Tensor t in transformer.EnumerateWeights())
             {
@@ -231,7 +228,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             // when it is usually a property of what else is on the card.
             Logs.Info($"[MiniMaxH3Recipe] DiT residency: weights {ditWeightBytes / 1e9:F2} GB + activation reserve "
                 + $"{activationReserveBytes / 1e9:F2} GB vs {primaryFreeBytes / 1e9:F2} GB free → "
-                + (fitsResidentSingleBackend ? "resident" : "streaming"));
+                + (fitsResidentSingleBackend ? "may stay resident (each request decides against its own activations)" : "streaming"));
 
             // DiT sharding: fp8 build only — the bf16 blocks alone (~64 GB) exceed any 2-consumer-card pool, so
             // sharding buys nothing there and the streaming path stands. 50 homogeneous blocks → the
