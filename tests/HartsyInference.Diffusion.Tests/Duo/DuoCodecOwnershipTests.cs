@@ -104,6 +104,8 @@ public sealed class DuoCodecOwnershipTests : IDisposable
             DuoRecipe.LoadCodecs(Assets, clean, LoadVideoVae, LoadAudioVae);
             new CompositeDisposable([.. clean]).Dispose();
             events = counter.Events;
+            List<string> leaks = counter.Leaks();
+            Assert.True(leaks.Count == 0, $"the clean load leaves {leaks.Count}:{Environment.NewLine}{string.Join(Environment.NewLine, leaks)}");
         }
 
         List<string> failures = [];

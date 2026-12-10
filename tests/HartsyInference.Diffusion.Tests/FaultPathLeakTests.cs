@@ -177,9 +177,13 @@ public sealed class FaultPathLeakTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>The fixes add no op and move no write: the loaded weights and the outputs are bit-identical to the pin (`095147be7`). The
-    /// digests were recorded on the pin with these same inputs. Only the digests made of casts, copies and multiplies are asserted here; the
-    /// audio decoder's (<c>MathF.Exp</c>) and the attention outputs (the CPU softmax) can differ by runtime and SIMD width, so they are only
-    /// written out, and the pull request records them for the pin and the branch on one machine.</summary>
+    /// digests were recorded on the pin with these same inputs. Every digest whose arithmetic is casts, copies, multiplies, double sums and
+    /// <c>Math.Cos</c>/<c>Sin</c>/<c>MathF.Sqrt</c> is asserted: the video decoder, the encoder (its F32 convolutions copy through
+    /// <c>Tensor.To</c>), the BF16 <c>CausalConv3d</c>, the MRope tables, and every audio decoder weight except the SnakeBeta
+    /// <c>alpha</c>/<c>beta</c> (the folded <c>dec_in_proj</c>, every <c>AudioWeightNorm.Fuse</c> output and the borrowed biases), from F32
+    /// and from BF16 sources. Left out, because they can differ by runtime and SIMD width: the SnakeBeta tensors (<c>MathF.Exp</c> in
+    /// <c>ExpLoad</c>) and the two attention outputs (the CPU softmax). Those are only written out; the pull request records them for the
+    /// pin and the branch on one machine.</summary>
     [Fact]
     public void SuccessPathsAreBitIdenticalToThePin()
     {
@@ -188,10 +192,18 @@ public sealed class FaultPathLeakTests(ITestOutputHelper output) : IDisposable
             digests["video decoder"] = Digest(decoder.EnumerateWeights());
         using (MiniMaxH3VideoVaeEncoder encoder = DuoCodecFixture.VideoEncoder(_encoder.GetAllTensors()))
             digests["video encoder"] = Digest(encoder.EnumerateWeights());
-        using (MiniMaxH3AudioVaeDecoder decoder = DuoCodecFixture.AudioDecoder(DuoCodecFixture.WidenedAudioWeights(_codecs, _widened)))
+        Dictionary<string, Tensor> widened = DuoCodecFixture.WidenedAudioWeights(_codecs, _widened);
+        using (MiniMaxH3AudioVaeDecoder decoder = DuoCodecFixture.AudioDecoder(widened))
+        {
             digests["audio decoder"] = Digest(decoder.EnumerateWeights());
-        using (MiniMaxH3AudioVaeDecoder decoder = DuoCodecFixture.AudioDecoder(SixteenBitCastSources()))
+            digests["audio decoder without SnakeBeta"] = Digest(WithoutSnakeBeta(decoder, widened));
+        }
+        Dictionary<string, Tensor> sixteenBit = SixteenBitCastSources();
+        using (MiniMaxH3AudioVaeDecoder decoder = DuoCodecFixture.AudioDecoder(sixteenBit))
+        {
             digests["audio decoder (bf16)"] = Digest(decoder.EnumerateWeights());
+            digests["audio decoder (bf16) without SnakeBeta"] = Digest(WithoutSnakeBeta(decoder, sixteenBit));
+        }
         using (Tensor weight = Seeded(new TensorShape(new long[] { 4, 3, 3, 3, 3 }), 11, DType.F16))
         using (Tensor bias = Seeded(new TensorShape(4), 12, DType.F16))
         using (CausalConv3d conv = new(weight, bias, padT: 1, padH: 1, padW: 1, computeDtype: DType.BF16))
@@ -230,6 +242,8 @@ public sealed class FaultPathLeakTests(ITestOutputHelper output) : IDisposable
         ["video encoder"] = "FDDDFF8082AA6949",
         ["causal conv bf16"] = "A97B9D19C520D686",
         ["mrope"] = "1D2436CACC31CBD1",
+        ["audio decoder without SnakeBeta"] = "064803A0ADCCB9F1",
+        ["audio decoder (bf16) without SnakeBeta"] = "064803A0ADCCB9F1",
     };
 
     /// <summary>The fixture's audio parameters widened to F32, except the ones the decoder casts itself (<c>dec_in_proj</c>, every
@@ -309,6 +323,24 @@ public sealed class FaultPathLeakTests(ITestOutputHelper output) : IDisposable
         {
             return f32.CastTo(dtype);
         }
+    }
+
+    /// <summary>The audio decoder's weights in order, minus the SnakeBeta <c>exp(alpha)</c>/<c>exp(beta)</c> tensors. Those are the only rank-1
+    /// tensors the decoder makes itself apart from the folded <c>dec_in_proj</c> bias (its second weight); every other rank-1 weight is a bias
+    /// borrowed from <paramref name="inputs"/>. The count check pins that exactly two per SnakeBeta parameter pair were left out.</summary>
+    private static List<Tensor> WithoutSnakeBeta(MiniMaxH3AudioVaeDecoder decoder, Dictionary<string, Tensor> inputs)
+    {
+        HashSet<Tensor> borrowed = new(inputs.Values, ReferenceEqualityComparer.Instance);
+        List<Tensor> all = [.. decoder.EnumerateWeights()];
+        List<Tensor> kept = [];
+        for (int i = 0; i < all.Count; i++)
+        {
+            bool snakeBeta = i != 1 && all[i].Shape.Rank == 1 && !borrowed.Contains(all[i]);
+            if (!snakeBeta) kept.Add(all[i]);
+        }
+        int pairs = inputs.Keys.Count(key => key.EndsWith(".act.alpha", StringComparison.Ordinal));
+        Assert.Equal(2 * pairs, all.Count - kept.Count);
+        return kept;
     }
 
     private static string Digest(IEnumerable<Tensor> tensors)
