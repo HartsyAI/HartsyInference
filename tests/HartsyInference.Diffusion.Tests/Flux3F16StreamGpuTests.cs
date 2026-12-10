@@ -10,7 +10,7 @@ using Xunit.Abstractions;
 namespace HartsyInference.Diffusion.Tests;
 
 /// <summary>FLUX.3 with the damped F16 activation stream (<c>numerics.ditF16</c>) against the F32 stream on one CUDA device,
-/// over the one-head synthetic config of <see cref="Flux3TransformerSmokeTests"/>. Each run loads fresh weights, since the
+/// over a one-head synthetic config. Each run loads fresh weights, since the
 /// residual damp scales weights in place. Gates that the F16 path runs (the outputs must differ) and tracks F32 within F16
 /// rounding on the joint, reference and final-layer path. Real-weight F16 headroom is checked by the Swarm generation run.</summary>
 public sealed unsafe class Flux3F16StreamGpuTests(ITestOutputHelper output)

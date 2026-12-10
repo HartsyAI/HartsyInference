@@ -1,5 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -41,6 +42,8 @@ public sealed unsafe class Flux3ParityTests(ITestOutputHelper output)
             Flux3ConditionInput input = new Flux3ConditionInput(f["inputs.context"], references, [(2, 2), (1, 2)]);
             using Tensor velocity = transformer.Forward(backend, f["inputs.latent"], 2, 3, 0.7f, input, null);
             AssertClose(f["edit.velocity"], velocity, "edit velocity");
+            Flux3ConditionInput mismatched = new Flux3ConditionInput(f["inputs.context"], references, [(2, 2)]);
+            Assert.Throws<ArgumentException>(() => transformer.Forward(backend, f["inputs.latent"], 2, 3, 0.7f, mismatched, null));
         }, flowMap: false);
 
     [Fact]
@@ -50,7 +53,21 @@ public sealed unsafe class Flux3ParityTests(ITestOutputHelper output)
             Flux3ConditionInput input = Flux3ConditionInput.TextOnly(f["inputs.context"]);
             using Tensor velocity = transformer.Forward(backend, f["inputs.latent"], 2, 3, 0.7f, input, null, targetSigma: 0.3f);
             AssertClose(f["flowmap.velocity"], velocity, "flow-map velocity");
+            Assert.Throws<ArgumentException>(() => transformer.Forward(backend, f["inputs.latent"], 2, 3, 0.7f, input, null));
         }, flowMap: true);
+
+    /// <summary>The F16 stream needs F16 activation kernels, which the CPU backend lacks, so both knobs on still runs the F32 stream.</summary>
+    [Fact]
+    public void F16Knobs_OnCpu_RunTheF32Stream() =>
+        Run((transformer, backend, f) =>
+        {
+            Flux3ConditionInput input = Flux3ConditionInput.TextOnly(f["inputs.context"]);
+            using (KnobProfile.Create("flux3-cpu-f16").With(EngineKnobs.DitF16, true).With(EngineKnobs.Flux3F16, true).Push())
+            {
+                using Flux3ConditionStates states = transformer.PrecomputeConditioning(backend, input);
+                Assert.Equal(DType.F32, states.Text.DType);
+            }
+        }, flowMap: false);
 
     /// <summary>The same weights under the names diffusers' own conversion gives them, as in a <c>transformer/</c> folder.</summary>
     [Fact]
