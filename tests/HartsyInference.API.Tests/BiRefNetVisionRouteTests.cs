@@ -12,7 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace HartsyInference.API.Tests;
 
-/// <summary>The BiRefNet ids over HTTP on CPU: each id's own checkpoint (<c>BIREFNET_GENERAL_PATH</c>, <c>BIREFNET_LUCIDA_PATH</c>) answers
+/// <summary>The BiRefNet ids over HTTP on CPU: each id's own checkpoint (<c>BIREFNET_GENERAL_PATH</c>, <c>BIREFNET_LUCIDA_PATH</c>, <c>BIREFNET_V2LITE_PATH</c>) answers
 /// both cutout modes with an RGBA image at the input's size.</summary>
 public sealed class BiRefNetVisionRouteTests : IAsyncLifetime
 {
@@ -25,7 +25,7 @@ public sealed class BiRefNetVisionRouteTests : IAsyncLifetime
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddHartsyInference();
+        builder.Services.AddHartsyInference(options => options.Backend = "cpu");
         _app = builder.Build();
         _app.MapHartsyInferenceEndpoints();
         await _app.StartAsync();
@@ -44,6 +44,9 @@ public sealed class BiRefNetVisionRouteTests : IAsyncLifetime
 
     [RealWeightsFact("BIREFNET_LUCIDA_PATH")]
     public Task Lucida_AnswersBothCutoutModes() => AnswersBothCutoutModes("birefnet-lucida", "BIREFNET_LUCIDA_PATH");
+
+    [RealWeightsFact("BIREFNET_V2LITE_PATH")]
+    public Task V2Lite_AnswersBothCutoutModes() => AnswersBothCutoutModes("birefnet-v2-lite-dis5k", "BIREFNET_V2LITE_PATH");
 
     private async Task AnswersBothCutoutModes(string model, string variable)
     {

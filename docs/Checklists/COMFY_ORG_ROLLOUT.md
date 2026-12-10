@@ -99,8 +99,8 @@ Gates for ✅:
 | Depth-Anything-3 @8265be0701 | small, base, mono-large, metric-large | ViT RoPE, vision contracts | P7 | ✅ CLI/API | — (Depth-Anything-V2 verified) |
 | Frame-Interpolation @aa7009be4d | rife 4.25/4.26 (lite, heavy), film_net | GridSample2D, vision contracts | P7 | ✅ CLI/API | — |
 | MoGe @1484985258 | moge-1 vitl, moge-2 vitl-normal, moge-3 vitl/vitg | vision contracts | P7 | ✅ CLI/API | — |
-| BiRefNet @884af709e9 | birefnet; lucida | vision contracts | P7 | ✅ CLI/API | [vision](MODEL_STATUS_VISION.md#birefnet) (CPU and CUDA parity on both files; slow on CUDA) |
-| BiRefNet-v2 @cdde562a53 | dis5k, cod, hrsod, lite-dis5k (bf16) | DINOv3 backbone (`Vision/Dinov3`), new decoder | P7 | CLI/API | Not started: a new network, not a BiRefNet v1 variant |
+| BiRefNet @884af709e9 | birefnet; lucida | vision contracts | P7 | ✅ CLI/API | [vision](MODEL_STATUS_VISION.md#birefnet) (CPU and CUDA parity on both files, `birefnet` on Vulkan too) |
+| BiRefNet-v2 @cdde562a53 | dis5k, cod, hrsod, lite-dis5k (bf16) | DINOv3 backbone (`Vision/Dinov3`), new decoder | P7 | 🟡 CLI/API | [vision](MODEL_STATUS_VISION.md#birefnet-v2) (dis5k and lite-dis5k on real weights; cod and hrsod by header only) |
 | mediapipe @f787efc1ad | face detector fp32 | vision contracts | P7 | ✅ CLI/API | — |
 | marigold-v2-0 @c304e4370a | Qwen-Image-Edit-2509 int8; albedo, depth, normals × (LoRA + embedding + VAE) | vision contracts | P7 | ✅ CLI/API | — (Edit-2511 int8 verified) |
 | SDPose @acb43fbe81 | wholebody; rt_detr_v4-x-hgnet fp16/fp32 | SD2 path, HGNetv2 backbone, vision contracts | P7 | ✅ CLI/API | — |
