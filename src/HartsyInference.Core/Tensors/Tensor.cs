@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Numerics;
@@ -1135,6 +1136,7 @@ public sealed unsafe class Tensor : IDisposable
             catch (Exception error) { firstError ??= error; }
         }
         _keepAlive = null;
+        if (DType != DType.F32) CpuF32Weights.Release(this);
         GC.SuppressFinalize(this);
         if (firstError is not null)
             ExceptionDispatchInfo.Capture(firstError).Throw();

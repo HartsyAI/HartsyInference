@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
@@ -138,6 +139,8 @@ public partial interface IBackend
     /// recurses until the stack overflows.</summary>
     static unsafe void PreluReference(Tensor output, Tensor input, Tensor alpha)
     {
+        alpha = CpuF32Weights.Of(alpha);
+        CpuF32Operands.Require(nameof(Prelu), output, input, alpha);
         int batch = (int)input.Shape[0], channels = (int)input.Shape[1], timeDim = (int)input.Shape[2];
         float* op = (float*)output.DataPointer, ip = (float*)input.DataPointer, ap = (float*)alpha.DataPointer;
         bool perCh = alpha.ElementCount > 1;

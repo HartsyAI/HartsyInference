@@ -6,6 +6,22 @@ public static class TensorCasts
     /// <summary>Returns <paramref name="t"/> as F32, host-casting if needed. On the pass-through (already-F32) path the caller does not own the result.</summary>
     public static Tensor EnsureF32(Tensor t) => t.DType == DType.F32 ? t : t.CastTo(DType.F32);
 
+    /// <summary><see cref="EnsureF32(Tensor)"/>, with a copy handed to <paramref name="owned"/> as soon as it exists. An F32 tensor stays borrowed.</summary>
+    public static Tensor EnsureF32(Tensor t, ICollection<IDisposable> owned)
+    {
+        Tensor f32 = EnsureF32(t);
+        if (!ReferenceEquals(f32, t)) owned.Add(f32);
+        return f32;
+    }
+
+    /// <summary>The same weights in F32, with the copies handed to <paramref name="owned"/>.</summary>
+    public static Dictionary<string, Tensor> EnsureF32(IReadOnlyDictionary<string, Tensor> weights, ICollection<IDisposable> owned)
+    {
+        Dictionary<string, Tensor> widened = new(weights.Count);
+        foreach ((string key, Tensor weight) in weights) widened[key] = EnsureF32(weight, owned);
+        return widened;
+    }
+
     /// <summary>Looks up <paramref name="key"/> in <paramref name="weights"/> and returns it as F32 via <see cref="EnsureF32"/>. New code reads
     /// checkpoints through <see cref="CheckpointTensors"/>, which names a missing key, checks the shape, tracks the copy and refuses a quantized tensor.</summary>
     public static Tensor LoadF32(IReadOnlyDictionary<string, Tensor> weights, string key) => EnsureF32(weights[key]);

@@ -90,6 +90,9 @@ internal static class AttentionCallValidation
                 int rows = Math.Max(0, length);
                 if ((rows + pages.PageSize - 1) / pages.PageSize > line)
                     throw new ArgumentException($"A sequence of {rows} keys needs more than the {line} pages of {pages.PageSize} rows its table line lists.");
+                // The CUDA row clamps a length to the buffer's rows and the host reference to the line's: a call where they differ is refused.
+                if (rows > k.Tokens)
+                    throw new ArgumentException($"A sequence of {rows} keys is longer than the {k.Tokens} rows its page buffers hold.");
             }
         }
         else

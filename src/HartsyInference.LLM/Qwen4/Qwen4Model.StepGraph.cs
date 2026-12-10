@@ -167,7 +167,7 @@ public sealed partial class Qwen4Model
             if (_moe[i] is { } fused && !fused.CanRunFused(be, 1)) return $"layer {i}'s MoE is not on the fused device-routed stage";
             if (!_cfg.IsLinear(i) && st.Layers[i].Attention is { } cache)
             {
-                if (!cache.AllVisible(p)) return $"layer {i}'s attention is past the selection budget (the host indexer selects)";
+                if (!cache.AllVisible(p)) return $"layer {i}'s attention is past the selection budget (the selected attention uploads each step's lengths, so it is not replayed)";
                 if (!cache.FitsOneMore) return $"layer {i}'s attention cache has no room for the row";
             }
         }

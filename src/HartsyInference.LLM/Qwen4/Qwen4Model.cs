@@ -149,17 +149,14 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// prompt and the reply fit it, otherwise the prompt, the reply (at least <see cref="ReplyAllowance"/>) and a margin, to a multiple of
     /// 1,024. A longer context is checked against each device stage's free memory (the driver's free bytes and the stream-ordered pool's
     /// idle bytes, where the released sequence's caches went) and refused by name with the numbers when it does not fit; nothing else on
-    /// the device shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling. A reserve the user set
-    /// (<see cref="ContextSetByUser"/>) takes any prompt and reply budget (<paramref name="replyTokens"/>; 0 when the caller names none)
-    /// that fit it, with no allowance on top; a reply that then runs past it grows the caches by doubling.</summary>
+    /// the device shrinks to pay for it. 0 (no reserve) keeps the caches growing by doubling. The reply is the request's
+    /// <paramref name="replyTokens"/> (its <c>max_tokens</c>), or <see cref="ReplyAllowance"/> when the caller names none (0), so a request
+    /// whose prompt and reply limit fit the reserve runs in it and its caches never grow.</summary>
     /// <exception cref="InvalidOperationException">A device stage cannot hold the attention caches of the longer context.</exception>
     internal int PlanSequenceContext(int promptTokens, int replyTokens)
     {
-        if (ReservedContextTokens == 0) return 0;
-        long sized = (long)promptTokens + Math.Max(replyTokens, ReplyAllowance) + 8;
-        long wanted = ContextSetByUser ? (long)promptTokens + Math.Max(0, replyTokens) + 8 : sized;
-        if (wanted <= ReservedContextTokens) return ReservedContextTokens;
-        int tokens = (int)Math.Min(MaxSequenceTokens, (sized + 1023) / 1024 * 1024);
+        int tokens = ContextFor(promptTokens, replyTokens);
+        if (tokens == ReservedContextTokens) return tokens;
         int start = 0;
         while (start < _layerBackends.Length)
         {
@@ -181,6 +178,16 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return tokens;
     }
 
+    /// <summary>The context <see cref="PlanSequenceContext"/> plans for a prompt and reply limit, without its memory check: the reserve when
+    /// they fit it, else their own size to a multiple of 1,024; 0 without a reserve.</summary>
+    internal int ContextFor(int promptTokens, int replyTokens)
+    {
+        if (ReservedContextTokens == 0) return 0;
+        long wanted = (long)promptTokens + (replyTokens > 0 ? replyTokens : ReplyAllowance) + 8;
+        if (wanted <= ReservedContextTokens) return ReservedContextTokens;
+        return (int)Math.Min(MaxSequenceTokens, (wanted + 1023) / 1024 * 1024);
+    }
+
     /// <summary>One line for the load log: the context the attention caches are reserved for, what each device stage holds for it, and what
     /// a longer request does.</summary>
     public string DescribeContextReserve()
@@ -198,11 +205,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             start = end;
         }
         string source = ContextSetByUser ? "set by vram.textContextTokens" : "planned from the loading request; vram.textContextTokens sets it";
-        string within = ContextSetByUser ? "A request whose prompt and reply fit it" : $"A request whose prompt and a {ReplyAllowance:N0}-token reply allowance fit it";
         return $"Qwen4 attention caches reserved for {ReservedContextTokens:N0} tokens ({source}): {string.Join("; ", stages)} "
             + $"({Qwen4Config.AttentionCacheBytesPerToken(_cfg.NumKvHeads, _cfg.HeadDim) / 1024.0:N0} KiB of F32 K/V per token per attention layer). "
-            + $"{within} runs in them; a longer prompt gets caches of its own size when every stage has the room, or is refused by name; "
-            + "a reply that runs past the reserve grows them by doubling.";
+            + "A request whose prompt and max_tokens fit it runs in them; a longer one gets caches of its own size when every stage has the room, "
+            + "or is refused by name.";
     }
 
     /// <summary>Device bytes the full-attention layers of [<paramref name="start"/>, <paramref name="end"/>) preallocate for

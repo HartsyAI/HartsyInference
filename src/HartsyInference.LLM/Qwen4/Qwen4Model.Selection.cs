@@ -14,6 +14,9 @@ public sealed partial class Qwen4Model
     /// <summary>Each full-attention layer's indexer parameters as backend tensors, by layer.</summary>
     private readonly Dictionary<int, Qwen4SelectionWeights> _selection = [];
 
+    /// <summary>The slow masked fallback of <see cref="SelectedAttention"/> was logged once.</summary>
+    private bool _maskFallbackLogged;
+
     /// <summary>The reference attention route: a prefill of more than <see cref="DecodeAttentionRows"/> rows attends a compact copy of the cache
     /// with a host causal mask through the dense SDPA, and past the budget the sparse selection runs on the host (<see cref="Qwen4IndexerCache"/>,
     /// an additive mask over the whole cache) instead of on each layer's backend, its passes capped by the mask's size. The device route's
@@ -88,8 +91,20 @@ public sealed partial class Qwen4Model
                 AttentionKvPages pages = new(table, G, (int)(cache.Keys.Shape[2] / G) - 1);
                 AttentionCall call = AttentionCall.FromPagedDecodeWithLengths(context, q, cache.Keys, cache.Values, pages, lengths, causal: true, scale);
                 using StageProfiler.Scope sparse = StageProfiler.Begin(be, StageName, "attn.sparse");
-                if (be.Device.IsCpu || be.PlanAttention(in call).Row is not null) be.Attention(in call);
-                else AttentionThroughMask(be, cache, q, table, lengths, context, P, T, scale);
+                if (be.Device.IsCpu || be.PlanAttention(in call).Row is not null)
+                {
+                    be.Attention(in call);
+                }
+                else
+                {
+                    if (!_maskFallbackLogged)
+                    {
+                        _maskFallbackLogged = true;
+                        HartsyInference.Core.Logging.Logs.Warning($"[Qwen4] No attention row on {be.Device} reads the selection's page table (head dim {hd}, "
+                            + $"pages of {G}); the selected attention runs as a dense call over a host mask of the whole cache, which is slow at long context.");
+                    }
+                    AttentionThroughMask(be, cache, q, table, lengths, context, P, T, scale);
+                }
             }
             catch
             {
