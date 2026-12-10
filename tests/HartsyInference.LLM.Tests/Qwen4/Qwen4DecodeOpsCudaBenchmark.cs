@@ -107,7 +107,7 @@ public sealed class Qwen4DecodeOpsCudaBenchmark(ITestOutputHelper output)
         string replay = "-";
         try
         {
-            object graph = be.CaptureGraph(call);
+            object graph = be.CaptureGraph(call) ?? throw new NotSupportedException("the backend did not capture");
             try
             {
                 for (int i = 0; i < Warmup; i++) be.LaunchGraph(graph);
