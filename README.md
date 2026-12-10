@@ -35,6 +35,10 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
 
+Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
+[audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
 timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
@@ -47,8 +51,10 @@ runs FLUX.2 Klein 9B on a 12 GB card, and `-m flux2-klein-base-9b` the undistill
 License and must not be hosted commercially.
 
 Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
-subject with a soft alpha channel; `birefnet-matting` and `birefnet-lucida` are the other BiRefNet checkpoints, and `rmbg` and
-`rmbg3` the Bria models. See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
+subject with a soft alpha channel. There are 16 BiRefNet checkpoints, among them `birefnet-matting`, `birefnet-portrait`,
+`birefnet-hr` (2048 px) and the small `birefnet-lite`; `rmbg` and `rmbg3` are the Bria models. On an RTX 3060 a `birefnet` cutout
+takes about 0.6 s with the default settings (TF32), close to PyTorch; Vulkan takes 12 to 15 s.
+See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
 
 ## CLI and HTTP
 

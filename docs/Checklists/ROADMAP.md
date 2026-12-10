@@ -224,7 +224,8 @@ with its first consumer and is removed here once it ships.
   - Background removal, refiner, recomposite and crop-to-mask are refused.
 - [x] A ByT5-small text preset and a byte tokenizer: Hunyuan-Image-2.1 glyphs (`infra/byt5`; real-weight check
   pending). Hunyuan-Video-1.5 reuses them in P8.
-- [ ] A Stable Audio CFG path, a v-prediction EDM sampler and the `seconds_start` timing token: Open 1.0, then 3.
+- [x] A Stable Audio CFG path, a v-prediction EDM sampler and the `seconds_start` timing token: Open 1.0 (#1743, `MODEL_STATUS_AUDIO.md`).
+- [ ] Stable Audio 3 on the same owners, with its T5Gemma2 conditioner.
 - [ ] A generalized `ControlNetBaseModel`/`DetectMode` (the extension mirror included) and a ComfyUI `model_patches`
   loader: SD3.5 ControlNet, DiffSynth, USO, T2I-Adapter, MiniMax-H3 Fun ControlNet.
 - [ ] An SD2 path: SD2.1, unCLIP, Lotus and SDPose.
@@ -234,8 +235,10 @@ with its first consumer and is removed here once it ships.
   - `.ckpt` loading through the safe-pickle parser.
 - [ ] Generalize `AnimaConfig`/`AnimaTransformer` into a Cosmos MiniTrainDIT with an optional `llm_adapter`, a T5-11B
   path and 14B: Cosmos-Predict2 and Anima-LLLite.
-- [ ] `IBackend.GridSample2D` (bilinear; zeros/border padding; align_corners), with host and CUDA paths. Consumers: RIFE,
-  FILM, RAFT/void-model and the Hunyuan3D-2.1 paint stage.
+- [x] `IBackend.GridSample2D` (bilinear; zeros/border padding; align_corners or pixel positions), with host and CUDA paths. First
+  consumer: BiRefNet's deformable convolution. Planned consumers: RIFE, FILM, RAFT/void-model and the Hunyuan3D-2.1 paint stage.
+- [x] BiRefNet on CUDA close to PyTorch's speed: the Swin window moves, the deformable sampling and every bilinear resize are device ops (#1759;
+  it took 18 to 20 s an image before). Still open: `GridSample2D` and the bilinear resize on the device in Vulkan, which runs both on the host.
 - [ ] ViT 2D RoPE, QK-norm and view-grouped alternating attention, consumed by Depth-Anything-3 and DINOv3.
   - DINOv3 ViT-L/16 patch RoPE is in `Vision/Dinov3` (a 448 px encoder with real-weight parity). Still open: QK-norm,
     view-grouped attention and Depth-Anything-3.

@@ -5,6 +5,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
@@ -148,6 +149,122 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
+    public void Residency_TheRealCase_24And12GibCards_KeepEveryExpertResident()
+    {
+        // 40 layers with 4.5 GiB of dense weights, 20 GiB of routed experts and a 0.6 GiB lm_head, on a 4090 and a 3060 reporting all their
+        // memory free: the budgets are 20 and 8 GiB, so the 25.1 GiB fits and no stage caches.
+        long[] dense = [.. Enumerable.Repeat(4 * Gib / 40 + Gib / 80, 40)];
+        long[] expert = [.. Enumerable.Repeat(Gib / 2, 40)];
+        long[] budgets = [LlmPlacement.DeviceBudget(24 * Gib, 24 * Gib, allWeights: true), LlmPlacement.DeviceBudget(12 * Gib, 12 * Gib, allWeights: true)];
+
+        (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] cache) =
+            TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], budgets, dense, expert, headBytes: Gib * 6 / 10);
+
+        Assert.Equal([20 * Gib, 8 * Gib], budgets);
+        Assert.Equal([false, false], offloaded);
+        Assert.Equal([0L, 0L], cache);
+        Assert.Equal(40, plan[1].EndLayer);
+        for (int s = 0; s < 2; s++)
+        {
+            long need = s == 1 ? Gib * 6 / 10 : 0;
+            for (int l = plan[s].StartLayer; l < plan[s].EndLayer; l++) need += dense[l] + expert[l];
+            Assert.True(need <= budgets[s], $"stage {s} needs {need >> 20} MB against {budgets[s] >> 20} MB");
+        }
+    }
+
+    [Fact]
+    public void Residency_WhenTheWeightsExceedTheBudgets_EachStageDecidesFromItsOwnBudget()
+    {
+        // 30 GiB of experts no longer fit the 28 GiB of budgets: the ranges follow the dense weights and every stage whose experts exceed its room
+        // caches them in that room, with the rest on the host.
+        long[] dense = [.. Enumerable.Repeat(4 * Gib / 40 + Gib / 80, 40)];
+        long[] expert = [.. Enumerable.Repeat(3 * Gib / 4, 40)];
+        long[] budgets = [20 * Gib, 8 * Gib];
+
+        (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] cache) =
+            TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], budgets, dense, expert, headBytes: Gib * 6 / 10);
+
+        Assert.Equal([true, true], offloaded);
+        long hostBytes = 0;
+        for (int s = 0; s < 2; s++)
+        {
+            long denseNeed = s == 1 ? Gib * 6 / 10 : 0, expertNeed = 0;
+            for (int l = plan[s].StartLayer; l < plan[s].EndLayer; l++) { denseNeed += dense[l]; expertNeed += expert[l]; }
+            Assert.True(denseNeed + cache[s] <= budgets[s], $"stage {s}: {denseNeed >> 20} MB dense plus a {cache[s] >> 20} MB cache");
+            Assert.True(cache[s] < expertNeed);
+            hostBytes += expertNeed - cache[s];
+        }
+        Assert.True(hostBytes > 0 && hostBytes < 10 * Gib, $"{hostBytes >> 20} MB left on the host");
+    }
+
+    [Fact]
+    public void Residency_AStageThatFitsWithinTheSlack_CachesInsteadOfBeingRefusedAtPlacement()
+    {
+        // One layer of 1 GiB dense and 3 GiB of experts per card against a 4 GiB budget: the raw bytes fit, but the plan keeps 512 MiB back for what a
+        // load uploads beyond the checkpoint's own sizes, so the experts take the cache path rather than a resident load the trunk could refuse.
+        long[] dense = [Gib, Gib];
+        long[] expert = [3 * Gib, 3 * Gib];
+
+        (_, bool[] offloaded, long[] cache) = TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [4 * Gib, 4 * Gib], dense, expert, headBytes: 0);
+
+        Assert.Equal([true, true], offloaded);
+        Assert.Equal(4 * Gib - 512 * Mib - Gib, cache[0]);
+    }
+
+    [Fact]
+    public void Residency_AStageWhoseDenseWeightsDoNotFit_IsRefusedByName()
+    {
+        long[] dense = [3 * Gib, 3 * Gib];
+        long[] expert = [Gib, Gib];
+
+        NotSupportedException ex = Assert.Throws<NotSupportedException>(
+            () => TextService.PlanQwen4Residency(["cuda:0", "cuda:1"], [2 * Gib, 2 * Gib], dense, expert, headBytes: 0));
+
+        Assert.Contains("cuda:", ex.Message);
+    }
+
+    [Fact]
+    public void ByteSplit_CountsTheGatedResidualAtF32_AndLeavesOutWhatNeverReachesADevice()
+    {
+        static GgufTensorDescriptor Describe(string name, DType dtype, params long[] dims) =>
+            new() { Name = name, DType = dtype, Shape = new TensorShape(dims), GgufTypeId = 0, RelativeOffset = 0 };
+        GgufTensorDescriptor[] descriptors =
+        [
+            Describe("token_embd.weight", DType.Q4_K, 256, 1000),
+            Describe("per_layer_token_embd.weight", DType.Q4_K, 256, 1000),
+            Describe("output.weight", DType.Q4_K, 256, 100),
+            Describe("output_hc_down.weight", DType.BF16, 10, 10),
+            Describe("blk.1.ffn_gate_exps.weight", DType.Q4_K, 256, 4, 8),
+            Describe("blk.1.hc_attn_up.weight", DType.BF16, 10, 10),
+            Describe("blk.1.attn_q.weight", DType.Q4_K, 256, 4),
+        ];
+
+        (long[] dense, long[] expert, long head) = TextService.Qwen4ByteSplit(descriptors, layers: 2);
+
+        Assert.Equal(0, dense[0]);
+        Assert.Equal(400 + Tensor.ComputeByteSize(new TensorShape(256, 4), DType.Q4_K), dense[1]);
+        Assert.Equal(Tensor.ComputeByteSize(new TensorShape(256, 4, 8), DType.Q4_K), expert[1]);
+        Assert.Equal(Tensor.ComputeByteSize(new TensorShape(256, 100), DType.Q4_K) + 400, head);
+    }
+
+    [Fact]
+    public void StageLines_NameLayersResidentExpertsCacheAndHostBytes()
+    {
+        LlmStagePlan[] plan = [new("cuda:0", 0, 2), new("cuda:1", 2, 4)];
+        long[] dense = [.. Enumerable.Repeat(100 * Mib, 4)];
+        long[] expert = [.. Enumerable.Repeat(500 * Mib, 4)];
+
+        string[] lines = TextService.Qwen4StageLines(plan, [false, true], [0, 512 * Mib], [2 * Gib, 2 * Gib], dense, expert, headBytes: Gib,
+            out long cacheBytes, out long requiredBytes);
+
+        Assert.Contains("layers [0,2)", lines[0]);
+        Assert.Contains("1000 MB of experts resident, 0 MB on the host", lines[0]);
+        Assert.Contains("expert cache 512 MB, 488 MB on the host", lines[1]);
+        Assert.Equal(512 * Mib, cacheBytes);
+        Assert.Equal(200 * Mib + 1000 * Mib + Gib + 200 * Mib + 512 * Mib, requiredBytes);
+    }
+
+    [Fact]
     public void Placement_SplitOffload_AllResident_WhenTheWeightsFit()
     {
         // 40 GB of weights on two 24 GB cards: every expert stays resident, so the plain split is the plan.
@@ -204,7 +321,7 @@ public sealed class Qwen4TextPathTests : IDisposable
     }
 
     [Fact]
-    public void DemandReader_Qwen4_KeepsStateOnTheHost_AndOffersSplitOffload()
+    public void DemandReader_Qwen4_ChargesDeviceKvForAttentionLayersOnly_AndOffersSplitOffload()
     {
         // The qwen4exp header keys: hyper_connection.count marks the gated residual, whose width the prefill charge must see.
         long? Qwen4Keys(string key) => key switch
@@ -225,13 +342,79 @@ public sealed class Qwen4TextPathTests : IDisposable
         };
         TextTensorInfo expert = new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256);
         TextTensorInfo dense = new("blk.0.attn_q.weight", DType.F32, 256 * 256);
+        // Block 3 is the one full-attention layer; blocks 0-2 are Gated DeltaNet layers, whose state stays on the host.
+        TextTensorInfo key = new("blk.3.attn_k.weight", DType.F32, 64 * 256);
 
-        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader([expert, dense], Qwen4Keys,
-            contextTokens: 1024, includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader([expert, dense, key], Qwen4Keys,
+            contextTokens: 1024, includeRedundantSplits: false, kvF16: true);
 
         Assert.True(demand.SplitExpertOffload);
-        Assert.Equal(0, demand.KvBytesPerToken);
+        // One layer, 2 KV heads x 32 head dim, an F32 key and value row each (the cache is F32 whatever kvF16 says).
+        Assert.Equal(2 * 2 * 32 * 4, demand.KvBytesPerToken);
         Assert.True(demand.PrefillBytesPerToken > 0);
+    }
+
+    /// <summary>The 35B-A3B shape: 40 trunk blocks, 10 of them full attention, 2 KV heads of 256, hidden 2048, indexer top-k 2048 in groups
+    /// of 4, plus one draft block that is never run. Each attention layer preallocates K/V for the context (40 KiB a token over the ten) and
+    /// at most 2,051 waiting hidden rows: 320 MiB + 160.2 MiB at the planner's 8,192-token floor, and an offload plan's expert cache gives up
+    /// exactly that.</summary>
+    [Fact]
+    public void DemandReader_Qwen4_RealShape_ReservesTheAttentionKvCache_FromTheExpertCache()
+    {
+        long? Keys(string key) => key switch
+        {
+            "block_count" => 41,
+            "nextn_predict_layers" => 1,
+            "embedding_length" => 2048,
+            "attention.head_count" => 16,
+            "attention.head_count_kv" => 2,
+            "attention.key_length" => 256,
+            "attention.value_length" => 256,
+            "expert_count" => 256,
+            "expert_used_count" => 8,
+            "expert_feed_forward_length" => 512,
+            "hyper_connection.count" => 4,
+            "attention.indexer.top_k" => 2048,
+            TextPlacementDemandReader.Qwen4CompressRatioKey => 4,
+            _ => null,
+        };
+        List<TextTensorInfo> tensors = [new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 60L << 30), new("blk.0.attn_qkv_gate.weight", DType.Q8_0, 2L << 30)];
+        for (int layer = 3; layer < 40; layer += 4) tensors.Add(new($"blk.{layer}.attn_k.weight", DType.Q8_0, 512L * 2048));
+        tensors.Add(new("blk.40.attn_k.weight", DType.Q8_0, 512L * 2048));   // the draft block
+
+        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: TextPlacementPlanner.MinContextTokens,
+            includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand hostKv = demand with { KvBytesPerToken = 0, KvFixedBytes = 0 };
+        TextPlacementDevice card = new("cuda:0", 24 * Gib);
+        TextPlacement withKv = TextPlacementPlanner.Plan(demand, [card], hostFreeBytes: 64 * Gib, TextPlacementMode.Offload);
+        TextPlacement withoutKv = TextPlacementPlanner.Plan(hostKv, [card], hostFreeBytes: 64 * Gib, TextPlacementMode.Offload);
+
+        long pending = 10L * 2051 * 2048 * 4;
+        Assert.Equal(10 * 2 * 2 * 256 * 4, demand.KvBytesPerToken);
+        Assert.Equal(pending, demand.KvFixedBytes);
+        Assert.Equal(335_544_320L + 168_017_920L, demand.KvBytes);
+        Assert.Equal(10 * Qwen4Config.AttentionLayerReserveBytes(8192, 2, 256, 2048, 2048, 4), demand.KvBytes);
+        Assert.True(withKv.Feasible, withKv.Reason);
+        Assert.Equal(demand.KvBytes, withoutKv.ExpertBudgetBytes - withKv.ExpertBudgetBytes);
+        // A longer request reserves more K/V; the waiting rows stay capped.
+        TextPlacementDemand longer = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 4 * TextPlacementPlanner.MinContextTokens,
+            includeRedundantSplits: false, kvF16: false);
+        Assert.Equal(4 * 335_544_320L + pending, longer.KvBytes);
+    }
+
+    [Fact]
+    public void KvSplit_Qwen4_ChargesEachFullAttentionLayerInItsOwnStage()
+    {
+        GgufTensorDescriptor[] descriptors =
+        [
+            Descriptor("blk.0.attn_qkv_gate.weight", DType.Q8_0, 64, 64),
+            Descriptor("blk.1.attn_k.weight", DType.Q8_0, 64, 64),
+            Descriptor("blk.3.attn_k.weight", DType.Q8_0, 64, 64),
+            Descriptor("blk.4.attn_k.weight", DType.Q8_0, 64, 64),   // a draft block past the 4 trunk layers
+            Descriptor("blk.3.attn_q.weight", DType.Q8_0, 64, 64),
+        ];
+
+        Assert.Equal([0L, 100L, 0L, 100L], TextService.Qwen4KvSplit(descriptors, 4, 100));
     }
 
     /// <summary>A qwen4exp-shaped demand: dense and routed-expert bytes, a layer count, and the split-offload capability the reader sets.</summary>
@@ -252,6 +435,78 @@ public sealed class Qwen4TextPathTests : IDisposable
             includeRedundantSplits: false, kvF16: false).PrefillBytesPerToken;
 
         Assert.Equal(3 * layers * 128 * 16 * 4, Prefill(256) - Prefill(128));
+    }
+
+    /// <summary>The trunk runs a long prompt in bounded passes and computes its per-layer embedding on the host, so the device prefill
+    /// charge stops growing with the context: past the pass bound it is flat, and the planner's 8,192-token floor costs under 2 GiB.</summary>
+    [Fact]
+    public void DemandReader_Qwen4_PrefillChargeIsBoundedByThePassSize()
+    {
+        long? Keys(string key) => key switch
+        {
+            "block_count" => 40,
+            "embedding_length" => 2048,
+            "attention.head_count" => 16,
+            "attention.head_count_kv" => 2,
+            "attention.key_length" => 256,
+            "attention.value_length" => 256,
+            "expert_count" => 256,
+            "expert_used_count" => 8,
+            "expert_feed_forward_length" => 768,
+            "hyper_connection.count" => 4,
+            "ple.ngram_size" => 3,
+            "ple.heads_per_ngram" => 8,
+            _ => null,
+        };
+        TextTensorInfo[] tensors =
+        [
+            new("blk.0.ffn_gate_exps.weight", DType.Q4_K, 256L * 768 * 2048),
+            new("per_layer_token_embd.weight", DType.Q8_0, 128L * 1000, Width: 128),
+        ];
+
+        TextPlacementDemand small = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 64, includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand floor = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 8192, includeRedundantSplits: false, kvF16: false);
+        TextPlacementDemand huge = TextPlacementDemandReader.FromHeader(tensors, Keys, contextTokens: 262_143, includeRedundantSplits: false, kvF16: false);
+
+        // A context under the bound pays per token; past it the charge is flat.
+        Assert.Equal(64 * small.PrefillBytesPerToken, small.PrefillBytes);
+        Assert.Equal(8192 * floor.PrefillBytesPerToken, floor.PrefillBytes);
+        Assert.Equal(huge.PrefillBytesBound, huge.PrefillBytes);
+        Assert.True(huge.PrefillBytes < 262_143 * huge.PrefillBytesPerToken);
+        Assert.InRange(floor.PrefillBytes, 1L << 30, 2L << 30);
+        Assert.InRange(huge.PrefillBytes, 1L << 30, 2L << 30);
+        // The host-side per-layer embedding adds nothing: 3 x layers x width per token would be 245,760 floats here.
+        Assert.True(floor.PrefillBytesPerToken < 100_000 * sizeof(float));
+    }
+
+    [Theory]
+    [InlineData(9_593_852_416L, 9_395_240_960L)]
+    [InlineData(9_607_811_584L, 9_395_240_960L)]
+    [InlineData(100L << 20, 100L << 20)]
+    [InlineData(1, 1)]
+    public void StableExpertBudget_RoundsDownTo256Mib_SoLoadsAgree(long bytes, long expected) =>
+        Assert.Equal(expected, TextService.StableExpertBudget(bytes));
+
+    [Theory]
+    [InlineData(TextPlacementMode.Gpu, -1, true, true)]       // the whole model fits: resident experts, device-routed MoE
+    [InlineData(TextPlacementMode.Gpu, 0, true, false)]       // a fixed cache size (even zero) asks for the offload
+    [InlineData(TextPlacementMode.Gpu, 4096, true, false)]
+    [InlineData(TextPlacementMode.Offload, -1, true, false)]  // the planner chose offload
+    [InlineData(TextPlacementMode.Gpu, -1, false, false)]     // no CUDA backend: nothing to keep resident
+    [InlineData(null, -1, true, false)]                       // no plan: keep the offload
+    public void ResidentExperts_OnlyWhenTheWholeModelFitsAndNoCacheSizeIsFixed(TextPlacementMode? mode, int cacheMb, bool cuda, bool expected) =>
+        Assert.Equal(expected, TextService.UsesResidentQwen4Experts(mode, cacheMb, cuda));
+
+    [Fact]
+    public void HostRam_DraftBlockTensorsAreNotCounted()
+    {
+        GgufTensorDescriptor trunk = Descriptor("blk.39.ffn_down_exps.weight", DType.Q8_0, 2048, 4096);
+        GgufTensorDescriptor[] draft = [Descriptor("blk.40.ffn_down_exps.weight", DType.Q8_0, 2048, 4096), Descriptor("blk.40.nextn.eh_proj.weight", DType.F32, 64, 64)];
+
+        double without = TextService.Qwen4HostRamBytes([trunk], out _, out _);
+        double with = TextService.Qwen4HostRamBytes(TextService.Qwen4TrunkDescriptors([trunk, .. draft], 40), out _, out _);
+
+        Assert.Equal(without, with);
     }
 
     [Fact]
@@ -442,5 +697,30 @@ public sealed class Qwen4TextPathTests : IDisposable
         Random rng = new(7);
         for (int i = 0; i < values.Length; i++) values[i] = (float)(rng.NextDouble() * 0.04 - 0.02);
         return wide;
+    }
+
+    /// <summary>A draft (MTP) block bundled after the trunk is neither counted in the layer total nor charged as dense or expert bytes.</summary>
+    [Fact]
+    public void Demand_ExcludesTheDraftBlockFromLayersAndBytes()
+    {
+        long? Keys(string key) => key switch
+        {
+            "block_count" => 41,
+            "nextn_predict_layers" => 1,
+            "attention.head_count" => 8,
+            "embedding_length" => 256,
+            "hyper_connection.count" => 4,
+            _ => null,
+        };
+        TextTensorInfo[] trunk = [new("blk.39.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256), new("blk.39.attn_q.weight", DType.F32, 256 * 256)];
+        TextTensorInfo[] draft = [new("blk.40.ffn_gate_exps.weight", DType.Q4_K, 8 * 64 * 256), new("blk.40.attn_q.weight", DType.F32, 256 * 256),
+            new("blk.40.nextn.eh_proj.weight", DType.F32, 512 * 256)];
+
+        TextPlacementDemand without = TextPlacementDemandReader.FromHeader(trunk, Keys, 1024, false, false);
+        TextPlacementDemand with = TextPlacementDemandReader.FromHeader([.. trunk, .. draft], Keys, 1024, false, false);
+
+        Assert.Equal(40, with.LayerCount);
+        Assert.Equal(without.DenseBytes, with.DenseBytes);
+        Assert.Equal(without.ExpertBytes, with.ExpertBytes);
     }
 }

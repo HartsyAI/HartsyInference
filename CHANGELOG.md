@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.473
+
+- Stable Audio Open 1.0 (Stability AI Community License) turns a prompt into up to 47 s of 44.1 kHz stereo music or sound effects through `hartsy music -m stable-audio-open-1.0` and `/v1/native/music`: it matches the official code on CPU, CUDA and Vulkan, and a 30 s clip at 100 steps takes about 26 s on an RTX 3060.
+
 ## alpha.472
 
 - Depth Anything 3 mono and metric large (ByteDance-Seed, Apache-2.0) run one image through `hartsy vision -m da3-mono-l` (relative depth and a sky mask, no camera) and `-m da3-metric-l --focal-px <px>` (depth in metres from the image's focal length), and through the API and `VisionService` as `Depth` and `MetricDepth`; both match the official model on CPU (every stage within 3e-6) on the shared DINOv2 and DPT code, and the CUDA run on an RTX 3060 is recorded in the parity table.

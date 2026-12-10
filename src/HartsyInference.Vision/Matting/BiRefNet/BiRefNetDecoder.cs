@@ -18,30 +18,30 @@ internal sealed class BiRefNetDecoder
     private readonly Tensor?[] _latW = new Tensor?[3], _latB = new Tensor?[3];
     private Tensor? _outW, _outB;
 
-    /// <summary>Loads the decoder; <paramref name="owned"/> collects every F32 or folded tensor the model must free.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, List<Tensor> owned)
+    /// <summary>Loads the decoder; <paramref name="weights"/> keeps what the model frees and preloads.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, BiRefNetWeights weights)
     {
         string[] iptNames = ["ipt_blk5", "ipt_blk4", "ipt_blk3", "ipt_blk2", "ipt_blk1"];
         for (int i = 0; i < _ipt.Length; i++)
-            _ipt[i].LoadWeights(w, $"decoder.{iptNames[i]}", owned);
+            _ipt[i].LoadWeights(w, $"decoder.{iptNames[i]}", weights);
 
         string[] blockNames = ["decoder_block4", "decoder_block3", "decoder_block2", "decoder_block1"];
         for (int i = 0; i < _blocks.Length; i++)
-            _blocks[i].LoadWeights(w, $"decoder.{blockNames[i]}", owned);
+            _blocks[i].LoadWeights(w, $"decoder.{blockNames[i]}", weights);
 
         string[] lateralNames = ["lateral_block4", "lateral_block3", "lateral_block2"];
         for (int i = 0; i < 3; i++)
         {
-            _latW[i] = BiRefNetOps.Own(w[$"decoder.{lateralNames[i]}.conv.weight"], owned);
-            _latB[i] = BiRefNetOps.Own(w[$"decoder.{lateralNames[i]}.conv.bias"], owned);
+            _latW[i] = weights.Take(w[$"decoder.{lateralNames[i]}.conv.weight"]);
+            _latB[i] = weights.Take(w[$"decoder.{lateralNames[i]}.conv.bias"]);
         }
 
         string[] gateLevels = ["4", "3", "2"];
         for (int i = 0; i < _gates.Length; i++)
-            _gates[i].LoadWeights(w, $"decoder.gdt_convs_{gateLevels[i]}", $"decoder.gdt_convs_attn_{gateLevels[i]}", owned);
+            _gates[i].LoadWeights(w, $"decoder.gdt_convs_{gateLevels[i]}", $"decoder.gdt_convs_attn_{gateLevels[i]}", weights);
 
-        _outW = BiRefNetOps.Own(w["decoder.conv_out1.0.weight"], owned);
-        _outB = BiRefNetOps.Own(w["decoder.conv_out1.0.bias"], owned);
+        _outW = weights.Take(w["decoder.conv_out1.0.weight"]);
+        _outB = weights.Take(w["decoder.conv_out1.0.bias"]);
     }
 
     /// <summary>Decodes to the logit map <c>[1,1,H,W]</c>. <paramref name="image"/> is the normalized <c>[1,3,H,W]</c>
@@ -106,7 +106,7 @@ internal sealed class BiRefNetDecoder
     /// <summary>Patch injection at a site: the image tiled into the site's grid, run through its SimpleConvs.</summary>
     private Tensor Inject(IBackend backend, Tensor image, int site)
     {
-        Tensor patches = BiRefNetOps.Patchify(image, PatchGrids[site]);
+        Tensor patches = BiRefNetOps.Patchify(backend, image, PatchGrids[site]);
         Tensor injected = _ipt[site].Forward(backend, patches);
         patches.Dispose();
         return injected;

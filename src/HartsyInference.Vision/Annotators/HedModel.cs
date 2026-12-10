@@ -22,6 +22,9 @@ public sealed unsafe class HedModel
     private readonly Tensor?[] _projB = new Tensor?[5];
     private readonly float[] _norm = new float[3];
 
+    /// <summary>The learned per-channel input shift.</summary>
+    internal ReadOnlySpan<float> Norm => _norm;
+
     public HedModel()
     {
         for (int b = 0; b < 5; b++)
@@ -35,11 +38,12 @@ public sealed unsafe class HedModel
     /// <c>block{1..5}.convs.{i}.weight/bias</c>, <c>block{1..5}.projection.weight/bias</c>).</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        Tensor norm = Dinov2VisionEncoder.F32(w["norm"]);
+        Tensor norm = w["norm"];
         if (norm.ElementCount != 3)
             throw new HartsyInferenceException($"HED norm parameter must have 3 elements; got {norm.Shape}.");
-        float* np = (float*)norm.DataPointer;
-        for (int c = 0; c < 3; c++) _norm[c] = np[c];
+        // Widening a 16-bit tensor makes a copy only this method holds; the using keeps it alive while its memory is read.
+        using (Tensor? widened = norm.DType == DType.F32 ? null : norm.CastTo(DType.F32))
+            (widened ?? norm).AsReadOnlySpan<float>().CopyTo(_norm);
 
         for (int b = 0; b < 5; b++)
         {

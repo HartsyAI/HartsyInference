@@ -1,4 +1,6 @@
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Gguf.Codecs;
@@ -9,14 +11,14 @@ namespace HartsyInference.LLM.Qwen4;
 /// The projections stay packed: each is a row view of the mapped GGUF tensor (a row is whole quant blocks, so a row range is a byte
 /// range), the stacked experts are per-expert views, and the n-gram table is decoded one row at a time by the PLE layer. Only the
 /// small host tensors (norms, the gated-residual parameters, the indexer and the PLE projections) are widened to F32.
-/// The converter's tiled value heads are kept tiled in the matrices; <see cref="Qwen4Weights.ValueHeadOrder"/> tells the trunk how to
-/// permute them. The small GDN tensors that the trunk reads on the host (conv, A_log, dt bias, norm) are untiled here.</summary>
+/// The converter's tiled value heads are permuted to grouped order here, at load (value, z, beta and alpha rows, conv, A_log, dt bias,
+/// and the columns of out_proj, through the helpers Qwen35Model shares), so the trunk never permutes at run time.</summary>
 internal static class Qwen4GgufWeights
 {
     private const string Prefix = "model.language_model.";
 
     /// <exception cref="InvalidDataException">A tensor is missing, or the layout does not match <paramref name="cfg"/>.</exception>
-    internal static Qwen4Weights Load(string ggufPath, Qwen4Config cfg)
+    internal static unsafe Qwen4Weights Load(string ggufPath, Qwen4Config cfg)
     {
         ArgumentException.ThrowIfNullOrEmpty(ggufPath);
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(ggufPath);
@@ -27,10 +29,15 @@ internal static class Qwen4GgufWeights
             Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
             Dictionary<string, float[]> w = new(StringComparer.Ordinal);
             Dictionary<string, Tensor> m = new(StringComparer.Ordinal);
-            int[] order = ValueHeadOrder(cfg);
             Convert(t, cfg, w, m, owned);
-            Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight"), cfg);
-            return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned, order);
+            Tensor? pleTable = cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight");
+            Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, pleTable, cfg);
+            // After the mapping in the list, so the LIFO release stops the warm-up thread before it unmaps.
+            if (pleTable is not null) owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount), rows.Values.First().MarkResident));
+            // The token embedding is read one random row per step; a cold page there costs a disk read inside the step.
+            Tensor embedding = Raw(t, "token_embd.weight");
+            owned.Add(Qwen4PleWarmup.Begin((byte*)embedding.DataPointer, embedding.DType.ComputeByteCount(embedding.ElementCount), label: "token embedding"));
+            return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned);
         }
         catch
         {
@@ -46,15 +53,6 @@ internal static class Qwen4GgufWeights
     {
         Dictionary<string, Tensor> t = GgufModelLoader.RelabelRank2ToPyTorchOrder(ggufWeights);
         return t.TryGetValue("per_layer_token_embd.weight", out Tensor? table) ? table.Shape[1] : 0;
-    }
-
-    /// <summary>The tiled value-head order: grouped head <c>g</c> is tiled index <c>(g % R) * K + g / R</c>, the inverse of the converter's tiling.</summary>
-    internal static int[] ValueHeadOrder(Qwen4Config cfg)
-    {
-        int K = cfg.LinearNumKeyHeads, Hv = cfg.LinearNumValueHeads, R = Hv / K;
-        int[] order = new int[Hv];
-        for (int g = 0; g < Hv; g++) order[g] = (g % R) * K + g / R;
-        return order;
     }
 
     private static void Convert(Dictionary<string, Tensor> t, Qwen4Config cfg, Dictionary<string, float[]> w, Dictionary<string, Tensor> m, List<IDisposable> owned)
@@ -90,19 +88,20 @@ internal static class Qwen4GgufWeights
 
             if (cfg.IsLinear(i))
             {
+                List<Tensor> grouped = [];
                 string la = p + "linear_attn.";
-                // attn_qkv_gate = [qk | v | z] rows; the qk rows are in grouped order, the value rows are tiled.
+                // attn_qkv_gate = [qk | v | z] rows; the value rows are tiled and permuted to grouped order here (whole rows, so exact when packed).
                 Tensor qkvGate = Raw(t, b + "attn_qkv_gate.weight");
                 int qkRows = 2 * K * dk, vRows = Hv * dv;
                 m[la + "in_proj_qk.weight"] = qkvGate.SliceRows(0, qkRows);
-                m[la + "in_proj_v.weight"] = qkvGate.SliceRows(qkRows, vRows);
-                m[la + "in_proj_z.weight"] = qkvGate.SliceRows(qkRows + vRows, vRows);
+                m[la + "in_proj_v.weight"] = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows, vRows), 0, K, R, dv, grouped);
+                m[la + "in_proj_z.weight"] = Qwen35Model.UntileRows(qkvGate.SliceRows(qkRows + vRows, vRows), 0, K, R, dv, grouped);
                 // ssm_beta_alpha = [beta | alpha] rows, both tiled, BF16 on disk: widened (small).
                 float[] betaAlpha = F(t, b + "ssm_beta_alpha.weight");
-                m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(betaAlpha[..(Hv * d)], Hv, d, owned);
-                m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(betaAlpha[(Hv * d)..], Hv, d, owned);
-                // ssm_out is [d, Hv*dv] with tiled columns: kept raw; the trunk permutes its input.
-                m[la + "out_proj.weight"] = Raw(t, b + "ssm_out.weight");
+                m[la + "in_proj_b.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[..(Hv * d)], K, R, 1), Hv, d, owned);
+                m[la + "in_proj_a.weight"] = Qwen4ReferenceModel.Matrix(Untile(betaAlpha[(Hv * d)..], K, R, 1), Hv, d, owned);
+                // ssm_out is [d, Hv*dv] with tiled columns; a quantized one is widened to F16 by the column permutation.
+                m[la + "out_proj.weight"] = Qwen35Model.UntileColumns(Raw(t, b + "ssm_out.weight"), K, R, dv, grouped);
 
                 float[] conv = F(t, b + "ssm_conv1d.weight");
                 int convQk = 2 * K * dk * cfg.LinearConvKernel;
@@ -111,6 +110,7 @@ internal static class Qwen4GgufWeights
                 w[la + "A_log"] = Untile(Log(Negate(F(t, b + "ssm_a"))), K, R, 1);
                 w[la + "dt_bias"] = Untile(F(t, b + "ssm_dt.bias"), K, R, 1);
                 w[la + "norm.weight"] = F(t, b + "ssm_norm.weight");
+                owned.AddRange(grouped);
             }
             else
             {
@@ -200,7 +200,10 @@ internal static class Qwen4GgufWeights
     /// <summary>One GGUF table seen through the PLE layer's reads: rows decoded on demand from the mapped tensor, and the integer buffers from the metadata.</summary>
     private sealed unsafe class GgufRowTable : IRowTable
     {
+        private const int PrefetchBatch = 64;
+
         private readonly Tensor _table;
+        private bool _resident;
         private readonly int _rowCount, _rowWidth;
         private readonly Dictionary<string, long[]> _i64;
 
@@ -220,6 +223,8 @@ internal static class Qwen4GgufWeights
 
         public long[] ReadI64(string key) => _i64[key];
 
+        public bool ConcurrentReads => true;
+
         public float[] ReadRowsF32(string key, long firstRow, int count, out int width)
         {
             width = _rowWidth;
@@ -231,11 +236,52 @@ internal static class Qwen4GgufWeights
                 return data;
             }
             // Rows are whole blocks, so a row range is a contiguous byte range of the mapping.
-            long rowBytes = (long)_rowWidth / _table.DType.BlockElementCount * _table.DType.BlockByteSize;
-            byte* src = (byte*)_table.DataPointer + firstRow * rowBytes;
-            fixed (float* dst = data) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(src, dst, (long)count * _rowWidth);
+            fixed (float* dst = data) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(RowPointer(firstRow), dst, (long)count * _rowWidth);
             return data;
         }
+
+        public void ReadRowF32(string key, long row, Span<float> destination)
+        {
+            if ((ulong)row >= (ulong)_rowCount) throw new ArgumentOutOfRangeException(nameof(row), "n-gram row past the table.");
+            if (destination.Length != _rowWidth) throw new ArgumentException($"The destination holds {destination.Length} values, not the row width {_rowWidth}.", nameof(destination));
+            if (_table.DType == DType.F32)
+            {
+                _table.AsReadOnlySpan<float>().Slice((int)(row * _rowWidth), _rowWidth).CopyTo(destination);
+                return;
+            }
+            fixed (float* dst = destination) GgufCodecRegistry.Get(_table.DType).DequantizeToF32(RowPointer(row), dst, _rowWidth);
+        }
+
+        public void MarkResident() => Volatile.Write(ref _resident, true);
+
+        public bool PrefetchRows(string key, ReadOnlySpan<long> rows)
+        {
+            if (Volatile.Read(ref _resident)) return true;
+            long rowBytes = RowBytes;
+            bool taken = true, any = false;
+            Span<(nint Start, long Length)> batch = stackalloc (nint, long)[PrefetchBatch];
+            int filled = 0;
+            for (int i = 0; i < rows.Length; i++)
+            {
+                // A negative or out-of-table index is a slot the layer leaves empty or refuses when it reads it; there is nothing to hint.
+                if ((ulong)rows[i] >= (ulong)_rowCount) continue;
+                batch[filled++] = ((nint)RowPointer(rows[i]), rowBytes);
+                if (filled < PrefetchBatch && i + 1 < rows.Length) continue;
+                taken &= HostMemoryPrefetch.Prefetch(batch[..filled]);
+                any = true;
+                filled = 0;
+            }
+            if (filled > 0)
+            {
+                taken &= HostMemoryPrefetch.Prefetch(batch[..filled]);
+                any = true;
+            }
+            return any && taken;
+        }
+
+        private long RowBytes => _table.DType == DType.F32 ? (long)_rowWidth * 4 : (long)_rowWidth / _table.DType.BlockElementCount * _table.DType.BlockByteSize;
+
+        private byte* RowPointer(long row) => (byte*)_table.DataPointer + row * RowBytes;
     }
 
     private static Tensor Raw(Dictionary<string, Tensor> t, string key) =>
