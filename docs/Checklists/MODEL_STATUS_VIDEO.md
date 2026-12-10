@@ -453,8 +453,11 @@ source and hold still from frame to frame. Seen wrong: the bicycle's basket was 
 of the five-picture clip, and the swapped shirt came out closed over an undershirt the prompt asked to keep.
 
 **API.** `POST /v1/native/video/stream` ran a 512x512 picture edit (98 s, loading included) and a 480x272, 17-frame video edit (66 s), 20
-steps each, on the same card: every step and frame arrived as an event. An init image at 81 frames is refused with a 422 at planning. The
-video edit shows faint blotches on the snow in its last frames.
+steps each, on the same card: every step and frame arrived as an event. An init image at 81 frames is refused with a 422 at planning.
+
+**Tinted blocks on plain areas.** A 480x272 video edit shows faint tinted blocks on the snow in its last frames. The model makes them:
+ByteDance's sampler with diffusers' VAE gives the same ones from the same inputs, and the engine's latent is 1.1e-2 from theirs after 20 steps
+([parity](PARITY_VERIFICATION.md)). They get stronger with more steps and nearly vanish at 640x368.
 
 **Speed against ByteDance's transformer** (BF16, torch 2.6.0 SDPA, same card, `dump_bernini.py bench`; ours is half a two-forward step):
 2,550 tokens 0.5 s against 0.62 s; 15,840 tokens 4.6 s against 5.95 s; 33,390 tokens 14.2 s against 19.4 s.
