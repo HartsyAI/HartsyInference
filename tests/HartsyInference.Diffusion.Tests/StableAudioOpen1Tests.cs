@@ -1,0 +1,196 @@
+using HartsyInference.Audio.Models.Codecs.Oobleck;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Models;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Sampling;
+using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.Engine.Audio;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Tests.Shared;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Diffusion.Tests;
+
+/// <summary>Stable Audio Open 1.0 against the official stable-audio-tools code (<c>tests/python-reference/dump_stable_audio_open1.py</c>):
+/// a tiny random model in the released structure as a unit test, and the released checkpoint stage by stage. The SDE noise is
+/// replayed, so the trajectory compares the sampler's arithmetic and not two random number generators.</summary>
+public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
+{
+    private const string Checkpoint = "HARTSY_STABLE_AUDIO_OPEN1", T5 = "HARTSY_STABLE_AUDIO_T5", Reference = "HARTSY_STABLE_AUDIO_OPEN1_REFERENCE";
+
+    private static StableAudioDitConfig Tiny => new()
+    {
+        HiddenSize = 64, NumLayers = 2, NumHeads = 2, CrossKvHeads = 1, HeadDim = 32, FfInner = 256, RopeDim = 32, QkNorm = false,
+        IoChannels = 4, CondTokenDim = 32, GlobalCondDim = 64, HasSecondsStart = true, TimingMaxSeconds = 512, PromptTokens = 12,
+    };
+
+    /// <summary>A prompt shorter than the window must keep its zero rows in the cross-attention: the official DiT drops the mask.</summary>
+    [Fact]
+    public void TinyTrajectoryMatchesStableAudioTools()
+    {
+        using SafeTensorsLoader file = new();
+        file.Load(Path.Combine(AppContext.BaseDirectory, "Fixtures", "stable_audio_open1_tiny", "tiny.safetensors"));
+        Dictionary<string, Tensor> all = file.GetAllTensors();
+        using CpuBackend backend = new();
+        using StableAudioDit dit = new(Tiny);
+        dit.LoadWeights(all.Where(kv => kv.Key.StartsWith("model.model.", StringComparison.Ordinal))
+            .ToDictionary(kv => kv.Key["model.model.".Length..], kv => kv.Value));
+        StableAudioNumberEmbedder start = new(0f, 512f), total = new(0f, 512f);
+        start.LoadWeights(all, "conditioner.conditioners.seconds_start");
+        total.LoadWeights(all, "conditioner.conditioners.seconds_total");
+        using StableAudioPipeline pipeline = new(backend, dit, new NoDecoder(), total, Tiny, start);
+
+        (Tensor cross, Tensor global) = pipeline.BuildConditioning(all["text"], 1.5, 30);
+        using (cross)
+        using (global)
+        {
+            AssertClose("cross-attention tokens", cross, all["cross"], 1e-6);
+            AssertClose("global token", global, all["global"], 1e-6);
+        }
+        float[] sigmas = StableAudioEdm.Sigmas(6);
+        Assert.All(sigmas.Zip(all["sigmas"].AsReadOnlySpan<float>().ToArray()), p => Assert.Equal(p.Second, p.First, 1e-5 * Math.Max(1, p.Second)));
+        using Tensor z = Copy(all["noise"]);
+        pipeline.DenoiseVPrediction(z, all["text"], 1.5, 30, sigmas, 7f, seed: 0, Replay(all));
+        AssertClose("latent after 6 guided steps", z, all["latent"], 1e-5);
+    }
+
+    [Theory]
+    [InlineData(1536, 24, 16, 6144, 1536, 1536, false, 128)]
+    [InlineData(1024, 16, 32, 4096, 2048, 768, true, 64)]
+    public void FromShapesReadsTheReleasedVariant(int width, int layers, int invFreq, int ffInner, int crossKv, int global, bool qkNorm, int promptTokens)
+    {
+        Dictionary<string, TensorShape> shapes = Shapes(width, layers, invFreq, ffInner, crossKv, global, qkNorm);
+
+        StableAudioDitConfig config = StableAudioDitConfig.FromShapes(shapes);
+
+        Assert.Equal((width, layers, promptTokens, !qkNorm), (config.HiddenSize, config.NumLayers, config.PromptTokens, config.HasSecondsStart));
+        shapes["transformer.layers.0.ff.ff.0.proj.weight"] = new TensorShape(2 * ffInner + 2, width);
+        Assert.Throws<NotSupportedException>(() => StableAudioDitConfig.FromShapes(shapes));
+    }
+
+    [RealWeightsFact(Checkpoint, T5, Reference)]
+    [Trait("Category", "Integration")]
+    public void Cpu_EveryStageMatchesStableAudioTools()
+    {
+        using CpuBackend backend = new();
+        CheckStages(backend);
+    }
+
+    [CudaRealWeightsFact(Checkpoint, T5, Reference)]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_EveryStageMatchesStableAudioTools()
+    {
+        using IBackend backend = GpuDevices.OpenCuda();
+        CheckStages(backend);
+    }
+
+    private void CheckStages(IBackend backend)
+    {
+        using SafeTensorsLoader reference = new(), checkpoint = new(), t5File = new();
+        reference.Load(Environment.GetEnvironmentVariable(Reference)!);
+        checkpoint.Load(Environment.GetEnvironmentVariable(Checkpoint)!);
+        t5File.Load(Environment.GetEnvironmentVariable(T5)!);
+        Dictionary<string, Tensor> want = reference.GetAllTensors();
+
+        using T5Tokenizer tokenizer = new(maxLength: 128);
+        int[] ids = StableAudioMusicModel.PromptIds(tokenizer, "128 BPM tech house drum loop", 128);
+        Assert.Equal(want["ids"].AsReadOnlySpan<int>()[..ids.Length].ToArray(), ids);
+        Assert.Equal(0, want["ids"].AsReadOnlySpan<int>()[ids.Length]);
+        using T5TextEncoder encoder = new(T5TextEncoderConfig.T5Base);
+        encoder.LoadWeights(t5File.GetAllTensors());
+        using Tensor text = encoder.Encode(backend, [ids]);
+        backend.FreeWeights(encoder.EnumerateWeights());
+
+        (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) = StableAudioMusicModel.BuildOpen1(backend, checkpoint.GetAllTensors(), "checkpoint");
+        using (pipeline)
+        using (dit)
+        {
+            (Tensor cross, Tensor global) = pipeline.BuildConditioning(text, 0, 30);
+            using Tensor ownedCross = cross, ownedGlobal = global;
+            using Tensor wantCross = new(cross.Shape, DType.F32), wantGlobal = new(global.Shape, DType.F32), zeros = new(cross.Shape, DType.F32);
+            using CpuBackend host = new();
+            host.Concat(wantCross, [want["t5"], want["start"], want["total"]], dim: 1);
+            host.Concat(wantGlobal, [want["start"], want["total"]], dim: 2);
+            AssertClose("T5 rows, zero rows and timing tokens", cross, wantCross, 2e-5);
+            AssertClose("global token", global, wantGlobal, 1e-6);
+
+            // From the reference's own conditioning, so a later stage's error is its own.
+            backend.PreloadWeights(dit.EnumerateWeights());
+            using (Tensor cond = dit.Forward(backend, want["full.x"], wantCross, wantGlobal, 0.75f))
+                AssertClose("DiT forward, 1024 frames, conditional", cond, want["full.cond"], 1e-4);
+            using (Tensor uncond = dit.Forward(backend, want["full.x"], zeros, wantGlobal, 0.75f))
+                AssertClose("DiT forward, 1024 frames, unconditional", uncond, want["full.uncond"], 1e-4);
+
+            using Tensor z = Copy(want["noise"]);
+            pipeline.DenoiseVPrediction(z, text, 0, 30, StableAudioEdm.Sigmas(8), 7f, seed: 0, Replay(want));
+            AssertClose("latent after 8 guided steps", z, want["latent"], 1e-3);
+            using Tensor pcm = vae.Decode(backend, want["latent"]);
+            AssertClose("decoded audio", pcm, want["pcm"], 1e-4);
+        }
+    }
+
+    private static SamplerOptions Replay(Dictionary<string, Tensor> recorded) => new() { NoiseFactory = (_, _) => new RecordedNoise(recorded) };
+
+    private static Tensor Copy(Tensor source)
+    {
+        Tensor copy = new(source.Shape, source.DType);
+        source.AsReadOnlySpan<float>().CopyTo(copy.AsSpan<float>());
+        return copy;
+    }
+
+    private void AssertClose(string stage, Tensor actual, Tensor expected, double tolerance)
+    {
+        ReadOnlySpan<float> a = actual.AsReadOnlySpan<float>(), b = expected.AsReadOnlySpan<float>();
+        Assert.Equal(b.Length, a.Length);
+        double err = 0, norm = 0, max = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            double d = (double)a[i] - b[i];
+            err += d * d;
+            norm += (double)b[i] * b[i];
+            max = Math.Max(max, Math.Abs(d));
+        }
+        double relative = Math.Sqrt(err / norm);
+        output.WriteLine($"{stage}: relative L2 {relative:E2}, max abs {max:E2}");
+        Assert.True(relative <= tolerance, $"{stage}: relative L2 {relative:E2} exceeds {tolerance:E0}");
+    }
+
+    private static Dictionary<string, TensorShape> Shapes(int width, int layers, int invFreq, int ffInner, int crossKv, int global, bool qkNorm)
+    {
+        Dictionary<string, TensorShape> shapes = new(StringComparer.Ordinal)
+        {
+            ["transformer.project_in.weight"] = new TensorShape(width, 64),
+            ["transformer.rotary_pos_emb.inv_freq"] = new TensorShape(invFreq),
+            ["to_global_embed.0.weight"] = new TensorShape(width, global),
+            ["transformer.layers.0.ff.ff.0.proj.weight"] = new TensorShape(2 * ffInner, width),
+            ["transformer.layers.0.cross_attn.to_kv.weight"] = new TensorShape(crossKv, 768),
+        };
+        for (int i = 0; i < layers; i++)
+            shapes[$"transformer.layers.{i}.self_attn.to_qkv.weight"] = new TensorShape(3 * width, width);
+        if (qkNorm)
+            shapes["transformer.layers.0.self_attn.q_norm.weight"] = new TensorShape(128);
+        return shapes;
+    }
+
+    private sealed class RecordedNoise(Dictionary<string, Tensor> recorded) : INoiseSource
+    {
+        public Tensor Sample(int stepIndex, int subDraw, float sigma, float sigmaNext) => Copy(recorded[$"draw.{stepIndex}"]);
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class NoDecoder : IAudioLatentDecoder
+    {
+        public Tensor Decode(IBackend backend, Tensor latent) => throw new NotSupportedException();
+
+        public IEnumerable<Tensor> EnumerateWeights() => [];
+    }
+}

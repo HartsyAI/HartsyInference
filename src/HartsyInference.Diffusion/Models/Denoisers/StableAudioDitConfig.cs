@@ -80,6 +80,9 @@ public sealed record StableAudioDitConfig
     /// 512 is the unverified <c>stable_audio_tools</c> default.</summary>
     public double TimingMaxSeconds { get; init; } = 256.0;
 
+    /// <summary>Prompt rows the cross-attention reads (the T5 conditioner's <c>max_length</c>): the prompt's tokens, then zeros.</summary>
+    public int PromptTokens { get; init; } = 64;
+
     // ── VAE / audio geometry (shared across variants) ──
     public int SampleRate { get; init; } = 44_100;
     public int AudioChannels { get; init; } = 2;
@@ -100,7 +103,7 @@ public sealed record StableAudioDitConfig
     {
         HiddenSize = 1536, NumLayers = 24, NumHeads = 24, CrossKvHeads = 12, HeadDim = 64,
         FfInner = 6144, RopeDim = 32, QkNorm = false, GlobalCondDim = 1536,
-        HasSecondsStart = true, MaxLatentTokens = 1024, TimingMaxSeconds = 512.0,
+        HasSecondsStart = true, MaxLatentTokens = 1024, TimingMaxSeconds = 512.0, PromptTokens = 128,
     };
 
     /// <summary>The released variant a DiT state dict (keys without a wrapper prefix) belongs to. It reads the shapes:
