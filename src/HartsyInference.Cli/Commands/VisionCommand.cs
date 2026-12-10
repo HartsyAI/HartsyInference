@@ -21,7 +21,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Model id: clip (embed) or yolo8 / yolo11 (detect).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), or da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), or birefnet / birefnet-matting / birefnet-lucida (foreground matte).")]
+        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), or da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
