@@ -5882,24 +5882,27 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             if (mask is not null)
             {
                 long maskHeadStride = sq * skv;
-                for (long bh = 0; bh < totalHeads; bh++)
+                long MaskBlock(long batchHead) => mask.Shape.Rank switch
                 {
-                    long batchIndex = bh / h;
-                    long headIndex = bh % h;
-                    long maskBlock = mask.Shape.Rank switch
-                    {
-                        2 => 0,
-                        3 => mask.Shape[0] == 1 ? 0 : headIndex,
-                        4 => (mask.Shape[0] == 1 ? 0 : batchIndex) * mask.Shape[1]
-                            + (mask.Shape[1] == 1 ? 0 : headIndex),
-                        _ => throw new InvalidOperationException("Validated SDPA mask rank changed before dispatch."),
-                    };
+                    2 => 0,
+                    3 => mask.Shape[0] == 1 ? 0 : batchHead % h,
+                    4 => (mask.Shape[0] == 1 ? 0 : batchHead / h) * mask.Shape[1]
+                        + (mask.Shape[1] == 1 ? 0 : batchHead % h),
+                    _ => throw new InvalidOperationException("Validated SDPA mask rank changed before dispatch."),
+                };
+                // Heads whose mask blocks follow each other share one launch: the kernel normalizes every row on its own, and one launch per
+                // head costs more than the softmax when the batch is thousands of small windows.
+                for (long bh = 0, run; bh < totalHeads; bh += run)
+                {
+                    long maskBlock = MaskBlock(bh);
+                    run = 1;
+                    while (bh + run < totalHeads && MaskBlock(bh + run) == maskBlock + run) run++;
                     ulong scorePointer = scoresBuf + (ulong)(bh * strideScores * elemSize);
                     ulong maskPointer = opMask + (ulong)(maskBlock * maskHeadStride * sizeof(float));
                     // Fuse F32 bias addition into softmax: -infinity remains exclusion and finite bias
                     // keeps its public precision even when the score/probability storage is F16.
                     _kernels!.LaunchAttentionSoftmax(
-                        scorePointer, maskPointer, (int)skv, (int)sq, isF16, _stream.Handle);
+                        scorePointer, maskPointer, (int)skv, checked((int)(run * sq)), isF16, _stream.Handle);
                 }
             }
             else
@@ -8861,12 +8864,24 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return (cos, sin);
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Q8_0 needs whole 32-value blocks per row and the <c>lm_embed_gather_decode_q8_0</c> entry, which an older PTX lacks.</remarks>
+    public bool CanGatherEmbedRow(DType tableType, int width)
+    {
+        if (tableType == DType.F32 || tableType == DType.F16 || tableType == DType.BF16) return true;
+        if (tableType != DType.Q8_0 || width % 32 != 0) return false;
+        EnsureKernels();
+        return _kernels!.HasEmbedGatherQ8_0;
+    }
+
     public unsafe void EmbedGatherDecodeStep(Tensor output, Tensor embedTable, ulong tokenId)
     {
         bool narrow = embedTable.DType == DType.F16 || embedTable.DType == DType.BF16;
-        if (tokenId == 0 || output.DType != DType.F32 || (embedTable.DType != DType.F32 && !narrow))
+        bool q8 = embedTable.DType == DType.Q8_0;
+        if (tokenId == 0 || output.DType != DType.F32 || (embedTable.DType != DType.F32 && !narrow && !q8)
+            || q8 && (output.ElementCount % 32 != 0 || _kernels is { HasEmbedGatherQ8_0: false }))
         {
-            throw new NotSupportedException("EmbedGatherDecodeStep requires an F32, F16 or BF16 embed table and a valid device token-id buffer.");
+            throw new NotSupportedException("EmbedGatherDecodeStep requires an F32, F16, BF16 or Q8_0 embed table and a valid device token-id buffer.");
         }
         using OpScope _op = EnterOp();
         EnsureKernels();
@@ -8874,7 +8889,8 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         ulong pEmb = GpuTransferHelper.CopyToDevice(embedTable);
         nuint outBytes = GpuTransferHelper.ByteSize(output);
         ulong pOut = GpuTransferHelper.AllocateDevice(outBytes);
-        if (narrow) _kernels!.LaunchEmbedGatherDecodeTable(pOut, pEmb, tokenId, hidden, embedTable.DType == DType.BF16, _stream.Handle);
+        if (q8) _kernels!.LaunchEmbedGatherDecodeQ8_0(pOut, pEmb, tokenId, hidden, _stream.Handle);
+        else if (narrow) _kernels!.LaunchEmbedGatherDecodeTable(pOut, pEmb, tokenId, hidden, embedTable.DType == DType.BF16, _stream.Handle);
         else _kernels!.LaunchEmbedGatherDecode(pOut, pEmb, tokenId, hidden, _stream.Handle);
         GpuTransferHelper.CacheActivation(output, pOut, outBytes);
     }
@@ -8950,6 +8966,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         _kernels!.LaunchRepetitionPenalty(pLogits, history, historyCount, penalty, vocabSize, _stream.Handle);
         GpuTransferHelper.CacheActivation(logits, pLogits, GpuTransferHelper.ByteSize(logits));
     }
+
+    /// <inheritdoc />
+    public long KernelLaunches => DriverCounters.Launches;
 
     /// <summary>Backend-agnostic graph capture (see IBackend); auto-free-on-relaunch since replays require repeated launches.</summary>
     /// <remarks>Validated on hardware (docs/Research/CUDA_GRAPH_FINDINGS.md): per-op stream-ordered activation

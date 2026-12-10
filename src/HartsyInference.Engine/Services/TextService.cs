@@ -740,6 +740,86 @@ public sealed partial class TextService : ITextService, IDisposable
         return (offloaded, expertBudgets);
     }
 
+    /// <summary>Device bytes the plan keeps back from every stage's budget: the checkpoint's own sizes undercount what a load uploads (a packed
+    /// matrix the trunk widens, the backend's scratch), so a stage that only just fits would be refused at placement instead of caching.</summary>
+    private const long Qwen4PlanSlackBytes = 512L << 20;
+
+    /// <summary>The device bytes of a qwen4exp checkpoint, split into each layer's dense weights, each layer's routed experts and lm_head. Skips what never
+    /// goes to a device (the token embedding, read by row, and the per-layer table). The gated-residual tensors (<c>hc_*</c>, <c>output_hc_*</c>) are
+    /// counted at F32, the width the trunk widens them to before they upload; <c>output_hc_*</c> belongs to the last stage with lm_head.</summary>
+    internal static (long[] Dense, long[] Expert, long Head) Qwen4ByteSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers)
+    {
+        long[] dense = new long[layers], expert = new long[layers];
+        long head = 0;
+        foreach (GgufTensorDescriptor d in descriptors)
+        {
+            if (d.Name is "token_embd.weight" or "per_layer_token_embd.weight") continue;
+            bool gatedResidual = d.Name.StartsWith("output_hc_", StringComparison.Ordinal) || d.Name.Contains(".hc_", StringComparison.Ordinal);
+            long bytes = Tensor.ComputeByteSize(d.Shape, gatedResidual ? DType.F32 : d.DType);
+            if (d.Name == "output.weight" || d.Name.StartsWith("output_hc_", StringComparison.Ordinal))
+            {
+                head += bytes;
+                continue;
+            }
+            if (!d.Name.StartsWith("blk.", StringComparison.Ordinal)) continue;
+            int dot = d.Name.IndexOf('.', 4);
+            if (dot > 4 && int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
+            {
+                // The stacked routed experts (ffn_*_exps) are the spillable part; everything else in the layer is dense.
+                if (d.Name.Contains("_exps.", StringComparison.Ordinal)) expert[layer] += bytes;
+                else dense[layer] += bytes;
+            }
+        }
+        return (dense, expert, head);
+    }
+
+    /// <summary>Device bytes one qwen4exp full-attention layer preallocates for <paramref name="contextTokens"/>
+    /// (<see cref="Qwen4Config.AttentionLayerReserveBytes"/>), read from the GGUF header.</summary>
+    internal static long Qwen4AttentionReserveBytes(GgufMetadata m, int contextTokens)
+    {
+        string arch = Qwen4GgufArchitecture;
+        return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"),
+            m.GetInteger($"{arch}.attention.key_length"), m.GetInteger($"{arch}.embedding_length"),
+            m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m));
+    }
+
+    /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
+    /// projection), zero for a Gated DeltaNet layer, whose state stays on the host.</summary>
+    internal static long[] Qwen4KvSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers, long kvBytesPerLayer)
+    {
+        long[] kv = new long[layers];
+        foreach (GgufTensorDescriptor d in descriptors)
+        {
+            if (!TextPlacementDemandReader.IsQwen4AttentionKey(d.Name)) continue;
+            int dot = d.Name.IndexOf('.', 4);
+            if (int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
+                kv[layer] = kvBytesPerLayer;
+        }
+        return kv;
+    }
+
+    /// <summary>Decides every stage's routed experts from that stage's own budget: the layer ranges, which stages cache their experts
+    /// (<see cref="PlanQwen4ExpertOffload"/>), and each such stage's cache budget. A split whose every stage fits all its weights keeps all experts resident;
+    /// otherwise the dense weights decide the ranges and each stage keeps its experts resident when they fit the room after its dense share, else caches them.
+    /// Pure: budgets and the checkpoint's byte split are the inputs. Refuses, naming the stage, when even a stage's dense weights do not fit.</summary>
+    internal static (IReadOnlyList<LlmStagePlan> Plan, bool[] Offloaded, long[] ExpertBudgets) PlanQwen4Residency(IReadOnlyList<string> devices,
+        IReadOnlyList<long> budgetBytes, IReadOnlyList<long> perLayerDense, IReadOnlyList<long> perLayerExpert, long headBytes)
+    {
+        long[] usable = [.. budgetBytes.Select(static b => b <= 0 ? 0 : Math.Max(1, b - Qwen4PlanSlackBytes))];
+        long[] perLayerTotal = [.. perLayerDense.Select((d, i) => d + perLayerExpert[i])];
+        try
+        {
+            return (PlanQwen4Split(devices, usable, perLayerTotal, headBytes), new bool[devices.Count], new long[devices.Count]);
+        }
+        catch (NotSupportedException)
+        {
+            // The dense weights alone decide the ranges then; each stage's expert bytes are what its leftover room cannot hold.
+            IReadOnlyList<LlmStagePlan> plan = PlanQwen4Split(devices, usable, perLayerDense, headBytes);
+            (bool[] offloaded, long[] expertBudgets) = PlanQwen4ExpertOffload(plan, usable, perLayerDense, perLayerExpert, headBytes);
+            return (plan, offloaded, expertBudgets);
+        }
+    }
+
     /// <summary>Architectures that load on one device only: the state-space models without a layer split and the looped decoders,
     /// neither of which has a layer-split or tensor-parallel path. <c>qwen4exp</c> is an SSM architecture but splits its layers
     /// (<see cref="SsmLanguageModel.SupportsLayerSplit"/>), so it is not single-device-only.</summary>
@@ -831,7 +911,7 @@ public sealed partial class TextService : ITextService, IDisposable
             : slot.TpCheckpoint is not null ? slot.TpCheckpoint.Template : slot.Model!.Template;
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
-        GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt);
+        GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
@@ -1292,98 +1372,77 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Loads a qwen4exp GGUF across <paramref name="shardDevices"/>. The engine reads the layer count and each layer's bytes from the header —
-    /// dense and routed-expert bytes apart — charges lm_head to the last stage, takes each device's budget from its free memory, and plans the ranges
-    /// (<see cref="PlanQwen4Split"/>). When every stage's weights fit, the trunk loads with all of them resident. When they do not, the split keeps
-    /// each stage's dense weights resident and attaches one <see cref="MoeExpertOffload"/> per stage whose routed experts do not fit: the experts fill
-    /// the VRAM the dense weights leave, the rest run on the host from the mapped checkpoint (page cache, so host RAM first, then storage).</summary>
-    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices)
+    /// dense and routed-expert bytes apart — charges lm_head to the last stage, takes each device's budget from its backend's free memory, and plans the
+    /// ranges and every stage's experts from that stage's own budget (<see cref="PlanQwen4Residency"/>). A stage whose weights all fit uploads them,
+    /// routed experts grouped per projection, during the load and keeps them for the model's lifetime. A stage whose experts do not fit keeps its dense
+    /// weights resident and attaches one <see cref="MoeExpertOffload"/> sized from its budget: the experts fill the VRAM the dense weights leave, the rest
+    /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
+    /// keeps room for its full-attention layers' caches, which every new sequence preallocates for <paramref name="contextTokens"/>.</summary>
+    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens)
     {
         DisposeStageBackends(slot);
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
-        int layers = header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.block_count");
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
+        int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
-        long[] perLayerDense = new long[layers], perLayerExpert = new long[layers];
-        long headBytes = 0;
-        foreach (GgufTensorDescriptor d in header.Descriptors.Values)
-        {
-            // Host-side tensors take no device budget: the token embedding and the per-layer table stay packed on the host,
-            // and the output_hc_* mixer weights widen to small F32 host arrays. lm_head (output.weight) is the only
-            // non-layer device weight; it is charged to the last stage.
-            if (d.Name is "token_embd.weight" or "per_layer_token_embd.weight") continue;
-            long bytes = Tensor.ComputeByteSize(d.Shape, d.DType);
-            if (d.Name == "output.weight")
-            {
-                headBytes += bytes;
-                continue;
-            }
-            if (!d.Name.StartsWith("blk.", StringComparison.Ordinal)) continue;
-            int dot = d.Name.IndexOf('.', 4);
-            if (dot > 4 && int.TryParse(d.Name.AsSpan(4, dot - 4), System.Globalization.NumberStyles.None, null, out int layer) && layer < layers)
-            {
-                // The stacked routed experts (ffn_*_exps) are the spillable part; everything else in the layer is dense.
-                if (d.Name.Contains("_exps.", StringComparison.Ordinal)) perLayerExpert[layer] += bytes;
-                else perLayerDense[layer] += bytes;
-            }
-        }
-        long[] perLayerTotal = new long[layers];
-        for (int i = 0; i < layers; i++) perLayerTotal[i] = perLayerDense[i] + perLayerExpert[i];
-        IReadOnlyList<long> budgets = BudgetsFor(shardDevices);
+        (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens));
+        long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
         // The image tower encodes on the last stage, so its bytes are charged there with lm_head; the planners read the sum.
-        string? mmproj = FindMmproj(path);
-        long visionReserve = mmproj is not null && IsQwen3Vl(mmproj) ? Qwen4VisionReserveBytes(mmproj) : 0;
+        long visionReserve = Qwen4SidecarVisionBytes(path);
         if (visionReserve > 0)
             Logs.Info($"[TextService] Qwen4 split charges {visionReserve >> 20} MB for the image tower to the last stage.");
         long lastStageBytes = headBytes + visionReserve;
 
-        // Every weight resident first; only when a stage would not fit do the routed experts spill to the expert caches.
+        // The budgets come from live backends, so a context's own memory is already out of the free figure the plan reads.
+        List<IBackend> backends = new(shardDevices.Length);
         IReadOnlyList<LlmStagePlan> plan;
-        bool expertsOffloaded = false;
+        bool[] offloaded;
+        long[] expertBudgets, budgets;
         try
         {
-            plan = PlanQwen4Split(shardDevices, budgets, perLayerTotal, lastStageBytes);
-        }
-        catch (NotSupportedException)
-        {
-            // The dense weights alone decide the layer ranges then; each stage's expert bytes are what its leftover room cannot hold.
-            plan = PlanQwen4Split(shardDevices, budgets, perLayerDense, lastStageBytes);
-            expertsOffloaded = true;
-        }
-
-        // A stage offloads when its routed experts exceed the room its budget leaves after the dense weights and lm_head.
-        (bool[] offloaded, long[] expertBudgets) = expertsOffloaded
-            ? PlanQwen4ExpertOffload(plan, budgets, perLayerDense, perLayerExpert, lastStageBytes)
-            : (new bool[plan.Count], new long[plan.Count]);
-        expertsOffloaded = expertsOffloaded && offloaded.Any(static b => b);
-
-        if (expertsOffloaded)
-        {
-            // Fail before any backend exists: the planner's route refuses this combination, and an explicit device
-            // list must not discover it at the first host miss, after a multi-GB load across every card.
-            string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
-                header.Descriptors.Values.Where(static d => d.Name.Contains("_exps.", StringComparison.Ordinal)).Select(static d => d.DType),
-                header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length"),
-                header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.expert_feed_forward_length"));
-            if (hostReason is not null)
-                throw new NotSupportedException($"Qwen4 expert offload on '{path}': {hostReason}");
-            for (int s = 0; s < plan.Count; s++)
+            foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
+            budgets = BudgetsFor(backends);
+            (plan, offloaded, expertBudgets) = PlanQwen4Residency(shardDevices, budgets, perLayerResident, perLayerExpert, lastStageBytes);
+            if (offloaded.Any(static b => b))
             {
-                if (offloaded[s] && !string.Equals(BackendFactory.Kind(plan[s].Device), "cuda", StringComparison.Ordinal))
-                    throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {plan[s].Device} is "
-                        + $"{BackendFactory.Kind(plan[s].Device)}. The offload caches experts on the device and runs misses on the host.");
+                // Fail before any weight is read: the planner's route refuses this combination, and an explicit device
+                // list must not discover it at the first host miss, after a multi-GB load across every card.
+                string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
+                    header.Descriptors.Values.Where(static d => d.Name.Contains("_exps.", StringComparison.Ordinal)).Select(static d => d.DType),
+                    header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length"),
+                    header.Metadata.GetInteger($"{Qwen4GgufArchitecture}.expert_feed_forward_length"));
+                if (hostReason is not null)
+                    throw new NotSupportedException($"Qwen4 expert offload on '{path}': {hostReason}");
+                for (int s = 0; s < plan.Count; s++)
+                {
+                    if (offloaded[s] && backends[s] is not CudaBackend)
+                        throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {plan[s].Device} is "
+                            + $"{BackendFactory.Kind(plan[s].Device)}. The offload caches experts on the device and runs misses on the host.");
+                }
             }
         }
+        catch
+        {
+            foreach (IBackend backend in backends) backend.Dispose();
+            throw;
+        }
+        bool expertsOffloaded = offloaded.Any(static b => b);
 
         List<LlmStage> stages = new(plan.Count);
-        foreach (LlmStagePlan stagePlan in plan)
-            stages.Add(new LlmStage(CreateBackendFor(stagePlan.Device), stagePlan.StartLayer, stagePlan.EndLayer));
+        for (int s = 0; s < plan.Count; s++) stages.Add(new LlmStage(backends[s], plan[s].StartLayer, plan[s].EndLayer));
         LlmPlacement placement = new([.. stages]);
         slot.Placement = placement;
         slot.Backend = placement.LastBackend;
         slot.ExtraStageBackends = [.. stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
-        Qwen4LoadOptions options = new() { ResidentWeights = true, OffloadedStages = expertsOffloaded ? offloaded : null };
+        // PreloadExperts uploads each resident stage's weights now, the experts grouped per projection so the MoE layers route on the device.
+        Qwen4LoadOptions options = new()
+        {
+            ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null,
+            ReservedContextTokens = contextTokens, LastStageReserveBytes = visionReserve,
+        };
         try
         {
             SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, placement, options);
@@ -1398,17 +1457,12 @@ public sealed partial class TextService : ITextService, IDisposable
                     if (!offloaded[s]) continue;
                     LlmStagePlan stagePlan = plan[s];
                     LlmStage stage = stages[s];
-                    if (stage.Backend is not CudaBackend)
-                        throw new NotSupportedException($"Qwen4 expert offload needs a CUDA stage; {stagePlan.Device} is {stage.Backend.Device}.");
                     if (expertBudgets[s] < TextPlacementPlanner.MinExpertBudgetBytes)
                         Logs.Warning($"[TextService] Qwen4 stage {stagePlan.Device} expert cache is {expertBudgets[s] >> 20} MB, under the "
                             + $"{TextPlacementPlanner.MinExpertBudgetBytes >> 20} MB floor; cache misses all run on the host.");
-                    long denseGb = DenseStageBytes(plan, perLayerDense, headBytes, s) >> 30;
-                    Logs.Info($"[TextService] Qwen4 stage {stagePlan.Device} layers [{stagePlan.StartLayer},{stagePlan.EndLayer}): "
-                        + $"{denseGb} GB dense resident.");
                     slot.ExpertOffloads.Add(ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
                         trunk.EnumerateStageDenseGroups(stagePlan.StartLayer, stagePlan.EndLayer, s == plan.Count - 1),
-                        Math.Max(HostOnlyExpertCacheBytes, expertBudgets[s]), stagePlan.StartLayer, stagePlan.EndLayer,
+                        Math.Max(HostOnlyExpertCacheBytes, StableExpertBudget(expertBudgets[s])), stagePlan.StartLayer, stagePlan.EndLayer,
                         $"[TextService] Qwen4 stage {stagePlan.Device}"));
                 }
                 slot.CacheWeightCastsApplied = false;
@@ -1426,33 +1480,49 @@ public sealed partial class TextService : ITextService, IDisposable
             throw;
         }
 
+        string[] stageLines = Qwen4StageLines(plan, offloaded, expertBudgets, budgets, perLayerDense, perLayerExpert, headBytes, out long cacheBytes,
+            out long requiredBytes);
+        foreach (string line in stageLines) Logs.Info($"[TextService] Qwen4 {line}");
+        slot.PlannedPlacement = new TextPlacement(TextPlacementMode.Split, Feasible: true, shardDevices, cacheBytes, requiredBytes, budgets.Sum(),
+            $"Split across {string.Join(" and ", shardDevices)}: {string.Join("; ", stageLines)}.");
         string ranges = string.Join(", ", plan.Select(s => $"{s.Device} [{s.StartLayer},{s.EndLayer})"));
         Logs.Info($"[TextService] Loaded GGUF Qwen4 '{Path.GetFileName(path)}' split across {ranges}"
-            + (expertsOffloaded ? ", dense resident with per-stage expert offload." : ", weights resident."));
+            + (expertsOffloaded ? ", resident stages routed on the device, others with per-stage expert offload." : ", every routed expert resident."));
     }
 
-    /// <summary>The dense (non-expert, non-head) bytes a planned stage holds, for the load log.</summary>
-    private static long DenseStageBytes(IReadOnlyList<LlmStagePlan> plan, long[] perLayerDense, long headBytes, int stage)
+    /// <summary>One line per planned stage for the load log and the slot's placement: its layers, the dense bytes it holds, and either the routed-expert
+    /// bytes resident on the device or the expert cache's size, with the bytes that stay on the host. <paramref name="cacheBytes"/> sums the caches;
+    /// <paramref name="requiredBytes"/> sums what the stages keep on their devices.</summary>
+    internal static string[] Qwen4StageLines(IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] expertBudgets, long[] deviceBudgets,
+        long[] perLayerDense, long[] perLayerExpert, long headBytes, out long cacheBytes, out long requiredBytes)
     {
-        LlmStagePlan p = plan[stage];
-        long bytes = stage == plan.Count - 1 ? headBytes : 0;
-        for (int l = p.StartLayer; l < p.EndLayer; l++) bytes += perLayerDense[l];
-        return bytes;
-    }
-
-    /// <summary>Each device's budget for resident weights, from its free and total memory (<see cref="LlmPlacement.DeviceBudget"/>). A device the probe
-    /// does not report gets zero, which the planner refuses by name. <see cref="GpuTopologyInfo"/> is a struct, so <c>FirstOrDefault</c> yields a
-    /// zeroed record rather than null for an ordinal the probe did not see.</summary>
-    private static long[] BudgetsFor(string[] devices)
-    {
-        IReadOnlyList<GpuTopologyInfo> topology = CudaTopology.Probe();
-        return [.. devices.Select(device =>
+        string[] lines = new string[plan.Count];
+        cacheBytes = 0;
+        requiredBytes = 0;
+        for (int s = 0; s < plan.Count; s++)
         {
-            int ordinal = BackendFactory.ParseOrdinal(device);
-            GpuTopologyInfo gpu = topology.FirstOrDefault(g => g.Ordinal == ordinal);
-            return LlmPlacement.DeviceBudget(gpu.FreeMemoryBytes, gpu.TotalMemoryBytes);
-        })];
+            LlmStagePlan stage = plan[s];
+            long dense = s == plan.Count - 1 ? headBytes : 0, expert = 0;
+            for (int l = stage.StartLayer; l < stage.EndLayer; l++) { dense += perLayerDense[l]; expert += perLayerExpert[l]; }
+            long cache = offloaded[s] ? Math.Min(expert, StableExpertBudget(expertBudgets[s])) : expert;
+            if (offloaded[s]) cacheBytes += cache;
+            requiredBytes += dense + cache;
+            lines[s] = $"stage {stage.Device} layers [{stage.StartLayer},{stage.EndLayer}): {dense >> 20} MB dense, "
+                + (offloaded[s] ? $"expert cache {cache >> 20} MB" : $"{expert >> 20} MB of experts resident")
+                + $", {(expert - cache) >> 20} MB on the host (device budget {deviceBudgets[s] >> 20} MB)";
+        }
+        return lines;
     }
+
+    /// <summary>Each backend's budget for weights that all upload during the load, from its live free and total memory
+    /// (<see cref="LlmPlacement.DeviceBudget"/> with every weight preloaded — the same figure the trunk checks). A device that reports none gets zero,
+    /// which the planner refuses by name.</summary>
+    private static long[] BudgetsFor(IReadOnlyList<IBackend> backends) =>
+        [.. backends.Select(static backend =>
+        {
+            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            return LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, allWeights: true);
+        })];
 
     /// <summary>Loads a glm5_next directory (Sage S2.1 Flash) on the one device the request names. Weights are mapped and read per layer, so host memory
     /// and VRAM are not checked before the load.</summary>
@@ -1787,7 +1857,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (shardDevices.Length >= 2 && qwen4)
         {
-            LoadQwen4Split(slot, path, shardDevices);
+            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request));
             return;
         }
         if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly)
@@ -1809,7 +1879,7 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 if (qwen4)
                 {
-                    LoadQwen4Split(slot, path, [.. placement.Devices]);
+                    LoadQwen4Split(slot, path, [.. placement.Devices], PlannedContextTokens(request));
                 }
                 else
                 {
@@ -1873,14 +1943,20 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ssm)
         {
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
-            slot.SsmModel = SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
+            // A device load preallocates each sequence's attention caches for the planned context; the CPU grows them as it goes.
+            int reservedContext = qwen4 && !backend.Device.IsCpu ? PlannedContextTokens(request) : 0;
+            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext) : null;
+            bool qwen4Resident = residentQwen4 is not null;
+            slot.SsmModel = residentQwen4 ?? (qwen4
+                ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext })
+                : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend));
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
             // qwen35 and qwen4exp ship a Qwen3-VL mmproj sidecar; the tower loads on the host before the expert cache takes the device.
             LoadVisionInto(slot, path, ssmBackbone: true);
-            if (qwen4) AttachQwen4ExpertOffload(slot, backend, placement);
+            if (qwen4 && !qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
             // The planner runs for qwen4exp on one CUDA device (the other SSM architectures are single-device only and have no plan):
             // its plan is recorded as on the transformer path, so a load reports the mode it runs in.
             slot.PlannedPlacement = placement;
@@ -2069,24 +2145,82 @@ public sealed partial class TextService : ITextService, IDisposable
             placement.ExpertBudgetBytes, "[TextService]");
     }
 
-    /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
-    /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
-    /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
+    /// <summary>Rounds an expert cache size down to a multiple of 256 MiB so two loads of one model split experts between device and host alike.</summary>
+    internal static long StableExpertBudget(long bytes)
+    {
+        const long Step = 256L << 20;
+        return bytes < Step ? bytes : bytes - bytes % Step;
+    }
+
+    /// <summary>Whether a single-device qwen4exp load keeps every weight, routed experts included, resident on the device with no expert offload: the planner
+    /// chose <see cref="TextPlacementMode.Gpu"/> (the whole model fits) on a CUDA device and <c>vram.qwen4ExpertCacheMb</c> is unset (negative). Without an offload the
+    /// MoE layers route on the device and run the expert-indexed kernels. A null placement, <see cref="TextPlacementMode.Offload"/> and a fixed cache size keep the offload.</summary>
+    internal static bool UsesResidentQwen4Experts(TextPlacementMode? mode, int fixedCacheMb, bool cuda) =>
+        cuda && mode == TextPlacementMode.Gpu && fixedCacheMb < 0;
+
+    /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
+    /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
+    /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
+    /// model when the resident load took.</summary>
+    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext)
+    {
+        if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
+        try
+        {
+            // The image tower encodes on this device after the load, so the resident budget keeps its bytes free.
+            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions
+            {
+                ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext,
+                LastStageReserveBytes = Qwen4SidecarVisionBytes(path),
+            });
+            Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
+            return model;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logs.Warning($"[TextService] Qwen4 resident load refused ({ex.Message}); loading with the expert offload instead.");
+            return null;
+        }
+    }
+
     /// <summary>Device bytes the qwen4exp image tower at <paramref name="mmprojPath"/> takes where it encodes
     /// (<see cref="Qwen3VlEncoder.EstimateDeviceBytes"/>); 0 when the model has no tower.</summary>
     internal static long Qwen4VisionReserveBytes(string? mmprojPath) => mmprojPath is null ? 0 : Qwen3VlEncoder.EstimateDeviceBytes(mmprojPath);
 
+    /// <summary>Device bytes of the Qwen3-VL tower the qwen4exp checkpoint at <paramref name="modelPath"/> will load beside it
+    /// (<see cref="LoadVisionInto"/>), read before the load; 0 without such a sidecar.</summary>
+    private static long Qwen4SidecarVisionBytes(string modelPath)
+    {
+        string? mmproj = FindMmproj(modelPath);
+        return mmproj is not null && IsQwen3Vl(mmproj) ? Qwen4VisionReserveBytes(mmproj) : 0;
+    }
+
+    /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
+    /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
+    /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
     private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
+        Logs.Info("[TextService] Qwen4 load: expert offload (dense weights resident, routed experts cached on the device with host fallback).");
         Qwen4Model trunk = qwen4Model.Trunk;
         long budget = placement?.Mode == TextPlacementMode.Offload ? placement.ExpertBudgetBytes : trunk.ExpertOffloadBudgetBytes();
-        // The image tower encodes on this device, so its bytes stay out of the expert cache.
+        // The image tower encodes on this device, so its bytes stay out of the expert cache, whether or not a request sends an image.
         long visionReserve = Qwen4VisionReserveBytes(slot.VisionPath);
-        if (visionReserve > 0)
+        // vram.qwen4ExpertCacheMb fixes the size: the one read from free VRAM moves between loads, and the card/host split of experts with it.
+        if (EngineKnobs.Qwen4ExpertCacheMb.Value is >= 0 and int fixedMb)
         {
-            Logs.Info($"[TextService] Qwen4 expert cache leaves {visionReserve >> 20} MB for the image tower.");
-            budget -= visionReserve;
+            budget = (long)fixedMb << 20;
+            Logs.Info($"[TextService] Qwen4 expert cache fixed at {fixedMb} MiB (vram.qwen4ExpertCacheMb)"
+                + (visionReserve > 0 ? $"; the {visionReserve >> 20} MB the image tower needs is not taken out of it." : "."));
+        }
+        else
+        {
+            if (visionReserve > 0)
+            {
+                Logs.Info($"[TextService] Qwen4 expert cache leaves {visionReserve >> 20} MB for the image tower ({Path.GetFileName(slot.VisionPath)}); "
+                    + "text-only runs pay it too. Move the mmproj out of the model's folder to give that memory to the experts.");
+            }
+            budget = StableExpertBudget(budget - visionReserve);
         }
         if (budget <= 0)
         {
@@ -2407,8 +2541,8 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Logs once per slot when a request asks for a different placement than the loaded model was given; the
     /// placement is decided at load, so it applies from the next load.</summary>
-    /// <remarks>Only a model the planner placed has a placement to compare against. A model loaded another way (an SSM, an
-    /// explicit split key, a non-GGUF checkpoint) was never planned, so a requested placement is not compared to it.</remarks>
+    /// <remarks>Only a model with a recorded placement has one to compare against: the planner's, or a qwen4exp split's own. A model loaded another way (an SSM, an
+    /// other explicit split key, a non-GGUF checkpoint) has none, so a requested placement is not compared to it.</remarks>
     private static void LogPlacementMismatch(TextDeviceSlot slot, string deviceKey, string? requested)
     {
         if (slot.PlannedPlacement is not { } loaded || string.IsNullOrWhiteSpace(requested)) return;
@@ -2622,13 +2756,17 @@ public sealed partial class TextService : ITextService, IDisposable
         return packedBytes * QuantizedResidentHeadroomMultiplier + expandedBytes;
     }
 
+    /// <summary>The tensors a qwen4exp load reads: the file's, without a bundled draft (MTP) block's.</summary>
+    internal static IEnumerable<GgufTensorDescriptor> Qwen4TrunkDescriptors(IEnumerable<GgufTensorDescriptor> tensors, int trunkLayers) =>
+        tensors.Where(d => !Qwen4MtpLayout.IsDraftTensor(d.Name, trunkLayers));
+
     /// <summary>Refuses a qwen4exp CUDA load that would not fit the host's free RAM (<see cref="Qwen4HostRamBytes"/>). The packed size is summed across
     /// every shard, so the message reports the whole checkpoint rather than the first shard alone.</summary>
     private static void EnsureRamHeadroomForQwen4(string path)
     {
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(header.Descriptors.Values, path);
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
     }
 
     /// <summary><see cref="EnsureRamHeadroomForQwen4(string)"/> over an already-read header, so a caller that parsed one does not read it twice.</summary>
@@ -2891,9 +3029,9 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Builds the engine's <see cref="GenerationRequest"/> from the native request; raw-completion feeds the last user message's plain text through <see cref="GenerationRequest.RawTokenIds"/>. With <paramref name="injectToolPrompt"/> the tools go into the conversation (see <see cref="ShouldInjectToolPrompt"/>) and the template gets none.</summary>
-    internal static GenerationRequest BuildRequest(TextRequest request, bool rawCompletion, ILlmTokenizer tokenizer, bool injectToolPrompt = false)
+    internal static GenerationRequest BuildRequest(TextRequest request, bool rawCompletion, ILlmTokenizer tokenizer, bool injectToolPrompt = false, string? architecture = null)
     {
-        SamplingOptions sampling = BuildSampling(request);
+        SamplingOptions sampling = BuildSampling(request, architecture);
         GenerationRequest genRequest = new GenerationRequest
         {
             MaxTokens = request.MaxTokens > 0 ? request.MaxTokens : 4096,
@@ -2981,22 +3119,26 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Per-request sampler: temperature/top-p/seed from the request; top-k/min-p/repetition-penalty are the request's backend-tuning knobs (null → filter off).</summary>
-    private static SamplingOptions BuildSampling(TextRequest request) => SamplingOptions.Default with
+    internal static SamplingOptions BuildSampling(TextRequest request, string? architecture = null)
     {
-        Temperature = (float)Math.Max(0, request.Temperature),
-        TopP = (float)(request.TopP > 0 ? request.TopP : 1.0),
-        TopK = Math.Max(0, request.TopK ?? 0),
-        MinP = (float)Math.Max(0, request.MinP ?? 0),
-        RepetitionPenalty = (float)(request.RepetitionPenalty is > 0 ? request.RepetitionPenalty.Value : 1.0),
-        Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
-        Greedy = request.Temperature <= 0 || request.Greedy,
-    };
+        TextSamplingDefaults.Resolved s = TextSamplingDefaults.Resolve(request, architecture);
+        return SamplingOptions.Default with
+        {
+            Temperature = (float)Math.Max(0, s.Temperature),
+            TopP = (float)(s.TopP > 0 ? s.TopP : 1.0),
+            TopK = Math.Max(0, s.TopK),
+            MinP = (float)Math.Max(0, s.MinP),
+            RepetitionPenalty = (float)(s.RepetitionPenalty > 0 ? s.RepetitionPenalty : 1.0),
+            Seed = request.Seed >= 0 ? (ulong)request.Seed : 0,
+            Greedy = s.Temperature <= 0 || request.Greedy,
+        };
+    }
 
     /// <summary>Vision-path sampler: keeps the user's temperature/top-p/seed but drops top-k and floors the temperature to the VLM-tuned 0.4 (small quantized VLMs hallucinate under aggressive top-k).</summary>
     private static SamplingOptions BuildVisionSampling(TextRequest request) => SamplingOptions.Default with
     {
-        Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature),
-        TopP = (float)(request.TopP > 0 ? request.TopP : 0.9),
+        Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
+        TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
         TopK = 0,
         MinP = (float)Math.Max(0, request.MinP ?? 0),
         // 1.1 (not 1.0/off) matches MultimodalGenerator's own intended fallback — its doc comment says small

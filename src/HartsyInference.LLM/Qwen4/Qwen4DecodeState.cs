@@ -54,14 +54,8 @@ internal sealed class Qwen4LayerState : IDisposable
     /// <summary>Gated DeltaNet: the recurrent state <c>[heads, value dim, key dim]</c>, advanced in place by the delta scan.</summary>
     internal Tensor? Recurrent { get; set; }
 
-    /// <summary>Full attention: the rotated keys, token-major <c>[tokens, kv heads * head dim]</c>.</summary>
-    internal Qwen4Rows? Keys { get; set; }
-
-    /// <summary>Full attention: the values, token-major <c>[tokens, kv heads * head dim]</c>.</summary>
-    internal Qwen4Rows? Values { get; set; }
-
-    /// <summary>Full attention: the sparse indexer's raw keys and pooled keys.</summary>
-    internal Qwen4IndexerCache? Indexer { get; set; }
+    /// <summary>Full attention: the key and value caches on the layer's backend and the sparse indexer.</summary>
+    internal Qwen4AttentionCache? Attention { get; set; }
 
     /// <summary>PLE: the normalized, gated values of every position, <c>[tokens, hidden * hc]</c>, read back by the dilated conv.</summary>
     internal Qwen4Rows? PleGated { get; set; }
@@ -71,8 +65,10 @@ internal sealed class Qwen4LayerState : IDisposable
     {
         ConvHistory?.Dispose();
         Recurrent?.Dispose();
+        Attention?.Dispose();
         ConvHistory = null;
         Recurrent = null;
+        Attention = null;
     }
 }
 

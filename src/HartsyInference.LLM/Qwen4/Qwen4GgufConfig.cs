@@ -16,17 +16,21 @@ internal static class Qwen4GgufConfig
     /// <exception cref="InvalidDataException">A key the reader needs is missing, or the PLE layers have no table width.</exception>
     internal static Qwen4Config Read(GgufMetadata m, int vocabSize, long pleTableWidth)
     {
-        bool[] linear = m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers");
-        int[] compress = m.GetIntArray($"{Arch}.attention.compress_ratios") ?? [];
+        // Per-layer arrays carry the draft blocks too; the trunk reads its own layers only.
+        int trunk = Qwen4MtpLayout.TrunkLayers(m);
+        bool[] linearAll = m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers");
+        if (linearAll.Length < trunk) throw new InvalidDataException($"The qwen4exp GGUF's attention.recurrent_layers has {linearAll.Length} entries for {trunk} trunk layers.");
+        bool[] linear = linearAll[..trunk];
+        int[] compress = [.. (m.GetIntArray($"{Arch}.attention.compress_ratios") ?? []).Take(trunk)];
         int valueHeads = (int)Required(m, "ssm.time_step_rank");
         int innerSize = (int)Required(m, "ssm.inner_size");
-        int[] pleLayers = m.GetIntArray($"{Arch}.ple.layers") ?? [];
+        int[] pleLayers = [.. (m.GetIntArray($"{Arch}.ple.layers") ?? []).Where(layer => layer < trunk)];
         int ngramSize = (int)Required(m, "ple.ngram_size");
         int headsPerNgram = (int)Required(m, "ple.heads_per_ngram");
         return new Qwen4Config
         {
             HiddenSize = (int)Required(m, "embedding_length"),
-            NumLayers = (int)Required(m, "block_count"),
+            NumLayers = trunk,
             VocabSize = vocabSize,
             NumHeads = (int)Required(m, "attention.head_count"),
             NumKvHeads = (int)Required(m, "attention.head_count_kv"),
@@ -74,6 +78,14 @@ internal static class Qwen4GgufConfig
         if (pleLayers.Length == 0) return (int)Required(m, "embedding_length_per_layer_input");
         if (pleTableWidth <= 0) throw new InvalidDataException("The qwen4exp GGUF has PLE layers but no per-layer token table width was given.");
         return checked((int)(pleTableWidth * pleHeads));
+    }
+
+    /// <summary>The indexer's pooling group size <paramref name="m"/> declares for its trunk layers (<see cref="CompressRatio"/>).</summary>
+    internal static int CompressRatio(GgufMetadata m)
+    {
+        int trunk = Qwen4MtpLayout.TrunkLayers(m);
+        bool[] linear = (m.GetBoolArray($"{Arch}.attention.recurrent_layers") ?? throw Missing("attention.recurrent_layers")).Take(trunk).ToArray();
+        return CompressRatio([.. (m.GetIntArray($"{Arch}.attention.compress_ratios") ?? []).Take(trunk)], linear);
     }
 
     /// <summary>The indexer's pooling group size. The GGUF stores one ratio per layer (0 on the linear-attention layers, the group size on the

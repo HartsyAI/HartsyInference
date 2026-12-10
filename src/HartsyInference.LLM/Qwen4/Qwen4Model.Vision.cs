@@ -14,7 +14,7 @@ public sealed partial class Qwen4Model
     public float[] HiddenWithImages(int[] ids, int imageTokenId, float[] imageRows, int[] positions)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        using Qwen4DecodeState fresh = NewState();
+        using Qwen4DecodeState fresh = NewState(reserve: false);
         return AdvanceWithImages(fresh, ids, imageTokenId, imageRows, positions);
     }
 
