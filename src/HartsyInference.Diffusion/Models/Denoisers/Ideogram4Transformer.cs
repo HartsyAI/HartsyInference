@@ -164,7 +164,7 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
     /// <param name="stepCache">Optional across-step First-Block cache (one instance PER transformer — the
     /// conditional and unconditional models each need their own). Block 0 always runs; on a gate hit blocks
     /// 1..N−1 are reconstructed from the previous step's residual. Null = byte-identical uncached forward.</param>
-    /// <param name="referenceTokens">Ideogram 4.6 reference latents <c>[1, numRef, refInChannels]</c>, step-invariant and cached by reference like the text; null without references.</param>
+    /// <param name="referenceTokens">Ideogram 4.6 reference latents <c>[1, numRef, refInChannels]</c>, step-invariant and cached by object like the text, so pass a new tensor for new values; null without references.</param>
     /// <returns><c>[B, numImg, inChannels]</c> image-token velocity (F32); the other rows are dropped before the final layer.</returns>
     public Tensor Forward(IBackend backend, Tensor? llmTextFeatures, Tensor imageTokens, float timestep,
         Tensor positionIds, int[] indicator, Tensor? attentionMask, Utilities.DeviceFeatureCache? stepCache = null,
@@ -186,6 +186,10 @@ public sealed unsafe class Ideogram4Transformer : IDisposable, IStreamableDenois
             throw new ArgumentException("Conditioned sequences are single-batch only (row-block concat/slice).", nameof(imageTokens));
         if (numRef > 0 && (!_config.SupportsReferences || (int)referenceTokens!.Shape[2] != _config.RefInChannels))
             throw new ArgumentException($"Reference tokens {referenceTokens!.Shape} do not fit a transformer taking {_config.RefInChannels} reference channels.", nameof(referenceTokens));
+        // Roles on the wrong rows would move both indicator embeddings and still give a plausible image.
+        if (_config.SupportsReferences && (indicator.AsSpan(numText, numRef).ContainsAnyExcept(Ideogram4SequenceLayout.ReferenceImage)
+            || indicator.AsSpan(0, numText).Contains(Ideogram4SequenceLayout.ReferenceImage) || indicator.AsSpan(numCond).Contains(Ideogram4SequenceLayout.ReferenceImage)))
+            throw new ArgumentException($"The role array does not mark rows {numText} to {numCond - 1}, and only those, as reference tokens.", nameof(indicator));
         _cacheBackend = backend;
 
         // ── Input embedding: the step-invariant [text, references] rows, then input_proj over the image rows only. ──
