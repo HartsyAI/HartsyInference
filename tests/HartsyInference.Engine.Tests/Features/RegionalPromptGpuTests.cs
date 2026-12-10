@@ -49,7 +49,9 @@ public sealed class RegionalPromptGpuTests(ITestOutputHelper output)
     /// <summary>One regional request three times on one loaded model. The first encodes its base prompt, the others find it cached. The second and
     /// third agreeing shows the model repeats; the first must agree with them as closely. <c>HARTSY_REGION_MODEL</c> is a FLUX.1, FLUX.2 or Ideogram 4 checkpoint,
     /// with <c>HARTSY_REGION_FAMILY</c> (<c>flux1</c>, <c>flux2</c>, the default, or <c>ideogram4</c>), <c>HARTSY_REGION_STEPS</c> and
-    /// <c>HARTSY_REGION_CFG</c>; <c>HARTSY_REGION_MODELS_ROOT</c> holds its encoders and VAE. <c>HARTSY_REGION_OUT</c> takes the images as PPM.</summary>
+    /// <c>HARTSY_REGION_CFG</c>. The 512-pixel default (<c>HARTSY_REGION_SIZE</c>) is one VAE tile. At
+    /// 768 FLUX.2 Klein 4B did not repeat even on a plain prompt: one run of three was 7 levels off in colour.
+    /// <c>HARTSY_REGION_MODELS_ROOT</c> holds its encoders and VAE; <c>HARTSY_REGION_OUT</c> takes the images as PPM.</summary>
     [RegionModelFact]
     public void ARegionalRequest_IsTheSameWhetherItsBasePromptIsCached()
     {
@@ -69,13 +71,14 @@ public sealed class RegionalPromptGpuTests(ITestOutputHelper output)
         using IRecipePipeline pipeline = recipe.Construct(new RecipeContext { CheckpointPath = Environment.GetEnvironmentVariable(ModelEnv)!, Backend = cuda });
         ImageRequest request = new()
         {
-            Prompt = "a wide photograph of a green meadow under a blue sky <region:0,0.2,0.5,0.8,1>a bright red wooden barn "
-                + "<region:0.5,0.2,0.5,0.8,1>a large yellow school bus",
+            Prompt = Setting("HARTSY_REGION_PROMPT", "a wide photograph of a green meadow under a blue sky <region:0,0.2,0.5,0.8,1>a bright red "
+                + "wooden barn <region:0.5,0.2,0.5,0.8,1>a large yellow school bus"),
             Seed = 7,
         };
+        int size = int.Parse(Setting("HARTSY_REGION_SIZE", "512"), CultureInfo.InvariantCulture);
         ImageEffectiveSettings settings = new()
         {
-            Width = 768, Height = 768, Steps = int.Parse(Setting("HARTSY_REGION_STEPS", "4"), CultureInfo.InvariantCulture),
+            Width = size, Height = size, Steps = int.Parse(Setting("HARTSY_REGION_STEPS", "4"), CultureInfo.InvariantCulture),
             CfgScale = float.Parse(Setting("HARTSY_REGION_CFG", "1"), CultureInfo.InvariantCulture),
         };
         byte[][] images = new byte[3][];
