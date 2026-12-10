@@ -458,28 +458,37 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
     {
         int seqLen = tokenIds.Length;
         Tensor output = new Tensor(new TensorShape(1, seqLen, _hiddenSize), DType.F32);
-        float* dst = (float*)output.DataPointer;
-        int hidden = _hiddenSize;
-
-        for (int s = 0; s < seqLen; s++)
+        try
         {
-            int id = tokenIds[s];
-            if ((uint)id >= (uint)_vocabSize)
-                throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token id {id} out of vocab ({_vocabSize}).");
-            float* row = dst + (long)s * hidden;
-            if (_embedWeight!.DType == DType.I8)
+            float* dst = (float*)output.DataPointer;
+            int hidden = _hiddenSize;
+
+            for (int s = 0; s < seqLen; s++)
             {
-                sbyte* src = (sbyte*)_embedWeight.DataPointer + (long)id * hidden;
-                float scale = ((float*)_embedScale!.DataPointer)[id];
-                for (int h = 0; h < hidden; h++) row[h] = src[h] * scale;
+                int id = tokenIds[s];
+                if ((uint)id >= (uint)_vocabSize)
+                    throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token id {id} out of vocab ({_vocabSize}).");
+                float* row = dst + (long)s * hidden;
+                if (_embedWeight!.DType == DType.I8)
+                {
+                    sbyte* src = (sbyte*)_embedWeight.DataPointer + (long)id * hidden;
+                    float scale = ((float*)_embedScale!.DataPointer)[id];
+                    for (int h = 0; h < hidden; h++) row[h] = src[h] * scale;
+                }
+                else
+                {
+                    float* src = (float*)_embedWeight.DataPointer + (long)id * hidden;
+                    Buffer.MemoryCopy(src, row, hidden * sizeof(float), hidden * sizeof(float));
+                }
             }
-            else
-            {
-                float* src = (float*)_embedWeight.DataPointer + (long)id * hidden;
-                Buffer.MemoryCopy(src, row, hidden * sizeof(float), hidden * sizeof(float));
-            }
+            return output;
         }
-        return output;
+        catch
+        {
+            // A fault while the output materializes or fills, or an id out of vocab, must not leave it behind.
+            output.Dispose();
+            throw;
+        }
     }
 
     private static void SpliceVisionTokens(Tensor embeds, VisionResult[] visionOut, bool[] visualMask, int seqLen)

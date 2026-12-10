@@ -2731,16 +2731,25 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private static unsafe Tensor RgbToTensor(byte[] rgb, int width, int height)
     {
         Tensor outT = new Tensor(new TensorShape(3, height, width), DType.F32);
-        float* p = (float*)outT.DataPointer;
-        long plane = (long)width * height;
-        for (long pix = 0; pix < plane; pix++)
+        try
         {
-            for (int c = 0; c < 3; c++)
+            float* p = (float*)outT.DataPointer;
+            long plane = (long)width * height;
+            for (long pix = 0; pix < plane; pix++)
             {
-                p[c * plane + pix] = rgb[pix * 3 + c] / 255f;
+                for (int c = 0; c < 3; c++)
+                {
+                    p[c * plane + pix] = rgb[pix * 3 + c] / 255f;
+                }
             }
+            return outT;
         }
-        return outT;
+        catch
+        {
+            // A fault while the output materializes or fills must not leave it behind.
+            outT.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Two interleaved-RGB24 frames as the <c>[2, 3, H, W]</c> stack in [0, 1] that fills one temporal patch.</summary>
