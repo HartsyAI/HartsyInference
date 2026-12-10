@@ -1217,28 +1217,33 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         int k = _moe.NumExpertsPerTok;
         Tensor topkIdx = new(new TensorShape(n, k), DType.I32);
         Tensor topkWeight = new(new TensorShape(n, k), DType.F32);
-        RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
+        using (StageProfiler.Begin(backend, "moe", "grouped.route")) RouteOnDevice(backend, x, n, routerLogits, topkIdx, topkWeight);
 
         Tensor counts = new(new TensorShape(e), DType.I32);
         Tensor offsets = new(new TensorShape(e + 1), DType.I32);
         Tensor perm = new(new TensorShape(n * k), DType.I32);
         Tensor pairSlot = new(new TensorShape(n * k), DType.I32);
-        backend.MoeBuildDispatch(counts, offsets, perm, pairSlot, topkIdx, e);
-        topkIdx.Dispose();
-        counts.Dispose();
-        if (_groupedOffsets.Length != e + 1) _groupedOffsets = new int[e + 1];
-        offsets.AsReadOnlySpan<int>().CopyTo(_groupedOffsets);   // the layer's one device-to-host read
-        offsets.Dispose();
+        using (StageProfiler.Begin(backend, "moe", "grouped.dispatch"))
+        {
+            backend.MoeBuildDispatch(counts, offsets, perm, pairSlot, topkIdx, e);
+            topkIdx.Dispose();
+            counts.Dispose();
+            if (_groupedOffsets.Length != e + 1) _groupedOffsets = new int[e + 1];
+            offsets.AsReadOnlySpan<int>().CopyTo(_groupedOffsets);   // the layer's one device-to-host read
+            offsets.Dispose();
+        }
 
         int rows = _groupedOffsets[e];
         Tensor expertOut = new(new TensorShape(1, rows, _hidden), DType.F32);
-        backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
+        using (StageProfiler.Begin(backend, "moe", "grouped.experts"))
+            backend.MoeExpertsGrouped(expertOut, x, perm, _groupedOffsets, _gateW, _upW, _downW, gelu: DeviceGateIsGelu);
         expertOut = NormExpertRows(backend, expertOut);
         perm.Dispose();
 
         Tensor? shared = null, sharedGate = null;
         if (FoldsSharedExpert)
         {
+            using StageProfiler.Scope sharedScope = StageProfiler.Begin(backend, "moe", "grouped.shared");
             shared = SwiGlu(backend, x, n, _shGateW!, _shUpW!, _shDownW!, _moe.SharedExpertIntermediateSize, _modelHidden, shared: true);
             if (_shGateScoreW is not null)
             {
@@ -1247,7 +1252,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
         }
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
-        backend.MoeCombinePairs(output, expertOut, pairSlot, topkWeight, shared, sharedGate, k);
+        using (StageProfiler.Begin(backend, "moe", "grouped.combine"))
+            backend.MoeCombinePairs(output, expertOut, pairSlot, topkWeight, shared, sharedGate, k);
         expertOut.Dispose();
         pairSlot.Dispose();
         topkWeight.Dispose();

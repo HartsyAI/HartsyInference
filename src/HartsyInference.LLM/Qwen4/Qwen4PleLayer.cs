@@ -233,12 +233,14 @@ internal sealed class Qwen4PleLayer
         TensorShape rows3 = new(T, _n, _d);
         Tensor keyRows = new(new TensorShape(T, _D), DType.F32);
         using Tensor value = new(new TensorShape(T, _d), DType.F32);
+        using (StageProfiler.Begin(be, "qwen4", "ple_proj"))
         using (Tensor embT = Transformer.HostMath.Tensor(emb, T, _E))
         {
             be.Linear(keyRows, embT, w.Key, null);
             be.Linear(value, embT, w.Value, null);
         }
         using Tensor key = keyRows.IntoShape(rows3);
+        StageProfiler.Scope gateScope = StageProfiler.Begin(be, "qwen4", "ple_gate");
         using Tensor keyN = GroupRms(be, key, w.NormKey, T);
         using Tensor query = GroupRms(be, stream, w.NormQuery, T);
 
@@ -249,6 +251,7 @@ internal sealed class Qwen4PleLayer
             be.SumProducts(dots, keyN, query, SumProductsSpec.PerRow((long)T * _D, _d, ProductTerms.Dot));
             dots.AsReadOnlySpan<float>().CopyTo(gates);
         }
+        gateScope.Dispose();
         float rootD = MathF.Sqrt(_d);
         for (int i = 0; i < gates.Length; i++)
         {
@@ -266,6 +269,7 @@ internal sealed class Qwen4PleLayer
         }
         // The dilated causal conv over the window the history holds and the new rows; a position before the sequence reads zeros. Each
         // channel sums its taps oldest first, as ConvRow does.
+        using StageProfiler.Scope convScope = StageProfiler.Begin(be, "qwen4", "ple_conv");
         int reach = (_K - 1) * _dil;
         TensorShape flat = new(T, _D);
         using Tensor window = new(new TensorShape(reach + T, _D), DType.F32);

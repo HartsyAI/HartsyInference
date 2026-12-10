@@ -261,6 +261,13 @@ public sealed unsafe partial class CudaBackend
                 wsDown = GpuTransferHelper.AllocateDevice((nuint)wsBytes);
                 _kernels!.LaunchMoeGatherRows16(permX, pX, pPerm, rows, hidden, bf16, _stream.Handle);
 
+                if (bf16 && TryExpertsGroupedMma(pOut, permX, rows, experts, offsets, hidden, inter, gateExperts, upExperts, downExperts, gelu))
+                {
+                    GpuTransferHelper.CacheActivation(expertOut, pOut, outBytes);
+                    cachedOut = true;
+                    return;
+                }
+
                 if (TryExpertsGroupedBatched(pOut, permX, rows, experts, offsets, hidden, inter, gateExperts, upExperts, downExperts,
                         gemmDtype, gelu))
                 {
@@ -385,6 +392,56 @@ public sealed unsafe partial class CudaBackend
         ex is NotSupportedException or InvalidOperationException
         || (ex is CudaException ce && ce.Message.StartsWith("CUBLAS_STATUS_", StringComparison.Ordinal)
             && (ce.Message.Contains("NOT_SUPPORTED") || ce.Message.Contains("INVALID_VALUE") || ce.Message.Contains("ARCH_MISMATCH")));
+
+    /// <summary>The expert GEMMs of a large batch read straight from the resident quantized stacks (moe_grouped_mma.ptx): the rows are cut
+    /// into tiles of at most <see cref="CudaKernels.MoeGroupedTileRows"/> rows of one expert, gate and up run as one launch with the activation
+    /// fused (BF16 product), and down writes the F32 expert-major rows. No weight is expanded in global memory. Returns false, with nothing
+    /// launched, when the knob is off, a projection's type or a size has no kernel, or the experts are not resident stacks.</summary>
+    private bool TryExpertsGroupedMma(ulong pOut, ulong permX, int rows, int experts, ReadOnlySpan<int> offsets, int hidden, int inter,
+        IReadOnlyList<Tensor> gateExperts, IReadOnlyList<Tensor> upExperts, IReadOnlyList<Tensor> downExperts, bool gelu)
+    {
+        if (!EngineKnobs.MoeGroupedMma.Value) return false;
+        DType gateType = gateExperts[0].DType, downType = downExperts[0].DType;
+        if (upExperts[0].DType != gateType || !_kernels!.HasMoeGroupedMma(gateType) || !_kernels.HasMoeGroupedMma(downType)) return false;
+        if (hidden % CudaKernels.MoeGroupedTileColumns != 0 || inter % CudaKernels.MoeGroupedTileColumns != 0
+            || hidden % gateType.BlockElementCount != 0 || inter % downType.BlockElementCount != 0) return false;
+        if (!TryResolveExpertGroup(gateExperts, out ulong gBase, out long gStride) || !TryResolveExpertGroup(upExperts, out ulong uBase, out long uStride)
+            || !TryResolveExpertGroup(downExperts, out ulong dBase, out long dStride) || uStride != gStride) return false;
+
+        int tileRows = CudaKernels.MoeGroupedTileRows, tileCount = 0;
+        for (int e = 0; e < experts; e++) tileCount += (offsets[e + 1] - offsets[e] + tileRows - 1) / tileRows;
+        if (tileCount == 0) return true;
+        int[] tiles = new int[4 * tileCount];
+        int at = 0;
+        for (int e = 0; e < experts; e++)
+        {
+            for (int first = offsets[e]; first < offsets[e + 1]; first += tileRows)
+            {
+                tiles[at++] = e;
+                tiles[at++] = first;
+                tiles[at++] = Math.Min(tileRows, offsets[e + 1] - first);
+                tiles[at++] = 0;
+            }
+        }
+        long gateRowBytes = (long)hidden / gateType.BlockElementCount * gateType.BlockByteSize;
+        long downRowBytes = (long)inter / downType.BlockElementCount * downType.BlockByteSize;
+        ulong pTiles = 0, act = 0;
+        try
+        {
+            pTiles = GpuTransferHelper.AllocateDevice((nuint)(tiles.Length * sizeof(int)));
+            fixed (int* tp = tiles) CudaMemory.CopyHostToDeviceAsync(pTiles, tp, (nuint)(tiles.Length * sizeof(int)), _stream.Handle);
+            act = GpuTransferHelper.AllocateDevice((nuint)((long)rows * inter * sizeof(ushort)));
+            _kernels.LaunchMoeGroupedGateUp(gateType, act, permX, gBase, uBase, gStride, gateRowBytes, pTiles, tileCount, inter, hidden, gelu,
+                _stream.Handle);
+            _kernels.LaunchMoeGroupedDown(downType, pOut, act, dBase, dStride, downRowBytes, pTiles, tileCount, hidden, inter, _stream.Handle);
+            return true;
+        }
+        finally
+        {
+            if (act != 0) GpuTransferHelper.FreeDevice(act);
+            if (pTiles != 0) GpuTransferHelper.FreeDevice(pTiles);
+        }
+    }
 
     /// <summary>Average rows per active expert from which a dense GEMM per expert beats cuBLAS's grouped kernel (Mixtral: ~1000 rows per expert; Qwen3-30B-A3B: ~60).</summary>
     private const int DenseExpertRows = 384;
