@@ -137,6 +137,10 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         return new IrisZPrompt(ids, realLength < ids.Length ? realLength : 0);
     }
 
+    /// <summary>Why a prompt with <c>&lt;region:&gt;</c> or <c>&lt;object:&gt;</c> parts cannot run here, or null when it has none.</summary>
+    internal static string? RegionRefusal(string family, string prompt) => RegionalPromptResolver.HasRegionParts(prompt)
+        ? $"{family} has no regional prompting; remove the <region:>/<object:> parts from the prompt." : null;
+
     /// <summary>The prompt through <see cref="PromptTokenizer"/>: the same template and padding as <see cref="Tokenize"/>, with the per-token
     /// weights when any differ from 1.</summary>
     internal IrisZPrompt TokenizeWeighted(string prompt)
@@ -166,8 +170,8 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
                 + $"or {nameof(ImageRequest.ReferenceImages)}); it edits that photo by the prompt.");
         }
         // A task prompt is verbatim text, but in an ordinary one the tag would reach the encoder as prose.
-        if (PromptTokenizer is not null && RegionalPromptResolver.HasRegionParts(request.Prompt))
-            throw new NotSupportedException($"{Family} has no regional prompting; remove the <region:>/<object:> parts from the prompt.");
+        if (PromptTokenizer is not null && RegionRefusal(Family, request.Prompt) is { } refusal)
+            throw new NotSupportedException(refusal);
         if (string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException($"{Family} needs a prompt.", nameof(request));
         if (negativeGiven && !guided)

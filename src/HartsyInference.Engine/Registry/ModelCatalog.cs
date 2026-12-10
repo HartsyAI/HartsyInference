@@ -1489,16 +1489,31 @@ public static class ModelCatalog
                     SideModels.Flux2Vae,
                 ],
             },
+            // FLUX.3 Klein. BFL's repository is gated: accept the FLUX Kommunity License on its page and set HF_TOKEN.
+            // Licence: non-commercial, plus commercial use of outputs below US$5M revenue with content filters or output review.
+            // Not CliDrivable yet: nothing here has run on real weights.
             new CatalogEntry
             {
-                Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, flow-matching",
-                Status = vp,
-                // Not CliDrivable yet: the transformer lives in BFL's gated flux-3-image-klein-comfy repository (accept the
-                // FLUX Kommunity License), whose file layout is pinned once a real-weight run reads it — pass the full
-                // (flux3_image_klein_*) or step-distilled (flux3_image_klein_sd_*) file with --model-path until then.
-                CliDrivable = false,
+                Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, 16-step flow map",
+                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
                 Assets = new ModelAsset[]
                 {
+                    new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-int8-convrot.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "847d8933548afd93df4af2cac2498e70891bf28d9dae06d695f536992e168fe2" },
+                    SideModels.Qwen3VL_4B,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "flux3-klein-base", Modality = img, DisplayName = "FLUX.3 Klein Base", Architecture = "per-mode + joint DiT, flow-matching",
+                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-base-int8-convrot.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92" },
                     SideModels.Qwen3VL_4B,
                     SideModels.Flux2Vae,
                 },
@@ -1895,6 +1910,22 @@ public static class ModelCatalog
                         Sha256 = "49a946f1b0f8bcf5eab7d3b1ecc7b453c104e034cb1b592032745692724bd306" },
                     SideModels.Qwen3VL_8B,
                     SideModels.Ideogram4Unconditional,
+                    SideModels.Flux2Vae,
+                },
+            },
+            new CatalogEntry
+            {
+                // Licence: Ideogram 4.6 Non-Commercial. Non-commercial use, or commercial use under US$1M total annual revenue; offering the
+                // model to others through an API or hosted service needs a separate agreement with Ideogram, so there is no mirror here. The
+                // repository is gated: accept its terms on Hugging Face and set a token, or place the file yourself.
+                Id = Recipes.Image.Ideogram4Variants.CatalogId, Modality = img, DisplayName = "Ideogram 4.6 dev", Architecture = "9.3B single-stream DiT with reference images",
+                Status = ModelStatus.ValidationPending, CliDrivable = true, HuggingFaceRepo = "ideogram-ai/Ideogram-4.6-dev-Comfy",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ideogram-ai/Ideogram-4.6-dev-Comfy", RepoPath = "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+                        TargetSubdir = "Stable-Diffusion/Ideogram4", Role = "transformer (gated)",
+                        Sha256 = "065b12b2ccd96cf7a79a89d8bb8bd932e7fd756b24ed249c980d1a712042d5af" },
+                    SideModels.Qwen3VL_8B_QwenImage21,
                     SideModels.Flux2Vae,
                 },
             },
@@ -2655,20 +2686,20 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = ok,
-                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen); Swarm-verified 11.89s stereo 44.1kHz in 2.85s gen (2026-07-20)
+                Id = "stableaudio", Modality = mus, DisplayName = "Stable Audio Open Small", Architecture = "latent diffusion (Oobleck VAE)", Status = vp,
+                // Pending since the 2026-12-10 prompt fix until its output has been listened to; the 2026-07-20 SwarmUI run predates the fix.
+                CliDrivable = true, // `hartsy music -m stableaudio` — MusicCatalog key is "stableaudio" (no hyphen)
             },
             new CatalogEntry
             {
                 // Stable Audio Open 1.0: v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to ~47.55 s of 44.1 kHz stereo.
-                // Every stage matches the official code; pending until the generated clips have been listened to.
                 // `hartsy music -m stable-audio-open-1.0`. The file is stabilityai's own model.safetensors (DiT, Oobleck VAE,
                 // timing conditioners), byte for byte, from Comfy-Org's ungated copy @3eb100708b; T5-base is a separate download.
                 // Licence: Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below
                 // US$1M annual revenue with registration; above that, an enterprise licence. Redistribution keeps the notice and
                 // "Powered by Stability AI".
                 Id = "stable-audio-open-1.0", Modality = mus, DisplayName = "Stable Audio Open 1.0",
-                Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = vp, CliDrivable = true,
+                Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = ok, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "Comfy-Org/stable-audio-open-1.0", RepoPath = "stable-audio-open-1.0.safetensors",

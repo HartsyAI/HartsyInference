@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Prompting;
@@ -37,7 +38,7 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
 
     /// <summary>Creates the pipeline; <paramref name="vaeEncoder"/> is required for img2img, inpaint and references.</summary>
     public Flux3Pipeline(IBackend backend, LlamaStyleEncoder textEncoder, Flux3Transformer transformer, VaeDecoder vaeDecoder,
-        VaeEncoder? vaeEncoder, Tensor bnMean, Tensor bnVar, float bnEps = 1e-5f)
+        VaeEncoder? vaeEncoder, Tensor bnMean, Tensor bnVar, float bnEps = 1e-4f)
         : base(backend)
     {
         ArgumentNullException.ThrowIfNull(textEncoder);
@@ -240,44 +241,27 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
     /// <summary>One CFG branch's conditioning: the text and reference input, and its precomputed states (null for the distilled build).</summary>
     private sealed record Branch(Flux3ConditionInput Input, Flux3ConditionStates? States);
 
-    /// <summary>VAE-encodes each reference and concatenates their packed tokens in order.</summary>
+    /// <summary>VAE-encodes each reference and concatenates their packed tokens in order. The result is host-resident, so the caller's
+    /// activation sweep after the VAE phase cannot drop it.</summary>
     private (Tensor? Tokens, List<(int Height, int Width)> Shapes) EncodeReferences(IReadOnlyList<Tensor>? images)
     {
-        // TODO(reference-segments): build on Flux2ReferenceEncoder.Encode and concatenate its tokens.
-        List<(int Height, int Width)> shapes = [];
         if (images is not { Count: > 0 })
-            return (null, shapes);
-        List<Tensor> parts = new List<Tensor>(images.Count);
+            return (null, []);
+        ReferenceLatentTokens[] encoded = Flux2ReferenceEncoder.Encode(Backend, _vaeEncoder!, images, _bnMean, _bnVar, _bnEps,
+            _config.PatchSize, _config.VaeDownscaleFactor, Family);
+        List<(int Height, int Width)> shapes = [.. encoded.Select(static part => (part.Height, part.Width))];
+        if (encoded.Length == 1)
+            return (encoded[0].Tokens, shapes);
         try
         {
-            foreach (Tensor image in images)
-            {
-                int h = (int)image.Shape[2], w = (int)image.Shape[3];
-                if (h % _config.VaeDownscaleFactor != 0 || w % _config.VaeDownscaleFactor != 0)
-                {
-                    throw new ArgumentException(
-                        $"FLUX.3 reference images need sides that are multiples of {_config.VaeDownscaleFactor}; got {w}x{h}.");
-                }
-                using Tensor vaeLatent = _vaeEncoder!.Encode(Backend, image);
-                parts.Add(Flux2LatentOps.ToPackedTokens(Backend, vaeLatent, _bnMean, _bnVar, _bnEps, _config.PatchSize));
-                shapes.Add((h / _config.VaeDownscaleFactor, w / _config.VaeDownscaleFactor));
-            }
-            if (parts.Count == 1)
-            {
-                Tensor only = parts[0];
-                parts.Clear();
-                return (only, shapes);
-            }
-            long total = 0;
-            foreach (Tensor part in parts) total += part.Shape[1];
-            Tensor joined = new Tensor(new TensorShape(1, total, _config.InChannels), DType.F32);
-            Backend.Concat(joined, parts.ToArray(), 1);
+            Tensor joined = new Tensor(new TensorShape(1, encoded.Sum(static part => part.Tokens.Shape[1]), _config.InChannels), DType.F32);
+            Backend.Concat(joined, [.. encoded.Select(static part => part.Tokens)], 1);
             _ = joined.DataPointer;
             return (joined, shapes);
         }
         finally
         {
-            foreach (Tensor part in parts) part.Dispose();
+            foreach (ReferenceLatentTokens part in encoded) part.Tokens.Dispose();
         }
     }
 

@@ -13,15 +13,17 @@ using HartsyInference.ModelAssets.Lora;
 using HartsyInference.ModelAssets.Tokenizers;
 
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>Ideogram 4 recipe (ideogram-oss/ideogram4, 9.3B): a Qwen3-VL-8B language tower (13-layer hidden-state tap) feeding TWO 9.3B single-stream DiTs — the picked checkpoint is the conditional one, its unconditional companion (<see cref="SideModels.Ideogram4Unconditional"/>) runs the asymmetric-CFG branch — decoded by the Flux.2 VAE (<see cref="SideModels.Flux2Vae"/>). Lifted from the SwarmUI backend's <c>Ideogram4Loader</c>, including its free-VRAM gate (both DiTs stay resident for the whole denoise loop). Constructs and drives through <see cref="Ideogram4RecipePipeline"/>. Weights are under a NON-COMMERCIAL license.</summary>
+/// <remarks>Ideogram 4.6 dev is the second variant (<see cref="Ideogram4Variants.V46"/>): one transformer, 12 steps without guidance, and reference image editing. Its weights are gated and under the Ideogram 4.6 Non-Commercial licence, which also bars offering the model to others as an API or hosted service without a separate agreement.</remarks>
 public sealed class Ideogram4Recipe : IArchitectureRecipe
 {
-    /// <summary>Minimum free VRAM to attempt a CUDA load: with nvfp4→fp8 dequant both 9.3B DiTs are ~18.6 GB resident, and per-step activation frees cap the working set at a few GB.</summary>
-    private const double MinRequiredVramGb = 20.0;
+    /// <summary>Free VRAM to hold the transformers resident: with nvfp4→fp8 dequant each 9.3B DiT is ~9.3 GB, and per-step activation frees cap the working set at a few GB.</summary>
+    private static double ResidentVramGb(int transformers) => transformers == 1 ? 11.0 : 20.0;
 
     /// <inheritdoc/>
     public string Name => "ideogram4";
@@ -42,6 +44,28 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
     public ImageFeatures Supports => ImageFeatures.Img2Img | ImageFeatures.Inpaint | ImageFeatures.Regional | ImageFeatures.SeamlessTiling | ImageFeatures.VariationSeed | ImageFeatures.Refiner | ImageFeatures.Lora;
 
     /// <inheritdoc/>
+    /// <remarks>Ideogram 4.6 edits from references, which is how an init image is read too, so it declares no strength-based img2img and
+    /// none of the stages built on it (mask inpaint, refiner).</remarks>
+    public ImageFeatures SupportsFor(ResolvedModelVariant? variant) => !IsV46(variant) ? Supports
+        : ImageFeatures.RefEdit | ImageFeatures.Regional | ImageFeatures.SeamlessTiling | ImageFeatures.VariationSeed | ImageFeatures.Lora;
+
+    /// <inheritdoc/>
+    public ImageInputLimits InputLimitsFor(ResolvedModelVariant? variant) => !IsV46(variant) ? ImageInputLimits.DerivedFrom(Supports)
+        : new ImageInputLimits(Ideogram46Request.MaxReferences, ReferencesRequireInitImage: false);
+
+    /// <inheritdoc/>
+    public ModelVariantCatalog? Variants => Ideogram4Variants.Catalog;
+
+    /// <inheritdoc/>
+    /// <remarks>4.6 takes natural language too, and an edit has its own caption form; JSON is the form its guide recommends for both.</remarks>
+    public PromptProfile? PromptFor(ResolvedModelVariant? variant) => !IsV46(variant) ? Prompt
+        : new PromptProfile
+        {
+            Kind = "image", Encoders = ["vlm"], Format = "json", Negative = "none", Supports = ["boxes", "text-rendering"], Boxes = "yxyx-1000",
+            MaxTokens = Ideogram4Config.V46.MaxTextTokens,
+        };
+
+    /// <inheritdoc/>
     /// <remarks>Ledger evidence in <c>PromptWeightingModeLedgerTests</c>: <c>supported_models.py:1965</c> →
     /// <c>ideogram4.Ideogram4Tokenizer</c>, which disables weights (<c>ideogram4.py:42</c>). Positive only —
     /// Ideogram's asymmetric CFG zeroes the text features rather than encoding a negative prompt.</remarks>
@@ -49,20 +73,31 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
         Diffusion.Prompting.PromptWeightingMode.CondScale;
 
     /// <inheritdoc/>
-    public bool Matches(string familyId) => string.Equals(familyId, "ideogram4", StringComparison.OrdinalIgnoreCase);
+    public bool Matches(string familyId) => string.Equals(familyId, "ideogram4", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, Ideogram4Variants.CatalogId, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsV46(ResolvedModelVariant? variant) => variant?.Is(Ideogram4Variants.V46) == true;
 
     /// <summary>Ideogram 4's official sampling settings: 20 steps, 1024x1024. The step count picks the nearest official sampler preset, which carries its own per-step asymmetric-CFG schedule, so the guidance value here is inert.</summary>
     public static ImageDefaults FamilyDefaults { get; } = new ImageDefaults { Steps = 20, CfgScale = 7.0f, Width = 1024, Height = 1024 };
+
+    /// <summary>Ideogram 4.6 dev's sampler preset <c>V4_6_TURBO_12</c>: 12 steps without guidance. The reference needs a size for text-to-image; 1024x1024 is its own example. An edit defaults to the size of its first reference.</summary>
+    public static ImageDefaults V46Defaults { get; } = new ImageDefaults { Steps = 12, CfgScale = 1.0f, Width = 1024, Height = 1024 };
 
     /// <inheritdoc/>
     public ImageDefaults Defaults => FamilyDefaults;
 
     /// <inheritdoc/>
+    public ImageDefaults DefaultsFor(ResolvedModelVariant? variant) => IsV46(variant) ? V46Defaults : FamilyDefaults;
+
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
 
     public IRecipePipeline Construct(RecipeContext context)
     {
+        ResolvedModelVariant variant = context.ResolveVariant(Ideogram4Variants.Catalog);
+        bool v46 = IsV46(variant);
+        double residentGb = ResidentVramGb(v46 ? 1 : 2);
         // Gate BEFORE the multi-minute weight load, not after.
         //
         // This used to be an unconditional ">= 20 GB free or refuse" check, because both 9.3B transformers were held
@@ -82,30 +117,32 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
             double freeGb = freeBytes / (1024.0 * 1024.0 * 1024.0);
             bool canStream = context.Backend.StreamingCache is not null
                 && LowVramPolicy.Resolve(context.Backend) != LowVramMode.ForceOff;
-            if (freeGb < MinRequiredVramGb && !canStream)
+            if (freeGb < residentGb && !canStream)
             {
                 throw new InvalidOperationException(
-                    $"Ideogram 4 needs >= {MinRequiredVramGb:F0} GB free VRAM to hold both 9.3B transformers resident for asymmetric CFG; " +
+                    $"{variant.Variant.DisplayName} needs >= {residentGb:F0} GB free VRAM to hold its {(v46 ? "9.3B transformer" : "two 9.3B transformers")} resident; " +
                     $"this GPU has {freeGb:F1} GB free of {totalBytes / (1024.0 * 1024.0 * 1024.0):F1} GB total, and weight streaming is " +
                     $"disabled ({LowVramPolicy.SettingId}=off). Unset {LowVramPolicy.SettingId} to let the engine " +
                     "stream the transformers, or use a higher-VRAM GPU.");
             }
-            if (freeGb < MinRequiredVramGb)
+            if (freeGb < residentGb)
             {
-                Logs.Info($"[Ideogram4Recipe] {freeGb:F1} GB free — under the {MinRequiredVramGb:F0} GB fully-resident " +
-                    "requirement, so the denoise loop will stream both transformers' blocks (slower, but it fits).");
+                Logs.Info($"[Ideogram4Recipe] {freeGb:F1} GB free — under the {residentGb:F0} GB fully-resident " +
+                    "requirement, so the denoise loop will stream the transformer blocks (slower, but it fits).");
             }
         }
         else
         {
-            Logs.Warning("[Ideogram4Recipe] Non-CUDA backend — two 9.3B transformers per step will be extremely slow.");
+            Logs.Warning($"[Ideogram4Recipe] Non-CUDA backend — {(v46 ? "a 9.3B transformer" : "two 9.3B transformers")} per step will be extremely slow.");
         }
-        Logs.Info("[Ideogram4Recipe] Note: Ideogram 4 weights are under a NON-COMMERCIAL license.");
+        Logs.Info($"[Ideogram4Recipe] Note: {variant.Variant.DisplayName} weights are under a NON-COMMERCIAL license.");
 
         // TODO(E-IMG-4): honor user-picked Qwen3-VL / VAE overrides from ImageRequest.Components (the SwarmUI loader
         // read T2IParamTypes.QwenModel/VAE and header-probed the pick, falling back to the canonical component).
-        string uncondPath = ModelDownloader.EnsureSideModelAsync(SideModels.Ideogram4Unconditional, onProgress: null, context.Cancel).GetAwaiter().GetResult();
-        string encoderPath = ModelDownloader.EnsureSideModelAsync(SideModels.Qwen3VL_8B, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+        string? uncondPath = v46 ? null
+            : ModelDownloader.EnsureSideModelAsync(SideModels.Ideogram4Unconditional, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+        // 4.6's ComfyUI release ships the int8 encoder build, the same bytes Qwen-Image 2.1 uses.
+        string encoderPath = ModelDownloader.EnsureSideModelAsync(v46 ? SideModels.Qwen3VL_8B_QwenImage21 : SideModels.Qwen3VL_8B, onProgress: null, context.Cancel).GetAwaiter().GetResult();
         string vaePath = ModelDownloader.EnsureSideModelAsync(SideModels.Flux2Vae, onProgress: null, context.Cancel).GetAwaiter().GetResult();
 
         List<IDisposable> loaders = new List<IDisposable>();
@@ -113,11 +150,15 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
         {
             // The Comfy-Org fp8_scaled DiTs are per-tensor fp8 and load as-is. nvfp4ToFp8 covers an nvfp4 build: widening
             // it to F16 would need 35.9 GB for the pair, folding each block scale into fp8 keeps 9.3 GB each.
-            Logs.Info($"[Ideogram4Recipe] Loading conditional transformer (9.3B): {Path.GetFileName(context.CheckpointPath)}.");
-            Dictionary<string, Tensor> condWeights = ComponentLoader.Load(context.CheckpointPath, "Ideogram4Recipe", CheckpointConvertUtils.StripTransformerPrefix, applyFp8Dequant: true, loaders, nvfp4ToFp8: true);
+            Logs.Info($"[Ideogram4Recipe] Loading transformer (9.3B, {variant.Variant.DisplayName}): {Path.GetFileName(context.CheckpointPath)}.");
+            Dictionary<string, Tensor> condWeights = LoadTransformer(context.CheckpointPath, loaders);
 
-            Logs.Info($"[Ideogram4Recipe] Loading unconditional transformer (9.3B): {Path.GetFileName(uncondPath)}.");
-            Dictionary<string, Tensor> uncondWeights = ComponentLoader.Load(uncondPath, "Ideogram4Recipe", CheckpointConvertUtils.StripTransformerPrefix, applyFp8Dequant: true, loaders, nvfp4ToFp8: true);
+            Dictionary<string, Tensor>? uncondWeights = null;
+            if (uncondPath is not null)
+            {
+                Logs.Info($"[Ideogram4Recipe] Loading unconditional transformer (9.3B): {Path.GetFileName(uncondPath)}.");
+                uncondWeights = LoadTransformer(uncondPath, loaders);
+            }
 
             Logs.Info($"[Ideogram4Recipe] Loading Qwen3-VL-8B text encoder: {Path.GetFileName(encoderPath)}.");
             Dictionary<string, Tensor> encoderWeights = ComponentLoader.Load(encoderPath, "Ideogram4Recipe", CheckpointConvertUtils.RemapQwenLanguageKey, applyFp8Dequant: true, loaders);
@@ -129,9 +170,10 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
             // the first GEMM. Both DiTs are one model split by role and execute on the same devices, so both go
             // through the same policy; the handles are added to the disposal bag as they are created.
             loaders.Add(QuantizedWeightPolicy.PrepareForBackends(condWeights, context.TransformerBackends));
-            loaders.Add(QuantizedWeightPolicy.PrepareForBackends(uncondWeights, context.TransformerBackends));
+            if (uncondWeights is not null) loaders.Add(QuantizedWeightPolicy.PrepareForBackends(uncondWeights, context.TransformerBackends));
+            if (v46) loaders.Add(QuantizedWeightPolicy.PrepareForBackends(encoderWeights, [context.Backend], DType.BF16));
 
-            Ideogram4Config config = Ideogram4Config.V4;
+            Ideogram4Config config = v46 ? Ideogram4Config.V46 : Ideogram4Config.V4;
             Logs.Info($"[Ideogram4Recipe] Building models (dim={config.LlmFeaturesDim} LLM features, {config.MaxTextTokens} max text tokens).");
 
             // Merge any requested LoRAs BEFORE LoadWeights — device caches are identity-keyed, so merging
@@ -150,12 +192,16 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
                 context,
                 new LoraMergeTargets { Transformer = condWeights },
                 "Ideogram4Recipe");
-            loraStack?.ApplyTo(uncondWeights, LoraTarget.Transformer, context.Backend);
+            if (uncondWeights is not null) loraStack?.ApplyTo(uncondWeights, LoraTarget.Transformer, context.Backend);
 
             Ideogram4Transformer conditional = new Ideogram4Transformer(config);
             conditional.LoadWeights(condWeights);
-            Ideogram4Transformer unconditional = new Ideogram4Transformer(config);
-            unconditional.LoadWeights(uncondWeights);
+            Ideogram4Transformer? unconditional = null;
+            if (uncondWeights is not null)
+            {
+                unconditional = new Ideogram4Transformer(config);
+                unconditional.LoadWeights(uncondWeights);
+            }
 
             LlamaStyleEncoder textEncoder = new LlamaStyleEncoder(LlamaStyleEncoderConfig.Qwen3_VL_8B);
             textEncoder.LoadWeights(encoderWeights);
@@ -166,7 +212,7 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
 
             Qwen3Tokenizer tokenizer = new Qwen3Tokenizer(maxLength: config.MaxTextTokens);
             Ideogram4Pipeline pipeline = new Ideogram4Pipeline(context.Backend, textEncoder, conditional, unconditional, vae, vaeEncoder, config);
-            Logs.Info("[Ideogram4Recipe] Ideogram 4 ready.");
+            Logs.Info($"[Ideogram4Recipe] {variant.Variant.DisplayName} ready.");
             return new Ideogram4RecipePipeline(pipeline, tokenizer, textEncoder, conditional, unconditional, loaders, loraStack);
         }
         catch (Exception ex)
@@ -178,5 +224,21 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
             }
             throw;
         }
+    }
+
+    /// <summary>One transformer from a single file or any shard of a set, with the engine's fused attention names. The diffusers layout
+    /// (Ideogram 4.6's bf16 release) stores split <c>to_q</c>/<c>to_k</c>/<c>to_v</c> and <c>to_out.0</c>.</summary>
+    private static Dictionary<string, Tensor> LoadTransformer(string path, List<IDisposable> loaders)
+    {
+        CheckpointSource source = CheckpointSource.OpenShards(ShardSetDiscovery.Resolve(path), new CheckpointOpenOptions { Nvfp4ToFp8 = true });
+        loaders.Add(source);
+        Dictionary<string, Tensor> weights = new(source.Weights.Count, StringComparer.Ordinal);
+        foreach ((string key, Tensor tensor) in source.Weights)
+        {
+            if (key.EndsWith(".scaled_fp8", StringComparison.Ordinal) || key == "scaled_fp8") continue;
+            weights[CheckpointConvertUtils.StripTransformerPrefix(key)] = tensor;
+        }
+        loaders.AddRange(CheckpointConvertUtils.FuseSplitAttention(weights, outputName: "o", queryNormName: "norm_q", keyNormName: "norm_k"));
+        return weights;
     }
 }

@@ -43,8 +43,10 @@ public sealed class ChatTemplateEncoderAdapter : IChatTemplate
         return _encoder.CreateParser(tokenizer, initial.ToParserState(), options.Tools);
     }
 
+    /// <summary>The options a chat request encodes with: thinking from <paramref name="enableThinking"/> (off when unset), tools when any, and the effort
+    /// unless thinking is explicitly off. Shared by every route that renders a request, so none reads the effort differently.</summary>
     // An explicit thinking-off wins over an effort: an encoder reads an effort as asking for thinking when the switch is unset.
-    private static EncodeOptions Options(bool addGenerationPrompt, bool? enableThinking, IReadOnlyList<ToolSpec>? tools, int? reasoningEffort = null) => new()
+    public static EncodeOptions Options(bool addGenerationPrompt, bool? enableThinking, IReadOnlyList<ToolSpec>? tools, int? reasoningEffort = null) => new()
     {
         AddGenerationPrompt = addGenerationPrompt,
         Thinking = enableThinking ?? false,
