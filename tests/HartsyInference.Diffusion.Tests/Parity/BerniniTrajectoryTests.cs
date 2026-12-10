@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -25,7 +26,6 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <para>Inputs: <c>HARTSY_BERNINI_WEIGHTS</c>, <c>HARTSY_WAN21_VAE</c>, <c>HARTSY_UMT5</c>, <c>HARTSY_BERNINI_CASE</c> (a reference case JSON
 /// whose video sits beside it), <c>HARTSY_BERNINI_INPUTS</c> (the file to write), and the knobs below for the size.</para></summary>
 [Trait("Category", "Integration")]
-[Trait("Category", "GpuIntegration")]
 public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
 {
     private static readonly int LongEdge = Number("HARTSY_BERNINI_LONG_EDGE", 480), Frames = Number("HARTSY_BERNINI_FRAMES", 17),
@@ -34,10 +34,11 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
     private const int Seed = 42, Fps = 16;
     private const float TextScale = 4f;
 
-    [CudaRealWeightsFact("HARTSY_WAN21_VAE", "HARTSY_UMT5", "HARTSY_BERNINI_CASE")]
+    /// <summary>Runs on the CPU: both sides read these values, so where they were computed does not matter.</summary>
+    [RealWeightsFact("HARTSY_WAN21_VAE", "HARTSY_UMT5", "HARTSY_BERNINI_CASE")]
     public void WriteTheInputs()
     {
-        using CudaBackend backend = GpuDevices.OpenCuda();
+        using CpuBackend backend = new();
         string casePath = Env("HARTSY_BERNINI_CASE");
         JsonElement test = JsonDocument.Parse(File.ReadAllText(casePath)).RootElement;
         string video = Path.Combine(Path.GetDirectoryName(casePath)!, Path.GetFileName(test.GetProperty("video").GetString()!));
@@ -56,7 +57,6 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
             encoder.LoadWeights(weights);
             return encoder.Encode(backend, clip);
         });
-        backend.Sync();
         using Tensor noise = SeedGenerator.CreateNoise(source.Shape, Seed);
 
         string path = Environment.GetEnvironmentVariable("HARTSY_BERNINI_INPUTS") ?? throw new InvalidOperationException("Set HARTSY_BERNINI_INPUTS.");
@@ -69,6 +69,7 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
         negative.Dispose();
     }
 
+    [Trait("Category", "GpuIntegration")]
     [CudaRealWeightsFact("HARTSY_BERNINI_WEIGHTS", "HARTSY_WAN21_VAE", "HARTSY_BERNINI_TRAJECTORY")]
     public void TheWholeEditMatchesTheReference()
     {

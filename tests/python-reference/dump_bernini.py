@@ -204,7 +204,7 @@ def trajectory(args) -> None:
     model = sampler(diffusion, load_small(args, transformer, torch.float32), None)
     frames, height, width = inputs["clip"].shape[2:]
     latent = model.sample(
-        prompt_embeds=inputs["prompt"][None].to(args.device), uncond_prompt_embeds=inputs["negative"][None].to(args.device), num_frames=frames,
+        prompt_embeds=inputs["prompt"].reshape(1, -1, 4096).to(args.device), uncond_prompt_embeds=inputs["negative"].reshape(1, -1, 4096).to(args.device), num_frames=frames,
         width=width, height=height, multi_video_vae_latents=[source.to(args.device)], num_inference_steps=args.steps, guidance_mode="v2v_apg",
         omega_txt=4.0, omega_scale=0.8, seed=SEED, device=args.device, eta=0.5, norm_threshold=(50.0, 50.0), momentum=0.0)
     model.transformer.to("cpu")
