@@ -461,6 +461,8 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // Loads the model under the lock and, for a request the scheduler takes, leases the scheduler before the lock is released.
             scheduler = await Task.Run(() => PrepareSlot(slot, deviceKey, spec, request, diagnosticId, cancel), cancel).ConfigureAwait(false);
+            // The loaded model decides what an unset thinking switch means; the text and image routes both render the request filled in here.
+            request = TextSamplingDefaults.WithDefaultThinking(request, TextSamplingDefaults.ArchitectureOf(slot));
             if (scheduler is null)
             {
                 // The pipeline route generates under the lock, as it always has.

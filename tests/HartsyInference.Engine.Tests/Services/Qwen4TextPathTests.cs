@@ -829,7 +829,9 @@ public sealed class Qwen4TextPathTests : IDisposable
 
             Assert.Contains("reasoning open True", await Run(null, 100));
             Assert.Contains("reasoning open False", await Run(false, 100));
-            Assert.Contains("reasoning open False", await Run(null, null));
+            // Unset switch and effort think by default, as the reference encoder does; an explicit off still wins.
+            Assert.Contains("reasoning open True", await Run(null, null));
+            Assert.Contains("reasoning open False", await Run(false, null));
             Exception ex = await Assert.ThrowsAnyAsync<Exception>(() => Run(null, 60));
             Assert.Contains("Qwen4 reasoning effort 60 is refused by name", ex.ToString());
         }
