@@ -69,6 +69,9 @@ public sealed class Flux3Recipe : IArchitectureRecipe
     public Diffusion.Prompting.PromptWeightingMode PromptWeighting => Diffusion.Prompting.PromptWeightingMode.CondScale;
 
     /// <inheritdoc/>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+
+    /// <inheritdoc/>
     public ImageDefaults Defaults => DistilledDefaults;
 
     /// <inheritdoc/>

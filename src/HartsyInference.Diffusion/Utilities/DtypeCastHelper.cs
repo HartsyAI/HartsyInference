@@ -32,6 +32,15 @@ public static class DtypeCastHelper
         return output;
     }
 
+    /// <summary>The dtype to run activations in beside weights of <paramref name="weightDtype"/>: the weights' own, except on the CPU, which
+    /// computes in F32 and widens 16-bit weights itself.</summary>
+    public static DType ActivationDtype(IBackend backend, DType weightDtype)
+        => backend.Device.IsCpu && (weightDtype == DType.F16 || weightDtype == DType.BF16) ? DType.F32 : weightDtype;
+
+    /// <summary><see cref="ActivationDtype(IBackend, DType)"/> for a model's weights, read from the first one.</summary>
+    public static DType ActivationDtype(IBackend backend, IEnumerable<Tensor> weights)
+        => ActivationDtype(backend, weights.FirstOrDefault()?.DType ?? DType.F32);
+
     /// <summary>Shorthand for <c>EnsureDtype(backend, input, DType.F32)</c>. By far the most common usage — UNet/transformer outputs come back in F16 on most pipelines, and scheduler arithmetic + CFG combine run in F32.</summary>
     public static Tensor EnsureF32(IBackend backend, Tensor input, bool disposeSourceOnCast = true)
         => EnsureDtype(backend, input, DType.F32, disposeSourceOnCast);

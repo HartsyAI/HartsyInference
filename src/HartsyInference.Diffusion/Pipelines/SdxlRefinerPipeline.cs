@@ -164,7 +164,7 @@ public sealed class SdxlRefinerPipeline : DiffusionPipelineBase
         // Bulk-upload refiner UNet weights before the loop. Paired with FreeWeights below
         // the VAE handoff. No-op on backends without a weight cache.
         Backend.PreloadWeights(_refinerUnet.EnumerateWeights());
-        bool useF16 = (_refinerUnet.EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32) == DType.F16;
+        bool useF16 = DtypeCastHelper.ActivationDtype(Backend, _refinerUnet.EnumerateWeights()) == DType.F16;
         ReadOnlySpan<float> timesteps = scheduler.Timesteps;
 
         for (int i = startStep; i < steps; i++)
@@ -235,7 +235,7 @@ public sealed class SdxlRefinerPipeline : DiffusionPipelineBase
         Logs.Info("Decoding refined latents to image...");
         Stopwatch vaeSw = Stopwatch.StartNew();
 
-        bool vaeF16 = (_vaeDecoder.EnumerateWeights().FirstOrDefault()?.DType ?? DType.F32) == DType.F16;
+        bool vaeF16 = DtypeCastHelper.ActivationDtype(Backend, _vaeDecoder.EnumerateWeights()) == DType.F16;
         Tensor vaeInput = vaeF16 ? DtypeCastHelper.EnsureDtype(Backend, latent, DType.F16) : latent;
 
         // Tiled decode: caps im2col workspace at ~2.4 GB per tile.
