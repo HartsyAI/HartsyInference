@@ -4,18 +4,22 @@ namespace HartsyInference.Engine.Requests;
 public readonly record struct TextUsage(
     int PromptTokens, int CompletionTokens, int CachedPromptTokens = 0, int DraftAccepted = 0, int DraftProposed = 0)
 {
-    /// <summary>Prefill wall time in milliseconds: the prompt up to the first sampled token, so also the time to first token; 0 when the
-    /// path did not time it.</summary>
+    /// <summary>Prefill wall time in milliseconds: from the prompt's ids reaching the model to the first sampled token (the time to first
+    /// token on the model, without templating, tokenizing or a queue wait); 0 when the path did not time it.</summary>
     public double PrefillMilliseconds { get; init; }
 
     /// <summary>Decode wall time in milliseconds (the tokens after the first); 0 when the path did not time it.</summary>
     public double DecodeMilliseconds { get; init; }
 
-    /// <summary>Prompt tokens processed per second of prefill; zero when the prefill was not timed.</summary>
-    public double PromptTokensPerSecond => PerSecond(PromptTokens - CachedPromptTokens, PrefillMilliseconds);
+    /// <summary>Prompt tokens the prefill ran: the prompt less the tokens a reused prefix supplied (<see cref="CachedPromptTokens"/>).</summary>
+    public int EvaluatedPromptTokens => Math.Max(0, PromptTokens - CachedPromptTokens);
 
-    /// <summary>Completion tokens per second of decode; zero when the decode was not timed.</summary>
-    public double DecodeTokensPerSecond => PerSecond(CompletionTokens, DecodeMilliseconds);
+    /// <summary>Prompt tokens processed per second of prefill (<see cref="EvaluatedPromptTokens"/>); zero when the prefill was not timed.</summary>
+    public double PromptTokensPerSecond => PerSecond(EvaluatedPromptTokens, PrefillMilliseconds);
+
+    /// <summary>Completion tokens per second of decode: the tokens after the first, which <see cref="DecodeMilliseconds"/> covers; zero when the
+    /// decode was not timed.</summary>
+    public double DecodeTokensPerSecond => PerSecond(Math.Max(0, CompletionTokens - 1), DecodeMilliseconds);
 
     /// <summary>Tokens per second over <paramref name="milliseconds"/>; zero for an unset or zero duration, never infinity.</summary>
     public static double PerSecond(int tokens, double milliseconds) => milliseconds > 0 ? tokens * 1000.0 / milliseconds : 0;

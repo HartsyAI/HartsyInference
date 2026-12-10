@@ -72,9 +72,14 @@ public static class AttentionHostReference
         bool causal = call.Mask.Causal;
         AttentionOperand output = call.Output;
         float[] sequenceLse = lse.IsEmpty ? [] : new float[heads * rows];
+        int reach = call.KvPages is { } paged ? Math.Min(paged.Pages / call.Batch * paged.PageSize, capacity) : capacity;
+        int[] clamped = [.. lengths.Select(l => Math.Clamp(l, 0, reach))];
+        // Every line's pages are checked before any sequence's output is written.
+        if (call.KvPages is { } checkedPages)
+            for (int b = 0; b < call.Batch; b++) CheckPages(call.Key, checkedPages, b, call.Batch, clamped[b]);
         for (int b = 0; b < call.Batch; b++)
         {
-            int length = Math.Clamp(lengths[b], 0, call.KvPages is { } paged ? paged.Pages / call.Batch * paged.PageSize : capacity);
+            int length = clamped[b];
             int first = causal ? Math.Clamp(rows - length, 0, rows) : length == 0 ? rows : 0;
             for (int h = 0; h < heads; h++)
                 for (int r = 0; r < first; r++)
@@ -87,13 +92,18 @@ public static class AttentionHostReference
             Tensor? keyRows = null, valueRows = null;
             try
             {
-                AttentionOperand key = Sequence(call.Key, b, 0, capacity), value = Sequence(call.Value, b, 0, capacity);
+                AttentionOperand key, value;
                 if (call.KvPages is { } pages)
                 {
                     keyRows = GatherPages(call.Key, pages, b, call.Batch, length);
                     valueRows = GatherPages(call.Value, pages, b, call.Batch, length);
                     key = AttentionOperand.HeadMajor(keyRows);
                     value = AttentionOperand.HeadMajor(valueRows);
+                }
+                else
+                {
+                    key = Sequence(call.Key, b, 0, capacity);
+                    value = Sequence(call.Value, b, 0, capacity);
                 }
                 AttentionCall one = call with
                 {
@@ -112,6 +122,20 @@ public static class AttentionHostReference
             Span<float> liveLse = lse.IsEmpty ? default : sequenceLse.AsSpan(0, heads * live);
             if (lse.IsEmpty) continue;
             for (int h = 0; h < heads; h++) liveLse.Slice(h * live, live).CopyTo(lse.Slice((b * heads + h) * rows + first, live));
+        }
+    }
+
+    /// <summary>Throws when sequence <paramref name="b"/>'s first <paramref name="length"/> rows read a page past the stated highest page or the
+    /// buffer rows.</summary>
+    private static void CheckPages(in AttentionOperand pagesOperand, AttentionKvPages pages, int b, int batch, int length)
+    {
+        ReadOnlySpan<int> table = pages.Table.AsReadOnlySpan<int>();
+        int line = pages.Pages / batch, size = pages.PageSize, held = pagesOperand.Tokens;
+        for (int r = 0; r < length; r += size)
+        {
+            int page = table[b * line + r / size];
+            if ((uint)page > (uint)pages.HighestPage || (uint)(page * size + Math.Min(size, length - r) - 1) >= (uint)held)
+                throw new ArgumentException($"Sequence {b} reads page {page}, past the stated highest page {pages.HighestPage} or the {held} buffer rows.");
         }
     }
 

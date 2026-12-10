@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -19,6 +21,8 @@ namespace HartsyInference.Diffusion.Pipelines;
 /// the Flux.2 VAE into BN-normalized packed tokens that join both CFG branches, and <see cref="Flux3Transformer"/>
 /// denoises under a static flow-match shift. The full build runs true CFG with the conditioning streams computed once;
 /// the step-distilled flow-map build runs one pass per step and feeds it the next sigma of the family schedule.</summary>
+/// <remarks>The transformer is placed for each run by <see cref="DenoiserPlacement"/>: resident when it fits beside the run's activations,
+/// otherwise partly streamed (the BF16 build on a 12 GB card). The text and VAE encoders are off the device by then.</remarks>
 public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
 {
     private const string Family = "FLUX.3";
@@ -34,7 +38,7 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
     private const int UncondSlot = 1;
 
     private readonly CachedPromptTaps _prompts;
-    private readonly ResidentWeights _denoiser;
+    private readonly DenoiserPlacement _placement;
 
     /// <summary>Creates the pipeline; <paramref name="vaeEncoder"/> is required for img2img, inpaint and references.</summary>
     public Flux3Pipeline(IBackend backend, LlamaStyleEncoder textEncoder, Flux3Transformer transformer, VaeDecoder vaeDecoder,
@@ -54,7 +58,29 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
         _bnEps = bnEps;
         _config = transformer.Config;
         _prompts = new CachedPromptTaps(backend, textEncoder, _config.TextEncoderLayers, _config.ContextInDim, Family);
-        _denoiser = new ResidentWeights(backend, transformer.EnumerateWeights);
+        _placement = new DenoiserPlacement(backend, transformer, transformer.EnumerateWeights, Family);
+    }
+
+    /// <inheritdoc cref="DenoiserPlacement.Mode"/>
+    public LowVramMode? StreamingMode { get => _placement.Mode; set => _placement.Mode = value; }
+
+    /// <inheritdoc cref="DenoiserPlacement.LastStreamedBlocks"/>
+    public int LastStreamedBlocks => _placement.LastStreamedBlocks;
+
+    /// <inheritdoc cref="DenoiserPlacement.PlanningBackendOverride"/>
+    internal IBackend? PlacementBackendOverride { get => _placement.PlanningBackendOverride; set => _placement.PlanningBackendOverride = value; }
+
+    /// <summary>The flat part of <see cref="ActivationReserveBytes"/>: GEMM and attention workspace, the RoPE tables and pool slack.</summary>
+    private const long ActivationWorkspaceBytes = 768L << 20;
+
+    /// <summary>The device bytes one forward needs beside the transformer's weights, for <paramref name="tokens"/> joint tokens. A block holds
+    /// about sixteen hidden-wide rows per token at its stream dtype (its input, the modulated copy, Q, K and V with their rotated copies, the
+    /// attention output and the three SwiGLU tensors), and the latent, velocity and final layer add two F32 rows. The precomputed text and
+    /// reference streams are allocated before this is compared with free memory.</summary>
+    public static long ActivationReserveBytes(long tokens, Flux3Config config, bool f16Stream)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return tokens * config.HiddenSize * (16L * (f16Stream ? 2 : 4) + 2L * sizeof(float)) + ActivationWorkspaceBytes;
     }
 
     /// <summary>Generates an image. <paramref name="negative"/> is encoded only when the full build runs guided
@@ -106,6 +132,8 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
         Tensor? weightedUncond = null;
         Flux3ConditionStates? condStates = null;
         Flux3ConditionStates? uncondStates = null;
+        BlockStreamingScope? placement = null;
+        bool placing = false;
         try
         {
             Tensor condText = EncodePrompt(prompt, CondSlot);
@@ -149,9 +177,13 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
                 packedMask = MaskBlendUtilities.PackLatentMask2x2(latentMask, latH, latW);
             }
 
-            _denoiser.Preload();
-            condStates = _config.FlowMap ? null : _transformer.PrecomputeConditioning(Backend, condInput);
-            uncondStates = _config.FlowMap || !guided ? null : _transformer.PrecomputeConditioning(Backend, uncondInput!);
+            if (_transformer.PlanPass(hasReferences))
+                _placement.Free();
+            placing = true;
+            if (!_config.FlowMap)
+                (condStates, uncondStates) = PrecomputeConditioning(condInput, uncondInput);
+            long tokens = (long)patH * patW + condInput.ReferenceTokenCount + Math.Max(condText.Shape[1], uncondText?.Shape[1] ?? 0);
+            placement = _placement.Open(ActivationReserveBytes(tokens, _config, Flux3Transformer.RunsF16Stream(Backend)), tokens);
             float[] timestepTable = scheduler.Timesteps.ToArray();
             TwoPassCfgPredictor<Branch> predictor = new TwoPassCfgPredictor<Branch>(PredictionType.FlowVelocity, (x, sigma, stepIndex, branch) =>
             {
@@ -168,6 +200,7 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
                 sampler.Step(Backend, latent, predictor, i);
                 if (masked)
                     BlendSource(latent, sourceTokens!, packedMask!, sampler.Sigmas[i + 1], seed + i + 1, patH, patW);
+                placement.EndStep();
                 stepSw.Stop();
                 Logs.Debug($"{Family} step {i + 1}/{steps} done in {stepSw.ElapsedMilliseconds}ms");
                 if (onProgress is not null)
@@ -181,10 +214,25 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
                     });
                 }
             }
+            BlockStreamingScope placed = placement;
+            placement = null;
+            placing = false;
+            _placement.Close(placed, failed: false);
         }
         catch
         {
             latent?.Dispose();
+            try
+            {
+                if (placement is not null)
+                    _placement.Close(placement, failed: true);
+                else if (placing)
+                    _placement.Abandon();
+            }
+            catch (Exception cleanup)
+            {
+                Logs.Warning($"{Family}: releasing the transformer after a failed generation also failed: {cleanup.Message}");
+            }
             ReclaimAfterFailure(Family);
             throw;
         }
@@ -199,7 +247,6 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
             packedMask?.Dispose();
         }
 
-        _denoiser.Release();
         byte[] rgb;
         try
         {
@@ -236,7 +283,34 @@ public sealed unsafe class Flux3Pipeline : DiffusionPipelineBase
 
     /// <summary>One prompt through the eight Qwen3-VL taps, cached per slot; a miss evicts the DiT first.</summary>
     private Tensor EncodePrompt(Flux3PromptTokens prompt, int slot) =>
-        _prompts.Encode(slot, prompt.Tokens.Tokens, prompt.Padding, _denoiser);
+        _prompts.Encode(slot, prompt.Tokens.Tokens, prompt.Padding, _placement.Free);
+
+    /// <summary>The guided build's text and reference streams for both CFG branches. Their blocks run only here, so they are on the device only
+    /// here, and the loop's placement is sized without them.</summary>
+    private (Flux3ConditionStates Cond, Flux3ConditionStates? Uncond) PrecomputeConditioning(Flux3ConditionInput cond, Flux3ConditionInput? uncond)
+    {
+        bool withReferences = cond.ReferenceTokens is not null;
+        // The image and joint blocks an earlier run left on the device were placed without these.
+        long blockBytes = _transformer.EnumerateConditioningBlocks(withReferences).Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
+        long tokens = Math.Max(cond.TextFeatures.Shape[1], uncond?.TextFeatures.Shape[1] ?? 0) + cond.ReferenceTokenCount;
+        _placement.MakeRoom(blockBytes + ActivationReserveBytes(tokens, _config, Flux3Transformer.RunsF16Stream(Backend)));
+        Backend.PreloadWeights(_transformer.EnumerateSharedWeights().Concat(_transformer.EnumerateConditioningBlocks(withReferences)));
+        Flux3ConditionStates? condStates = null, uncondStates = null;
+        try
+        {
+            condStates = _transformer.PrecomputeConditioning(Backend, cond);
+            uncondStates = uncond is null ? null : _transformer.PrecomputeConditioning(Backend, uncond);
+            Backend.Sync();
+            Backend.FreeWeights(_transformer.EnumerateConditioningBlocks(withReferences));
+            return (condStates, uncondStates);
+        }
+        catch
+        {
+            condStates?.Dispose();
+            uncondStates?.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>One CFG branch's conditioning: the text and reference input, and its precomputed states (null for the distilled build).</summary>
     private sealed record Branch(Flux3ConditionInput Input, Flux3ConditionStates? States);

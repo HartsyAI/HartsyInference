@@ -92,7 +92,8 @@ public sealed class SsmGenerationPipeline
         useGraph &= !_graphTablesRefused;
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
-        _model.ReserveContext(promptIds.Length, 0, _backend);
+        // Qwen4 sizes its attention caches for the prompt and max_tokens; Qwen3.5 reads a nonzero reply as a reason for an F16 cache, so it keeps 0.
+        _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? request.MaxTokens : 0, _backend);
         // Prefill ends when the first token is sampled.
         Stopwatch clock = Stopwatch.StartNew();
         int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);

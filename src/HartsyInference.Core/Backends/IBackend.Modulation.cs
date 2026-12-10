@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Tensors;
@@ -85,7 +86,10 @@ public partial interface IBackend
     /// and recurses until the stack overflows.</summary>
     static unsafe void QkvSplitNormReference(Tensor q, Tensor k, Tensor v, Tensor qkv, Tensor qWeight, Tensor kWeight, float eps)
     {
-        if (q.DType != DType.F32 || qkv.DType != DType.F32) throw new NotSupportedException("QkvSplitNorm default fallback only supports F32.");
+        qWeight = CpuF32Weights.Of(qWeight);
+        kWeight = CpuF32Weights.Of(kWeight);
+        CpuF32Operands.Require(nameof(QkvSplitNorm), q, qkv, qWeight, kWeight);
+        CpuF32Operands.Require(nameof(QkvSplitNorm), k, v);
         int headDim = (int)qWeight.Shape[qWeight.Shape.Rank - 1];
         int w = (int)qkv.Shape[qkv.Shape.Rank - 1] / 3;   // fused qkv last dim = 3·w
         int heads = w / headDim;
@@ -122,7 +126,10 @@ public partial interface IBackend
     static unsafe void QkvSplitNormHeadMajorReference(Tensor? q, Tensor? k, Tensor? v, Tensor qkv, Tensor qWeight, Tensor kWeight, float eps)
     {
         Tensor shapeRef = q ?? k ?? v ?? throw new ArgumentException("QkvSplitNormHeadMajor needs at least one of q/k/v.", nameof(q));
-        if (shapeRef.DType != DType.F32 || qkv.DType != DType.F32) throw new NotSupportedException("QkvSplitNormHeadMajor default fallback only supports F32.");
+        qWeight = CpuF32Weights.Of(qWeight);
+        kWeight = CpuF32Weights.Of(kWeight);
+        CpuF32Operands.Require(nameof(QkvSplitNormHeadMajor), shapeRef, qkv, qWeight, kWeight);
+        CpuF32Operands.Require(nameof(QkvSplitNormHeadMajor), k ?? shapeRef, v ?? shapeRef);
         if (shapeRef.Shape.Rank != 4) throw new ArgumentException($"QkvSplitNormHeadMajor needs q/k/v shaped [B,heads,seq,headDim], got {shapeRef.Shape}.", nameof(q));
         foreach (Tensor? other in new[] { q, k, v })
             if (other is not null && !other.Shape.Equals(shapeRef.Shape))

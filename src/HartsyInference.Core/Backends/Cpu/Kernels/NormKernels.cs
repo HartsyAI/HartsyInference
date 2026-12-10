@@ -9,6 +9,9 @@ public static class NormKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void GroupNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, int groups, float eps)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.Of(bias);
+        CpuF32Operands.Require(nameof(GroupNorm), output, input, weight, bias);
         long N = input.Shape[0];
         long C = input.Shape[1];
         long channelsPerGroup = C / groups;
@@ -67,6 +70,9 @@ public static class NormKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void LayerNorm(Tensor output, Tensor input, Tensor weight, Tensor bias, float eps)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.Of(bias);
+        CpuF32Operands.Require(nameof(LayerNorm), output, input, weight, bias);
         int rank = input.Shape.Rank;
         long lastDim = input.Shape[rank - 1];
         long outerSize = input.ElementCount / lastDim;
@@ -139,6 +145,7 @@ public static class NormKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void AdaInstanceNorm1d(Tensor output, Tensor input, Tensor gamma, Tensor beta, float eps)
     {
+        CpuF32Operands.Require(nameof(AdaInstanceNorm1d), output, input, gamma, beta);
         if (input.Shape.Rank != 3) throw new ArgumentException($"AdaInstanceNorm1d expects rank-3 input [B,C,T], got {input.Shape}.");
         int batch = (int)input.Shape[0];
         int channels = (int)input.Shape[1];
@@ -190,6 +197,8 @@ public static class NormKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void RmsNorm(Tensor output, Tensor input, Tensor weight, float eps)
     {
+        weight = CpuF32Weights.Of(weight);
+        CpuF32Operands.Require(nameof(RmsNorm), output, input, weight, bias: null);
         int rank = input.Shape.Rank;
         long lastDim = input.Shape[rank - 1];
         long outerSize = input.ElementCount / lastDim;
