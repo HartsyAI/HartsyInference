@@ -283,6 +283,12 @@ public static class ModelCatalog
     /// Licence: Apache-2.0. The native swap path has no real-weight A14B run through the catalog yet.</summary>
     /// <summary>One OneReward build: a FLUX.1 Fill transformer with Fill's side models and the object-removal LoRA. Not
     /// CLI-drivable for the same reason as <c>flux1-fill</c>: every request needs an init image and a mask.</summary>
+    private static ModelAsset Flux3Upsampler(string file, string role, string sha) => new()
+    {
+        Repo = "black-forest-labs/flux-3-image-klein-pup", Revision = "a57899549f8f6f64c6c4d88db30827d496ff76d0", RepoPath = file,
+        TargetSubdir = "LLM/flux-3-image-klein-pup", Role = role, Sha256 = sha,
+    };
+
     private static CatalogEntry OneRewardFill(string id, string name, string file, string sha) => new CatalogEntry
     {
         Id = id, Modality = Modality.Image, DisplayName = name, Architecture = "single-stream DiT, flow-matching, inpaint",
@@ -767,6 +773,26 @@ public static class ModelCatalog
                     new() { Repo = "RecursiveSI/flint-int4-gguf", RepoPath = "flint-int4-q4_1.gguf", TargetSubdir = "LLM/flint", Role = "transformer",
                         Sha256 = "43c07baccdba42eb7528a9630ee15699b1942c297291dc1b39a061f508ee1a4b" },
                 },
+            },
+            new CatalogEntry
+            {
+                // FLUX.3 Klein's prompt upsampler: BFL's Qwen3.5-9B vision-language fine-tune, BF16, 18.8 GB, ungated, Apache-2.0. Not a chat
+                // model: `hartsy image --prompt-upsampler default` reads the folder these files land in. q4_k has run on an RTX 3060.
+                Id = "flux3-klein-upsampler", Modality = txt, DisplayName = "FLUX.3 Klein prompt upsampler",
+                Architecture = "Qwen3.5 Gated-DeltaNet hybrid + vision tower", Status = vp, CliDrivable = false,
+                HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-pup",
+                Assets =
+                [
+                    Flux3Upsampler("model.safetensors", "transformer", "f5062a1fba3e63afe5c88349a311903fec06c959b362f1247127e63d5c860ed4"),
+                    Flux3Upsampler("config.json", "config", "7d7fc026d8bcb9f1fc505af1004779330fe59bb3256fe0271ec2568e8dc89db1"),
+                    Flux3Upsampler("generation_config.json", "config", "e92258e3c39afbaa73fd53a98640c56f6d42fb091e1664697bd5396a1dcbb761"),
+                    Flux3Upsampler("preprocessor_config.json", "config", "3a159dfec9978a186a72ba085e0ad6a050f3968d8b364218d7bd13f5c89381f2"),
+                    Flux3Upsampler("processor_config.json", "config", "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"),
+                    Flux3Upsampler("system_prompts.json", "system prompts", "b5da3ed8bc04ab59dbdb747930f7dbff847e868903fed8028f85ee1a4ac82fb4"),
+                    Flux3Upsampler("tokenizer.json", "tokenizer", "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"),
+                    Flux3Upsampler("tokenizer_config.json", "tokenizer", "7488550a894dcf741616126e322ea31d66cf9457b59ec5825f4c7efdced421f8"),
+                    Flux3Upsampler("chat_template.jinja", "chat template", "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"),
+                ],
             },
             // Qwen3.5/3.6 Gated-DeltaNet hybrid (SSM path, Qwen35Model). `qwen35` = dense 0.8B, verified 2026-07-27
             // for BOTH text and vision (its mmproj sidecar downloads alongside → `hartsy text -m qwen35 -i img.png`
@@ -1489,13 +1515,15 @@ public static class ModelCatalog
                     SideModels.Flux2Vae,
                 ],
             },
-            // FLUX.3 Klein. BFL's repository is gated: accept the FLUX Kommunity License on its page and set HF_TOKEN.
+            // FLUX.3 Klein. BFL's repository is gated: accept the FLUX Kommunity License on its page and set HF_TOKEN, or place the file
+            // yourself (the sha256 is BFL's; docs/Research/FLUX3_KLEIN_ARCHITECTURE.md names an ungated copy with the same hashes).
             // Licence: non-commercial, plus commercial use of outputs below US$5M revenue with content filters or output review.
-            // Not CliDrivable yet: nothing here has run on real weights.
+            // Both int8 files and the distilled BF16 one have run on an RTX 3060, with the int8 and BF16 builds of the text encoder; the fp8
+            // encoder listed here, the one SwarmUI uses, and Vulkan have not, so the status stays validation-pending.
             new CatalogEntry
             {
                 Id = "flux3", Modality = img, DisplayName = "FLUX.3 Klein", Architecture = "per-mode + joint DiT, 16-step flow map",
-                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
+                Status = vp, CliDrivable = true, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-int8-convrot.safetensors",
@@ -1508,7 +1536,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "flux3-klein-base", Modality = img, DisplayName = "FLUX.3 Klein Base", Architecture = "per-mode + joint DiT, flow-matching",
-                Status = vp, CliDrivable = false, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
+                Status = vp, CliDrivable = true, HuggingFaceRepo = "black-forest-labs/flux-3-image-klein-comfy",
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "black-forest-labs/flux-3-image-klein-comfy", RepoPath = "diffusion_models/flux3-image-klein-base-int8-convrot.safetensors",

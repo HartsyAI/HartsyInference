@@ -29,9 +29,9 @@ agree too.
 | 3 | One reference image | Kept whole: canvas rounded up to 16 and capped at 4 MP, reflect-padded, output cropped back. The output takes its size | Rescaled to about 1 MP, up or down, and centre-cropped | **Done:** `Flux3References`, byte-equal to BFL |
 | 4 | Several references | Only scaled down, to at most 1 MP, then centre-cropped | Rescaled to about 1 MP, up or down | **Done:** `Flux3References`, byte-equal to BFL |
 | 5 | Edit boxes | Rows with `from`, `src_bbox` and `tgt_bbox`, either box may be null; ids are the caller's | Only `obj_N` rows with `bbox` | **Done:** a table written at the end of the prompt is read as BFL reads it and kept as typed |
-| 6 | Prompt upsampler | On by default; BFL says not to use the model without it | None; prompts go in as typed | Own phase, below |
+| 6 | Prompt upsampler | On by default; BFL says not to use the model without it | None; prompts go in as typed | **Done**, off by default: `--prompt-upsampler default` (`Flux3PromptUpsampler`) |
 | 7 | VAE BatchNorm epsilon | 1e-4 (also ComfyUI and diffusers) | 1e-5 | **Done.** About 1.5e-5 relative with the real statistics, so not visible |
-| 8 | Low VRAM | n/a | The DiT is all-resident; it is not an `IStreamableDenoiser` | Block streaming through `BlockStreamingScope` |
+| 8 | Low VRAM | n/a | The DiT is all-resident; it is not an `IStreamableDenoiser` | **Done:** blocks stream through `DenoiserPlacement` when they do not fit |
 | 9 | Weight layouts | Root single file, `transformer/` diffusers shards, `variants/fp8r`, `variants/nvfp4` | Diffusers names are refused by the converter; `fp8r` is refused because its `weight_scale` has one value per row | **Done:** any shard of a diffusers `transformer/` folder loads; `fp8r` loads widened to BF16, so it saves no memory |
 | 10 | Catalog and names | "Klein" is the distilled build and "Klein Base" the undistilled one; files are `flux3-image-klein[-base]-*` | "FLUX.3 Klein" is the undistilled build; no transformer asset; comments name `_sd_` files | **Done:** `flux3` is Klein, `flux3-klein-base` is Klein Base, both int8 with pinned hashes |
 | 11 | Timestep dtype | Times are held and embedded in BF16 | F32 | Keep. It explains part of any real-weight difference |
@@ -77,9 +77,10 @@ streaming of row 8. The encoder is freed before the transformer loads. BFL says 
 A Qwen3.5-9B vision-language fine-tune. It turns the request, with the references when editing, into the full caption the model
 was trained on. Greedy, thinking off, at most 3584 tokens, presence penalty 1.5 for text-to-image and 0 for editing. Four
 system prompts (`t2i`, `i2i`, `t2i_bbox`, `i2i_bbox`) ship as `system_prompts.json`. Boxes are locked: `bbox.reconcile` puts the
-caller's rows back over the answer. The engine already has the Qwen3.5 trunk and vision tower (`Qwen35Model`,
-`Qwen35VlGenerator`). BFL's `examples/*/*.json` hold finished captions with seeds and images, so generations can be checked
-before the upsampler exists.
+caller's rows back over the answer. The engine runs it on its Qwen3.5 trunk and vision tower (`Qwen35Model`,
+`Qwen35VlGenerator`). `hartsy pull flux3-klein-upsampler` fetches it (18.8 GB). On load the projections are quantized to the
+widest type that fits the card and cached beside the model. BFL passes each reference through a JPEG at quality 92 first; the
+engine does not.
 
 ### Other FLUX 3 open weights
 
@@ -187,7 +188,10 @@ RTX 3060 12 GB, Windows. Files from the copy named above, each checked against B
 | `flux3-image-klein-base-int8-convrot` | `8949ecfc1bf3871b08be02cf43ec7276a4914e1a86eade6b5eb8f4204426bc92` |
 | `qwen3vl_4b_bf16` | `f0b24fc5c8d7c0ea6ca909da14c20af5cac53f22506be942c6c956f838b9630f` |
 | `qwen3vl_4b_int8_convrot` | `32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c` |
-| `flux2-vae` | `868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3` |
+| `flux2-vae` (the engine's pinned `Comfy-Org/flux2-dev` file, not the copy's) | `d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5` |
+
+The copy's `vae/flux2-vae` (`868fe7b3…`) holds the same 250 weights byte for byte under other names; only
+`bn.num_batches_tracked`, which nothing reads, differs.
 
 Engine commit 95477e8c6, the head of the prompt-upsampler PR at the time (#1755, which holds this code and block streaming).
 Captions, seeds, pictures and code from BFL's repository at bfc8889.
