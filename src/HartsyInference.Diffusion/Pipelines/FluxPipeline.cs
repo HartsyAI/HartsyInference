@@ -1255,7 +1255,7 @@ public sealed unsafe class FluxPipeline : DiffusionPipelineBase
         }
     }
 
-    private static long EstimateFluxActivationReserveBytes(int txtSeqLen, int imgSeqLen, int hiddenSize, int mlpDim)
+    internal static long EstimateFluxActivationReserveBytes(int txtSeqLen, int imgSeqLen, int hiddenSize, int mlpDim)
     {
         long totalSeqLen = txtSeqLen + imgSeqLen;
         long mlpInputBytes = totalSeqLen * mlpDim * 2;             // F16

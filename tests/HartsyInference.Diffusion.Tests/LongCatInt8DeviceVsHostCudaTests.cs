@@ -46,8 +46,9 @@ public sealed class LongCatInt8DeviceVsHostCudaTests
         AssertFloatWeightBits(expected, device, "mode 2 (exact float32)");
     }
 
-    /// <summary>The host fallback under test. A row window takes the resident route out (its eligibility needs the whole weight), and
-    /// FullPrecisionMatMul off takes the device unpack out, so the dense float32 weight is built on the host and the GEMM stays float32.</summary>
+    /// <summary>The host fallback under test. A row window whose count is not a multiple of 4 takes the resident route out (an aligned window
+    /// now runs on the IMMA chain from offset pointers), and FullPrecisionMatMul off takes the device unpack out, so the dense float32 weight is
+    /// built on the host and the GEMM stays float32.</summary>
     [CudaDeviceFact]
     public void ModeTwoThroughTheHostFallbackKeepsTheFloat32Gemm()
     {
@@ -58,8 +59,11 @@ public sealed class LongCatInt8DeviceVsHostCudaTests
         using Tensor identity = F32Identity();
         using CudaBackend backend = GpuDevices.OpenCuda();
 
-        float[] fallback = LinearRows(backend, identity, weight);
-        AssertFloatWeightBits(expected, fallback, "fallback mode 2 (exact float32)");
+        const int Window = Size - 2;
+        backend.ResetHostDequantCount();
+        float[] fallback = LinearRows(backend, identity, weight, Window);
+        Assert.Equal(1, backend.HostDequantCount);
+        AssertFloatWeightBits(expected, fallback, "fallback mode 2 (exact float32)", Window);
     }
 
     /// <summary>Mode 2 on the device through a row window: the same exact float32 product as the whole-weight device route.</summary>
@@ -141,11 +145,12 @@ public sealed class LongCatInt8DeviceVsHostCudaTests
         return output.AsReadOnlySpan<float>().ToArray();
     }
 
-    /// <summary>The identity applied through the row-window entry, all rows: the same product as <see cref="Linear"/>.</summary>
-    private static float[] LinearRows(CudaBackend backend, Tensor input, Tensor weight)
+    /// <summary>The identity applied through the row-window entry, the first <paramref name="rows"/> rows (all by default): the same product as
+    /// <see cref="Linear"/> over those rows, out[t][n] = W[n][t] with a row stride of <paramref name="rows"/>.</summary>
+    private static float[] LinearRows(CudaBackend backend, Tensor input, Tensor weight, int rows = Size)
     {
-        using Tensor output = new(new TensorShape(Size, Size), DType.F32);
-        backend.LinearWeightRows(output, input, weight, null, 0, Size);
+        using Tensor output = new(new TensorShape(Size, rows), DType.F32);
+        backend.LinearWeightRows(output, input, weight, null, 0, rows);
         return output.AsReadOnlySpan<float>().ToArray();
     }
 
@@ -168,14 +173,15 @@ public sealed class LongCatInt8DeviceVsHostCudaTests
     }
 
     /// <summary>The F32 variant of <see cref="AssertWeightBits"/>: the host values are F32, the device output is F32 transposed.</summary>
-    private static void AssertFloatWeightBits(Tensor expected, float[] device, string mode)
+    private static void AssertFloatWeightBits(Tensor expected, float[] device, string mode, int rows = Size)
     {
         ReadOnlySpan<float> values = expected.AsReadOnlySpan<float>();
-        for (int n = 0; n < Size; n++)
+        Assert.Equal(Size * rows, device.Length);
+        for (int n = 0; n < rows; n++)
             for (int t = 0; t < Size; t++)
             {
                 float host = values[n * Size + t];
-                float got = device[t * Size + n];
+                float got = device[t * rows + n];
                 Assert.True(BitConverter.SingleToUInt32Bits(host) == BitConverter.SingleToUInt32Bits(got),
                     $"{mode} differs at weight [{n}, {t}]: host {host:R}, device {got:R}");
             }

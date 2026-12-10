@@ -1130,6 +1130,7 @@ public sealed partial class CudaKernels : IDisposable
         LoadGuidanceKernels();
         LoadReductionKernels();
         LoadRowIndexKernels();
+        LoadResample2dKernels();
         LoadNeighborhoodAttentionKernels();
         LoadInt8AttentionV2Kernels();
         if (_skippedModules.Count > 0)
@@ -2061,7 +2062,7 @@ public sealed partial class CudaKernels : IDisposable
     /// <summary>N tile of the fused mma GEMM; N must be a whole multiple (M is predicated, N and K are not).</summary>
     private const int Int8MmaTileN = 256;
 
-    /// <summary>Whether the fused-dequant int8 mma GEMM can serve this shape. The kernel tiles 128x128x64 with no N/K remainder handling (M is predicated), so K and N must be whole multiples; every LTX-2.5 DiT shape is. Callers fall back to <see cref="Int8GemmExecutor"/> + the separate dequant kernel otherwise.</summary>
+    /// <summary>Whether the fused-dequant int8 mma GEMM can serve this shape. The kernel tiles 128(M) x 256(N) x 64(K) with no N/K remainder handling (M is predicated), so N must be a whole multiple of 256 and K of 64; every LTX-2.5 DiT shape is. Callers fall back to <see cref="Int8GemmExecutor"/> + the separate dequant kernel otherwise.</summary>
     public bool HasInt8MmaGemm(int m, int n, int k) =>
         _int8MmaModule is not null && m > 0 && n % Int8MmaTileN == 0 && k % 64 == 0;
 
@@ -2070,7 +2071,7 @@ public sealed partial class CudaKernels : IDisposable
         ulong bias, int m, int n, int k, uint actMode, nint stream)
         => LaunchInt8MmaGemmDequant(d, a, b, actScale, wScale, bias, m, n, k, actMode, stream, Int8MmaSwizzle);
 
-    /// <param name="swizzle">Layout arm. Exposed so a benchmark can time both entry points against the same cold buffers in ONE process — the env var is read once at type init, so an env-only switch would force separate processes and reintroduce the between-run spread the comparison is trying to resolve.</param>
+    /// <param name="swizzle">Layout arm. Exposed so a benchmark can time both entry points against the same cold buffers in ONE process, back to back, without changing <c>numerics.int8MmaSwizzle</c> knob state between calls.</param>
     /// <inheritdoc cref="LaunchInt8MmaGemmDequant(ulong,ulong,ulong,ulong,ulong,ulong,int,int,int,uint,nint)"/>
     public unsafe void LaunchInt8MmaGemmDequant(ulong d, ulong a, ulong b, ulong actScale, ulong wScale,
         ulong bias, int m, int n, int k, uint actMode, nint stream, bool swizzle)

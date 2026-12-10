@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.ModelAssets.Duo;
@@ -149,6 +151,7 @@ internal sealed class DuoChunkSession
             ? null
             : DuoDeviceWindow.Upload(new TensorShape(noisy.AudioRows.Length, RowWidth(noiseAudio, noisy.AudioRows.Length, "noise audio")), noiseAudio);
         float[] schedule = DuoSchedule.Grid(steps, shift);
+        long denoiseStart = Stopwatch.GetTimestamp();
         try
         {
             for (int index = 0; index < steps; index++)
@@ -204,7 +207,12 @@ internal sealed class DuoChunkSession
                 throw new InvalidOperationException("Nonfinite generated Duo latent.");
             }
 
+            long commitStart = Stopwatch.GetTimestamp();
             ForwardTensors(_transformer, _backend, clean, refiner, textTensor, video, audio, [1f, 1f], _cache, commit: true).Dispose();
+            // The commit's device work, not only its launches: a decode scope syncs straight after anyway.
+            _backend.Sync();
+            Logs.Info($"[Duo] Block {block}: {steps} denoise steps in {Stopwatch.GetElapsedTime(denoiseStart, commitStart).TotalMilliseconds:F0} ms, "
+                + $"commit {Stopwatch.GetElapsedTime(commitStart).TotalMilliseconds:F0} ms.");
             _nextBlock++;
             return (outVideo, outAudio);
         }

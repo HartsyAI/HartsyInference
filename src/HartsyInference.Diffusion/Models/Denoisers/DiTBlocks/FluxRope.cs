@@ -220,7 +220,8 @@ public sealed unsafe class FluxRope : IDisposable, IQkRotation, IHeadMajorQkRota
     /// <param name="txtSeqLen">Number of text tokens.</param>
     /// <param name="hPacked">Packed image height (latent_h / 2).</param>
     /// <param name="wPacked">Packed image width (latent_w / 2).</param>
-    public static Tensor BuildPositionIds(int txtSeqLen, int hPacked, int wPacked)
+    /// <param name="textIndexAxes">Axes that carry the text token index instead of zero (Ovis-Image: <c>[1, 2]</c>, diffusers' <c>txt_ids[:, 1:] = arange</c>); empty for Flux.1.</param>
+    public static Tensor BuildPositionIds(int txtSeqLen, int hPacked, int wPacked, ReadOnlySpan<int> textIndexAxes = default)
     {
         int imgSeqLen = hPacked * wPacked;
         int totalSeqLen = txtSeqLen + imgSeqLen;
@@ -229,9 +230,14 @@ public sealed unsafe class FluxRope : IDisposable, IQkRotation, IHeadMajorQkRota
 
         float* ptr = (float*)posIds.DataPointer;
 
-        // Text tokens: all zeros (no spatial position)
+        // Text tokens: all zeros (no spatial position), except the axes that carry the token index
         for (int i = 0; i < txtSeqLen * 3; i++)
             ptr[i] = 0f;
+        foreach (int axis in textIndexAxes)
+        {
+            for (int t = 0; t < txtSeqLen; t++)
+                ptr[t * 3 + axis] = t;
+        }
 
         // Image tokens: [0, row, col]
         for (int row = 0; row < hPacked; row++)
@@ -282,5 +288,37 @@ public sealed unsafe class FluxRope : IDisposable, IQkRotation, IHeadMajorQkRota
             }
 
         return posIds;
+    }
+
+    /// <summary>LongCat-Image position ids for <c>[text ; target ; reference]</c> (diffusers <c>prepare_pos_ids</c>, ComfyUI <c>txt_ids_dims=[1,2]</c> with a context-length rope shift). Text token <c>i</c> is <c>[0, i, i]</c>. The target grid is <c>[1, T + row, T + col]</c> and an optional reference grid <c>[2, T + row, T + col]</c>, where <c>T</c> is the text length (512 for text-to-image; the whole prompt embedding, vision tokens included, for an edit).</summary>
+    public static Tensor BuildPositionIdsLongCat(int txtSeqLen, int hPacked, int wPacked, int refHPacked, int refWPacked)
+    {
+        int noiseSeqLen = hPacked * wPacked;
+        int refSeqLen = refHPacked * refWPacked;
+        Tensor posIds = new Tensor(new TensorShape(txtSeqLen + noiseSeqLen + refSeqLen, 3), DType.F32);
+        float* ptr = (float*)posIds.DataPointer;
+
+        for (int i = 0; i < txtSeqLen; i++)
+        {
+            ptr[i * 3 + 0] = 0f;
+            ptr[i * 3 + 1] = i;
+            ptr[i * 3 + 2] = i;
+        }
+
+        FillGrid(ptr, txtSeqLen, hPacked, wPacked, modality: 1f, origin: txtSeqLen);
+        FillGrid(ptr, txtSeqLen + noiseSeqLen, refHPacked, refWPacked, modality: 2f, origin: txtSeqLen);
+        return posIds;
+
+        static void FillGrid(float* ids, int firstRow, int h, int w, float modality, int origin)
+        {
+            for (int row = 0; row < h; row++)
+                for (int col = 0; col < w; col++)
+                {
+                    int idx = firstRow + row * w + col;
+                    ids[idx * 3 + 0] = modality;
+                    ids[idx * 3 + 1] = origin + row;
+                    ids[idx * 3 + 2] = origin + col;
+                }
+        }
     }
 }

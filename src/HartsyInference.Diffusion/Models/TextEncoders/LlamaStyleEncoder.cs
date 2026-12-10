@@ -230,8 +230,9 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
     /// the first <c>deepstackFeatures.Count</c> layers). Returns the final hidden state (post <c>model.norm</c>) as
     /// <c>[1, seqLen, hidden]</c>.</summary>
     /// <param name="visualMask">Length-<c>seqLen</c> mask, true at image-token positions (the order matches the rows of each deepstack feature tensor).</param>
+    /// <param name="padding">Optional right-padding layout: no token attends a padding key and the padding rows take the layout's rotary position, read from <paramref name="ropeCos"/>/<paramref name="ropeSin"/> (the caller's table, so an M-RoPE table gives the padding rows that token's position on all three axes). LongCat-Image's edit prompt pads between the instruction and the assistant suffix.</param>
     public Tensor EncodeEmbedsMrope(IBackend backend, Tensor inputsEmbeds, float[] ropeCos, float[] ropeSin,
-        IReadOnlyList<Tensor>? deepstackFeatures = null, bool[]? visualMask = null)
+        IReadOnlyList<Tensor>? deepstackFeatures = null, bool[]? visualMask = null, TextEncoderPadding? padding = null)
     {
         ThrowIfDisposed();
         if (inputsEmbeds.DType != DType.F32 || inputsEmbeds.Shape.Rank != 3 || inputsEmbeds.Shape[0] != 1
@@ -254,7 +255,10 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
 
         (int[] visualRows, float[] visualScales) = ValidateDeepstack(deepstackFeatures, visualMask, seqLen, H);
         Tensor? hidden = null;
-        using ForwardConstants constants = PrepareForwardConstants(backend, 1, seqLen, ropeCos, ropeSin);
+        ValidatePadding(padding, 1, seqLen);
+        using ForwardConstants constants = padding is { } layout
+            ? PrepareForwardConstants(backend, 1, seqLen, ropeCos, ropeSin, validLengths: [layout.ValidLength], paddedPosition: layout.PaddedPosition)
+            : PrepareForwardConstants(backend, 1, seqLen, ropeCos, ropeSin);
         try
         {
             hidden = new Tensor(new TensorShape(1, seqLen, H), DType.F32);

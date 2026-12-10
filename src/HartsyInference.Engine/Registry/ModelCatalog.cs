@@ -614,8 +614,8 @@ public static class ModelCatalog
         const ModelStatus vp = ModelStatus.ValidationPending;
         const ModelStatus st = ModelStatus.Structural;
 
-        return new List<CatalogEntry>
-        {
+        return
+        [
             // Text / LLM
             E("qwen2", txt, "Qwen2.5 (0.5B → 7B)", "Qwen2 dense transformer", ok, cli: true),
             new CatalogEntry
@@ -1591,6 +1591,22 @@ public static class ModelCatalog
                 "f601c1e1161915fb3fea003da0c1782e374dd960fbb3978bc0e4e3fa1f2d8e6f"),
             MossImage("moss-image-sft-int8", "MOSS-Image SFT (int8 ConvRot)", "moss_image_sft_int8_convrot.safetensors",
                 "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"),
+            // Ovis-Image (AIDC-AI, 7B, Apache-2.0): Flux.1 blocks with gated MLPs over Qwen3-1.7B text rows (Ovis2.5 language tower).
+            // The ungated Comfy-Org repack of AIDC-AI/Ovis-Image-7B; hashes are its LFS object ids. ValidationPending until a
+            // real-weight image has been checked against the diffusers reference.
+            new CatalogEntry
+            {
+                Id = "ovis-image", Modality = img, DisplayName = "Ovis-Image (T2I)", Architecture = "Flux-layout DiT, gated MLPs (Qwen3-1.7B text)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Ovis-Image", RepoPath = "split_files/diffusion_models/ovis_image_bf16.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "eb3d9e1b201412b3b527472cf82a2c5add6b5a40a37e94d99f11c381f18a9e2b" },
+                    SideModels.OvisTextEncoder,
+                    SideModels.FluxAe,
+                },
+            },
             new CatalogEntry
             {
                 Id = "chroma", Modality = img, DisplayName = "Chroma", Architecture = "Flux-derivative DiT", Status = ok,
@@ -1684,6 +1700,22 @@ public static class ModelCatalog
                         Sha256 = "645473886d7dbb0103f84c563c798f7b0867293d919752d4d6be6a432b0bc988" },
                     SideModels.Qwen2_5_VL_7B,
                     SideModels.QwenImageVae,
+                },
+            },
+            new CatalogEntry
+            {
+                // Qwen-Image-Layered (Qwen, Apache-2.0 per the model card and the Comfy-Org repack's card): decomposes one image into RGBA
+                // layers. The Qwen-Image DiT with a layer-3D RoPE and an is_rgb timestep embedding, a four-channel VAE, and Qwen-Image's
+                // Qwen2.5-VL text encoder. The 20.5 GB fp8-mixed build is the default; the 40.9 GB bf16 build (sha256
+                // 736a424a7abe52613b1fb4445cad3cd4603dc00055ad5ec790e3b8b1550290fd) is the same checkpoint unquantized.
+                Id = "qwen-image-layered", Modality = img, DisplayName = "Qwen-Image-Layered", Architecture = "MMDiT (Qwen2.5-VL), RGBA layer decomposition", Status = vp,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Qwen-Image-Layered", RepoPath = "split_files/diffusion_models/qwen_image_layered_fp8mixed.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "e68c406b1bc08c97382a46dce6ed46699bc18a0f50422d97952ee4e8b63ad50a" },
+                    SideModels.Qwen2_5_VL_7B,
+                    SideModels.QwenImageLayeredVae,
                 },
             },
             new CatalogEntry
@@ -2016,6 +2048,65 @@ public static class ModelCatalog
                         TargetSubdir = "Stable-Diffusion/MageFlow", Role = "transformer" },
                     SideModels.Qwen3VL_4B,
                     SideModels.MageVae,
+                },
+            },
+
+            // LongCat-Image (Meituan, 6B). The Flux block structure with Qwen2.5-VL-7B conditioning: FluxTransformer (FluxConfig.LongCatImage),
+            // the fp8 Qwen2.5-VL file Qwen-Image reads, and the Flux.1 VAE. Licence: Apache-2.0 on every Meituan repo and on Comfy-Org's
+            // repack (HF card metadata, 2026-12-09); Qwen2.5-VL's own licence was not checked. The transformer is bf16 (12.5 GB), so a 12 GB
+            // card streams its blocks. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image",
+                Modality = img,
+                DisplayName = "LongCat-Image (T2I)",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE)",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "7c83c314a3d879d43e5700072033256000f46a56900ae48b209a77ac1921488b" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+
+            // LongCat-Image-Edit and Edit-Turbo: the same DiT with reference editing (the image's VAE latents behind the target tokens and its
+            // Qwen2.5-VL vision tokens in the prompt). Apache-2.0 like the base. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "8e65ba6ab2f6b323c1619347cd681e4ff78a017b608c82c7bf30f1d125925fab" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit-turbo",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit-Turbo",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing, 8-step distilled",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_turbo_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "985119e16854831d1f75d9d141ab4e5af4a643b35abc396593a95654e0b4cd3d" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
                 },
             },
 
@@ -2532,10 +2623,13 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                // Stable Audio Open 1.0 (Stability AI Community licence): v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to
-                // ~47.55 s of 44.1 kHz stereo. Comfy-Org's all-in-one stable-audio-tools file (DiT, Oobleck VAE, T5-base, timing
-                // conditioners); the hash is its LFS object id at Comfy-Org/stable-audio-open-1.0 @3eb100708b. Not yet run on
-                // real weights. `hartsy music -m stable-audio-open-1.0`.
+                // Stable Audio Open 1.0: v-prediction EDM DiT with CFG, dpmpp-3m-sde, up to ~47.55 s of 44.1 kHz stereo.
+                // Every stage matches the official code; pending until the generated clips have been listened to.
+                // `hartsy music -m stable-audio-open-1.0`. The file is stabilityai's own model.safetensors (DiT, Oobleck VAE,
+                // timing conditioners), byte for byte, from Comfy-Org's ungated copy @3eb100708b; T5-base is a separate download.
+                // Licence: Stability AI Community License (5 July 2024): research, non-commercial, and commercial use below
+                // US$1M annual revenue with registration; above that, an enterprise licence. Redistribution keeps the notice and
+                // "Powered by Stability AI".
                 Id = "stable-audio-open-1.0", Modality = mus, DisplayName = "Stable Audio Open 1.0",
                 Architecture = "latent diffusion (Oobleck VAE), v-prediction EDM + CFG", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
@@ -2543,6 +2637,9 @@ public static class ModelCatalog
                     new() { Repo = "Comfy-Org/stable-audio-open-1.0", RepoPath = "stable-audio-open-1.0.safetensors",
                         TargetSubdir = "music", AudioCategory = "music", Role = "transformer",
                         Sha256 = "7b20458a071231aaf32613b6fbc7945f28f34dbba4f295bb49bad56f5f66b57e" },
+                    new() { Repo = "google-t5/t5-base", RepoPath = "model.safetensors",
+                        TargetSubdir = "music", AudioCategory = "music", Role = "text encoder",
+                        Sha256 = "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4" },
                 },
             },
             new CatalogEntry
@@ -2811,6 +2908,11 @@ public static class ModelCatalog
             DepthPro2Catalog.Base(),
             DepthPro2Catalog.Large(),
             DepthPro2Catalog.HugePlus(),
+            // Depth Anything 3: any-view depth and camera pose (SMALL, BASE) and single-image mono/metric large; Apache-2.0 only (licences in Da3Catalog).
+            Da3Catalog.Small(),
+            Da3Catalog.Base(),
+            Da3Catalog.MonoLarge(),
+            Da3Catalog.MetricLarge(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,
@@ -2874,21 +2976,7 @@ public static class ModelCatalog
                         Sha256 = "46ef7fe46f2ae284d8f1aaa24bfa5fca5ef25a34e2c7caa890a0029eb100e87f" },
                 },
             },
-            // BiRefNet-matting (trimap-free alpha matte). Pinned upstream revision eccde0a8cbdce7ac5fecfeb06340fe7b949e85d9;
-            // the sha256 verifies the bytes, since ModelAsset cannot name a revision. The model card declares MIT, but the
-            // repo ships no LICENSE file at that revision, so the weights' license is unverified.
-            new CatalogEntry
-            {
-                Id = "birefnet-matting", Modality = vis, DisplayName = "BiRefNet-matting (general foreground matting, Swin-L)",
-                Architecture = "Swin-L encoder + BiRefNet dual-scale decoder (deformable ASPP, gradient gates)", Status = vp,
-                CliDrivable = true,
-                Assets = new ModelAsset[]
-                {
-                    new() { Repo = "ZhengPeng7/BiRefNet-matting", RepoPath = "model.safetensors",
-                        TargetSubdir = "Vision/BiRefNet-matting", Role = "transformer",
-                        Sha256 = "a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb" },
-                },
-            },
+            .. BiRefNetCatalog.Rows(),
 
             // Bria RMBG 3.0 (background removal, image). Not a segmentation net: Fibo 2.0 (8B flow-matching DiT, Qwen3-VL-4B, FLUX.2 VAE)
             // tuned to draw an alpha matte as an edit of the source image in 4 steps, so it runs through Fibo2Recipe's edit path and
@@ -3584,6 +3672,6 @@ public static class ModelCatalog
                         Sha256 = "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340" },
                 },
             },
-        };
+        ];
     }
 }

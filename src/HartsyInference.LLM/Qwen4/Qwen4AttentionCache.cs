@@ -90,7 +90,12 @@ internal sealed class Qwen4AttentionCache : IDisposable
             if (positions is not null)
             {
                 // Earlier rows that came without positions sit at their text position, the one the indexer gives a row without any.
-                for (int r = _pendingPositions.Count / 3; r < pending; r++) _pendingPositions.AddRange([r, r, r]);
+                for (int r = _pendingPositions.Count / 3; r < pending; r++)
+                {
+                    _pendingPositions.Add(r);
+                    _pendingPositions.Add(r);
+                    _pendingPositions.Add(r);
+                }
                 for (int t = 0; t < rows; t++) _pendingPositions.AddRange([positions[t], positions[rows + t], positions[2 * rows + t]]);
             }
         }
@@ -175,10 +180,12 @@ internal sealed class Qwen4AttentionCache : IDisposable
         _k = _v = _pendingHidden = null;
     }
 
-    /// <summary>Grows the key and value buffers to hold <paramref name="needed"/> rows: the reserve (64 rows without one) first, doubling after.</summary>
+    /// <summary>Grows the key and value buffers to hold <paramref name="needed"/> rows: the reserve (64 rows without one) first,
+    /// doubling after.</summary>
     private void Grow(IBackend be, int needed)
     {
-        int capacity = Math.Max(needed, _k is null ? (_reserveRows > 0 ? _reserveRows : InitialRows) : 2 * (int)_k.Shape[2]);
+        int first = _reserveRows > 0 ? _reserveRows : InitialRows;
+        int capacity = Math.Max(needed, _k is null ? first : 2 * (int)_k.Shape[2]);
         Tensor k = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
         Tensor v = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
         be.ResidentAllocateKv(k);
@@ -199,11 +206,12 @@ internal sealed class Qwen4AttentionCache : IDisposable
 
     private static long Bytes(Tensor? t) => t is null ? 0 : Tensor.ComputeByteSize(t.Shape, t.DType);
 
-    /// <summary>Grows the waiting hidden rows to hold <paramref name="needed"/>: the reserve (64 rows without one) first, doubling after. They never pass
-    /// <see cref="Qwen4Config.PendingRowsBound"/>: a call that would is the one that makes the indexer live.</summary>
+    /// <summary>Grows the waiting hidden rows to hold <paramref name="needed"/>: the reserve (64 rows without one) first, doubling after.
+    /// They never pass <see cref="Qwen4Config.PendingRowsBound"/>: a call that would is the one that makes the indexer live.</summary>
     private void GrowPending(IBackend be, int needed)
     {
-        int rows = Math.Max(needed, _pendingHidden is null ? (_pendingReserveRows > 0 ? _pendingReserveRows : InitialRows) : 2 * (int)_pendingHidden.Shape[2]);
+        int first = _pendingReserveRows > 0 ? _pendingReserveRows : InitialRows;
+        int rows = Math.Max(needed, _pendingHidden is null ? first : 2 * (int)_pendingHidden.Shape[2]);
         Tensor grown = new(new TensorShape(1, 1, rows, _hidden), DType.F32);
         be.ResidentAllocateKv(grown);
         int pending = Count;

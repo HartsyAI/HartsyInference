@@ -95,7 +95,7 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
             // Upstream LANCZOS-resizes the generated RGBA image to the requested size, in one RGBA resize (premultiplied, as Pillow does).
             if (plan.NeedsResize)
                 rgba = PilRgba.ResizeLanczos(rgba, generatedWidth, generatedHeight, plan.Width, plan.Height);
-            (byte[] rgb, byte[] alpha) = SplitRgba(rgba);
+            (byte[] rgb, byte[] alpha) = RgbaRecipeSupport.SplitRgba(rgba);
 
             // The model's own alpha; an all-opaque alpha is the same as no alpha.
             bool opaque = Array.TrueForAll(alpha, a => a == 255);
@@ -296,22 +296,6 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
             else source?.Dispose();
             throw;
         }
-    }
-
-    /// <summary>Splits an interleaved RGBA buffer into its RGB and alpha planes.</summary>
-    private static (byte[] Rgb, byte[] Alpha) SplitRgba(byte[] rgba)
-    {
-        int count = rgba.Length / 4;
-        byte[] rgb = new byte[count * 3];
-        byte[] alpha = new byte[count];
-        for (int i = 0; i < count; i++)
-        {
-            rgb[i * 3] = rgba[i * 4];
-            rgb[i * 3 + 1] = rgba[i * 4 + 1];
-            rgb[i * 3 + 2] = rgba[i * 4 + 2];
-            alpha[i] = rgba[i * 4 + 3];
-        }
-        return (rgb, alpha);
     }
 
     /// <inheritdoc/>

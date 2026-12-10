@@ -35,6 +35,39 @@ public static class Resample
             BuildWeights(srcW, dstW, a, antialias), BuildWeights(srcH, dstH, a, antialias), quantizeU8);
     }
 
+    /// <summary>Resizes interleaved 8-bit pixels by pixel-area averaging, as OpenCV <c>INTER_AREA</c> does for a shrink: each output pixel is the mean of the source
+    /// area it covers, partial pixels weighted by their overlap, rounded to the nearest 8-bit value (ties to even). An enlargement averages the one or two source pixels
+    /// under each output pixel, which is not what OpenCV's area mode does there (it falls back to bilinear); use <see cref="BicubicHwc8"/> to enlarge.</summary>
+    public static void AreaHwc8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH)
+    {
+        ValidateArgs(src.Length, srcW, srcH, dst.Length, dstW, dstH, channels);
+        double scaleX = (double)srcW / dstW, scaleY = (double)srcH / dstH;
+        double[] sums = new double[channels];
+        for (int oy = 0; oy < dstH; oy++)
+        {
+            double y0 = oy * scaleY, y1 = Math.Min((oy + 1) * scaleY, srcH);
+            for (int ox = 0; ox < dstW; ox++)
+            {
+                double x0 = ox * scaleX, x1 = Math.Min((ox + 1) * scaleX, srcW);
+                Array.Clear(sums);
+                double total = 0;
+                for (int y = (int)y0; y < Math.Ceiling(y1); y++)
+                {
+                    double weightY = Math.Min(y + 1, y1) - Math.Max(y, y0);
+                    for (int x = (int)x0; x < Math.Ceiling(x1); x++)
+                    {
+                        double weight = weightY * (Math.Min(x + 1, x1) - Math.Max(x, x0));
+                        long at = ((long)y * srcW + x) * channels;
+                        for (int c = 0; c < channels; c++) sums[c] += weight * src[(int)at + c];
+                        total += weight;
+                    }
+                }
+                long to = ((long)oy * dstW + ox) * channels;
+                for (int c = 0; c < channels; c++) dst[(int)to + c] = (byte)Math.Clamp((int)Math.Round(sums[c] / total, MidpointRounding.ToEven), 0, 255);
+            }
+        }
+    }
+
     /// <summary>Separable triangle (bilinear) resize of interleaved 8-bit pixels with PIL <c>BILINEAR</c> semantics,
     /// which is what torchvision <c>Resize</c> applies to PIL images: antialiased (kernel stretched by the downscale
     /// factor) when <paramref name="antialias"/> is set, half-pixel centers, border taps clipped and renormalized.
@@ -188,6 +221,11 @@ public static class Resample
     /// integer arithmetic as <see cref="LanczosPil8"/>. <c>Image.thumbnail</c> resizes this way too when its pre-shrink (<c>reducing_gap</c>) does not apply.</summary>
     public static void BicubicPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
         ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 2.0, static x => CubicKernel(x, -0.5));
+
+    /// <summary>PIL's <c>Image.resize(..., BILINEAR)</c> (the triangle filter, support 1, widened when shrinking) for interleaved 8-bit pixels, in the
+    /// same integer arithmetic as <see cref="LanczosPil8"/>. torchvision's <c>Resize</c> resizes a PIL image this way.</summary>
+    public static void BilinearPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 1.0, TriangleKernel);
 
     private static void ResizePil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
         (float Left, float Top, float Right, float Bottom) box, double supportRadius, Func<double, double> kernel)

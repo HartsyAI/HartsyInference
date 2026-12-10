@@ -58,7 +58,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Device-byte estimate of every non-expert matrix, computed once; -1 until first needed.</summary>
     private long _nonExpertDeviceBytes = -1;
-    private int _reservedContextTokens;
 
     private bool _disposed;
 
@@ -81,6 +80,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _r = _cfg.HcLowRank;
         _V = _cfg.VocabSize;
         _moe = new MoeFeedForward?[loaded.Config.NumLayers];
+        ReservedContextTokens = options.ReservedContextTokens;
     }
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
@@ -103,22 +103,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>Tokens each new state's attention caches are allocated for up front (the context placement reserved, see
-    /// <see cref="Qwen4Config.AttentionLayerReserveBytes"/>); 0 starts them small and grows by doubling.</summary>
-    public int ReservedContextTokens
-    {
-        get => _reservedContextTokens;
-        set
-        {
-            ArgumentOutOfRangeException.ThrowIfNegative(value);
-            _reservedContextTokens = value;
-        }
-    }
+    /// <see cref="Qwen4Config.AttentionLayerReserveBytes"/>), from <see cref="Qwen4LoadOptions.ReservedContextTokens"/>; 0 starts them
+    /// small and grows by doubling.</summary>
+    public int ReservedContextTokens { get; }
 
     /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
     /// device's live free memory: free VRAM less a reserve for activations, state and fragmentation, less the packed device bytes the
-    /// non-expert weights still have to upload. The engine sizes the cache with it; zero on the CPU, where the experts are already host
-    /// tensors and nothing uploads. Single-device loads only: it reads the first stage's backend and sums every layer's non-expert
-    /// bytes, so a layer split must size each stage's cache from that stage's own accounting instead.</summary>
+    /// non-expert weights still have to upload, less the attention caches the stage's layers preallocate for
+    /// <see cref="ReservedContextTokens"/> (allocated at a sequence's first step, so not yet out of the free figure). The engine sizes
+    /// the cache with it; zero on the CPU, where the experts are already host tensors and nothing uploads. Single-device loads only:
+    /// it reads the first stage's backend and sums every layer's non-expert bytes, so a layer split must size each stage's cache from
+    /// that stage's own accounting instead.</summary>
     public long ExpertOffloadBudgetBytes()
     {
         IBackend be = _layerBackends[0];
@@ -131,7 +126,22 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         long weightBytes = usage.WeightBytes >= 0 ? usage.WeightBytes : nonExpert;
         long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes));
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
-        return Math.Max(0, usage.FreeBytes - reserve - remainingDense);
+        int stageEnd = 0;
+        while (stageEnd < _layerBackends.Length && ReferenceEquals(_layerBackends[stageEnd], be)) stageEnd++;
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd));
+    }
+
+    /// <summary>Device bytes the full-attention layers of [<paramref name="start"/>, <paramref name="end"/>) preallocate for
+    /// <see cref="ReservedContextTokens"/>: one <see cref="Qwen4Config.AttentionLayerReserveBytes"/> each, as <see cref="NewState"/>
+    /// builds them.</summary>
+    internal long AttentionReserveBytes(int start, int end)
+    {
+        if (ReservedContextTokens == 0) return 0;
+        int layers = 0;
+        for (int i = start; i < end; i++)
+            if (!_cfg.IsLinear(i)) layers++;
+        return layers * Qwen4Config.AttentionLayerReserveBytes(ReservedContextTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
+            _cfg.IndexerBudget, _cfg.IndexerCompressRatio);
     }
 
     /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
@@ -373,7 +383,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
     }
 
-    /// <summary>Keeps each device stage's weights resident. Every stage's bytes must fit its device budget; all stages are checked before any
+    /// <summary>Keeps each device stage's weights resident. Every stage's bytes, with the attention caches its layers preallocate
+    /// (<see cref="AttentionReserveBytes"/>), must fit its device budget; all stages are checked before any
     /// upload, so a refusal names the stage and uploads nothing. The stage's matrices are recorded for <see cref="Dispose"/> before any upload,
     /// so a partial preload is still freed. A stage flagged in <see cref="Qwen4LoadOptions.OffloadedStages"/> keeps only its non-expert weights
     /// resident — its routed experts are governed by the <see cref="MoeExpertOffload"/> attached after the load. With
@@ -392,6 +403,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
+            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)
@@ -597,7 +609,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private float[] Run(int[] ids, List<float[]>? streams) => Project(Hidden(ids, streams), ids.Length);
 
     /// <summary>The final hidden rows after the output mixer, <c>[seq, hidden]</c> row-major, before <c>lm_head</c>. Full recompute over
-    /// <paramref name="ids"/>: a fresh state, so every row is computed from the whole sequence.</summary>
+    /// <paramref name="ids"/>: a fresh state, so every row is computed from the whole sequence. Its attention caches grow with the ids
+    /// rather than reserve <see cref="ReservedContextTokens"/>.</summary>
     public float[] Hidden(int[] ids) => Hidden(ids, null);
 
     /// <summary>Bytes the carried state of a <paramref name="tokens"/>-long sequence holds: per token, the attention keys and values, the
@@ -619,7 +632,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>A sequence's carried state, empty: nothing processed, every layer's history at its initial value.</summary>
-    internal Qwen4DecodeState NewState()
+    /// <param name="reserve">Allocate the attention caches for <see cref="ReservedContextTokens"/>; a one-off recompute passes false,
+    /// so it never holds a second reserve beside the sequence's own.</param>
+    internal Qwen4DecodeState NewState(bool reserve = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         Qwen4DecodeState st = new(_cfg.NumLayers);
@@ -635,7 +650,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             else
             {
                 ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
-                    ReservedContextTokens);
+                    reserve ? ReservedContextTokens : 0);
             }
             if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
         }
@@ -856,7 +871,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
-        using Qwen4DecodeState fresh = NewState();
+        using Qwen4DecodeState fresh = NewState(reserve: false);
         return Advance(fresh, ids, streams);
     }
 

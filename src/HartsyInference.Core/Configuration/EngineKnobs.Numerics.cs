@@ -184,6 +184,11 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> F5Graph =
         Bool("numerics.f5Graph", false, KnobScope.Runtime, KnobDomain.Numerics, "Enables the experimental F5-TTS DiT CUDA-graph capture; replay currently throws ILLEGAL_ADDRESS, keep off.");
 
+    /// <summary>Casts fp8 weights to BF16 through the old F16 and F32 staging ladder instead of the in-place route on a card without native
+    /// fp8 (SM 8.0 to 8.7). Same output bits; for A/B of memory and speed on one build.</summary>
+    public static readonly Knob<bool> Fp8CastLadder =
+        Bool("numerics.fp8CastLadder", false, KnobScope.Construction, KnobDomain.Numerics, "Casts fp8 weights to BF16 through the old F16/F32 staging ladder instead of in place (same bits; A/B only).");
+
     /// <summary>Quantizes fp8 activations with the checkpoint's .input_scale rather than a per-call absmax; changes numerics.</summary>
     public static readonly Knob<bool> Fp8StaticInputScale =
         Bool("numerics.fp8StaticInputScale", true, KnobScope.Construction, KnobDomain.Numerics, "Quantizes fp8 activations with the checkpoint's .input_scale rather than a per-call absmax; changes numerics.");
@@ -195,6 +200,12 @@ public static partial class EngineKnobs
     /// <summary>Opts LLM decode into the captured CUDA-graph step (greedy, non-JSON, dense GQA only) over the eager loop.</summary>
     public static readonly Knob<bool> GraphDecode =
         Bool("numerics.graphDecode", false, KnobScope.Runtime, KnobDomain.Numerics, "Opts LLM decode into the captured CUDA-graph step (greedy, non-JSON, dense GQA only) over the eager loop.");
+
+    /// <summary>Experimental, off by default: a MiniMax-H3 chain conditions each later segment's carried head on the previous
+    /// segment's own final video latents instead of VAE-encoding the decoded tail again, which skips that encode and its encoder
+    /// upload. A numerics change (the head skips a decode and encode round trip); the soundtrack carry is unchanged.</summary>
+    public static readonly Knob<bool> H3ChainCarryLatents =
+        Bool("numerics.h3ChainCarryLatents", false, KnobScope.Runtime, KnobDomain.Numerics, "Experimental: a MiniMax-H3 chain carries the previous segment's video latents into the next segment's head instead of re-encoding the decoded tail; skips that VAE encode, changes output.");
 
     /// <summary>Kill-switch for grouped resident-int8 Linears sharing one activation rotate+quant pass across projections.</summary>
     public static readonly Knob<bool> GroupedLinear =

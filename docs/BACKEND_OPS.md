@@ -332,6 +332,21 @@ coordinate row is read; `GridSpec.Cube(r, 4, 1)` is TRELLIS's `[batch, d, h, w]`
 `channels · Depth · Height · Width` F32 elements (`[1, C, D, H, W]` or `[C, D, H, W]`), features `[voxels, channels]`, coordinates
 I32. Coordinates are range-checked (and, for the scatter, checked for repeated cells) when their host bytes are current.
 
+## InterpolateBilinear2D, GridSample2D
+
+```
+InterpolateBilinear2D  out[n, c, oy, ox] = in[n, c] at (sy, sx)     sy = oy · (H − 1) / (Ho − 1) with alignCorners, else (oy + 0.5) · H / Ho − 0.5
+GridSample2D           out[n, c, i, j]   = in[n, c] at grid[n, i, j] = (x, y), times weights[n, i, j] when given
+```
+
+Both read the four pixels around the position and weigh them by distance. The resize clamps the pixels to the edge. The grid sample follows
+its `GridSampleSpec`: positions in pixels or in PyTorch's two normalized forms, and outside the input either zeros corner by corner
+(`Zeros`, also torchvision's `deform_conv2d` rule) or the position clamped onto the input first (`Border`). A NaN position samples zero.
+
+Reference: the `IBackend.InterpolateBilinear2D` default body and `GridSampleReference.Apply`. Contract: `GridSampleContract.Validate`. F32, `[N, C, H, W]`
+input and output, `[N, Ho, Wo, 2]` grid. The CUDA kernels round every multiply and add as the host does, in its order, so the rule is byte
+equality (`--op resample`, `Resample2dCudaTests`).
+
 ## NeighborhoodAttention
 
 ```
@@ -577,6 +592,7 @@ Every implementation of these ops:
 | `TopKGuidedLogits` | reference | `topk_guided_logits.ptx` (`topk_guided_logits_f32`, rows up to 16448 wide) | reference |
 | `GatherRows`, `ScatterAddRows`, `GatherAddRows` | reference | `row_index.ptx` (`gather_rows_f32`, `scatter_add_rows_f32`, `gather_add_rows_f32`) | reference (`TryGatherRowsResident` copies resident rows) |
 | `GridScatter`, `GridGather` | reference | `grid_scatter_f32`, `grid_gather_f32` | reference |
+| `InterpolateBilinear2D`, `GridSample2D` | reference | `resample2d.ptx` (`interpolate_bilinear2d_f32`, `grid_sample2d_f32`) | reference |
 | `NeighborhoodAttention` | reference | `neighborhood_attention.ptx` (`neighborhood_attention_f32`, `_tiled8x8_f32`, `_tiled4x8_f32`) | reference |
 | `BlockSparseAttention` | reference | `block_sparse_attention.ptx` (`bsa_means_f32/bf16`, `bsa_select`, `bsa_attend_<f32\|bf16>_d16/32/64/128`) | `block_sparse_means_f32/bf16`, `block_sparse_select`, `block_sparse_attend_*` |
 | `FakeQuantizeUniform` | reference | `point_ops.ptx` (`fake_quantize_uniform_f32`) | reference |

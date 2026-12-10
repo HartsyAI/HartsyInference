@@ -26,17 +26,21 @@ public sealed class DuoBlockStream
     private readonly DuoVideoStreamDecoder _videoDecoder;
     private readonly DuoAudioStreamDecoder _audioDecoder;
     private readonly Func<DuoCodecKind, IDisposable>? _decodeScope;
+    private readonly Func<bool>? _releaseOnOutOfVram;
     private bool _ended;
 
     /// <param name="reference">The portrait latent grid: one frame at the output size over 16.</param>
     /// <param name="sharedRows">Rows of the shared Intent span the prefill commits.</param>
     /// <param name="decodeScope">Opened before a call that runs a decoder and disposed after it (see <see cref="DuoSession"/>); null runs the
     /// decoders as they are.</param>
+    /// <param name="releaseOnOutOfVram">Called when a block or a decode runs out of device memory: true when it freed what the caller held beyond
+    /// the per-call route, and the call is then retried once.</param>
     public DuoBlockStream(MiniMaxH3Transformer transformer, IBackend backend, MiniMaxH3Config config, DuoGrid reference, int sharedRows,
         DuoRopePolicy rope, DuoStreamCache cache, DuoVideoStreamDecoder video, DuoAudioStreamDecoder audio,
-        Func<DuoCodecKind, IDisposable>? decodeScope = null)
+        Func<DuoCodecKind, IDisposable>? decodeScope = null, Func<bool>? releaseOnOutOfVram = null)
     {
         _decodeScope = decodeScope;
+        _releaseOnOutOfVram = releaseOnOutOfVram;
         ArgumentNullException.ThrowIfNull(transformer);
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sharedRows);
@@ -84,17 +88,22 @@ public sealed class DuoBlockStream
         }
         _chunks.PlaceBlock(block, input);
         long start = Stopwatch.GetTimestamp();
-        (float[] rows, float[] audioRows) = _chunks.GenerateBlock(block, bodyText, noiseVideo, noiseAudio, steps, shift, onStep, cancel, renoise);
+        Action<int>? blockStep = DuoOutOfVramRetry.Forward(onStep);
+        (float[] rows, float[] audioRows) = DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"block {block}",
+            () => _chunks.GenerateBlock(block, bodyText, noiseVideo, noiseAudio, steps, shift, blockStep, cancel, renoise));
         double denoise = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         start = Stopwatch.GetTimestamp();
         IReadOnlyList<DuoDecodedBlock> video;
         using (Tensor chunk = DuoSession.UnpackChunk(rows, _video, _config, block))
         {
-            video = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Video, _videoDecoder.NextChunkDecodes, () => _videoDecoder.OnChunk(chunk));
+            video = Decode(DuoCodecKind.Video, _videoDecoder.NextChunkDecodes, () => _videoDecoder.OnChunk(chunk));
         }
-        float[] audio = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Audio, _audioDecoder.NextCallDecodes, () => _audioDecoder.OnBlock(audioRows));
+        float[] audio = Decode(DuoCodecKind.Audio, _audioDecoder.NextCallDecodes, () => _audioDecoder.OnBlock(audioRows));
         return new DuoStreamOutput(video, audio, denoise, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
     }
+
+    private T Decode<T>(DuoCodecKind kind, bool decodes, Func<T> call) =>
+        DuoOutOfVramRetry.Run(_releaseOnOutOfVram, $"{kind} decode", () => DuoDecodeScope.Run(_decodeScope, kind, decodes, call));
 
     /// <summary>Publishes what the decoders still hold (the last block's video). Ends the stream.</summary>
     public DuoStreamOutput End()
@@ -105,8 +114,8 @@ public sealed class DuoBlockStream
         }
         _ended = true;
         long start = Stopwatch.GetTimestamp();
-        IReadOnlyList<DuoDecodedBlock> video = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Video, _videoDecoder.EndDecodes, _videoDecoder.End);
-        float[] audio = DuoDecodeScope.Run(_decodeScope, DuoCodecKind.Audio, _audioDecoder.NextCallDecodes, _audioDecoder.End);
+        IReadOnlyList<DuoDecodedBlock> video = Decode(DuoCodecKind.Video, _videoDecoder.EndDecodes, _videoDecoder.End);
+        float[] audio = Decode(DuoCodecKind.Audio, _audioDecoder.NextCallDecodes, _audioDecoder.End);
         return new DuoStreamOutput(video, audio, 0, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
     }
 

@@ -53,7 +53,25 @@ public static class MiniMaxH3Rope
         int perAxis = invFreq.Length;
 
         Tensor cos = new Tensor(new TensorShape(seq, headDim), DType.F32);
-        Tensor sin = new Tensor(new TensorShape(seq, headDim), DType.F32);
+        Tensor? sin = null;
+        try
+        {
+            sin = new Tensor(new TensorShape(seq, headDim), DType.F32);
+            Fill(cos, sin, positionIds, invFreq, seq, headDim, axes, half, perAxis);
+        }
+        catch
+        {
+            // Neither table reaches the caller when the second allocation or a host buffer fails.
+            sin?.Dispose();
+            cos.Dispose();
+            throw;
+        }
+        return (cos, sin);
+    }
+
+    private static void Fill(Tensor cos, Tensor sin, double[] positionIds, float[] invFreq, int seq, int headDim, int axes,
+        int half, int perAxis)
+    {
         unsafe
         {
             float* pc = (float*)cos.DataPointer;
@@ -81,6 +99,5 @@ public static class MiniMaxH3Rope
                 }
             }
         }
-        return (cos, sin);
     }
 }

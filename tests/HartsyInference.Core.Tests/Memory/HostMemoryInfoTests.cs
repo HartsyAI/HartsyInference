@@ -44,6 +44,62 @@ public sealed class HostMemoryInfoTests : IDisposable
     }
 
     [Fact]
+    public void V2_AnonymousRoom_LeavesFilePagesOut_AndCountsShmem()
+    {
+        // 58 GiB limit; 20 GiB anon + 2 GiB shmem, and 30 GiB of file pages (15 of them active, so the working-set figure charges them):
+        // 58 - (20 + 2) = 36 GiB, against 58 - (52 - 15 inactive) = 21 GiB for the working-set reading.
+        Directory.CreateDirectory(_root);
+        File.WriteAllText(Path.Combine(_root, "memory.max"), $"{58 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.current"), $"{52 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.stat"),
+            $"anon {20 * GiB}\nfile {30 * GiB}\nshmem {2 * GiB}\ninactive_file {15 * GiB}\nactive_file {15 * GiB}\n");
+        Assert.Equal(36 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/\n"));
+        Assert.Equal(21 * GiB, HostMemoryInfo.CgroupAvailableBytes(_root, "0::/\n"));
+    }
+
+    [Fact]
+    public void V2_AnonymousRoom_TheTightestAncestorWins_AndNoLimitOrNoStatIsNull()
+    {
+        WriteV2(_root, $"{64 * GiB}", 44 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice"), $"{12 * GiB}", 8 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice", "app"), "max", 8 * GiB, 0);
+        // WriteV2 puts everything charged in anon: the slice leaves 12 - 8 = 4 GiB, the root 64 - 44 = 20.
+        Assert.Equal(4 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/slice/app\n"));
+
+        string noStat = Path.Combine(_root, "nostat");
+        Directory.CreateDirectory(noStat);
+        File.WriteAllText(Path.Combine(noStat, "memory.max"), $"{2 * GiB}\n");
+        File.WriteAllText(Path.Combine(noStat, "memory.current"), "1\n");
+        Assert.Equal(20 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/nostat\n"));
+
+        string unlimited = Path.Combine(_root, "unlimited");
+        WriteV2(unlimited, "max", 40 * GiB, 0);
+        Assert.Equal(20 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/unlimited\n"));
+    }
+
+    [Fact]
+    public void V1_AnonymousRoom_UsesTotalRssAndTotalShmem()
+    {
+        WriteV1(Path.Combine(_root, "memory"), 32 * GiB, 30 * GiB, $"rss 1\ntotal_rss {10 * GiB}\ntotal_shmem {2 * GiB}\ntotal_inactive_file {6 * GiB}\n");
+        Assert.Equal(20 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "12:memory:/\n"));
+        Assert.Equal(8 * GiB, HostMemoryInfo.CgroupAvailableBytes(_root, "12:memory:/\n"));
+    }
+
+    [Fact]
+    public void AnonymousRoom_IsReadLiveOnLinuxAndNullElsewhere()
+    {
+        long? room = HostMemoryInfo.AnonymousRoomBytes();
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Null(room);
+        }
+        else if (room is long left && HostMemoryInfo.TotalBytes() is long total)
+        {
+            Assert.InRange(left, 0, total);
+        }
+    }
+
+    [Fact]
     public void V2_NoLimitAnywhere_IsNull()
     {
         WriteV2(_root, "max", 40 * GiB, 0);

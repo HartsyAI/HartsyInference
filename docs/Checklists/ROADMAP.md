@@ -28,6 +28,7 @@ collectives are described in [MULTI_GPU.md](../MULTI_GPU.md). Remaining work:
 Benchmark infrastructure already exists in [benchmarks](../../benchmarks/README.md).
 
 - [ ] Refresh matched baselines across consumer, Ada, A100, and Hopper hardware.
+- [ ] Flux-family presets without a pooled vector (LongCat-Image, Ovis-Image) run the F32 block loop because the damped F16 loop goes non-finite on the released LongCat weights at sigma 0.85 and below (finite at 0.9 and above, deterministic, about 1.6x faster per forward when it works); the overflowing tensor is not found ([TROUBLESHOOTING](TROUBLESHOOTING.md)).
 - [ ] General/packed variable-length attention; audit existing attention paths before designing another kernel.
 - [ ] `flash_attn_f16` at head dim 256 runs 122 TFLOPS on a 4090 (2.93 ms at Ideogram 4's 18×4400² shape) against
   FlashAttention-2's 143: every warp stalls through its softmax phase at once. Next rung is a warp ping-pong (FA3-style)
@@ -128,6 +129,10 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Wan 2.2 TI2V-5B to ComfyUI parity (warm 6.6 s vs 4.5 s at 512×320, 25 f, 20 steps on a 4090). The gap is the
   denoise: GEMMs already run near the card's F16 rate, and ~1.5 s per generation is per-op glue across ~330 ops per
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
+- [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
+  camera solve, a splat rasteriser, 3DGS training, guided rings 2 to 4 and the Stage 2 polish are not ported
+  ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)). On hold: the DA3 camera-pose check failed on 2026-12-09
+  ([plan and result](../Research/H3_SPLAT_HALF_PLAN.md)).
 - [ ] Pixel-space tiled VAE encode: reproduce the documented BF16 CUDA crash at 1536² SDXL img2img.
   VaeTiledEncoder exists but production wiring was reverted; a source-only dtype fix is not a working feature.
 
@@ -208,13 +213,14 @@ with its first consumer and is removed here once it ships.
   - bounded per-frame streaming with cancellation and cleanup;
   - the OpenCV camera convention;
   - `.npy`/JSON for the CLI and base64 arrays for the API.
-- [ ] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers`.
+- [x] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers` (Qwen-Image-Layered, #1677 and #1681; run status in `MODEL_STATUS_IMAGE.md`).
   - Layers run back to front with straight alpha; `Rgb`/`Alpha` stay the composite.
   - Resize and crop apply to every layer.
   - Background removal, refiner, recomposite and crop-to-mask are refused.
 - [x] A ByT5-small text preset and a byte tokenizer: Hunyuan-Image-2.1 glyphs (`infra/byt5`; real-weight check
   pending). Hunyuan-Video-1.5 reuses them in P8.
-- [ ] A Stable Audio CFG path, a v-prediction EDM sampler and the `seconds_start` timing token: Open 1.0, then 3.
+- [x] A Stable Audio CFG path, a v-prediction EDM sampler and the `seconds_start` timing token: Open 1.0 (#1743, `MODEL_STATUS_AUDIO.md`).
+- [ ] Stable Audio 3 on the same owners, with its T5Gemma2 conditioner.
 - [ ] A generalized `ControlNetBaseModel`/`DetectMode` (the extension mirror included) and a ComfyUI `model_patches`
   loader: SD3.5 ControlNet, DiffSynth, USO, T2I-Adapter, MiniMax-H3 Fun ControlNet.
 - [ ] An SD2 path: SD2.1, unCLIP, Lotus and SDPose.
@@ -224,8 +230,10 @@ with its first consumer and is removed here once it ships.
   - `.ckpt` loading through the safe-pickle parser.
 - [ ] Generalize `AnimaConfig`/`AnimaTransformer` into a Cosmos MiniTrainDIT with an optional `llm_adapter`, a T5-11B
   path and 14B: Cosmos-Predict2 and Anima-LLLite.
-- [ ] `IBackend.GridSample2D` (bilinear; zeros/border padding; align_corners), with host and CUDA paths. Consumers: RIFE,
-  FILM, RAFT/void-model and the Hunyuan3D-2.1 paint stage.
+- [x] `IBackend.GridSample2D` (bilinear; zeros/border padding; align_corners or pixel positions), with host and CUDA paths. First
+  consumer: BiRefNet's deformable convolution. Planned consumers: RIFE, FILM, RAFT/void-model and the Hunyuan3D-2.1 paint stage.
+- [x] BiRefNet on CUDA close to PyTorch's speed: the Swin window moves, the deformable sampling and every bilinear resize are device ops (#1759;
+  it took 18 to 20 s an image before). Still open: `GridSample2D` and the bilinear resize on the device in Vulkan, which runs both on the host.
 - [ ] ViT 2D RoPE, QK-norm and view-grouped alternating attention, consumed by Depth-Anything-3 and DINOv3.
   - DINOv3 ViT-L/16 patch RoPE is in `Vision/Dinov3` (a 448 px encoder with real-weight parity). Still open: QK-norm,
     view-grouped attention and Depth-Anything-3.

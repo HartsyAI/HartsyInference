@@ -35,11 +35,21 @@ ImageResult image = await engine.Images.GenerateAsync(
 Services include Images, Text, Video, Speech, Transcribe, Music, Vision, Mesh, World, Restore,
 VoiceConversion, Fx, and Embeddings. Inspect the service interfaces for their request/result contracts.
 
+Music covers songs, instrumentals and sound effects: ACE-Step, YuE, YuE2, HeartMuLa, MiniMax Music 3, MusicGen, AudioGen,
+Stable Audio Open Small and Stable Audio Open 1.0. Status per model is in
+[audio status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md).
+
 Transcribe handles audio longer than one model window. Whisper, distil-Whisper, whisper-streaming, Moonshine and Kyutai
 split the clip at silences into windows, decode each one, and join the text. Timestamps are offset onto the clip
 timeline. `TranscriptResult` reports `Duration` and `WindowCount`. For these windowed models, clips longer than
 `vram.transcribeMaxSeconds` (default 7200) are refused with a named error. SheetSage2 windows internally and has no
 such cap.
+
+Vision covers detection, segmentation, depth, embeddings and foreground mattes. `hartsy vision photo.jpg -m birefnet` writes the
+subject with a soft alpha channel. There are 16 BiRefNet checkpoints, among them `birefnet-matting`, `birefnet-portrait`,
+`birefnet-hr` (2048 px) and the small `birefnet-lite`; `rmbg` and `rmbg3` are the Bria models. On an RTX 3060 a `birefnet` cutout
+takes about 0.6 s with the default settings (TF32), close to PyTorch; Vulkan takes 12 to 15 s.
+See [vision status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md).
 
 ## CLI and HTTP
 
@@ -69,6 +79,8 @@ Video supports preflight at POST /v1/native/video/plan and SSE generation at POS
 Plans govern compatibility, artifacts, defaults, and release gates before loading weights. H3 expansion
 features remain subject to their individual
 [release gates](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md#minimax-h3).
+`hartsy video --preset h3-splat-orbit --init-image subject.png -m minimax-h3` runs ring 1 of H3-Image-to-Splat: a matted
+360-degree orbit of the subject (frames, `rgba/` mattes, nominal `cameras.json`), not a splat.
 
 ## HairDeck: hair cards from one image
 

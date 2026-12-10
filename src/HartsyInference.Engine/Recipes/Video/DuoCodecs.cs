@@ -25,6 +25,9 @@ internal sealed record DuoCodecs(Func<IBackend, DuoVideoStreamDecoder> Video, Fu
     /// <summary>Bytes of the larger decoder's weights: what one placement holds, since each decoder is placed on its own.</summary>
     public long PlacedBytes() => Math.Max(Bytes(VideoWeights()), Bytes(AudioWeights()));
 
+    /// <summary>The smaller decoder's weights: what an audio decode places beside a resident video decoder.</summary>
+    public long OtherBytes() => Math.Min(Bytes(VideoWeights()), Bytes(AudioWeights()));
+
     /// <summary>Bytes of the largest single codec weight: what a decode that uploads its weights per call holds of them at once.</summary>
     public long LargestWeightBytes() => Weights().Select(ByteCount).DefaultIfEmpty(0).Max();
 

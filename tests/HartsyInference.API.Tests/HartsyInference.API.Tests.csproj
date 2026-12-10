@@ -54,4 +54,7 @@
     <ProjectReference Include="..\..\src\HartsyInference.API\HartsyInference.API.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
+  </ItemGroup>
 </Project>

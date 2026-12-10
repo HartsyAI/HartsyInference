@@ -63,6 +63,11 @@ public static class ModelArchitectureDetector
         (ModelArchitecture.MossImage, k =>
             CheckpointConverters.MossImageCheckpointConverter.MatchesByKeys(k.Keys)),
 
+        // ── Ovis-Image before Flux.1: the same double/single layout, told apart by gated MLPs and the text norm ─
+        (ModelArchitecture.OvisImage, k =>
+            k.HasPrefixAfterOptional("model.diffusion_model.", "double_blocks.0.img_mlp.gate_proj.") &&
+            k.HasPrefixAfterOptional("model.diffusion_model.", "txt_norm.")),
+
         // ── Flux.2 before Flux.1 (Flux.2 modulation keys are distinctive) ─
         (ModelArchitecture.Flux2, k =>
             k.HasPrefixAfterOptional("model.diffusion_model.", "double_stream_modulation_img.")),
@@ -132,13 +137,58 @@ public static class ModelArchitectureDetector
     /// block modulation and output head) would otherwise depend on which shard was picked.</para></remarks>
     public static ModelArchitecture DetectFromFile(string checkpointPath)
     {
-        KeySet keys = new KeySet(HfCheckpointDirectory.IndexedTensorNames(checkpointPath) ?? CheckpointHeader.Read(checkpointPath).Descriptors.Keys);
+        IReadOnlyCollection<string>? indexed = HfCheckpointDirectory.IndexedTensorNames(checkpointPath);
+        CheckpointHeader? header = indexed is null ? CheckpointHeader.Read(checkpointPath) : null;
+        KeySet keys = new KeySet(indexed ?? header!.Descriptors.Keys);
+        if (header is not null && IsLongCatImage(keys, header.Descriptors))
+        {
+            Logs.Debug("ModelArchitectureDetector: matched LongCatImage by layout and text width.");
+            return ModelArchitecture.LongCatImage;
+        }
         if (IsMingImage(keys, checkpointPath))
         {
             Logs.Debug("ModelArchitectureDetector: matched MingImage by identity and layout.");
             return ModelArchitecture.MingImage;
         }
         return DetectRules(keys);
+    }
+
+    /// <summary>Width of LongCat-Image's text features: Qwen2.5-VL-7B's hidden size, the input width of its context embedder.</summary>
+    private const int LongCatTextWidth = 3584;
+
+    /// <summary>LongCat-Image is Flux blocks with no pooled-text or guidance embedder, which names no key of its own: several other
+    /// families share those key sets (HunyuanImage 2.1's BFL layout; Bria 3.2 and FIBO's diffusers <c>time_embed</c>). So it is told only
+    /// from a header that gives the text-input width, 3584, together with the layout, and never from key names alone.</summary>
+    /// <remarks>BFL: <c>double_blocks</c>, <c>single_blocks</c> and <c>time_in</c> with <c>txt_in.weight</c> 3584 wide and none of
+    /// <c>vector_in</c>, <c>guidance_in</c>, <c>distilled_guidance_layer</c>, <c>txt_norm</c> (Ovis-Image), <c>byt5_in</c> or a token
+    /// refiner (HunyuanImage). diffusers: <c>transformer_blocks</c>, <c>single_transformer_blocks</c>, <c>time_embed</c> without
+    /// <c>time_text_embed</c>, <c>context_embedder.weight</c> 3584 wide.</remarks>
+    private static bool IsLongCatImage(KeySet keys, IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
+    {
+        bool bfl = keys.HasPrefixAfterOptional("model.diffusion_model.", "double_blocks.")
+            && keys.HasPrefixAfterOptional("model.diffusion_model.", "single_blocks.")
+            && keys.HasPrefixAfterOptional("model.diffusion_model.", "time_in.")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "vector_in.")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "guidance_in.")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "distilled_guidance_layer.")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "txt_norm.")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "byt5_in.")
+            && !keys.HasPrefixAfterOptional("model.diffusion_model.", "txt_in.individual_token_refiner.");
+        bool diffusers = keys.HasPrefix("transformer_blocks.") && keys.HasPrefix("single_transformer_blocks.")
+            && keys.HasPrefix("time_embed.timestep_embedder.") && !keys.HasPrefix("time_text_embed.");
+        if (!bfl && !diffusers)
+        {
+            return false;
+        }
+        string[] inputs = bfl ? ["txt_in.weight", "model.diffusion_model.txt_in.weight"] : ["context_embedder.weight"];
+        foreach (string name in inputs)
+        {
+            if (descriptors.TryGetValue(name, out SafeTensorDescriptor? descriptor))
+            {
+                return descriptor.Shape.Rank == 2 && descriptor.Shape[1] == LongCatTextWidth;
+            }
+        }
+        return false;
     }
 
     /// <summary>Ming-Image identity is positive and metadata-based, never a tensor-name guess: the single file's safetensors
