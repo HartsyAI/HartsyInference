@@ -1475,12 +1475,13 @@ public sealed partial class TextService : ITextService, IDisposable
         Qwen4LoadOptions options = new()
         {
             ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null,
-            ReservedContextTokens = contextTokens,
+            ReservedContextTokens = contextTokens, ContextSetByUser = ContextSetByUser,
         };
         try
         {
             SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, placement, options);
             slot.SsmModel = ssm;
+            Logs.Info($"[TextService] {((Qwen4SsmModel)ssm.Model).Trunk.DescribeContextReserve()}");
             slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
 
             MoeExpertOffload?[] stageOffloads = new MoeExpertOffload?[plan.Count];
@@ -1984,8 +1985,9 @@ public sealed partial class TextService : ITextService, IDisposable
             SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext) : null;
             bool qwen4Resident = residentQwen4 is not null;
             slot.SsmModel = residentQwen4 ?? (qwen4
-                ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext })
+                ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser })
                 : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend));
+            if (slot.SsmModel.Model is Qwen4SsmModel qwen4Model) Logs.Info($"[TextService] {qwen4Model.Trunk.DescribeContextReserve()}");
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
@@ -2105,10 +2107,16 @@ public sealed partial class TextService : ITextService, IDisposable
         TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true);
 
-    /// <summary>Tokens the plan sizes the KV cache for: this request's prompt (about three characters a token) and output, and
-    /// never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves later, longer requests too.</summary>
-    private static int PlannedContextTokens(TextRequest request)
+    /// <summary>Whether the load's context is the user's <c>vram.textContextTokens</c> rather than planned from the loading request.</summary>
+    private static bool ContextSetByUser => EngineKnobs.TextContextTokens.Value > 0;
+
+    /// <summary>Tokens the plan sizes the KV cache for: <c>vram.textContextTokens</c> when set; otherwise this request's prompt (about three
+    /// characters a token) and output, and never less than <see cref="TextPlacementPlanner.MinContextTokens"/>, since the loaded model serves
+    /// later, longer requests too.</summary>
+    internal static int PlannedContextTokens(TextRequest request)
     {
+        int set = EngineKnobs.TextContextTokens.Value;
+        if (set > 0) return set;
         long chars = (request.SystemPrompt?.Length ?? 0) + request.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
         long tokens = chars / 3 + 64 + Math.Max(0, request.MaxTokens);
         return (int)Math.Clamp(tokens, TextPlacementPlanner.MinContextTokens, 1 << 20);
@@ -2204,7 +2212,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The options of a single-device resident qwen4exp load: every weight resident and preloaded, the attention caches reserved for
     /// <paramref name="reservedContext"/>. Nothing for the image tower, which loads on the first image.</summary>
     internal static Qwen4LoadOptions Qwen4ResidentLoadOptions(int reservedContext) =>
-        new() { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext };
+        new() { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser };
 
     /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
     /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees

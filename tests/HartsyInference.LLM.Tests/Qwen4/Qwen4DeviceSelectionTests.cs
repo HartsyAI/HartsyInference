@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
 using Xunit;
@@ -54,6 +55,26 @@ public sealed class Qwen4DeviceSelectionTests
         { 8, [1, 9, 2, 30, 1, 1, 20] },                     // uneven turns: a multi-turn conversation's appends
         { 8, [.. Enumerable.Repeat(1, 64)] },               // every row its own step
     };
+
+    /// <summary>The exact mode (<c>numerics.sdpaNoTf32</c>) builds the model on the reference route, whose attention is the pre-selection route's;
+    /// the default builds it on the device route.</summary>
+    [Fact]
+    public void ExactKnob_SelectsTheReferenceRoute()
+    {
+        using CpuBackend backend = new();
+        KnobStore.Set(EngineKnobs.SdpaNoTf32, false);
+        using (Qwen4Model plain = Qwen4Model.Load(ModelDir, backend)) Assert.False(plain.HostSelection);
+        KnobStore.Set(EngineKnobs.SdpaNoTf32, true);
+        try
+        {
+            using Qwen4Model exact = Qwen4Model.Load(ModelDir, backend);
+            Assert.True(exact.HostSelection);
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.SdpaNoTf32);
+        }
+    }
 
     [Theory]
     [MemberData(nameof(Plans))]
@@ -132,6 +153,27 @@ public sealed class Qwen4DeviceSelectionTests
         for (int t = 100; t < ids.Length; t++) small.Advance(st, ids[t..(t + 1)], null);
         Assert.Equal(generations, st.Layers.Select(l => l.Attention?.Generation ?? -1));
         Assert.All(st.Layers, l => Assert.True(l.Attention is null || l.Attention.Keys.Shape[2] == tokens, "the cache is not the planned size"));
+    }
+
+    /// <summary>A reserve the user set (<c>vram.textContextTokens</c>) holds a prompt that fills it to the last few tokens: no reply allowance is
+    /// added on top, so a request within it is never re-planned. The planned reserve keeps its allowance; a prompt past either is planned at
+    /// its own size.</summary>
+    [Fact]
+    public void Cpu_AUserSetReserve_HoldsEveryRequestWithinIt()
+    {
+        using IBackend cpu = new CpuBackend();
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(ModelDir, "config.json"))).NumLayers;
+        using Qwen4Model user = Qwen4Model.Load(ModelDir, LlmPlacement.Single(cpu, layers),
+            new Qwen4LoadOptions { ReservedContextTokens = 32768, ContextSetByUser = true });
+        using Qwen4Model planned = Qwen4Model.Load(ModelDir, LlmPlacement.Single(cpu, layers), new Qwen4LoadOptions { ReservedContextTokens = 32768 });
+        Assert.Equal(32768, user.PlanSequenceContext(31000, 0));
+        Assert.Equal(32768, user.PlanSequenceContext(31000, 1700));
+        Assert.Equal(32768, user.PlanSequenceContext(32760, 0));
+        // Past the reserve: the prompt, a 2,048-token reply allowance and 8, to a multiple of 1,024.
+        Assert.Equal(33792, planned.PlanSequenceContext(31000, 0));
+        Assert.Equal(35840, user.PlanSequenceContext(32761, 0));
+        Assert.Contains("set by vram.textContextTokens", user.DescribeContextReserve());
+        Assert.Contains("planned from the loading request", planned.DescribeContextReserve());
     }
 
     private static void AssertClose(float[] want, float[] got, float tolerance, string what)
