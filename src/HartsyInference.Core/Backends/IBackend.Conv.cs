@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
 
@@ -31,6 +32,8 @@ public partial interface IBackend
     static unsafe void BuildPaddedFramesReference(Tensor padded, Tensor input, Tensor? cache, int zeroPad,
         bool replicateFirst = false, int padH = 0, int padW = 0, bool reflectSpatial = false)
     {
+        if (padded.DType != DType.F32 || input.DType != DType.F32 || (cache is not null && cache.DType != DType.F32))
+            throw new ArgumentException($"The host BuildPaddedFrames takes F32 operands; got padded={padded.DType}, input={input.DType}, cache={cache?.DType}.", nameof(input));
         int paddedT = (int)padded.Shape[0], cIn = (int)padded.Shape[1];
         int h = (int)input.Shape[3], w = (int)input.Shape[4];
         int hp = h + 2 * padH, wp = w + 2 * padW;
@@ -99,8 +102,10 @@ public partial interface IBackend
     unsafe void ConvTranspose2d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int strideH, int strideW, int padH, int padW)
     {
-        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32)
-            throw new NotSupportedException($"ConvTranspose2d default fallback only supports F32 — got input={input.DType}, output={output.DType}, weight={weight.DType}.");
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
+            throw new NotSupportedException($"ConvTranspose2d default fallback only supports F32 — got input={input.DType}, output={output.DType}, weight={weight.DType}, bias={bias?.DType}.");
         if (input.Shape.Rank != 4 || output.Shape.Rank != 4 || weight.Shape.Rank != 4)
             throw new ArgumentException($"ConvTranspose2d requires 4D tensors; got input {input.Shape}, output {output.Shape}, weight {weight.Shape}.");
 
@@ -171,8 +176,10 @@ public partial interface IBackend
     unsafe void Conv3d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int strideD, int strideH, int strideW, int padD, int padH, int padW)
     {
-        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32)
-            throw new NotSupportedException($"Conv3d default fallback only supports F32 — got input={input.DType}, output={output.DType}, weight={weight.DType}.");
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
+            throw new NotSupportedException($"Conv3d default fallback only supports F32 — got input={input.DType}, output={output.DType}, weight={weight.DType}, bias={bias?.DType}.");
         if (input.Shape.Rank != 5 || output.Shape.Rank != 5 || weight.Shape.Rank != 5)
             throw new ArgumentException($"Conv3d requires 5D [N,C,D,H,W] tensors; got input {input.Shape}, output {output.Shape}, weight {weight.Shape}.");
 
@@ -231,8 +238,10 @@ public partial interface IBackend
             DepthwiseConv2dReference.ComputeBf16(output, input, weight, bias, strideH, strideW, padH, padW);
             return;
         }
-        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32)
-            throw new NotSupportedException($"Conv2dDepthwise default fallback only supports F32 (or BF16 output) — got input={input.DType}, output={output.DType}, weight={weight.DType}.");
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
+            throw new NotSupportedException($"Conv2dDepthwise default fallback only supports F32 (or BF16 output) — got input={input.DType}, output={output.DType}, weight={weight.DType}, bias={bias?.DType}.");
 
         DepthwiseConv2dGeometry g = DepthwiseConv2dContract.Validate(input, weight, bias, output);
         int n = g.Batch;

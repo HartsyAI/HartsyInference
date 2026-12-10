@@ -30,6 +30,9 @@ public static class Conv1dKernels
         Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int stride, int padLeft, int padRight, int dilation, int groups)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        CpuF32Operands.Require(nameof(Conv1d), output, input, weight, bias);
         if (input.Shape.Rank != 3) throw new ArgumentException($"input must be rank-3, got {input.Shape}.");
         if (weight.Shape.Rank != 3) throw new ArgumentException($"weight must be rank-3, got {weight.Shape}.");
         if (output.Shape.Rank != 3) throw new ArgumentException($"output must be rank-3, got {output.Shape}.");
@@ -201,6 +204,9 @@ public static class Conv1dKernels
         Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int stride, int padLeft, int padRight, int dilation, int groups)
     {
+        weight = CpuF32Weights.Of(weight);
+        bias = CpuF32Weights.OfOptional(bias);
+        CpuF32Operands.Require(nameof(ConvTranspose1d), output, input, weight, bias);
         if (input.Shape.Rank != 3) throw new ArgumentException($"input must be rank-3, got {input.Shape}.");
         if (weight.Shape.Rank != 3) throw new ArgumentException($"weight must be rank-3, got {weight.Shape}.");
         if (output.Shape.Rank != 3) throw new ArgumentException($"output must be rank-3, got {output.Shape}.");
