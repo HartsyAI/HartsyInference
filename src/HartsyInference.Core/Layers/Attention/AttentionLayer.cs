@@ -14,6 +14,15 @@ namespace HartsyInference.Core.Layers.Attention;
 /// (docs/ATTENTION_CONTRACT.md), output gate and projection; each intermediate is disposed after its last use.</summary>
 public sealed partial class AttentionLayer
 {
+    /// <summary>The <see cref="StageProfiler"/> prefix the attention call is recorded under (<c>diagnostics.stageProfile</c>).</summary>
+    public const string ProfilePrefix = "attention";
+
+    /// <summary>The stage of an attention call on the token-major route.</summary>
+    public const string ProfileSdpaTokenMajor = "sdpaTokenMajor";
+
+    /// <summary>The stage of an attention call on the head-major route.</summary>
+    public const string ProfileSdpaHeadMajor = "sdpaHeadMajor";
+
     private readonly AttentionLayerConfig _config;
     private readonly AttentionLayerWeights? _weights;
     private readonly AttentionNormWeights? _norms;
@@ -46,8 +55,12 @@ public sealed partial class AttentionLayer
                 throw new ArgumentException($"A {config.QkNorm} QK norm needs the norm weights of the projections the weights have.", nameof(weights));
             if (config.Projection == AttentionProjection.FusedSplitNorm && weights.QueryNormEps != weights.KeyNormEps)
                 throw new ArgumentException("The fused split-norm projection takes one epsilon for Q and K.", nameof(weights));
+            if (config.QkNorm == AttentionQkNorm.PerHeadLayerNorm && (hasQuery && weights.QueryNormBias is null || weights.KeyNormBias is null))
+                throw new ArgumentException("A PerHeadLayerNorm QK norm needs the norm biases as well as the weights.", nameof(weights));
+            if (config.QkNorm != AttentionQkNorm.PerHeadLayerNorm && (weights.QueryNormBias is not null || weights.KeyNormBias is not null))
+                throw new ArgumentException($"Norm biases belong to a PerHeadLayerNorm QK norm, not {config.QkNorm}.", nameof(weights));
             if (config.QkNorm != AttentionQkNorm.None)
-                _norms = new AttentionNormWeights(weights.QueryNorm, weights.KeyNorm, weights.QueryNormEps, weights.KeyNormEps);
+                _norms = new AttentionNormWeights(weights.QueryNorm, weights.KeyNorm, weights.QueryNormEps, weights.KeyNormEps, weights.QueryNormBias, weights.KeyNormBias);
         }
         _config = config;
         _weights = weights;
@@ -62,12 +75,31 @@ public sealed partial class AttentionLayer
             throw new ArgumentException("Norm weights need a QK norm in the config.", nameof(norms));
         ArgumentNullException.ThrowIfNull(norms.Query);
         ArgumentNullException.ThrowIfNull(norms.Key);
+        if (config.QkNorm == AttentionQkNorm.PerHeadLayerNorm != (norms.QueryBias is not null && norms.KeyBias is not null)
+            || config.QkNorm != AttentionQkNorm.PerHeadLayerNorm && (norms.QueryBias is not null || norms.KeyBias is not null))
+            throw new ArgumentException($"A {config.QkNorm} QK norm {(config.QkNorm == AttentionQkNorm.PerHeadLayerNorm ? "needs the query and key biases" : "takes no bias")}.", nameof(norms));
         _config = config;
         _norms = norms;
     }
 
     /// <summary>The layer's configuration.</summary>
     public AttentionLayerConfig Config => _config;
+
+    /// <summary>The projection, bias and norm tensors the layer was built with. They are borrowed, so this lists them for a residency
+    /// owner to preload or free; nothing is copied or disposed.</summary>
+    public IEnumerable<Tensor> EnumerateWeights()
+    {
+        if (_weights is null)
+            yield break;
+        foreach (Tensor? t in new[]
+                 {
+                     _weights.Query, _weights.Key, _weights.Value, _weights.Qkv, _weights.QkvBias, _weights.Output,
+                     _weights.QueryBias, _weights.KeyBias, _weights.ValueBias, _weights.OutputBias, _weights.Gate, _weights.GateBias,
+                     _weights.QueryNorm, _weights.KeyNorm,
+                 })
+            if (t is not null)
+                yield return t;
+    }
 
     /// <summary>Attention of <paramref name="qInput"/> <c>[B, S, C]</c> or <c>[S, C]</c> over <paramref name="kvInput"/> (the same
     /// tensor for self-attention). Returns the output projection, shaped like the query input with the output width; the caller
@@ -245,8 +277,8 @@ public sealed partial class AttentionLayer
         if (_config.QkNorm == AttentionQkNorm.FullWidth)
             throw new NotSupportedException("The fused full-width norm runs inside the attention call.");
         AttentionNormWeights n = _norms ?? throw new InvalidOperationException("A QK norm needs the layer's norm weights.");
-        q = NormPerHead(backend, q, Have(n.Query), n.QueryEps);
-        k = NormPerHead(backend, k, Have(n.Key), n.KeyEps);
+        q = NormPerHead(backend, q, Have(n.Query), n.QueryBias, n.QueryEps, _config.QkNorm);
+        k = NormPerHead(backend, k, Have(n.Key), n.KeyBias, n.KeyEps, _config.QkNorm);
     }
 
     /// <summary>The output stage alone: the output projection of <paramref name="flat"/> (<c>[.., heads·D]</c> or
@@ -283,7 +315,7 @@ public sealed partial class AttentionLayer
             if (_config.QkNorm != AttentionQkNorm.None)
             {
                 AttentionNormWeights n = _norms!.Value;
-                q = NormPerHead(backend, q, Have(n.Query), n.QueryEps);
+                q = NormPerHead(backend, q, Have(n.Query), n.QueryBias, n.QueryEps, _config.QkNorm);
             }
             RotateWithTables(backend, q, context.QueryRotation, _config.Heads);
             qMh = new(new TensorShape(batch, _config.Heads, sq, _config.HeadDim), q.DType);
@@ -330,7 +362,7 @@ public sealed partial class AttentionLayer
                 if (_config.QkNorm != AttentionQkNorm.None)
                 {
                     AttentionNormWeights n = _norms!.Value;
-                    k = NormPerHead(backend, k, Have(n.Key), n.KeyEps);
+                    k = NormPerHead(backend, k, Have(n.Key), n.KeyBias, n.KeyEps, _config.QkNorm);
                 }
                 RotateWithTables(backend, k, context.KeyRotation, _config.KvHeads);
                 TensorShape headMajor = new(batch, _config.KvHeads, skv, _config.HeadDim);
@@ -603,7 +635,15 @@ public sealed partial class AttentionLayer
         }
         context.Tap?.Observe(backend, q, k, v);
         RotateQk(backend, q, k, in context);
-        if (context.KvRewrite is { } rewrite)
+        if (context.KvRewrite is IKvPrefixRewrite prefixRewrite)
+        {
+            KvPrefix prefix = AppendPrefix(backend, q, k, v, prefixRewrite, batch, in context);
+            if (TryAttendPrefixInPlace(backend, q, in prefix, sq, act, tokenMajorShape, in context) is { } attended)
+                return attended;
+            (k, v) = CopyPrefix(backend, q, in prefix, act);
+            skv = prefix.Tokens;
+        }
+        else if (context.KvRewrite is { } rewrite)
         {
             try
             {
@@ -680,10 +720,15 @@ public sealed partial class AttentionLayer
     private static Tensor Have(Tensor? norm) =>
         norm ?? throw new InvalidOperationException("This attention layer's weights have no norm for that projection.");
 
-    private static Tensor NormPerHead(IBackend backend, Tensor x, Tensor weight, float eps)
+    // The norm follows the config: RMSNorm over each head's dims for PerHead, LayerNorm with a bias for PerHeadLayerNorm. A bias the config does not use, or
+    // one it needs and lacks, is refused rather than silently running the other norm.
+    private static Tensor NormPerHead(IBackend backend, Tensor x, Tensor weight, Tensor? bias, float eps, AttentionQkNorm kind)
     {
+        if (kind == AttentionQkNorm.PerHeadLayerNorm != (bias is not null))
+            throw new InvalidOperationException($"A {kind} QK norm {(bias is null ? "needs" : "takes no")} bias.");
         Tensor normed = new(x.Shape, x.DType);
-        backend.RmsNorm(normed, x, weight, eps);
+        if (bias is null) backend.RmsNorm(normed, x, weight, eps);
+        else backend.LayerNorm(normed, x, weight, bias, eps);
         x.Dispose();
         return normed;
     }
@@ -730,7 +775,8 @@ public sealed partial class AttentionLayer
         try
         {
             AttentionCall call = TokenMajorCall(flat, q, k, v, batch, in context);
-            backend.Attention(in call);
+            using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaTokenMajor))
+                backend.Attention(in call);
             context.Probe?.Observe("attention", flat);
         }
         catch
@@ -799,7 +845,8 @@ public sealed partial class AttentionLayer
         {
             AttentionCall call = AttentionCall.FromScaledDotProductAttention(attn, qMh, kMh, vMh, context.Bias, _config.EffectiveScale,
                 allowF16: false) with { Numerics = _config.Numerics };
-            backend.Attention(in call);
+            using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaHeadMajor))
+                backend.Attention(in call);
             context.Probe?.Observe("attention", attn);
         }
         catch

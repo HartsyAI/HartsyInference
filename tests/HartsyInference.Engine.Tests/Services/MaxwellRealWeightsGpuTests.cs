@@ -113,7 +113,7 @@ public sealed class MaxwellRealWeightsGpuTests(ITestOutputHelper output)
         string smi = QueryNvidiaSmi();
         // The expert cache TextService sized from the free VRAM left after the dense preload (budget in bytes, then what it held).
         TextDeviceSlot slot = ((TextService)engine.Text).SlotFor(device) ?? throw new InvalidOperationException($"No slot ran on '{device}'.");
-        string offload = slot.ExpertOffload is { } cache
+        string offload = slot.ExpertOffloads is { Count: > 0 } caches && caches[0] is { } cache
             ? $"expert cache budget {cache.CacheBase.Stats.BudgetBytes} bytes ({cache.CacheBase.Stats.BudgetBytes / (double)(1L << 30):F2} GiB); {TextService.DescribeOffload(cache)}"
             : "no expert offload attached";
 

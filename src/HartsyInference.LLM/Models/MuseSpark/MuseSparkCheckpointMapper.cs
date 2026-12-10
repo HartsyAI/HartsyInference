@@ -43,9 +43,9 @@ public static class MuseSparkCheckpointMapper
             w[$"{to}.self_attn.q_norm.weight"] = Filled(cfg.HeadDim, config.QkScaleFactor);
             w[$"{to}.self_attn.k_norm.weight"] = Filled(cfg.HeadDim, 1f);
             (w[$"{to}.post_attention_residual_gate.alpha"], w[$"{to}.post_attention_residual_gate.beta"]) =
-                ResolveResidualGate(hf[$"{from}.post_attention_residual_gate.gate"], config.ResidualGateTemperature);
+                ResidualGateWeights.Resolve(hf[$"{from}.post_attention_residual_gate.gate"], config.ResidualGateTemperature, ResidualGateEps);
             (w[$"{to}.post_feedforward_residual_gate.alpha"], w[$"{to}.post_feedforward_residual_gate.beta"]) =
-                ResolveResidualGate(hf[$"{from}.post_feedforward_residual_gate.gate"], config.ResidualGateTemperature);
+                ResidualGateWeights.Resolve(hf[$"{from}.post_feedforward_residual_gate.gate"], config.ResidualGateTemperature, ResidualGateEps);
 
             if (!cfg.IsMoeLayer(i))
             {
@@ -79,26 +79,6 @@ public static class MuseSparkCheckpointMapper
             w[$"{to}.mlp.experts.{x}.up_proj.weight"] = gateUpRows.SliceRows((long)x * 2 * inter + inter, inter);
             w[$"{to}.mlp.experts.{x}.down_proj.weight"] = downRows.SliceRows((long)x * width, width);
         }
-    }
-
-    /// <summary><c>beta = σ(g/T)</c>, <c>alpha = sqrt(max(σ(−g/T)·(1 + beta), eps))</c>, evaluated in double and stored F32.</summary>
-    private static (Tensor Alpha, Tensor Beta) ResolveResidualGate(Tensor gate, float temperature)
-    {
-        Tensor g = GenericTransformer.EnsureF32(gate);
-        ReadOnlySpan<float> src = g.AsReadOnlySpan<float>();
-        Tensor alpha = new(new TensorShape(src.Length), DType.F32);
-        Tensor beta = new(new TensorShape(src.Length), DType.F32);
-        Span<float> a = alpha.AsSpan<float>(), b = beta.AsSpan<float>();
-        for (int i = 0; i < src.Length; i++)
-        {
-            double x = (double)(src[i] / temperature);
-            double bi = 1.0 / (1.0 + Math.Exp(-x));
-            double alphaSq = 1.0 / (1.0 + Math.Exp(x)) * (1.0 + bi);
-            b[i] = (float)bi;
-            a[i] = (float)Math.Sqrt(Math.Max(alphaSq, ResidualGateEps));
-        }
-        if (!ReferenceEquals(g, gate)) g.Dispose();
-        return (alpha, beta);
     }
 
     private static Tensor AddOne(Tensor t) => Affine(t, 1f, 1f);

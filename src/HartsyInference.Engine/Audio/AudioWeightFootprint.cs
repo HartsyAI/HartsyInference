@@ -2,6 +2,7 @@ using System.Text.Json;
 using HartsyInference.Audio.Cache;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -70,17 +71,13 @@ internal static class AudioWeightFootprint
     /// <summary>The device bytes one weight file loads as.</summary>
     internal static long FileBytes(string path, bool promotesHalfToF32)
     {
-        FileInfo info = new(path);
-        // A symbolic stand-in reports the link's own length; a hard link already reports the file's.
-        if (info.LinkTarget is not null && info.ResolveLinkTarget(returnFinalTarget: true) is FileInfo target)
-        {
-            info = target;
-        }
-        if (!info.Exists)
+        // A symbolic stand-in reports the link's own length; the shared helper follows it.
+        long stored = LinkedFileLength.OrZero(path);
+        if (stored == 0)
         {
             return 0;
         }
-        return promotesHalfToF32 && TryPromotedBytes(info.FullName, out long promoted) ? promoted : info.Length;
+        return promotesHalfToF32 && TryPromotedBytes(path, out long promoted) ? promoted : stored;
     }
 
     /// <summary>A safetensors file's bytes with every F16/BF16 tensor widened to F32; false for any other format.</summary>

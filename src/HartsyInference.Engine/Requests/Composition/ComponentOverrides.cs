@@ -35,4 +35,7 @@ public sealed record ComponentOverrides
 
     /// <summary>Gemma text-encoder override.</summary>
     public string? Gemma { get; init; }
+
+    /// <summary>Ling-mini-2.0 text-encoder override (Ming-Image: the BailingMoeV2 LLM with its connector and projectors in one file).</summary>
+    public string? Ling { get; init; }
 }

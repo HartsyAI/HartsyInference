@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -16,6 +17,7 @@ public sealed class LongCatRecipeTests
 {
     [Theory]
     [InlineData("longcat-video", typeof(LongCatVideoRecipe))]
+    [InlineData("longcat-video-distilled", typeof(LongCatVideoDistilledRecipe))]
     [InlineData("LongCat-Avatar", typeof(LongCatAvatarRecipe))]
     public void TheFamilyResolvesToItsRecipe(string familyId, Type recipeType)
     {
@@ -29,6 +31,7 @@ public sealed class LongCatRecipeTests
     public void BothRecipesPassTheRegistryValidator()
     {
         Assert.Empty(RecipeRegistryValidator.Problems(new LongCatVideoRecipe()));
+        Assert.Empty(RecipeRegistryValidator.Problems(new LongCatVideoDistilledRecipe()));
         Assert.Empty(RecipeRegistryValidator.Problems(new LongCatAvatarRecipe()));
     }
 
@@ -56,11 +59,12 @@ public sealed class LongCatRecipeTests
     }
 
     [Fact]
-    public void TheAvatarDeclaresTheInitImageAndDrivingAudio()
+    public void TheAvatarDeclaresTheInitImageDrivingAudioChainsAndSpeakers()
     {
         LongCatAvatarRecipe avatar = new();
 
-        Assert.Equal(VideoFeatures.InitImage | VideoFeatures.DrivingAudio | VideoFeatures.LongFormChain, avatar.Supports);
+        Assert.Equal(VideoFeatures.InitImage | VideoFeatures.DrivingAudio | VideoFeatures.LongFormChain | VideoFeatures.MultiSpeaker,
+            avatar.Supports);
     }
 
     [Fact]
@@ -79,20 +83,49 @@ public sealed class LongCatRecipeTests
             Assert.Equal(7f, settings.FlowShift);
         }
         Assert.Equal(8, avatar.Defaults.Steps);
-        Assert.Equal(50, avatar.DefaultsFor(ModelVariantResolver.Classify(LongCatAvatarVariants.Catalog, EmptyProbe(), ["1.6"])).Steps);
+        Assert.Equal(8, avatar.DefaultsFor(ModelVariantResolver.Classify(LongCatAvatarVariants.Catalog, EmptyProbe(), ["1.6"])).Steps);
     }
 
     [Fact]
-    public void A16RequestIsRefusedBeforeAnyWeightIsRead()
+    public void The16Int8RowIsServedByTheAvatarRecipeAndResolvesTo16()
+    {
+        LongCatAvatarRecipe avatar = new();
+        Assert.True(avatar.Matches(LongCatAvatarVariants.Avatar16FamilyId));
+        Assert.True(avatar.Matches("longcat-avatar"));
+        ResolvedModelVariant byRow = ModelVariantResolver.Classify(LongCatAvatarVariants.Catalog, EmptyProbe(), [LongCatAvatarVariants.Avatar16FamilyId]);
+        Assert.True(byRow.Is(LongCatAvatarVariants.Avatar16));
+        Assert.Equal(8, avatar.DefaultsFor(byRow).Steps);
+    }
+
+    [Fact]
+    public void The16Int8RowIsInTheCatalogWithItsPinnedShardsAndLoras()
+    {
+        CatalogEntry row = ModelCatalog.Find(LongCatAvatarVariants.Avatar16FamilyId) ?? throw new InvalidOperationException("no 1.6 row");
+        Assert.Equal(4, row.Assets.Count(asset => asset.Role == "transformer" && asset.Sha256 is not null));
+        Assert.Equal(2, row.Assets.Count(asset => asset.Role == "lora"));
+        Assert.All(row.Assets.Where(asset => asset.Role == "transformer"), asset => Assert.StartsWith("base_model_int8/", asset.RepoPath, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheDistilledBaseDefaultsAreSixteenStepsAtGuidanceOne()
+    {
+        LongCatVideoDistilledRecipe distilled = new();
+        Assert.Equal(16, distilled.Defaults.Steps);
+        Assert.Equal(1f, distilled.Defaults.CfgScale);
+        Assert.Equal(50, new LongCatVideoRecipe().Defaults.Steps);
+        Assert.True(distilled.Matches("longcat-video-distilled"));
+        Assert.False(distilled.Matches("longcat-video"));
+    }
+
+    [Fact]
+    public void ADistilledBaseWithoutItsCfgStepLoraIsRefusedBeforeAnyWeightIsRead()
     {
         using CpuBackend backend = new();
-        ResolvedModelVariant named16 = ModelVariantResolver.Classify(LongCatAvatarVariants.Catalog, EmptyProbe(), ["1.6"]);
-
-        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => new LongCatAvatarRecipe().Construct(new RecipeContext
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => new LongCatVideoDistilledRecipe().Construct(new RecipeContext
         {
-            CheckpointPath = "no-such-folder", Backend = backend, Variant = named16,
+            CheckpointPath = "no-such-folder/dit", Backend = backend,
         }));
-        Assert.Contains("1.6 INT8 catalog row", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("cfg_step_lora.safetensors", refused.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -165,6 +198,30 @@ public sealed class LongCatRecipeTests
         int prefix = ResidentPrefixSizing.Size((long)freeAfterSharedMib << 20, headroom, blockBytes, blockCount: 48);
 
         Assert.Equal(expectedPrefix, prefix);
+    }
+
+    [Fact]
+    public void TheOneFifteenBuildRefusesTheOneSixLayout()
+    {
+        // A checkpoint folder with the 1.6 layout (loraA beside its base folder) is refused by the 1.5 build before any weight is read.
+        string root = Path.Combine(Path.GetTempPath(), "longcat-16-layout-" + Guid.NewGuid().ToString("N"));
+        string baseFolder = Path.Combine(root, "base_model_int8");
+        Directory.CreateDirectory(baseFolder);
+        Directory.CreateDirectory(Path.Combine(root, "loraA"));
+        File.WriteAllText(Path.Combine(root, "loraA", "lora.safetensors"), "x");
+        try
+        {
+            ResolvedModelVariant named15 = ModelVariantResolver.Classify(LongCatAvatarVariants.Catalog, EmptyProbe(), ["1.5"]);
+            NotSupportedException refused = Assert.Throws<NotSupportedException>(() => new LongCatAvatarRecipe().Construct(new RecipeContext
+            {
+                CheckpointPath = baseFolder, Backend = new CpuBackend(), Variant = named15,
+            }));
+            Assert.Contains("1.6 layout", refused.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     private static CheckpointProbe EmptyProbe() =>

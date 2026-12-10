@@ -285,7 +285,11 @@ public sealed unsafe class Tensor : IDisposable
         Device = device;
         _byteSize = dtype.ComputeByteCount(shape.ElementCount);
         _ownsLazy = true;
+        LifetimeProbe?.OnCreated(this);
     }
+
+    /// <summary>Test seam, null in production; see <see cref="TensorLifetimeProbe"/>. A plain static field: reading it is one load.</summary>
+    internal static TensorLifetimeProbe? LifetimeProbe;
 
     /// <summary>Creates a tensor that borrows memory from an external pointer (e.g., mmap'd weights).</summary>
     public Tensor(void* dataPointer, TensorShape shape, DType dtype, DeviceKind device = default)
@@ -304,6 +308,9 @@ public sealed unsafe class Tensor : IDisposable
 
     /// <summary>The owner object (if any) kept alive for this tensor's lifetime. See <see cref="SetKeepAlive"/>.</summary>
     internal object? KeepAliveOwner => _keepAlive;
+
+    /// <summary>The address a borrowed tensor views, read without the host sync <see cref="DataPointer"/> runs; 0 for owned storage not yet allocated.</summary>
+    internal nint BorrowedAddress => _ownsLazy ? 0 : _dataPointer;
 
     /// <summary>The device write of a view that this tensor's host bytes do not show yet, 0 when none. An id, not the view: a reference would keep
     /// an abandoned view, and its device buffer, alive as long as its owner. See <see cref="MarkViewedOwnersStale"/>.</summary>
@@ -400,6 +407,20 @@ public sealed unsafe class Tensor : IDisposable
     /// <remarks>True even before the lazy host buffer is allocated, since it reflects how the tensor was constructed.</remarks>
     public bool OwnsMemory => _ownsLazy;
 
+    /// <summary>True while this tensor owns its memory lazily, no host buffer has ever been allocated for it, and no backend holds a device copy that was written since: nothing has read or
+    /// written it anywhere, so its contents are exactly the zeros the first host access would see (<see cref="EnsureHostBuffer"/> zeroes). A tensor last written on ANOTHER backend (a second
+    /// device, CFG-parallel, Vulkan) has no host buffer either but carries a pending sync callback or an extra binding: its device copy is the data, so it is not "never materialised" and a
+    /// host read would copy that copy back first. A backend uses this to give a never-materialised tensor a zero-filled device buffer instead of uploading those zeros.</summary>
+    internal bool HostStorageNeverMaterialized
+    {
+        get
+        {
+            if (_dataPointer != 0 || !_ownsLazy || _disposed || _gpuSyncCallback is not null || _gpuDisposeCallback is not null || _staleBehindWrite != 0) return false;
+            lock (this)
+                return _extraGpuBindings is not { Count: > 0 } && _gpuSyncCallback is null;
+        }
+    }
+
     /// <summary>Ensures the owned host buffer exists (zeroed on first call) and returns its pointer; borrowed tensors return as-is.</summary>
     /// <remarks>This is the single lazy-allocation chokepoint: GPU activations that are never read on the host
     /// skip it entirely and so never allocate host memory. The CUDA D2H sync callback also calls this to obtain a
@@ -412,6 +433,7 @@ public sealed unsafe class Tensor : IDisposable
             return (void*)ptr;
         if (_disposed || !_ownsLazy)
             throw new ObjectDisposedException(nameof(Tensor));
+        LifetimeProbe?.OnMaterializing(this);
         NativeBuffer buffer = new NativeBuffer((nuint)_byteSize);
         _ownedBuffer = buffer;
         ptr = (nint)buffer.Pointer;
@@ -421,7 +443,8 @@ public sealed unsafe class Tensor : IDisposable
 
     /// <summary>Per-tensor scale for ComfyUI-style <c>fp8_scaled</c> quantization: real value = <c>fp8_byte_decoded * Fp8ScaleFactor</c>.</summary>
     /// <remarks>Default 1.0 means no extra scaling. Non-1 values are folded into cuBLAS' <c>alpha</c> at GEMM
-    /// call sites so scaling happens for free during matmul.</remarks>
+    /// call sites so scaling happens for free during matmul. The F16 block loops also set it on weights of any dtype
+    /// to carry their residual damp, so a GPU product path applies it whatever the operand's dtype.</remarks>
     public float Fp8ScaleFactor { get; set; } = 1.0f;
 
     /// <summary>Static activation dequant scale shipped alongside an fp8 weight (<c>.input_scale</c>); 0 = absent.</summary>
@@ -430,9 +453,9 @@ public sealed unsafe class Tensor : IDisposable
     /// Same units as <see cref="Fp8ScaleFactor"/>: real value = <c>fp8_byte_decoded * scale</c>.</remarks>
     public float Fp8InputScaleFactor { get; set; }
 
-    /// <summary>Keeps this fp8 weight off the native fp8 GEMM, which quantizes each activation to e4m3 with one per-tensor
-    /// scale. Text encoders set it: an encoder's largest activations set that scale, and the rest of the row keeps only a
-    /// few bits.</summary>
+    /// <summary>Keeps this fp8 weight off the native fp8 GEMM, which rounds each activation to e4m3 (three mantissa bits, one
+    /// per-tensor scale). Text encoders set it: the rounding compounds through their layers into the features the denoiser
+    /// reads, and a finer scale does not recover it.</summary>
     public bool SkipNativeFp8Gemm { get; set; }
 
     /// <summary>Runs this weight's GEMM in true F32 instead of the 16-bit path, which casts both operands to F16.</summary>
@@ -464,6 +487,21 @@ public sealed unsafe class Tensor : IDisposable
         view.SetKeepAlive(this);
         CopyQuantMetadataTo(view, rowsPreserved: true);
         view.LowRankAdjunct = adjunct;
+        return view;
+    }
+
+    /// <summary>A view of rows <c>[rowOffset, rowOffset + rowCount)</c> of this tensor's bytes without its LoRA adjunct. The quantization metadata
+    /// (scales, the block layout) is kept; a row window keeps it only when it covers every row. The caller owns the view; disposing it does not free
+    /// the borrowed bytes.</summary>
+    public Tensor WithoutLowRankAdjunct(int rowOffset = 0, int rowCount = -1)
+    {
+        int count = rowCount < 0 ? (int)Shape[0] : rowCount;
+        // The row window is SliceRows: it byte-counts whole quant blocks (a row's byte offset is not its element offset times
+        // SizeInBytes, which is 0 for a block-quantized dtype) and checks the range, the block alignment and the rank.
+        Tensor view = SliceRows(rowOffset, count);
+        // The per-tensor scalars and the GEMM routes ride along; the per-row scales are narrowed to the window, as IBackend.LinearWeightRows narrows them.
+        view.ForceF32Gemm = ForceF32Gemm;
+        view.QuantInfo = QuantInfo?.SliceRows(rowOffset, count, "the weight viewed without its LoRA adjunct");
         return view;
     }
 
@@ -533,9 +571,9 @@ public sealed unsafe class Tensor : IDisposable
     /// and its pin move with it. A tensor that also holds a binding a backend cannot move is read back first, as <see cref="Reshape"/> does.</para>
     /// <para>A borrowed tensor owns no storage to hand over, so for one this is <see cref="Reshape"/> and this tensor stays valid. Do not
     /// use it on a preloaded weight or on a tensor a captured graph writes: both are known to the backend by identity.</para>
-    /// <para>The result is this tensor under another shape, so it keeps the GEMM hints a view does not carry
-    /// (<see cref="SkipNativeFp8Gemm"/>, <see cref="ForceF32Gemm"/>). A view taken earlier stays readable: it roots this spent tensor, which
-    /// roots the result.</para></remarks>
+    /// <para>The result is this tensor under another shape, so it keeps the GEMM hints (<see cref="SkipNativeFp8Gemm"/>,
+    /// <see cref="ForceF32Gemm"/>), as a view does. A view taken earlier stays readable: it roots this spent tensor, which roots the
+    /// result.</para></remarks>
     /// <exception cref="ObjectDisposedException">This tensor was disposed or already handed over.</exception>
     public Tensor IntoShape(TensorShape newShape)
     {
@@ -559,8 +597,6 @@ public sealed unsafe class Tensor : IDisposable
 
         Tensor result = new(newShape, DType, Device);
         CopyQuantMetadataTo(result, rowsPreserved: RowsPreserved(newShape));
-        result.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
-        result.ForceF32Gemm = ForceF32Gemm;
         if (move is null)
             HandStorageTo(result);
         else
@@ -588,6 +624,7 @@ public sealed unsafe class Tensor : IDisposable
             _dataPointer = 0;
             _keepAlive = result;
         }
+        LifetimeProbe?.OnDisposed(this, alreadyDisposed: false);
     }
 
     /// <summary>Creates a view over the same bytes under a different dtype and shape — no copy, no reinterpretation of the bytes themselves, only of what they are declared to mean.</summary>
@@ -646,6 +683,8 @@ public sealed unsafe class Tensor : IDisposable
         // narrows QuantInfo itself (QuantWeightInfo.SliceRows) because only it knows the weight's key for the error.
         view.Fp8ScaleFactor = Fp8ScaleFactor;
         view.Fp8InputScaleFactor = Fp8InputScaleFactor;
+        // A window of a weight kept off the native fp8 GEMM is that weight: its activations are the same ones.
+        view.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
         return view;
     }
 
@@ -666,6 +705,10 @@ public sealed unsafe class Tensor : IDisposable
     {
         target.Fp8ScaleFactor = Fp8ScaleFactor;
         target.Fp8InputScaleFactor = Fp8InputScaleFactor;
+        // The GEMM routes are per weight, not per tensor object: a view or copy that dropped them would take the BF16 GEMM
+        // for a float32-input layer, or the native fp8 GEMM for a weight kept off it.
+        target.ForceF32Gemm = ForceF32Gemm;
+        target.SkipNativeFp8Gemm = SkipNativeFp8Gemm;
         if (LowRankAdjunct is not null)
         {
             // The adjunct's up matrix is output-row-indexed and its down matrix input-column-indexed, so a view that
@@ -1039,6 +1082,7 @@ public sealed unsafe class Tensor : IDisposable
     /// <summary>Frees owned memory via atomic pointer exchange; frees cached GPU data (on every owning backend) without D2H copy. Borrowed tensors are no-ops. Every independent owner is attempted even if an earlier backend callback fails; the first cleanup error is rethrown only after the host buffer is released.</summary>
     public void Dispose()
     {
+        LifetimeProbe?.OnDisposed(this, _disposed);
         Action? gpuDispose;
         GpuBinding[]? extras;
         lock (this)

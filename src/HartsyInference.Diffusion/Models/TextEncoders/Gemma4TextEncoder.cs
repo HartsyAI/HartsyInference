@@ -68,6 +68,7 @@ public sealed unsafe class Gemma4TextEncoder : ILtx2TextTower
 
         for (int i = 0; i < _config.NumLayers; i++)
             _blocks[i].LoadWeights(weights, $"{prefix}layers.{i}");
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(EnumerateWeights());
 
         Logs.Verbose($"Gemma4TextEncoder loaded: {_config.NumLayers} layers, hidden={_config.HiddenSize}, " +
                      $"sliding head_dim={_config.HeadDim}/kv={_config.NumKvHeads}, " +

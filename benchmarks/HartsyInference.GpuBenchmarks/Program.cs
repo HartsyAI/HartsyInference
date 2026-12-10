@@ -19,6 +19,8 @@ public static class Program
     {
         if (args.Length > 0 && args[0] == "attention-evidence")
             return Attention.AttentionEvidenceRunner.Run(args[1..]);
+        if (args.Length > 0 && args[0] == "prefix-attention")
+            return Attention.PrefixAttentionRunner.Run(args[1..]);
         if (args.Length > 0 && args[0] == "attention-table")
         {
             return Attention.AttentionTableRunner.Run(args[1..]);

@@ -1,10 +1,16 @@
+using System.Globalization;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.FastFrames;
+using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
 
@@ -75,9 +81,10 @@ public sealed record FastFramesFrame(int Index, float[] Latent, float[] Pixels, 
 /// <para>The pipeline does not own its components, and the constructor checks that they fit together. Numerics are the engine's
 /// (F32 residual stream, the Wan block's branch dtype); they differ from upstream's BF16 run by BF16 rounding, which is why parity
 /// is judged against an FP32 run of the upstream code.</para></summary>
-public sealed class FastFramesPipeline
+public sealed class FastFramesPipeline : IDisposable
 {
     private readonly IBackend _backend;
+    private bool _disposed;
     private readonly WanVideoTransformer _transformer;
     private readonly FastFramesKvRefiner _refiner;
     private readonly FastFramesPixelDecoder _decoder;
@@ -85,6 +92,8 @@ public sealed class FastFramesPipeline
     private readonly FastFramesFlowSchedule _schedule;
     private readonly int _gridHeight, _gridWidth;
     private readonly ResidentPrefixPin _generatorPin = new ResidentPrefixPin();
+    private readonly ResidentWeights _refinerWeights;
+    private readonly ResidentWeights _decoderWeights;
 
     /// <summary>Pairs a transformer, a refiner, a decoder and a recipe. Refuses a combination that cannot run, naming both sides, so
     /// the mismatch shows here rather than in the middle of a clip.</summary>
@@ -119,6 +128,8 @@ public sealed class FastFramesPipeline
         _schedule = new FastFramesFlowSchedule(config.Shift);
         _gridHeight = config.LatentHeight / wan.PatchSize.H;
         _gridWidth = config.LatentWidth / wan.PatchSize.W;
+        _refinerWeights = new ResidentWeights(backend, refiner.EnumerateWeights);
+        _decoderWeights = new ResidentWeights(backend, decoder.EnumerateWeights);
     }
 
     /// <summary>The first <c>patchT − 1</c> pixel frames of the clip are dropped (upstream's <c>align_frames</c>: 84 decoded frames to 81).</summary>
@@ -150,33 +161,257 @@ public sealed class FastFramesPipeline
     {
         ArgumentNullException.ThrowIfNull(promptEmbeds);
         ArgumentNullException.ThrowIfNull(noise);
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentOutOfRangeException.ThrowIfLessThan(latentFrames, 1);
         // A pinned prefix from an earlier clip is still on the device, so the free VRAM read here does not show what the placement
         // will have free. The placement releases or keeps that prefix; the check after it decides, so skip this one.
-        if (!_generatorPin.Resident)
-            CheckKvFitsNow(latentFrames);
+        // Auto (null) decides the mode in the rollout and checks that mode there; only a forced resident cache is refused at admission.
+        if (!_generatorPin.Resident && CacheMode == false)
+            CheckKvFitsNow(latentFrames, offload: false);
     }
 
-    /// <summary>The frame-cache need of a clip of <paramref name="latentFrames"/> on this pipeline: the cache in the slot dtype, plus one
-    /// block's joined prefix. Used by both checks and by the block placement's headroom, so they agree.</summary>
-    private long ClipKvNeedBytes(int latentFrames) =>
-        KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
-            _transformer.BranchActivation(_backend, singleGroup: true));
+    /// <summary>The dtype the attention branches compute in, which the keys and values are written in.</summary>
+    private DType BranchDType => _transformer.BranchActivation(_backend, singleGroup: true);
 
-    /// <summary>Checks the clip's frame cache against the free VRAM the backend reports now. Called at admission and again once the
-    /// block placement has run, so the weights it uploaded are counted as used.</summary>
-    private void CheckKvFitsNow(int latentFrames)
+    /// <summary>The dtype a cache of <paramref name="latentFrames"/> frames stores in, resident or offloaded: the one the self-attention reads its
+    /// keys and values in at every prefix length of the clip (F16 for S on CUDA, whose branches are F32).</summary>
+    private DType CacheDType(int latentFrames) => _transformer.FrameCacheDType(_backend, _gridHeight * _gridWidth, latentFrames);
+
+    /// <summary>The frame-cache need of a clip of <paramref name="latentFrames"/> on this pipeline with a resident cache: the cache in its
+    /// storage dtype, every layer's last pair as written when that is narrower, and one block's prefix copied in the branch dtype. Used by
+    /// both checks and by the block placement's headroom, so they agree.</summary>
+    private long ClipKvNeedBytes(int latentFrames) =>
+        KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, CacheDType(latentFrames), BranchDType);
+
+    /// <summary>The device bytes of a clip whose frame cache is offloaded: the cache's two buffers of one block's rows in its storage dtype
+    /// (<see cref="FrameKvCache.OffloadedDeviceBytes"/>), and, when the attention does not read them in place, one block's prefix copied in the
+    /// branch dtype.</summary>
+    private long OffloadedKvNeedBytes(int latentFrames)
+    {
+        int tokens = _gridHeight * _gridWidth, hidden = _transformer.Config.InnerDim;
+        long buffers = FrameKvCache.OffloadedDeviceBytes(latentFrames, tokens, hidden, CacheDType(latentFrames));
+        return _transformer.FrameCacheReadInPlace(_backend, tokens, latentFrames)
+            ? buffers
+            : buffers + FrameKvCache.EstimateBytes(1, latentFrames, tokens, hidden, BranchDType);
+    }
+
+    /// <summary>The frame cache's device need in the mode the clip runs in: the whole cache, or one block's share when offloaded.</summary>
+    private long KvNeedFor(int latentFrames, bool offload) => offload ? OffloadedKvNeedBytes(latentFrames) : ClipKvNeedBytes(latentFrames);
+
+    /// <summary>Whether this clip's frame cache lives on the host. Forced by <see cref="OffloadFrameCache"/>; in auto mode, when a resident cache
+    /// would not pass the check after the placement (<see cref="ResidentCacheFits"/>). A pinned prefix the placement keeps counts as used, as the
+    /// check after it does; one the placement releases counts as free. A backend that reports no VRAM is not offloaded.</summary>
+    private bool ResolveFrameCacheOffload(int latentFrames)
+    {
+        if (CacheMode is bool forced)
+            return forced;
+        (long freeBytes, long totalBytes) = _backend.GetVramInfo();
+        if (totalBytes <= 0)
+            return false;
+        if (_generatorPin.Resident && PlacementReleasesPin(latentFrames))
+            freeBytes += PinnedPrefixBytes();
+        return !ResidentCacheFits(freeBytes, WindowBytes, MarginBytes, ClipKvNeedBytes(latentFrames));
+    }
+
+    /// <summary>The streaming window the placement reserves: <c>prefetchAhead + 2</c> of the generator's widest block.</summary>
+    private long WindowBytes => StreamingWindow.Bytes(_transformer, BlockStreamingOptions.DefaultPrefetchAhead);
+
+    /// <summary>The placement's safety margin: one of the generator's widest blocks (<see cref="PlacementMarginBytes"/>).</summary>
+    private long MarginBytes => PlacementMarginBytes(StreamingWindow.WidestBlockBytes(_transformer));
+
+    /// <summary>The activation allowance the block placement keeps free beyond the clip's frame cache. The refiner and the decoder are not in it:
+    /// they are uploaded before the placement, so the planner counts them as used.</summary>
+    public const long DefaultStreamingHeadroomBytes = 1L << 30;
+
+    /// <summary>The safety margin the placement keeps beside the terms it itemizes: one widest block, for allocations made after the placement that
+    /// no term names (transient weight casts to the branch dtype, cuBLAS workspace, stream-ordered pool slack).</summary>
+    public static long PlacementMarginBytes(long widestBlockBytes) => widestBlockBytes;
+
+    /// <summary>The bytes the block placement keeps free: the chosen mode's frame-cache need, <see cref="DefaultStreamingHeadroomBytes"/>, the
+    /// streaming window, which is uploaded right after the placement, and the safety margin. An override replaces the sum.</summary>
+    public static long PlacementHeadroomBytes(long kvNeedBytes, long windowBytes, long marginBytes, long? overrideBytes) =>
+        overrideBytes ?? kvNeedBytes + DefaultStreamingHeadroomBytes + windowBytes + marginBytes;
+
+    /// <summary>The check for a resident cache in the auto mode, in the same terms as the placement's headroom: the cache must fit beside the
+    /// window, the activation allowance and the margin, so a resident choice never leaves less than the placement reserves.</summary>
+    public static bool ResidentCacheFits(long freeBytes, long windowBytes, long marginBytes, long kvNeedBytes) =>
+        freeBytes - windowBytes - DefaultStreamingHeadroomBytes - marginBytes >= kvNeedBytes;
+
+    /// <summary>The placement releases a pinned prefix when the clip is longer than the prefix was sized for, or streaming is forced; mirrors the
+    /// release in BlockStreamingScope.</summary>
+    private bool PlacementReleasesPin(int latentFrames) =>
+        StreamingMode == LowVramMode.ForceOn || _generatorPin.SizedTokens < (long)latentFrames * _gridHeight * _gridWidth;
+
+    /// <summary>Device bytes of the pinned resident prefix (all blocks when the pin is unsized).</summary>
+    private long PinnedPrefixBytes()
+    {
+        int count = _generatorPin.PinnedBlocks >= 0 ? _generatorPin.PinnedBlocks : _transformer.BlockCount;
+        long bytes = 0;
+        for (int b = 0; b < count && b < _transformer.BlockCount; b++)
+            bytes += _transformer.GetBlock(b).EstimatedWeightBytes;
+        return bytes;
+    }
+
+    /// <summary>The offloaded cache's host bytes: its rows in the storage dtype and the last pairs as written.</summary>
+    private long OffloadedHostNeedBytes(int latentFrames) =>
+        FrameKvCache.OffloadedHostBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim,
+            CacheDType(latentFrames), BranchDType);
+
+    /// <summary>Refuses an offloaded clip whose frame cache does not fit the host's available memory, before any frame is denoised. A host with
+    /// unknown memory is not checked.</summary>
+    /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
+    private void CheckHostCacheFits(int latentFrames, bool offload)
+    {
+        if (offload)
+            CheckHostFits(_config.Name, OffloadedHostNeedBytes(latentFrames), latentFrames, HostMemoryInfo.AvailableBytes(), HostMemoryInfo.TotalBytes());
+    }
+
+    /// <summary>Once the placement knows which blocks stream, plans the offloaded cache's host memory beside the streamed blocks
+    /// (<see cref="PlanOffloadHost"/>): gives the cache its page-lock budget, has the streaming cache keep RAM copies of the streamed blocks when
+    /// both fit, and logs the arithmetic.</summary>
+    private void PlanHostMemory(int latentFrames, FrameKvCache cache, BlockStreamingScope placed)
+    {
+        long need = OffloadedHostNeedBytes(latentFrames), streamed = StreamedBlockBytes(placed.StreamedBlocks);
+        long? available = HostMemoryInfo.AvailableBytes(), total = HostMemoryInfo.TotalBytes();
+        OffloadHostPlan plan = PlanOffloadHost(need, streamed, available, total, PinnedHostMemory.Bytes);
+        cache.PinnedBudgetBytes = plan.PinnedBytes;
+        // The cap carries 1/32 over the blocks' estimated bytes, so a block a little over its estimate is still copied; the plan counted the estimate.
+        if (plan.StreamedCopyBytes > 0 && _backend.StreamingCache is { } streaming)
+            streaming.HostCopyCapBytes = Math.Max(streaming.HostCopyCapBytes, plan.StreamedCopyBytes + plan.StreamedCopyBytes / 32);
+        string where = available is long a ? $" of {ByteFormat.Mb(a)} available" : "";
+        Logs.Info($"[VRAM] {_config.Name}/denoise: frame cache on the host {ByteFormat.Mb(need)} ({CacheDType(latentFrames)}), page-locked up to "
+            + $"{ByteFormat.Mb(plan.PinnedBytes)}{where}; streamed blocks {ByteFormat.Mb(streamed)} per forward, "
+            + (streamed == 0 ? "none." : plan.StreamedCopyBytes > 0 ? "kept as host copies (read from the file once)."
+                : "not kept: they are re-read through the page cache every forward."));
+        if (streamed > 0 && !plan.StreamedSetFits)
+        {
+            Logs.Warning($"[VRAM] {_config.Name}/denoise: the frame cache ({ByteFormat.Mb(need)}) and the streamed blocks ({ByteFormat.Mb(streamed)}) do "
+                + $"not both fit the host memory available{where} beside a {ByteFormat.Mb(MinPinnedReserveBytes)} reserve, so the streamed blocks "
+                + "may be read from disk every forward. Generate fewer frames, or free host memory first.");
+        }
+    }
+
+    /// <summary>Weight bytes of the generator's last <paramref name="streamedBlocks"/> blocks, the ones the placement streams.</summary>
+    private long StreamedBlockBytes(int streamedBlocks)
+    {
+        long bytes = 0;
+        for (int b = Math.Max(0, _transformer.BlockCount - streamedBlocks); b < _transformer.BlockCount; b++)
+            bytes += _transformer.GetBlock(b).EstimatedWeightBytes;
+        return bytes;
+    }
+
+    /// <summary>The smallest host memory an offloaded frame cache leaves to the system, the engine's own growth and other programs: the 3060
+    /// runs slowed sharply once free memory fell to about 5 GB.</summary>
+    public const long MinPinnedReserveBytes = 6L << 30;
+
+    /// <summary>How an offloaded clip uses host memory: the bytes of its frame cache to page-lock, the bytes of host copies to keep of the
+    /// streamed blocks (0: they are read through the page cache), and whether the cache and the streamed blocks' working set both fit.</summary>
+    public readonly record struct OffloadHostPlan(long PinnedBytes, long StreamedCopyBytes, bool StreamedSetFits);
+
+    /// <summary>Plans an offloaded clip's host memory from what is available when the placement is known. Every forward reads the
+    /// <paramref name="streamedBytes"/> of streamed blocks again, so they must stay in RAM, as host copies or as page cache; the frame cache,
+    /// pinned or not, is never paged out (anonymous memory with no swap to spare). When the cache, the streamed blocks and
+    /// <see cref="MinPinnedReserveBytes"/> fit the available memory, the streamed blocks are kept as host copies (read once; no page cache to
+    /// lose under a cyclic scan) and the cache may page-lock what is left. When they do not, no copies are kept, the cache page-locks only what
+    /// leaves the streamed working set room as page cache, and the plan says the set does not fit. The pin never passes the process-wide cap
+    /// (<see cref="PinnedHostMemory.ProcessCapBytes"/>) beside <paramref name="pinnedNowBytes"/>. Nothing is pinned or copied when the host
+    /// reports no available or total memory.</summary>
+    public static OffloadHostPlan PlanOffloadHost(long cacheBytes, long streamedBytes, long? availableBytes, long? totalBytes, long pinnedNowBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(cacheBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(streamedBytes);
+        if (availableBytes is not long available || totalBytes is not long total || total <= 0)
+            return new OffloadHostPlan(0, 0, StreamedSetFits: streamedBytes == 0);
+        long room = available - MinPinnedReserveBytes;
+        bool fits = streamedBytes == 0 || room >= cacheBytes + streamedBytes;
+        long copies = fits ? streamedBytes : 0;
+        long pin = Math.Min(room - streamedBytes, PinnedHostMemory.ProcessCapBytes(total) - pinnedNowBytes);
+        return new OffloadHostPlan(Math.Clamp(pin, 0, cacheBytes), copies, fits);
+    }
+
+    /// <summary>Throws when an offloaded cache's host bytes exceed the host's available bytes (no check when the host reports none).</summary>
+    /// <exception cref="OutOfHostMemoryException">The offloaded cache does not fit host memory.</exception>
+    public static void CheckHostFits(string name, long needBytes, int latentFrames, long? availableBytes, long? totalBytes = null)
+    {
+        if (availableBytes is not long available || needBytes <= available)
+            return;
+        throw new OutOfHostMemoryException(
+            $"{name} needs {needBytes >> 20} MiB of host memory for the offloaded frame cache ({latentFrames} latent frames); the host has "
+            + $"{available >> 20} MiB available. Generate fewer frames, or free host memory first.",
+            needBytes, totalBytes ?? 0, available);
+    }
+
+    /// <summary>Checks the clip's frame cache, in the mode it runs in, against the free VRAM the backend reports now. Called at admission and
+    /// again once the block placement has run, so the weights it uploaded are counted as used.</summary>
+    private void CheckKvFitsNow(int latentFrames, bool offload)
     {
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
-        DType slot = _transformer.BranchActivation(_backend, singleGroup: true);
-        long need = KvNeedBytes(_transformer.BlockCount, latentFrames, _gridHeight * _gridWidth, _transformer.Config.InnerDim, slot);
-        CheckFits(_config.Name, need, latentFrames, slot, freeBytes, totalBytes);
+        CheckFits(_config.Name, KvNeedFor(latentFrames, offload), latentFrames, CacheDType(latentFrames), freeBytes, totalBytes);
+    }
+
+    /// <summary>The check after the placement. Where this placement sized the prefix from free memory and the cache mode is automatic, it uses the
+    /// placement's terms: the frame cache, the activation allowance and the window block the prime has not uploaded. Every other path (forced
+    /// streaming, a pinned prefix reused while resident, a diagnostics-pinned prefix, a forced cache mode, a headroom override) checks the cache only,
+    /// as before, so nothing that ran before is refused.</summary>
+    private void CheckPlacedFitsNow(int latentFrames, bool offload, BlockStreamingScope placed)
+    {
+        (long freeBytes, long totalBytes) = _backend.GetVramInfo();
+        (long allowance, long unprimed) = PlacedTerms(placed);
+        CheckPlacedFits(_config.Name, KvNeedFor(latentFrames, offload), allowance, unprimed, latentFrames,
+            cacheForcedResident: CacheMode == false, freeBytes, totalBytes);
+    }
+
+    /// <summary>Whether <see cref="CheckPlacedFitsNow"/> would pass now, without throwing.</summary>
+    private bool PlacedFitsNow(int latentFrames, bool offload, BlockStreamingScope placed)
+    {
+        (long freeBytes, long totalBytes) = _backend.GetVramInfo();
+        (long allowance, long unprimed) = PlacedTerms(placed);
+        return totalBytes <= 0 || KvNeedFor(latentFrames, offload) + allowance + unprimed <= freeBytes;
+    }
+
+    /// <summary>The terms the check after the placement adds to the cache: the activation allowance and the window still to upload, where this
+    /// placement sized the prefix from free memory in the automatic cache mode; none otherwise.</summary>
+    private (long Allowance, long Unprimed) PlacedTerms(BlockStreamingScope placed)
+    {
+        bool placementTerms = placed.PrefixSized && CacheMode is null && StreamingHeadroomOverride is null;
+        return placementTerms
+            ? (DefaultStreamingHeadroomBytes,
+                UnprimedWindowBytes(placed.StreamedBlocks, BlockStreamingOptions.DefaultPrefetchAhead, StreamingWindow.WidestBlockBytes(_transformer)))
+            : (0, 0);
+    }
+
+    /// <summary>The window bytes still to be uploaded after the prime: the window holds <c>prefetchAhead + 2</c> streamed blocks at its peak and the
+    /// prime uploads <c>prefetchAhead + 1</c>, each capped at the streamed count. Zero when nothing streams.</summary>
+    internal static long UnprimedWindowBytes(int streamedBlocks, int prefetchAhead, long widestBlockBytes) =>
+        (Math.Min(prefetchAhead + 2, streamedBlocks) - Math.Min(prefetchAhead + 1, streamedBlocks)) * widestBlockBytes;
+
+    /// <summary>Throws when the free VRAM after the placement cannot hold the frame cache, the activation allowance and the unprimed window. A backend
+    /// that reports no VRAM is not checked.</summary>
+    /// <exception cref="InvalidOperationException">The clip does not fit beside the placed generator.</exception>
+    internal static void CheckPlacedFits(string name, long kvNeedBytes, long allowanceBytes, long unprimedWindowBytes, int latentFrames,
+        bool cacheForcedResident, long freeBytes, long totalBytes)
+    {
+        if (totalBytes <= 0)
+            return;
+        long need = kvNeedBytes + allowanceBytes + unprimedWindowBytes;
+        if (need <= freeBytes)
+            return;
+        string terms = $"frame cache {ByteFormat.Mb(kvNeedBytes)}" + (allowanceBytes + unprimedWindowBytes > 0
+            ? $", activations {ByteFormat.Mb(allowanceBytes)}, streaming window {ByteFormat.Mb(unprimedWindowBytes)} still to upload"
+            : "");
+        string offloadHint = cacheForcedResident
+            ? "Let the frame cache offload to host memory (it is forced resident), generate fewer frames, "
+            : "Generate fewer frames, ";
+        throw new InvalidOperationException(
+            $"{name} needs {ByteFormat.Mb(need)} free after placing the generator for {latentFrames} latent frames ({terms}); the device has "
+            + $"{ByteFormat.Mb(freeBytes)} free of {ByteFormat.Mb(totalBytes)}. {offloadHint}or free VRAM and retry: a retry places the generator again.");
     }
 
     /// <summary>Refuses a clip whose frame-wise cache cannot fit in the free VRAM, before any frame is denoised. The cache keeps every
-    /// frame's keys and values for every block until the clip ends, in the dtype the slots take (<paramref name="slot"/>: the attention
-    /// branch's activation, F32 when F16 branches are off or the backend lacks F16 activations). It also reserves one block's joined
-    /// prefix, the copy the rewrite makes per block. A backend that reports no VRAM (CPU) is not checked. This is a lower bound: the
+    /// frame's keys and values for every block until the clip ends, in <paramref name="slot"/>, the dtype it stores and the attention
+    /// writes. It also reserves one block's joined prefix, the copy the rewrite makes per block. A resident cache that stores narrower
+    /// than it is written is checked through <see cref="KvNeedBytes(int, int, int, int, DType, DType)"/> by the pipeline itself. A backend
+    /// that reports no VRAM (CPU) is not checked. This is a lower bound: the
     /// attention scratch, the decoder and the refiner come on top.</summary>
     /// <exception cref="InvalidOperationException">The cache for <paramref name="latentFrames"/> does not fit in <paramref name="freeBytes"/>.</exception>
     public static void CheckKvFits(string name, int blocks, int latentFrames, int tokensPerFrame, int hidden, DType slot,
@@ -186,8 +421,17 @@ public sealed class FastFramesPipeline
     /// <summary>The frame cache of a clip in <paramref name="slot"/> plus one block's joined prefix (the copy the rewrite makes per
     /// block): the bytes the clip needs before attention scratch, the decoder and the refiner.</summary>
     public static long KvNeedBytes(int blocks, int latentFrames, int tokensPerFrame, int hidden, DType slot) =>
-        FrameKvCache.EstimateBytes(blocks, latentFrames, tokensPerFrame, hidden, slot)
-        + FrameKvCache.EstimateBytes(1, latentFrames, tokensPerFrame, hidden, slot);
+        KvNeedBytes(blocks, latentFrames, tokensPerFrame, hidden, slot, slot);
+
+    /// <summary>A resident frame cache that stores in <paramref name="storage"/> what the attention writes in <paramref name="written"/>:
+    /// the cache in <paramref name="storage"/>, every layer's last pair as written when the storage is narrower
+    /// (<see cref="FrameKvCache.LastPairBytes"/>), and one block's prefix copied in <paramref name="written"/>, which a backend that does
+    /// not read the cache in place attends over. Not counted: the slot copies <see cref="FrameKvCache.Keys"/> hands a reader of an earlier
+    /// slot (one slot each, freed on the layer's next write); the refinement reads only the slot just written, which is the last pair.</summary>
+    public static long KvNeedBytes(int blocks, int latentFrames, int tokensPerFrame, int hidden, DType storage, DType written) =>
+        FrameKvCache.EstimateBytes(blocks, latentFrames, tokensPerFrame, hidden, storage)
+        + FrameKvCache.LastPairBytes(blocks, tokensPerFrame, hidden, written, storage)
+        + FrameKvCache.EstimateBytes(1, latentFrames, tokensPerFrame, hidden, written);
 
     private static void CheckFits(string name, long need, int latentFrames, DType slot, long freeBytes, long totalBytes)
     {
@@ -204,61 +448,264 @@ public sealed class FastFramesPipeline
     private IEnumerable<FastFramesFrame> RolloutCore(Tensor promptEmbeds, IFastFramesNoise noise, int latentFrames,
         Action<int, int>? progress, CancellationToken cancel)
     {
-        using FrameKvCache cache = new(_backend, _transformer.BlockCount, latentFrames);
+        // The body runs on the first MoveNext, so a rollout enumerated after Dispose is refused here.
+        ObjectDisposedException.ThrowIf(_disposed, this);
         using FastFramesPixelDecoder.State decoderState = _decoder.CreateState();
+        // Before the cache-mode probe below, which reads free VRAM: moving this changes what that probe sees on a tight card.
         using FastFramesKvRefiner.Conditioning conditioning = _refiner.Prepare(_backend, _config.RefineTimestep);
-        // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
-        // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
-        long kvNeed = ClipKvNeedBytes(latentFrames);
-        // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
-        // prefix is sized again then; a shorter or equal one reuses it. TokenLoad is the clip's token count, as Wan's pin takes it.
-        using BlockStreamingScope streaming = BlockStreamingScope.Open(new BlockStreamingOptions
+        // The refiner and the decoder stay on the device for the clip. Uploading them before the placement lets the planner size the
+        // prefix beside them, so the headroom only has to cover activations. A failure from here to the first frame releases them and
+        // the generator, so a refused clip leaves nothing it uploaded on the device.
+        BlockStreamingScope? placed = null;
+        FrameKvCache? cache = null;
+        long kvNeed;
+        try
         {
-            Backend = _backend,
-            Denoiser = _transformer,
-            ModelName = _config.Name,
-            HeadroomBytes = StreamingHeadroomOverride ?? kvNeed + DefaultStreamingHeadroomBytes,
-            Mode = StreamingMode,
-            Pin = _generatorPin,
-            TokenLoad = (long)latentFrames * _gridHeight * _gridWidth,
-        });
-        LastStreamedBlocks = streaming.StreamedBlocks;
-        // Free VRAM is read again now that the placement has uploaded its prefix; the admission check ran before that upload.
-        CheckKvFitsNow(latentFrames);
-        for (int frame = 0; frame < latentFrames; frame++)
+            _refinerWeights.Preload();
+            _decoderWeights.Preload();
+            // The mode is decided after the preloads, so the free VRAM read counts them, and with the terms of the check after the placement.
+            bool offload = ResolveFrameCacheOffload(latentFrames);
+            (placed, cache, kvNeed) = Place(offload);
+            // The automatic choice reads free VRAM before the placement uploads its prefix, so a resident cache that passed it can still miss the
+            // check after the placement by what the placement and its uploads took beyond their terms. That clip runs with the cache offloaded,
+            // placed again from scratch, as it would have been had the choice seen it, rather than being refused.
+            if (!offload && CacheMode is null && !PlacedFitsNow(latentFrames, offload: false, placed))
+            {
+                Logs.Info($"[VRAM] {_config.Name}/denoise: the resident frame cache ({ByteFormat.Mb(kvNeed)}) does not fit beside the placed generator; "
+                    + "placing the generator again with the frame cache offloaded.");
+                // Order: the scope's Dispose evicts the window and drains the upload stream (EvictAll → DrainAndReleasePool, before it
+                // releases the pinned host copies); Sync then drains the compute stream. Only after both does FreeGenerator free the
+                // generator's device weights, so no upload or kernel still in flight reads freed memory. No frame has run yet.
+                placed.Dispose();
+                placed = null;
+                cache.Dispose();
+                cache = null;
+                _backend.Sync();
+                FreeGenerator();
+                // The prefix was sized for the resident cache's headroom; the offloaded placement sizes it again for its own.
+                _generatorPin.Forget();
+                offload = true;
+                (placed, cache, kvNeed) = Place(offload);
+            }
+            LastStreamedBlocks = placed.StreamedBlocks;
+            // Free VRAM is read again now that the placement has uploaded its prefix and primed the window; the admission check ran before that.
+            CheckPlacedFitsNow(latentFrames, offload, placed);
+            if (offload)
+                PlanHostMemory(latentFrames, cache, placed);
+        }
+        catch
         {
-            cancel.ThrowIfCancellationRequested();
-            (float[] latent, Tensor pixels) = DenoiseAndDecode(promptEmbeds, noise, frame, cache, decoderState);
-            FastFramesFrame output;
-            using (pixels)
-                output = new FastFramesFrame(frame, latent, pixels.AsReadOnlySpan<float>().ToArray(), _decoder.Config.PatchT,
-                    (int)pixels.Shape[2], (int)pixels.Shape[3]);
-            yield return output;
+            placed?.Dispose();
+            cache?.Dispose();
+            FreeGenerator();
+            _refinerWeights.Release(force: true);
+            _decoderWeights.Release(force: true);
+            throw;
+        }
+        // The cache for the mode and the block placement that reserves its need. A failure disposes what it made; the caller's catch frees the rest.
+        (BlockStreamingScope Placed, FrameKvCache Cache, long KvNeed) Place(bool offloadCache)
+        {
+            long need = KvNeedFor(latentFrames, offloadCache);
+            CheckHostCacheFits(latentFrames, offloadCache);
+            // An offloaded cache keeps two blocks' rows on the device and the rest on the host; its page-lock budget is set once the placement is
+            // known (PlanHostMemory). Both modes store in CacheDType: F16 only where the attention's planned row casts every prefix length to F16
+            // with saturation, else the branch dtype.
+            FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache, CacheDType(latentFrames));
+            try
+            {
+                // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
+                // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
+                // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
+                // prefix is sized again then; a shorter or equal one reuses it. TokenLoad is the clip's token count, as Wan's pin takes it.
+                // The window is folded into the headroom, so the scope's plan line prints "window if streamed 0 MB"; this line names each term.
+                long window = WindowBytes, margin = MarginBytes;
+                long headroom = PlacementHeadroomBytes(need, window, margin, StreamingHeadroomOverride);
+                Logs.Info($"[VRAM] {_config.Name}/denoise headroom {ByteFormat.Mb(headroom)}"
+                    + (StreamingHeadroomOverride is null
+                        ? $": frame cache {ByteFormat.Mb(need)} ({(offloadCache ? "offloaded" : "resident")}, {latentFrames} latent frames), "
+                            + $"activations {ByteFormat.Mb(DefaultStreamingHeadroomBytes)}, window {ByteFormat.Mb(window)}, margin {ByteFormat.Mb(margin)}."
+                        : " (override)."));
+                BlockStreamingScope scope = BlockStreamingScope.Open(new BlockStreamingOptions
+                {
+                    Backend = _backend,
+                    Denoiser = _transformer,
+                    ModelName = _config.Name,
+                    HeadroomBytes = headroom,
+                    Mode = StreamingMode,
+                    Pin = _generatorPin,
+                    TokenLoad = (long)latentFrames * _gridHeight * _gridWidth,
+                });
+                return (scope, frameCache, need);
+            }
+            catch
+            {
+                frameCache.Dispose();
+                throw;
+            }
+        }
 
-            // The next frame reads this frame's cache slot, so the clean pass or the refinement runs before it. It runs after the
-            // consumer has the frame, so a frame is not held back by the cache work of the one after it.
-            if (frame == 0)
-                CleanPass(promptEmbeds, latent, frame, cache);
-            else
-                Refine(latent, frame, cache, conditioning);
-            streaming.EndStep();
-            progress?.Invoke(frame + 1, latentFrames);
+        BlockStreamingScope streaming = placed!;
+        FrameKvCache frames = cache!;
+        bool streamed = streaming.StreamedBlocks > 0;
+        FastFramesStageTimer? timer = FastFramesStageTimer.StartIfEnabled(_backend);
+        LastStageTimer = timer;
+        IDisposable? textKv = null;
+        try
+        {
+            // Opened after the placement, so it never takes VRAM the placement reserved; disposed with the clip, also when opening it throws.
+            textKv = OpenTextKvCache(promptEmbeds, streamed, kvNeed);
+            for (int frame = 0; frame < latentFrames; frame++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                // Refuses a frame started after Dispose. A Dispose while the consumer held the previous frame is caught after the yield below.
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                timer?.BeginFrame();
+                (float[] latent, Tensor pixels) = DenoiseAndDecode(promptEmbeds, noise, frame, frames, decoderState, timer);
+                FastFramesFrame output;
+                using (pixels)
+                    output = new FastFramesFrame(frame, latent, pixels.AsReadOnlySpan<float>().ToArray(), _decoder.Config.PatchT,
+                        (int)pixels.Shape[2], (int)pixels.Shape[3]);
+                yield return output;
+
+                // Disposed while the consumer held the frame: stop before any cache or weight work runs on freed weights. The throw
+                // unwinds through the finally above, which frees the generator, so GeneratorResident is false afterwards.
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                // The next frame reads this frame's cache slot, so the clean pass or the refinement runs before it. It runs after the
+                // consumer has the frame, so a frame is not held back by the cache work of the one after it.
+                FastFramesStageTimer.Mark cacheStart = timer?.Begin() ?? default;
+                if (frame == 0)
+                    CleanPass(promptEmbeds, latent, frame, frames);
+                else
+                    Refine(latent, frame, frames, conditioning);
+                timer?.EndCacheWork(cacheStart);
+                streaming.EndStep();
+                timer?.EndFrame(frame);
+                progress?.Invoke(frame + 1, latentFrames);
+            }
+            timer?.Finish(DescribePath(frames, streaming.StreamedBlocks));
+        }
+        finally
+        {
+            textKv?.Dispose();
+            // Disposing the scope evicts the streamed window; the release below then decides what the next clip finds on the device.
+            streaming.Dispose();
+            frames.Dispose();
+            ReleaseOrKeepGenerator(streamed);
         }
     }
 
-    /// <summary>Bytes the block placement keeps free beyond the clip's frame cache: activations, the refiner and the decoder. When
-    /// null, <see cref="DefaultStreamingHeadroomBytes"/> is used.</summary>
+    /// <summary>Keeps every block's text cross-attention keys and values for the clip (<see cref="WanVideoTransformer.CacheTextCrossAttentionKv"/>):
+    /// the text does not change within a clip, so each block projects them once instead of in every pass. The values are the ones each pass
+    /// would project, so the output is the same. Only when every block is resident and the free VRAM after the placement holds the frame cache
+    /// still to be written, the activation allowance and the text keys and values; a streamed clip (FastFrames-L on 24 GB) keeps its placement as
+    /// it was. Null when it is not opened.</summary>
+    private IDisposable? OpenTextKvCache(Tensor promptEmbeds, bool streamed, long kvNeedBytes)
+    {
+        if (!CacheTextKv || streamed)
+            return null;
+        DType branch = BranchDType;
+        long textKvBytes = _transformer.TextCrossAttentionKvBytes((int)promptEmbeds.Shape[0], contexts: 1, branch);
+        (long freeBytes, long totalBytes) = _backend.GetVramInfo();
+        if (!TextKvCacheFits(streamed, freeBytes, totalBytes, kvNeedBytes, textKvBytes))
+        {
+            Logs.Info($"[VRAM] {_config.Name}/denoise: text cross-attention K/V cache off ({ByteFormat.Mb(textKvBytes)} does not fit beside the frame cache "
+                + $"and the activations in {ByteFormat.Mb(freeBytes)} free).");
+            return null;
+        }
+        // Null when another rollout on the same transformer holds it open: this clip then projects per pass, as before.
+        return _transformer.TryCacheTextCrossAttentionKv(branch);
+    }
+
+    /// <summary>The text K/V cache's gate: no streamed block, and (on a backend that reports VRAM) free bytes for the frame cache still to be
+    /// written, the activation allowance and the text keys and values.</summary>
+    internal static bool TextKvCacheFits(bool streamed, long freeBytes, long totalBytes, long kvNeedBytes, long textKvBytes) =>
+        !streamed && (totalBytes <= 0 || freeBytes >= kvNeedBytes + DefaultStreamingHeadroomBytes + textKvBytes);
+
+    /// <summary>Whether a clip may keep the text cross-attention K/V (<see cref="OpenTextKvCache"/>); false projects them in every pass. The
+    /// output is the same either way; tests compare the two.</summary>
+    internal bool CacheTextKv { get; set; } = true;
+
+    /// <summary>After a clip. A streamed clip frees the generator's device weights, the resident prefix included, so the next clip and the
+    /// decoder get the VRAM back. The pin keeps the count it was sized to, so the next placement uploads that prefix only as far as it
+    /// fits. A clip that stayed resident keeps the weights, and the pin says so, which lets the next clip skip the admission check the
+    /// weights already passed. A disposed pipeline frees instead of keeping, so nothing stays on the device after Dispose.
+    /// Mirrors WanVideoPipeline.ReleaseOrKeepTransformer.</summary>
+    private void ReleaseOrKeepGenerator(bool streamed)
+    {
+        // After a streamed clip the refiner and the decoder follow the VRAM profile, as the generator's own release does not.
+        if (streamed)
+        {
+            _refinerWeights.Release();
+            _decoderWeights.Release();
+        }
+        if (streamed || _disposed)
+        {
+            FreeGenerator();
+            return;
+        }
+        _generatorPin.Resident = true;
+    }
+
+    /// <summary>Replaces the placement headroom (the cache need, the activation allowance and the window) when set; null uses the sum.</summary>
     public long? StreamingHeadroomOverride { get; set; }
 
     /// <summary>The low-VRAM policy the placement runs under; null resolves from the process setting. ForceOn streams even when everything fits
     /// (for tests); ForceOff keeps every block resident.</summary>
     public LowVramMode? StreamingMode { get; set; }
 
+    /// <summary>Where a clip's frame cache lives: null (auto) offloads it to host memory when the whole cache does not fit the free VRAM
+    /// (the rows live on the host and two blocks' rows are staged on the device in turn), true always offloads, false keeps it resident and refuses
+    /// a clip that does not fit. The output is the same in every mode.</summary>
+    public bool? OffloadFrameCache { get; set; }
+
+    /// <summary>The cache mode a clip runs in: <see cref="OffloadFrameCache"/> when set, else <c>vram.frameCacheOffload</c>, else auto (null).</summary>
+    private bool? CacheMode => OffloadFrameCache ?? EngineKnobs.FrameCacheOffload.Value;
+
     /// <summary>Blocks the last clip streamed (the generator's block count when every block streams). Zero before the first clip.</summary>
     public int LastStreamedBlocks { get; private set; }
 
-    /// <summary>The activation, refiner and decoder allowance on top of the frame cache when the placement is planned.</summary>
-    public const long DefaultStreamingHeadroomBytes = 1L << 30;
+    /// <summary>True while the generator's weights stay on the device from the last clip, the resident path that <c>ReleaseOrKeepGenerator</c> keeps.</summary>
+    internal bool GeneratorResident => _generatorPin.Resident;
+
+    /// <summary>The stage timer of the last clip; null when <c>diagnostics.stageProfile</c> was off.</summary>
+    internal FastFramesStageTimer? LastStageTimer { get; private set; }
+
+    /// <summary>The cache and branch path a clip ran, for the stage timer's totals line.</summary>
+    private string DescribePath(FrameKvCache cache, int streamedBlocks)
+    {
+        DType branch = BranchDType;
+        string where = cache.Offloaded ? $"offloaded ({ByteFormat.Mb(cache.PinnedBytes)} page-locked)" : "resident";
+        return string.Create(CultureInfo.InvariantCulture,
+            $"cache {cache.Storage ?? branch} {where}, branches {branch}, streamed blocks {streamedBlocks} of {_transformer.BlockCount}");
+    }
+
+    /// <summary>Frees the device copies of the generator, the refiner and the decoder, so a dropped pipeline gives the VRAM back. The pipeline
+    /// does not own the backend or the transformer, refiner and decoder objects; their owner disposes those. Not thread-safe:
+    /// call it on the thread that enumerates the clips, or after they finish. To abort a clip, cancel its token; a Dispose during a clip
+    /// stops it at the next frame boundary.</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        if (_generatorPin.Resident)
+        {
+            FreeGenerator();
+        }
+        _refinerWeights.Release(force: true);
+        _decoderWeights.Release(force: true);
+        _backend.TrimMemoryPool();
+    }
+
+    /// <summary>Frees every generator weight on the device and marks the pin not resident.</summary>
+    private void FreeGenerator()
+    {
+        _backend.FreeWeights(_transformer.EnumerateWeights());
+        _backend.TrimMemoryPool();
+        _generatorPin.Resident = false;
+    }
 
     private IEnumerable<VideoFrame> GenerateCore(Tensor promptEmbeds, IFastFramesNoise noise, int latentFrames,
         Action<int, int>? progress, CancellationToken cancel)
@@ -282,7 +729,7 @@ public sealed class FastFramesPipeline
     /// <summary>One latent frame's denoising steps, then its decode. Returns the final clean-latent estimate and the decoded pixels,
     /// which the caller owns. The last step's hidden states are released on every path, including a throw.</summary>
     private (float[] Latent, Tensor Pixels) DenoiseAndDecode(Tensor promptEmbeds, IFastFramesNoise noise, int frame,
-        FrameKvCache cache, FastFramesPixelDecoder.State decoderState)
+        FrameKvCache cache, FastFramesPixelDecoder.State decoderState, FastFramesStageTimer? timer)
     {
         float[] schedule = frame == 0 ? _config.FirstFrameTimesteps : _config.Timesteps;
         float[] x = (float[])noise.Initial(frame).Clone();   // x is re-noised in place below
@@ -291,10 +738,12 @@ public sealed class FastFramesPipeline
         {
             bool last = step + 1 == schedule.Length;
             WanVideoTransformer.FrameForward forward;
+            FastFramesStageTimer.Mark stepStart = timer?.Begin() ?? default;
             using (Tensor input = FrameTensor(x))
                 forward = _transformer.ForwardFrame(_backend, input, promptEmbeds, schedule[step], frame, cache);
             try
             {
+                timer?.EndStep(stepStart);
                 double sigma = _schedule.Sigma(schedule[step]);
                 using (forward.Velocity)
                 {
@@ -303,7 +752,20 @@ public sealed class FastFramesPipeline
                         x0[i] = (float)(x[i] - sigma * velocity[i]);   // x0 = x_t - sigma · flow, in double
                 }
                 if (last)
-                    return (x0, _decoder.DecodeFrame(_backend, forward.Hidden, forward.Temb, _gridHeight, _gridWidth, decoderState));
+                {
+                    FastFramesStageTimer.Mark decodeStart = timer?.Begin() ?? default;
+                    Tensor pixels = _decoder.DecodeFrame(_backend, forward.Hidden, forward.Temb, _gridHeight, _gridWidth, decoderState);
+                    try
+                    {
+                        timer?.EndDecode(decodeStart);
+                    }
+                    catch
+                    {
+                        pixels.Dispose();
+                        throw;
+                    }
+                    return (x0, pixels);
+                }
                 double next = _schedule.Sigma(schedule[step + 1]);
                 float[] eps = noise.Transition(step, frame);
                 for (int i = 0; i < x.Length; i++)
@@ -311,6 +773,8 @@ public sealed class FastFramesPipeline
             }
             finally
             {
+                // A no-op after the using above; frees the velocity when the step timer throws before it.
+                forward.Velocity.Dispose();
                 forward.Hidden.Dispose();
                 forward.Temb.Dispose();
             }

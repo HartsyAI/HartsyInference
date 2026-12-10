@@ -11,8 +11,10 @@ namespace HartsyInference.Engine.Features;
 
 /// <summary>A LoRA a recipe attaches on its own gate rather than from the request: its file, the gate that switches it, and its strength.</summary>
 /// <remarks>The layers the merge attaches own copies of the file's factors, so the caller may dispose the file once the merge returns.
-/// The stack's entries still refer to the file, so the stack must not be applied again after the file is disposed.</remarks>
-public sealed record GatedLora(LoraFile File, AdjunctGate Gate, float Strength = 1.0f);
+/// The stack's entries still refer to the file, so the stack must not be applied again after the file is disposed.
+/// With <paramref name="BorrowFactors"/> the F32 factors are attached as views of the file instead
+/// (<see cref="LoraStack.AddGated"/>): the caller keeps the file open while the patched weights are used.</remarks>
+public sealed record GatedLora(LoraFile File, AdjunctGate Gate, float Strength = 1.0f, bool BorrowFactors = false);
 
 /// <summary>The one place a recipe applies the request's LoRAs. Resolves the request stack, opens every file, and applies each layer to the component dictionary its target names — merging into dense/fp8/int8 weights and attaching a runtime adjunct to block-quantized ones.</summary>
 /// <remarks><para><b>Call this BEFORE <c>LoadWeights</c>.</b> Device caches are identity-keyed, so a model that has
@@ -56,7 +58,7 @@ public static class RecipeLoraMerge
             foreach (GatedLora adapter in gated ?? [])
             {
                 Logs.Verbose($"[{logTag}][LoRA] Attaching gated '{Path.GetFileName(adapter.File.FilePath)}' at strength {adapter.Strength}.");
-                stack.AddGated(adapter.File, adapter.Gate, adapter.Strength);
+                stack.AddGated(adapter.File, adapter.Gate, adapter.Strength, adapter.BorrowFactors);
             }
             int merged = stack.ApplyToWeights(
                 backend,

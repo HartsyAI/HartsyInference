@@ -11,15 +11,15 @@ namespace HartsyInference.Diffusion.Tests.Duo;
 /// visibility rules reach the output; they are not parity with upstream Duo (that is the L0/L1 step, against the Python reference).</summary>
 public sealed class MiniMaxH3DuoForwardTests
 {
-    private const int Hidden = 8, Heads = 2, HeadDim = 96, Inner = Heads * HeadDim, Ffn = 16, TextDim = 5;
-    private const int VideoIn = 96, AudioIn = 32, TimeEmbedDim = 6, TimeEmbedHidden = 8;
-    private const int VideoRowCount = 12, AudioRowCount = 6, TextRowCount = 5;
+    internal const int Hidden = 8, Heads = 2, HeadDim = 96, Inner = Heads * HeadDim, Ffn = 16, TextDim = 5;
+    internal const int VideoIn = 96, AudioIn = 32, TimeEmbedDim = 6, TimeEmbedHidden = 8;
+    internal const int VideoRowCount = 12, AudioRowCount = 6, TextRowCount = 5;
 
     [Fact]
     public void CausalReferenceRowsDoNotSeeNoisyRows()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         float[] video = Values(1, VideoRowCount * VideoIn);
         float[] perturbed = (float[])video.Clone();
@@ -42,7 +42,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void BidirectionalReferenceRowsSeeNoisyRows()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         float[] video = Values(1, VideoRowCount * VideoIn);
         float[] perturbed = (float[])video.Clone();
@@ -64,7 +64,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void RoleEmbeddingsAreRefused()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor text = MakeTensor(new TensorShape(TextRowCount, TextDim), Values(2, TextRowCount * TextDim));
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
@@ -78,7 +78,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void MissingAudioRowsAreRefusedWhenTheLayoutHasAudio()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor text = MakeTensor(new TensorShape(TextRowCount, TextDim), Values(2, TextRowCount * TextDim));
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
@@ -93,7 +93,7 @@ public sealed class MiniMaxH3DuoForwardTests
         // A clock near 1e6 (about 11 hours of 25 ms ticks) must not lose the RoPE angle to double-to-F32 rounding
         // or overflow the path: the output stays finite, and the reference rows still do not see the noisy row.
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         double[] positions = layout.Positions;
         for (int r = 0; r < layout.Length; r++)
@@ -118,7 +118,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void AudioHeadReturnsOneRowPerAudioRowAtItsPatchWidth()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor text = MakeTensor(new TensorShape(TextRowCount, TextDim), Values(2, TextRowCount * TextDim));
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
@@ -141,7 +141,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void TimeIdBeyondTheGivenTimestepsIsRefused()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor text = MakeTensor(new TensorShape(TextRowCount, TextDim), Values(2, TextRowCount * TextDim));
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
@@ -156,12 +156,12 @@ public sealed class MiniMaxH3DuoForwardTests
     public void ALayoutWithTextRowsNeedsTextStates_InBothForwards()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor empty = new(new TensorShape(0, TextDim), DType.F32);
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
         using Tensor audio = MakeTensor(new TensorShape(AudioRowCount, AudioIn), Values(4, AudioRowCount * AudioIn));
-        DuoStreamCache cache = new DuoStreamCache(blocks: 1, width: Inner, capacityRows: 4);
+        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: 1, width: Inner, capacityRows: 4);
 
         ArgumentException full = Assert.Throws<ArgumentException>(() => transformer.ForwardDuo(backend, layout, DuoAttentionMode.Causal,
             [], empty, video, audio, Times()));
@@ -176,7 +176,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void NoTimestepIsRefusedByTheNameOfTheCallersParameter()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor text = MakeTensor(new TensorShape(TextRowCount, TextDim), Values(2, TextRowCount * TextDim));
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
@@ -191,7 +191,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void RefinerGroupBeyondTheTextRowsIsRefused()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         using Tensor text = MakeTensor(new TensorShape(TextRowCount, TextDim), Values(2, TextRowCount * TextDim));
         using Tensor video = MakeTensor(new TensorShape(VideoRowCount, VideoIn), Values(3, VideoRowCount * VideoIn));
@@ -207,7 +207,7 @@ public sealed class MiniMaxH3DuoForwardTests
     {
         // The dense route (one [S, S] bias) and the tiled route (a [tile, S] bias per query tile) must agree on the same layout.
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         float[] video = Values(1, VideoRowCount * VideoIn);
 
@@ -222,7 +222,7 @@ public sealed class MiniMaxH3DuoForwardTests
     {
         // 40 does not divide the 128-row layout, so the last tile is 8 rows; the bidirectional mask has no zero tiles.
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         float[] video = Values(1, VideoRowCount * VideoIn);
 
@@ -272,18 +272,22 @@ public sealed class MiniMaxH3DuoForwardTests
     public void ChunkRowsOverrideMustBePositive()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         DuoLayout layout = DuoLayoutBuilder.Build([OneBlock()], DuoRopePolicy.Old);
         Assert.Throws<ArgumentOutOfRangeException>(() => Run(transformer, backend, layout, DuoAttentionMode.Causal, Values(1, VideoRowCount * VideoIn), chunkRows: 0));
     }
 
-    [Fact]
-    public void CachedCurrentRowsMatchTheFullForwardOverTheSameHistory()
+    /// <summary>Two layers commit their two groups block by block (each block's rows are sliced as it finishes), so the second layer's history
+    /// must be its own, not the first's.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void CachedCurrentRowsMatchTheFullForwardOverTheSameHistory(int layers)
     {
         // The full layout is shared text, reference video, then noisy video. The cached run commits the first two groups, then
         // denoises the noisy rows against that history. Causal masks make the noisy rows the same in both, so they must agree.
-        using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer transformer = Transformer(layers);
+        IBackend backend = TestBackends.Cpu;
         float[] times = Times();
         IReadOnlyList<DuoGroup> refiner = [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, 2)];
         float[] videoAll = Values(5, 6 * VideoIn);
@@ -302,12 +306,13 @@ public sealed class MiniMaxH3DuoForwardTests
         DuoLayout prefix = CachedLayout(
             [new DuoGroup(0, 0, DuoGroupKind.Shared, DuoModality.None, 0, 2), new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 2, 4)],
             [1, 1, 0, 0], [0, 0, 0, 0], [2, 3], [0, 1], [0, 1], [], 0);
-        DuoStreamCache cache = new DuoStreamCache(blocks: 1, width: Inner, capacityRows: 8);
+        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: layers, width: Inner, capacityRows: 8);
         using Tensor prefixVideo = MakeTensor(new TensorShape(2, VideoIn), videoAll[..(2 * VideoIn)]);
         (Tensor prefixOut, _) = transformer.ForwardDuoCached(backend, prefix, DuoAttentionMode.Causal, refiner, text, prefixVideo, null, times, cache, commit: true);
         prefixOut.Dispose();
         Assert.Equal(4, cache.Length);
         Assert.Equal(2, cache.Groups.Count);
+        Assert.All(Enumerable.Range(0, layers), layer => Assert.Equal(2, cache.Store.Count(layer)));
 
         DuoLayout current = CachedLayout(
             [new DuoGroup(0, 0, DuoGroupKind.Noisy, DuoModality.Video, 0, 4)],
@@ -331,7 +336,7 @@ public sealed class MiniMaxH3DuoForwardTests
         // Text reads the history and itself, the noisy rows read both and themselves, padding reads only padding: three calls in the cached
         // forward, one biased call in the full one.
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         float[] times = Times();
         IReadOnlyList<DuoGroup> refiner =
             [new DuoGroup(0, 0, DuoGroupKind.Shared, DuoModality.None, 0, 2), new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 2, 4)];
@@ -348,7 +353,7 @@ public sealed class MiniMaxH3DuoForwardTests
         float[] expected = fullVideo.AsSpan<float>().ToArray();
         fullVideo.Dispose();
 
-        DuoStreamCache cache = new DuoStreamCache(blocks: 1, width: Inner, capacityRows: 4);
+        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: 1, width: Inner, capacityRows: 4);
         DuoLayout prefix = CachedLayout([shared, reference], [1, 1, 0, 0], [0, 0, 0, 0], [2, 3], [0, 1], [0, 1], [], 0);
         using Tensor prefixVideo = MakeTensor(new TensorShape(2, VideoIn), videoAll[..(2 * VideoIn)]);
         (Tensor prefixOut, _) = transformer.ForwardDuoCached(backend, prefix, DuoAttentionMode.Causal, refiner, text, prefixVideo, null, times, cache, commit: true);
@@ -374,7 +379,7 @@ public sealed class MiniMaxH3DuoForwardTests
     public void CommitBeyondTheCacheCapacityLeavesTheCacheUnchanged()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
+        IBackend backend = TestBackends.Cpu;
         float[] times = Times();
         IReadOnlyList<DuoGroup> refiner = [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, 2)];
         float[] videoAll = Values(5, 6 * VideoIn);
@@ -382,7 +387,7 @@ public sealed class MiniMaxH3DuoForwardTests
         DuoLayout prefix = CachedLayout(
             [new DuoGroup(0, 0, DuoGroupKind.Shared, DuoModality.None, 0, 2), new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 2, 4)],
             [1, 1, 0, 0], [0, 0, 0, 0], [2, 3], [0, 1], [0, 1], [], 0);
-        DuoStreamCache cache = new DuoStreamCache(blocks: 1, width: Inner, capacityRows: 5);
+        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: 1, width: Inner, capacityRows: 5);
         using Tensor prefixVideo = MakeTensor(new TensorShape(2, VideoIn), videoAll[..(2 * VideoIn)]);
         (Tensor prefixOut, _) = transformer.ForwardDuoCached(backend, prefix, DuoAttentionMode.Causal, refiner, text, prefixVideo, null, times, cache, commit: true);
         prefixOut.Dispose();
@@ -402,32 +407,90 @@ public sealed class MiniMaxH3DuoForwardTests
     [Fact]
     public void StreamCacheCommitIsAllOrNothing()
     {
-        DuoStreamCache cache = new DuoStreamCache(blocks: 2, width: 4, capacityRows: 3);
-        float[][] keys = [new float[4], new float[3]];
-        float[][] values = [new float[4], new float[4]];
+        IBackend backend = TestBackends.Cpu;
+        using DuoStreamCache cache = new(backend, blocks: 2, width: 4, capacityRows: 3);
+        using Tensor keys0 = HeadMajor(2), keys1 = HeadMajor(2), values0 = HeadMajor(2), values1 = HeadMajor(2);
+        IReadOnlyList<Tensor> keys = [keys0, keys1], values = [values0, values1];
         IReadOnlyList<DuoGroup> groups = [new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 0, 1)];
 
-        // Block 1's keys are the wrong length: nothing may be appended to block 0 either.
-        Assert.Throws<ArgumentException>(() => cache.Commit(keys, values, 1, groups));
+        // A group that names rows beyond the tensors is refused, and nothing is appended to either block.
+        Assert.Throws<ArgumentException>(() => cache.Commit(keys, values,
+            [new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 0, 3)]));
         Assert.Equal(0, cache.Length);
         Assert.Empty(cache.Groups);
+        Assert.Equal(0, cache.Store.Count(0));
 
-        // A group that names rows outside the committed range is refused the same way.
-        float[][] goodKeys = [new float[4], new float[4]];
-        Assert.Throws<ArgumentException>(() => cache.Commit(goodKeys, values, 1,
+        // One key tensor for two blocks is refused before anything is touched.
+        Assert.Throws<ArgumentException>(() => cache.Commit([keys0], values, groups));
+        Assert.Equal(0, cache.Store.Count(1));
+
+        // Two rows fit; a second commit of two more rows does not, and leaves the first commit in place.
+        cache.Commit(keys, values, [new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 0, 2)]);
+        Assert.Equal(2, cache.Length);
+        Assert.Throws<InvalidOperationException>(() => cache.Commit(keys, values,
             [new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 0, 2)]));
-        Assert.Equal(0, cache.Length);
+        Assert.Equal(2, cache.Length);
+        Assert.Equal(1, cache.Store.Count(0));
+        Assert.Equal(1, cache.Store.Count(1));
+    }
 
-        cache.Commit(goodKeys, values, 1, groups);
-        Assert.Equal(1, cache.Length);
+    private static Tensor HeadMajor(int rows) => new(new TensorShape(new long[] { 1, 1, rows, 4 }), DType.F32);
+
+    /// <summary>Slicing each block as the forward finishes it and committing the slices gives the cache a commit of the full rows gives, and a
+    /// commit of slices past the capacity leaves the cache as it was.</summary>
+    [Fact]
+    public void ASlicedCommitHoldsWhatAFullCommitHolds()
+    {
+        IBackend backend = TestBackends.Cpu;
+        IReadOnlyList<DuoGroup> groups =
+            [new DuoGroup(0, -1, DuoGroupKind.Reference, DuoModality.Video, 0, 1), new DuoGroup(0, 0, DuoGroupKind.Clean, DuoModality.Audio, 2, 4)];
+        using Tensor keys0 = Rows(4, 0f), keys1 = Rows(4, 100f), values0 = Rows(4, 200f), values1 = Rows(4, 300f);
+        using DuoStreamCache full = new(backend, blocks: 2, width: 4, capacityRows: 5);
+        using DuoStreamCache sliced = new(backend, blocks: 2, width: 4, capacityRows: 5);
+
+        full.Commit([keys0, keys1], [values0, values1], groups);
+        sliced.CommitSliced([sliced.SliceGroups(keys0, values0, groups), sliced.SliceGroups(keys1, values1, groups)], groups);
+
+        Assert.Equal(full.Groups, sliced.Groups);
+        Assert.Equal(3, sliced.Length);
+        for (int b = 0; b < 2; b++)
+        {
+            (Tensor fullKeys, Tensor fullValues) = full.Store.Join(b, 0, full.Store.Count(b));
+            (Tensor slicedKeys, Tensor slicedValues) = sliced.Store.Join(b, 0, sliced.Store.Count(b));
+            using (fullKeys)
+            using (fullValues)
+            using (slicedKeys)
+            using (slicedValues)
+            {
+                Assert.Equal(fullKeys.AsSpan<float>().ToArray(), slicedKeys.AsSpan<float>().ToArray());
+                Assert.Equal(fullValues.AsSpan<float>().ToArray(), slicedValues.AsSpan<float>().ToArray());
+            }
+        }
+        // Three more rows pass the five-row capacity: refused, and the cache keeps its first commit.
+        Assert.Throws<InvalidOperationException>(() => sliced.CommitSliced(
+            [sliced.SliceGroups(keys0, values0, groups), sliced.SliceGroups(keys1, values1, groups)], groups));
+        Assert.Equal(3, sliced.Length);
+        Assert.Equal(2, sliced.Store.Count(0));
+    }
+
+    /// <summary>A head-major <c>[1, 1, rows, 4]</c> tensor whose values count up from <paramref name="first"/>.</summary>
+    private static Tensor Rows(int rows, float first)
+    {
+        Tensor tensor = HeadMajor(rows);
+        Span<float> values = tensor.AsSpan<float>();
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = first + i;
+        }
+        return tensor;
     }
 
     [Fact]
     public void CachedForwardRefusesBidirectionalMode()
     {
         using MiniMaxH3Transformer transformer = Transformer();
-        using IBackend backend = new CpuBackend();
-        DuoStreamCache cache = new DuoStreamCache(blocks: 1, width: Inner, capacityRows: 8);
+        IBackend backend = TestBackends.Cpu;
+        DuoStreamCache cache = new DuoStreamCache(TestBackends.Cpu, blocks: 1, width: Inner, capacityRows: 8);
         DuoLayout current = CachedLayout(
             [new DuoGroup(0, 0, DuoGroupKind.Noisy, DuoModality.Video, 0, 4)],
             [0, 0, 0, 0], [1, 1, 1, 1], [0, 1, 2, 3], [], [], [0], 4);
@@ -439,7 +502,7 @@ public sealed class MiniMaxH3DuoForwardTests
 
     /// <summary>A layout over <paramref name="groups"/>, with positions that continue from <paramref name="rowOffset"/> so that a
     /// cached layout and the full layout it splits from carry the same rotary angles for the same rows.</summary>
-    private static DuoLayout CachedLayout(IReadOnlyList<DuoGroup> groups, int[] tags, int[] timeIds, int[] videoRows, int[] textRows,
+    internal static DuoLayout CachedLayout(IReadOnlyList<DuoGroup> groups, int[] tags, int[] timeIds, int[] videoRows, int[] textRows,
         int[] textSource, IReadOnlyList<int> noisy, int rowOffset)
     {
         int length = tags.Length;
@@ -468,11 +531,11 @@ public sealed class MiniMaxH3DuoForwardTests
         return result;
     }
 
-    private static IReadOnlyList<DuoGroup> RefinerGroups() => [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, TextRowCount)];
+    internal static IReadOnlyList<DuoGroup> RefinerGroups() => [new DuoGroup(0, 0, DuoGroupKind.Text, DuoModality.None, 0, TextRowCount)];
 
     private static float[] Times() => [0f, 0.7f];
 
-    private static DuoSampleInput OneBlock() => new()
+    internal static DuoSampleInput OneBlock() => new()
     {
         SampleId = 7,
         SharedDescriptionRows = 2,
@@ -493,12 +556,14 @@ public sealed class MiniMaxH3DuoForwardTests
         NoisyBlocks = [0],
     };
 
-    private static MiniMaxH3Transformer Transformer()
+    /// <summary>The tiny model: <paramref name="layers"/> blocks (block 0 has the same weights at any count), with or without the block
+    /// <c>adaln_proj</c> weights.</summary>
+    internal static MiniMaxH3Transformer Transformer(int layers = 1, bool blockAdaln = true, Action<Dictionary<string, Tensor>>? edit = null)
     {
         MiniMaxH3Transformer transformer = new(new MiniMaxH3Config
         {
             HiddenSize = Hidden,
-            NumLayers = 1,
+            NumLayers = layers,
             TokenRefinerNumLayers = 1,
             NumAttentionHeads = Heads,
             AttentionHeadDim = HeadDim,
@@ -510,7 +575,24 @@ public sealed class MiniMaxH3DuoForwardTests
             TimeEmbedHiddenSize = TimeEmbedHidden,
             TimeEmbedDim = TimeEmbedDim,
         });
-        transformer.LoadWeights(new Dictionary<string, Tensor>
+        Dictionary<string, Tensor> weights = Weights(layers);
+        edit?.Invoke(weights);
+        if (!blockAdaln)
+        {
+            foreach (string key in weights.Keys.Where(k => k.StartsWith("blocks.", StringComparison.Ordinal) && k.Contains(".adaln_proj.", StringComparison.Ordinal)).ToList())
+            {
+                weights[key].Dispose();
+                weights.Remove(key);
+            }
+        }
+        transformer.LoadWeights(weights);
+        return transformer;
+    }
+
+    /// <summary>The tiny model's weights, owned by the caller.</summary>
+    internal static Dictionary<string, Tensor> Weights(int layers = 1)
+    {
+        Dictionary<string, Tensor> weights = new()
         {
             ["video_patch_proj.weight"] = Weight(Hidden, VideoIn, 10),
             ["audio_patch_proj.weight"] = Weight(Hidden, AudioIn, 11),
@@ -539,20 +621,34 @@ public sealed class MiniMaxH3DuoForwardTests
             ["final_layer.adaln_proj.linear.weight"] = Weight(2 * Hidden, TimeEmbedDim, 24),
             ["final_layer.video_out.weight"] = Weight(VideoIn, Hidden, 25),
             ["final_layer.audio_out.weight"] = Weight(AudioIn, Hidden, 26),
-        });
-        return transformer;
+        };
+        for (int layer = 1; layer < layers; layer++)
+        {
+            int seed = 100 * layer;
+            string p = $"blocks.{layer}";
+            weights[$"{p}.norm1.weight"] = Ones(Hidden);
+            weights[$"{p}.norm2.weight"] = Ones(Hidden);
+            weights[$"{p}.adaln_proj.linear.weight"] = Weight(6 * Hidden * 3, TimeEmbedDim, seed);
+            weights[$"{p}.attn.qkv_proj.weight"] = Weight(3 * Inner, Hidden, seed + 1);
+            weights[$"{p}.attn.q_norm.weight"] = Ones(HeadDim);
+            weights[$"{p}.attn.k_norm.weight"] = Ones(HeadDim);
+            weights[$"{p}.attn.out_proj.weight"] = Weight(Hidden, Inner, seed + 2);
+            weights[$"{p}.mlp.fc1.weight"] = Weight(2 * Ffn, Hidden, seed + 3);
+            weights[$"{p}.mlp.fc2.weight"] = Weight(Hidden, Ffn, seed + 4);
+        }
+        return weights;
     }
 
     private static Tensor Weight(int rows, int cols, int seed) => MakeTensor(new TensorShape(rows, cols), Values(seed, rows * cols, 0.2f));
 
-    private static Tensor MakeTensor(TensorShape shape, float[] values)
+    internal static Tensor MakeTensor(TensorShape shape, float[] values)
     {
         Tensor tensor = new(shape, DType.F32);
         values.AsSpan().CopyTo(tensor.AsSpan<float>());
         return tensor;
     }
 
-    private static float[] Values(int seed, int count, float scale = 1f)
+    internal static float[] Values(int seed, int count, float scale = 1f)
     {
         float[] data = new float[count];
         for (int i = 0; i < count; i++)

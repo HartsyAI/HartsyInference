@@ -54,15 +54,10 @@ public sealed class ZonosTts : IDisposable
 
         // Full-F32 GEMM end-to-end (speaker encoder → conditioner → AR loop). TF32's ~1e-3 error accumulates over
         // the autoregressive steps and degenerates generation (verified: TF32 → babble, F32 → reference parity).
-        bool prevHighPrec = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
-        try
-        {
-            Tensor speaker = _speaker.EmbedFromWav(backend, refWav16k);
-            int[] phonemes = _tokenizer.Tokenize(text);
-            return SynthesizeCore(backend, phonemes, speaker, controls, seed, progress);
-        }
-        finally { backend.HighPrecisionGemm = prevHighPrec; }
+        using ExactGemmScope exact = new(backend);
+        Tensor speaker = _speaker.EmbedFromWav(backend, refWav16k);
+        int[] phonemes = _tokenizer.Tokenize(text);
+        return SynthesizeCore(backend, phonemes, speaker, controls, seed, progress);
     }
 
     /// <summary>Synthesizes from pre-computed phoneme ids (bypassing the tokenizer) — used by tests and callers
@@ -71,14 +66,9 @@ public sealed class ZonosTts : IDisposable
         ZonosControls controls, int seed = 0, Action<GenerationProgress>? progress = null)
     {
         if (_disposed != 0) throw new ObjectDisposedException(nameof(ZonosTts));
-        bool prevHighPrec = backend.HighPrecisionGemm;
-        backend.HighPrecisionGemm = true;
-        try
-        {
-            Tensor speaker = _speaker.EmbedFromWav(backend, refWav16k);
-            return SynthesizeCore(backend, phonemes, speaker, controls, seed, progress);
-        }
-        finally { backend.HighPrecisionGemm = prevHighPrec; }
+        using ExactGemmScope exact = new(backend);
+        Tensor speaker = _speaker.EmbedFromWav(backend, refWav16k);
+        return SynthesizeCore(backend, phonemes, speaker, controls, seed, progress);
     }
 
     private float[] SynthesizeCore(IBackend backend, ReadOnlySpan<int> phonemes, Tensor speaker, ZonosControls controls,

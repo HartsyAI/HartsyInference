@@ -55,6 +55,7 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
     {
         List<string> unsupported = [];
         if (cfg.Mla is not null) unsupported.Add("MLA");
+        if (cfg.Bidirectional) unsupported.Add("bidirectional attention (its per-layer KV calls are causal)");
         if (cfg.Moe is not null) unsupported.Add("MoE");
         if (cfg.CrossAttnLayers.Count > 0) unsupported.Add("cross-attention layers");
         if (cfg.AttnSink) unsupported.Add("attention sink");

@@ -10,6 +10,13 @@
     <InternalsVisibleTo Include="HartsyInference.Diffusion.Tests" />
     <InternalsVisibleTo Include="HartsyInference.LLM.Tests" />
     <InternalsVisibleTo Include="HartsyInference.Engine.Tests" />
+    <InternalsVisibleTo Include="HartsyInference.API.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Attribution for the Open Vision Banana and Pillow material in Vision/OpenVisionBanana/: shipped inside the package. -->
+    <None Include="Vision\OpenVisionBanana\NOTICE;Vision\OpenVisionBanana\*LICENSE*.txt" Pack="true"
+          PackagePath="licenses\OpenVisionBanana\" />
   </ItemGroup>
 
   <ItemGroup>

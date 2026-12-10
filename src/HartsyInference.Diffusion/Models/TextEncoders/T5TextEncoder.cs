@@ -49,9 +49,9 @@ public sealed unsafe class T5TextEncoder : IDisposable
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
         // The encoder's large activations lose too much on the native and 16-bit fp8 GEMMs; it runs once per prompt, so F32 is cheap.
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(weights.Values);
         foreach (Tensor weight in weights.Values)
         {
-            weight.SkipNativeFp8Gemm = true;
             weight.ForceF32Gemm = true;
         }
 

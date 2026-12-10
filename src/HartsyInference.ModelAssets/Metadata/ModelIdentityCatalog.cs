@@ -73,6 +73,8 @@ public static class ModelIdentityCatalog
             // Base and SFT share the architecture and every sampling default; the variant only names the build.
             Image("moss-image", "moss-image", "MOSS-Image", "OpenMOSS", "other", "1024x1024",
                 "OpenMOSS-Team/MOSS-Image-Base"),
+            // SwarmUI's class id is "ovis" (T2IModelClassSorter: double_blocks.0.img_mlp.down_proj.weight, Flux.1 VAE).
+            Image("ovis-image", "ovis", "Ovis-Image", "AIDC-AI", "apache-2.0", "1024x1024", "AIDC-AI/Ovis-Image-7B"),
             Image("chroma", "chroma", "Chroma", "lodestones", "apache-2.0", "1024x1024"),
             Image("chroma-radiance", "chroma-radiance", "Chroma Radiance", "lodestones", "apache-2.0", "1024x1024"),
             // Base, Edit and Edit-2509 are key-for-key identical, so the stamped class is what tells SwarmUI (and the
@@ -101,6 +103,7 @@ public static class ModelIdentityCatalog
             Image("lens", "lens", "Lens", "Lens", "other", "1440x1440"),
             Image("krea2", "krea-2", "Krea 2", "Krea AI", "other", "1024x1024"),
             Image("mage-flow", "mage-flow", "Mage-Flow", "Mage", "other", "1024x1024"),
+            Image("longcat-image", "longcat-image", "LongCat-Image", "Meituan", "apache-2.0", "1024x1024"),
             Image("kandinsky5", "kandinsky5-image-lite", "Kandinsky 5 Image Lite", "Sber AI", "apache-2.0", "1024x1024"),
             Image("f-lite", "f-lite", "F-Lite", "Freepik", "apache-2.0", "1024x1024"),
             Image("lance-image", "lance-t2i", "Lance (Image)", "Lance", "other", "1024x1024"),
@@ -112,6 +115,7 @@ public static class ModelIdentityCatalog
             Video("ltx-2.5-distilled", "lightricks-ltx-video-2-5", "LTX-2.5 Distilled", "Lightricks", "other", "960x960"),
             Video("wan", "wan-2_2-ti2v-5b", "Wan 2.2 TI2V 5B", "Alibaba Wan", "apache-2.0", "960x960"),
             Video("hunyuan-video", "hunyuan-video", "HunyuanVideo", "Tencent", "other", "720x720"),
+            Video("movieroll", "movieroll", "MovieRoll", "Tencent", "other", "864x480"),
             Video("minimax-h3", "minimax-h3", "MiniMax-H3", "MiniMax", "other", "960x960"),
             Video("kandinsky5-video", "kandinsky5-video-lite", "Kandinsky 5 Video Lite", "Sber AI", "apache-2.0", "640x640"),
             Video("lance-video", "lance-t2v", "Lance (Video)", "Lance", "other", "640x640"),

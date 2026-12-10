@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 
@@ -16,6 +17,12 @@ public sealed record MovieRollSamplerOptions
 
     /// <summary>Latent frames in the chunks that drain the queue after the last real chunk is enqueued; 0 means <see cref="ChunkFrames"/>.</summary>
     public int TailChunkFrames { get; init; }
+
+    /// <summary>Latent frames in the first chunk only; 0 means <see cref="ChunkFrames"/>. Text-to-video uses <c>1 + ChunkFrames</c>
+    /// (upstream <c>check_and_get_chunk_sizes</c>, mode <c>default</c>, as <c>movieroll_dmd_pipeline.py:740-765</c> and
+    /// <c>movieroll_pipeline.py:991-992</c> call it). A value between 0 and <see cref="ChunkFrames"/> is rejected: that is the image-to-video
+    /// layout, which needs a conditioning path this sampler does not have.</summary>
+    public int FirstChunkFrames { get; init; }
 
     /// <summary>Real output chunks. The queue runs <c>NumChunks + window</c> rounds, so the drain chunks are denoised but never emitted.</summary>
     public required int NumChunks { get; init; }
@@ -49,6 +56,16 @@ public sealed class MovieRollSampler
     private readonly HunyuanVideo15Dit _dit;
     private readonly MovieRollSchedule _schedule;
 
+    /// <summary>Called after each denoise step of the queue; the block streamer's per-step trim hooks here.</summary>
+    public Action? StepCompleted { get; init; }
+
+    /// <summary>Called with each forward's window (the queue's chunks joined) and its per-frame timesteps just before the DiT runs; the tensor is borrowed.
+    /// For tests that compare the rollout with a reference forward by forward.</summary>
+    public Action<Tensor, float[]>? WindowObserver { get; init; }
+
+    /// <summary>KV recomputes that fired in the most recent <see cref="Sample"/> call (reset at its start).</summary>
+    public int RecomputeCount { get; private set; }
+
     public MovieRollSampler(IBackend backend, HunyuanVideo15Dit dit, MovieRollSchedule schedule)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
@@ -67,8 +84,10 @@ public sealed class MovieRollSampler
         if (!cache.IsInit) throw new InvalidOperationException("Init the cache with the DiT's stream layer names before sampling.");
         if (options.Cfg is not null && negativeQwen is null)
             throw new ArgumentException("Classifier-free guidance needs the negative prompt's text.", nameof(negativeQwen));
-        if (options.ChunkFrames <= 0 || options.NumChunks <= 0 || options.TailChunkFrames < 0)
+        if (options.ChunkFrames <= 0 || options.NumChunks <= 0 || options.TailChunkFrames < 0 || options.FirstChunkFrames < 0)
             throw new ArgumentException("Chunk and chunk count must be positive.", nameof(options));
+        if (options.FirstChunkFrames > 0 && options.FirstChunkFrames < options.ChunkFrames)
+            throw new ArgumentException("A first chunk shorter than the chunk is the image-to-video layout, which this sampler does not condition.", nameof(options));
         if (options.ContextNoise < 0f || options.ContextNoise > 1f)
             throw new ArgumentOutOfRangeException(nameof(options), options.ContextNoise, "The context-noise sigma lies in [0, 1].");
         if (options.KvRecomputeRecentK < 0)
@@ -76,6 +95,7 @@ public sealed class MovieRollSampler
         if (options.KvRecomputeEnabled && options.KvRecomputeThreshold <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), options.KvRecomputeThreshold, "The recompute threshold is positive when recompute is enabled.");
 
+        RecomputeCount = 0;
         int window = _schedule.WindowSize;
         int tail = options.TailChunkFrames == 0 ? options.ChunkFrames : options.TailChunkFrames;
         int stepsPerWindow = _schedule.StepsPerWindow;
@@ -106,10 +126,14 @@ public sealed class MovieRollSampler
                     if (decoded >= options.NumChunks) break;
                 }
 
-                int frames = round < options.NumChunks ? options.ChunkFrames : tail;
+                int frames = round == 0 && options.FirstChunkFrames > 0 ? options.FirstChunkFrames
+                    : round < options.NumChunks ? options.ChunkFrames : tail;
                 queue.Add(noise(frames));
                 for (int step = 0; step < stepsPerWindow; step++)
+                {
                     StepQueue(cache, options, queue, round * stepsPerWindow + step, qwen, byt5, negativeQwen, negativeByt5);
+                    StepCompleted?.Invoke();
+                }
             }
             return Concat(outputs);
         }
@@ -132,7 +156,13 @@ public sealed class MovieRollSampler
             int[] sizes = picked.Select(part => (int)part.Shape[2]).ToArray();
             using Tensor joined = Concat(picked);
             using Tensor noisy = ContextNoise(joined, options.ContextNoise, noise);
-            return _dit.StreamRecompute(_backend, noisy, sizes, cache, options.FullHistoryBlocks);
+            (int chunksBefore, int tokensBefore) = FirstLayerHeld(cache);
+            int recomputed = _dit.StreamRecompute(_backend, noisy, sizes, cache, options.FullHistoryBlocks);
+            RecomputeCount++;
+            (int chunksAfter, int tokensAfter) = FirstLayerHeld(cache);
+            Logs.Info($"[MovieRollPipeline] KV recompute at chunk {outputs.Count - 1}: cache {chunksBefore} chunks, {tokensBefore} tokens -> "
+                + $"{chunksAfter} chunks, {tokensAfter} tokens (first, middle and last {options.KvRecomputeRecentK} of {outputs.Count} decoded chunks).");
+            return recomputed;
         }
 
         int frames = (int)clean.Shape[2];
@@ -155,6 +185,7 @@ public sealed class MovieRollSampler
 
         // The text stream takes the first frame's timestep, which is the queue's head (slot 0), as MovieRoll's rolling forward does.
         using Tensor window = Concat(queue);
+        WindowObserver?.Invoke(window, frameTimesteps);
         using Tensor velocity = _dit.StreamDenoise(_backend, window, frameTimesteps, frameTimesteps[0], qwen, byt5, cache, options.FullHistoryBlocks);
         Tensor? unconditional = options.Cfg is null
             ? null
@@ -225,6 +256,13 @@ public sealed class MovieRollSampler
         return output;
     }
 
+    /// <summary>The chunks and tokens the cache's first layer holds, the layer whose chunk count triggers a recompute.</summary>
+    private static (int Chunks, int Tokens) FirstLayerHeld(MovieRollKvCache cache)
+    {
+        IReadOnlyList<int> frames = cache.CachedChunkSizes(cache.FirstLayer!);
+        return (frames.Count, frames.Sum() * cache.Height * cache.Width);
+    }
+
     /// <summary>MovieRoll's recompute selection with one event: the first chunk, the middle of the run, and the most recent <paramref name="recentK"/>.</summary>
     private static List<int> SelectRecomputeChunks(int total, int recentK)
     {
@@ -249,8 +287,9 @@ public sealed class MovieRollSampler
 
     private Tensor CopyOf(Tensor source)
     {
+        // A device-side copy of the whole tensor: CopyTo would read a device source back to the host.
         Tensor copy = new(source.Shape, DType.F32);
-        _backend.CopyTo(copy, source);
+        StridedCopies.SliceAxis(_backend, copy, source, 0, 0, source.Shape[0]);
         return copy;
     }
 

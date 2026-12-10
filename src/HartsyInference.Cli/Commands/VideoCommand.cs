@@ -2,7 +2,9 @@ using System.ComponentModel;
 using System.Globalization;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -16,8 +18,9 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
     public sealed class Settings : PlacementCliSettings
     {
         /// <summary>The video description.</summary>
-        [CommandArgument(0, "<prompt>")]
-        [Description("The video description.")]
+        [CommandArgument(0, "[prompt]")]
+        [Description("The video description. Required, except for a Duo run, which takes its condition from --duo-run-folder, "
+            + "and a --preset run, which brings its own.")]
         public string Prompt { get; init; } = "";
 
         /// <summary>Model id (catalog) or path. Optional when <c>--model-path</c> is given.</summary>
@@ -79,7 +82,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
 
         /// <summary>Frames carried between chain segments as fixed context.</summary>
         [CommandOption("--chain-context-frames")]
-        [Description("Frames carried between chain segments as fixed context; on the 17k+5 grid (default 39).")]
+        [Description("Frames carried between chain segments as fixed context; 39, 90, 141, ... (default 39).")]
         public int? ChainContextFrames { get; init; }
 
         /// <summary>Denoising steps; unset uses the family's officially recommended count.</summary>
@@ -117,10 +120,26 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         [Description("Path to an image the clip ends on. Combine with --init-image for first-and-last-frame control.")]
         public string? EndFrame { get; init; }
 
+        /// <summary>A named recipe that sets the prompt and settings and adds its own steps; flags given explicitly still win.</summary>
+        [CommandOption("--preset")]
+        [Description("A named recipe. h3-splat-orbit: a MiniMax-H3 FL2VA eye-level 360 orbit of the --init-image subject on a grey void, "
+            + "with a BiRefNet matte per frame (rgba/), the still (still.png) and the nominal cameras (cameras.json). Use an FL2VA model.")]
+        public string? Preset { get; init; }
+
+        /// <summary>Uses the --init-image as the orbit still as it is, without compositing it on grey first.</summary>
+        [CommandOption("--no-void-prep")]
+        [Description("h3-splat-orbit: use the --init-image as it is (already on a plain grey background) instead of matting it onto grey.")]
+        public bool NoVoidPrep { get; init; }
+
         /// <summary>Driving motion video for character-animation families (Wan-Animate).</summary>
         [CommandOption("--driving-video")]
         [Description("Path to the driving motion video (Wan-Animate); its pose skeleton and face crop are auto-derived unless overridden.")]
         public string? DrivingVideo { get; init; }
+
+        /// <summary>The clip a continuation extends (LongCat-Video's video continuation).</summary>
+        [CommandOption("--continue-video")]
+        [Description("Path to a clip to continue (LongCat-Video, base build only): the output begins with the whole clip, sampled to 15 fps, and its last 13 sampled frames condition the generated frames after them. Leave width and height unset; the result is 15 fps.")]
+        public string? ContinueVideo { get; init; }
 
         /// <summary>Pre-rendered pose/skeleton video overriding the pose branch's auto-preprocess.</summary>
         [CommandOption("--pose-video")]
@@ -178,6 +197,39 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         [Description("Run --driving-audio through the Kim_Vocal_2 vocal separator first, so the video follows the vocals only. "
             + "Runs on the CPU and is slow: minutes for a clip of a few seconds.")]
         public bool SeparateVocals { get; init; }
+
+        /// <summary>The first speaker's speech in a two-person clip (LongCat-Video-Avatar).</summary>
+        [CommandOption("--speaker1-audio")]
+        [Description("Speech (WAV) of the first of two people in --init-image (LongCat-Video-Avatar); instead of --driving-audio. "
+            + "Leave one speaker without audio to keep that person silent.")]
+        public string? Speaker1Audio { get; init; }
+
+        /// <summary>The second speaker's speech.</summary>
+        [CommandOption("--speaker2-audio")]
+        [Description("Speech (WAV) of the second person in --init-image.")]
+        public string? Speaker2Audio { get; init; }
+
+        /// <summary>Where the first speaker is.</summary>
+        [CommandOption("--speaker1-box")]
+        [Description("The first speaker's region of --init-image as y_min,x_min,y_max,x_max in its pixels. Give both boxes or neither; "
+            + "with neither the first speaker is on the left half and the second on the right.")]
+        public string? Speaker1Box { get; init; }
+
+        /// <summary>Where the second speaker is.</summary>
+        [CommandOption("--speaker2-box")]
+        [Description("The second speaker's region of --init-image as y_min,x_min,y_max,x_max.")]
+        public string? Speaker2Box { get; init; }
+
+        /// <summary>Other people in the picture, who stay silent.</summary>
+        [CommandOption("--silent-box")]
+        [Description("Region of another person who stays silent, as y_min,x_min,y_max,x_max; repeat for more. Needs both speaker boxes.")]
+        public string[]? SilentBoxes { get; init; }
+
+        /// <summary>Whether the speakers talk at once or in turn.</summary>
+        [CommandOption("--speaker-timing")]
+        [Description("parallel (default): both speak from the start and the soundtrack adds the two. sequential: the second speaker starts when "
+            + "the first recording ends.")]
+        public string? SpeakerTiming { get; init; }
 
         /// <summary>Arbitrary image guides expressed as FRAME=PATH.</summary>
         [CommandOption("--guide-image")]
@@ -311,6 +363,16 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         [Description("Restore target-area height (default 720).")]
         public int? RestoreHeight { get; init; }
 
+        /// <summary>The folder a Duo run reads its Intent rows, reference latent and noise from.</summary>
+        [CommandOption("--duo-run-folder")]
+        [Description("Duo only: folder with manifest.json naming the Intent rows, reference latent and noise. Use with no prompt; --frames is 17 per block.")]
+        public string? DuoRunFolder { get; init; }
+
+        /// <summary>The Duo history window in frames.</summary>
+        [CommandOption("--duo-window-frames")]
+        [Description("Duo only: history window in frames, counting the current 17-frame block (default 144; -1 keeps all). Bounds device memory.")]
+        public int? DuoWindowFrames { get; init; }
+
         /// <summary>Directory to write the frame sequence into.</summary>
         [CommandOption("-o|--output")]
         [Description("Directory to write the frame sequence into (defaults to the output root).")]
@@ -330,7 +392,21 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
-        if (!CommandRunner.RequireNonEmpty(settings.Prompt, "A prompt is required.", out int exitCode))
+        // Refused here, before any file is looked for or offered for download.
+        string family = ModelSelector.Parse(settings.Model).Id;
+        if (DuoCliGate.Refusal(family, settings.DuoRunFolder, settings.DuoWindowFrames) is { } refusal)
+        {
+            AnsiConsole.MarkupLine($"[red]{refusal}[/]");
+            return 1;
+        }
+        if (VideoPresetGate.Refusal(settings) is { } presetRefusal)
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(presetRefusal)}[/]");
+            return 1;
+        }
+        int exitCode;
+        if (!DuoCliGate.IsDuo(family) && settings.Preset is null
+            && !CommandRunner.RequireNonEmpty(settings.Prompt, "A prompt is required.", out exitCode))
             return exitCode;
 
         if (!CommandRunner.RequireModelOrPath(settings.Model, settings.ModelPath, "--model", "--model-path", out exitCode))
@@ -361,6 +437,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         parameters.PutIfSet("init-image", settings.InitImage);
         parameters.PutIfSet("end-frame", settings.EndFrame);
         parameters.PutIfSet("driving-video", settings.DrivingVideo);
+        parameters.PutIfSet("continue-video", settings.ContinueVideo);
         parameters.PutIfSet("pose-video", settings.PoseVideo);
         parameters.PutIfSet("face-video", settings.FaceVideo);
         if (settings.NoAutoPreprocess)
@@ -370,6 +447,13 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         parameters.PutIfSet("swap-model", settings.SwapModel);
         parameters.PutIfSet("swap-percent", settings.SwapPercent);
         parameters.PutIfSet("preview-output", settings.PreviewOutput);
+        parameters.PutIfSet("preset", settings.Preset);
+        if (settings.NoVoidPrep)
+        {
+            parameters.Put("no-void-prep", "true");
+        }
+        parameters.PutIfSet("duo-run-folder", settings.DuoRunFolder);
+        parameters.PutIfSet("duo-window-frames", settings.DuoWindowFrames);
         // Repeatable options collapse to one newline-joined value: the parameter bag is flat strings, and a path
         // cannot contain a newline.
         if (settings.ReferenceImages is { Length: > 0 })
@@ -389,6 +473,15 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
             parameters.Put("ref-audios", string.Join('\n', settings.ReferenceAudios));
         }
         parameters.PutIfSet("driving-audio", settings.DrivingAudio);
+        parameters.PutIfSet("speaker1-audio", settings.Speaker1Audio);
+        parameters.PutIfSet("speaker2-audio", settings.Speaker2Audio);
+        parameters.PutIfSet("speaker1-box", settings.Speaker1Box);
+        parameters.PutIfSet("speaker2-box", settings.Speaker2Box);
+        parameters.PutIfSet("speaker-timing", settings.SpeakerTiming);
+        if (settings.SilentBoxes is { Length: > 0 })
+        {
+            parameters.Put("silent-boxes", string.Join('\n', settings.SilentBoxes));
+        }
         if (settings.SeparateVocals)
         {
             parameters.Put("separate-vocals", "true");
@@ -436,15 +529,7 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
             parameters.PutIfSet("restore-height", settings.RestoreHeight);
         }
 
-        // Refused before ModelResolver and ModelAcquisition.EnsurePresent, so a refused request downloads nothing.
         ModelSelector selector = ModelSelector.Parse(settings.Model);
-        string? refusal = LongCatAvatarGate.Refusal(selector.Id, selector.Variant);
-        if (refusal is not null)
-        {
-            AnsiConsole.MarkupLine($"[red]{Markup.Escape(refusal)}[/]");
-            return 1;
-        }
-
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Video);
         if (!string.IsNullOrWhiteSpace(settings.ModelProfile))
         {
@@ -463,6 +548,76 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
     }
 }
 
+/// <summary>The checks <c>--preset</c> gets before anything loads or downloads: a known name, a MiniMax-H3 model, the subject still it
+/// needs, and none of the options it cannot honour. The engine checks the checkpoint's own profile before it loads anything.</summary>
+internal static class VideoPresetGate
+{
+    /// <summary>Why the preset options in <paramref name="settings"/> do not fit, or null when they do.</summary>
+    internal static string? Refusal(VideoCommand.Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (settings.Preset is null)
+        {
+            return settings.NoVoidPrep ? "--no-void-prep belongs to --preset h3-splat-orbit." : null;
+        }
+        string preset = $"--preset {H3SplatOrbit.PresetId}";
+        if (!IsOrbit(settings.Preset))
+        {
+            return $"Unknown --preset '{settings.Preset}'. Available: {H3SplatOrbit.PresetId}.";
+        }
+        if (!string.IsNullOrWhiteSpace(settings.Model)
+            && VideoRecipeRegistry.Resolve(ModelSelector.Parse(settings.Model).Id) is not MiniMaxH3Recipe)
+        {
+            return $"{preset} runs MiniMax-H3 FL2VA (-m minimax-h3, or --model-path to an FL2VA checkpoint); '{settings.Model}' is not a "
+                + "MiniMax-H3 model.";
+        }
+        if (string.IsNullOrWhiteSpace(settings.InitImage))
+        {
+            return $"{preset} needs --init-image: the subject still the orbit starts and ends on.";
+        }
+        if (settings.EndFrame is not null)
+        {
+            return $"{preset} ends on its own first frame; drop --end-frame.";
+        }
+        if (settings.Width.HasValue != settings.Height.HasValue)
+        {
+            return $"{preset} sizes the orbit from the still's aspect; give both --width and --height or neither.";
+        }
+        if (settings.ChainFrames is not null || settings.ChainSeconds is not null)
+        {
+            return $"{preset} is one orbit and its cameras.json assumes one; it takes no --chain-frames or --chain-seconds.";
+        }
+        return settings.Restore.IsSet
+            ? $"{preset} mattes the frames it generated; --restore would change them after the mattes are taken, so it is not offered."
+            : null;
+    }
+
+    /// <summary>True when <paramref name="preset"/> names the orbit preset.</summary>
+    internal static bool IsOrbit(string? preset) =>
+        preset is not null && string.Equals(preset.Trim(), H3SplatOrbit.PresetId, StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>Keeps the Duo run options on the Duo recipe, so another family cannot be run without a prompt by passing one.</summary>
+internal static class DuoCliGate
+{
+    /// <summary>True when <paramref name="family"/> resolves to the Duo recipe.</summary>
+    internal static bool IsDuo(string? family) =>
+        !string.IsNullOrEmpty(family) && VideoRecipeRegistry.Resolve(family) is DuoRecipe;
+
+    /// <summary>Why the run options do not fit <paramref name="family"/>, or null when they do: Duo needs a run folder, and no other family
+    /// takes the options.</summary>
+    internal static string? Refusal(string? family, string? runFolder, int? windowFrames)
+    {
+        if (IsDuo(family))
+        {
+            return string.IsNullOrWhiteSpace(runFolder) ? "Duo takes no prompt; it needs --duo-run-folder." : null;
+        }
+        return runFolder is null && windowFrames is null
+            ? null
+            : "--duo-run-folder and --duo-window-frames need a Duo model: -m duo-v1-causal, duo-v1-2-causal or duo-v1-distill.";
+    }
+}
+
 /// <summary>The LongCat-Video-Avatar gates the video command applies. Keyed on the family the request resolves to through the recipe
 /// registry, so a request reaches the same rules whether it names a catalog row or a family token.</summary>
 internal static class LongCatAvatarGate
@@ -476,15 +631,6 @@ internal static class LongCatAvatarGate
     /// <summary>True when <paramref name="family"/> resolves to the avatar recipe.</summary>
     internal static bool IsAvatar(string? family) =>
         !string.IsNullOrEmpty(family) && VideoRecipeRegistry.Resolve(family)?.Name == Family;
-
-    /// <summary>The refusal for a 1.6 build request, or null. The 1.6 settings apply only with a 1.6 INT8 catalog row, which does not exist,
-    /// and the catalog row carries the 1.5 weights; so the request is refused before any download.</summary>
-    internal static string? Refusal(string? family, string? variant) =>
-        IsAvatar(family) && variant is not null && (variant.Equals("1.6", StringComparison.OrdinalIgnoreCase)
-            || variant.Equals("avatar-1.6", StringComparison.OrdinalIgnoreCase))
-            ? "longcat-avatar:1.6 is refused: its 1.6 settings apply only once a 1.6 INT8 catalog row exists, and none does yet. "
-              + "The default build is 1.5 (use longcat-avatar or longcat-avatar:1.5)."
-            : null;
 
     /// <summary>The consent line for a non-quiet run of the avatar recipe, or null.</summary>
     internal static string? ConsentNotice(string? family, bool quiet) => !quiet && IsAvatar(family) ? ConsentText : null;

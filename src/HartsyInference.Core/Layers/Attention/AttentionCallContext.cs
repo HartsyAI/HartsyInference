@@ -61,6 +61,23 @@ public interface IKvRewrite
     (Tensor K, Tensor V) Rewrite(IBackend backend, Tensor k, Tensor v);
 }
 
+/// <summary>Keys and values a rewrite keeps in buffers of its own, token-major <c>[rows, kvHeads·D]</c>: the attention reads the
+/// first <paramref name="Tokens"/> rows of each. Both buffers are borrowed for the call. <paramref name="NextTokens"/> is the prefix the
+/// rewrite expects the layer's next pass to read from the same buffers (0: none known), so the layer can have the backend prepare that
+/// call while this one runs (<see cref="IBackend.PrepareAttention"/>).</summary>
+public readonly record struct KvPrefix(Tensor Keys, Tensor Values, int Tokens, int NextTokens = 0);
+
+/// <summary>A rewrite that writes the call's K and V into buffers it owns and has the attention read a leading run of their rows in
+/// place, so the history is not copied for every call. The buffers may hold a narrower dtype than the call computes in (the one the
+/// backend would cast the call's operands to anyway); the layer then casts Q to it and the output back. A backend that does not
+/// read such a view gets a copy of the rows in the call's dtype instead, with the same result.</summary>
+public interface IKvPrefixRewrite : IKvRewrite
+{
+    /// <summary>Takes over <paramref name="k"/> and <paramref name="v"/> (<c>[S, kvHeads·D]</c>, also when it throws), stores them,
+    /// and returns the buffers and the rows to attend over, the stored ones included.</summary>
+    KvPrefix Append(IBackend backend, Tensor k, Tensor v);
+}
+
 /// <summary>Receives the rotated K and V a call attends over; the receiver owns them once the call returns, and a call that
 /// throws after the capture disposes them.</summary>
 public interface IKvCapture

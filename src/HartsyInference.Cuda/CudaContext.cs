@@ -55,6 +55,9 @@ public sealed class CudaContext : IDisposable
     /// <summary>Number of streaming multiprocessors.</summary>
     public int MultiprocessorCount { get; }
 
+    /// <summary>Resident threads per streaming multiprocessor (CUDA's <c>CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR</c>).</summary>
+    public int MaxThreadsPerMultiprocessor { get; }
+
     /// <summary>Device name.</summary>
     public string DeviceName { get; }
 
@@ -105,6 +108,10 @@ public sealed class CudaContext : IDisposable
         CudaDriverApi.cuDeviceGetAttribute(
             out int smCount, CudaDriverApi.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, _deviceHandle).ThrowOnError();
         MultiprocessorCount = smCount;
+
+        CudaDriverApi.cuDeviceGetAttribute(
+            out int threadsPerSm, CudaDriverApi.CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, _deviceHandle).ThrowOnError();
+        MaxThreadsPerMultiprocessor = threadsPerSm;
 
         CudaDriverApi.cuDeviceGetAttribute(
             out int sharedDefault, CudaDriverApi.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, _deviceHandle).ThrowOnError();

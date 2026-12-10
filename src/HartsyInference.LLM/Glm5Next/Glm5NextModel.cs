@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 
@@ -32,6 +33,8 @@ public sealed class Glm5NextModel : IDisposable
             // checkpoints store the table plain (the FP8 index has no embed_tokens scale), so a scaled one is refused rather than read wrong.
             if (embedding.QuantInfo?.Fp8BlockScaleInv is not null)
                 throw new InvalidDataException("'embed_tokens' is stored FP8 with block scales; the glm5_next row gather cannot apply that grid, so it is refused.");
+            if (embedding.DType != DType.F32 && embedding.DType != DType.BF16)
+                throw new InvalidDataException($"'embed_tokens' is {embedding.DType}; the glm5_next row gather takes F32 or BF16 tables.");
             // The final norm is read as F32 whatever the checkpoint stores: the norm kernel reads its weight as F32.
             finalNorm = Glm5NextLayer.F32(source, Glm5NextWeightNames.FinalNorm, config.Hidden);
             lmHead = source.Read(Glm5NextWeightNames.LmHead);
@@ -62,22 +65,16 @@ public sealed class Glm5NextModel : IDisposable
     public float[] Embed(ReadOnlySpan<int> ids)
     {
         int d = _c.Hidden;
-        float[] rows = new float[ids.Length * d];
-        for (int t = 0; t < ids.Length; t++)
+        if (ids.Length == 0) return [];
+        // The device gather only when the table is resident (TryGatherRowsResident). Otherwise the needed rows are gathered on the host by the
+        // row-index reference, so a non-resident table is never uploaded to the card for one lookup. Out-of-range ids are refused by the contract.
+        using Tensor rows = new(new TensorShape(ids.Length, d), DType.F32);
+        if (!_backend.TryGatherRowsResident(rows, _embedding, ids))
         {
-            if ((uint)ids[t] >= (uint)_c.Vocab) throw new ArgumentOutOfRangeException(nameof(ids), $"Token id {ids[t]} is outside the {_c.Vocab}-entry vocabulary.");
-            using Tensor row = _embedding.SliceRows(ids[t], 1);
-            Tensor f32 = ProjectionOps.EnsureF32(row);
-            try
-            {
-                f32.AsReadOnlySpan<float>().CopyTo(rows.AsSpan(t * d, d));
-            }
-            finally
-            {
-                if (!ReferenceEquals(f32, row)) f32.Dispose();
-            }
+            using Tensor index = IndexTensor.Rows(ids);
+            RowIndexReference.Gather(rows, _embedding, index);
         }
-        return rows;
+        return rows.AsReadOnlySpan<float>().ToArray();
     }
 
     /// <summary>Runs <paramref name="embeddings"/> <c>[tokens, hidden]</c> through the decoder at positions <c>state.Length ..</c>, advancing the state, and
@@ -85,14 +82,15 @@ public sealed class Glm5NextModel : IDisposable
     public float[] ForwardHidden(ReadOnlySpan<float> embeddings, Glm5NextState state)
     {
         ArgumentNullException.ThrowIfNull(state);
+        // Exact F32 GEMMs for the whole decoder. Under TF32 the tiny config's layer 1 stream is off by about 4e-3 on CUDA, from the GEMMs
+        // alone (see the Sage S2.1 Flash decoder on CUDA and Vulkan row in docs/Checklists/PARITY_VERIFICATION.md); the cost is that BF16 weights are upcast on every call.
+        using ExactGemmScope exact = new(_backend);
         int d = _c.Hidden, hc = _c.HcMult;
         if (embeddings.Length == 0 || embeddings.Length % d != 0) throw new ArgumentException("embeddings must hold whole [hidden] rows.", nameof(embeddings));
         int tokens = embeddings.Length / d, start = state.Length;
         if (start + tokens > state.Capacity) throw new InvalidOperationException("The state's cache is full; allocate one for a longer sequence.");
 
-        float[] stream = new float[tokens * hc * d];
-        for (int t = 0; t < tokens; t++)
-            for (int s = 0; s < hc; s++) embeddings.Slice(t * d, d).CopyTo(stream.AsSpan((t * hc + s) * d, d));
+        float[] stream = ExpandStream(embeddings, tokens);
         for (int i = 0; i < _layers.Length; i++)
         {
             _layers[i].Forward(stream, tokens, start, state);
@@ -101,17 +99,46 @@ public sealed class Glm5NextModel : IDisposable
         state.Length = start + tokens;
 
         // The stream read-out is the plain mean of the copies (no head projection), then the final RMS norm.
-        float[] hidden = new float[tokens * d];
-        for (int t = 0; t < tokens; t++)
-            for (int s = 0; s < hc; s++)
-                for (int j = 0; j < d; j++) hidden[t * d + j] += stream[(t * hc + s) * d + j] / hc;
+        float[] hidden = ReadOut(stream, tokens);
         HostOps.RmsNorm(_backend, hidden, d, _finalNorm, _c.RmsNormEps);
         return hidden;
+    }
+
+    // The embedding copied into every stream: the HcPostMix op with unit post weights, zero residual and zero comb, so out[t,s] = sub[t].
+    private float[] ExpandStream(ReadOnlySpan<float> embeddings, int tokens)
+    {
+        int hc = _c.HcMult, d = _c.Hidden;
+        using Tensor sub = HostMath.Tensor(embeddings, tokens, d);
+        using Tensor residual = HostMath.Tensor(new float[tokens * hc * d], tokens, hc, d);
+        using Tensor post = HostMath.Tensor(Filled(tokens * hc, 1f), tokens, hc);
+        using Tensor comb = HostMath.Tensor(new float[tokens * hc * hc], tokens, hc, hc);
+        using Tensor output = new(new TensorShape(tokens, hc, d), DType.F32);
+        _backend.HcPostMix(output, sub, residual, post, comb);
+        return output.AsReadOnlySpan<float>().ToArray();
+    }
+
+    // The unweighted mean over the streams: the HcPreMix op with every pre weight 1/hc.
+    private float[] ReadOut(ReadOnlySpan<float> stream, int tokens)
+    {
+        int hc = _c.HcMult, d = _c.Hidden;
+        using Tensor x = HostMath.Tensor(stream, tokens, hc, d);
+        using Tensor pre = HostMath.Tensor(Filled(tokens * hc, 1f / hc), tokens, hc);
+        using Tensor y = new(new TensorShape(tokens, d), DType.F32);
+        _backend.HcPreMix(y, x, pre);
+        return y.AsReadOnlySpan<float>().ToArray();
+    }
+
+    private static float[] Filled(int count, float value)
+    {
+        float[] values = new float[count];
+        Array.Fill(values, value);
+        return values;
     }
 
     /// <summary>Logits <c>[tokens, vocab]</c> for the rows <paramref name="hidden"/> <c>[tokens, hidden]</c>.</summary>
     public float[] Project(ReadOnlySpan<float> hidden)
     {
+        using ExactGemmScope exact = new(_backend);
         int rows = hidden.Length / _c.Hidden;
         return HostOps.Project(_backend, hidden, rows, _c.Hidden, _lmHead, _c.Vocab);
     }

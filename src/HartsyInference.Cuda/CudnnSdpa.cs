@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
+using HartsyInference.Core.Logging;
 using static HartsyInference.Cuda.CudnnApi;
 
 namespace HartsyInference.Cuda;
@@ -9,7 +10,16 @@ namespace HartsyInference.Cuda;
 internal sealed class CudnnSdpa : IDisposable
 {
     private readonly nint _handle;
+    private readonly nint _stream;
     private readonly ConcurrentDictionary<PlanKey, Lazy<Plan>> _plans = new();
+    // Plans being built ahead on a worker thread (BuildAhead), and the second handle they are finalized with: a handle serves one
+    // thread at a time, and the compute handle stays with the thread that executes.
+    private readonly ConcurrentDictionary<PlanKey, Task> _ahead = new();
+    private readonly object _aheadLock = new();
+    private readonly object _aheadBuildLock = new();
+    private readonly ConcurrentDictionary<PlanKey, byte> _aheadFailed = new();
+    private nint _aheadHandle;
+    private int _aheadBuilt;
     private bool _disposed;
 
     /// <summary>I/O dtype of Q/K/V/O; scores and bias stay fp32 and P follows this dtype.</summary>
@@ -107,6 +117,18 @@ internal sealed class CudnnSdpa : IDisposable
     /// <summary>Execution plans built so far.</summary>
     internal int PlanCount => _plans.Count;
 
+    /// <summary>An engine config (global index and knob choices) every plan built from now on takes instead of the heuristic's first pick, for
+    /// a benchmark that compares configs (<c>prefix-attention --engine</c>); a shape the config does not plan then fails. Null, the default,
+    /// asks the heuristic. Not for production code: the heuristic's pick is the one the parity evidence covers. Per session, so a test that
+    /// forces a failure does not reach another backend's plans.</summary>
+    internal EngineChoice? ForcedChoice { get; set; }
+
+    /// <summary>Plans <see cref="BuildAhead"/> finished on its worker thread.</summary>
+    internal int PlansBuiltAhead => Volatile.Read(ref _aheadBuilt);
+
+    /// <summary>Keys whose build ahead failed; they are not asked for again.</summary>
+    internal int PlansFailedAhead => _aheadFailed.Count;
+
     public CudnnSdpa(nint stream)
     {
         int st = cudnnCreate(out nint handle);
@@ -122,6 +144,7 @@ internal sealed class CudnnSdpa : IDisposable
             throw;
         }
         _handle = handle;
+        _stream = stream;
     }
 
     /// <summary>Head dims the fused engine runs: multiples of 8 from 32 to 256 (cuDNN 9.24 on SM 86 and 89). A build that
@@ -140,21 +163,10 @@ internal sealed class CudnnSdpa : IDisposable
         if (offsets.Q < 0 || offsets.K < 0 || offsets.V < 0 || offsets.O < 0
             || offsets.Q % AlignElements != 0 || offsets.K % AlignElements != 0 || offsets.V % AlignElements != 0 || offsets.O % AlignElements != 0)
             throw new ArgumentException($"SDPA offsets must be non-negative and 16-byte aligned: {offsets}.");
-        PlanKey planKey = key;
-        Lazy<Plan> candidate = new(() => BuildPlan(planKey), LazyThreadSafetyMode.ExecutionAndPublication);
-        Lazy<Plan> cached = _plans.GetOrAdd(key, candidate);
-        Plan plan;
-        try
-        {
-            plan = cached.Value;
-        }
-        catch
-        {
-            // Failed plans must be retryable after transient allocation pressure clears.
-            if (_plans.TryGetValue(key, out Lazy<Plan>? current) && ReferenceEquals(current, cached))
-                _plans.TryRemove(key, out _);
-            throw;
-        }
+        // A plan still being built ahead is waited for: the rest of its build is shorter than a build of its own.
+        if (_ahead.TryGetValue(key, out Task? ahead))
+            ahead.Wait();
+        Plan plan = PlanFor(key);
 
         // Variant pack: bind the actual device pointers to the graph's tensor UIDs, then execute.
         nint vp = 0;
@@ -183,11 +195,107 @@ internal sealed class CudnnSdpa : IDisposable
         }
     }
 
+    /// <summary>The cached plan for <paramref name="key"/>, built on the compute handle by the calling thread when there is none.</summary>
+    private Plan PlanFor(in PlanKey key)
+    {
+        PlanKey planKey = key;
+        Lazy<Plan> candidate = new(() => BuildPlan(planKey, _handle), LazyThreadSafetyMode.ExecutionAndPublication);
+        Lazy<Plan> cached = _plans.GetOrAdd(key, candidate);
+        try
+        {
+            return cached.Value;
+        }
+        catch
+        {
+            // Failed plans must be retryable after transient allocation pressure clears.
+            if (_plans.TryGetValue(key, out Lazy<Plan>? current) && ReferenceEquals(current, cached))
+                _plans.TryRemove(key, out _);
+            throw;
+        }
+    }
+
+    /// <summary>Starts building the plan for <paramref name="key"/> on a worker thread, so a later <see cref="Execute"/> of that shape finds
+    /// it ready instead of finalizing it (a runtime compile of tens of milliseconds) on the thread that enqueues the work. The plan is the one
+    /// <see cref="Execute"/> would build: the same graph, heuristic and engine config, finalized with a second handle on the same stream, so
+    /// the kernel and the output are the same. Nothing happens when the plan is cached, already being built, or failed to build ahead before.
+    /// Builds run one at a time on the second handle (a handle serves one thread at a time), whatever the number of keys asked for. A build that
+    /// fails is logged once and its key is not asked for again; the shape's first <see cref="Execute"/> builds it the usual way and reports what
+    /// goes wrong there. <paramref name="bindContext"/> makes the device context current on the worker thread.</summary>
+    public void BuildAhead(in PlanKey key, Action bindContext)
+    {
+        ArgumentNullException.ThrowIfNull(bindContext);
+        if (_disposed || _plans.ContainsKey(key) || _ahead.ContainsKey(key) || _aheadFailed.ContainsKey(key))
+            return;
+        try
+        {
+            key.Validate();
+        }
+        catch (ArgumentException)
+        {
+            return;
+        }
+        PlanKey planKey = key;
+        lock (_aheadLock)
+        {
+            if (_disposed || _plans.ContainsKey(key) || _ahead.ContainsKey(key) || _aheadFailed.ContainsKey(key))
+                return;
+            nint handle = AheadHandle();
+            // The build is registered before it can finish, so its own removal never runs ahead of the registration.
+            TaskCompletionSource registered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task build = Task.Run(async () =>
+            {
+                await registered.Task.ConfigureAwait(false);
+                try
+                {
+                    bindContext();
+                    Plan plan;
+                    // One build at a time on the second handle.
+                    lock (_aheadBuildLock)
+                        plan = BuildPlan(planKey, handle);
+                    if (_plans.TryAdd(planKey, new Lazy<Plan>(plan)))
+                        Interlocked.Increment(ref _aheadBuilt);
+                    else
+                        DestroyPlan(plan);
+                }
+                catch (Exception error)
+                {
+                    // Not asked for again; the shape's first Execute builds it on the compute handle and reports any failure there.
+                    if (_aheadFailed.TryAdd(planKey, 0))
+                        Logs.Info($"[cuDNN SDPA] building a plan ahead failed for {planKey}; that shape is built on its first call instead: {error.Message}");
+                }
+                finally
+                {
+                    _ahead.TryRemove(planKey, out _);
+                }
+            });
+            _ahead[planKey] = build;
+            registered.SetResult();
+        }
+    }
+
+    /// <summary>The handle plans built ahead are finalized with, created on first use and bound to the compute stream as the compute handle is.</summary>
+    private nint AheadHandle()
+    {
+        if (_aheadHandle != 0)
+            return _aheadHandle;
+        Check(cudnnCreate(out nint handle), "cudnnCreate (build-ahead handle)");
+        try
+        {
+            Check(cudnnSetStream(handle, _stream), "cudnnSetStream (build-ahead handle)");
+        }
+        catch
+        {
+            cudnnDestroy(handle);
+            throw;
+        }
+        return _aheadHandle = handle;
+    }
+
     // ── graph tensor UIDs ───────────────────────────────────────────────
     private const long UidQ = 1, UidK = 2, UidV = 3, UidO = 4, UidScale = 5, UidBias = 6;
     private const long UidS = 100, UidSS = 101, UidP = 102, UidSB = 103;
 
-    private unsafe Plan BuildPlan(PlanKey key)
+    private unsafe Plan BuildPlan(PlanKey key, nint handle)
     {
         List<nint> owned = new();   // build-time descriptors to destroy once the plan is finalized
         try
@@ -219,7 +327,7 @@ internal sealed class CudnnSdpa : IDisposable
             nint graph;
             Check(cudnnBackendCreateDescriptor(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR, out graph), "graph create");
             owned.Add(graph);
-            void* hp = (void*)_handle;
+            void* hp = (void*)handle;
             SetAttr(graph, CUDNN_ATTR_OPERATIONGRAPH_HANDLE, CUDNN_TYPE_HANDLE, 1, &hp);
             SetAttr(graph, CUDNN_ATTR_OPERATIONGRAPH_OPS, CUDNN_TYPE_BACKEND_DESCRIPTOR, opCount, ops);
             Check(cudnnBackendFinalize(graph), "graph finalize");
@@ -227,7 +335,17 @@ internal sealed class CudnnSdpa : IDisposable
             string shape = $"SDPA batch={b} heads={h} kvHeads={hKv} seqQ={sq} seqKV={sk} headdim={d} dtype={CudnnPlanSearch.DtypeName(io)}"
                 + (key.HasBias ? $" bias=[{key.Bias.B},{key.Bias.H},{key.Bias.S},{sk}]" : "")
                 + $" strides=q{Strides(key.Q)}k{Strides(key.K)}v{Strides(key.V)}o{Strides(key.O)}";
-            (nint exec, long wsBytes) = CudnnPlanSearch.BuildExecutionPlan(_handle, graph, owned, long.MaxValue, "SDPA", shape);
+            nint exec;
+            long wsBytes;
+            if (ForcedChoice is { } forced)
+            {
+                if (!CudnnPlanSearch.TryPlanFromChoice(handle, graph, owned, forced, long.MaxValue, out exec, out wsBytes))
+                    throw new InvalidOperationException($"cuDNN SDPA: engine {forced.GlobalIndex} with knobs [{string.Join(",", forced.Knobs)}] does not plan [{shape}].");
+            }
+            else
+            {
+                (exec, wsBytes) = CudnnPlanSearch.BuildExecutionPlan(handle, graph, owned, long.MaxValue, "SDPA", shape);
+            }
 
             Plan plan = new()
             {
@@ -387,7 +505,21 @@ internal sealed class CudnnSdpa : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        Task[] building;
+        lock (_aheadLock)
+        {
+            _disposed = true;
+            building = [.. _ahead.Values];
+        }
+        // A build ahead finalizes with the second handle and may add a plan: it must be done before either is destroyed.
+        try
+        {
+            Task.WaitAll(building);
+        }
+        catch (AggregateException)
+        {
+            // Each build catches its own failure; none concerns the teardown.
+        }
         Exception? firstError = null;
         foreach (Lazy<Plan> cached in _plans.Values)
         {
@@ -405,6 +537,12 @@ internal sealed class CudnnSdpa : IDisposable
             }
         }
         _plans.Clear();
+        if (_aheadHandle != 0)
+        {
+            int aheadStatus = cudnnDestroy(_aheadHandle);
+            if (aheadStatus != CUDNN_STATUS_SUCCESS)
+                firstError ??= new CudnnStatusException(aheadStatus, "cudnnDestroy (build-ahead handle)");
+        }
         if (_handle != 0)
         {
             try

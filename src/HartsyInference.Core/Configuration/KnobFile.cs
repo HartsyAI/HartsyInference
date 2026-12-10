@@ -321,6 +321,10 @@ public static class KnobFile
             _ => throw new InvalidOperationException(
                 $"Engine settings file '{origin}': setting '{entry.Name}' expects {t.Name}, got {entry.Value.ValueKind}."),
         };
+        if (KnobRegistry.Rejection(knob, value) is { } rejection)
+        {
+            throw new InvalidOperationException($"Engine settings file '{origin}': {rejection}");
+        }
         return value;
     }
 

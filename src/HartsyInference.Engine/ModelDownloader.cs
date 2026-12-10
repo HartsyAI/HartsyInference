@@ -65,7 +65,8 @@ public static class ModelDownloader
         return null;
     }
 
-    /// <summary>The subset of <paramref name="entry"/>'s assets not already present on disk.</summary>
+    /// <summary>The subset of <paramref name="entry"/>'s assets not already present on disk, with each side model that has a second
+    /// build (<see cref="SideModels.Choices"/>) listed as the build in use.</summary>
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry) => MissingAssets(entry, null);
 
     /// <summary>
@@ -77,7 +78,7 @@ public static class ModelDownloader
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry, string? checkpointFolder)
     {
         string? folder = entry.LoadsFromFolder && checkpointFolder is not null && Directory.Exists(checkpointFolder) ? checkpointFolder : null;
-        return entry.Assets
+        return SideModels.Selected(entry.Assets)
             .Where(a => !(folder is not null && File.Exists(Path.Combine(folder, a.FileName))) && !File.Exists(TargetPath(a)) && FindRepacked(a) is null)
             .ToList();
     }
@@ -124,6 +125,65 @@ public static class ModelDownloader
         return TargetPath(asset);
     }
 
+    /// <summary>Ensures every file of a side model is on disk and returns the files in load order, which open as one checkpoint. A
+    /// missing file is fetched as
+    /// <see cref="EnsureSideModelAsync(ModelAsset, Action{ModelAsset, double}?, CancellationToken)"/> fetches one.</summary>
+    public static async Task<IReadOnlyList<string>> EnsureSideModelSetAsync(SideModelSet set, Action<ModelAsset, double>? onProgress,
+        CancellationToken ct)
+    {
+        using HuggingFaceClient client = new HuggingFaceClient();
+        return await EnsureSideModelSetAsync(client, set, EngineKnobs.SideModelAutofetch.Value, onProgress, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The fetch itself, with the Hugging Face client supplied so a test can stand in for the network.</summary>
+    internal static async Task<IReadOnlyList<string>> EnsureSideModelSetAsync(HuggingFaceClient client, SideModelSet set, bool allowDownload,
+        Action<ModelAsset, double>? onProgress, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        foreach (ModelAsset file in set.Files)
+            await EnsureAsync(client, file, allowDownload, onProgress, ct).ConfigureAwait(false);
+        return [.. set.Files.Select(TargetPath)];
+    }
+
+    /// <summary>Ensures the build of a side model that is in use (<see cref="SideModelChoice.Pick"/>), logs which build that is and
+    /// why, and returns it with its files. An older build that stands in for the default because it alone is on disk is used as it
+    /// is, with a warning, and nothing is fetched.</summary>
+    public static async Task<SideModelSelection> EnsureSideModelSetAsync(SideModelChoice choice, Action<ModelAsset, double>? onProgress,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(choice);
+        (SideModelBuild build, SideModelPick why) = choice.Pick();
+        IReadOnlyList<string> paths = await EnsureSideModelSetAsync(build.Set, onProgress, ct).ConfigureAwait(false);
+        string setting = choice.Setting.Id;
+        string notice = why switch
+        {
+            SideModelPick.Named => $"[SideModel] {choice.Name}: build '{build.Value}', named by {setting}.",
+            SideModelPick.LegacyOnDisk =>
+                $"[SideModel] {choice.Name}: build '{build.Value}' ({paths[0]}). It is on disk and the default build "
+                + $"'{choice.Default.Value}' is not, so it is used and nothing is fetched. {choice.LegacyCost} "
+                + $"{setting}={choice.Default.Value} fetches and uses the default; {setting}={build.Value} keeps this build "
+                + "and ends this warning.",
+            _ => $"[SideModel] {choice.Name}: build '{build.Value}', the default ({setting} is unset)."
+                + (choice.Legacy is { } legacy && IsOnDisk(legacy.Set) ? $" The older build '{legacy.Value}' on disk is not used." : ""),
+        };
+        if (why == SideModelPick.LegacyOnDisk)
+        {
+            Logs.Warning(notice);
+        }
+        else
+        {
+            Logs.Info(notice);
+        }
+        return new SideModelSelection(build, why, paths, notice);
+    }
+
+    /// <summary>True when every file of <paramref name="set"/> is on disk.</summary>
+    public static bool IsOnDisk(SideModelSet set)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        return set.Files.All(file => File.Exists(TargetPath(file)));
+    }
+
     /// <summary>Ensures a single <paramref name="asset"/> is present, downloading it if needed under a per-target lock. An asset that lists a repack is satisfied by the repack, and fetches it from the mirror
     /// (<c>paths.weightsMirrorUrl</c>) before its upstream file; an asset with a <see cref="ModelAsset.Url"/> is fetched from that URL.</summary>
     public static Task EnsureAsync(HuggingFaceClient client, ModelAsset asset, bool allowDownload, Action<ModelAsset, double>? onProgress, CancellationToken ct) =>
@@ -158,9 +218,13 @@ public static class ModelDownloader
                 string why = EngineKnobs.SideModelAutofetch.Value
                     ? "this caller does not download"
                     : "paths.sideModelAutofetch is off";
+                // A file cut out of a larger one cannot be placed by downloading its source: only the engine writes it.
+                string how = asset.Tensors.Count > 0
+                    ? $"It is {asset.Tensors.Count} tensor(s) cut out of '{asset.Repo}' ({asset.RepoPath}) by byte range, so it cannot be "
+                        + "downloaded by hand: fetch it with 'hartsy pull' for the model, or turn paths.sideModelAutofetch on."
+                    : $"Download it from '{asset.Repo}' ({asset.RepoPath}).";
                 throw new FileNotFoundException(
-                    $"Model asset '{asset.Role}' is missing locally: {target}, and fetching it is disabled ({why}). "
-                    + $"Download it from '{asset.Repo}' ({asset.RepoPath}).");
+                    $"Model asset '{asset.Role}' is missing locally: {target}, and fetching it is disabled ({why}). {how}");
             }
 
             IProgress<double> progress = new Progress<double>(fraction => onProgress?.Invoke(asset, fraction));
@@ -187,9 +251,20 @@ public static class ModelDownloader
                 {
                     await AssetUrlDownload.DownloadAsync(assetHttp ?? (owned = NewAssetClient()), asset.Url, $"{asset.Repo}/{asset.RepoPath}", target, progress, asset.Sha256, ct).ConfigureAwait(false);
                 }
+                else if (asset.Tensors.Count > 0)
+                {
+                    if (string.IsNullOrWhiteSpace(asset.Revision) || string.IsNullOrWhiteSpace(asset.Sha256))
+                    {
+                        throw new InvalidOperationException($"'{asset.Repo}/{asset.RepoPath}' is fetched as {asset.Tensors.Count} "
+                            + "tensor(s) and needs a pinned revision and sha256.");
+                    }
+                    await client.DownloadTensorsAsync(
+                        asset.Repo, asset.RepoPath, asset.Revision, asset.Tensors, target, progress, asset.Sha256, ct).ConfigureAwait(false);
+                }
                 else
                 {
-                    await client.DownloadFileAsync(asset.Repo, asset.RepoPath, target, progress, asset.Sha256, ct).ConfigureAwait(false);
+                    await client.DownloadRevisionAsync(
+                        asset.Repo, asset.RepoPath, asset.Revision ?? "main", target, progress, asset.Sha256, ct).ConfigureAwait(false);
                 }
             }
             finally

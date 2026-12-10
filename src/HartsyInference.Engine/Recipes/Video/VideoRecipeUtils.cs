@@ -6,6 +6,7 @@ using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
@@ -510,6 +511,9 @@ internal static class VideoRecipeUtils
         Buffer.MemoryCopy((float*)x.DataPointer, (float*)o.DataPointer, bytes, bytes);
         return o;
     }
+
+    /// <summary>The driving speech as mono 16 kHz: the vocal pre-step's own waveform when the request carries one, else <paramref name="speech"/> decoded.</summary>
+    internal static float[] DrivingSpeech16k(VideoRequest request, AudioClip speech) => request.SeparatedSpeech16k ?? DecodeMono16k(speech);
 
     /// <summary>Decodes an <see cref="AudioClip"/> to mono 16 kHz float samples (the extension's <c>AudioDecoder.DecodeMono16k</c>). Only RIFF/WAVE is decodable in-engine — the ffmpeg transcode the extension used for compressed containers is host-side, so anything else is refused rather than silently mis-read.</summary>
     internal static float[] DecodeMono16k(AudioClip clip)

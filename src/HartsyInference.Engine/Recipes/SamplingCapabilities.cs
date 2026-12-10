@@ -57,6 +57,7 @@ public static class SamplingCapabilities
         // Fibo 2.0 samples with its own flow-matching Euler and refuses any named sampler or schedule.
         ["fibo2"] = SolverOwned,
         ["flux1"] = FullSeam,
+        ["ovis-image"] = FullSeam,
         ["flux2"] = FullSeam,
         ["flux3"] = FullSeam,
         ["hidream"] = FullSeam,
@@ -64,6 +65,7 @@ public static class SamplingCapabilities
         ["kandinsky5"] = FullSeam,
         ["krea2"] = FullSeam,
         ["lens"] = FullSeam,
+        ["longcat-image"] = FullSeam,
         ["mage-flow"] = FullSeam,
         ["moss-image"] = FullSeam,
         ["omnigen2"] = FullSeam,
@@ -86,6 +88,8 @@ public static class SamplingCapabilities
     private static readonly Dictionary<string, SamplingSupport> Video = new(StringComparer.OrdinalIgnoreCase)
     {
         ["hunyuan-video"] = FullSeam,
+        // MovieRoll's rolling sampler owns its update rule (the distilled DMD rollout); no sampler or sigma schedule plugs in.
+        ["movieroll"] = SolverOwned,
         ["kandinsky5-video"] = FullSeam,
         ["lance-video"] = FullSeam,
         // Upstream's own solver names, not the seam's: these two pick between ported solvers rather than driving one.
@@ -107,6 +111,8 @@ public static class SamplingCapabilities
         ["ltx-2.5-distilled"] = SolverOwned,
         ["minimax-h3"] = SolverOwned,
         ["minimax-h3-image"] = SolverOwned,
+        // Duo runs each release's own solver (causal Euler, distilled re-noise); no sampler or schedule is selectable.
+        ["duo-v1"] = SolverOwned,
     };
 
     /// <summary>What the image family <paramref name="familyId"/> accepts, or <see cref="Unknown"/> if unrecognized.</summary>

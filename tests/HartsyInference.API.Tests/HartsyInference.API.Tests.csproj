@@ -27,10 +27,34 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
+    <!-- The synthetic Duo release the engine tests build, with the checkpoint writers it uses. -->
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoReleaseFixture.cs" Link="Shared\DuoReleaseFixture.cs" />
+    <!-- The tiny Duo conversation release (synthetic DiT, tiny Intent and adapter, a recipe with fake decoders) and the Qwen3-VL fixture it reads. -->
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoConversationRelease.cs" Link="Shared\DuoConversationRelease.cs" />
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoIntentReleaseFixture.cs" Link="Shared\DuoIntentReleaseFixture.cs" />
+    <!-- The conversation harness the live route's speech test opens sessions with: scripted Intent and recogniser, memory-tracking device. -->
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoConversationHarness.cs" Link="Shared\DuoConversationHarness.cs" />
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoConversationFakes.cs" Link="Shared\DuoConversationFakes.cs" />
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoIntentTestTokenizer.cs" Link="Shared\DuoIntentTestTokenizer.cs" />
+    <Compile Include="..\HartsyInference.Engine.Tests\Duo\DuoSpeechFolders.cs" Link="Shared\DuoSpeechFolders.cs" />
+    <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <!-- The soak client the box jobs run against the live Duo route, driven here against the in-process server. -->
+    <Compile Include="..\..\tools\DuoLiveClient\DuoLiveSoak.cs" Link="Shared\DuoLiveSoak.cs" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Qwen3Vl\*" Link="Fixtures\Qwen3Vl\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\DcpFixture.cs" Link="Shared\DcpFixture.cs" />
+    <Compile Include="..\HartsyInference.ModelAssets.Tests\Duo\PickleBuilder.cs" Link="Shared\PickleBuilder.cs" />
+    <!-- The tiny LongCat avatar release and side-model stand-ins the recipe tests use. -->
+    <Compile Include="..\HartsyInference.Diffusion.Tests\LongCatTestData.cs" Link="Shared\LongCatTestData.cs" />
+    <Compile Include="..\HartsyInference.Diffusion.Tests\LongCatLoraFixture.cs" Link="Shared\LongCatLoraFixture.cs" />
+    <Compile Include="..\HartsyInference.Diffusion.Tests\LongCatRecipeStandIns.cs" Link="Shared\LongCatRecipeStandIns.cs" />
+    <Compile Include="..\HartsyInference.Diffusion.Tests\LongCatTinyAvatarRelease.cs" Link="Shared\LongCatTinyAvatarRelease.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\HartsyInference.API\HartsyInference.API.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\Da3RandomWeights.cs" Link="Shared\Da3RandomWeights.cs" />
+  </ItemGroup>
 </Project>

@@ -106,6 +106,20 @@ public sealed unsafe class HunyuanImageRope : IDisposable
         backend.Rotary(RotaryCall.Rows(x, cos, sin, tokens, heads, _headDim, RotaryPairing.Interleaved, RopeTableLayout.InterleavedPair));
     }
 
+    /// <summary>Frees the device tables on <paramref name="backend"/>, its held grid included, and keeps the host pairs: a phase that rotates nothing (a
+    /// VAE decode, the next request's memory plan) gets the memory back, and the next rotation uploads its table again. Tables still under a lease
+    /// are freed by their last release.</summary>
+    public void ReleaseDeviceTables(IBackend backend)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        lock (_gate)
+        {
+            if (_held.Remove(backend, out HeldGrid? held))
+                held.Lease.Dispose();
+        }
+        _deviceTables.ReleaseBackend(backend);
+    }
+
     /// <summary>Releases the held device tables and the cache. Tables still under a lease are freed by their last release.</summary>
     public void Dispose()
     {

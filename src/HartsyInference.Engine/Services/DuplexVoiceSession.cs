@@ -51,7 +51,8 @@ public sealed class DuplexVoiceSession : IDisposable
     private readonly float[]? _pending;
     private int _pendingCount;
     private readonly float[] _resampled;
-    private long _frames, _late, _rebases, _silence, _droppedReply, _trimmedUser;
+    private readonly PacedClock _clock;
+    private long _frames, _silence, _droppedReply, _trimmedUser;
     private double _maxComputeSeconds;
     private readonly List<double> _computeSeconds = [];
     private int _started, _disposed, _sessionDisposed;
@@ -67,6 +68,7 @@ public sealed class DuplexVoiceSession : IDisposable
         }
         _frameSamples = session.FrameSamples;
         _tickNs = (long)(1_000_000_000.0 * _frameSamples / session.SampleRate);
+        _clock = new PacedClock(_tickNs, _options.LeadFrames + 1);
         _input = new SpscRing<float>(NextPowerOfTwo(_frameSamples * (_options.LeadFrames + 4)));
         _output = Channel.CreateBounded(new BoundedChannelOptions(Math.Max(16, _options.LeadFrames * 4))
         {
@@ -156,7 +158,7 @@ public sealed class DuplexVoiceSession : IDisposable
         }
         Array.Sort(sorted);
         double At(double fraction) => sorted.Length == 0 ? 0 : sorted[(int)((sorted.Length - 1) * fraction)] * 1000;
-        return new DuplexVoiceStats(Volatile.Read(ref _frames), Volatile.Read(ref _late), Volatile.Read(ref _rebases), Volatile.Read(ref _silence),
+        return new DuplexVoiceStats(Volatile.Read(ref _frames), _clock.Late, _clock.Rebases, Volatile.Read(ref _silence),
             _input.DroppedSamples + Volatile.Read(ref _trimmedUser), Volatile.Read(ref _droppedReply), At(0.5), At(0.99), Volatile.Read(ref _maxComputeSeconds) * 1000, _options.LeadFrames, FrameMs);
     }
 
@@ -165,14 +167,15 @@ public sealed class DuplexVoiceSession : IDisposable
         CancellationToken stop = _stop.Token;
         float[] user = new float[_frameSamples];
         float[] scratch = new float[_frameSamples];
-        long origin = MonotonicClock.NowNs();
-        long next = origin + _tickNs;
         int lead = _options.LeadFrames;
+        // Frame k is computed in slot k (frame 0 was published by Start, before the first slot), so a listener that waited `lead` frames plays
+        // it at slot lead + 1 + k: the clock's lead counts that first frame too.
+        _clock.Start(MonotonicClock.NowNs());
         try
         {
             while (!stop.IsCancellationRequested)
             {
-                MonotonicClock.SleepUntil(next);
+                MonotonicClock.SleepUntil(_clock.SlotNs(Volatile.Read(ref _frames) + 1));
                 if (stop.IsCancellationRequested)
                 {
                     break;
@@ -216,28 +219,13 @@ public sealed class DuplexVoiceSession : IDisposable
                 DuplexFrame frame = _session.Step(user);
                 long finished = MonotonicClock.NowNs();
                 int index = (int)Volatile.Read(ref _frames) + 1;
-                // Frame k is scheduled at origin + k ticks (frame 1 at the first tick). A listener that waited `lead` frames plays it at
-                // origin + (lead + 1 + k) ticks, so a frame that finishes later than that is late for that listener.
-                long due = origin + (lead + 1L + index) * _tickNs;
-                bool late = finished > due;
-                if (late)
-                {
-                    Interlocked.Increment(ref _late);
-                }
+                // Late for a listener holding the lead; a stall past it restarts the clock a tick after this frame rather than running the next
+                // frames back to back to catch up.
+                PaceMark mark = _clock.Mark(index, finished);
                 double seconds = (finished - started) / 1e9;
                 Record(seconds);
-                Publish(new DuplexVoiceFrame(index, frame.Audio, frame.Text, seconds, late));
+                Publish(new DuplexVoiceFrame(index, frame.Audio, frame.Text, seconds, mark.Late));
                 Interlocked.Increment(ref _frames);
-
-                next += _tickNs;
-                if (finished - next > (lead + 2L) * _tickNs)
-                {
-                    // Behind by more than the lead plus two frames (a late frame is only late; this is a stall): take a fresh tick instead of
-                    // running frames back to back to catch up.
-                    next = finished + _tickNs;
-                    Interlocked.Increment(ref _rebases);
-                    origin = next - (index + 1L) * _tickNs;
-                }
                 if (frame.Done)
                 {
                     break;

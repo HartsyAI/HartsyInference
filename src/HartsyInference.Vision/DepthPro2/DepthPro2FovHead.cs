@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Vision.DinoVit;
 
@@ -80,7 +81,7 @@ public sealed class DepthPro2FovHead
     public Tensor Forward(IBackend backend, Tensor taps, int gridH, int gridW, Action<string, Tensor>? observe = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        using ExactGemmScope exact = new(backend);
+        using ExactGemmScope exact = new(backend, DepthPro2Attention.ExactGemms);
         ArgumentNullException.ThrowIfNull(taps);
         int tokens = _numPrefix + gridH * gridW, width = _taps * _embed;
         if (taps.DType != DType.F32 || taps.Shape.Rank != 3 || taps.Shape[0] != 1 || taps.Shape[1] != tokens || taps.Shape[2] != width)
@@ -94,14 +95,24 @@ public sealed class DepthPro2FovHead
         int poolH = (gridH + PoolStride - 1) / PoolStride, poolW = (gridW + PoolStride - 1) / PoolStride, pooledCount = poolH * poolW;
         using Tensor pooled = new(new TensorShape(1, _dim, poolH, poolW), DType.F32);
         float[] channelsFirst = new float[_dim * gridH * gridW];
+        float[] pooledValues = new float[_dim * pooledCount];
         ReadOnlySpan<float> projSpan = proj.AsReadOnlySpan<float>();
-        for (int n = 0; n < gridH * gridW; n++)
-            for (int c = 0; c < _dim; c++)
-                channelsFirst[c * gridH * gridW + n] = projSpan[(_numPrefix + n) * _dim + c];
-        AvgPoolCeil(channelsFirst, _dim, gridH, gridW, PoolStride, pooled.AsSpan<float>());
+        // Channel-first copy of the patch rows and the pooling are per channel and independent, so channel blocks run in parallel.
+        int blocks = Math.Min(_dim, Environment.ProcessorCount), per = (_dim + blocks - 1) / blocks;
+        Parallel.For(0, blocks, block =>
+        {
+            ReadOnlySpan<float> projRows = proj.AsReadOnlySpan<float>();
+            int c0 = block * per, c1 = Math.Min(_dim, c0 + per);
+            for (int c = c0; c < c1; c++)
+                for (int n = 0; n < gridH * gridW; n++)
+                    channelsFirst[c * gridH * gridW + n] = projRows[(_numPrefix + n) * _dim + c];
+            AvgPoolCeil(channelsFirst.AsSpan(c0 * gridH * gridW, (c1 - c0) * gridH * gridW), c1 - c0, gridH, gridW, PoolStride,
+                pooledValues.AsSpan(c0 * pooledCount, (c1 - c0) * pooledCount));
+        });
+        pooledValues.CopyTo(pooled.AsSpan<float>());
         observe?.Invoke("fov_pooled", pooled);
 
-        float[] code = SinCos2d(poolH, poolW, _dim);
+        float[] code = CachedSinCos2d(poolH, poolW, _dim);
         if (observe is not null)
         {
             using Tensor codeTensor = new(new TensorShape(pooledCount, _dim), DType.F32);
@@ -132,7 +143,7 @@ public sealed class DepthPro2FovHead
             }
 
             using Tensor query = new(new TensorShape(1, _dim), DType.F32);
-            seq.AsReadOnlySpan<float>()[.._dim].CopyTo(query.AsSpan<float>());
+            backend.CopyStrided(query, seq, StridedCopySpec.Gather(StridedView.Of(seq.Shape).Slice(1, 0, 1)));
             using Tensor queryNormed = new(query.Shape, DType.F32);
             backend.LayerNorm(queryNormed, query, W("norm.weight", _dim), W("norm.bias", _dim), TapNormEps);
             Tensor logits = new(new TensorShape(1, 2), DType.F32);
@@ -142,6 +153,19 @@ public sealed class DepthPro2FovHead
         finally
         {
             seq.Dispose();
+        }
+    }
+
+    // The sin-cos code depends only on the pooled grid and the width, so an image shape seen again reuses it (about 345,000 trigonometric calls for a 1024x576 frame).
+    private static readonly Dictionary<(int, int, int), float[]> SinCosCache = new();
+
+    private static float[] CachedSinCos2d(int gh, int gw, int dim)
+    {
+        lock (SinCosCache)
+        {
+            if (SinCosCache.TryGetValue((gh, gw, dim), out float[]? hit)) return hit;
+            if (SinCosCache.Count >= 8) SinCosCache.Clear();
+            return SinCosCache[(gh, gw, dim)] = SinCos2d(gh, gw, dim);
         }
     }
 
@@ -214,15 +238,13 @@ public sealed class DepthPro2FovHead
         {
             using Tensor slice = new(new TensorShape(1, tokens, _embed), DType.F32);
             using Tensor sliceNormed = new(slice.Shape, DType.F32);
-            ReadOnlySpan<float> src = taps.AsReadOnlySpan<float>();
-            Span<float> dst = normed.AsSpan<float>();
+            // The first write covers the whole output, so a GPU backend allocates it on the device instead of uploading a host buffer.
+            StridedCopies.FillFrom(backend, normed, taps);
             for (int t = 0; t < _taps; t++)
             {
-                Span<float> s = slice.AsSpan<float>();
-                for (int r = 0; r < tokens; r++) src.Slice(r * width + t * _embed, _embed).CopyTo(s.Slice(r * _embed, _embed));
+                StridedCopies.SliceAxis(backend, slice, taps, 2, t * _embed, _embed);
                 backend.LayerNorm(sliceNormed, slice, W($"tap_norms.{t}.weight", _embed), W($"tap_norms.{t}.bias", _embed), TapNormEps);
-                ReadOnlySpan<float> o = sliceNormed.AsReadOnlySpan<float>();
-                for (int r = 0; r < tokens; r++) o.Slice(r * _embed, _embed).CopyTo(dst.Slice(r * width + t * _embed, _embed));
+                StridedCopies.ScatterAxis(backend, normed, sliceNormed, 2, t * _embed);
             }
 
             return normed;

@@ -7,6 +7,8 @@ namespace HartsyInference.LLM.Transformer;
 /// <see cref="MoeFeedForward.LoadWeights"/> reads. Each expert is a zero-copy row view that roots its source
 /// (<see cref="Tensor.SliceRows"/>), so splitting never duplicates the weights and a source the caller owns outlives
 /// the views. Rows are contiguous in float and block-quantized layouts alike, so the split is dtype-agnostic.</summary>
+/// <remarks>When the stack carries <see cref="Tensor.QuantInfo"/> (per-row scales), each view takes its own rows of it through
+/// <see cref="QuantWeightInfo.SliceRows"/>, so gate and up keep aligned scales. The layout logic does not depend on the quantisation.</remarks>
 public static class StackedExperts
 {
     /// <summary>Splits <paramref name="stacked"/> (<c>[E, outDim, inDim]</c>, or already flattened to <c>[E·outDim, inDim]</c>)
@@ -16,7 +18,8 @@ public static class StackedExperts
         Tensor flat = Flatten(stacked, experts, outDim, inDim);
         for (int x = 0; x < experts; x++)
         {
-            destination[Name(targetFormat, x)] = flat.SliceRows((long)x * outDim, outDim);
+            string name = Name(targetFormat, x);
+            destination[name] = View(flat, (long)x * outDim, outDim, name);
         }
     }
 
@@ -28,9 +31,18 @@ public static class StackedExperts
         Tensor flat = Flatten(stacked, experts, 2 * inter, inDim);
         for (int x = 0; x < experts; x++)
         {
-            destination[Name(gateFormat, x)] = flat.SliceRows((long)x * 2 * inter, inter);
-            destination[Name(upFormat, x)] = flat.SliceRows((long)x * 2 * inter + inter, inter);
+            string gate = Name(gateFormat, x), up = Name(upFormat, x);
+            destination[gate] = View(flat, (long)x * 2 * inter, inter, gate);
+            destination[up] = View(flat, (long)x * 2 * inter + inter, inter, up);
         }
+    }
+
+    /// <summary>A row view of <paramref name="flat"/>, carrying the matching rows of its per-row quantisation scales.</summary>
+    private static Tensor View(Tensor flat, long firstRow, int rows, string name)
+    {
+        Tensor view = flat.SliceRows(firstRow, rows);
+        view.QuantInfo = flat.QuantInfo?.SliceRows(firstRow, rows, name);
+        return view;
     }
 
     private static Tensor Flatten(Tensor stacked, int experts, int outDim, int inDim)

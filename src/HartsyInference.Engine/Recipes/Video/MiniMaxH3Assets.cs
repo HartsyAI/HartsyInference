@@ -1,4 +1,5 @@
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Recipes.Video;
@@ -173,7 +174,7 @@ public sealed record MiniMaxH3Assets
                 string? best = EnumerateCheckpoints(dir, SearchOption.AllDirectories)
                     .Where(f => Matches(Path.GetFileName(f), hints))
                     .OrderBy(f => FormatRank(Path.GetFileName(f), preferQuantized))
-                    .ThenBy(f => new FileInfo(f).Length)
+                    .ThenBy(LinkedFileLength.OrZero)
                     .FirstOrDefault();
                 if (best is not null)
                 {

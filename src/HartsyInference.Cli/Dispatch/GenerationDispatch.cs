@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text;
+using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Diagnostics;
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Services;
@@ -92,7 +94,7 @@ public static class GenerationDispatch
                 ? new IpAdapter { PromptImages = [.. promptPaths.Select(LoadImage)] } : null,
             ReferenceImages = SplitPaths(parameters.GetStringOrNull("reference-images")) is { Length: > 0 } refPaths
                 ? [.. refPaths.Select(LoadImage)] : null,
-            Components = BuildImageComponents(parameters),
+            Components = BuildImageComponents(parameters, spec),
             Extra = BuildImageExtra(parameters),
         };
 
@@ -527,6 +529,7 @@ public static class GenerationDispatch
             TargetWidth = parameters.GetIntOrNull("width"),
             TargetHeight = parameters.GetIntOrNull("height"),
             FocalLengthPx = parameters.GetDoubleOrNull("focal-px"),
+            Seed = parameters.GetIntOrNull("seed"),
         };
         VisionRequestValidator.Validate(request);
         VisionResult result = await engine.Vision.RunAsync(spec, request, cancel).ConfigureAwait(false);
@@ -534,6 +537,11 @@ public static class GenerationDispatch
         if (VisionOutputWriter.HasStructured(result))
         {
             return StructuredVisionArtifact(result, outputDir, inputPath);
+        }
+
+        if (visionMode == VisionMode.Instance && result.Masks is { Count: 0 })
+        {
+            return new GeneratedArtifact { Kind = ArtifactKind.Data, Extension = "txt", Text = $"No instance of '{request.Prompt}' found." };
         }
 
         if (result.Masks is { Count: > 0 } masks)
@@ -555,6 +563,8 @@ public static class GenerationDispatch
                 SelfWritten = true,
             };
             maskArtifact.Meta["masks"] = masks.Count.ToString(CultureInfo.InvariantCulture);
+            if (result.Detections is { Count: > 0 } labelled && labelled.Count == masks.Count)
+                maskArtifact.Meta["labels"] = string.Join(",", labelled.Select(d => d.Label).Distinct());
             return maskArtifact;
         }
 
@@ -613,8 +623,9 @@ public static class GenerationDispatch
         "intrinsic" => VisionMode.Intrinsic,
         "track" => VisionMode.Track,
         "interpolate" => VisionMode.Interpolate,
+        "instance" => VisionMode.Instance,
         _ => throw new ArgumentException(
-            $"Unknown vision mode '{mode}'. Use embed, detect, segment, depth, edge, lineart, normal, segmap, removebg, upscale, "
+            $"Unknown vision mode '{mode}'. Use embed, detect, segment, instance, depth, edge, lineart, normal, segmap, removebg, upscale, "
             + "metric-depth, geometry, pose, matting, face, intrinsic, track, or interpolate."),
     };
 
@@ -692,12 +703,13 @@ public static class GenerationDispatch
     private static async Task<GeneratedArtifact> VideoAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, string? outputDir, bool quiet, CancellationToken cancel)
     {
+        IReadOnlyDictionary<string, object> extra = BuildVideoExtra(parameters);
         VideoRequest request = new VideoRequest
         {
             Vram = ParseVramOverrides(parameters),
             Prompt = prompt,
-            NegativePrompt = parameters.Get("negative") is { Length: > 0 } negative ? negative
-                : "blurry, low quality, distorted, watermark",
+            NegativePrompt = VideoNegativePrompt(parameters),
+            Extra = extra,
             Width = parameters.GetIntOrNull("width"),
             Height = parameters.GetIntOrNull("height"),
             Steps = parameters.GetIntOrNull("steps"),
@@ -715,6 +727,7 @@ public static class GenerationDispatch
             InitImage = parameters.GetStringOrNull("init-image") is { } initPath ? LoadImage(initPath) : null,
             VideoEndFrame = parameters.GetStringOrNull("end-frame") is { } endPath ? LoadImage(endPath) : null,
             DrivingVideo = parameters.GetStringOrNull("driving-video") is { } drivingPath ? LoadVideoClip(drivingPath) : null,
+            VideoContinuation = parameters.GetStringOrNull("continue-video") is { } continuePath ? LoadVideoClip(continuePath) : null,
             DrivingPoseVideo = parameters.GetStringOrNull("pose-video") is { } posePath ? LoadVideoClip(posePath) : null,
             DrivingFaceVideo = parameters.GetStringOrNull("face-video") is { } facePath ? LoadVideoClip(facePath) : null,
             DrivingAutoPreprocess = !parameters.GetBool("no-auto-preprocess", false),
@@ -731,6 +744,7 @@ public static class GenerationDispatch
                     ?? throw new FileNotFoundException($"Driving audio not found: {drivingAudio}")
                 : null,
             SeparateDrivingVocals = parameters.GetBool("separate-vocals", false),
+            Speakers = BuildSpeakers(parameters),
             Guides = VideoInputManifest.Guides(parameters),
             VideoDenoiseMask = VideoInputManifest.VideoMask(parameters),
             AudioDenoiseMask = VideoInputManifest.AudioMask(parameters),
@@ -738,6 +752,13 @@ public static class GenerationDispatch
             SparseAttentionPolicy = ParseSparseAttentionPolicy(parameters.GetStringOrNull("sparse-attention")),
             Components = BuildVideoComponents(parameters),
         };
+
+        if (parameters.GetStringOrNull("preset") is { } preset)
+        {
+            return VideoPresetGate.IsOrbit(preset)
+                ? await H3SplatOrbitAsync(engine, spec, request, parameters, outputDir, quiet, cancel).ConfigureAwait(false)
+                : throw new ArgumentException($"Unknown preset '{preset}'. Available: {H3SplatOrbit.PresetId}.");
+        }
 
         ConsoleStepProgress? progress = quiet ? null
             : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
@@ -802,15 +823,109 @@ public static class GenerationDispatch
         return artifact;
     }
 
-    /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.</summary>
-    private static ComponentOverrides? BuildImageComponents(ParamState parameters)
+    /// <summary><c>hartsy video --preset h3-splat-orbit</c>: the H3 orbit of the subject still with a BiRefNet matte per frame
+    /// (<see cref="H3SplatOrbit"/>). Writes the usual frame folder and video, then <c>still.png</c>, <c>rgba/</c> and
+    /// <c>cameras.json</c> beside them.</summary>
+    private static async Task<GeneratedArtifact> H3SplatOrbitAsync(IInferenceEngine engine, ModelSpec spec, VideoRequest request,
+        ParamState parameters, string? outputDir, bool quiet, CancellationToken cancel)
+    {
+        ImageData input = request.InitImage
+            ?? throw new ArgumentException($"--preset {H3SplatOrbit.PresetId} needs --init-image: the subject still.");
+        using AcquiredModel matterFiles = ModelAcquisition.EnsurePresent(
+            ModelResolver.Resolve(H3SplatOrbit.MattingModelId, null, Modality.Vision));
+        ModelSpec matter = matterFiles.Spec;
+        ConsoleStepProgress? progress = quiet ? null
+            : new ConsoleStepProgress("denoise", parameters.Get("preview-output"));
+        H3SplatOrbitResult result;
+        try
+        {
+            result = await H3SplatOrbit.GenerateAsync(engine.VideoPlanning, engine.Video, spec, engine.Vision, matter, request, input,
+                voidPrep: !parameters.GetBool("no-void-prep", false), engine.FreeMemory, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            progress?.Finish();
+        }
+        IReadOnlyList<VideoFrame> frames = result.Generated.Frames;
+        if (frames.Count == 0)
+        {
+            throw new InvalidOperationException("The orbit produced no frames.");
+        }
+        // The RGB frames, the video and the orbit files go to disk before matting, so a matte failure keeps the orbit. The
+        // soundtrack H3 generates with the frames is left out, as the upstream workflow leaves it out.
+        VideoOutputWriter.Written written = VideoOutputWriter.Write([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height,
+            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, audio: null, result.Generated.Fps ?? H3SplatOrbit.Fps);
+        H3SplatOrbit.WriteOrbitFiles(result, written.Directory);
+        ConsoleStepProgress? matteProgress = quiet ? null : new ConsoleStepProgress("matte");
+        try
+        {
+            await H3SplatOrbit.MatteFramesAsync(engine.Vision, matter, frames, written.Directory, matteProgress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            matteProgress?.Finish();
+        }
+        GeneratedArtifact artifact = DescribeFrames(frames.Count, frames[0].Width, frames[0].Height, frames[0].Rgb, written, audio: null);
+        artifact.Meta["orbit_files"] = "rgba/, still.png, cameras.json";
+        artifact.Meta["preset"] = H3SplatOrbit.PresetId;
+        artifact.Meta["matte_model"] = matter.Catalog?.Id ?? H3SplatOrbit.MattingModelId;
+        if (result.Generated.Execution is { } execution)
+        {
+            artifact.Meta["model_profile"] = execution.ProfileId;
+            artifact.Meta["seed"] = execution.Seed.ToString(CultureInfo.InvariantCulture);
+            artifact.Meta["steps"] = execution.Steps.ToString(CultureInfo.InvariantCulture);
+        }
+        return artifact;
+    }
+
+    /// <summary>The family keys <c>hartsy video</c> adds to the request: the Duo run folder, made absolute, and its history window.</summary>
+    internal static IReadOnlyDictionary<string, object> BuildVideoExtra(ParamState parameters)
+    {
+        Dictionary<string, object> extra = new(StringComparer.Ordinal);
+        if (parameters.GetStringOrNull("duo-run-folder") is { } folder)
+        {
+            extra[DuoRecipePipeline.RunFolderKey] = Path.GetFullPath(folder);
+        }
+        if (parameters.GetIntOrNull("duo-window-frames") is { } window)
+        {
+            extra[DuoRecipePipeline.WindowFramesKey] = window;
+        }
+        return extra;
+    }
+
+    /// <summary>The negative prompt of a video run: the caller's, else a general one. A Duo run reads no prompt, so it gets none unless the
+    /// caller typed one, which the recipe then refuses by name.</summary>
+    internal static string? VideoNegativePrompt(ParamState parameters)
+    {
+        if (parameters.Get("negative") is { Length: > 0 } negative)
+        {
+            return negative;
+        }
+        bool duo = parameters.GetStringOrNull("duo-run-folder") is not null || parameters.GetIntOrNull("duo-window-frames") is not null;
+        return duo ? null : "blurry, low quality, distorted, watermark";
+    }
+
+    /// <summary>The image component overrides from <c>--vae</c>, <c>--text-encoder</c> and <c>--vision-encoder</c>, or null.
+    /// <c>--text-encoder</c> is the Ling encoder for a Ming-Image model only (the catalog entry, or a raw path whose header identifies
+    /// it); every other family keeps the Qwen slot.</summary>
+    internal static ComponentOverrides? BuildImageComponents(ParamState parameters, ModelSpec spec)
     {
         string? vae = parameters.GetStringOrNull("vae");
         string? textEncoder = parameters.GetStringOrNull("text-encoder");
         string? vision = parameters.GetStringOrNull("vision-encoder");
-        return vae is null && textEncoder is null && vision is null
-            ? null
-            : new ComponentOverrides { Vae = vae, Qwen = textEncoder, TextEncoderVision = vision };
+        if (vae is null && textEncoder is null && vision is null)
+        {
+            return null;
+        }
+        bool ming = string.Equals(spec.Catalog?.Id, "ming-image", StringComparison.Ordinal)
+            || (textEncoder is not null && spec.LocalPath is not null && MingImagePackageResolver.IsMingImagePath(spec.LocalPath));
+        return new ComponentOverrides
+        {
+            Vae = vae,
+            Qwen = ming ? null : textEncoder,
+            Ling = ming ? textEncoder : null,
+            TextEncoderVision = vision,
+        };
     }
 
     private static ComponentOverrides? BuildVideoComponents(ParamState parameters)
@@ -1424,6 +1539,22 @@ public static class GenerationDispatch
         {
             extra[HartsyInference.Engine.Features.RequestExtras.ReduxApplyStart] = reduxApplyStart;
         }
+        (string Flag, string Key)[] layeredNumbers =
+        [
+            ("layers", HartsyInference.Engine.Features.RequestExtras.LayeredLayers),
+            ("layer-resolution", HartsyInference.Engine.Features.RequestExtras.LayeredResolution),
+        ];
+        foreach ((string flag, string key) in layeredNumbers)
+        {
+            if (parameters.GetDoubleOrNull(flag) is { } value)
+            {
+                extra[key] = value;
+            }
+        }
+        if (parameters.GetBool("no-layer-cfg-normalize", false))
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.LayeredCfgNormalize] = false;
+        }
         (string Flag, string Key)[] slgLists =
         [
             ("slg-uncond-layers", HartsyInference.Engine.Features.RequestExtras.SlgUncondSkipLayers),
@@ -1587,6 +1718,48 @@ public static class GenerationDispatch
         return parameters.GetDoubleOrNull("chain-seconds") is double seconds
             ? (int)Math.Round(seconds * nativeFps)
             : null;
+    }
+
+    /// <summary>The two speakers of a multi-speaker video, or null when no speaker option was passed. What a family cannot run is refused by the
+    /// engine's planning; only the option text is checked here.</summary>
+    internal static VideoSpeakers? BuildSpeakers(ParamState parameters)
+    {
+        string? firstAudio = parameters.GetStringOrNull("speaker1-audio"), secondAudio = parameters.GetStringOrNull("speaker2-audio");
+        string? firstBox = parameters.GetStringOrNull("speaker1-box"), secondBox = parameters.GetStringOrNull("speaker2-box");
+        string? timing = parameters.GetStringOrNull("speaker-timing");
+        string[]? silent = SplitPaths(parameters.GetStringOrNull("silent-boxes"));
+        if (firstAudio is null && secondAudio is null && firstBox is null && secondBox is null && timing is null && silent is null)
+        {
+            return null;
+        }
+        return new VideoSpeakers
+        {
+            First = new VideoSpeaker { Audio = LoadAudioClip(firstAudio), Box = ParseSpeakerBox(firstBox, "--speaker1-box") },
+            Second = new VideoSpeaker { Audio = LoadAudioClip(secondAudio), Box = ParseSpeakerBox(secondBox, "--speaker2-box") },
+            Timing = timing?.Trim().ToLowerInvariant() switch
+            {
+                null or "parallel" or "para" => VideoSpeakerTiming.Parallel,
+                "sequential" or "add" => VideoSpeakerTiming.Sequential,
+                _ => throw new ArgumentException($"--speaker-timing is parallel or sequential, not '{timing}'."),
+            },
+            SilentBoxes = silent?.Select(box => ParseSpeakerBox(box, "--silent-box")!).ToList(),
+        };
+    }
+
+    private static VideoSpeakerBox? ParseSpeakerBox(string? text, string option)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+        string[] parts = text.Split(',', StringSplitOptions.TrimEntries);
+        int[] values = new int[4];
+        if (parts.Length != 4 || !parts.Select((part, i) => int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out values[i]))
+            .ToArray().All(static parsed => parsed))
+        {
+            throw new ArgumentException($"{option} takes four whole numbers y_min,x_min,y_max,x_max, not '{text}'.");
+        }
+        return new VideoSpeakerBox { YMin = values[0], XMin = values[1], YMax = values[2], XMax = values[3] };
     }
 
     private static List<ReferenceVideo>? BuildReferenceVideos(ParamState parameters)

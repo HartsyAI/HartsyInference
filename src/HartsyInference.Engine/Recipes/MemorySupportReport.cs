@@ -13,12 +13,14 @@ public static class MemorySupportReport
 {
     /// <summary>Logs one line per configured-but-unhonoured capability for <paramref name="recipeName"/>.</summary>
     /// <param name="declared">What the recipe says it wires (<see cref="IArchitectureRecipe.MemorySupports"/>).</param>
-    public static void Report(string recipeName, RecipeContext context, MemoryCapabilities declared)
+    /// <param name="refusesUnhonoured">The family refuses the CFG-parallel, DiT-shard and context-parallel placements, which UnhonouredBackends already
+    /// refused; its component warning is that refusal's, so it is not repeated here.</param>
+    public static void Report(string recipeName, RecipeContext context, MemoryCapabilities declared, bool refusesUnhonoured = false)
     {
         ArgumentNullException.ThrowIfNull(recipeName);
         ArgumentNullException.ThrowIfNull(context);
         ReportResolvedPolicy(recipeName, context, declared);
-        ReportPlacement(recipeName, context, declared);
+        ReportPlacement(recipeName, context, declared, refusesUnhonoured);
         ReportPolicy(recipeName, context, declared);
         ReportBackend(recipeName, context, declared);
     }
@@ -33,8 +35,15 @@ public static class MemorySupportReport
         string card = total > 0 ? $"{ByteFormat.Mb(free)} free of {ByteFormat.Mb(total)}" : "no VRAM report";
         Logs.Info($"[VRAM] {recipeName}: policy {policy?.Describe() ?? "inherited (env)"}, "
             + $"device {context.Backend.Device} ({card}), "
-            + $"model supports {(declared == MemoryCapabilities.None ? "nothing" : declared.ToString())}.");
+            + $"model supports {(declared == MemoryCapabilities.None ? "nothing" : declared.ToString())}"
+            + $"{BackendStreamingNote(context.Backend, declared)}.");
     }
+
+    /// <summary>The suffix that keeps the model's declared streaming from reading as this backend's: empty unless the model streams and the backend cannot.</summary>
+    internal static string BackendStreamingNote(IBackend backend, MemoryCapabilities declared) =>
+        declared.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is null
+            ? $"; the {backend.Device} backend has no streaming weight cache, so every block is uploaded and stays resident"
+            : "";
 
     /// <summary>The same report for a modality that has no recipe layer — audio, vision, world, 3D and text all construct in their service rather than through a <see cref="RecipeContext"/>.</summary>
     /// <remarks>Those modalities are where a policy is currently LEAST likely to do anything, so leaving them out
@@ -57,7 +66,7 @@ public static class MemorySupportReport
     }
 
     /// <summary>Placement devices the operator paid for (a whole second GPU) that this family will not touch.</summary>
-    private static void ReportPlacement(string recipeName, RecipeContext context, MemoryCapabilities declared)
+    private static void ReportPlacement(string recipeName, RecipeContext context, MemoryCapabilities declared, bool refusesUnhonoured)
     {
         if (context.CpBackends is { Count: > 0 } && !declared.HasFlag(MemoryCapabilities.ContextParallel))
         {
@@ -65,7 +74,8 @@ public static class MemorySupportReport
         }
         if (context.CfgParallelBackend is not null && !declared.HasFlag(MemoryCapabilities.CfgParallel))
         {
-            Warn(recipeName, "CFG-parallel", "the unconditional branch runs sequentially on the primary backend");
+            Warn(recipeName, "CFG-parallel", "this family does not declare it: a family that refuses the placement fails at construction, "
+                + "and any other runs the unconditional branch on the primary backend");
         }
         if ((context.DitShardBackend is not null || context.DitShardBackends is { Count: > 0 })
             && !declared.HasFlag(MemoryCapabilities.DitSharding))
@@ -74,7 +84,7 @@ public static class MemorySupportReport
         }
         bool componentsPlaced = (context.TextEncoderBackend is not null && !ReferenceEquals(context.TextEncoderBackend, context.Backend))
             || (context.VaeBackend is not null && !ReferenceEquals(context.VaeBackend, context.Backend));
-        if (componentsPlaced && !declared.HasFlag(MemoryCapabilities.ComponentPlacement))
+        if (componentsPlaced && !refusesUnhonoured && !declared.HasFlag(MemoryCapabilities.ComponentPlacement))
         {
             Warn(recipeName, "Component placement", "the text encoder and VAE run on the primary backend anyway");
         }

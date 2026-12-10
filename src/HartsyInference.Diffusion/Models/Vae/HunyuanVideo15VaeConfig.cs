@@ -3,7 +3,7 @@ namespace HartsyInference.Diffusion.Models.Vae;
 /// <summary>Configuration of the HunyuanVideo-1.5 causal VAE (<c>AutoencoderKLConv3D</c> in MovieRoll's <c>causal_vae.py</c>, the same
 /// weights as HunyuanVideo-1.5). Unlike the 13B HunyuanVideo VAE (<see cref="HunyuanVideoVaeConfig"/>) it uses RMS norm instead of GroupNorm,
 /// DCAE shuffle resamplers with channel-shortcut residuals, a 32-channel latent and 16× spatial / 4× temporal compression.
-/// Defaults are the published <c>vae/config.json</c>; <see cref="ScalingFactor"/> must be confirmed against that file before a real-weight run.</summary>
+/// Defaults are the published <c>vae/config.json</c> of <c>tencent/HunyuanVideo-1.5</c> (462 bytes, read 2026-12-03: channels 128, 256, 512, 1024, 1024, 32 latent channels, 2 layers per block, <c>scaling_factor</c> 1.03682, <c>shift_factor</c> null).</summary>
 public sealed record HunyuanVideo15VaeConfig
 {
     /// <summary>RGB input channels.</summary>
@@ -27,7 +27,7 @@ public sealed record HunyuanVideo15VaeConfig
     /// <summary>Temporal compression (<c>ffactor_temporal</c>). MovieRoll's frame arithmetic requires 4.</summary>
     public int TemporalCompression { get; init; } = 4;
 
-    /// <summary>Latent scale: the pipeline divides a latent by this before decoding (MovieRoll <c>generate.py</c>). Confirm against <c>vae/config.json</c>.</summary>
+    /// <summary>Latent scale: the pipeline divides a latent by this before decoding (MovieRoll <c>generate.py</c>); it is the published config's <c>scaling_factor</c>, and the config has no shift.</summary>
     public float ScalingFactor { get; init; } = 1.03682f;
 
     /// <summary>RMS-norm epsilon (<c>F.normalize</c> default).</summary>

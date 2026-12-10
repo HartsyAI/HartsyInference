@@ -62,6 +62,17 @@ public static class ModelCatalog
         Role = "config",
     };
 
+    /// <summary>The <c>merge_manifest.json</c> beside an Open Vision Banana build's shards. Its <c>format</c> is the release's
+    /// signature (<c>Flux2Variants.OpenVisionBananaManifestFormat</c>), so a catalog download carries it like the release folder does.</summary>
+    private static ModelAsset OvbManifest(string folder, string checkpoint, string sha256) => new ModelAsset
+    {
+        Repo = "FunAILab/Open-Vision-Banana",
+        RepoPath = $"{checkpoint}/transformer/merge_manifest.json",
+        TargetSubdir = $"Stable-Diffusion/OpenVisionBanana/{folder}",
+        Role = "config",
+        Sha256 = sha256,
+    };
+
     /// <summary>Oasis's one-shot rollout runs 10 DDIM steps per frame when a request names none. Its other world options keep
     /// the <see cref="WorldCapabilities"/> defaults: any backend, 24 fps, 16 frames, no camera input.</summary>
     private static WorldCapabilities OasisWorld => new WorldCapabilities { DefaultSteps = 10, LiveControls = OasisControlScheme.Instance };
@@ -542,6 +553,49 @@ public static class ModelCatalog
         },
     };
 
+    /// <summary>The base LongCat-Video DiT's files (the six shards, their index and config), shared by the base and the distilled rows. The shard
+    /// sha256 are the HF tree's LFS oids at 03b55529.</summary>
+    private static ModelAsset[] LongCatVideoDitAssets() =>
+    [
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model-00001-of-00006.safetensors",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "transformer", Sha256 = "4a64ebfe319eaea7144a3e38acaf79e031736c254b53cd3d59643d5673444b7c" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model-00002-of-00006.safetensors",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "transformer", Sha256 = "711a92e5bb38be84508869d62f451e8a1cb14cd903faf34b8291b1b3e299bab7" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model-00003-of-00006.safetensors",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "transformer", Sha256 = "977b90558908fa725ff66995ac72993e4092e9c040092893766acd60ad8e086f" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model-00004-of-00006.safetensors",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "transformer", Sha256 = "902f38deacdb75d97639968c98a2b520d97d268cfde9698c55810ed26e9170e2" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model-00005-of-00006.safetensors",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "transformer", Sha256 = "f3e7ef21120757e658d501fa70fa8db2af3ff95945de72c4904fbe5ccbe0050b" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model-00006-of-00006.safetensors",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "transformer", Sha256 = "dac297b544a030ce961648994ea791f58bab0e3d722092ac8c11a1475b2f4989" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/diffusion_pytorch_model.safetensors.index.json",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "config" },
+        new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "dit/config.json",
+            TargetSubdir = "LongCat/LongCat-Video/dit", Role = "config" },
+    ];
+
+    /// <summary>The 1.5 distillation LoRA, shared by the 1.5 rows: the recipe reads it from <c>lora/</c> beside the checkpoint's own folder and
+    /// refuses to run without it.</summary>
+    private static ModelAsset LongCatAvatar15DmdLora() => new()
+    {
+        Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "lora/dmd_lora.safetensors",
+        TargetSubdir = "LongCat/avatar-1.5/lora", TargetName = "dmd_lora.safetensors", Role = "lora",
+        Sha256 = "d969115a7f3fbc212a277ed4399f77a1a065d170148c6d4bc272e980cd3e907a",
+    };
+
+    /// <summary>The DMD (loraA) and OPSD (loraB) adapters of the 1.6 card, shared by the 1.6 rows and laid out as the release does, beside the
+    /// checkpoint's own folder.</summary>
+    private static ModelAsset[] LongCatAvatar16Loras() =>
+    [
+        new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "loraA/lora.safetensors",
+            TargetSubdir = "LongCat/avatar-1.6/loraA", TargetName = "lora.safetensors", Role = "lora",
+            Sha256 = "6e0d1ce0d8b3fdfd63fbdae4c25e1bbbb286b1cb198a2ec07d4c945e883c188c" },
+        new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "loraB/lora.safetensors",
+            TargetSubdir = "LongCat/avatar-1.6/loraB", TargetName = "lora.safetensors", Role = "lora",
+            Sha256 = "5efc11d8eaa298cfa60fa20ce8f57e894df07deff61c922166aed8f4503e660b" },
+    ];
+
     private static List<CatalogEntry> Build()
     {
         const Modality img = Modality.Image;
@@ -743,6 +797,24 @@ public static class ModelCatalog
                         TargetSubdir = "LLM/qwen35moe", Role = "transformer" },
                     new() { Repo = "unsloth/Qwen3.5-35B-A3B-GGUF", RepoPath = "mmproj-F16.gguf",
                         TargetSubdir = "LLM/qwen35moe", Role = "mmproj" },
+                },
+            },
+            // `qwen4exp` = Qwen4-35B-A3B (ggml-org Q4_K_M, three shards, plus the Q8_0 mmproj). Apache-2.0. ValidationPending and not
+            // CLI-drivable until the pod run (docs/Checklists/QWEN4_POD_RUNBOOK.md) passes; status in MODEL_STATUS_LLM.md.
+            new CatalogEntry
+            {
+                Id = "qwen4exp", Modality = txt, DisplayName = "Qwen4-35B-A3B (Q4_K_M)",
+                Architecture = "hybrid GDN/attn + 256-expert MoE + shared expert + 4-stream gated residual + PLE (+vision)", Status = vp, CliDrivable = false,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "transformer", Sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c" },
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "transformer", Sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634" },
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "transformer", Sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7" },
+                    new() { Repo = "ggml-org/Qwen4-35B-A3B-GGUF", RepoPath = "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+                        TargetSubdir = "LLM/qwen4exp", Role = "mmproj", Sha256 = "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491" },
                 },
             },
             // Cloudflare Clef GGUF (Q2_K): 64-layer Qwen3.5 hybrid VLM for chat. The typed-decision release is "clef-flash".
@@ -1188,11 +1260,13 @@ public static class ModelCatalog
             Hy4FlashCatalog.Instruct(),
             Hy4FlashCatalog.Fp8(),
             Hy4FlashCatalog.Base(),
-            // Text / LLM — Maxwell-V1.0-Flash: host reference model (MaxwellModel, block-sparse attention with its indexer) on the Text path; structural until a real-weight run.
+            // Text / LLM — Maxwell-V1.0-Flash: host reference model (MaxwellModel, block-sparse attention with its indexer) on the Text path; CUDA real-weight run passed through TextService, reference token comparison pending.
             MaxwellCatalog.Build(),
 
             // Text / LLM — Kimi K3.1 Pro: text decoder on the Text path (device-chosen backend, no vision, single device); structural until a real run.
             KimiK31Catalog.Build(),
+            // Text / LLM - Ergo (MXFP4): native-layout loader and layer-split hosting on the Text path, tiny-checkpoint parity only; structural until a real run.
+            ErgoCatalog.Build(),
             // Text / LLM - Sage S2.1 Flash (glm5_next): host reference decoder on the Text path, tiny-config parity only; structural until a real run.
             SageS21FlashCatalog.Build(),
 
@@ -1353,6 +1427,7 @@ public static class ModelCatalog
                     OvbShard("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25", 1, 2, "e0eb9850ca1be16a9e48f5d00dd5309c4d024c7592f56d61c33efdeb6a74a0a0"),
                     OvbShard("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25", 2, 2, "4f55e02ea4862375e4250205ba9d83a0fb035f83475a7467f80ce9baa36c5e72"),
                     OvbIndex("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25"),
+                    OvbManifest("OVB-4B-zeroshot", "final_models/4B/zeroshot/checkpoint-87500-95000-w25", "23f143e93eaa8e34546a5033c8d0a3673082e3c2eb5053773a5c1e84a29b7164"),
                     SideModels.Qwen3_4B,
                     SideModels.Flux2Vae,
                 },
@@ -1364,16 +1439,18 @@ public static class ModelCatalog
                 Id = "open-vision-banana-9b", Modality = img, DisplayName = "Open Vision Banana 9B", Architecture = "FLUX.2 Klein DiT, reference edit, flow-matching",
                 Status = vp,
                 CliDrivable = false,
-                Assets = new ModelAsset[]
-                {
+                Assets =
+                [
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 1, 4, "88eba535a98b57af3196ff325cfaacb029e24cf6083dd6fe839cf6bdd7a65ae3"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 2, 4, "139c6462cbdd4d6b23728bb3dcc8f6ce8a53e610471160d3104daf986dc7c7c2"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 3, 4, "c68b36de4303583c63f6f9f5a0e8ad72e5d8c6e2399de00277afbc7b5fcfd078"),
                     OvbShard("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", 4, 4, "f6cb6c2128fd06a8ad8aadd8c66bce362d387c61cb904097730a9743dd3a435a"),
                     OvbIndex("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25"),
-                    SideModels.Qwen3_8B_Fp4Mixed,
+                    OvbManifest("OVB-9B-zeroshot", "final_models/9B/zeroshot/checkpoint-coco86750-w25", "96deb0b2434892733ab7f3c19c0543611fe4606bc49e355b6738750e52c7b479"),
+                    // The default build of SideModels.Qwen3_8B; ModelDownloader.MissingAssets lists another build while that one is in use.
+                    .. SideModels.Qwen3_8B_Fp8.Files,
                     SideModels.Flux2Vae,
-                },
+                ],
             },
             new CatalogEntry
             {
@@ -1514,6 +1591,22 @@ public static class ModelCatalog
                 "f601c1e1161915fb3fea003da0c1782e374dd960fbb3978bc0e4e3fa1f2d8e6f"),
             MossImage("moss-image-sft-int8", "MOSS-Image SFT (int8 ConvRot)", "moss_image_sft_int8_convrot.safetensors",
                 "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"),
+            // Ovis-Image (AIDC-AI, 7B, Apache-2.0): Flux.1 blocks with gated MLPs over Qwen3-1.7B text rows (Ovis2.5 language tower).
+            // The ungated Comfy-Org repack of AIDC-AI/Ovis-Image-7B; hashes are its LFS object ids. ValidationPending until a
+            // real-weight image has been checked against the diffusers reference.
+            new CatalogEntry
+            {
+                Id = "ovis-image", Modality = img, DisplayName = "Ovis-Image (T2I)", Architecture = "Flux-layout DiT, gated MLPs (Qwen3-1.7B text)",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Ovis-Image", RepoPath = "split_files/diffusion_models/ovis_image_bf16.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "eb3d9e1b201412b3b527472cf82a2c5add6b5a40a37e94d99f11c381f18a9e2b" },
+                    SideModels.OvisTextEncoder,
+                    SideModels.FluxAe,
+                },
+            },
             new CatalogEntry
             {
                 Id = "chroma", Modality = img, DisplayName = "Chroma", Architecture = "Flux-derivative DiT", Status = ok,
@@ -1607,6 +1700,22 @@ public static class ModelCatalog
                         Sha256 = "645473886d7dbb0103f84c563c798f7b0867293d919752d4d6be6a432b0bc988" },
                     SideModels.Qwen2_5_VL_7B,
                     SideModels.QwenImageVae,
+                },
+            },
+            new CatalogEntry
+            {
+                // Qwen-Image-Layered (Qwen, Apache-2.0 per the model card and the Comfy-Org repack's card): decomposes one image into RGBA
+                // layers. The Qwen-Image DiT with a layer-3D RoPE and an is_rgb timestep embedding, a four-channel VAE, and Qwen-Image's
+                // Qwen2.5-VL text encoder. The 20.5 GB fp8-mixed build is the default; the 40.9 GB bf16 build (sha256
+                // 736a424a7abe52613b1fb4445cad3cd4603dc00055ad5ec790e3b8b1550290fd) is the same checkpoint unquantized.
+                Id = "qwen-image-layered", Modality = img, DisplayName = "Qwen-Image-Layered", Architecture = "MMDiT (Qwen2.5-VL), RGBA layer decomposition", Status = vp,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/Qwen-Image-Layered", RepoPath = "split_files/diffusion_models/qwen_image_layered_fp8mixed.safetensors",
+                        TargetSubdir = "diffusion_models", Role = "transformer",
+                        Sha256 = "e68c406b1bc08c97382a46dce6ed46699bc18a0f50422d97952ee4e8b63ad50a" },
+                    SideModels.Qwen2_5_VL_7B,
+                    SideModels.QwenImageLayeredVae,
                 },
             },
             new CatalogEntry
@@ -1808,6 +1917,19 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Licence: MIT (model card and repository LICENSE), ungated. Structural: the resolver, the catalog and the
+                // CLI mapping exist; the recipe, pipeline and sampler are the next PR, so it is not CLI-drivable yet.
+                Id = "ming-image", Modality = img, DisplayName = "Ming-Image 0.2 Design", Architecture = "Z-Image S3-DiT (Ling-mini-2.0 text encoder)",
+                Status = ModelStatus.Structural, CliDrivable = false, HuggingFaceRepo = "inclusionAI/Ming-Image-0.2-Design",
+                Assets = new ModelAsset[]
+                {
+                    SideModels.MingImageDit02DesignInt8,
+                    SideModels.MingImageTextEncoder02Int8ConvRot,
+                    SideModels.MingImageVae,
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "zimage", Modality = img, DisplayName = "Z-Image Turbo", Architecture = "NextDiT (Qwen3-4B)", Status = ok,
                 CliDrivable = true, // `hartsy image -m zimage` verified end-to-end 2026-07-21
                 Assets = new ModelAsset[]
@@ -1926,6 +2048,65 @@ public static class ModelCatalog
                         TargetSubdir = "Stable-Diffusion/MageFlow", Role = "transformer" },
                     SideModels.Qwen3VL_4B,
                     SideModels.MageVae,
+                },
+            },
+
+            // LongCat-Image (Meituan, 6B). The Flux block structure with Qwen2.5-VL-7B conditioning: FluxTransformer (FluxConfig.LongCatImage),
+            // the fp8 Qwen2.5-VL file Qwen-Image reads, and the Flux.1 VAE. Licence: Apache-2.0 on every Meituan repo and on Comfy-Org's
+            // repack (HF card metadata, 2026-12-09); Qwen2.5-VL's own licence was not checked. The transformer is bf16 (12.5 GB), so a 12 GB
+            // card streams its blocks. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image",
+                Modality = img,
+                DisplayName = "LongCat-Image (T2I)",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE)",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "7c83c314a3d879d43e5700072033256000f46a56900ae48b209a77ac1921488b" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+
+            // LongCat-Image-Edit and Edit-Turbo: the same DiT with reference editing (the image's VAE latents behind the target tokens and its
+            // Qwen2.5-VL vision tokens in the prompt). Apache-2.0 like the base. Pinned to Comfy-Org/LongCat-Image at d49457a3.
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "8e65ba6ab2f6b323c1619347cd681e4ff78a017b608c82c7bf30f1d125925fab" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
+                },
+            },
+            new CatalogEntry
+            {
+                Id = "longcat-image-edit-turbo",
+                Modality = img,
+                DisplayName = "LongCat-Image-Edit-Turbo",
+                Architecture = "Flux-style DiT, 10 double + 20 single blocks (Qwen2.5-VL-7B + Flux VAE), reference editing, 8-step distilled",
+                Status = vp,
+                CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "Comfy-Org/LongCat-Image", RepoPath = "split_files/diffusion_models/longcat_image_edit_turbo_bf16.safetensors",
+                        TargetSubdir = "Stable-Diffusion/LongCat-Image", Role = "transformer",
+                        Sha256 = "985119e16854831d1f75d9d141ab4e5af4a643b35abc396593a95654e0b4cd3d" },
+                    SideModels.Qwen25Vl7BHunyuan,
+                    SideModels.FluxAe,
                 },
             },
 
@@ -2550,18 +2731,19 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
-                Id = "kim-vocal-2", Modality = fx, DisplayName = "Kim_Vocal_2 (vocal separator)", Architecture = "TFC-TDF-UNet (UVR MDX-Net) vocal separator", Status = vp,
+                Id = "kim-vocal-2", Modality = fx, DisplayName = "Kim_Vocal_2 (vocal separator)", Architecture = "TFC-TDF-UNet (UVR MDX-Net) vocal separator", Status = ok,
                 CliDrivable = true, // `hartsy fx separate <wav> -m kim-vocal-2`, and `hartsy video --driving-audio <wav> --separate-vocals`.
+                Features = CatalogFeatures.MdxNetSeparator,
                 // Weights: the vocal_separator/Kim_Vocal_2.onnx file of meituan-longcat/LongCat-Video-Avatar-1.6 (66,759,214 bytes, sha256 pinned in
                 // FxCatalog), read straight from the .onnx by ModelAssets/Onnx. Licence: not stated by the file, the repo or UVR's model repository
                 // (the UVR GUI code is MIT; nothing says the weights are), recorded as unknown (identity row: "other"). Runs on the CPU backend.
-                // The network and stem match onnxruntime (docs/Checklists/PARITY_VERIFICATION.md); the audio-separator driver and the librosa
-                // resample are uncompared, hence ValidationPending.
+                // Matches audio-separator 0.30.2 and LongCat's separate_vocals on CPU F32 (docs/Checklists/PARITY_VERIFICATION.md).
             },
 
             new CatalogEntry
             {
                 Id = "voice-isolator", Modality = fx, DisplayName = "Inworld Voice Isolator (offline)", Architecture = "Band-split dual-path attention and Mamba speech isolator, 48 kHz, 64M", Status = vp,
+                Features = CatalogFeatures.VoiceIsolator,
                 CliDrivable = true, // `hartsy fx separate <wav> -m voice-isolator` writes a `voice` and a `background` stem (mono, 48 kHz).
                 // Weights: inworld/voice-isolator denoiser.safetensors (256,260,128 bytes, sha256 pinned in FxCatalog). Licence: Apache-2.0 for code and
                 // weights; trained on Inworld first-party data plus VocalSet (CC BY 4.0), IndicVoices-R (CC BY 4.0) and VCTK (ODC-By 1.0), credited in the
@@ -2570,6 +2752,7 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "voice-isolator-realtime", Modality = fx, DisplayName = "Inworld Voice Isolator (realtime)", Architecture = "Causal band-split dual-path attention and Mamba speech isolator, 48 kHz, 58M, look-ahead 0/20/40 ms", Status = vp,
+                Features = CatalogFeatures.VoiceIsolator,
                 CliDrivable = true, // `hartsy fx separate <wav> -m voice-isolator-realtime` runs the causal stream over the clip (look-ahead 20 ms, about 63 ms latency).
                 // Weights: inworld/voice-isolator denoiser_realtime.safetensors (232,780,800 bytes, sha256 pinned in FxCatalog); same licence as the offline model.
             },
@@ -2719,6 +2902,9 @@ public static class ModelCatalog
             DepthPro2Catalog.Base(),
             DepthPro2Catalog.Large(),
             DepthPro2Catalog.HugePlus(),
+            // Depth Anything 3 any-view depth and camera pose: Apache-2.0 SMALL and BASE only (licences in Da3Catalog).
+            Da3Catalog.Small(),
+            Da3Catalog.Base(),
             new CatalogEntry
             {
                 Id = "hed", Modality = vis, DisplayName = "HED (ControlNetHED soft-edge)", Architecture = "VGG16-style 5-block trunk", Status = ok,
@@ -3081,6 +3267,19 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // Gated: yunyangge/MovieRoll asks for acceptance of its access conditions. The sha256 is the LFS object id from the repo's raw
+                // pointer file (33,291,800,480 bytes, a full-precision DiT). The entry stays ValidationPending until a real-weight run validates it.
+                Id = "movieroll", Modality = vid, DisplayName = "MovieRoll (distilled T2V)", Architecture = "HunyuanVideo-1.5 DiT + rolling KV sampler",
+                Status = vp, CliDrivable = true,
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "yunyangge/MovieRoll", RepoPath = "distilled/t2v/model.safetensors",
+                        TargetSubdir = "Stable-Diffusion/MovieRoll/distilled-t2v", Role = "transformer",
+                        Sha256 = "410694c3e24f6c5d3a53485fbebdfe8e9cc18165f103623eee21f6ff3b91b169" },
+                },
+            },
+            new CatalogEntry
+            {
                 Id = "hunyuan-video", Modality = vid, DisplayName = "HunyuanVideo 13B (T2V)", Architecture = "MMDiT + 3D causal VAE", Status = vp,
                 CliDrivable = true,
                 Assets = new ModelAsset[]
@@ -3112,10 +3311,9 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "fastframes-l", Modality = vid, DisplayName = "FastFrames L (14B, text-to-video)", Architecture = "frame-wise causal Wan DiT + KV refiner + pixel decoder", Status = vp,
-                // Block streaming is in (#1178), but the frame KV cache is not streamed, so 81 frames need an 80 GB card. The flag
-                // stays false until a pod run confirms the L clip (docs/Checklists/FASTFRAMES_GPU_RUNBOOK.md). The recipe constructs
-                // for engine-level runs.
-                CliDrivable = false,
+                // The frame KV cache is not streamed, so 81 frames need an 80 GB card (block streaming alone does not fit them). An 81-frame
+                // clip ran through this CLI on an H100 80GB (docs/Checklists/PARITY_VERIFICATION.md).
+                CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     // Apple's FastFrames-L, all three files.
@@ -3132,12 +3330,52 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                // LongCat-Video, the base family, from the upstream repo pinned to meituan-longcat/LongCat-Video @ 03b55529 (the F32 DiT, 54.3 GB;
+                // shard sha256 are the HF tree's LFS oids; the index and config are git blobs and carry no hash here). Licence: MIT, as the model
+                // card, the README's licence section and the LICENSE file state it. The base project page (meituan-longcat.github.io/LongCat-Video)
+                // states no licence or use restriction; the academic-use-only statement and upstream issue #165 recorded on the avatar rows
+                // concern the avatar releases. The distilled build is its own row (longcat-video-distilled, which carries cfg_step_lora); the refinement LoRA is not a row asset.
+                Id = "longcat-video", Modality = vid, DisplayName = "LongCat-Video (text and image to video)",
+                Architecture = "flow-matching DiT, 13.6B", Status = vp, CliDrivable = true,
+                HuggingFaceRepo = "meituan-longcat/LongCat-Video",
+                Assets =
+                [
+                    .. LongCatVideoDitAssets(),
+                    // The text encoder and VAE are the engine's existing pinned side models, shared rather than fetched twice.
+                    SideModels.Umt5Xxl,
+                    SideModels.Wan21Vae,
+                ],
+            },
+            new CatalogEntry
+            {
+                // LongCat-Video, the base family, from the upstream repo pinned to meituan-longcat/LongCat-Video @ 03b55529 (the F32 DiT, 54.3 GB;
+                // shard sha256 are the HF tree's LFS oids; the index and config are git blobs and carry no hash here). Licence: MIT, as the model
+                // card, the README's licence section and the LICENSE file state it. The base project page (meituan-longcat.github.io/LongCat-Video)
+                // states no licence or use restriction; the academic-use-only statement and upstream issue #165 recorded on the avatar rows
+                // concern the avatar releases. The distilled build is its own row (longcat-video-distilled, which carries cfg_step_lora); the refinement LoRA is not a row asset.
+                Id = "longcat-video-distilled", Modality = vid, DisplayName = "LongCat-Video distilled (text and image to video, 16 steps)",
+                Architecture = "flow-matching DiT, 13.6B", Status = vp, CliDrivable = true,
+                HuggingFaceRepo = "meituan-longcat/LongCat-Video",
+                Assets =
+                [
+                    .. LongCatVideoDitAssets(),
+                    // The distilled path's LoRA: the recipe reads it from lora/ beside the checkpoint's dit/ folder and refuses to run without it.
+                    new() { Repo = "meituan-longcat/LongCat-Video", RepoPath = "lora/cfg_step_lora.safetensors",
+                        TargetSubdir = "LongCat/LongCat-Video/lora", TargetName = "cfg_step_lora.safetensors", Role = "lora",
+                        Sha256 = "1a903b49d62571e343258211300668f4b8d375842388092781bd11e364ae65a9" },
+                    // The text encoder and VAE are the engine's existing pinned side models, shared rather than fetched twice.
+                    SideModels.Umt5Xxl,
+                    SideModels.Wan21Vae,
+                ],
+            },
+            new CatalogEntry
+            {
                 // LongCat-Video-Avatar 1.5 weights from the upstream repo, pinned to meituan-longcat/LongCat-Video-Avatar-1.5 @ 92016c71
                 // (bf16 base_model; shard sha256 are the HF tree's LFS oids; index and config are git blobs and carry no hash here).
                 // Licence conflict, recorded not resolved: MIT on the model card, "academic use only and commercial use is not permitted" on the
                 // project page, upstream issue #165 unanswered. Likeness generation: the depicted person's consent is required.
-                // The 1.5 layout is distilled (8 steps, guidance off); the recipe runs this row on that path by default, and refuses a 1.6
-                // request until a 1.6 INT8 row exists (a row's settings must match its weights). The Whisper front end is not a row asset: the recipe reads the audio stack's cached copy
+                // The 1.5 layout is distilled (8 steps, guidance off); the recipe runs this row on that path by default, and a 1.6 request routes
+                // to the 1.6 INT8 row (a row's settings must match its weights). The Whisper front end is not a row asset: the recipe reads the audio stack's cached copy
                 // (stt/openai--whisper-large-v3 @ 06f233fe). TargetSubdir is LongCat/<row>, the family-folder convention (FastFrames/, Vision/,
                 // LLM/), not the Comfy-style diffusion_models/ layout. The Hartsy-hosted repack is a later swap that needs the user's upload OK.
                 Id = "longcat-avatar", Modality = vid, DisplayName = "LongCat-Video-Avatar 1.5 (speech and image to video, consent required)",
@@ -3161,10 +3399,109 @@ public static class ModelCatalog
                         TargetSubdir = "LongCat/avatar-1.5/base_model", Role = "config" },
                     new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model/config.json",
                         TargetSubdir = "LongCat/avatar-1.5/base_model", Role = "config" },
+                    // The distillation LoRA of the 8-step path.
+                    LongCatAvatar15DmdLora(),
                     // The text encoder and VAE are the engine's existing pinned side models, shared rather than fetched twice.
                     SideModels.Umt5Xxl,
                     SideModels.Wan21Vae,
                 },
+            },
+            new CatalogEntry
+            {
+                // LongCat-Video-Avatar 1.5, the per-row INT8 release (base_model_int8) of the same repo at 92016c71 (15,880,382,936 B across four
+                // shards; shard sha256 are the HF tree's LFS oids; the index and configs are git blobs and carry no hash here). Same 8-step distilled
+                // path and dmd_lora as the BF16 row, which it shares on disk. Licence conflict and consent as that row.
+                Id = HartsyInference.Engine.Recipes.Video.LongCatAvatarVariants.Avatar15Int8FamilyId, Modality = vid,
+                DisplayName = "LongCat-Video-Avatar 1.5 INT8 (speech and image to video, consent required)",
+                Architecture = "flow-matching DiT with per-block audio cross-attention", Status = vp, CliDrivable = true,
+                HuggingFaceRepo = "meituan-longcat/LongCat-Video-Avatar-1.5",
+                Assets =
+                [
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/quantized_model-00001-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "transformer", Sha256 = "ccf575d8cdf8e762272e2d4e52ae1a7c0b5d1fa81e26dfa4592867de4dd9a4fd" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/quantized_model-00002-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "transformer", Sha256 = "af6ddb737ad66d12fd5892adee568c14314143ebd4388d3ab9cc6065754b3688" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/quantized_model-00003-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "transformer", Sha256 = "6a349b76592b4752c2967235af457824d8938e3514bad8e78cfa86009e8a9bf5" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/quantized_model-00004-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "transformer", Sha256 = "ab54b648a3f6a53946f07dd0a21441e2a8cb1aa8da17996b5f3f7f2e1370705b" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/quantized_model.safetensors.index.json",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "config" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/config.json",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "config" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.5", RepoPath = "base_model_int8/quantization_config.json",
+                        TargetSubdir = "LongCat/avatar-1.5/base_model_int8", Role = "config" },
+                    LongCatAvatar15DmdLora(),
+                    // The text encoder and VAE are the engine's existing pinned side models, shared rather than fetched twice.
+                    SideModels.Umt5Xxl,
+                    SideModels.Wan21Vae,
+                ],
+            },
+            new CatalogEntry
+            {
+                // LongCat-Video-Avatar 1.6, the per-row INT8 release (base_model_int8) from meituan-longcat/LongCat-Video-Avatar-1.6. The 1.6 build
+                // runs the 8-step distilled path with its loraA (DMD) and loraB (OPSD) mixed per step (upstream --use_distill, mix_steps 4). The INT8 files share the
+                // layout the 1.5 INT8 release uses (15,880,145,024 B across four shards); the loader reads the INT8 index and converts the weights.
+                // Shards, index and configs are pinned by the HF tree (lfs oids; the index and config are git blobs and carry no hash here). Sizes in bytes.
+                // Licence conflict as the 1.5 row: MIT on the model card, "academic use only and commercial use is not permitted" on the project page.
+                // Likeness generation: the depicted person's consent is required. Routed by the id "longcat-avatar-1.6" (CLI: longcat-avatar:1.6).
+                Id = HartsyInference.Engine.Recipes.Video.LongCatAvatarVariants.Avatar16FamilyId, Modality = vid, DisplayName = "LongCat-Video-Avatar 1.6 INT8 (speech and image to video, consent required)",
+                Architecture = "flow-matching DiT with per-block audio cross-attention", Status = vp, CliDrivable = true,
+                HuggingFaceRepo = "meituan-longcat/LongCat-Video-Avatar-1.6",
+                Assets =
+                [
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/quantized_model-00001-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "transformer", Sha256 = "59bc93c0100bbeb2f1cd4fcb274e556270248beadbcd5ce3386a1b35070ed2b5" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/quantized_model-00002-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "transformer", Sha256 = "2e132eb2b8277a8c34ed6ac1ff823af35e7105219e18f7f619b943d8144b06f4" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/quantized_model-00003-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "transformer", Sha256 = "e382678dea3e8da14b9c0947381005b39268accba26df3aef0cb1b5e91852c2f" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/quantized_model-00004-of-00004.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "transformer", Sha256 = "69d819629f55e5a06c295dc03c55ba94b3557c885879802237ce593b74fb4df6" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/quantized_model.safetensors.index.json",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "config" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/config.json",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "config" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model_int8/quantization_config.json",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model_int8", Role = "config" },
+                    .. LongCatAvatar16Loras(),
+                    // The text encoder and VAE are the engine's existing pinned side models, shared with the 1.5 row.
+                    SideModels.Umt5Xxl,
+                    SideModels.Wan21Vae,
+                ],
+            },
+            new CatalogEntry
+            {
+                // LongCat-Video-Avatar 1.6, the BF16 base_model of the same repo (31,706,008,384 B across six shards; shard sha256 are the HF tree's LFS
+                // oids at acfc6282; the index and config are git blobs and carry no hash here). Same 8-step path and LoRA mix as the INT8 row,
+                // whose LoRA files it shares on disk. Licence conflict and consent as the 1.5 row. Routed by its own id only.
+                Id = HartsyInference.Engine.Recipes.Video.LongCatAvatarVariants.Avatar16Bf16FamilyId, Modality = vid,
+                DisplayName = "LongCat-Video-Avatar 1.6 BF16 (speech and image to video, consent required)",
+                Architecture = "flow-matching DiT with per-block audio cross-attention", Status = vp, CliDrivable = true,
+                HuggingFaceRepo = "meituan-longcat/LongCat-Video-Avatar-1.6",
+                Assets =
+                [
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model-00001-of-00006.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "transformer", Sha256 = "bdda91efcb20fbd04bb329b6f069f68ff97e86054ddc7034bc2d55a297abf88e" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model-00002-of-00006.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "transformer", Sha256 = "a94566ecbb61caa2909b5de78fc542513d9093f90b49b6805aa99f3a9539234c" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model-00003-of-00006.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "transformer", Sha256 = "4af3d66b9789caf0a11f4e5cb19e3298655ea4673c975cb288a34a0399c032c5" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model-00004-of-00006.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "transformer", Sha256 = "311e2db9d5b89beae43bb97bd91fc44ca328c8711211b84112cc52f16ca3f7ac" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model-00005-of-00006.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "transformer", Sha256 = "c63a0f4c31c5860325a72b50bb0c60b05666be8a7646c53096b1b9e85ec9735b" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model-00006-of-00006.safetensors",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "transformer", Sha256 = "aa524b4d584f8de9596b8e1b9ec3f59aa4feba6b3c54bb80292692e2698cf32c" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/diffusion_pytorch_model.safetensors.index.json",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "config" },
+                    new() { Repo = "meituan-longcat/LongCat-Video-Avatar-1.6", RepoPath = "base_model/config.json",
+                        TargetSubdir = "LongCat/avatar-1.6/base_model", Role = "config" },
+                    .. LongCatAvatar16Loras(),
+                    // The text encoder and VAE are the engine's existing pinned side models, shared with the other rows.
+                    SideModels.Umt5Xxl,
+                    SideModels.Wan21Vae,
+                ],
             },
             new CatalogEntry
             {
@@ -3232,16 +3569,17 @@ public static class ModelCatalog
                 },
             },
 
-            // Duo v1 (inclusionAI): a LoRA on MiniMax-H3's Ref2VA DiT, driven chunk by chunk by a LoRA-tuned Qwen3-VL-32B. Only the weight preparation exists so far (DCP reader, LoRA merge, adaln tables in ModelAssets/Duo): no recipe,
-            // no Intent, no ASR, so nothing here runs yet, and the assets are the Duo-specific LoRA files only (the shared backbone, codecs and Intent base are MiniMax-H3's and Qwen's own files).
+            // Duo v1 (inclusionAI): a LoRA on MiniMax-H3's Ref2VA DiT, driven chunk by chunk by a LoRA-tuned Qwen3-VL-32B. The DuoRecipe runs all three releases from supplied Intent rows (`hartsy video --duo-run-folder`; no Intent model, no ASR,
+            // nothing verified on released weights). The assets are the Duo-specific LoRA files only: the user places the release's realization/backbone shards and codec/ VAEs (MiniMax-H3's own files) beside them in the release folder.
+            // The distilled release ships the LoRA only: the causal release's backbone and codec files go beside it, and its run folder also holds the re-noise draws.
             // Licence: the MiniMax H3 Community License (repo LICENSE, Exhibit A). Its default terms grant rights only outside the EU, UK, Republic of Korea and United States (use and distribution), require the licence and NOTICE
             // beside any distributed file and a notice on modified files, bind recipients to the same restrictions (including no use of outputs to improve another model), and ask for "MiniMax H3" on a commercial UI and a
             // machine-generated disclosure on public outputs. The owner holds a separate MiniMax licence that allows hosting a repack; its terms are not recorded yet, so hosting stays off until they are written here.
             new CatalogEntry
             {
                 Id = "duo-v1-distill", Modality = vid, DisplayName = "Duo 1.0 distill (full-duplex audio-video, 4 steps)",
-                Architecture = "H3 Ref2VA DiT + rank-128 LoRA (DMD generator, shift 5.0); needs the H3 Ref2VA backbone",
-                Status = vp, HuggingFaceRepo = "inclusionAI/Duo-1.0-distill",
+                Architecture = "H3 Ref2VA DiT + rank-128 LoRA (DMD generator, shift 5.0); needs the causal release's backbone and codec files",
+                Status = vp, CliDrivable = true, LoadsFromFolder = true, HuggingFaceRepo = "inclusionAI/Duo-1.0-distill",
                 Assets = DuoLoraAssets("inclusionAI/Duo-1.0-distill", "duo-1.0-distill",
                     "4ca08a328ea6ecc19490bd16605164d07dd9d8dcd7d3b0774c4d9358349be10a",
                     "27b0188a15d7d52872db0005022c9737c3b128fdde9df360237aa0798a165bd4"),
@@ -3249,8 +3587,8 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "duo-v1-causal", Modality = vid, DisplayName = "Duo 1.0 causal base (full-duplex audio-video, 50 steps)",
-                Architecture = "H3 Ref2VA DiT + rank-128 LoRA (causal student, shift 1.0); needs the H3 Ref2VA backbone",
-                Status = vp, HuggingFaceRepo = "inclusionAI/Duo-1.0-causal-base",
+                Architecture = "H3 Ref2VA DiT + rank-128 LoRA (causal student, shift 1.0); needs the release's backbone and codec files",
+                Status = vp, CliDrivable = true, LoadsFromFolder = true, HuggingFaceRepo = "inclusionAI/Duo-1.0-causal-base",
                 Assets = DuoLoraAssets("inclusionAI/Duo-1.0-causal-base", "duo-1.0-causal-base",
                     "e0a1e8802adb2fde9ddb6231056fca479a683014cad387ca39f8fc4f8f6cfd0e",
                     "36a14c91142a15321d0d1e40257afb8ab4ddf1c5eddbb8723eca18d83d0620e1"),
@@ -3258,8 +3596,8 @@ public static class ModelCatalog
             new CatalogEntry
             {
                 Id = "duo-v1-2-causal", Modality = vid, DisplayName = "Duo 1.2 causal base (full-duplex audio-video, 50 steps)",
-                Architecture = "H3 Ref2VA DiT + rank-128 LoRA (causal student, shift 1.0); needs the H3 Ref2VA backbone",
-                Status = vp, HuggingFaceRepo = "inclusionAI/Duo-1.2-causal-base",
+                Architecture = "H3 Ref2VA DiT + rank-128 LoRA (causal student, shift 1.0); needs the release's backbone and codec files",
+                Status = vp, CliDrivable = true, LoadsFromFolder = true, HuggingFaceRepo = "inclusionAI/Duo-1.2-causal-base",
                 Assets = DuoLoraAssets("inclusionAI/Duo-1.2-causal-base", "duo-1.2-causal-base",
                     "e0a1e8802adb2fde9ddb6231056fca479a683014cad387ca39f8fc4f8f6cfd0e",
                     "05332963e83056c3b3352329fdd55e84fb46881170f7889ddebf7ce7eede88a7"),

@@ -11,6 +11,7 @@ using HartsyInference.Core.Moe;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer.Compression;
+using HartsyInference.LLM.Transformer.Quant;
 
 namespace HartsyInference.LLM.Transformer;
 
@@ -34,6 +35,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     private Tensor? _finalNorm;
     private Tensor? _finalNormBias;   // zero bias for the LayerNorm path (Cohere)
     private Tensor? _lmHead;   // null when tied — reuse _embed.
+
+    /// <summary>The host gather table of the embedding; with tied embeddings also the head a stage may make resident.</summary>
+    internal Tensor? EmbeddingTable => _embed;
+
+    /// <summary>Decoder layers actually built — the stack the preload ranges must cover.</summary>
+    internal int LayerCount => _layers.Length;
     // Tied models: the original QUANTIZED embed, kept for the lm_head GEMV. The F32 _embed is host-only (gather);
     // this quantized copy is what goes to the GPU + the fused decode GEMV — 4-5× less HBM/token than the F32 head,
     // and ~0.5 GB less VRAM (we preload this instead of the F32 table).
@@ -114,10 +121,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         return ProjectionOps.EnsureF32(t);
     }
 
-    /// <summary>True when every part can be byte-concatenated without losing a quantization companion.</summary>
-    /// <remarks>A ComfyUI <c>int8_tensorwise</c> weight keeps its dequant scale on <see cref="Tensor.QuantInfo"/>,
-    /// indexed by exactly the rows a concatenation renumbers, so the fused copy would be raw int8 with no scale.
-    /// Fusion is a decode-time dispatch saving; the separate projections are already the packed-weight fast path.</remarks>
+    /// <summary>True when every part can be byte-concatenated without losing a quantization companion or a LoRA adjunct; see
+    /// <see cref="ProjectionOps.Fusable"/>.</summary>
     private static bool Fusable(params Tensor?[] parts) => ProjectionOps.Fusable(parts);
 
     /// <summary>Concatenates weight (<c>[N,K]</c>) or bias (<c>[N]</c>) tensors along dim 0 (output rows) via a plain byte-level copy — correct for any dtype, including block-quantized formats, since a GGUF/our quant block never spans two output rows. Load-time only, used to fuse separate Q/K/V or gate/up projections into a single larger GEMV dispatch. All parts must share dtype and (for 2D) K.</summary>
@@ -209,6 +214,20 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         if (!_cfg.TieWordEmbeddings) _lmHead = w[lmHeadKey ?? "lm_head.weight"];
     }
 
+    /// <summary>Installs MXFP4-packed routed experts into MoE layer <paramref name="layer"/>, after <see cref="LoadWeights"/> loaded the rest of the layer.
+    /// The packed bytes and their scales stay as the caller's tensors hold them (nothing is widened or copied), and both are listed by
+    /// <see cref="EnumerateWeights"/> so a preload makes them resident together.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="layer"/> is outside the stack.</exception>
+    /// <exception cref="InvalidOperationException">The layer is not a MoE layer.</exception>
+    public void LoadPackedExperts(int layer, IReadOnlyList<PackedMxfp4Expert> experts)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(experts);
+        ArgumentOutOfRangeException.ThrowIfNegative(layer);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(layer, _layers.Length);
+        _layers[layer].LoadPackedExperts(experts);
+    }
+
     /// <summary>Loads a headless transformer body — decoder layers + final RMSNorm only, no <c>embed_tokens</c>/<c>lm_head</c> — used when an outer model owns the embedding table(s) and output head(s) and drives the body via <see cref="ForwardEmbeds"/> (e.g. Sesame CSM, Kyutai, Qwen3-TTS). Do not call <see cref="Forward"/> or <see cref="ProjectLogits"/> on a headless instance.</summary>
     public void LoadWeightsHeadless(IReadOnlyDictionary<string, Tensor> w, string prefix)
     {
@@ -288,6 +307,17 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <inheritdoc/>
     public int ExpertHiddenSize => _cfg.HiddenSize;
 
+    /// <summary>Per-row router indices (BailingMoeV2 named routers: 0 gate, 1 image_gate) for the next forward, one entry per row of its token batch;
+    /// null (default) sends every row to the first router. Set by the caller before the forward. The MoE blocks refuse a length that does not match the rows.</summary>
+    public int[]? MoeRowRouters
+    {
+        get => _layers.Length > 0 ? _layers[0].MoeRowRouters : null;
+        set { foreach (Layer layer in _layers) layer.MoeRowRouters = value; }
+    }
+
+    /// <summary>The MoE block of a layer (test access to its routing), or null for a dense layer.</summary>
+    internal MoeFeedForward? MoeBlockOf(int layer) => _layers[layer].MoeBlock;
+
     /// <inheritdoc/>
     public int ExpertIntermediateSize => _cfg.Moe?.MoeIntermediateSize ?? 0;
 
@@ -359,9 +389,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     }
 
     /// <summary>Runs the full stack across a layer-split placement: one <see cref="ForwardEmbeds"/> call per stage on that stage's backend, final norm and cache advance only on the last, and a HOST-staged hidden handoff between stages. Not supported for Gemma-4 PLE (per-layer inputs are computed against the full stack).</summary>
-    /// <remarks>The host-staged handoff (the read fires the producing backend's lazy D2H; the next stage re-uploads — ~T×hidden F32 per boundary, 16-32 KB at decode) works on any hardware; a direct <c>CopyFromPeer</c> boundary is a measured follow-up. <paramref name="crossStates"/> (mllama gated cross-attention) is produced once by the caller — presumed resident/computed on stage 0's backend — and peer-copied fresh onto every OTHER stage that owns a cross-attention layer via <see cref="IBackend.CopyFromPeer"/> (mirrors <c>QwenImageTransformer.ForwardSharded</c>'s <c>temb</c> handoff, copied fresh from the master at each boundary since it never changes within one call). Paid on every call that reaches a cross-attention-owning stage — a persistent per-stage cache is a measured follow-up.</remarks>
+    /// <remarks>The host-staged handoff (the read fires the producing backend's lazy D2H; the next stage re-uploads — ~T×hidden F32 per boundary, 16-32 KB at decode) works on any hardware; a direct <c>CopyFromPeer</c> boundary is a measured follow-up. <paramref name="crossStates"/> (mllama gated cross-attention) is produced once by the caller — presumed resident/computed on stage 0's backend — and peer-copied fresh onto every OTHER stage that owns a cross-attention layer via <see cref="IBackend.CopyFromPeer"/> (mirrors <c>QwenImageTransformer.ForwardSharded</c>'s <c>temb</c> handoff, copied fresh from the master at each boundary since it never changes within one call). Paid on every call that reaches a cross-attention-owning stage — a persistent per-stage cache is a measured follow-up.
+    /// <para><paramref name="rope"/> and <paramref name="layerAddends"/> (Qwen3-VL's M-RoPE tables and deepstack) are host tensors each stage reads as
+    /// <see cref="ForwardEmbeds"/> does; an addend applies on the stage that runs its layer.</para></remarks>
     public Tensor ForwardEmbedsStaged(LlmPlacement placement, Tensor embeds, int t, int posStart, IKvCache cache,
-        ReadOnlySpan<int> tokenIds = default, Tensor? crossStates = null, int crossLen = 0, CancellationToken cancel = default)
+        ReadOnlySpan<int> tokenIds = default, Tensor? crossStates = null, int crossLen = 0, CancellationToken cancel = default, Action<int, Tensor>? layerTap = null,
+        MultimodalRope? rope = null, IReadOnlyList<Tensor?>? layerAddends = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(placement);
@@ -369,7 +402,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             throw new ArgumentException($"Placement covers {placement.LayerCount} layers; model has {_layers.Length}.");
         if (placement.IsSingle)
             return ForwardEmbeds(placement.Stages[0].Backend, embeds, t, posStart, cache,
-                crossStates: crossStates, crossLen: crossLen, tokenIds: tokenIds, cancel: cancel);
+                crossStates: crossStates, crossLen: crossLen, tokenIds: tokenIds, cancel: cancel, layerTap: layerTap, rope: rope,
+                layerAddends: layerAddends);
         if (_cfg.PerLayerEmbeddingDim > 0)
             throw new NotSupportedException("Layer-split placement does not support Gemma-4 per-layer embeddings yet.");
 
@@ -402,7 +436,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 next = ForwardEmbeds(stage.Backend, hidden, t, posStart, cache,
                     applyFinalNorm: last, startLayer: stage.StartLayer, endLayer: stage.EndLayer,
-                    crossStates: stageCross, crossLen: crossLen, tokenIds: tokenIds, advanceCache: last, cancel: cancel);
+                    crossStates: stageCross, crossLen: crossLen, tokenIds: tokenIds, advanceCache: last, cancel: cancel, layerTap: layerTap,
+                    rope: rope, layerAddends: layerAddends);
             }
             catch
             {
@@ -439,7 +474,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     /// <summary>Token-IDs-in convenience over <see cref="ForwardEmbedsStaged"/>, mirroring <see cref="Forward"/>.</summary>
     public Tensor ForwardStaged(LlmPlacement placement, ReadOnlySpan<int> tokenIds, int posStart, IKvCache cache,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default, Action<int, Tensor>? layerTap = null)
     {
         ThrowIfDisposed();
         int t = tokenIds.Length;
@@ -447,7 +482,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         try
         {
             EmbedLookup(embeds, tokenIds);
-            return ForwardEmbedsStaged(placement, embeds, t, posStart, cache, tokenIds: tokenIds, cancel: cancel);
+            return ForwardEmbedsStaged(placement, embeds, t, posStart, cache, tokenIds: tokenIds, cancel: cancel, layerTap: layerTap);
         }
         finally
         {
@@ -476,16 +511,35 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <summary>Embedding-in path: runs decoder layers <c>[startLayer, endLayer)</c> (default the full stack) and returns the <c>[1, T, hidden]</c> hidden state, final-normed when <paramref name="applyFinalNorm"/> is true.</summary>
     /// <remarks>The cache advances once per call (after the layers run) UNLESS <paramref name="advanceCache"/> is false: a staged (layer-split) driver calls this once per stage over ONE shared cache, and only the final stage may advance, or the write cursor moves stages× per token. <paramref name="tokenIds"/> is required when <see cref="TransformerConfig.PerLayerEmbeddingDim"/> is set (Gemma-4), whose per-layer embedding mixing needs the actual token ids, not just their embedding — every other architecture ignores it.
     /// <para><paramref name="layerTap"/>, when set, is invoked as <c>(layerIndex, hidden)</c> with every executed layer's RAW output (before the final norm, so it matches HF <c>output_hidden_states[i + 1]</c> for layers before the last); the last layer's tap is also raw, and the final-normed value is the returned tensor. The tensor is borrowed: it is disposed when the next layer finishes, so the tap must consume or copy it before returning and must not retain it. A null tap leaves the forward unchanged.</para>
-    /// <para><paramref name="cancel"/> is checked before the call starts and before every layer, so a long prefill stops at the next layer boundary with <see cref="OperationCanceledException"/>. While the token can be cancelled, the host also stays at most <see cref="RunAheadLayers"/> layers ahead of the device (<see cref="DeviceRunAhead"/>): an asynchronous backend would otherwise have queued the whole forward before a late cancel lands, leaving it all to run. The math and kernel shapes are those of an uncancelled call. A stopped call commits nothing: the cache length is not advanced, and the K/V rows the finished layers wrote past it are never read (attention takes the valid length explicitly) and are overwritten by the next call.</para></remarks>
+    /// <para><paramref name="cancel"/> is checked before the call starts and before every layer, so a long prefill stops at the next layer boundary with <see cref="OperationCanceledException"/>. While the token can be cancelled, the host also stays at most <see cref="RunAheadLayers"/> layers ahead of the device (<see cref="DeviceRunAhead"/>): an asynchronous backend would otherwise have queued the whole forward before a late cancel lands, leaving it all to run. The math and kernel shapes are those of an uncancelled call. A stopped call commits nothing: the cache length is not advanced, and the K/V rows the finished layers wrote past it are never read (attention takes the valid length explicitly) and are overwritten by the next call.</para>
+    /// <para><paramref name="layerAddends"/>, when set, adds entry <c>i</c> (<c>[1, T, hidden]</c> F32, or null for none) to layer <c>i</c>'s output before
+    /// the next layer and before <paramref name="layerTap"/> sees it: Qwen3-VL's deepstack, which adds visual features to the visual rows of the first
+    /// layers. Entries past the executed range are ignored; the tensors are borrowed.</para></remarks>
     public Tensor ForwardEmbeds(IBackend backend, Tensor embeds, int t, int posStart, IKvCache cache,
         bool applyFinalNorm = true, int startLayer = 0, int? endLayer = null, Tensor? crossStates = null,
         int crossLen = 0, ReadOnlySpan<int> tokenIds = default, bool advanceCache = true, CancellationToken cancel = default,
-        Action<int, Tensor>? layerTap = null, MultimodalRope? rope = null, Multimodal.CrossKvCache? crossKv = null)
+        Action<int, Tensor>? layerTap = null, MultimodalRope? rope = null, Multimodal.CrossKvCache? crossKv = null,
+        IReadOnlyList<Tensor?>? layerAddends = null)
     {
         ThrowIfDisposed();
+        if (_cfg.Bidirectional)
+        {
+            if (_cfg.Mla is not null || _cfg.Indexer is not null)
+                throw new NotSupportedException("Bidirectional attention is built for standard attention only; MLA and sparse-indexer attention are causal.");
+            if (posStart != 0 || cache.CurrentLength != 0 || !advanceCache)
+                throw new NotSupportedException("Bidirectional attention runs one prefill from an empty cache at position 0; a continued or chunked call is not defined.");
+        }
         int last = endLayer ?? _layers.Length;
         if (startLayer < 0 || last > _layers.Length || startLayer > last)
             throw new ArgumentException($"Invalid layer range [{startLayer}, {last}) for a stack of {_layers.Length}.");
+        if (layerAddends is not null)
+        {
+            foreach (Tensor? addend in layerAddends)
+            {
+                if (addend is not null && (addend.DType != DType.F32 || addend.ElementCount != (long)t * _cfg.HiddenSize))
+                    throw new ArgumentException($"A layer addend must be F32 [1, {t}, {_cfg.HiddenSize}], got {addend.Shape} {addend.DType}.", nameof(layerAddends));
+            }
+        }
         cancel.ThrowIfCancellationRequested();
 
         // Absolute position embeddings (GPT-2/StarCoder): add posEmbed[posStart+s] to each token embedding,
@@ -648,6 +702,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 if (ownsHidden) hidden.Dispose();
                 hidden = next;
                 ownsHidden = true;
+                if (layerAddends is not null && i < layerAddends.Count && layerAddends[i] is Tensor addend)
+                {
+                    Tensor summed = new(hidden.Shape, DType.F32);
+                    backend.Add(summed, hidden, addend.Shape == hidden.Shape ? addend : addend.Reshape(hidden.Shape));
+                    hidden.Dispose();
+                    hidden = summed;
+                }
                 layerTap?.Invoke(i, hidden);
             }
             if (advanceCache)
@@ -934,6 +995,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         HartsyInference.LLM.Generation.DeviceSamplerConfig? sampler = null, ulong rngState = 0, ulong embedRow = 0)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         bool applyRepPenalty = repetitionPenalty != 1.0f && history != 0 && historyCount != 0;
         if (applyRepPenalty) backend.AppendTokenHistoryStep(history, historyCount, deviceTokenId);
 
@@ -1037,6 +1099,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         Tensor cosTable, Tensor sinTable, ulong devicePos, Tensor outHidden)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1060,6 +1123,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         Tensor cosTable, Tensor sinTable, ulong devicePos, Tensor outHidden)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Graph decode");
         Tensor hidden = inEmbed;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -1075,6 +1139,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     public Tensor ForwardBatchDecode(IBackend backend, Tensor embeds, ReadOnlySpan<int> positions, IKvCache[] caches)
     {
         ThrowIfDisposed();
+        RefuseBidirectional("Batched decode");
         if (_cfg.Indexer is not null) throw new NotSupportedException("Batched decode does not run sparse-attention indexer models.");
         int b = (int)embeds.Shape[1];
         if (positions.Length != b || caches.Length != b)
@@ -1244,6 +1309,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// site, and this helper neither knows nor assumes.</summary>
     private static Tensor MakeResident(IBackend backend, Tensor source) => ProjectionOps.MakeResident(backend, source);
 
+    /// <summary>Refuses a bidirectional model on a decode path that is causal-only (graph decode, batched decode).</summary>
+    private void RefuseBidirectional(string path)
+    {
+        if (_cfg.Bidirectional)
+            throw new NotSupportedException($"{path} is causal; a bidirectional model (TransformerConfig.Bidirectional) runs only through ForwardEmbeds prefill.");
+    }
+
     private void ThrowIfDisposed()
     {
         if (_disposed != 0) throw new ObjectDisposedException(nameof(GenericTransformer));
@@ -1274,6 +1346,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     private sealed class Layer
     {
+        /// <summary>The MoE block of this layer, or null for a dense layer.</summary>
+        internal MoeFeedForward? MoeBlock => _moe;
+
+        /// <summary>Per-row router indices for the next forward (see <see cref="GenericTransformer.MoeRowRouters"/>); set by the owner, read by the MoE block.</summary>
+        internal int[]? MoeRowRouters;
+
         private readonly TransformerConfig _cfg;
         private Tensor? _inNorm, _postNorm;       // pre-attn norm; pre-MLP norm (Gemma: pre_feedforward)
         private Tensor? _postAttnNorm, _postFfnNorm;   // Gemma sandwich norms (post-attn / post-FFN, pre-residual)
@@ -1289,6 +1367,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         // AFTER slicing the fused output back into q/k/v, exactly as it was applied after the separate
         // projections before — fusion only changes the projection dispatch, not anything downstream.
         private Tensor? _qkvW, _qkvB;
+        // True when q, k and v are row views of a checkpoint's own fused weight: they share its storage, so a preload never lists them beside it.
+        private bool _qkvSplitsAreViews;
         // Partial fused Q+K projection for layers where v's dtype differs (mixed-quant GGUF schemes put
         // Q6_K/Q8_0 on attn_v in roughly half the layers of a Q4_K_M/Q5_0-style file, which blocks the full
         // QKV fusion above). Q and K always share a dtype in those schemes, so [q|k] still fuses: one GEMV
@@ -1411,14 +1491,45 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 LoadFfn(w, prefix, layerIndex);
                 return;
             }
-            _qW = w[$"{prefix}.self_attn.q_proj.weight"];
             // Gemma-4 KV-sharing layers compute no K/V of their own (see KvSharedFromLayer) — those tensors are
             // simply absent from the checkpoint for these layers; Forward reads an earlier donor layer's cache.
             bool hasOwnKv = _cfg.HasOwnKv(layerIndex);
-            if (hasOwnKv)
+            // A checkpoint that stores q|k|v as one tensor (Ergo's wqkv) is used as the fused weight as it is; q, k and v become row views of it,
+            // so nothing is split and re-fused (a host copy of the whole projection per layer) and no byte is held twice.
+            bool fusedCheckpoint = hasOwnKv && w.TryGetValue($"{prefix}.self_attn.qkv_proj.weight", out _);
+            if (fusedCheckpoint && w.ContainsKey($"{prefix}.self_attn.q_proj.weight"))
+                throw new InvalidDataException($"{prefix} has both a fused qkv_proj and a separate q_proj; which one is the weight is ambiguous.");
+            if (fusedCheckpoint)
             {
-                _kW = w[$"{prefix}.self_attn.k_proj.weight"];
-                _vW = w[$"{prefix}.self_attn.v_proj.weight"];
+                if (_cfg.AttentionBias) throw new NotSupportedException("A fused qkv_proj checkpoint with attention biases is not supported; the biases would have to be fused with it.");
+                Tensor fused = w[$"{prefix}.self_attn.qkv_proj.weight"];
+                // Per-row scales narrow with their rows (QuantWeightInfo.SliceRows); only int8_tensorwise is sliced. Every other format keeps the refusal.
+                if (fused.QuantInfo is { } fusedQuant && fusedQuant.Format != "int8_tensorwise")
+                    throw new NotSupportedException($"{prefix}.self_attn.qkv_proj.weight is {fusedQuant.Format}; its row views would lose the per-row scales. Only int8_tensorwise splits.");
+                long qRows = (long)_cfg.NumHeads * _cfg.HeadDimFor(layerIndex), kvRows = (long)_cfg.NumKvHeads * _cfg.HeadDimFor(layerIndex);
+                if (fused.Shape.Rank != 2 || fused.Shape[0] != qRows + 2 * kvRows)
+                    throw new InvalidDataException($"{prefix}.self_attn.qkv_proj.weight must have {qRows + 2 * kvRows} rows (q {qRows} + k {kvRows} + v {kvRows}), got {fused.Shape}.");
+                _qkvW = fused;
+                _qW = fused.SliceRows(0, qRows);
+                _kW = fused.SliceRows(qRows, kvRows);
+                _vW = fused.SliceRows(qRows + kvRows, kvRows);
+                if (fused.QuantInfo is { } qkvInfo)
+                {
+                    string key = $"{prefix}.self_attn.qkv_proj.weight";
+                    _qW.QuantInfo = qkvInfo.SliceRows(0, qRows, key);
+                    _kW.QuantInfo = qkvInfo.SliceRows(qRows, kvRows, key);
+                    _vW.QuantInfo = qkvInfo.SliceRows(qRows + kvRows, kvRows, key);
+                }
+                _qkvSplitsAreViews = true;
+            }
+            else
+            {
+                _qW = w[$"{prefix}.self_attn.q_proj.weight"];
+                if (hasOwnKv)
+                {
+                    _kW = w[$"{prefix}.self_attn.k_proj.weight"];
+                    _vW = w[$"{prefix}.self_attn.v_proj.weight"];
+                }
             }
             _oW = w[$"{prefix}.self_attn.o_proj.weight"];
             if (_cfg.AttentionBias)
@@ -1437,7 +1548,11 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             // tensor based on shape; K is shared across Q/K/V so this is expected to always hold in practice,
             // but the check keeps an edge case safely falling back to the existing separate-projection path
             // instead of building a nonsensical concatenation).
-            if (hasOwnKv && _qW.DType == _kW!.DType && _qW.DType == _vW!.DType && Fusable(_qW, _kW, _vW))
+            if (fusedCheckpoint)
+            {
+                // The fused weight is already in place above.
+            }
+            else if (hasOwnKv && _qW.DType == _kW!.DType && _qW.DType == _vW!.DType && Fusable(_qW, _kW, _vW))
             {
                 _qkvW = ConcatRows(_qW, _kW, _vW);
                 if (_qB is not null && _kB is not null && _vB is not null)
@@ -1585,7 +1700,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         {
             if (_moe is not null)
             {
-                Tensor moeOut = _moe.Forward(backend, preMlp, n);
+                Tensor moeOut = _moe.Forward(backend, preMlp, n, null, MoeRowRouters);
                 preMlp.Dispose();
                 return moeOut;
             }
@@ -1725,6 +1840,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         /// <summary>This layer's MoE block; null on a dense layer.</summary>
         public MoeFeedForward? Moe => _moe;
 
+        /// <summary>Installs MXFP4-packed routed experts into this layer's MoE block (see <see cref="MoeFeedForward.LoadPackedExperts"/>).</summary>
+        public void LoadPackedExperts(IReadOnlyList<PackedMxfp4Expert> experts)
+        {
+            if (_moe is null) throw new InvalidOperationException("Packed experts can only be installed on a loaded MoE layer.");
+            _moe.LoadPackedExperts(experts);
+        }
+
         /// <summary>This layer's routed experts grouped by projection; none on a dense layer.</summary>
         public IEnumerable<IReadOnlyList<Tensor>> EnumerateExpertGroups() => _moe?.EnumerateExpertGroups() ?? [];
 
@@ -1746,8 +1868,9 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 gluFused ? null : _gateW, _gateB, gluFused ? null : _upW, _upB, _gateUpW, _gateUpB, _downW, _downB,
                 _pleInpGate, _pleProj, _plePostNorm, _ffnPreNorm2, _ffnPostNorm1, _ffnPostNorm2, _moeGateInpScale,
                 _attnGateW, _headNormOnes, _attnAlpha, _attnBeta, _ffnAlpha, _ffnBeta, _postFfnOnes];
-            Tensor?[] redundant = [qkvFused || qkFused ? _qW : null, qkvFused || qkFused ? _kW : null,
-                qkvFused ? _vW : null, gluFused ? _gateW : null, gluFused ? _upW : null];
+            bool viewSplits = _qkvSplitsAreViews;
+            Tensor?[] redundant = [qkvFused || qkFused ? (viewSplits ? null : _qW) : null, qkvFused || qkFused ? (viewSplits ? null : _kW) : null,
+                qkvFused ? (viewSplits ? null : _vW) : null, gluFused ? _gateW : null, gluFused ? _upW : null];
             foreach (Tensor? t in primary) if (t is not null) yield return t;
             if (_moe is not null) foreach (Tensor t in _moe.EnumerateWeights()) yield return t;
             if (_crossAttn is not null) foreach (Tensor t in _crossAttn.EnumerateWeights()) yield return t;
@@ -1923,7 +2046,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 new KvAttentionCall
                 {
                     KvLength = posStart + t, QueryOffset = posStart, SlidingWindow = window, Softcap = _cfg.AttnLogitSoftcap,
-                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias,
+                    Sinks = _sink, AlibiSlopes = _alibiSlopes, Bias = blockBias, Bidirectional = _cfg.Bidirectional,
                 });
             blockBias?.Dispose();
             attn = NormHeads(backend, attn);

@@ -28,6 +28,12 @@ public static partial class EngineKnobs
         BoolOverride("numerics.fp4Native", KnobScope.Construction, KnobDomain.Numerics,
             "Native block-scaled (NVFP4/MXFP4/MXFP8) tensor-core GEMMs on Blackwell; unset is off until validated on a card.");
 
+    /// <summary>Where a FastFrames clip keeps its frame KV cache: unset offloads it to host memory only when it does not fit the free
+    /// VRAM, true always offloads, false keeps it on the device and refuses a clip that does not fit.</summary>
+    public static readonly Knob<bool?> FrameCacheOffload =
+        BoolOverride("vram.frameCacheOffload", KnobScope.Runtime, KnobDomain.Vram,
+            "Where a FastFrames clip keeps its frame KV cache: unset offloads it to host memory only when it does not fit the free VRAM; true always offloads; false keeps it on the device.");
+
     /// <summary>Forces LTX-2 two-stage (base + refine) sampling on or off; unset follows the checkpoint's config.</summary>
     public static readonly Knob<bool?> Ltx2TwoStage =
         BoolOverride("numerics.ltx2TwoStage", KnobScope.Construction, KnobDomain.Numerics,
@@ -97,6 +103,12 @@ public static partial class EngineKnobs
     public static readonly Knob<int?> SdpaTile =
         IntOverride("numerics.sdpaTile", KnobScope.Runtime, KnobDomain.Numerics,
             "Overrides the flash-attention query tile (Br); the call site still floors it at the sequence length.");
+
+    /// <summary>Sizes the attention query tile and its path gates from the device's total VRAM (a fixed rung per device), not from free memory, so the
+    /// same shape makes the same tile on every run. Off unless set, until measured on the GPU.</summary>
+    public static readonly Knob<bool?> TileFromDevice =
+        BoolOverride("numerics.tileFromDevice", KnobScope.Runtime, KnobDomain.Numerics,
+            "Sizes the attention query tile and its path gates from the device total VRAM, not free memory; off unless set.");
 
     /// <summary>Overrides the INT8 GEMM column-chunk width; a non-positive value means no chunking at all.</summary>
     /// <remarks>Non-positive maps to <c>int.MaxValue</c> at the call site, so the mapping stays there rather than in a coercion.</remarks>

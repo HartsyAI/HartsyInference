@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0); see NOTICE in this folder.
 using System.Globalization;
 using System.Text;
 
@@ -47,6 +48,59 @@ public static class OvbPrompts
 
     /// <summary>The colour the referring-segmentation prompt asks the matching region to be painted.</summary>
     public static readonly (byte R, byte G, byte B) ReferringColor = (220, 30, 30);
+
+    /// <summary>The 32 colours of the release's default instance prompt (<c>fixeddraw_32_lr</c>): the named instance palette
+    /// (<c>common/instanceseg/instance_palette_named.json</c>) in its farthest-point order (<c>named_separation_order</c>), the
+    /// i-th instance in a left-to-right scan painted the i-th colour. The decoder snaps to these, in this order.</summary>
+    public static readonly IReadOnlyList<OvbLegendEntry> InstanceColors =
+    [
+        new("blue", 30, 60, 220), new("lime", 170, 235, 40), new("red", 220, 30, 30), new("sky blue", 120, 200, 235),
+        new("dark green", 20, 90, 35), new("pink", 250, 130, 190), new("apricot", 255, 180, 120), new("mint", 150, 240, 180),
+        new("wine", 110, 30, 60), new("magenta", 230, 40, 200), new("navy", 20, 25, 110), new("green", 40, 160, 50),
+        new("yellow", 250, 225, 30), new("brown", 130, 75, 40), new("white", 250, 250, 250), new("olive", 120, 120, 25),
+        new("lavender", 200, 170, 235), new("teal", 20, 130, 130), new("orange", 245, 130, 30), new("hot pink", 255, 40, 150),
+        new("plum", 150, 70, 140), new("gray", 140, 140, 140), new("purple", 140, 30, 170), new("beige", 235, 220, 170),
+        new("steel blue", 70, 130, 180), new("cyan", 40, 210, 210), new("royal blue", 55, 90, 210), new("sea green", 45, 170, 120),
+        new("rust", 180, 70, 25), new("mustard", 205, 170, 30), new("mauve", 200, 150, 170), new("maroon", 125, 25, 30),
+    ];
+
+    /// <summary>The caption templates of the instance prompt (<c>BASE_TEMPLATES</c>); <c>{np}</c> is the noun phrase. The release
+    /// picks one per query by a hash of the dataset ids, which a single photo does not have.</summary>
+    public static readonly IReadOnlyList<string> InstanceTemplates =
+    [
+        "[TASK: INSTANCE_SEGMENTATION] This image shows segmentation masks for {np} from the input image. The background is set to "
+            + "black color [0, 0, 0]. Each {np} instance is represented by a solid mask, and a different color is used for each mask.",
+        "[TASK: INSTANCE_SEGMENTATION] This image shows segmentation masks for {np} from the input image. The background is set to "
+            + "black color [0, 0, 0]. Each {np} is represented by a different color.",
+        "[TASK: INSTANCE_SEGMENTATION] Generate an instance segmentation visualization of this image. Each \"{np}\" is colored "
+            + "differently. Leave everything else black [0, 0, 0].",
+        "[TASK: INSTANCE_SEGMENTATION] This image is a segmentation task derived from the input. The \"{np}\" instances are each "
+            + "represented by a unique, solid color on a black [0, 0, 0] background.",
+    ];
+
+    private const string LeftToRightNumbering =
+        " Instances are numbered by where their mask first appears in a left-to-right scan of the image (ties broken top to bottom).";
+
+    /// <summary>The instance-segmentation prompt for <paramref name="phrase"/> (one noun phrase): a caption template, the
+    /// left-to-right numbering rule and the full 32-colour assignment list, as the release's <c>build_draw_prompt</c> writes it for
+    /// <c>fixeddraw_32_lr</c>. <paramref name="template"/> picks the caption (0, the first and primary one, by default).</summary>
+    public static string InstanceSegmentation(string phrase, int template = 0)
+    {
+        ValidateName(phrase, nameof(phrase), allowApostrophe: true);
+        if ((uint)template >= (uint)InstanceTemplates.Count)
+            throw new ArgumentOutOfRangeException(nameof(template), template, $"The instance prompt has {InstanceTemplates.Count} templates.");
+        StringBuilder prompt = new(InstanceTemplates[template].Replace("{np}", phrase, StringComparison.Ordinal));
+        prompt.Append(LeftToRightNumbering).Append(" The 1st ").Append(phrase).Append(" is ").Append(InstanceColors[0].Name);
+        for (int i = 1; i < InstanceColors.Count; i++)
+            prompt.Append(", the ").Append(Ordinal(i + 1)).Append(" is ").Append(InstanceColors[i].Name);
+        return prompt.Append('.').ToString();
+    }
+
+    private static string Ordinal(int i)
+    {
+        string suffix = i % 100 is >= 10 and <= 13 ? "th" : (i % 10) switch { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" };
+        return i.ToString(CultureInfo.InvariantCulture) + suffix;
+    }
 
     /// <summary>The semantic-segmentation prompt for <paramref name="legend"/>, classes in the order given.</summary>
     public static string SemanticSegmentation(IReadOnlyList<OvbLegendEntry> legend, OvbSemsegStyle style = OvbSemsegStyle.Quickstart)

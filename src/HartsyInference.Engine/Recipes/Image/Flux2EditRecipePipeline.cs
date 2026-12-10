@@ -23,6 +23,10 @@ namespace HartsyInference.Engine.Recipes.Image;
 public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tokenizer tokenizer, string variantId,
     LlamaStyleEncoder encoder, List<IDisposable> loaders, IDisposable? checkpoint = null, MergedLoraStack? loraStack = null) : IRecipePipeline
 {
+    /// <summary>The text encoder build this pipeline was loaded with and why (<see cref="SideModelSelection.Describe"/>), written to
+    /// each result's <c>text_encoder_build</c> metadata; null for a variant whose encoder has one build.</summary>
+    public string? TextEncoderBuild { get; init; }
+
     /// <summary>One reference photo. Only the count is a policy here: the size and crop follow diffusers' Klein pipeline in
     /// <see cref="ReferenceSize"/> and <see cref="ToReferenceTensor"/>, not <see cref="ReferenceImageResolver"/>'s rounding.</summary>
     public static ReferenceImagePolicy ReferencePolicy { get; } = new()
@@ -31,6 +35,9 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         LatentMultiple = 16,
         Overflow = ReferenceOverflow.Refuse,
     };
+
+    /// <summary>The length every prompt is padded to (diffusers' <c>max_sequence_length</c>), so the text tokens of every forward.</summary>
+    public const int PromptTokens = Flux2Recipe.QwenPromptTokens;
 
     /// <summary>The pixel area diffusers caps an input photo at before the VAE.</summary>
     public const int ReferenceArea = 1024 * 1024;
@@ -112,6 +119,9 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
     private readonly MergedLoraStack? _loraStack = loraStack;
     private int _disposed;
 
+    /// <summary>The pipeline this wraps, for the real-weight parity harness that drives its stages one at a time.</summary>
+    internal Flux2EditPipeline Pipeline => _pipeline;
+
     /// <summary>The prompt's token ids exactly as Qwen3's chat template renders them (<c>enable_thinking=False</c> as diffusers calls it, which renders Qwen3's empty think block after the assistant turn), right-padded to 512, and the real length the encoder masks to. No weighting grammar runs.</summary>
     public IrisZPrompt Tokenize(string prompt)
     {
@@ -172,7 +182,7 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
                 Width = outW,
                 Height = outH,
                 Seed = usedSeed,
-                Meta = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                Meta = Flux2Recipe.WithTextEncoderBuild(TextEncoderBuild, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
                     ["arch"] = "flux2",
                     ["variant"] = _variantId,
@@ -181,7 +191,7 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
                     ["steps"] = settings.Steps.ToString(CultureInfo.InvariantCulture),
                     ["cfg"] = settings.CfgScale.ToString(CultureInfo.InvariantCulture),
                     ["references"] = references.Count.ToString(CultureInfo.InvariantCulture),
-                },
+                }),
             };
         }
         finally

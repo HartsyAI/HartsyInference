@@ -249,15 +249,23 @@ def _window_block(block, img, txt, vec, vec_txt, thw, cos, sin, q_rows, k_rows, 
         v_full = torch.cat([cache[1], img_v], 1)
     img_q = apply_rotary_emb(img_q, (cos[q_rows], sin[q_rows]))
     k_full = apply_rotary_emb(k_full, (cos[k_rows], sin[k_rows]))
+    def sdpa(q, k, v, mask=None):
+        return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask).transpose(1, 2).flatten(2)
+
     if need_txt:
         t1s, t1c, t1g, t2s, t2c, t2g = block.txt_mod(vec_txt).chunk(6, dim=-1)
         txt_q, txt_k, txt_v = block.qkv("txt", modulate(block.txt_norm1(txt), shift=t1s, scale=t1c, num_chunks=1))
-        q = torch.cat([img_q, txt_q], 1)
-        k = torch.cat([k_full, txt_k], 1)
-        v = torch.cat([v_full, txt_v], 1)
+        if cache is None:
+            attn = sdpa(torch.cat([img_q, txt_q], 1), torch.cat([k_full, txt_k], 1), torch.cat([v_full, txt_v], 1), bias)
+        else:
+            # chunk_inference_attention (MovieRoll's inference attention): with a cache the image rows attend [cache, window, text] and the TEXT rows only
+            # [window, text]: "text does not see cond". The window's own rows are the last img_len of the roped keys.
+            n = img.shape[1]
+            img_out = sdpa(img_q, torch.cat([k_full, txt_k], 1), torch.cat([v_full, txt_v], 1), bias)
+            txt_out = sdpa(txt_q, torch.cat([k_full[:, -n:], txt_k], 1), torch.cat([v_full[:, -n:], txt_v], 1))
+            attn = torch.cat([img_out, txt_out], 1)
     else:
-        q, k, v = img_q, k_full, v_full
-    attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=bias).transpose(1, 2).flatten(2)
+        attn = sdpa(img_q, k_full, v_full, bias)
     img_len = img.shape[1]
     img = img + apply_gate(block.img_attn_proj(attn[:, :img_len]), gate=i1g, thw=thw)
     img = img + apply_gate(block.img_mlp(modulate(block.img_norm2(img), shift=i2s, scale=i2c, thw=thw)), gate=i2g, thw=thw)

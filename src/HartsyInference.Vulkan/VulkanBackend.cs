@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using System.Runtime.CompilerServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Backends.Gpu;
@@ -949,7 +950,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         using OpScope _ = EnterOp();
         LowRankAdjunctGemm.RefuseAdjunct(a, "VulkanBackend.MatMul");
         LowRankAdjunctGemm.RefuseAdjunct(b, "VulkanBackend.MatMul");
-        DispatchMatmul(output, a, b, transposeA: false, transposeB: false, bias: null);
+        DispatchMatmul(output, a, b, transposeA: false, transposeB: false, bias: null, GemmScale(a) * GemmScale(b));
     }
 
     /// <summary>Opt-in switch for <see cref="Linear"/>'s INT8 dot-product GEMM path (see <see cref="TryDispatchInt8Linear"/>). Defaults from <c>HARTSYINFERENCE_VK_INT8=1</c> at construction, same as <c>CudaBackend.EnableW8A8</c>; settable afterward so tests/tooling can toggle it without an env var and a fresh process.</summary>
@@ -968,7 +969,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
                 && !TryDispatchFp8Linear(output, input, weight, bias) && !TryDispatchInt8Linear(output, input, weight, bias))
             {
                 // input [M, K], weight [N, K] → output [M, N]   ⇒  C = A @ B^T  with A=input, B=weight
-                DispatchMatmul(output, input, weight, transposeA: false, transposeB: true, bias: bias);
+                DispatchMatmul(output, input, weight, transposeA: false, transposeB: true, bias: bias, GemmScale(weight));
             }
         }
         // Outside the scope: Accumulate re-enters through the public ops, exactly as an ordinary caller would.
@@ -987,7 +988,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         using (OpScope _ = EnterOp())
         {
             if (!TryDispatchQuantGemv(output, input, quantWeight, bias))
-                DispatchMatmul(output, input, quantWeight, transposeA: false, transposeB: true, bias: bias);
+                DispatchMatmul(output, input, quantWeight, transposeA: false, transposeB: true, bias: bias, GemmScale(quantWeight));
         }
         // A LoRA that cannot merge into packed blocks rides as an adjunct; outside the scope, as Linear applies it.
         if (quantWeight.LowRankAdjunct is { IsActive: true } adjunct)
@@ -1004,6 +1005,8 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         if (!EnableInt8Linear || !Vk.HasInt8DotProduct) return false;
         if (output.Shape.Rank != 2 || input.Shape.Rank != 2 || weight.Shape.Rank != 2) return false;
         if (output.DType != DType.F32 || input.DType != DType.F32 || weight.DType != DType.F32) return false;
+        // The quantized weight is cached without its scale; a scaled weight takes the GEMM, which applies it.
+        if (GemmScale(weight) != 1f) return false;
 
         // Sized from the operands, as every other Linear path is: a caller may shape the output differently over the same elements.
         int M = (int)input.Shape[0], N = (int)weight.Shape[0], K = (int)input.Shape[1];
@@ -1109,7 +1112,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         {
             // [B, M, K] @ [K, N] is exactly the flattened (B·M, K) @ (K, N) GEMM — one dispatch
             // through the shared matmul path covers every batch.
-            DispatchMatmul(output, a, b, transposeA: false, transposeB: false, bias: null);
+            DispatchMatmul(output, a, b, transposeA: false, transposeB: false, bias: null, GemmScale(a) * GemmScale(b));
             return;
         }
 
@@ -1128,7 +1131,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             for (long bi = 0; bi < batch; bi++)
             {
                 DispatchMatmulWithOffsets(aRes.Handle, bRes.Handle, outBuf.Handle, M, N, K,
-                    transposeA: false, transposeB: false, alpha: 1.0f, beta: 0.0f,
+                    transposeA: false, transposeB: false, alpha: GemmScale(a) * GemmScale(b), beta: 0.0f,
                     aOffset: (uint)(bi * M * K), bOffset: (uint)(bi * K * N), cOffset: (uint)(bi * M * N),
                     dtype: gemmDtype);
             }
@@ -1202,7 +1205,15 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         return gemmDtype;
     }
 
-    private void DispatchMatmul(Tensor output, Tensor a, Tensor b, bool transposeA, bool transposeB, Tensor? bias)
+    /// <summary>The per-tensor scale a product still owes for <paramref name="operand"/>: its
+    /// <see cref="Tensor.Fp8ScaleFactor"/>, which is an fp8_scaled checkpoint's scale and also the carrier of the F16
+    /// block loops' residual damp on a 16-bit or F32 weight. An E4M3 operand owes nothing here, because
+    /// <see cref="CastIfNeeded"/> applies its factor in the cast to the compute dtype.</summary>
+    private static float GemmScale(Tensor operand) => operand.DType == DType.F8E4M3 ? 1f : operand.Fp8ScaleFactor;
+
+    /// <param name="alpha">Scales the product before the bias is added, as CUDA's GEMM alpha does: a caller that damps
+    /// a weight through its scale carries the same factor in the bias values.</param>
+    private void DispatchMatmul(Tensor output, Tensor a, Tensor b, bool transposeA, bool transposeB, Tensor? bias, float alpha)
     {
         // M/N/K come from the OPERAND shapes, not output.Shape's rank structure: an output legitimately shaped
         // [B, S, heads, headDim] spans the GEMM's column count across two trailing dims.
@@ -1240,7 +1251,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         try
         {
             DispatchGemm(new GemmOperands(aRes.Handle, bRes.Handle, outBuf.Handle, M, N, K, transposeA, transposeB, gemmDtype, output.DType)
-                { BiasOut = biasOut, BiasF32 = biasF32 });
+                { BiasOut = biasOut, BiasF32 = biasF32, Alpha = alpha });
             CacheOutput(output, outBuf);
         }
         catch (Exception ex)
@@ -2722,6 +2733,64 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         }
     }
 
+    public void ConvTranspose2d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
+        int strideH, int strideW, int padH, int padW)
+    {
+        if (input.Shape.Rank != 4 || weight.Shape.Rank != 4 || output.Shape.Rank != 4)
+            throw new ArgumentException(
+                $"Vulkan ConvTranspose2d: input {input.Shape}, weight {weight.Shape} and output {output.Shape} must be rank-4.");
+        int batch = (int)input.Shape[0], cIn = (int)input.Shape[1], iH = (int)input.Shape[2], iW = (int)input.Shape[3];
+        int cOut = (int)output.Shape[1], oH = (int)output.Shape[2], oW = (int)output.Shape[3];
+        int kH = (int)weight.Shape[2], kW = (int)weight.Shape[3];
+        if ((int)weight.Shape[0] != cIn || (int)weight.Shape[1] != cOut || (int)output.Shape[0] != batch || strideH < 1 || strideW < 1)
+            throw new ArgumentException(
+                $"Vulkan ConvTranspose2d: input {input.Shape}, weight {weight.Shape}, output {output.Shape} do not match "
+                + $"(stride={strideH}x{strideW}); the weight is [C_in, C_out, kH, kW].");
+        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32 || (bias is not null && bias.DType != DType.F32))
+            throw new NotSupportedException(
+                $"Vulkan ConvTranspose2d supports F32 only: input {input.DType}, weight {weight.DType}, output {output.DType}, bias {bias?.DType}.");
+        if (bias is not null && bias.ElementCount != cOut)
+            throw new ArgumentException($"Vulkan ConvTranspose2d: bias has {bias.ElementCount} elements, expected {cOut}.");
+        // The shader indexes input, weight and output with 32-bit offsets.
+        if (input.ElementCount > uint.MaxValue || weight.ElementCount > uint.MaxValue || output.ElementCount > uint.MaxValue)
+            throw new NotSupportedException(
+                $"Vulkan ConvTranspose2d: input {input.Shape}, weight {weight.Shape} or output {output.Shape} exceeds the shader's 32-bit index range.");
+        using OpScope _op = EnterOp();
+        VulkanBuffer inBuf = GetBuffer(input);
+        VulkanBuffer wBuf = GetBuffer(weight);
+        VulkanBuffer biasBuf = bias is null ? inBuf : GetBuffer(bias);
+        ulong outBytes = (ulong)(output.ElementCount * output.DType.SizeInBytes);
+        VulkanBuffer outBuf = _xfer.AllocateDevice(outBytes);
+        try
+        {
+            SpecConstant[] spec = { _default1DSpec[0], _default1DSpec[1], _default1DSpec[2], SpecConstant.Bool(10, bias is not null) };
+            VulkanKernel k = GetKernel("conv_transpose2d", 4, spec);
+            Span<byte> pc = stackalloc byte[13 * 4];
+            BinaryWriteUInt(pc, 0, (uint)batch);
+            BinaryWriteUInt(pc, 4, (uint)cIn);
+            BinaryWriteUInt(pc, 8, (uint)cOut);
+            BinaryWriteUInt(pc, 12, (uint)iH);
+            BinaryWriteUInt(pc, 16, (uint)iW);
+            BinaryWriteUInt(pc, 20, (uint)oH);
+            BinaryWriteUInt(pc, 24, (uint)oW);
+            BinaryWriteUInt(pc, 28, (uint)kH);
+            BinaryWriteUInt(pc, 32, (uint)kW);
+            BinaryWriteUInt(pc, 36, (uint)strideH);
+            BinaryWriteUInt(pc, 40, (uint)strideW);
+            BinaryWriteUInt(pc, 44, unchecked((uint)padH));
+            BinaryWriteUInt(pc, 48, unchecked((uint)padW));
+            Span<ulong> bufs = stackalloc ulong[] { inBuf.Handle, wBuf.Handle, biasBuf.Handle, outBuf.Handle };
+            Dispatch(k, bufs, pc, GroupCount(output.ElementCount, LocalX1D));
+            CacheOutput(output, outBuf);
+        }
+        catch (Exception ex)
+        {
+            Logs.Error("Vulkan ConvTranspose2d dispatch failed", ex);
+            outBuf.Dispose();
+            throw;
+        }
+    }
+
     #endregion
 
     #region Element-wise
@@ -3439,11 +3508,22 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
                 throw;
             }
         }
+        else if (input.DType == DType.BF16 && output.DType == DType.F32)
+        {
+            // BF16 widens by its bits (the top 16 of an F32); reading it as F16 would misread every value.
+            ushort* src = (ushort*)input.DataPointer;
+            float* dst = (float*)output.DataPointer;
+            for (long i = 0; i < input.ElementCount; i++) dst[i] = BFloat16Bits.ToFloat(src[i]);
+        }
+        else if (input.DType == DType.F32 && output.DType == DType.F32)
+        {
+            // A same-dtype widen is a copy; the F16 path it used to take read the F32 bytes as halves.
+            long bytes = input.ElementCount * DType.F32.SizeInBytes;
+            Buffer.MemoryCopy((void*)input.DataPointer, (void*)output.DataPointer, bytes, bytes);
+        }
         else
         {
-            Half* src = (Half*)input.DataPointer;
-            float* dst = (float*)output.DataPointer;
-            for (long i = 0; i < input.ElementCount; i++) dst[i] = (float)src[i];
+            throw new NotSupportedException($"CastToF32: {input.DType} to {output.DType} is not supported.");
         }
     }
 

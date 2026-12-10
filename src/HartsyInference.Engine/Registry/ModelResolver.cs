@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.IO;
@@ -43,6 +44,13 @@ public static class ModelResolver
                 variant = selector.Variant;
             }
         }
+        // longcat-avatar:1.6 (or avatar-1.6) is the 1.6 INT8 row, for every caller: the family's 1.5 row carries the 1.5 weights.
+        if (modality == Modality.Video && catalog?.Id == "longcat-avatar" && variant is not null
+            && LongCatAvatarVariants.IsOnePointSix(variant) && ModelCatalog.Find(LongCatAvatarVariants.Avatar16FamilyId) is CatalogEntry row)
+        {
+            catalog = row;
+            variant = null;
+        }
         string? local = LocateLocal(modelArg, modelPathArg, catalog, modality);
         return new ModelSpec
         {
@@ -57,15 +65,27 @@ public static class ModelResolver
     private static string? LocateLocal(string modelArg, string? modelPathArg, CatalogEntry? catalog, Modality modality)
     {
         if (!string.IsNullOrWhiteSpace(modelPathArg) && (File.Exists(modelPathArg) || Directory.Exists(modelPathArg)))
-            return Path.GetFullPath(modelPathArg);
+            return ResolveExistingLocalPath(modelPathArg, modality);
 
         if (File.Exists(modelArg) || Directory.Exists(modelArg))
-            return Path.GetFullPath(modelArg);
+            return ResolveExistingLocalPath(modelArg, modality);
 
         // The store may spell folders in another case (SwarmUI's root has llm/ and audio/ for LLM/ and Audio/). Those
         // are tried only after every exact spelling missed, so whatever resolved before still resolves the same.
         return LocateUnderModelsRoot(modelArg, catalog, modality, ignoreCase: false)
             ?? LocateUnderModelsRoot(modelArg, catalog, modality, ignoreCase: true);
+    }
+
+    /// <summary>Resolves an existing local model path; a Text directory must name one GGUF model entry or a Hugging Face checkpoint.</summary>
+    private static string ResolveExistingLocalPath(string path, Modality modality)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (modality != Modality.Text || !Directory.Exists(fullPath))
+            return fullPath;
+
+        return ResolveTextDirectory(fullPath, throwOnAmbiguous: true)
+            ?? throw new HartsyInferenceException(
+                $"Could not resolve text model directory '{fullPath}'. Expected one GGUF model file or split set, or a supported Hugging Face checkpoint directory.");
     }
 
     /// <summary>The catalog's primary asset, then the per-modality folder guess, under the models root, with every
@@ -110,10 +130,10 @@ public static class ModelResolver
             return Path.GetFullPath(candidate);
         if (Directory.Exists(candidate))
         {
-            // TextService.LoadInto takes a .gguf file or a Hugging Face checkpoint directory. Auto-discover the single
-            // .gguf inside (same convention TextService.FindMmproj uses for its sidecar scan); a directory that
-            // probes as a Hugging Face checkpoint is itself the LocalPath. Anything else (0 or 2+ ggufs) falls
-            // through to null so an Assets-based download or an explicit --model-path resolves it instead.
+            // TextService.LoadInto takes a .gguf file or a Hugging Face checkpoint directory. Auto-discover the one
+            // GGUF model entry inside (single file or one split set, without mmproj sidecars); a directory that
+            // probes as a Hugging Face checkpoint is itself the LocalPath. Anything else falls through to null so an
+            // Assets-based download or an explicit --model-path resolves it instead.
             if (modality == Modality.Text)
                 return ResolveTextDirectory(candidate);
             return Path.GetFullPath(candidate);
@@ -122,20 +142,36 @@ public static class ModelResolver
         return null;
     }
 
-    /// <summary>A Text model directory: the single .gguf inside it, else the directory itself when it is a Hugging Face checkpoint, else null.</summary>
-    /// <exception cref="HartsyInferenceException">The directory holds both a .gguf and a safetensors index, so which one to load is ambiguous.</exception>
-    internal static string? ResolveTextDirectory(string directory)
+    /// <summary>A Text model directory: the single .gguf entry inside it, else the directory itself when it is a Hugging Face checkpoint, else null.</summary>
+    /// <exception cref="HartsyInferenceException">The directory holds both checkpoint formats, so which one to load is ambiguous.</exception>
+    internal static string? ResolveTextDirectory(string directory) => ResolveTextDirectory(directory, throwOnAmbiguous: false);
+
+    private static string? ResolveTextDirectory(string directory, bool throwOnAmbiguous)
     {
-        string[] ggufs = Directory.GetFiles(directory, "*.gguf");
+        List<string> ggufs = GgufModelEntries(directory);
         HfCheckpointInfo? hf = HfCheckpointDirectory.TryProbe(directory);
-        if (hf?.IndexPath is not null && ggufs.Length > 0)
+        if (hf is not null && ggufs.Count > 0)
         {
             throw new HartsyInferenceException(
-                $"'{directory}' holds both a safetensors checkpoint ({Path.GetFileName(hf.IndexPath)}) and {ggufs.Length} "
-                + $".gguf file(s); pass --model-path with the .gguf file or with a directory containing only the safetensors checkpoint.");
+                $"'{directory}' holds both a Hugging Face safetensors checkpoint and GGUF model files; "
+                + "pass --model-path with the .gguf file or with a directory containing only the safetensors checkpoint.");
         }
-        if (ggufs.Length == 1)
+        if (ggufs.Count > 1)
+        {
+            if (!throwOnAmbiguous)
+                return null;
+            string files = string.Join(", ", ggufs.Select(entry => Path.GetFileName(entry)));
+            throw new HartsyInferenceException(
+                $"Model directory '{directory}' contains multiple GGUF files: {files}. Select the exact .gguf file to load.");
+        }
+        if (ggufs.Count == 1)
             return Path.GetFullPath(ggufs[0]);
-        return hf is not null && ggufs.Length == 0 ? Path.GetFullPath(directory) : null;
+        return hf is not null ? Path.GetFullPath(directory) : null;
     }
+
+    /// <summary>Top-level GGUF model entry points from the same discovery that lists text packages: loose files and llama.cpp split sets, without mmproj sidecars.</summary>
+    private static List<string> GgufModelEntries(string directory) =>
+        [.. TextPackageDiscovery.DiscoverGgufPackages(directory)
+            .Select(package => package.EntryPath)
+            .OrderBy(path => path, StringComparer.Ordinal)];
 }

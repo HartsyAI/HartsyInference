@@ -9,7 +9,17 @@ public static class SeedGenerator
     public static unsafe Tensor CreateNoise(TensorShape shape, int seed)
     {
         Tensor noise = new Tensor(shape, DType.F32);
-        float* ptr = (float*)noise.DataPointer;
+        float* ptr;
+        try
+        {
+            ptr = (float*)noise.DataPointer;
+        }
+        catch
+        {
+            // The caller never receives a tensor whose host buffer could not be had.
+            noise.Dispose();
+            throw;
+        }
         int count = (int)shape.ElementCount;
 
         Random rng = new Random(seed);

@@ -74,15 +74,23 @@ Desktop.ini
 !/tests/HartsyInference.Audio.Tests/Fixtures/FishAudioDrama3/*.safetensors
 !/tests/HartsyInference.Audio.Tests/Fixtures/Breeze/*.safetensors
 !/tests/HartsyInference.Audio.Tests/Fixtures/Haru/*.safetensors
+!/tests/HartsyInference.Audio.Tests/Fixtures/Qwen3Asr/*.safetensors
+!/tests/HartsyInference.Diffusion.Tests/Fixtures/ovis_image_tiny/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Clef/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/SenseNovaLoop/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MuseSpark/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Flint/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Ergo/tiny/bf16/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Ergo/tiny/mxfp4/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/sciperception/*/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next/tiny_vision/*.safetensors
+!/tests/HartsyInference.Engine.Tests/Fixtures/Qwen4/tiny_vision/**/*.safetensors
+!/tests/HartsyInference.Engine.Tests/Fixtures/Qwen4/tiny_vision/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Maxwell/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/LlamaPadding/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Qwen3Vl/*.safetensors
 !/tests/HartsyInference.ModelAssets.Tests/Fixtures/GgmlCodecs/*.safetensors
 !/tests/HartsyInference.ModelAssets.Tests/Fixtures/MiniMaxM3/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s4_*.safetensors
@@ -95,10 +103,15 @@ Desktop.ini
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Fibo2/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/MossImage/*.safetensors
 !/tests/HartsyInference.Vision.Tests/TestData/RealEsrgan/*.safetensors
+!/tests/HartsyInference.Engine.Tests/Fixtures/ovb_instances/*.safetensors
+/tests/python-reference/ovb_instances_large/
+/tests/python-reference/ovb_instances_sweep/
+/tests/python-reference/ovb_instances_sweep_ties/
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/sana_wm_s2_*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Qwen35Vl/encoder/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/LtxVideo2VaeEncoder/*.safetensors
+!/tests/HartsyInference.Diffusion.Tests/Fixtures/Duo/duo_l3_*.safetensors
 *.gguf
 *.ckpt
 *.pt
@@ -156,6 +169,8 @@ appsettings.*.json
 /scripts/*
 !/scripts/ernie55_pod_run.sh
 !/scripts/ernie55-flash-base-028544b2.manifest
+!/scripts/qwen4_pod_run.sh
+!/scripts/qwen4_api_check.py
 
 # CUDA kernel build intermediates — source is *.cu here; the shipped artifacts live in ../Ptx/
 src/HartsyInference.Cuda/Kernels/**/*.ptx

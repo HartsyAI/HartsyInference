@@ -34,8 +34,21 @@ public sealed class MovieRollKvCache : IDisposable
     {
         public Tensor? Keys;
         public Tensor? Values;
+        /// <summary>F16 storage only: one narrowed K and one V per cached chunk, aligned with <see cref="Frames"/>; <see cref="Keys"/> and <see cref="Values"/> stay null.</summary>
+        public readonly List<Tensor> KeyChunks = [];
+        public readonly List<Tensor> ValueChunks = [];
         public readonly List<(int Start, int End)> Frames = [];
     }
+
+    /// <summary>The largest finite F16 value; a stored K or V is clamped to ±this before the cast, so a value past the F16 range saturates instead of becoming
+    /// infinity (the F16 KV caches of the text models and FastFrames saturate the same way).</summary>
+    public const float F16Max = 65504f;
+
+    private readonly DType _storage;
+
+    /// <summary>The element type the cache stores K and V in: <see cref="DType.F32"/> (the default) or <see cref="DType.F16"/>. F16 halves the cache; the stored
+    /// values are the F32 ones rounded to F16 (a 2^-11 relative error), saturated at ±65504. Reads go through <see cref="GetHistory"/>.</summary>
+    public DType StorageDType => _storage;
 
     /// <summary>A cache whose stored tensors live on <paramref name="backend"/>; it is held for the pins and unpins. With this constructor it has no byte budget.</summary>
     public MovieRollKvCache(IBackend backend) : this(backend, long.MaxValue)
@@ -44,12 +57,22 @@ public sealed class MovieRollKvCache : IDisposable
 
     /// <summary>A cache that refuses any write that would hold more than <paramref name="byteBudget"/> bytes of K and V in total. The check runs
     /// before the write, so a refused write leaves the cache as it was.</summary>
-    public MovieRollKvCache(IBackend backend, long byteBudget)
+    public MovieRollKvCache(IBackend backend, long byteBudget) : this(backend, byteBudget, DType.F32)
+    {
+    }
+
+    /// <summary>A cache that stores K and V in <paramref name="storage"/> (F32 or F16); the budget counts the stored bytes.</summary>
+    public MovieRollKvCache(IBackend backend, long byteBudget, DType storage)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         if (byteBudget <= 0) throw new ArgumentOutOfRangeException(nameof(byteBudget), byteBudget, "The byte budget must be positive.");
+        if (storage != DType.F32 && storage != DType.F16)
+            throw new ArgumentOutOfRangeException(nameof(storage), storage, "The cache stores F32 or F16.");
         _byteBudget = byteBudget;
+        _storage = storage;
     }
+
+    private bool Narrow => _storage == DType.F16;
 
     /// <summary>K and V bytes held across all layers.</summary>
     public long BytesHeld
@@ -57,7 +80,7 @@ public sealed class MovieRollKvCache : IDisposable
         get
         {
             long total = 0;
-            foreach (Entry entry in _layers.Values) total += BytesOf(entry.Keys) + BytesOf(entry.Values);
+            foreach (Entry entry in _layers.Values) total += HeldBytes(entry);
             return total;
         }
     }
@@ -65,7 +88,14 @@ public sealed class MovieRollKvCache : IDisposable
     /// <summary>The F32 K and V bytes one latent frame adds to a cache of <paramref name="blocks"/> layers at this latent grid and hidden width.
     /// At 480p (1,560 tokens per frame) with 54 blocks and hidden 2,048 this is about 1.4 GB per frame.</summary>
     public static long BytesPerFrame(int blocks, int height, int width, int hidden) =>
-        (long)blocks * height * width * hidden * 2 * sizeof(float);
+        BytesPerFrame(blocks, height, width, hidden, DType.F32);
+
+    /// <summary>The K and V bytes one latent frame adds to a cache of <paramref name="blocks"/> layers stored in <paramref name="storage"/> (F32 or F16).</summary>
+    public static long BytesPerFrame(int blocks, int height, int width, int hidden, DType storage) =>
+        (long)blocks * height * width * hidden * 2 * (storage == DType.F16 ? sizeof(ushort) : sizeof(float));
+
+    /// <summary>The K and V bytes one latent frame adds to one layer of this cache, in its storage type.</summary>
+    public long BytesPerFrameLayer(int height, int width, int hidden) => BytesPerFrame(1, height, width, hidden, _storage);
 
     /// <summary>Refuses, without changing anything, a write that would hold more than the budget on its own. Call it before a layer is cleared, so a
     /// refusal leaves the cache as it was.</summary>
@@ -76,6 +106,17 @@ public sealed class MovieRollKvCache : IDisposable
     }
 
     private static long BytesOf(Tensor? tensor) => tensor is null ? 0L : tensor.DType.ComputeByteCount(tensor.ElementCount);
+
+    private static long HeldBytes(Entry entry)
+    {
+        long total = BytesOf(entry.Keys) + BytesOf(entry.Values);
+        foreach (Tensor chunk in entry.KeyChunks) total += BytesOf(chunk);
+        foreach (Tensor chunk in entry.ValueChunks) total += BytesOf(chunk);
+        return total;
+    }
+
+    /// <summary>The bytes <paramref name="source"/> takes once stored: its own for F32 storage, two bytes an element for F16.</summary>
+    private long StoredBytes(Tensor source) => Narrow ? source.ElementCount * sizeof(ushort) : BytesOf(source);
 
     private void RequireBudget(long addBytes, long removeBytes)
     {
@@ -94,6 +135,15 @@ public sealed class MovieRollKvCache : IDisposable
         Entry entry = Layer(layer);
         RequireKeyValuePair(keys, values);
         ValidateFrameRanges(frames, keys, "adopted");
+        if (Narrow)
+        {
+            RequireBudget(StoredBytes(keys) + StoredBytes(values), HeldBytes(entry));
+            ReplaceWithNarrowed(entry, keys, values, frames);
+            // Taken over, as in the F32 path: the narrowed copies are the cache's, the F32 originals are released here.
+            keys.Dispose();
+            values.Dispose();
+            return;
+        }
         RequireBudget(BytesOf(keys) + BytesOf(values), BytesOf(entry.Keys) + BytesOf(entry.Values));
 
         _backend.PinActivation(keys);
@@ -166,6 +216,27 @@ public sealed class MovieRollKvCache : IDisposable
             throw new ArgumentException($"Chunk [{start}, {end}) carries {keys.Shape[1]} tokens; {expectedTokens} are expected ({end - start} frames of {_tokensPerFrame}).", nameof(keys));
         RequireCompatible(entry, keys, layer);
 
+        if (Narrow)
+        {
+            // No concatenation: each chunk is its own narrowed tensor, so an update copies the chunk alone and the history is not read.
+            RequireBudget(StoredBytes(keys) + StoredBytes(values), 0);
+            Tensor narrowKeys = ToStorage(keys);
+            Tensor narrowValues;
+            try
+            {
+                narrowValues = ToStorage(values);
+            }
+            catch
+            {
+                Release(narrowKeys);
+                throw;
+            }
+            entry.KeyChunks.Add(narrowKeys);
+            entry.ValueChunks.Add(narrowValues);
+            entry.Frames.Add((start, end));
+            return;
+        }
+
         RequireBudget(BytesOf(keys) + BytesOf(values), 0);
         Tensor newKeys = Concat(entry.Keys, keys);
         Tensor newValues;
@@ -194,6 +265,18 @@ public sealed class MovieRollKvCache : IDisposable
         if (sinkChunks < 0) throw new ArgumentOutOfRangeException(nameof(sinkChunks));
         Entry entry = Layer(layer);
         if (entry.Frames.Count <= sinkChunks) return;
+        if (Narrow)
+        {
+            for (int i = sinkChunks; i < entry.KeyChunks.Count; i++)
+            {
+                Release(entry.KeyChunks[i]);
+                Release(entry.ValueChunks[i]);
+            }
+            entry.KeyChunks.RemoveRange(sinkChunks, entry.KeyChunks.Count - sinkChunks);
+            entry.ValueChunks.RemoveRange(sinkChunks, entry.ValueChunks.Count - sinkChunks);
+            entry.Frames.RemoveRange(sinkChunks, entry.Frames.Count - sinkChunks);
+            return;
+        }
         int keepTokens = 0;
         for (int i = 0; i < sinkChunks; i++) keepTokens += (entry.Frames[i].End - entry.Frames[i].Start) * _tokensPerFrame;
         entry.Frames.RemoveRange(sinkChunks, entry.Frames.Count - sinkChunks);
@@ -232,6 +315,12 @@ public sealed class MovieRollKvCache : IDisposable
         RequireKeyValuePair(keys, values);
         ValidateFrameRanges(frames, keys, "replaced");
 
+        if (Narrow)
+        {
+            RequireBudget(StoredBytes(keys) + StoredBytes(values), HeldBytes(entry));
+            ReplaceWithNarrowed(entry, keys, values, frames);
+            return;
+        }
         RequireBudget(BytesOf(keys) + BytesOf(values), BytesOf(entry.Keys) + BytesOf(entry.Values));
         Tensor newKeys = Clone(keys);
         Tensor newValues;
@@ -271,8 +360,23 @@ public sealed class MovieRollKvCache : IDisposable
     public (Tensor Keys, Tensor Values)? Get(string layer)
     {
         RequireInit();
+        if (Narrow) throw new InvalidOperationException("An F16 cache stores its chunks narrowed and apart; read them with GetHistory.");
         Entry entry = Layer(layer);
         return entry.Keys is null || entry.Values is null ? null : (entry.Keys, entry.Values);
+    }
+
+    /// <summary>A layer's stored history as the block reads it: one F32 tensor pair for F32 storage (what <see cref="Get"/> returns), or the F16 chunks in
+    /// frame order, which the block widens straight into the joined keys and values. Null when the layer holds no chunk. Not copied: valid until that layer changes.</summary>
+    public KvHistory? GetHistory(string layer)
+    {
+        RequireInit();
+        Entry entry = Layer(layer);
+        if (Narrow)
+        {
+            if (entry.KeyChunks.Count == 0) return null;
+            return new KvHistory(null, null, entry.KeyChunks, entry.ValueChunks, entry.Frames.Sum(f => (long)(f.End - f.Start) * _tokensPerFrame));
+        }
+        return entry.Keys is null || entry.Values is null ? null : new KvHistory(entry.Keys, entry.Values, null, null, entry.Keys.Shape[1]);
     }
 
     /// <summary>The frame ranges of a layer's chunks, in order.</summary>
@@ -306,6 +410,7 @@ public sealed class MovieRollKvCache : IDisposable
         {
             Release(entry.Keys);
             Release(entry.Values);
+            ReleaseChunks(entry);
             entry.Keys = null;
             entry.Values = null;
             entry.Frames.Clear();
@@ -338,6 +443,7 @@ public sealed class MovieRollKvCache : IDisposable
         {
             Release(entry.Keys);
             Release(entry.Values);
+            ReleaseChunks(entry);
         }
         _layers.Clear();
     }
@@ -372,12 +478,16 @@ public sealed class MovieRollKvCache : IDisposable
     }
 
     /// <summary>A new chunk must match the stored chunks' dtype, batch, heads and head dimension.</summary>
-    private static void RequireCompatible(Entry entry, Tensor keys, string layer)
+    private void RequireCompatible(Entry entry, Tensor keys, string layer)
     {
-        if (entry.Keys is null) return;
-        if (entry.Keys.DType != keys.DType || entry.Keys.Shape[0] != keys.Shape[0]
-            || entry.Keys.Shape[2] != keys.Shape[2] || entry.Keys.Shape[3] != keys.Shape[3])
-            throw new ArgumentException($"KV mismatch for {layer}: stored {entry.Keys.Shape} {entry.Keys.DType}, new {keys.Shape} {keys.DType}.", nameof(keys));
+        if (Narrow && keys.DType != DType.F32)
+            throw new ArgumentException($"An F16 cache narrows F32 keys and values; got {keys.DType}.", nameof(keys));
+        Tensor? stored = entry.Keys ?? (entry.KeyChunks.Count > 0 ? entry.KeyChunks[0] : null);
+        if (stored is null) return;
+        DType expected = Narrow ? DType.F32 : stored.DType;
+        if (expected != keys.DType || stored.Shape[0] != keys.Shape[0]
+            || stored.Shape[2] != keys.Shape[2] || stored.Shape[3] != keys.Shape[3])
+            throw new ArgumentException($"KV mismatch for {layer}: stored {stored.Shape} {stored.DType}, new {keys.Shape} {keys.DType}.", nameof(keys));
     }
 
     /// <summary>Unpins and disposes a stored tensor; null is ignored.</summary>
@@ -386,6 +496,75 @@ public sealed class MovieRollKvCache : IDisposable
         if (stored is null) return;
         _backend.UnpinActivation(stored);
         stored.Dispose();
+    }
+
+    private void ReleaseChunks(Entry entry)
+    {
+        foreach (Tensor chunk in entry.KeyChunks) Release(chunk);
+        foreach (Tensor chunk in entry.ValueChunks) Release(chunk);
+        entry.KeyChunks.Clear();
+        entry.ValueChunks.Clear();
+    }
+
+    /// <summary>A pinned F16 copy of the F32 <paramref name="source"/>, owned by the cache. The values are clamped to ±<see cref="F16Max"/> first, on the
+    /// device, so one past the F16 range saturates instead of becoming infinity; nothing is read back.</summary>
+    private Tensor ToStorage(Tensor source)
+    {
+        using Tensor clamped = new(source.Shape, DType.F32);
+        _backend.Clamp(clamped, source, -F16Max, F16Max);
+        Tensor narrow = new(source.Shape, DType.F16);
+        try
+        {
+            _backend.CastToF16(narrow, clamped);
+            _backend.PinActivation(narrow);
+        }
+        catch
+        {
+            narrow.Dispose();
+            throw;
+        }
+        return narrow;
+    }
+
+    /// <summary>Replaces a layer's chunks with F16 copies of <paramref name="keys"/> and <paramref name="values"/>, split at the frame ranges (one chunk
+    /// each). The old chunks are released only once every new one exists, so a failure leaves the layer as it was.</summary>
+    private void ReplaceWithNarrowed(Entry entry, Tensor keys, Tensor values, IReadOnlyList<(int Start, int End)> frames)
+    {
+        List<Tensor> narrowKeys = [], narrowValues = [];
+        try
+        {
+            long offset = 0;
+            foreach ((int start, int end) in frames)
+            {
+                long tokens = (long)(end - start) * _tokensPerFrame;
+                narrowKeys.Add(NarrowSlice(keys, offset, tokens));
+                narrowValues.Add(NarrowSlice(values, offset, tokens));
+                offset += tokens;
+            }
+        }
+        catch
+        {
+            foreach (Tensor chunk in narrowKeys) Release(chunk);
+            foreach (Tensor chunk in narrowValues) Release(chunk);
+            throw;
+        }
+        Release(entry.Keys);
+        Release(entry.Values);
+        entry.Keys = null;
+        entry.Values = null;
+        ReleaseChunks(entry);
+        entry.KeyChunks.AddRange(narrowKeys);
+        entry.ValueChunks.AddRange(narrowValues);
+        entry.Frames.Clear();
+        entry.Frames.AddRange(frames);
+    }
+
+    private Tensor NarrowSlice(Tensor source, long offset, long tokens)
+    {
+        if (offset == 0 && tokens == source.Shape[1]) return ToStorage(source);
+        using Tensor slice = new(new TensorShape([1L, tokens, source.Shape[2], source.Shape[3]]), DType.F32);
+        StridedCopies.SliceAxis(_backend, slice, source, 1, offset, tokens);
+        return ToStorage(slice);
     }
 
     /// <summary>A pinned copy of <paramref name="source"/>, owned by the cache.</summary>
@@ -419,3 +598,8 @@ public sealed class MovieRollKvCache : IDisposable
         return output;
     }
 }
+
+/// <summary>A layer's cached history as <see cref="MovieRollKvCache.GetHistory"/> hands it to a block: whole F32 <paramref name="Keys"/> and
+/// <paramref name="Values"/>, or the F16 <paramref name="KeyChunks"/> and <paramref name="ValueChunks"/> in frame order (each <c>[1, tokens, heads, headDim]</c>).
+/// <paramref name="Tokens"/> is the history's token count.</summary>
+public readonly record struct KvHistory(Tensor? Keys, Tensor? Values, IReadOnlyList<Tensor>? KeyChunks, IReadOnlyList<Tensor>? ValueChunks, long Tokens);

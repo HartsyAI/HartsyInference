@@ -43,10 +43,29 @@ public readonly ref struct NvtxRange
 
     private static readonly ConcurrentDictionary<string, long[]> _profStats = new();
 
-    /// <summary>Writes the accumulated per-op wall-time table (sorted by total) to <paramref name="path"/>.</summary>
+    /// <summary>The file name the table goes to when <c>diagnostics.profileOut</c> names a directory.</summary>
+    public const string DirectoryProfileFileName = "hartsy_profile.txt";
+
+    /// <summary>Writes the accumulated per-op wall-time table (sorted by total) to <paramref name="path"/>; when <paramref name="path"/> is an existing directory (a
+    /// <c>diagnostics.profileOut</c> equal to an output folder), to <see cref="DirectoryProfileFileName"/> inside it, since writing a file over a directory throws and a throw
+    /// in the backend's dispose-time dump fails the process's cleanup. A write that still fails is logged, not thrown: a profile is a diagnostic.</summary>
     public static void DumpProfile(string path)
     {
         if (_profStats.IsEmpty) return;
+        try
+        {
+            string target = Directory.Exists(path) ? Path.Combine(path, DirectoryProfileFileName) : path;
+            if (Path.GetDirectoryName(Path.GetFullPath(target)) is { Length: > 0 } parent) Directory.CreateDirectory(parent);
+            WriteProfile(target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            Logs.Warning($"[NvtxRange] The per-op profile could not be written to {path}: {ex.Message}");
+        }
+    }
+
+    private static void WriteProfile(string path)
+    {
         double freq = Stopwatch.Frequency;
         StringBuilder sb = new();
         sb.AppendLine($"{"op",-26} {"calls",10} {"total_ms",12} {"avg_ms",10}");

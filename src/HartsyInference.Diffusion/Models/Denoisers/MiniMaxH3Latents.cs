@@ -15,8 +15,19 @@ public static unsafe class MiniMaxH3Latents
         int c = config.LatentsDim, pt = config.PatchT, ph = config.PatchH, pw = config.PatchW;
         int th = latentH / ph, tw = latentW / pw;
         Tensor outT = new Tensor(new TensorShape([1L, c, (long)latentT * pt, (long)th * ph, (long)tw * pw]), DType.F32);
-        float* src = (float*)rows.DataPointer;
-        float* dst = (float*)outT.DataPointer;
+        float* src;
+        float* dst;
+        try
+        {
+            src = (float*)rows.DataPointer;
+            dst = (float*)outT.DataPointer;
+        }
+        catch
+        {
+            // A host buffer that cannot be had leaves nothing for the caller to own.
+            outT.Dispose();
+            throw;
+        }
         long H = (long)th * ph, W = (long)tw * pw, T = (long)latentT * pt;
         int rowStride = c * pt * ph * pw;
         for (int t = 0; t < latentT; t++)

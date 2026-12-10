@@ -17,7 +17,7 @@ namespace HartsyInference.Diffusion.Pipelines;
 /// <summary>Microsoft Lens text-to-image pipeline (`microsoft/Lens` RL-tuned, `microsoft/Lens-Turbo` 4-step distilled, `microsoft/Lens-Base` SFT-only). Like <see cref="Kandinsky5Pipeline"/> this pipeline only handles the diffusion side — the GPT-OSS MoE text encoder is not yet implemented as a HartsyInference text encoder. Callers must pre-compute the four multi-layer hidden-state captures (at layers 5/11/17/23 of GPT-OSS, each <c>[B, S_txt, 2880]</c>) plus their negative-prompt counterparts; this matches diffusers' <c>LensPipeline.__call__(prompt_embeds=, negative_prompt_embeds=, ...)</c> escape hatch. Once a GPT-OSS MoE encoder lands in HartsyInference the pipeline can grow a tokenizer-fed overload without touching the denoising path.
 /// <para><b>Distinguishing details vs Flux/SD3/Qwen-Image pipelines:</b></para>
 /// <list type="bullet">
-/// <item><b>Empirical-mu shift schedule.</b> <c>mu = compute_empirical_mu(seq_len, num_steps)</c> per upstream's piecewise-linear calibration constants (a1/b1/a2/b2). Sigmas are <c>linspace(1.0, 1.0/N, N)</c> with a 0 appended at the end (matches diffusers' <c>FlowMatchEulerDiscreteScheduler.set_timesteps(sigmas=..., mu=...)</c>). The <c>time_shift(mu, 1, sigma) = exp(mu) / (exp(mu) + (1/sigma - 1))</c> form is algebraically identical to the existing C# scheduler's <c>shift * sigma / (1 + (shift - 1) * sigma)</c> when <c>shift = exp(mu)</c> — so we set the scheduler's shift parameter directly.</item>
+/// <item><b>Empirical-mu shift schedule.</b> <c>mu = compute_empirical_mu(seq_len, num_steps)</c> per upstream's piecewise-linear calibration constants (a1/b1/a2/b2). Sigmas are <c>linspace(1.0, 1.0/N, N)</c> with a 0 appended at the end (matches diffusers' <c>FlowMatchEulerDiscreteScheduler.set_timesteps(sigmas=..., mu=...)</c>). <see cref="FlowMatchEulerDiscreteScheduler.FromMu"/> builds it in diffusers' float32 operation order, <c>exp(mu) / (exp(mu) + (1/sigma - 1))</c>, so the sigmas are bit-equal to that call.</item>
 /// <item><b>Norm-rescaled CFG.</b> After computing <c>comb = uncond + cfg * (cond - uncond)</c>, rescale each token so its L2 norm matches the conditional branch's: <c>noise_pred = comb * (||cond|| / max(||comb||, 1e-12))</c>. Important even at cfg=1.0 (no-op in expectation, but the multiplication still runs and we mirror upstream exactly).</item>
 /// <item><b>Packed-token latent throughout.</b> Shape <c>[B, latent_h * latent_w, 128]</c> never leaves packed form until VAE decode. <c>latent_h = H/16</c>, <c>latent_w = W/16</c> — the pipeline's <c>vae_scale_factor=16</c> bakes in Flux.2 VAE's 8× downsample × the pipeline-side 2×2 patchify.</item>
 /// <item><b>Reuses the Flux.2 VAE</b> verbatim (<see cref="VaeDecoder"/> + BN un-norm at the pipeline boundary, same pattern as <see cref="Flux2Pipeline"/>).</item>
@@ -202,10 +202,9 @@ public sealed unsafe class LensPipeline : DiffusionPipelineBase
         Stopwatch sw = Stopwatch.StartNew();
 
         // ── 1. Empirical-mu schedule ──────────────────────────────
-        float mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(imgSeqLen, steps);
-        float shift = MathF.Exp(mu);
-        Logs.Info($"Lens empirical_mu={mu:F4} → shift={shift:F4} (seq_len={imgSeqLen}, steps={steps})");
-        FlowMatchEulerDiscreteScheduler scheduler = new FlowMatchEulerDiscreteScheduler(shift);
+        double mu = FlowMatchEulerDiscreteScheduler.EmpiricalMu(imgSeqLen, steps);
+        FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
+        Logs.Info($"Lens empirical_mu={mu:F4} → shift={scheduler.Shift:F4} (seq_len={imgSeqLen}, steps={steps})");
         scheduler.SetTimesteps(steps);
 
         // ── 2. Initial noise in packed token form ─────────────────

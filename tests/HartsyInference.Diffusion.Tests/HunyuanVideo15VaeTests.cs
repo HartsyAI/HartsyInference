@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 
@@ -81,6 +82,35 @@ public sealed class HunyuanVideo15VaeTests
         using Fixture fixture = new();
         using Tensor decoded = fixture.Vae.Decode(fixture.Backend, fixture.Reference("mean"));
         AssertClose(fixture.Reference("decoded"), decoded, "video decode", Tolerance);
+    }
+
+    /// <summary>The chunked (T-cache streaming) decode equals the whole-clip decode on the tiny VAE: five latent frames, so the chunks split the first frame's
+    /// special upsample, the convs' left context (replicate-padded while the stream is short), and the mid attention's history, at every chunk size.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void ChunkedDecodeEqualsTheWholeClipDecode(int chunkFrames)
+    {
+        using Fixture fixture = new();
+        using Tensor latent = TorchCompatibleNoise.Randn(new TensorShape([1L, 2, 5, 2, 3]), 11);
+        using Tensor whole = fixture.Vae.Decode(fixture.Backend, latent);
+        using Tensor chunked = fixture.Vae.Decode(fixture.Backend, latent, chunkFrames);
+        Assert.Equal(whole.Shape, chunked.Shape);
+        Assert.Equal(4 * (5 - 1) + 1, (int)whole.Shape[2]);
+        AssertClose(whole, chunked, $"chunked decode, {chunkFrames} latent frame(s) per chunk", 1e-5f);
+    }
+
+    [Fact]
+    public void ChunkFramesForKeepsTheLastLevelActivationUnderTheBudget()
+    {
+        using HunyuanVideo15Vae vae = new();
+        int chunk = vae.ChunkFramesFor(latentHeight: 30, latentWidth: 54, maxActivationBytes: 1L << 30);
+        // The default VAE: 128 channels, 4 pixel frames per latent frame, 480x864 pixels, 4 bytes.
+        long perFrame = 128L * 4 * (30 * 16) * (54 * 16) * 4;
+        Assert.Equal((int)((1L << 30) / perFrame), Math.Max(1, chunk));
+        Assert.Equal(1, vae.ChunkFramesFor(30, 54, 1));
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Layers.Attention;
@@ -145,17 +146,25 @@ public sealed class KvSegmentStore : IDisposable
     public void MoveLayerToHost(int layer)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        int count = Layer(layer).Count;
+        for (int slot = 0; slot < count; slot++)
+            MoveSlotToHost(layer, slot);
+    }
+
+    /// <summary>Moves one slot's segment of <paramref name="layer"/> to host memory (see <see cref="MoveLayerToHost"/>); an empty or
+    /// already-host slot is left alone.</summary>
+    public void MoveSlotToHost(int layer, int slot)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         List<Segment?> segments = Layer(layer);
-        for (int slot = 0; slot < segments.Count; slot++)
-        {
-            Segment? segment = segments[slot];
-            if (segment is null || segment.Host)
-                continue;
-            Tensor hostKeys = CopyToHost(segment.Keys), hostValues = CopyToHost(segment.Values);
-            segments[slot] = new Segment(hostKeys, hostValues, Host: true);
-            Free(segment.Keys, host: false);
-            Free(segment.Values, host: false);
-        }
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(slot, segments.Count);
+        Segment? segment = segments[slot];
+        if (segment is null || segment.Host)
+            return;
+        Tensor hostKeys = CopyToHost(segment.Keys), hostValues = CopyToHost(segment.Values);
+        segments[slot] = new Segment(hostKeys, hostValues, Host: true);
+        Free(segment.Keys, host: false);
+        Free(segment.Values, host: false);
     }
 
     // Copied as bytes, so any dtype (F32, BF16, F16) moves unchanged: the span's length is the tensor's byte count.
@@ -176,22 +185,43 @@ public sealed class KvSegmentStore : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(first);
         ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
         Tensor[] keys = new Tensor[count], values = new Tensor[count];
-        for (int i = 0; i < count; i++)
-        {
-            Segment at = At(layer, first + i);
-            keys[i] = at.Keys;
-            values[i] = at.Values;
-        }
-        Tensor joinedKeys = Join(keys);
+        List<Tensor> staged = [];
         try
         {
-            return (joinedKeys, Join(values));
+            for (int i = 0; i < count; i++)
+            {
+                Segment at = At(layer, first + i);
+                // A host segment is staged to the device for the join (a device concat cannot read host tensors); the staged copies are
+                // freed once the join has read them, and the stored host segment is left as it is.
+                keys[i] = at.Host ? Stage(at.Keys, staged) : at.Keys;
+                values[i] = at.Host ? Stage(at.Values, staged) : at.Values;
+            }
+            Tensor joinedKeys = Join(keys);
+            try
+            {
+                return (joinedKeys, Join(values));
+            }
+            catch
+            {
+                joinedKeys.Dispose();
+                throw;
+            }
         }
-        catch
+        finally
         {
-            joinedKeys.Dispose();
-            throw;
+            foreach (Tensor temp in staged)
+                temp.Dispose();
         }
+    }
+
+    // A fresh copy of the stored host bytes, held for the join only: the stored segment is never handed to the backend, so a backend that
+    // uploads its host inputs does so into a temporary and never promotes the stored slot into device memory.
+    private static Tensor Stage(Tensor host, List<Tensor> staged)
+    {
+        Tensor copy = new(host.Shape, host.DType);
+        host.AsReadOnlySpan<byte>().CopyTo(copy.AsSpan<byte>());
+        staged.Add(copy);
+        return copy;
     }
 
     /// <summary>Replaces the segments of <paramref name="layer"/> by one that holds all their tokens in order, so every later read is a borrowed one.
@@ -295,7 +325,13 @@ public sealed class KvSegmentStore : IDisposable
         Tensor joined = new(new TensorShape(dims), parts[0].DType);
         try
         {
-            _backend.Concat(joined, parts, _tokenAxis);
+            // Two parts are one concat. More than two with an outer extent above one: the backend's concat copies each slice of each part, so a
+            // device runs outer × parts copies, and one strided copy per part does the same join in a fixed number of copies. With no outer
+            // extent (a leading token axis, [S, C] layouts) the concat is already one copy per part, so the scatter would only add work.
+            if (parts.Length > 2 && OuterExtent(joined.Shape) > 1)
+                ScatterParts(joined, parts);
+            else
+                _backend.Concat(joined, parts, _tokenAxis);
         }
         catch
         {
@@ -303,5 +339,27 @@ public sealed class KvSegmentStore : IDisposable
             throw;
         }
         return joined;
+    }
+
+    // The product of the extents before the token axis: how many contiguous runs each part is cut into.
+    private long OuterExtent(TensorShape shape)
+    {
+        long outer = 1;
+        for (int axis = 0; axis < _tokenAxis; axis++)
+            outer *= shape[axis];
+        return outer;
+    }
+
+    // The first write covers the whole output, so a device backend never uploads host bytes before a partial write; the scatters then
+    // overwrite everything it filled.
+    private void ScatterParts(Tensor joined, Tensor[] parts)
+    {
+        StridedCopies.FillFrom(_backend, joined, parts[0]);
+        long at = 0;
+        foreach (Tensor part in parts)
+        {
+            StridedCopies.ScatterAxis(_backend, joined, part, _tokenAxis, at);
+            at += part.Shape[_tokenAxis];
+        }
     }
 }

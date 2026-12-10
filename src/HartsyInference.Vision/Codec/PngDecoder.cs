@@ -3,10 +3,10 @@ using System.IO.Compression;
 
 namespace HartsyInference.Vision.Codec;
 
-/// <summary>Minimal pure-C# PNG decoder supporting the two color types 99% of test fixtures use — RGB
-/// (color type 2) and RGBA (color type 6, alpha dropped on output) — at 8 bits per channel, non-interlaced;
-/// returns HWC-packed RGB u8, the same input format every <c>HartsyInference.Vision</c> pipeline expects.
-/// Deliberately unsupported: 16-bit channels, grayscale/palette inputs, and Adam7 interlacing (obsolete);
+/// <summary>Minimal pure-C# PNG decoder for RGB (color type 2), RGBA (color type 6), greyscale (color type 0) and
+/// greyscale with alpha (color type 4) at 8 bits per channel, non-interlaced; a grey sample is written to all three channels.
+/// Returns HWC-packed RGB u8, the same input format every <c>HartsyInference.Vision</c> pipeline expects.
+/// Deliberately unsupported: 16-bit channels, sub-byte grey depths, palette inputs, and Adam7 interlacing (obsolete);
 /// unsupported formats throw <see cref="NotSupportedException"/> with a descriptive message so callers can
 /// fall back to an external decoder or pre-convert images.</summary>
 public static class PngDecoder
@@ -74,8 +74,8 @@ public static class PngDecoder
                         throw new NotSupportedException("Adam7 interlaced PNGs not supported.");
                     if (bitDepth != 8)
                         throw new NotSupportedException($"Only 8-bit PNGs are supported; got bit depth {bitDepth}.");
-                    if (colorType != 2 && colorType != 6)
-                        throw new NotSupportedException($"PNG color type {colorType} not supported (use RGB=2 or RGBA=6).");
+                    if (colorType != 0 && colorType != 2 && colorType != 4 && colorType != 6)
+                        throw new NotSupportedException($"PNG color type {colorType} not supported (use grey=0, RGB=2, grey+alpha=4 or RGBA=6).");
                     break;
                 case "IDAT":
                     idatChunks.Add(body.ToArray());
@@ -116,7 +116,7 @@ public static class PngDecoder
         // Strip zlib 2-byte header (CMF + FLG).
         ReadOnlySpan<byte> deflated = compressed.AsSpan(2);
         // Output stride = 1 (filter byte) + bytes per scanline.
-        int channelsIn = colorType == 2 ? 3 : 4;
+        int channelsIn = colorType switch { 0 => 1, 2 => 3, 4 => 2, _ => 4 };
         int bytesPerPixel = channelsIn; // 8-bit per channel.
         long expectedBytes = (1L + (long)width * bytesPerPixel) * height;
         if (expectedBytes > int.MaxValue || (long)width * height * 3 > int.MaxValue)
@@ -148,7 +148,9 @@ public static class PngDecoder
         byte[] prevScanline = new byte[scanlineBytes]; // filter-undone previous row
         byte[] rgb = new byte[width * height * 3];
         int[]? colorKey = colorType == 2 ? ReadColorKey(transparency) : null;
-        byte[]? alpha = colorType == 6 || colorKey is not null ? new byte[width * height] : null;
+        // A grey tRNS chunk is one 16-bit sample: the grey level that is fully transparent.
+        int greyKey = colorType == 0 && transparency is { Length: >= 2 } ? BinaryPrimitives.ReadUInt16BigEndian(transparency) : -1;
+        byte[]? alpha = colorType is 4 or 6 || colorKey is not null || greyKey >= 0 ? new byte[width * height] : null;
 
         int srcOffset = 0;
         for (int y = 0; y < height; y++)
@@ -171,6 +173,20 @@ public static class PngDecoder
                             && rawScanline[inOff + 2] == colorKey[2];
                         alpha![y * width + x] = keyed ? (byte)0 : (byte)255;
                     }
+                }
+            }
+            else if (colorType is 0 or 4)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    int inOff = x * channelsIn;
+                    int outOff = outBase + x * 3;
+                    byte grey = rawScanline[inOff];
+                    rgb[outOff + 0] = grey;
+                    rgb[outOff + 1] = grey;
+                    rgb[outOff + 2] = grey;
+                    if (colorType == 4) alpha![y * width + x] = rawScanline[inOff + 1];
+                    else if (greyKey >= 0) alpha![y * width + x] = grey == greyKey ? (byte)0 : (byte)255;
                 }
             }
             else

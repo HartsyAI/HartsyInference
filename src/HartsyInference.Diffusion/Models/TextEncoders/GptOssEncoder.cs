@@ -68,6 +68,7 @@ public sealed unsafe class GptOssEncoder : IDisposable
 
         for (int i = 0; i < _config.NumLayers; i++)
             _blocks[i].LoadWeights(weights, $"model.layers.{i}");
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(EnumerateWeights());
 
         Logs.Verbose($"GptOssEncoder loaded: {_config.NumLayers} layers, hidden={_config.HiddenSize}, " +
                   $"q_heads={_config.NumQueryHeads}, kv_heads={_config.NumKvHeads}, head_dim={_config.HeadDim}, " +

@@ -21,11 +21,82 @@ public sealed class HostMemoryInfoTests : IDisposable
     }
 
     [Fact]
+    public void MemTotal_IsReadInBytes()
+    {
+        Assert.Equal(8L * 1024, HostMemoryInfo.MemTotalBytes("MemTotal:  8 kB\nMemFree:  1 kB\nMemAvailable:  3 kB\n"));
+        Assert.Null(HostMemoryInfo.MemTotalBytes("MemFree:  1 kB\n"));
+    }
+
+    [Fact]
+    public void TotalIsAtLeastWhatIsAvailable()
+    {
+        // Both read live: on a platform that answers, the machine's total can never be below what is free on it.
+        if (HostMemoryInfo.TotalBytes() is long total && HostMemoryInfo.AvailableBytes() is long available)
+            Assert.True(total >= available, $"total {total} below available {available}");
+    }
+
+    [Fact]
     public void V2_LimitLessWorkingSet_CountsInactiveFileCacheAsFree()
     {
         // A 46 GiB pod with 40 GiB charged, 10 GiB of it inactive file cache: 46 - (40 - 10) = 16 GiB.
         WriteV2(_root, $"{46 * GiB}", 40 * GiB, 10 * GiB);
         Assert.Equal(16 * GiB, HostMemoryInfo.CgroupAvailableBytes(_root, "0::/\n"));
+    }
+
+    [Fact]
+    public void V2_AnonymousRoom_LeavesFilePagesOut_AndCountsShmem()
+    {
+        // 58 GiB limit; 20 GiB anon + 2 GiB shmem, and 30 GiB of file pages (15 of them active, so the working-set figure charges them):
+        // 58 - (20 + 2) = 36 GiB, against 58 - (52 - 15 inactive) = 21 GiB for the working-set reading.
+        Directory.CreateDirectory(_root);
+        File.WriteAllText(Path.Combine(_root, "memory.max"), $"{58 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.current"), $"{52 * GiB}\n");
+        File.WriteAllText(Path.Combine(_root, "memory.stat"),
+            $"anon {20 * GiB}\nfile {30 * GiB}\nshmem {2 * GiB}\ninactive_file {15 * GiB}\nactive_file {15 * GiB}\n");
+        Assert.Equal(36 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/\n"));
+        Assert.Equal(21 * GiB, HostMemoryInfo.CgroupAvailableBytes(_root, "0::/\n"));
+    }
+
+    [Fact]
+    public void V2_AnonymousRoom_TheTightestAncestorWins_AndNoLimitOrNoStatIsNull()
+    {
+        WriteV2(_root, $"{64 * GiB}", 44 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice"), $"{12 * GiB}", 8 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice", "app"), "max", 8 * GiB, 0);
+        // WriteV2 puts everything charged in anon: the slice leaves 12 - 8 = 4 GiB, the root 64 - 44 = 20.
+        Assert.Equal(4 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/slice/app\n"));
+
+        string noStat = Path.Combine(_root, "nostat");
+        Directory.CreateDirectory(noStat);
+        File.WriteAllText(Path.Combine(noStat, "memory.max"), $"{2 * GiB}\n");
+        File.WriteAllText(Path.Combine(noStat, "memory.current"), "1\n");
+        Assert.Equal(20 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/nostat\n"));
+
+        string unlimited = Path.Combine(_root, "unlimited");
+        WriteV2(unlimited, "max", 40 * GiB, 0);
+        Assert.Equal(20 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "0::/unlimited\n"));
+    }
+
+    [Fact]
+    public void V1_AnonymousRoom_UsesTotalRssAndTotalShmem()
+    {
+        WriteV1(Path.Combine(_root, "memory"), 32 * GiB, 30 * GiB, $"rss 1\ntotal_rss {10 * GiB}\ntotal_shmem {2 * GiB}\ntotal_inactive_file {6 * GiB}\n");
+        Assert.Equal(20 * GiB, HostMemoryInfo.CgroupAnonymousRoomBytes(_root, "12:memory:/\n"));
+        Assert.Equal(8 * GiB, HostMemoryInfo.CgroupAvailableBytes(_root, "12:memory:/\n"));
+    }
+
+    [Fact]
+    public void AnonymousRoom_IsReadLiveOnLinuxAndNullElsewhere()
+    {
+        long? room = HostMemoryInfo.AnonymousRoomBytes();
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Null(room);
+        }
+        else if (room is long left && HostMemoryInfo.TotalBytes() is long total)
+        {
+            Assert.InRange(left, 0, total);
+        }
     }
 
     [Fact]
@@ -177,6 +248,39 @@ public sealed class HostMemoryInfoTests : IDisposable
 
     [Fact]
     public void NoCgroupFiles_IsNull() => Assert.Null(HostMemoryInfo.CgroupAvailableBytes(_root, "0::/\n"));
+
+    [Fact]
+    public void Total_IsTheCgroupLimitNotWhatIsLeft()
+    {
+        // A 46 GiB pod with 8 GiB held by a sibling and 15 GiB of active cache: the total is the limit, whatever is charged now.
+        WriteV2(_root, $"{46 * GiB}", 23 * GiB, 0);
+        long? limit = HostMemoryInfo.CgroupLimitBytes(_root, "0::/\n");
+        Assert.Equal(46 * GiB, limit);
+        Assert.Equal(46 * GiB, HostMemoryInfo.TotalOf(251 * GiB, limit));
+        // A machine smaller than the limit keeps its own total.
+        Assert.Equal(32 * GiB, HostMemoryInfo.TotalOf(32 * GiB, limit));
+    }
+
+    [Fact]
+    public void Total_TheTightestLimitWins_AndNoLimitLeavesMemTotal()
+    {
+        WriteV2(_root, $"{64 * GiB}", 44 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice"), $"{12 * GiB}", 8 * GiB, 0);
+        WriteV2(Path.Combine(_root, "slice", "app"), "max", 8 * GiB, 0);
+        Assert.Equal(12 * GiB, HostMemoryInfo.CgroupLimitBytes(_root, "0::/slice/app\n"));
+        WriteV1(Path.Combine(_root, "v1", "memory"), 9223372036854771712, 30 * GiB, "");
+        Assert.Null(HostMemoryInfo.CgroupLimitBytes(Path.Combine(_root, "v1"), "12:memory:/\n"));
+        Assert.Equal(64 * GiB, HostMemoryInfo.TotalOf(64 * GiB, null));
+    }
+
+    [Fact]
+    public void Total_AZeroFigureIsUnread()
+    {
+        Assert.Equal(64 * GiB, HostMemoryInfo.TotalOf(64 * GiB, 0));
+        Assert.Equal(16 * GiB, HostMemoryInfo.TotalOf(0, 16 * GiB));
+        Assert.Null(HostMemoryInfo.TotalOf(0, 0));
+        Assert.Null(HostMemoryInfo.TotalOf(null, null));
+    }
 
     // mountinfo escapes a backslash, space and tab in a path as three octal digits.
     private static string Escaped(string path) => path.Replace("\\", "\\134").Replace(" ", "\\040").Replace("\t", "\\011");

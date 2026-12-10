@@ -65,6 +65,17 @@ public static class KnobRegistry
 
     private static T Apply<T>(Knob<T> knob, T value) => knob.Coerce is null ? value : knob.Coerce(value);
 
+    /// <summary>Why <paramref name="value"/>, already parsed to the knob's type, cannot be this setting's value, or null when it
+    /// can: a text setting that lists its <see cref="Knob{T}.Choices"/> takes one of them, or no value.</summary>
+    public static string? Rejection(object knob, object? value)
+    {
+        if (knob is not Knob<string?> { Choices: { } choices } text || value is not string given || string.IsNullOrWhiteSpace(given))
+            return null;
+        return choices.Contains(given.Trim(), StringComparer.OrdinalIgnoreCase)
+            ? null
+            : $"Setting '{text.Id}' takes one of {string.Join(", ", choices.Select(choice => $"'{choice}'"))}, or no value; got '{given}'.";
+    }
+
     /// <summary>Describes a knob for <c>settings list</c> output.</summary>
     public static (string Id, string Type, object? Default, KnobScope Scope, KnobDomain Domain, string Summary) Describe(object knob)
     {

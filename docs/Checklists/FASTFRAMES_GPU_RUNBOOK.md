@@ -7,13 +7,14 @@ work is already merged or in review; this file covers only the runs that need a 
 
 | Run | Minimum | Why |
 |---|---|---|
-| S clip (81 frames, 832x480) | 24 GB (the 4090 peaked at 20.0 GB, all 30 blocks resident) | Weights 2.8 GB F16, cache about 6 GB F16 at 81 frames |
+| S clip (81 frames, 832x480) | 24 GB (the 4090 peaked at 20.0 GB, all 30 blocks resident) | Weights 2.8 GB F16, cache about 11.6 GiB F32 at 81 frames (S runs F32 slots: its inner width is 1536) |
 | Decoder GPU parity, exact lane | any CUDA card | Synthetic decoder, small |
 | Streamed vs resident test | any CUDA card | Tiny model |
 | Renorm device-sync test (#1209) | any CUDA card | Tiny refiner; asserts zero device-to-host syncs |
-| L clip (81 frames) | 80 GB (A100 or H100 80 GB) | Generator 28.6 GB BF16, cache about 27 GB F16 at 81 frames; peak about 60 GB |
+| L clip (81 frames) | 24 GB with block streaming (RTX 4090, defaults: 9 and 81 frames complete); the 80 GB H100 run is the 2026-11-26 reference | Generator 28.6 GB BF16. On the H100 the cache was about 27 GB F16 at 81 frames (peak 79.5 GB). On the 4090 at 81 frames the frame cache is offloaded (25.6 GB F16 on the host, page-locked), peak 23.3 GB, 419 s at #1530 (earlier 928 s measurement at #1521) |
 
-L does not fit a 24 GB card at 81 frames. With block streaming on a 24 GB card, L runs only about 14 latent frames (about 53 pixel
+L runs 81 frames on a 24 GB card with block streaming (RTX 4090, defaults): 419 s at engine `0019bb086` (#1530, 2026-12-03), against an earlier
+928 s measurement at #1521; see [troubleshooting](TROUBLESHOOTING.md) for the cause of that run's frames 16–21 slowdown. 9 frames ran in 140 s with seven recovered out-of-memory retries at #1521. Those are measured results; the L frames were not compared with another build or a reference. The H100 run is the reference for the 80 GB path.
 frames), because the cache is not streamed. That is a fallback, not the target.
 
 Disk: about 50 GB for the seven files, the build and the clips. Host RAM: 64 GB is enough for the loaders.
@@ -63,9 +64,8 @@ Run every step below on the newest `main`, so each step runs on the code under t
 5. Renorm device-sync test (#1209): `run_pod.sh renorm`. The log must show the test as passed, not skipped: it is a CUDA-only fact, so a
    machine without a device skips it and `dotnet test` still exits 0. A skip is not a result; record it as a skip.
 6. S clip: `run_pod.sh clip-s`. Reference from the 4090 run: 93 s total, steps 0.85 to 1.1 s, peak VRAM 20.0 GB, all 30 blocks resident.
-7. L clip: `run_pod.sh clip-l`. It refuses unless the card reports at least 79 GB. The catalog flag `CliDrivable=false` is metadata only; no
-   command reads it, so the CLI is expected to run `fastframes-l`. If it does refuse, that is a finding, not something to work around on a
-   merged branch.
+7. L clip: `run_pod.sh clip-l`. It refuses unless the card reports at least 79 GB. The catalog flag is `CliDrivable=true` for `fastframes-l` (set once an L clip ran through the CLI on an H100). If the CLI refuses,
+   that is a finding, not something to work around on a merged branch.
 
 Each run writes its log and an `nvidia-smi` sample (every 2 s) under `OUT`. `run_pod.sh all` runs steps 1 to 7 in order and stops at the first
 failure; on a card under 79 GB it skips L with a message.

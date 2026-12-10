@@ -1,3 +1,6 @@
+using HartsyInference.Core.Configuration;
+using HartsyInference.Engine.Recipes.Image;
+
 namespace HartsyInference.Engine;
 
 /// <summary>Central registry of every text-encoder / VAE / shared side-model the per-architecture loaders may fetch on demand: one source of truth for canonical filename, download source, SHA-256, and target folder, so architectures that share a component reuse the same file instead of re-downloading.</summary>
@@ -151,7 +154,9 @@ public static class SideModels
         Sha256 = "72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15"
     };
 
-    /// <summary>Qwen3-8B (fp4 mixed) for Flux.2 Klein 9B. "fp4 mixed" is 173 nvfp4 groups plus 76 fp8 and 149 BF16 tensors — no FP4-typed tensor, so it needs no FP4 GEMM: the nvfp4 groups dequantize at load like every other ComfyUI nvfp4 checkpoint. The repo's fp8mixed sibling is larger on disk and still 85 nvfp4 groups, so it is not an improvement.</summary>
+    /// <summary>Qwen3-8B (fp4 mixed): Iris-Z-small's text encoder, and the smallest build of FLUX.2 Klein 9B's and Open Vision Banana 9B's
+    /// that <see cref="Qwen3_8B"/> offers.
+    /// "fp4 mixed" is 173 nvfp4 groups plus 76 fp8 and 149 BF16 tensors — no FP4-typed tensor, so it needs no FP4 GEMM: the nvfp4 groups dequantize at load like every other ComfyUI nvfp4 checkpoint. The repo's fp8mixed sibling is larger on disk and still 85 nvfp4 groups, so it is not an improvement.</summary>
     public static readonly ModelAsset Qwen3_8B_Fp4Mixed = new ModelAsset
     {
         Repo = "Comfy-Org/flux2-klein-9B",
@@ -161,6 +166,59 @@ public static class SideModels
         Role = "text encoder",
         Sha256 = "bbf16f981d98e16d080c566134814c4e9f6aadd0d0e1383c60bc44ba939d760d"
     };
+
+    /// <summary>Qwen3-8B with every projection in per-tensor FP8 (NVIDIA's ModelOpt build of the official Apache-2.0 <c>Qwen/Qwen3-8B</c>,
+    /// ungated): the text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B. Two shards, pinned to one commit. Its
+    /// activation and KV-cache scales are for a quantized-activation runtime and are not used (TextEncoderQuantNormalizer).</summary>
+    public static readonly SideModelSet Qwen3_8B_Fp8 = SideModelSet.Sharded(
+        "nvidia/Qwen3-8B-FP8", "2cebc4c89e25abc17668c81b01dceaf3d8b914d5", "text_encoders", "Qwen3-8B-FP8", "text encoder",
+        ("model-00001-of-00002.safetensors", "03c026459da42bd970a6c4de97a14eb11f1d43919385d3e6fed4f184d4fc01af"),
+        ("model-00002-of-00002.safetensors", "ced8702ab6910fbef00ace38d8aa756b7511e5863cf48d5aa3e23213c34fe04b"));
+
+    /// <summary>Layer 6's three MLP projections of Qwen3-8B in bf16, cut out of the official <c>Qwen/Qwen3-8B</c> (Apache-2.0, ungated) by
+    /// byte range. That MLP writes the massive activation of the first token; in bf16 it keeps that row as the reference has it.</summary>
+    public static readonly ModelAsset Qwen3_8B_Layer6MlpBf16 = new ModelAsset
+    {
+        Repo = "Qwen/Qwen3-8B",
+        RepoPath = "model-00001-of-00005.safetensors",
+        Revision = "b968826d9c46dd6066d109eabc6255188de91218",
+        Tensors =
+        [
+            "model.layers.6.mlp.gate_proj.weight",
+            "model.layers.6.mlp.up_proj.weight",
+            "model.layers.6.mlp.down_proj.weight",
+        ],
+        TargetSubdir = "text_encoders",
+        // Its own folder: beside the FP8 shards, a folder-based load of them would take it in by name order.
+        TargetName = "Qwen3-8B-Layer6-MLP-BF16/qwen3-8b-layer6-mlp-bf16.safetensors",
+        Role = "text encoder",
+        Sha256 = "8ab8ae8526710d2f4e1debf956f2b196e6d8ffb785ef6d4f5cedee6b5e191986"
+    };
+
+    /// <summary><see cref="Qwen3_8B_Fp8"/> with <see cref="Qwen3_8B_Layer6MlpBf16"/> loaded over it: the same two shards, and layer
+    /// 6's MLP in bf16 in place of their FP8 one.</summary>
+    public static readonly SideModelSet Qwen3_8B_Fp8Layer6Bf16 = Qwen3_8B_Fp8.WithOverride(Qwen3_8B_Layer6MlpBf16);
+
+    /// <summary>The Qwen3-8B text encoder of FLUX.2 Klein 9B and Open Vision Banana 9B, by the value of
+    /// <c>numerics.flux2Qwen8bEncoder</c>: <c>fp8</c> (<see cref="Qwen3_8B_Fp8"/>, the default), <c>fp8-l6bf16</c>
+    /// (<see cref="Qwen3_8B_Fp8Layer6Bf16"/>) or <c>fp4mixed</c> (<see cref="Qwen3_8B_Fp4Mixed"/>, which an install that holds
+    /// only it keeps).</summary>
+    public static readonly SideModelChoice Qwen3_8B = new SideModelChoice
+    {
+        Name = "Qwen3-8B text encoder",
+        Setting = EngineKnobs.Flux2Qwen8bEncoder,
+        Builds =
+        [
+            new SideModelBuild("fp8", Qwen3_8B_Fp8),
+            new SideModelBuild("fp8-l6bf16", Qwen3_8B_Fp8Layer6Bf16),
+            new SideModelBuild("fp4mixed", SideModelSet.Of(Qwen3_8B_Fp4Mixed)),
+        ],
+        LegacyValue = "fp4mixed",
+        LegacyCost = "Its NVFP4 projections are less precise than FP8 ones, and the prompt features move with them.",
+    };
+
+    /// <summary>Every side model that has more than one build.</summary>
+    public static readonly IReadOnlyList<SideModelChoice> Choices = [Qwen3_8B];
 
     /// <summary>Qwen3-VL-8B-Instruct (fp8_scaled) — Ideogram 4's sole text encoder (taps 13 decoder layers, rope θ=5e6); distinct from the base Qwen3-8B Flux.2 Klein uses, saved under Ideogram4/ to sit apart.</summary>
     public static readonly ModelAsset Qwen3VL_8B = new ModelAsset
@@ -343,6 +401,17 @@ public static class SideModels
         Sha256 = "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba"
     };
 
+    /// <summary>Ovis-Image's text encoder: the Ovis2.5-2B language tower (Qwen3-1.7B, <c>model.*</c> keys; the vision tower and visual tokenizer in the same file are not read). BF16, Apache-2.0, Comfy-Org's split of AIDC-AI/Ovis2.5-2B.</summary>
+    public static readonly ModelAsset OvisTextEncoder = new ModelAsset
+    {
+        Repo = "Comfy-Org/Ovis-Image",
+        RepoPath = "split_files/text_encoders/ovis_2.5.safetensors",
+        TargetSubdir = "text_encoders",
+        TargetName = "ovis_2.5.safetensors",
+        Role = "text encoder",
+        Sha256 = "f453ee5e7a25cb23cf2adf7aae3e5b405f22097cb67f2cfcca029688cb3f740d"
+    };
+
     /// <summary>Flux.1 VAE — shared by Flux.1, Z-Image, and Chroma.</summary>
     public static readonly ModelAsset FluxAe = new ModelAsset
     {
@@ -469,6 +538,18 @@ public static class SideModels
         TargetName = "QwenImage/qwen_image_vae.safetensors",
         Role = "vae",
         Sha256 = "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+    };
+
+    /// <summary>Qwen-Image-Layered's VAE (Comfy-Org repack of Qwen/Qwen-Image-Layered, Apache-2.0): the Qwen-Image VAE with four-channel
+    /// (RGBA) encoder input and decoder output. It is not interchangeable with <see cref="QwenImageVae"/>, whose head is RGB.</summary>
+    public static readonly ModelAsset QwenImageLayeredVae = new ModelAsset
+    {
+        Repo = "Comfy-Org/Qwen-Image-Layered",
+        RepoPath = "split_files/vae/qwen_image_layered_vae.safetensors",
+        TargetSubdir = "VAE",
+        TargetName = "QwenImage/qwen_image_layered_vae.safetensors",
+        Role = "vae",
+        Sha256 = "c5320595fc61859ccdd0282184208f7b781c983b8ce4c6bc3e7723a807d3d28d"
     };
 
     /// <summary>Qwen3-VL-8B (int8_convrot) as repackaged for Qwen-Image 2.1. The exact file SwarmUI core downloads
@@ -629,6 +710,18 @@ public static class SideModels
         Sha256 = "6de92e3a862acd287e08b024ac90f0783a8635451b728721a33ff03565bcb2bb"
     };
 
+    /// <summary>HunyuanVideo-1.5 VAE (fp32 diffusers file, 5.04 GB) as the MovieRoll reference loads it (<c>vae/</c> of <c>tencent/HunyuanVideo-1.5</c>).
+    /// The hash is the LFS object id from the repo's public metadata; the repo is not gated.</summary>
+    public static readonly ModelAsset MovieRollVae = new ModelAsset
+    {
+        Repo = "tencent/HunyuanVideo-1.5",
+        RepoPath = "vae/diffusion_pytorch_model.safetensors",
+        TargetSubdir = "HunyuanVideo-1.5/vae",
+        TargetName = "diffusion_pytorch_model.safetensors",
+        Role = "vae",
+        Sha256 = "2609ed7033c052fdf164afcac71e8a7c82afccdbb001d673444a72f194fbb918"
+    };
+
     /// <summary>HunyuanVideo 3D causal VAE (bf16) — Comfy-Org's standard HunyuanVideo repack; shared architecture with Kandinsky-5 Video's bundled diffusers VAE.</summary>
     public static readonly ModelAsset HunyuanVideoVae3D = new ModelAsset
     {
@@ -766,6 +859,52 @@ public static class SideModels
         Sha256 = null
     };
 
+    // ── Ming-Image 0.2 Design (Comfy-Org/Ming-Image, MIT, ungated). Each hash is the manifest's; the resolver identifies a file by it. ──
+
+    /// <summary>Ming-Image 0.2 Design transformer, int8 ConvRot: the build SwarmUI pairs with the int8 text encoder.</summary>
+    public static readonly ModelAsset MingImageDit02DesignInt8 = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "diffusion_models/" + MingImageManifest.Dit02DesignInt8ConvRot.FileName,
+        TargetSubdir = "Stable-Diffusion/Ming-Image",
+        TargetName = MingImageManifest.Dit02DesignInt8ConvRot.FileName,
+        Role = "transformer",
+        Sha256 = MingImageManifest.Dit02DesignInt8ConvRot.Sha256,
+    };
+
+    /// <summary>Ming-Image 0.2 Ling-mini-2.0 text encoder (with connector, projectors and embedded tokenizer), int8 ConvRot.</summary>
+    public static readonly ModelAsset MingImageTextEncoder02Int8ConvRot = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "text_encoders/" + MingImageManifest.TextEncoder02Int8ConvRot.FileName,
+        TargetSubdir = "text_encoders",
+        TargetName = "Ming-Image/" + MingImageManifest.TextEncoder02Int8ConvRot.FileName,
+        Role = "text encoder",
+        Sha256 = MingImageManifest.TextEncoder02Int8ConvRot.Sha256,
+    };
+
+    /// <summary>Ming-Image 0.2 Ling-mini-2.0 text encoder, w4a8.</summary>
+    public static readonly ModelAsset MingImageTextEncoder02W4A8 = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "text_encoders/" + MingImageManifest.TextEncoder02W4A8.FileName,
+        TargetSubdir = "text_encoders",
+        TargetName = "Ming-Image/" + MingImageManifest.TextEncoder02W4A8.FileName,
+        Role = "text encoder",
+        Sha256 = MingImageManifest.TextEncoder02W4A8.Sha256,
+    };
+
+    /// <summary>Ming-Image VAE: the Qwen-Image VAE with a 4-channel decoder head, shared by both releases.</summary>
+    public static readonly ModelAsset MingImageVae = new ModelAsset
+    {
+        Repo = MingImageManifest.Repository,
+        RepoPath = "vae/" + MingImageManifest.Vae.FileName,
+        TargetSubdir = "VAE",
+        TargetName = "Ming-Image/" + MingImageManifest.Vae.FileName,
+        Role = "vae",
+        Sha256 = MingImageManifest.Vae.Sha256,
+    };
+
     // ── CLIP-Vision (folder = "ClipVision") ──
 
     /// <summary>CLIP-ViT-H/14 image encoder used by IP-Adapter SDXL standard + Plus; the canonical version from the
@@ -791,4 +930,15 @@ public static class SideModels
         Role = "clip vision",
         Sha256 = "1fee501deabac72f0ed17610307d7131e3e9d1e838d0363aa3c2b97a6e03fb33"
     };
+
+    /// <summary><paramref name="assets"/> with each of <see cref="Choices"/> listed as the build in use
+    /// (<see cref="SideModelChoice.Selected"/>): the default build's files are replaced by another build's when that one is.</summary>
+    public static IReadOnlyList<ModelAsset> Selected(IReadOnlyList<ModelAsset> assets)
+    {
+        foreach (SideModelChoice choice in Choices)
+        {
+            assets = choice.Apply(assets);
+        }
+        return assets;
+    }
 }

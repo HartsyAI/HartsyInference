@@ -1,0 +1,36 @@
+Third-party material in this folder
+
+1. Open Vision Banana, https://github.com/OpenVisionBanana/OpenVisionBanana, commit d457d3f7fe3a871d757956167ed552a1b4762ad8
+
+   The files in this folder were transcribed from the release's evaluation code and modified (rewritten in C#,
+   restructured); its prompts, palettes and constants are carried as data:
+
+   OvbPrompts.cs           common/semseg/diversify.py, evaluation/*/inference_*.py prompts, README prompts,
+                           common/instanceseg/prompts.py (BASE_TEMPLATES, ORDER_NUMBERING_LR, build_draw_prompt),
+                           common/instanceseg/instance_palette_named.json (names and colours, separation order of
+                           common/instanceseg/colors.py)
+   OvbPalette.cs           common/semseg/palette_200.json
+   OvbLegend.cs            common/semseg/diversify.py
+   OvbDecoder.cs           common/semseg/diversify.py, common/surface_normal_encoding.py, evaluation/semseg,
+                           evaluation/depth and evaluation/refseg decoders
+   OvbInstances.cs,        evaluation/instanceseg/postprocess.py (snap_rgb, fill_gaps, refine_grabcut, decode_and_refine),
+   OvbInstanceSettings.cs  evaluation/instanceseg/decode.py (decode_instances),
+                           evaluation/instanceseg/inference_flux2_klein_instanceseg.py (defaults)
+
+   The release's LICENSE (OVB-LICENSE.txt, verbatim, sha256
+   5c1e873c498091068f64bcce08a111d42a508b67a2bad074439b60ededd0997f) states that its source code is released under the
+   Apache License, Version 2.0; that text is LICENSE-Apache-2.0.txt (taken verbatim from OpenCV 4.10.0's LICENSE, which is
+   the unmodified Apache-2.0 text). The release ships no NOTICE file, and the source files named above carry no copyright lines.
+   The model weights are not part of this code and keep the FLUX Non-Commercial License that OVB-LICENSE.txt names.
+
+2. Pillow 13.0.0, https://github.com/python-pillow/Pillow, tag 13.0.0
+
+   OvbDecoder.cs           NearestResize reproduces ImagingScaleAffine (src/libImaging/Geometry.c) and the NEAREST
+                           branch of _resize (src/_imaging.c)
+
+   Copyright © 1997-2011 by Secret Labs AB
+   Copyright © 1995-2011 by Fredrik Lundh and contributors
+   Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+   MIT-CMU License: PILLOW-LICENSE.txt (the repository's LICENSE, verbatim, sha256
+   15181e7363dca9aed78b79bebebc7fde7f1814b8bd311ea3b87ae8ccadfc185b).

@@ -47,7 +47,9 @@ public static partial class HunyuanVideo15Prompt
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(prompt);
-        string text = $"<|im_start|>system\n{SystemPrompt}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n";
+        // The reference fills the template with one space for an empty prompt (apply_text_to_template, prevent_empty_text), so an empty prompt is a token longer.
+        string content = prompt.Length == 0 ? " " : prompt;
+        string text = $"<|im_start|>system\n{SystemPrompt}<|im_end|>\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n";
         int[] full = tokenizer.EncodeExact(text, ChatSpecialTokens);
         int crop = FindCropStart(full, tokenizer);
         int length = Math.Min(full.Length, MaxTextTokens + crop);
@@ -98,6 +100,16 @@ public static partial class HunyuanVideo15Prompt
         StringBuilder text = new();
         foreach (string span in texts) text.Append("Text \"").Append(span).Append("\". ");
         return text.ToString();
+    }
+
+    /// <summary>The ByT5 token ids of <paramref name="prompt"/>'s glyph text (<see cref="FormatGlyphText"/>), or null when it quotes nothing. Like the reference's
+    /// <c>truncation=True</c> at <see cref="ByT5MaxTokens"/>, a longer glyph text is cut and still ends on the end-of-sequence token.</summary>
+    public static int[]? GlyphTokenIds(string? prompt)
+    {
+        string? glyphText = FormatGlyphText(prompt);
+        if (glyphText is null) return null;
+        int[] tokens = ByT5Tokenizer.Encode(glyphText);
+        return tokens.Length <= ByT5MaxTokens ? tokens : [.. tokens[..(ByT5MaxTokens - 1)], ByT5Tokenizer.EosId];
     }
 
     // Python's re: '.' stops at a newline and '*?' is lazy; findall returns group 1 or group 2 depending on the alternative that matched.

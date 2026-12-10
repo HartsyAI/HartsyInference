@@ -13,43 +13,57 @@ public static class TorchCompatibleNoise
     /// <summary>Noise for <paramref name="shape"/> from <paramref name="seed"/>, as <c>torch.randn(shape, dtype=float32)</c>
     /// after <c>torch.manual_seed(seed)</c> would fill it. The caller disposes the tensor.</summary>
     /// <exception cref="ArgumentOutOfRangeException">The shape holds 1 to 15 elements.</exception>
-    public static Tensor Randn(TensorShape shape, long seed)
+    public static Tensor Randn(TensorShape shape, long seed) => new Stream(seed).Randn(shape);
+
+    /// <summary>One seeded generator that keeps its state between draws, as a <c>torch.Generator</c> passed to several <c>torch.randn</c> calls does: each
+    /// draw continues the Mersenne Twister stream where the last one stopped. A sampler that draws a noise tensor per chunk from one generator (MovieRoll's
+    /// rolling loop) matches the reference only through this; reseeding per draw (<see cref="Randn(TensorShape, long)"/>) gives different noise from the
+    /// second draw on.</summary>
+    public sealed class Stream
     {
-        Tensor noise = new Tensor(shape, DType.F32);
-        Span<float> values = noise.AsSpan<float>();
-        int count = values.Length;
-        if (count is > 0 and < 16)
-        {
-            noise.Dispose();
-            throw new ArgumentOutOfRangeException(nameof(shape), count,
-                "torch takes a different serial path below 16 float32 elements and this port does not implement it.");
-        }
+        private readonly MersenneTwister19937 _rng;
 
-        // torch seeds its mt19937 with the seed's low 32 bits.
-        MersenneTwister19937 rng = new((uint)(seed & 0xFFFFFFFFL));
-        for (int i = 0; i < count; i++)
-        {
-            values[i] = NextUniform(rng);
-        }
+        /// <summary>A generator seeded as <c>torch.Generator().manual_seed(seed)</c>.</summary>
+        public Stream(long seed) => _rng = new MersenneTwister19937((uint)(seed & 0xFFFFFFFFL));
 
-        int blockEnd = count - 15;
-        for (int i = 0; i < blockEnd; i += 16)
+        /// <summary>The next noise tensor of <paramref name="shape"/> from the stream, as <c>torch.randn(shape, generator=g, dtype=float32)</c>. The caller disposes it.</summary>
+        /// <exception cref="ArgumentOutOfRangeException">The shape holds 1 to 15 elements.</exception>
+        public Tensor Randn(TensorShape shape)
         {
-            BoxMullerBlock(values.Slice(i, 16));
-        }
-
-        if (count % 16 != 0)
-        {
-            // torch redraws the final 16 values from the stream rather than reusing the ones above.
-            Span<float> tail = values.Slice(count - 16, 16);
-            for (int k = 0; k < 16; k++)
+            Tensor noise = new Tensor(shape, DType.F32);
+            Span<float> values = noise.AsSpan<float>();
+            int count = values.Length;
+            if (count is > 0 and < 16)
             {
-                tail[k] = NextUniform(rng);
+                noise.Dispose();
+                throw new ArgumentOutOfRangeException(nameof(shape), count,
+                    "torch takes a different serial path below 16 float32 elements and this port does not implement it.");
             }
-            BoxMullerBlock(tail);
-        }
 
-        return noise;
+            for (int i = 0; i < count; i++)
+            {
+                values[i] = NextUniform(_rng);
+            }
+
+            int blockEnd = count - 15;
+            for (int i = 0; i < blockEnd; i += 16)
+            {
+                BoxMullerBlock(values.Slice(i, 16));
+            }
+
+            if (count % 16 != 0)
+            {
+                // torch redraws the final 16 values from the stream rather than reusing the ones above.
+                Span<float> tail = values.Slice(count - 16, 16);
+                for (int k = 0; k < 16; k++)
+                {
+                    tail[k] = NextUniform(_rng);
+                }
+                BoxMullerBlock(tail);
+            }
+
+            return noise;
+        }
     }
 
     /// <summary>A uniform in [0, 1) from the top 24 bits of the next 32-bit output, as torch's float32 distribution.</summary>

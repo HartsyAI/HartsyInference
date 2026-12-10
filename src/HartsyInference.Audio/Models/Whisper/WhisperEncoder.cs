@@ -28,9 +28,8 @@ namespace HartsyInference.Audio.Models.Whisper;
 /// <c>head_dim^(-0.5)</c> on QK^T. We use the standard form via
 /// <see cref="IBackend.ScaledDotProductAttention"/> and the weights load unchanged.</para>
 ///
-/// <para><b>Key projection has no bias</b>: HF safetensors omit
-/// <c>self_attn.k_proj.bias</c>; <see cref="WhisperOps.ProjectLinear"/> handles a null
-/// bias by skipping the broadcast-add.</para></remarks>
+/// <para><b>Key projection has no bias</b> in Whisper: HF safetensors omit <c>self_attn.k_proj.bias</c>, and the
+/// shared layer applies one only when a checkpoint stores it (Qwen3-ASR's audio tower does).</para></remarks>
 public sealed unsafe class WhisperEncoder : IDisposable
 {
     private readonly WhisperConfig _cfg;
@@ -264,7 +263,8 @@ public sealed unsafe class WhisperEncoder : IDisposable
     }
 }
 
-/// <summary>Single Whisper encoder block: pre-norm self-attention → residual → pre-norm MLP → residual; identical structure to GPT-2 / CLIP — Whisper diverges only in the lack of a key bias and (in OpenAI's reference) the split Q/K scaling, both handled at the projection / SDPA level.</summary>
+/// <summary>Single Whisper encoder block: pre-norm self-attention, residual, pre-norm MLP, residual (the GPT-2 / CLIP structure).
+/// A key bias is applied only when the checkpoint stores one (Whisper has none; Qwen3-ASR's audio tower does).</summary>
 internal sealed unsafe class WhisperEncoderLayer
 {
     private readonly WhisperConfig _cfg;
@@ -274,6 +274,7 @@ internal sealed unsafe class WhisperEncoderLayer
     private Tensor? _qWeight;
     private Tensor? _qBias;
     private Tensor? _kWeight;
+    private Tensor? _kBias;
     private Tensor? _vWeight;
     private Tensor? _vBias;
     private Tensor? _outWeight;
@@ -289,28 +290,32 @@ internal sealed unsafe class WhisperEncoderLayer
 
     public WhisperEncoderLayer(WhisperConfig cfg) { _cfg = cfg; }
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix)
+    /// <summary>Loads the block; norms and biases are cast to F32. With <paramref name="keepMatrixDType"/> the six projection matrices are
+    /// used as given (a 16-bit tensor stays 16-bit and the backend's Linear widens it), else they are cast to F32 too.</summary>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix, bool keepMatrixDType = false)
     {
+        Tensor Matrix(string key) => keepMatrixDType ? weights[key] : WhisperOps.EnsureF32(weights[key]);
         _attnLnWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn_layer_norm.weight"]);
         _attnLnBias = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn_layer_norm.bias"]);
-        _qWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.q_proj.weight"]);
+        _qWeight = Matrix($"{prefix}.self_attn.q_proj.weight");
         _qBias = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.q_proj.bias"]);
-        _kWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.k_proj.weight"]);
-        // k_proj has no bias in Whisper.
-        _vWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.v_proj.weight"]);
+        _kWeight = Matrix($"{prefix}.self_attn.k_proj.weight");
+        // Whisper's k_proj has no bias; descendants that ship one (Qwen3-ASR's audio tower) get it applied.
+        _kBias = weights.TryGetValue($"{prefix}.self_attn.k_proj.bias", out Tensor? kBias) ? WhisperOps.EnsureF32(kBias) : null;
+        _vWeight = Matrix($"{prefix}.self_attn.v_proj.weight");
         _vBias = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.v_proj.bias"]);
-        _outWeight = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.out_proj.weight"]);
+        _outWeight = Matrix($"{prefix}.self_attn.out_proj.weight");
         _outBias = WhisperOps.EnsureF32(weights[$"{prefix}.self_attn.out_proj.bias"]);
         _attn = new AttentionLayer(
             new AttentionLayerConfig { Heads = _cfg.NumHeads, KvHeads = _cfg.NumHeads, HeadDim = _cfg.HeadDim, ComputeDType = DType.F32 },
             new AttentionLayerWeights
             {
-                Query = _qWeight, QueryBias = _qBias, Key = _kWeight, Value = _vWeight, ValueBias = _vBias, Output = _outWeight, OutputBias = _outBias,
+                Query = _qWeight, QueryBias = _qBias, Key = _kWeight, KeyBias = _kBias, Value = _vWeight, ValueBias = _vBias, Output = _outWeight, OutputBias = _outBias,
             });
 
-        _fc1Weight = WhisperOps.EnsureF32(weights[$"{prefix}.fc1.weight"]);
+        _fc1Weight = Matrix($"{prefix}.fc1.weight");
         _fc1Bias = WhisperOps.EnsureF32(weights[$"{prefix}.fc1.bias"]);
-        _fc2Weight = WhisperOps.EnsureF32(weights[$"{prefix}.fc2.weight"]);
+        _fc2Weight = Matrix($"{prefix}.fc2.weight");
         _fc2Bias = WhisperOps.EnsureF32(weights[$"{prefix}.fc2.bias"]);
 
         _finalLnWeight = WhisperOps.EnsureF32(weights[$"{prefix}.final_layer_norm.weight"]);
@@ -361,6 +366,7 @@ internal sealed unsafe class WhisperEncoderLayer
         if (_qWeight is not null) yield return _qWeight;
         if (_qBias is not null) yield return _qBias;
         if (_kWeight is not null) yield return _kWeight;
+        if (_kBias is not null) yield return _kBias;
         if (_vWeight is not null) yield return _vWeight;
         if (_vBias is not null) yield return _vBias;
         if (_outWeight is not null) yield return _outWeight;

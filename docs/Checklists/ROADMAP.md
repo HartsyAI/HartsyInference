@@ -28,6 +28,7 @@ collectives are described in [MULTI_GPU.md](../MULTI_GPU.md). Remaining work:
 Benchmark infrastructure already exists in [benchmarks](../../benchmarks/README.md).
 
 - [ ] Refresh matched baselines across consumer, Ada, A100, and Hopper hardware.
+- [ ] Flux-family presets without a pooled vector (LongCat-Image, Ovis-Image) run the F32 block loop because the damped F16 loop goes non-finite on the released LongCat weights at sigma 0.85 and below (finite at 0.9 and above, deterministic, about 1.6x faster per forward when it works); the overflowing tensor is not found ([TROUBLESHOOTING](TROUBLESHOOTING.md)).
 - [ ] General/packed variable-length attention; audit existing attention paths before designing another kernel.
 - [ ] `flash_attn_f16` at head dim 256 runs 122 TFLOPS on a 4090 (2.93 ms at Ideogram 4's 18×4400² shape) against
   FlashAttention-2's 143: every warp stalls through its softmax phase at once. Next rung is a warp ping-pong (FA3-style)
@@ -79,6 +80,10 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] W8A8: meet the existing end-to-end quality gate (SmoothQuant previously failed SSIM 0.95).
   Investigate grouped-K, mixed-precision layer selection, or timestep-aware calibration; do not weaken the gate.
 - [ ] Extend low-VRAM GGUF to unsupported formats/models; basic diffusion GGUF wiring already exists.
+- [ ] A LoRA adjunct ignores its base weight's `Tensor.Fp8ScaleFactor`: `LowRankAdjunctGemm.Accumulate` adds the
+  delta unscaled, so on a weight an F16 loop damps (`numerics.ditF16`, a LoRA that cannot merge into the base) the
+  delta would be too strong by the inverse of the damp (32 times at 1/32) relative to the base product, on CUDA and
+  Vulkan. Inferred from the code, not run.
 - [ ] Quantized KV beyond existing F16 storage; distinguish storage precision from paged-cache integration.
 - [ ] MMQ-style quantized prefill and missing fused dequant/GEMV variants; several common variants already ship.
 - [ ] IQ1/IQ2/IQ3 codec coverage: inspect the registry for the exact missing formats.
@@ -124,6 +129,10 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Wan 2.2 TI2V-5B to ComfyUI parity (warm 6.6 s vs 4.5 s at 512×320, 25 f, 20 steps on a 4090). The gap is the
   denoise: GEMMs already run near the card's F16 rate, and ~1.5 s per generation is per-op glue across ~330 ops per
   block forward. `WanVideoTransformer` has no step-graph capture yet; that is the next rung.
+- [ ] H3-Image-to-Splat past ring 1: the orbit preset (`hartsy video --preset h3-splat-orbit`) runs, but the VGGT-1B
+  camera solve, a splat rasteriser, 3DGS training, guided rings 2 to 4 and the Stage 2 polish are not ported
+  ([H3_IMAGE_TO_SPLAT.md](../Research/H3_IMAGE_TO_SPLAT.md)). On hold: the DA3 camera-pose check failed on 2026-12-09
+  ([plan and result](../Research/H3_SPLAT_HALF_PLAN.md)).
 - [ ] Pixel-space tiled VAE encode: reproduce the documented BF16 CUDA crash at 1536² SDXL img2img.
   VaeTiledEncoder exists but production wiring was reverted; a source-only dtype fix is not a working feature.
 
@@ -144,9 +153,10 @@ Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_I
   `IInferenceEngine.Recipes`, speech and transcription recipes.
 
 - [ ] 3D and world-model UI extensions, thin over Engine.
-- [ ] Swarm surfaces for vision outputs (metric depth, geometry, pose, matting, face, tracking) and frame
+- [ ] Swarm surfaces for vision outputs (geometry, pose, matting, face, tracking) and frame
   interpolation. These were deferred on 2026-11-01: the [Comfy-Org rollout](COMFY_ORG_ROLLOUT.md) ships them through
-  CLI and HTTP API first.
+  CLI and HTTP API first. Metric depth is the one exception (2026-12-03): the extension's `HartsyInferenceMetricDepth`
+  route runs Depth Pro 2 on one image (extension PR #63); multi-view and video depth stay CLI and API.
 - [ ] Validate package/extension compatibility for newly exposed features; H3 gates live in video status.
 
 ## 9. CLI / API
@@ -203,7 +213,7 @@ with its first consumer and is removed here once it ships.
   - bounded per-frame streaming with cancellation and cleanup;
   - the OpenCV camera convention;
   - `.npy`/JSON for the CLI and base64 arrays for the API.
-- [ ] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers`.
+- [x] Layered image output: `ImageFeatures.LayeredOutput` plus a nullable `ImageResult.Layers` (Qwen-Image-Layered, #1677 and #1681; run status in `MODEL_STATUS_IMAGE.md`).
   - Layers run back to front with straight alpha; `Rgb`/`Alpha` stay the composite.
   - Resize and crop apply to every layer.
   - Background removal, refiner, recomposite and crop-to-mask are refused.
@@ -234,5 +244,12 @@ with its first consumer and is removed here once it ships.
 - [ ] DINOv3 on the ViT RoPE block: TRELLIS.2, Pixal3D and sam-3d-body (Idol's ViT-H+ is done).
 - [ ] Comfy `comfy_quant` w4a8/w6a8 as W4A16/W6A16 first, plus AWQ `pre_quant_scale` folding: Qwen3.8-27B, the
   Ming-Image text encoder, MiniMax-H3.
-- [ ] A BailingMoeV2 safetensors config factory for `GenericTransformer` + `MoeFeedForward` (the Ming-Image text
+- [x] A BailingMoeV2 safetensors config factory for `GenericTransformer` + `MoeFeedForward` (the Ming-Image text
   encoder).
+
+## 14. Audio front ends
+
+- [ ] Re-run Chatterbox and IndexTTS-2 reference-conditioning parity on real weights. Their recorded `soxr_hq` stand-in figures ([PARITY_VERIFICATION](PARITY_VERIFICATION.md))
+  predate the 2026-11-26 filter, which was measured at the resampler only ([KIM_VOCAL2_SEPARATOR](../Research/KIM_VOCAL2_SEPARATOR.md)). The parity tests and dump
+  scripts they cite are no longer in the tree. `AudioClipCodec.DecodeStereoSoxrHq`, the separator's input resampling from any source rate, uses the same filter and
+  was likewise measured at the resampler only.

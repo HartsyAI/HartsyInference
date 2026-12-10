@@ -44,6 +44,10 @@ public sealed class LongCatAudioProjection : IDisposable
         _contextTokens = contextTokens;
     }
 
+    /// <summary>On the BF16 route the inputs and each linear, norm output are rounded to the BF16 grid: the reference's audio_cond is cast to the
+    /// x_embedder's dtype (avatar DiT line 505), and its nn.Linear and nn.LayerNorm return that dtype. Set by the transformer at load.</summary>
+    public bool Bf16Route { get; set; }
+
     /// <summary>Audio tokens per frame (the reference's <c>context_tokens</c>).</summary>
     public int ContextTokens => _contextTokens;
 
@@ -62,16 +66,16 @@ public sealed class LongCatAudioProjection : IDisposable
         try
         {
             int inFirst = _seqLen * _blocks * _channels, inLatter = _seqLenVf * _blocks * _channels;
-            Tensor p1w = Expect(weights[prefix + "proj1.weight"], [_intermediate, inFirst], prefix + "proj1.weight");
-            Tensor p1b = Expect(LongCatOps.WidenF32(weights, prefix + "proj1.bias", owned), [_intermediate], prefix + "proj1.bias");
-            Tensor pvw = Expect(weights[prefix + "proj1_vf.weight"], [_intermediate, inLatter], prefix + "proj1_vf.weight");
-            Tensor pvb = Expect(LongCatOps.WidenF32(weights, prefix + "proj1_vf.bias", owned), [_intermediate], prefix + "proj1_vf.bias");
-            Tensor p2w = Expect(weights[prefix + "proj2.weight"], [_intermediate, _intermediate], prefix + "proj2.weight");
-            Tensor p2b = Expect(LongCatOps.WidenF32(weights, prefix + "proj2.bias", owned), [_intermediate], prefix + "proj2.bias");
-            Tensor p3w = Expect(weights[prefix + "proj3.weight"], [_contextTokens * _outputDim, _intermediate], prefix + "proj3.weight");
-            Tensor p3b = Expect(LongCatOps.WidenF32(weights, prefix + "proj3.bias", owned), [_contextTokens * _outputDim], prefix + "proj3.bias");
-            Tensor nw = Expect(LongCatOps.WidenF32(weights, prefix + "norm.weight", owned), [_outputDim], prefix + "norm.weight");
-            Tensor nb = Expect(LongCatOps.WidenF32(weights, prefix + "norm.bias", owned), [_outputDim], prefix + "norm.bias");
+            Tensor p1w = CheckpointTensors.Require(weights, "LongCat", prefix + "proj1.weight", [_intermediate, inFirst]);
+            Tensor p1b = CheckpointTensors.RequireF32(weights, "LongCat", prefix + "proj1.bias", owned, [_intermediate]);
+            Tensor pvw = CheckpointTensors.Require(weights, "LongCat", prefix + "proj1_vf.weight", [_intermediate, inLatter]);
+            Tensor pvb = CheckpointTensors.RequireF32(weights, "LongCat", prefix + "proj1_vf.bias", owned, [_intermediate]);
+            Tensor p2w = CheckpointTensors.Require(weights, "LongCat", prefix + "proj2.weight", [_intermediate, _intermediate]);
+            Tensor p2b = CheckpointTensors.RequireF32(weights, "LongCat", prefix + "proj2.bias", owned, [_intermediate]);
+            Tensor p3w = CheckpointTensors.Require(weights, "LongCat", prefix + "proj3.weight", [_contextTokens * _outputDim, _intermediate]);
+            Tensor p3b = CheckpointTensors.RequireF32(weights, "LongCat", prefix + "proj3.bias", owned, [_contextTokens * _outputDim]);
+            Tensor nw = CheckpointTensors.RequireF32(weights, "LongCat", prefix + "norm.weight", owned, [_outputDim]);
+            Tensor nb = CheckpointTensors.RequireF32(weights, "LongCat", prefix + "norm.bias", owned, [_outputDim]);
 
             // Every tensor loaded: release the previous set and take the new one.
             ReleaseOwned();
@@ -113,32 +117,38 @@ public sealed class LongCatAudioProjection : IDisposable
         if (f2 == 0)
             throw new ArgumentException("The latter-frame audio has no rows. A one-latent-frame clip has no latter frames; the DiT must not call this with one.", nameof(audioLatter));
 
-        // proj1 and proj1_vf, each with ReLU (LeakyRelu at slope 0 is ReLU).
-        using Tensor firstLinear = new(new TensorShape(f1, _intermediate), DType.F32);
-        backend.Linear(firstLinear, audioFirst, _proj1W!, _proj1B);
+        // The audio inputs round to the BF16 grid on the BF16 route (the reference's audio_cond cast, avatar DiT line 505).
+        using Tensor? firstRounded = Bf16Route ? LongCatOps.RoundToBf16(backend, audioFirst) : null;
+        using Tensor? latterRounded = Bf16Route ? LongCatOps.RoundToBf16(backend, audioLatter) : null;
+        Tensor first = firstRounded ?? audioFirst, latter = latterRounded ?? audioLatter;
+
+        // proj1 and proj1_vf, each with ReLU (LeakyRelu at slope 0 is ReLU). Each linear's output rounds on the BF16 route; ReLU keeps a BF16 value
+        // on the grid, so the activations need no rounding of their own.
+        using Tensor firstLinear = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(new TensorShape(f1, _intermediate), DType.F32, o => backend.Linear(o, first, _proj1W!, _proj1B)), Bf16Route);
         using Tensor firstAct = new(firstLinear.Shape, DType.F32);
         backend.LeakyRelu(firstAct, firstLinear, 0f);
 
-        using Tensor latterLinear = new(new TensorShape(f2, _intermediate), DType.F32);
-        backend.Linear(latterLinear, audioLatter, _proj1VfW!, _proj1VfB);
+        using Tensor latterLinear = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(new TensorShape(f2, _intermediate), DType.F32, o => backend.Linear(o, latter, _proj1VfW!, _proj1VfB)), Bf16Route);
         using Tensor latterAct = new(latterLinear.Shape, DType.F32);
         backend.LeakyRelu(latterAct, latterLinear, 0f);
 
         // Join along frames, then proj2 with ReLU.
         using Tensor joined = new(new TensorShape(frames, _intermediate), DType.F32);
         backend.Concat(joined, [firstAct, latterAct], 0);
-        using Tensor second = new(joined.Shape, DType.F32);
-        backend.Linear(second, joined, _proj2W!, _proj2B);
+        using Tensor second = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(joined.Shape, DType.F32, o => backend.Linear(o, joined, _proj2W!, _proj2B)), Bf16Route);
         using Tensor secondAct = new(second.Shape, DType.F32);
         backend.LeakyRelu(secondAct, second, 0f);
 
         // proj3 expands each frame to context_tokens · output_dim, read as one row per token, then LayerNorm over output_dim. Linear sizes
         // itself from the weight and the input, so the output takes the per-token shape directly; a Reshape would read it on the host.
-        using Tensor tokens = new(new TensorShape(frames * _contextTokens, _outputDim), DType.F32);
-        backend.Linear(tokens, secondAct, _proj3W!, _proj3B);
-        Tensor output = new(tokens.Shape, DType.F32);
-        backend.LayerNorm(output, tokens, _normW!, _normB!, NormEps);
-        return output;
+        using Tensor tokens = LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(new TensorShape(frames * _contextTokens, _outputDim), DType.F32, o => backend.Linear(o, secondAct, _proj3W!, _proj3B)),
+            Bf16Route);
+        return LongCatOps.RoundOwned(backend,
+            LongCatOps.Fill(tokens.Shape, DType.F32, o => backend.LayerNorm(o, tokens, _normW!, _normB!, NormEps)), Bf16Route);
     }
 
     /// <summary>The loaded weights: matrices as stored, vectors widened; empty before a load.</summary>
@@ -171,13 +181,4 @@ public sealed class LongCatAudioProjection : IDisposable
             throw new ArgumentOutOfRangeException(name, value, $"{name} must be at least 1.");
     }
 
-    private static Tensor Expect(Tensor tensor, long[] shape, string key)
-    {
-        if (tensor.Shape.Rank != shape.Length)
-            throw new InvalidDataException($"{key} must have {shape.Length} dimensions, got {tensor.Shape}.");
-        for (int i = 0; i < shape.Length; i++)
-            if (tensor.Shape[i] != shape[i])
-                throw new InvalidDataException($"{key} must be {string.Join('x', shape)}, got {tensor.Shape}.");
-        return tensor;
-    }
 }

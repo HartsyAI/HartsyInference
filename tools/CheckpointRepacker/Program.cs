@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Runtime;
 using HartsyInference.ModelAssets.BlockScale;
 using HartsyInference.ModelAssets.Nvfp4;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -699,7 +700,7 @@ try
             }
             if (markerLayers.Count > 0)
                 (metadata ??= new(StringComparer.Ordinal))["_quantization_metadata"] = marker.ToJsonString();
-            long inBytes = mergeSources.Sum(f => new FileInfo(f).Length);
+            long inBytes = mergeSources.Sum(LinkedFileLength.Of);
             Console.WriteLine($"Writing {all.Count} tensors from {loaders.Count} file(s) ({Size(inBytes)})"
                 + (castTo is { } t ? $", cast to {t.Name}" : "") + $" to {Path.GetFileName(output)}...");
             payloadSha = SafeTensorsMerger.Write(output, all, castTo, metadata, keeps.Count > 0 || quantKeep.Count > 0 ? Keep : null);
@@ -731,7 +732,7 @@ try
         // Presence, not content: a malformed marker is copied so the loader still refuses it rather than reading ModelOpt.
         if (quantMarker is not null)
             (metadata ??= new(StringComparer.Ordinal))["_quantization_metadata"] = quantMarker;
-        Console.WriteLine($"Rewriting metadata; {Size(new FileInfo(input).Length)} of tensors copied unchanged...");
+        Console.WriteLine($"Rewriting metadata; {Size(LinkedFileLength.Of(input))} of tensors copied unchanged...");
         payloadSha = SafeTensorsWriter.RewriteMetadata(input, output, metadata ?? []);
         using SafeTensorsLoader check = new();
         check.Load(output);
@@ -740,7 +741,7 @@ try
     else
     {
         bool recursive = flags.Contains("--recursive");
-        Console.WriteLine($"Reading {Path.GetFileName(input)} ({Size(new FileInfo(input).Length)})...");
+        Console.WriteLine($"Reading {Path.GetFileName(input)} ({Size(LinkedFileLength.Of(input))})...");
         using PytorchPickleLoader loader = new();
         loader.Load(input, recursive);
         if (loader.SkippedTensorCount > 0 && !flags.Contains("--allow-partial"))
@@ -799,9 +800,9 @@ var manifest = new
     variant,
     component,
     source = new { file = mergeMode ? string.Join(",", mergeSources.Select(Path.GetFileName)) : sourceInfo.Name,
-        bytes = mergeMode ? mergeSources.Sum(f => new FileInfo(f).Length) : sourceInfo.Length,
+        bytes = mergeMode ? mergeSources.Sum(LinkedFileLength.Of) : LinkedFileLength.Of(sourceInfo.FullName),
         sha256 = metadata?.GetValueOrDefault("hartsy.source_sha256") ?? (mergeMode ? "" : Sha256(input)) },
-    sources = mergeMode ? mergeSources.Select(f => new { file = Path.GetFileName(f), bytes = new FileInfo(f).Length }).ToArray() : null,
+    sources = mergeMode ? mergeSources.Select(f => new { file = Path.GetFileName(f), bytes = LinkedFileLength.Of(f) }).ToArray() : null,
     output = new { file = outputInfo.Name, bytes = outputInfo.Length, sha256 = outputSha, payload_sha256 = payloadSha, tensor_count = tensorCount },
     recursive_flatten = flags.Contains("--recursive"),
     stripped_prefix = stripPrefix,
@@ -942,7 +943,7 @@ static int WriteNf4FromFp8(string input, string output, bool force)
             JsonObject manifest = new()
             {
                 ["source"] = Path.GetFullPath(input),
-                ["source_bytes"] = new FileInfo(input).Length,
+                ["source_bytes"] = LinkedFileLength.Of(input),
                 ["output"] = Path.GetFullPath(output),
                 ["output_bytes"] = bytes,
                 ["sha256"] = sha,

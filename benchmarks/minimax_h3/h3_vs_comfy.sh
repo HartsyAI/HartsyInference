@@ -24,7 +24,16 @@ GPU_SMI=${H3_BENCH_GPU:-1}
 # Matches what h3_bench.sh runs, per the user's full-precision-attention decision.
 # --set args, not env: exporting these stopped doing anything at the settings rebuild, so this arm was
 # running production attention while claiming full precision.
-OURS_SET=${H3_VS_COMFY_OURS_SET:-"--set numerics.sageAttn=false --set numerics.sdpaF16=true"}
+#
+# numerics.sdpaF16 is not set: the H3 DiT's attention refuses F16 (F32 storage; the residual reaches ~2.7e6 and |V| has
+# no F16 bound), so the knob no longer reaches its attention and would only narrow the video VAE's. Rounds before that
+# refusal set sdpaF16=true and ran DiT attention on F16 rows (cuDNN saturating or materialized F16); their step times
+# are not comparable with rounds after it, which run the F32 rows.
+OURS_SET=${H3_VS_COMFY_OURS_SET:-"--set numerics.sageAttn=false"}
+case "$OURS_SET" in
+    *numerics.sdpaF16=true*)
+        echo "NOTE: OURS_SET sets numerics.sdpaF16=true; the H3 DiT's attention refuses F16 and runs F32 anyway (only the VAE's attention narrows)." ;;
+esac
 
 mkdir -p "$OUT"
 [ -f "$COMFY_PY" ] || { echo "FATAL: comfy python not found: $COMFY_PY"; exit 1; }

@@ -1,4 +1,8 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Attention;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Numerics;
+using System.Linq;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
@@ -27,6 +31,10 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
     private LongCatAudioProjection? _audioProjection;
 
     private Tensor? _patchW2d, _patchBias;
+    // The BF16 route (a BF16 or INT8 release, with numerics.longcatBf16Residual on): the reference casts the latent, the timestep and the text states to the
+    // x_embedder's dtype, and the patch embedding's output is BF16. The F32 route leaves all four alone.
+    private bool _bf16Route;
+
     private Tensor? _time1W, _time1B, _time2W, _time2B;
     private Tensor? _text1W, _text1B, _text2W, _text2B;
     private Tensor? _finalAdaW, _finalAdaB, _finalW, _finalB;
@@ -46,6 +54,18 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
     /// <summary>The geometry.</summary>
     public LongCatConfig Config => _config;
 
+    /// <summary>Whether the blocks' self-attention may narrow to F16 (see <see cref="LongCatBlock.AllowF16Attention"/>). False by default; set before
+    /// <see cref="LoadWeights"/>, which builds the attention layers.</summary>
+    internal bool AllowF16Attention
+    {
+        get => _blocks.Length > 0 && _blocks[0].AllowF16Attention;
+        set
+        {
+            foreach (LongCatBlock block in _blocks)
+                block.AllowF16Attention = value;
+        }
+    }
+
     /// <summary>Receives named intermediate stages (<c>x_embedder</c>, <c>t_embedder</c>, <c>y_embedder</c>, <c>rope_cos</c>,
     /// <c>blockN.*</c>, <c>final_layer</c>, <c>velocity</c>) when set.</summary>
     public Action<string, Tensor>? Probe { get; set; }
@@ -63,7 +83,8 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
     /// <remarks>All-or-nothing: the new widened copies are collected apart, and the previous ones are released only after every
     /// tensor has loaded. A load that throws releases both sets and leaves the transformer unloaded, so <see cref="Forward"/> refuses
     /// (it never reads a released tensor).</remarks>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    /// <param name="int8Release">True for the per-row INT8 release (see <see cref="LongCatBlock.LoadWeights"/>).</param>
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, bool int8Release = false)
     {
         List<Tensor> previous = _owned;
         List<Tensor> owned = [];
@@ -73,6 +94,7 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
         {
             if (w["x_embedder.proj.weight"].DType == DType.I8)
                 throw new InvalidDataException("The x_embedder projection must be dense; a quantized one has no patchify path.");
+            _bf16Route = EngineKnobs.LongcatBf16Residual.Value && (int8Release || w["x_embedder.proj.weight"].DType == DType.BF16);
             _patchW2d = WanDitOps.Reshape2d(w["x_embedder.proj.weight"], _config.HiddenSize, _config.PatchVector);
             owned.Add(_patchW2d);
             _patchBias = LongCatOps.WidenF32(w, "x_embedder.proj.bias", owned);
@@ -89,7 +111,7 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
             _finalW = w["final_layer.linear.weight"];
             _finalB = LongCatOps.WidenF32(w, "final_layer.linear.bias", owned);
             for (int i = 0; i < _blocks.Length; i++)
-                _blocks[i].LoadWeights(w, $"blocks.{i}", owned);
+                _blocks[i].LoadWeights(w, $"blocks.{i}", owned, int8Release);
             // The avatar projection loads into a local and is swapped in only when the whole load has succeeded. A base checkpoint has no
             // audio_proj keys: nextAudio stays null and the previous projection (if any) is released on the swap.
             if (w.ContainsKey("audio_proj.proj1.weight"))
@@ -97,6 +119,7 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
                 nextAudio = new LongCatAudioProjection(_config.AudioWindow, _config.AudioWindow + _config.AudioVaeScale - 1,
                     _config.AudioBlock, _config.AudioChannel, _config.AudioIntermediateDim, _config.AudioOutputDim, _config.AudioContextTokens);
                 nextAudio.LoadWeights(w, "audio_proj.");
+                nextAudio.Bf16Route = _bf16Route;
             }
         }
         catch
@@ -111,6 +134,10 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
         }
         _owned = owned;
         _loaded = true;
+        int rounded = _blocks.Count(static block => block.Bf16Residual);
+        HartsyInference.Core.Logging.Logs.Info(rounded > 0
+            ? $"LongCat residual sums round to BF16 in {rounded} of {_blocks.Length} blocks (numerics.longcatBf16Residual, int8Release={int8Release})."
+            : $"LongCat residual sums stay F32 (numerics.longcatBf16Residual off, or an F32 release; int8Release={int8Release}).");
         foreach (Tensor stale in previous)
             stale.Dispose();
         LongCatAudioProjection? staleAudio = _audioProjection;
@@ -161,8 +188,11 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
     /// Returns <c>[1, z, T, H, W]</c>.</summary>
     /// <paramref name="audioTokens"/> are the avatar's per-frame audio tokens <c>[frames·contextTokens, audioOutputDim]</c> from
     /// <see cref="ProjectAudio"/>; a checkpoint with audio weights needs them, and a base checkpoint must not get them.
+    /// <paramref name="speakers"/> turns on the avatar's multi-speaker path: the audio tokens then hold every track,
+    /// <c>[frames·tracks·contextTokens, audioOutputDim]</c> (<see cref="LongCatAvatarAudio.JoinTracks"/>), and each block places its noisy
+    /// tokens by its reference attention map. It needs at least one conditioning frame, as the reference does.
     public Tensor Forward(IBackend backend, Tensor latent, Tensor encoder, ReadOnlySpan<float> frameTimesteps, in LongCatConditioning conditioning,
-        int validTextTokens = -1, Tensor? audioTokens = null)
+        int validTextTokens = -1, Tensor? audioTokens = null, LongCatSpeakers? speakers = null, bool blockSparse = false)
     {
         if (!_loaded)
             throw new InvalidOperationException("The transformer has no weights: LoadWeights was never called, or it failed.");
@@ -181,15 +211,29 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
             throw new ArgumentException(
                 $"Give one timestep or one per latent frame ({frames}); got {frameTimesteps.Length}.", nameof(frameTimesteps));
         conditioning.Validate(frames);
+        if (speakers is not null)
+        {
+            if (conditioning.NumCondLatents < 1)
+                throw new ArgumentException("Multi-speaker runs only from an image or as a continuation: it needs a conditioning frame.",
+                    nameof(speakers));
+            RequireSpeakers(speakers, audioTokens, frames, gridH, gridW);
+        }
+        AttentionSegment[] segments = conditioning.AttentionPlan(hw, frames);
+        // The reference keeps a one-frame clip dense. The plan is built before any tensor, so a grid it refuses leaves nothing behind.
+        BlockSparseAttentionOptions[]? sparse = blockSparse && frames > 1
+            ? SparsePlan(backend, segments, hw, gridH, gridW, in conditioning, audioTokens is not null || speakers is not null)
+            : null;
 
         // The caption and timestep embeddings run first: they can throw (a bad validTextTokens), and the patch embedding is the one tensor
         // that would leak on that path.
-        using Tensor timeEmbed = TimestepEmbedding(backend, frameTimesteps, frames);
+        float[]? roundedTimesteps = _bf16Route ? RoundToBf16(frameTimesteps) : null;
+        using Tensor timeEmbed = TimestepEmbedding(backend, roundedTimesteps ?? frameTimesteps, frames);
         Probe?.Invoke("t_embedder", timeEmbed);
         using Tensor text = CaptionEmbedding(backend, encoder, validTextTokens);
         Probe?.Invoke("y_embedder", text);
+        using LongCatSpeakerPass? speakerPass = speakers is null ? null : SpeakerPass(speakers, frames - conditioning.NumCondLatents);
 
-        Tensor hidden = WanDitOps.Patchify(backend, latent, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias);
+        Tensor hidden = PatchEmbed(backend, latent);
         Probe?.Invoke("x_embedder", hidden);
 
         int roperef = conditioning.NumRefLatents > 0 ? conditioning.RefImgIndex + 1 : 0;
@@ -200,27 +244,49 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
             Probe("rope_cos", cos);
             Probe("rope_sin", sin);
         }
-        AttentionSegment[] segments = conditioning.AttentionPlan(hw, frames);
-        LongCatBlockInputs inputs = new(frames, hw, conditioning.NumCondLatents, cos, sin, segments, FrameRowIndex(frames, hw));
+        LongCatBlockInputs inputs = new(frames, hw, conditioning.NumCondLatents, cos, sin, segments, FrameRowIndex(frames, hw), sparse);
 
         Tensor cur = hidden;
         for (int i = 0; i < _blocks.Length; i++)
         {
             BeforeBlockForward?.Invoke(i);
-            Tensor next = _blocks[i].Forward(backend, cur, text, timeEmbed, in inputs, Probe, Probe is null ? "" : $"block{i}", audioTokens);
+            Tensor next = _blocks[i].Forward(backend, cur, text, timeEmbed, in inputs, null, Probe, Probe is null ? "" : $"block{i}", audioTokens,
+                speakerPass);
             cur.Dispose();
             cur = next;
         }
 
         using Tensor finalModulation = LongCatOps.AdaLnProjection(backend, timeEmbed, _finalAdaW!, _finalAdaB);
-        using Tensor modulated = LongCatOps.NormModulate(backend, cur, finalModulation, dim, 0, hw);
+        using Tensor modulated = LongCatOps.NormModulate(backend, cur, finalModulation, dim, 0, hw, _bf16Route);
         cur.Dispose();
+        // The final linear's output stays F32: autocast('cuda', float32) runs it in F32 (checked on CUDA). Its input is rounded above.
         using Tensor projected = new(new TensorShape((long)frames * hw, _finalW!.Shape[0]), DType.F32);
         backend.Linear(projected, modulated, _finalW!, _finalB);
         Probe?.Invoke("final_layer", projected);
         Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, frames / pt, gridH, gridW, _config.PatchSize);
         Probe?.Invoke("velocity", velocity);
         return velocity;
+    }
+
+    /// <summary>The patch embedding. On the BF16 route the latent is rounded before the projection and the output after it, as the reference's
+    /// x_embedder runs on BF16 values and returns a BF16 tensor.</summary>
+    private Tensor PatchEmbed(IBackend backend, Tensor latent)
+    {
+        int dim = _config.HiddenSize;
+        if (!_bf16Route)
+            return WanDitOps.Patchify(backend, latent, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias);
+        using Tensor rounded = LongCatOps.RoundToBf16(backend, latent);
+        Tensor patched = WanDitOps.Patchify(backend, rounded, _config.InChannels, dim, _config.PatchSize, _patchW2d!, _patchBias);
+        return LongCatOps.RoundOwned(backend, patched, on: true);
+    }
+
+    /// <summary>The timesteps as BF16 values (nearest even): the reference casts the timestep to the x_embedder's dtype before its float cast.</summary>
+    private static float[] RoundToBf16(ReadOnlySpan<float> timesteps)
+    {
+        float[] rounded = new float[timesteps.Length];
+        for (int i = 0; i < timesteps.Length; i++)
+            rounded[i] = BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(timesteps[i]));
+        return rounded;
     }
 
     /// <summary>Sinusoidal features (cos then sin, base 10000) of each frame's timestep, then Linear, SiLU, Linear: <c>[frames, adaln]</c>.</summary>
@@ -255,10 +321,30 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
             _config.AudioChannel, _config.AudioVaeScale);
     }
 
+    /// <summary>The per-forward tensors of a multi-speaker pass over <paramref name="noisyFrames"/> noisy frames.</summary>
+    private LongCatSpeakerPass SpeakerPass(LongCatSpeakers speakers, int noisyFrames) =>
+        new(speakers, _config.NumHeads, _config.HeadDim, _config.AudioContextTokens, noisyFrames);
+
+    /// <summary>The masks must sit on this latent's token grid, and the audio tokens must hold every track of every frame.</summary>
+    private void RequireSpeakers(LongCatSpeakers speakers, Tensor? audioTokens, int frames, int gridH, int gridW)
+    {
+        if (_audioProjection is null || audioTokens is null)
+            throw new ArgumentException("Multi-speaker applies to an avatar checkpoint with its audio tokens.", nameof(speakers));
+        if (speakers.GridHeight != gridH || speakers.GridWidth != gridW)
+            throw new ArgumentException($"The speaker masks are on a {speakers.GridHeight}×{speakers.GridWidth} token grid; the latent's is "
+                + $"{gridH}×{gridW}.", nameof(speakers));
+        long rows = (long)frames * speakers.Tracks * _config.AudioContextTokens;
+        if (audioTokens.Shape.Rank != 2 || audioTokens.Shape[0] != rows || audioTokens.Shape[1] != _config.AudioOutputDim)
+            throw new ArgumentException($"The audio tokens of {speakers.Tracks} tracks over {frames} frames are [{rows}, {_config.AudioOutputDim}], "
+                + $"got {audioTokens.Shape}.", nameof(audioTokens));
+    }
+
     private Tensor CaptionEmbedding(IBackend backend, Tensor encoder, int validTextTokens)
     {
         int dim = _config.HiddenSize;
-        Tensor projected = _caches.TextProj(backend, encoder, dim, _text1W!, _text1B, _text2W!, _text2B);
+        // The caption projection's output is BF16 on the BF16 route: the reference's y_embedder runs outside autocast (line 497).
+        // The projection is owned by the cache: it is rounded inside the cache's build, not here, so nothing disposes a cached tensor.
+        Tensor projected = _caches.TextProj(backend, encoder, dim, _text1W!, _text1B, _text2W!, _text2B, _bf16Route);
         int rows = (int)projected.Shape[0];
         int valid = validTextTokens < 0 ? rows : validTextTokens;
         if (valid < 1 || valid > rows)

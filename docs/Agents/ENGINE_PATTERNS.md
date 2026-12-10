@@ -56,6 +56,9 @@ CudaDriverApi.cuLaunchKernel(func, grid, 1, 1, 256, 1, 1, 0, stream, (nint)args,
   verification, an arbitrary local file pays one visible exact-hash pass first.
 - Planning errors and non-bypassable release gates return before backend probing or model construction, and
   execution rechecks planned artifact stamps, so a replaced checkpoint needs a new plan.
+- A recipe may refuse the engine's device for an otherwise valid plan whose checkpoint is on disk
+  (`IVideoDeviceCheck`; `video.memory.weights_do_not_fit`), and asking constructs the backend. A backend that does not
+  construct, or headers that do not read, add no issue, so such a recipe checks again when it loads.
 
 ## Recipe Contract
 - A recipe is the only owner of a family's defaults. `Defaults` (and a video recipe's `Constraints`) are abstract
@@ -123,6 +126,12 @@ filename or metadata in a recipe. `ModelVariantResolver` weighs the evidence in 
    that genuinely have nothing else.
 5. **Default**: the catalog default, with the evidence "no variant signal found".
 
+A fine-tune its base's weights cannot tell apart declares `FineTuneOf`. When structure matches the base and no hint
+picks another variant, the base's children are tried by `ManifestFormats` (the `format` of a `merge_manifest.json`
+beside the shards that lists the probed file in its `shards[].name`, `CheckpointProbe.ManifestFormats`), then by
+`FilenameTokenSets`. A hint naming a fine-tune of another base still gets this base's fine-tune when one matches. Open Vision Banana's release
+folders (`final_models/4B/zeroshot/checkpoint-.../transformer/`) carry no build name, only that manifest.
+
 Each step scans the whole catalog, so every structure rule runs before any metadata rule whatever the catalog order.
 A structure rule whose shape a metadata-identified variant also has must exclude that metadata itself: Wan 2.2
 I2V-14B's rule excludes Animate-2's config, because a repacked Animate-2 without its image branch has the same shape.
@@ -144,6 +153,9 @@ sets `RoutesToFamily`. `ResolvedModelVariant.IsDefinitive` guards anything a fil
   - `FocalLengthPx` applies to `MetricDepth` only. The focal length the model used, given or estimated, comes back in
     `VisionResult.Camera`. Depth Pro 2 views run as one unordered set through its cross-frame attention and share one
     focal length; it takes at most 16 views, and a frame window of at most 16.
+  - Depth Anything 3 takes `Depth` views and a single image: relative depth (`VisionDepthKind.Relative`, larger is farther, one scale across the
+    views), a near-bright `Image` preview, and per view a `Camera` in the source's pixels with the model's own world-to-camera. Views must share
+    one size and are at most 8. The depth confidence it also predicts has no field in `VisionResult`.
   - `FrameWindow`, `FrameOverlap` and `FrameBuffering` apply to `MetricDepth` frames only. Overlap is below the window
     and buffered only. A video without a given focal length keeps the estimate over its first window.
 - **Results.** Structured fields on `VisionResult` are init-only and nullable; existing fields keep their meaning.
@@ -152,6 +164,8 @@ sets `RoutesToFamily`. `ResolvedModelVariant.IsDefinitive` guards anything a fil
   - **Matte:** H×W.
   - **Camera:** intrinsics plus an optional world-to-camera 3×4.
   - **Poses, faces and tracks:** one record each.
+  - **Instances:** one 0/255 mask per instance in `Masks`, and index-aligned `Detections` carrying each instance's class
+    and box.
   - **Multi-view:** one `VisionResult` per view in `Views`.
 - **Streams.** A frame model returns `IAsyncEnumerable<VisionFrameResult>` built with `VisionFrameStream.Run`. The
   producer may run at most `capacity` frames ahead. A model that finishes frames a clip at a time (buffered video

@@ -63,18 +63,10 @@ public sealed unsafe class AceStepPipeline : DiffusionPipelineBase
         Tensor? ergTextEmbeds = null, bool useErgLyric = false, bool useErgDiffusion = false)
     {
         ThrowIfDisposed();
-        bool previous = Backend.HighPrecisionGemm;
-        Backend.HighPrecisionGemm = true;
-        try
-        {
-            return GenerateCore(textEmbeds, lyricIds, durationSeconds, steps, guidance, guidanceMode, sampler, seed, speakerVec,
-                guidanceInterval, guidanceIntervalDecay, minGuidanceScale, omegaScale, guidanceScaleText, guidanceScaleLyric,
-                ossSteps, onProgress, ergTextEmbeds, useErgLyric, useErgDiffusion);
-        }
-        finally
-        {
-            Backend.HighPrecisionGemm = previous;
-        }
+        using ExactGemmScope exact = new(Backend);
+        return GenerateCore(textEmbeds, lyricIds, durationSeconds, steps, guidance, guidanceMode, sampler, seed, speakerVec,
+            guidanceInterval, guidanceIntervalDecay, minGuidanceScale, omegaScale, guidanceScaleText, guidanceScaleLyric,
+            ossSteps, onProgress, ergTextEmbeds, useErgLyric, useErgDiffusion);
     }
 
     private (float[] Left, float[] Right, int SampleRate, int Seed) GenerateCore(

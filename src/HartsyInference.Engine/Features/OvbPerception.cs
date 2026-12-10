@@ -1,5 +1,13 @@
 using HartsyInference.Core.Imaging;
+using HartsyInference.ModelAssets.Registry;
+using HartsyInference.Engine.Variants;
+using HartsyInference.Engine.Registry;
+using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
+using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Vision;
 using HartsyInference.Engine.Vision.OpenVisionBanana;
@@ -13,6 +21,10 @@ namespace HartsyInference.Engine.Features;
 /// the picture back; with several draws it is one of them, not the voted <see cref="Labels"/>.</summary>
 public sealed record OvbSegmentation(IReadOnlyList<string> Classes, byte[] Labels, float[] Agreement, int Width, int Height,
     ImageData Painted, IReadOnlyList<OvbLegendEntry> PaintedLegend);
+
+/// <summary>An instance segmentation by Open Vision Banana: one 0/1 mask per instance of <see cref="Phrase"/> at the photo's size, in
+/// the release decoder's order. <see cref="Painted"/> is the generated picture resized to the photo by nearest neighbour.</summary>
+public sealed record OvbInstanceSegmentation(string Phrase, IReadOnlyList<byte[]> Masks, int Width, int Height, ImageData Painted);
 
 /// <summary>A relative inverse-depth map in <c>[0, 1]</c>, closer is larger, one value per source pixel, row-major.</summary>
 public sealed record OvbDepth(float[] InverseDepth, int Width, int Height, ImageData Painted);
@@ -29,11 +41,50 @@ public static class OvbPerception
     /// <summary>The release's sampling seed, so a run is repeatable.</summary>
     public const int Seed = 0;
 
-    /// <summary>Whether <paramref name="spec"/> is one of the Open Vision Banana catalog entries.</summary>
-    public static bool Handles(ModelSpec spec)
+    /// <summary>Whether <paramref name="spec"/> is Open Vision Banana: one of its catalog entries, or a checkpoint given by path whose
+    /// file is FLUX.2 and resolves to an OVB variant (by its release's merge manifest or its name), whatever the requested id. A
+    /// vision request given only <c>--model-path</c> keeps the default <c>-m clip</c>, so the file decides, not the id.</summary>
+    public static bool Handles(ModelSpec spec) => VariantIdOf(spec) is not null;
+
+    /// <summary>The OVB variant id <paramref name="spec"/> runs as, or null when it is not Open Vision Banana.</summary>
+    internal static string? VariantIdOf(ModelSpec spec)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        return spec.Catalog?.Id is "open-vision-banana-4b" or "open-vision-banana-9b";
+        if (spec.Catalog?.Id is "open-vision-banana-4b" or "open-vision-banana-9b")
+            return spec.Catalog.Id;
+        string? path = spec.LocalPath;
+        if (spec.Modality is not (Modality.Vision or Modality.Image) || string.IsNullOrEmpty(path))
+            return null;
+        // Only a checkpoint the FLUX.2 probe can read: a .safetensors file or a folder. An annotator's .pth or .onnx given by path
+        // never reaches the architecture sniff, which would refuse it.
+        bool safetensors = File.Exists(path) && string.Equals(Path.GetExtension(path), ".safetensors", StringComparison.OrdinalIgnoreCase);
+        if (!safetensors && !Directory.Exists(path))
+            return null;
+        try
+        {
+            if (PipelineFactory.DetectArchitecture(path) != ModelArchitecture.Flux2)
+                return null;
+            // An image spec's own hints (a SwarmUI class id) still apply; a vision spec's requested id names another model.
+            IReadOnlyList<string?> hints = spec.Modality == Modality.Image ? RecipeResolution.HintsFor(spec) : [];
+            ResolvedModelVariant variant = ModelVariantResolver.Resolve(Flux2Variants.Catalog, new ModelVariantEvidence(path, hints));
+            return Flux2Variants.IsOpenVisionBanana(variant) ? variant.Id : null;
+        }
+        catch (Exception ex) when (ex is UnsupportedModelException or IOException or UnauthorizedAccessException or InvalidOperationException
+            or NotSupportedException or ArgumentException or InvalidDataException)
+        {
+            Logs.Debug($"[Open Vision Banana] '{path}' is not routed to the perception tasks: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The image spec a perception task generates with: <paramref name="spec"/> as an image request, and for a checkpoint
+    /// given by path the OVB catalog entry its variant is, so its side models and defaults are the release's.</summary>
+    internal static ModelSpec ImageSpecFor(ModelSpec spec)
+    {
+        string id = VariantIdOf(spec) ?? throw new ArgumentException($"'{spec.Requested}' is not an Open Vision Banana model.", nameof(spec));
+        if (spec.Catalog?.Id == id)
+            return spec with { Modality = Modality.Image };
+        return spec with { Modality = Modality.Image, Requested = id, Catalog = ModelCatalog.Find(id), Variant = id };
     }
 
     /// <summary>Semantic segmentation of <paramref name="image"/> into <paramref name="classes"/>. <paramref name="legends"/> above
@@ -106,6 +157,67 @@ public static class OvbPerception
         byte[] mask = new byte[foreground.Length];
         for (int i = 0; i < mask.Length; i++) mask[i] = foreground[i] != 0 ? (byte)255 : (byte)0;
         return (mask, painted);
+    }
+
+    /// <summary>Every instance of <paramref name="phrase"/> in <paramref name="image"/>, run on <paramref name="spec"/>'s model.</summary>
+    public static async Task<OvbInstanceSegmentation> InstancesAsync(InferenceEngine engine, ModelSpec spec, ImageData image, string phrase,
+        CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        RequireHandled(spec);
+        return await InstancesAsync(Generator(engine, spec), image, phrase, Seed, cancel).ConfigureAwait(false);
+    }
+
+    /// <summary>Instance segmentation through any picture source: the release's default prompt (<c>fixeddraw_32_lr</c>, first
+    /// caption template), one generation, then <see cref="OvbInstances.Run"/> with the release's settings. <paramref name="seed"/>
+    /// seeds both the generation and GrabCut's draws; the release derives the GrabCut seed from dataset ids a photo lacks.</summary>
+    public static async Task<OvbInstanceSegmentation> InstancesAsync(Func<ImageRequest, CancellationToken, Task<ImageResult>> generate,
+        ImageData image, string phrase, int seed, CancellationToken cancel, OvbInstanceSettings? settings = null)
+    {
+        ArgumentNullException.ThrowIfNull(generate);
+        ArgumentNullException.ThrowIfNull(image);
+        string prompt = OvbPrompts.InstanceSegmentation(phrase);
+        ImageResult result = await generate(Request(prompt, image, seed), cancel).ConfigureAwait(false);
+        cancel.ThrowIfCancellationRequested();
+        (byte R, byte G, byte B)[] colors = OvbPrompts.InstanceColors.Select(e => (e.R, e.G, e.B)).ToArray();
+        List<byte[]> masks = OvbInstances.Run(result.Rgb, result.Width, result.Height, image.Rgb, image.Width, image.Height, colors, seed, settings);
+        return new OvbInstanceSegmentation(phrase, masks, image.Width, image.Height, NearestTo(result, image.Width, image.Height));
+    }
+
+    /// <summary>The instances as a <see cref="VisionResult"/>: one 0/255 mask per instance and, index-aligned, one detection per
+    /// instance whose label is the phrase, score 1 (the release scores every instance 1) and box the mask's bounds.</summary>
+    public static VisionResult ToVisionResult(OvbInstanceSegmentation instances)
+    {
+        ArgumentNullException.ThrowIfNull(instances);
+        List<ImageData> masks = new(instances.Masks.Count);
+        List<Detection> detections = new(instances.Masks.Count);
+        foreach (byte[] mask in instances.Masks)
+        {
+            byte[] gray = new byte[mask.Length];
+            int top = int.MaxValue, left = int.MaxValue, bottom = -1, right = -1;
+            for (int i = 0; i < mask.Length; i++)
+            {
+                if (mask[i] == 0)
+                    continue;
+                gray[i] = 255;
+                int y = i / instances.Width, x = i - y * instances.Width;
+                top = Math.Min(top, y);
+                bottom = Math.Max(bottom, y);
+                left = Math.Min(left, x);
+                right = Math.Max(right, x);
+            }
+            masks.Add(VisionMasks.ToImageData(gray, instances.Width, instances.Height));
+            detections.Add(new Detection
+            {
+                Label = instances.Phrase,
+                Score = 1.0,
+                X = bottom < 0 ? 0 : left,
+                Y = bottom < 0 ? 0 : top,
+                Width = bottom < 0 ? 0 : right - left + 1,
+                Height = bottom < 0 ? 0 : bottom - top + 1,
+            });
+        }
+        return new VisionResult { Masks = masks, Detections = detections, Image = instances.Painted };
     }
 
     /// <summary>Relative inverse depth of <paramref name="image"/>.</summary>
@@ -197,8 +309,11 @@ public static class OvbPerception
         Img2Img = new Img2Img { InitImage = image, Mode = Img2ImgMode.Reference },
     };
 
-    private static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec) =>
-        (request, cancel) => engine.Images.GenerateAsync(spec with { Modality = Modality.Image }, request, null, cancel);
+    private static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec)
+    {
+        ModelSpec image = ImageSpecFor(spec);
+        return (request, cancel) => engine.Images.GenerateAsync(image, request, null, cancel);
+    }
 
     private static void RequireHandled(ModelSpec spec)
     {
@@ -212,16 +327,7 @@ public static class OvbPerception
     {
         if (picture.Width == width && picture.Height == height)
             return new ImageData { Rgb = picture.Rgb, Width = width, Height = height };
-        byte[] resized = new byte[(long)width * height * 3];
-        for (int y = 0; y < height; y++)
-        {
-            int sy = Math.Min(picture.Height - 1, (int)((y + 0.5) * picture.Height / height));
-            for (int x = 0; x < width; x++)
-            {
-                int sx = Math.Min(picture.Width - 1, (int)((x + 0.5) * picture.Width / width));
-                Buffer.BlockCopy(picture.Rgb, (sy * picture.Width + sx) * 3, resized, (y * width + x) * 3, 3);
-            }
-        }
+        byte[] resized = OvbDecoder.NearestResize(picture.Rgb, picture.Width, picture.Height, width, height);
         return new ImageData { Rgb = resized, Width = width, Height = height };
     }
 

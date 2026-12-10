@@ -1,3 +1,4 @@
+// Transcribed and modified from Open Vision Banana @ d457d3f (Apache-2.0) and Pillow 13.0.0 (MIT-CMU); see NOTICE in this folder.
 namespace HartsyInference.Engine.Vision.OpenVisionBanana;
 
 /// <summary>Turns Open Vision Banana's painted answer into labels, depth and normals, after the release's evaluation code
@@ -196,6 +197,41 @@ public static class OvbDecoder
             normals[p * 3 + 2] = z / norm;
         }
         return (normals, valid);
+    }
+
+    /// <summary>RGB24 resized by nearest neighbour exactly as PIL's <c>resize(NEAREST)</c> does it (<c>ImagingScaleAffine</c>): the
+    /// source position starts at half a step and ACCUMULATES the step <c>source / target</c> in double, so it can land on the other
+    /// side of an integer than <c>(x + 0.5) * step</c> would. This is how the release brings a painted answer back to the photo's
+    /// size. Same size returns a copy.</summary>
+    internal static byte[] NearestResize(ReadOnlySpan<byte> rgb, int width, int height, int targetWidth, int targetHeight)
+    {
+        CheckRgb(rgb, width, height);
+        if (targetWidth < 1 || targetHeight < 1)
+            throw new ArgumentOutOfRangeException(nameof(targetWidth), $"A target is at least 1x1; got {targetWidth}x{targetHeight}.");
+        if (width == targetWidth && height == targetHeight)
+            return rgb.ToArray();
+        byte[] resized = new byte[(long)targetWidth * targetHeight * 3];
+        int[] columns = new int[targetWidth];
+        double xStep = (double)width / targetWidth, yStep = (double)height / targetHeight;
+        double xo = xStep * 0.5;
+        for (int x = 0; x < targetWidth; x++, xo += xStep)
+        {
+            int xin = xo < 0.0 ? -1 : (int)xo;
+            columns[x] = xin < width ? xin : -1;
+        }
+        double yo = yStep * 0.5;
+        for (int y = 0; y < targetHeight; y++, yo += yStep)
+        {
+            int yin = yo < 0.0 ? -1 : (int)yo;
+            if (yin < 0 || yin >= height)
+                continue;
+            for (int x = 0; x < targetWidth; x++)
+            {
+                if (columns[x] >= 0)
+                    rgb.Slice((yin * width + columns[x]) * 3, 3).CopyTo(resized.AsSpan((y * targetWidth + x) * 3, 3));
+            }
+        }
+        return resized;
     }
 
     private static void CheckRgb(ReadOnlySpan<byte> rgb, int width, int height)

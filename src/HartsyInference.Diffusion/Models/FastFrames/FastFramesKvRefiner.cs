@@ -33,6 +33,7 @@ public sealed class FastFramesKvRefiner : IDisposable
     private readonly List<Tensor> _owned = [];
     private Tensor _tEmbed0W = null!, _tEmbed0B = null!, _tEmbed2W = null!, _tEmbed2B = null!;
     private Tensor _stemInW = null!, _stemInB = null!, _stemNormW = null!, _stemNormB = null!, _phiProjW = null!;
+    private Tensor _zeroRow = null!;   // [HeadDim] zeros; uploaded with the weights
     private StemBlock[] _stem = [];
     private HeadLayer[] _heads = [];
     private int _disposed;
@@ -54,8 +55,8 @@ public sealed class FastFramesKvRefiner : IDisposable
     /// layer count from the stacked head weights, <c>dim</c>-dependent head count from <paramref name="heads"/>.</summary>
     public static FastFramesKvRefinerConfig DetectConfig(IReadOnlyDictionary<string, Tensor> weights, int heads)
     {
-        Tensor stemIn = weights["stem_in.weight"];
-        Tensor dK = weights["heads_grouped.gemms.0.dK_w"];
+        Tensor stemIn = CheckpointTensors.Require(weights, "FastFrames refiner", "stem_in.weight");
+        Tensor dK = CheckpointTensors.Require(weights, "FastFrames refiner", "heads_grouped.gemms.0.dK_w");
         int stemBlocks = 0;
         while (weights.ContainsKey($"stem_blocks.{stemBlocks}.qkv.weight"))
             stemBlocks++;
@@ -110,10 +111,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         foreach ((string name, long[] shape) in ExpectedShapes(_config))
         {
             // Checked before anything is copied, so a checkpoint that fails here can be fixed and loaded again.
-            if (!weights.TryGetValue(name, out Tensor? tensor))
-                throw new ArgumentException($"The refiner checkpoint has no '{name}'.", nameof(weights));
-            if (tensor.Shape.Rank != shape.Length || !Enumerable.Range(0, shape.Length).All(i => tensor.Shape[i] == shape[i]))
-                throw new ArgumentException($"'{name}' is {tensor.Shape}; the refiner expects [{string.Join(", ", shape)}].", nameof(weights));
+            CheckpointTensors.Require(weights, "FastFrames refiner", name, shape);
         }
         int dA = _config.AdapterDim, dim = _config.Dim, layers = _config.Layers;
         _tEmbed0W = Own(F32(weights, "t_embed.mlp.0.weight")); _tEmbed0B = Own(F32(weights, "t_embed.mlp.0.bias"));
@@ -123,6 +121,7 @@ public sealed class FastFramesKvRefiner : IDisposable
         _phiProjW = Own(F32(weights, $"heads_grouped.phi_proj.{dA}.weight"));
         if (_stemInW.Shape[0] != dA || _stemInW.Shape[1] != dim)
             throw new ArgumentException($"stem_in.weight is {_stemInW.Shape}; expected [{dA}, {dim}].");
+        _zeroRow = Own(FastFramesOps.Vector(new float[_config.HeadDim]));
 
         _stem = new StemBlock[_config.StemBlocks];
         for (int i = 0; i < _stem.Length; i++)
@@ -173,7 +172,24 @@ public sealed class FastFramesKvRefiner : IDisposable
             shifts[l] = FastFramesOps.Vector(row[..dA]);
             scales[l] = FastFramesOps.OnePlus(row[dA..]);
         }
-        return new Conditioning(emb, shifts, scales);
+        StemModulation[] stem = new StemModulation[_stem.Length];
+        for (int b = 0; b < _stem.Length; b++)
+            stem[b] = BuildStemModulation(backend, _stem[b], siluEmb);
+        Conditioning conditioning = new(emb, shifts, scales, stem);
+        // Under the auto-promotion size, so without this every frame's refinement uploads them again.
+        conditioning.MakeResident(backend);
+        return conditioning;
+    }
+
+    /// <summary>A stem block's adaLN vectors for the run's timestep embedding: <c>shift, 1 + scale, gate</c> for the attention and the MLP.</summary>
+    private StemModulation BuildStemModulation(IBackend backend, StemBlock block, Tensor siluEmbedding)
+    {
+        int dA = _config.AdapterDim;
+        using Tensor mod = FastFramesOps.Linear(backend, siluEmbedding, block.ModW, block.ModB);   // [1, 6·dA]
+        ReadOnlySpan<float> row = mod.AsReadOnlySpan<float>();
+        return new StemModulation(FastFramesOps.Vector(row[..dA]), FastFramesOps.OnePlus(row.Slice(dA, dA)),
+            FastFramesOps.Vector(row.Slice(2 * dA, dA)), FastFramesOps.Vector(row.Slice(3 * dA, dA)),
+            FastFramesOps.OnePlus(row.Slice(4 * dA, dA)), FastFramesOps.Vector(row.Slice(5 * dA, dA)));
     }
 
     /// <summary>The stem features of a frame: <paramref name="stemTokens"/> is the clean latent patch-embedded by the generator,
@@ -182,9 +198,9 @@ public sealed class FastFramesKvRefiner : IDisposable
     {
         RequireLoaded();
         Tensor x = FastFramesOps.Linear(backend, stemTokens, _stemInW, _stemInB);
-        foreach (StemBlock block in _stem)
+        for (int b = 0; b < _stem.Length; b++)
         {
-            Tensor next = RunStemBlock(backend, block, x, conditioning.Embedding);
+            Tensor next = RunStemBlock(backend, _stem[b], x, conditioning.Stem[b]);
             x.Dispose();
             x = next;
         }
@@ -253,11 +269,11 @@ public sealed class FastFramesKvRefiner : IDisposable
         int tokens = (int)x.Shape[0], heads = _config.Heads, headDim = _config.HeadDim;
         using Tensor xRows = new(new TensorShape(tokens * heads, headDim), DType.F32);
         using Tensor referenceRows = new(new TensorShape(tokens * heads, headDim), DType.F32);
-        // z is the output: zero-filled, and not sharing storage with either prediction.
+        // z: zeros apart from both predictions, written on the device as x·0 + 0 (+0 for finite x); a CUDA Fill writes the host.
         using Tensor zeros = new(new TensorShape(tokens * heads, headDim), DType.F32);
         Retype(backend, xRows, x, tokens, heads, headDim);
         Retype(backend, referenceRows, reference, tokens, heads, headDim);
-        backend.Fill(zeros, 0f);
+        backend.AffineBroadcastLastDim(zeros, xRows, _zeroRow, _zeroRow);
         backend.GuidedEulerStep(zeros, referenceRows, xRows, GuidedEulerSpec.RowNorm(guidance: 0f, delta: 1f, eps: RenormEps));
         Tensor output = new(x.Shape, DType.F32);
         Retype(backend, output, zeros, tokens, heads, headDim);
@@ -273,18 +289,10 @@ public sealed class FastFramesKvRefiner : IDisposable
         backend.CopyStrided(destination, source, new StridedCopySpec(new StridedView(dims, strides), new StridedView(dims, strides)));
     }
 
-    private Tensor RunStemBlock(IBackend backend, StemBlock block, Tensor x, Tensor embedding)
+    private Tensor RunStemBlock(IBackend backend, StemBlock block, Tensor x, StemModulation modulation)
     {
         int dA = _config.AdapterDim, heads = _config.StemHeads, headDim = dA / heads, tokens = (int)x.Shape[0];
-        using Tensor siluEmb = FastFramesOps.Silu(backend, embedding);
-        using Tensor mod = FastFramesOps.Linear(backend, siluEmb, block.ModW, block.ModB);   // [1, 6·dA]
-        ReadOnlySpan<float> row = mod.AsReadOnlySpan<float>();
-        using Tensor shift1 = FastFramesOps.Vector(row[..dA]);
-        using Tensor scale1 = FastFramesOps.OnePlus(row.Slice(dA, dA));
-        using Tensor gate1 = FastFramesOps.Vector(row.Slice(2 * dA, dA));
-        using Tensor shift2 = FastFramesOps.Vector(row.Slice(3 * dA, dA));
-        using Tensor scale2 = FastFramesOps.OnePlus(row.Slice(4 * dA, dA));
-        using Tensor gate2 = FastFramesOps.Vector(row.Slice(5 * dA, dA));
+        (Tensor shift1, Tensor scale1, Tensor gate1, Tensor shift2, Tensor scale2, Tensor gate2) = modulation;
 
         using Tensor h = FastFramesOps.Modulate(backend, x, shift1, scale1, LayerNormEps);
         using Tensor qkv = FastFramesOps.Linear(backend, h, block.QkvW, block.QkvB);   // [S, 3·dA], q | k | v per token
@@ -331,8 +339,20 @@ public sealed class FastFramesKvRefiner : IDisposable
         return output;
     }
 
-    private static Tensor F32(IReadOnlyDictionary<string, Tensor> weights, string key) =>
-        FastFramesOps.CopyF32(weights[key], weights[key].Shape);
+    /// <summary>An owned F32 copy of a checkpoint tensor, read through <see cref="CheckpointTensors"/> so a missing key names the family.
+    /// Shapes were checked in <see cref="LoadWeights"/> before any copy.</summary>
+    private static Tensor F32(IReadOnlyDictionary<string, Tensor> weights, string key)
+    {
+        Tensor source = CheckpointTensors.Require(weights, "FastFrames refiner", key);
+        return FastFramesOps.CopyF32(source, source.Shape);
+    }
+
+    /// <summary>The refiner's owned device-uploadable weights, for a caller that places them before a clip.</summary>
+    public IEnumerable<Tensor> EnumerateWeights()
+    {
+        RequireLoaded();
+        return _owned.AsReadOnly();
+    }
 
     private void RequireLoaded()
     {
@@ -358,18 +378,38 @@ public sealed class FastFramesKvRefiner : IDisposable
     }
 
     /// <summary>The timestep-dependent state of one run: the embedding and each layer's head modulation.</summary>
-    public sealed class Conditioning(Tensor embedding, Tensor[] shifts, Tensor[] scalesPlusOne) : IDisposable
+    public sealed class Conditioning : IDisposable
     {
+        private IBackend? _resident;
+        private bool _disposed;
+
+        /// <summary>Takes ownership of every tensor; built by <see cref="Prepare"/>.</summary>
+        internal Conditioning(Tensor embedding, Tensor[] shifts, Tensor[] scalesPlusOne, StemModulation[] stem)
+        {
+            Embedding = embedding;
+            Shifts = shifts;
+            ScalesPlusOne = scalesPlusOne;
+            Stem = stem;
+        }
+
         /// <summary>The timestep embedding <c>[1, d_a]</c>.</summary>
-        public Tensor Embedding { get; } = embedding;
+        public Tensor Embedding { get; }
 
         /// <summary>Each layer's shift vector <c>[d_a]</c>.</summary>
-        public Tensor[] Shifts { get; } = shifts;
+        public Tensor[] Shifts { get; }
 
         /// <summary>Each layer's <c>1 + scale</c> vector <c>[d_a]</c>.</summary>
-        public Tensor[] ScalesPlusOne { get; } = scalesPlusOne;
+        public Tensor[] ScalesPlusOne { get; }
 
-        private bool _disposed;
+        /// <summary>Each stem block's modulation for this timestep.</summary>
+        internal StemModulation[] Stem { get; }
+
+        /// <summary>Uploads the vectors once as weights of <paramref name="backend"/>; <see cref="Dispose"/> frees them.</summary>
+        internal void MakeResident(IBackend backend)
+        {
+            backend.PreloadWeights(Vectors());
+            _resident = backend;
+        }
 
         /// <inheritdoc/>
         public void Dispose()
@@ -377,13 +417,32 @@ public sealed class FastFramesKvRefiner : IDisposable
             if (_disposed)
                 return;
             _disposed = true;
+            _resident?.FreeWeights(Vectors());
             Embedding.Dispose();
-            foreach (Tensor t in Shifts)
-                t.Dispose();
-            foreach (Tensor t in ScalesPlusOne)
+            foreach (Tensor t in Vectors())
                 t.Dispose();
         }
+
+        private IEnumerable<Tensor> Vectors()
+        {
+            foreach (Tensor t in Shifts)
+                yield return t;
+            foreach (Tensor t in ScalesPlusOne)
+                yield return t;
+            foreach (StemModulation m in Stem)
+            {
+                yield return m.Shift1;
+                yield return m.Scale1;
+                yield return m.Gate1;
+                yield return m.Shift2;
+                yield return m.Scale2;
+                yield return m.Gate2;
+            }
+        }
     }
+
+    /// <summary>One stem block's adaLN vectors <c>[d_a]</c>: shift, <c>1 + scale</c> and gate for the attention, then for the MLP.</summary>
+    internal sealed record StemModulation(Tensor Shift1, Tensor Scale1, Tensor Gate1, Tensor Shift2, Tensor Scale2, Tensor Gate2);
 
     private sealed record StemBlock(Tensor QkvW, Tensor QkvB, Tensor ProjW, Tensor ProjB, Tensor Mlp0W, Tensor Mlp0B,
         Tensor Mlp2W, Tensor Mlp2B, Tensor ModW, Tensor ModB);

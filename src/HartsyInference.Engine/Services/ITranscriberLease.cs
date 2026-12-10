@@ -23,4 +23,17 @@ public interface ITranscriberLease : IDisposable
     /// <see cref="AudioRequest.Audio"/> is not read, and word timestamps or diarization are refused because a lease
     /// returns plain text.</summary>
     string Transcribe(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options);
+
+    /// <summary>Transcribes <paramref name="pcm"/> like <see cref="Transcribe"/> and times every word, in seconds from the
+    /// start of <paramref name="pcm"/>; word timestamps are always on, and diarization is refused. Throws
+    /// <see cref="NotSupportedException"/> for a model that cannot time words (only the Whisper family can) or a lease
+    /// implementation that does not expose timing.</summary>
+    IReadOnlyList<WordSegment> TranscribeWords(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options) =>
+        throw new NotSupportedException("This transcriber lease does not time words.");
+
+    /// <summary>Uploads the model's weights to the engine's device now rather than at the first call; the caller holds <see cref="DeviceGate"/>.
+    /// A lease whose model does not list its weights places nothing.</summary>
+    void PlaceWeights()
+    {
+    }
 }

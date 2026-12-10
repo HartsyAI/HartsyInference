@@ -74,6 +74,12 @@ public readonly record struct AttentionCall
     /// <see cref="AttentionKernelCapability.Lse"/> writes it.</summary>
     public Tensor? Lse { get; init; }
 
+    /// <summary>When set, only the row whose <see cref="AttentionKernelCapability.Id"/> this is may serve the call; the planner passes over
+    /// every other row as if it did not cover the call. A caller that prepared its operands for one row (a cache stored in the dtype that
+    /// row casts to) pins it, so a row it did not prepare for never takes the call silently: the call fails and the caller falls back.
+    /// A pinned call takes no legacy entry.</summary>
+    public string? PinnedRowId { get; init; }
+
     /// <summary>True for a call no legacy entry point carries: it has a length per sequence or an LSE output, and is pinned
     /// to the flash route, which is how <see cref="FromDecodeWithLengths"/> builds one. A GPU backend plans its flash rows
     /// directly for such a call, where only a row that declares what the call uses covers it.</summary>
@@ -128,6 +134,7 @@ public readonly record struct AttentionCall
             if (Query.Layout != layout || Key.Layout != layout || Value.Layout != layout || Output.Layout != layout)
                 return $"{Query.Layout} operands on the {Route} route";
             if (!Query.IsPlain || !Key.IsPlain || !Value.IsPlain || !Output.IsPlain) return "strided operands";
+            if (PinnedRowId is not null) return "a pinned row";
         }
         if (m.WindowRight is not null || m.BlockSize > 0) return "a right window or a block-causal mask";
         switch (Route)

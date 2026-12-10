@@ -140,6 +140,81 @@ public sealed class ShardedSafeTensorSet : IDisposable
         return tensor;
     }
 
+    /// <summary>Bytes per positional read of <see cref="ReadCopy"/>. A spinning disk streams at full speed with reads this large and
+    /// serves small scattered reads at a few MB/s.</summary>
+    public const int ReadChunkBytes = 16 << 20;
+
+    /// <summary>Called with (shard, file offset, bytes) for every read <see cref="ReadCopy"/> issues; a test seam.</summary>
+    internal Action<SafeTensorShard, long, int>? ReadObserver { get; set; }
+
+    /// <summary>Copies <paramref name="shape"/>'s worth of tensor <paramref name="name"/>, from byte <paramref name="offset"/> of its data,
+    /// into a new owned tensor through positional reads of <see cref="ReadChunkBytes"/> in ascending order; nothing is touched through the
+    /// mapping. A view of part of a tensor (an expert's rows of a stacked tensor) passes its start and shape.</summary>
+    /// <remarks>A shard mapped with <c>MADV_RANDOM</c> (<see cref="ShardSetOptions.AdviseRandom"/>) faults one page at a time on Linux, and
+    /// even without it a fault-driven walk depends on what the page cache keeps; these reads do neither. A mapped shard is read through the
+    /// mapping's own file handle (opened without a random-access hint); a pread-only shard through its pread source.</remarks>
+    public Tensor ReadCopy(string name, long offset, TensorShape shape)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (!Inventory.TryGetValue(name, out TensorLocation? location))
+            throw new KeyNotFoundException($"Tensor '{name}' is not in the shard set from {Source}.");
+        SafeTensorDTypes.ThrowIfNotMaterialisable(location.DType, name, location.Shard.Path);
+        long length = location.DType.ComputeByteCount(shape.ElementCount);
+        if (offset < 0 || offset > location.ByteLength - length)
+            throw new ArgumentOutOfRangeException(nameof(shape), $"Bytes [{offset}, {offset + length}) are outside '{name}' ({location.ByteLength} bytes).");
+        SafeTensorShard shard = location.Shard;
+        IWeightByteSource? pread = shard.PreadOnly ? shard.Source() : null;
+        MmapHandle? mapping = pread is null ? shard.Map(_options.AdviseRandom) : null;
+        Action<SafeTensorShard, long, int>? observer = ReadObserver;
+        return CopyInChunks(shape, location.DType, location.FileOffset + offset, length, pread, mapping,
+            observer is null ? null : (at, chunk) => observer(shard, at, chunk));
+    }
+
+    /// <summary>Called with (file offset, bytes) for every read <see cref="ReadOwnedCopy"/> issues on this thread; a test seam.</summary>
+    [ThreadStatic]
+    internal static Action<long, int>? OwnedCopyObserver;
+
+    /// <summary>An owned copy of <paramref name="view"/>, a tensor borrowed from a mapped safetensors file (registered with
+    /// <see cref="TensorFileExtents"/>), read as <see cref="ReadCopy"/> reads; null when the view is not registered with its file.</summary>
+    /// <remarks>For CPU code that walks a whole mapped tensor once: the copy does not depend on the mapping's advice or the page cache.</remarks>
+    public static Tensor? ReadOwnedCopy(Tensor view)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        // An owned tensor kept alive by a registered view would resolve to that view's file, at a meaningless offset.
+        if (!MappedTensorReads.IsMappedView(view) || !TensorFileExtents.TryGet(view, out MmapHandle? owner, out long fileOffset))
+            return null;
+        long length = view.DType.ComputeByteCount(view.ElementCount);
+        if (fileOffset < 0 || fileOffset > owner.ByteLength - length)
+            return null;
+        return CopyInChunks(view.Shape, view.DType, fileOffset, length, null, owner, OwnedCopyObserver);
+    }
+
+    private static unsafe Tensor CopyInChunks(TensorShape shape, DType dtype, long fileOffset, long length, IWeightByteSource? pread,
+        MmapHandle? mapping, Action<long, int>? observe)
+    {
+        Tensor tensor = new(shape, dtype);
+        try
+        {
+            byte* destination = (byte*)tensor.DataPointer;
+            for (long done = 0; done < length;)
+            {
+                int chunk = (int)Math.Min(length - done, ReadChunkBytes);
+                long at = fileOffset + done;
+                observe?.Invoke(at, chunk);
+                Span<byte> span = new(destination + done, chunk);
+                if (pread is not null) pread.ReadAt(at, span);
+                else mapping!.ReadAt(at, span);
+                done += chunk;
+            }
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Returns the shard's positional-read source, opening it on first use. The set owns it; do not dispose it.</summary>
     public IWeightByteSource GetByteSource(SafeTensorShard shard)
     {

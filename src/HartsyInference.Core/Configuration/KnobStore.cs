@@ -15,19 +15,54 @@ public static class KnobStore
     /// <summary>Each override with the layer that set it, so "where did this value come from" is recorded rather than guessed.</summary>
     private static readonly ConcurrentDictionary<string, (object? Value, string Source)> _overrides = new(StringComparer.Ordinal);
 
+    /// <summary>The whole-run profile (<see cref="ApplyRunProfile"/>). Its own layer, not part of <c>_overrides</c>, so <see cref="ResetOverrides"/>
+    /// (and <see cref="KnobFile.Reload"/>) and <see cref="Clear{T}"/> do not remove it.</summary>
+    private static volatile KnobProfile? _runProfile;
+
+    /// <summary>Bumped by every change to the host-wide layers (overrides, settings file, run profile).</summary>
+    private static long _generation;
+
+    /// <summary>A counter that changes whenever a host-wide knob value may have changed: <see cref="Set{T}"/>,
+    /// <see cref="Clear{T}"/>, <see cref="ResetOverrides"/>, <see cref="ApplyRunProfile"/> and the settings file's loads
+    /// and saves. Caches of computed results put it in their key so a live settings change cannot serve a result
+    /// computed under the old values. It does not cover per-request <see cref="KnobProfileScope"/> profiles, which a
+    /// cache keys on directly.</summary>
+    public static long Generation => Interlocked.Read(ref _generation);
+
+    private static void Bump() => Interlocked.Increment(ref _generation);
+
     /// <summary>Sets an explicit value. Beats the settings file; beaten by a scoped profile.</summary>
     /// <remarks>Loads the settings file first if nothing has yet. Otherwise a Set made before the first read would be
     /// overwritten by that read's load of the file, and a host had to remember to read a knob before setting one.</remarks>
+    /// <exception cref="ArgumentException">The setting lists its values and <paramref name="value"/> is not one of them.</exception>
     public static void Set<T>(Knob<T> knob, T value)
     {
+        if (KnobRegistry.Rejection(knob, value) is { } rejection)
+        {
+            throw new ArgumentException(rejection, nameof(value));
+        }
         KnobFile.EnsureLoaded();
         _overrides[knob.Id] = (value, "host");
+        Bump();
     }
 
     /// <summary>Sets by dotted id with an already-parsed value. Used by <see cref="KnobFile"/>, which owns the parsing.</summary>
-    internal static void SetByIdRaw(string id, object? value, string source) => _overrides[id] = (value, source);
+    internal static void SetByIdRaw(string id, object? value, string source)
+    {
+        _overrides[id] = (value, source);
+        Bump();
+    }
 
-    /// <summary>Which layer supplies <paramref name="id"/>'s current value: a per-request profile, the settings file or a host, else the declared default.</summary>
+    /// <summary>Applies every value of a profile as a process-wide run profile, for a whole test run (the GpuIntegration lane switch, <c>HARTSY_GPU_TEST_KNOBS</c>).
+    /// It sits between a per-request scope and host overrides, and survives <see cref="KnobFile.Reload"/> and <see cref="Clear{T}"/>.</summary>
+    public static void ApplyRunProfile(KnobProfile profile)
+    {
+        KnobFile.EnsureLoaded();
+        _runProfile = profile;
+        Bump();
+    }
+
+    /// <summary>Which layer supplies <paramref name="id"/>'s current value: a per-request profile, the whole-run profile, the settings file or a host, else the declared default.</summary>
     /// <remarks>Recorded when the override is set. Inferring it instead cannot work: a host override and a file
     /// value land in the same dictionary, so after the file supplies a value a later host Set is invisible.</remarks>
     public static string SourceOf(string id)
@@ -35,6 +70,10 @@ public static class KnobStore
         if (KnobProfileScope.Current is { } profile && profile.Values.ContainsKey(id))
         {
             return "request profile";
+        }
+        if (_runProfile is { } run && run.Values.ContainsKey(id))
+        {
+            return "run profile";
         }
         KnobFile.EnsureLoaded();
         return _overrides.TryGetValue(id, out (object? Value, string Source) entry) ? entry.Source : "default";
@@ -50,10 +89,15 @@ public static class KnobStore
     {
         KnobFile.EnsureLoaded();
         _overrides.TryRemove(knob.Id, out _);
+        Bump();
     }
 
     /// <summary>Drops every override. For tests and <see cref="KnobFile.Reload"/>.</summary>
-    public static void ResetOverrides() => _overrides.Clear();
+    public static void ResetOverrides()
+    {
+        _overrides.Clear();
+        Bump();
+    }
 
     public static bool HasOverride<T>(Knob<T> knob) => _overrides.ContainsKey(knob.Id);
 
@@ -70,6 +114,10 @@ public static class KnobStore
                 return default!;
             if (scoped is T scopedTyped)
                 return Coerce(knob, scopedTyped);
+        }
+        if (_runProfile is { } run && run.Values.TryGetValue(knob.Id, out object? whole) && whole is T wholeTyped)
+        {
+            return Coerce(knob, wholeTyped);
         }
         if (_overrides.TryGetValue(knob.Id, out (object? Value, string Source) entry) && entry.Value is T typed)
         {

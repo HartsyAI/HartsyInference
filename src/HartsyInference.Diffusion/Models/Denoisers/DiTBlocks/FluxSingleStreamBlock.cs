@@ -12,6 +12,7 @@ public sealed class FluxSingleStreamBlock
     private readonly int _numHeads;
     private readonly int _headDim;
     private readonly int _mlpDim;
+    private readonly bool _gatedMlp;
 
     // Modulation: SiLU + Linear → 3 params (shift, scale, gate)
     private readonly AdaLNModulation _modulation;
@@ -26,6 +27,9 @@ public sealed class FluxSingleStreamBlock
     private Tensor? _toVWeight, _toVBias;
     private Tensor? _projMlpWeight, _projMlpBias;
 
+    // Gated MLP (Ovis-Image): proj_mlp_up carries the value half, proj_mlp_gate the gate half of the fused MLP input
+    private Tensor? _projMlpGateWeight, _projMlpGateBias;
+
     // Output: proj_out combines attention output + MLP output → hidden
     private Tensor? _projOutWeight, _projOutBias;
 
@@ -39,8 +43,10 @@ public sealed class FluxSingleStreamBlock
     /// <param name="numHeads">Number of attention heads (24 for Flux.1).</param>
     /// <param name="mlpDim">MLP inner dimension (4 * hiddenSize = 12288).</param>
     /// <param name="qkNormEps">QK-norm RMSNorm epsilon.</param>
-    public FluxSingleStreamBlock(int hiddenSize, int numHeads, int mlpDim, float qkNormEps = 1e-6f)
+    /// <param name="gatedMlp">True for the SwiGLU MLP half (<c>silu(gate) * up</c>, Ovis-Image), false for Flux.1's GELU(tanh).</param>
+    public FluxSingleStreamBlock(int hiddenSize, int numHeads, int mlpDim, float qkNormEps = 1e-6f, bool gatedMlp = false)
     {
+        _gatedMlp = gatedMlp;
         _hiddenSize = hiddenSize;
         _numHeads = numHeads;
         _headDim = hiddenSize / numHeads;
@@ -80,9 +86,19 @@ public sealed class FluxSingleStreamBlock
         weights.TryGetValue($"{prefix}.attn.to_k.bias", out _toKBias);
         weights.TryGetValue($"{prefix}.attn.to_v.bias", out _toVBias);
 
-        // MLP projection
-        _projMlpWeight = weights[$"{prefix}.proj_mlp.weight"];
-        weights.TryGetValue($"{prefix}.proj_mlp.bias", out _projMlpBias);
+        // MLP projection (gated: the value and gate halves are separate tensors, split at conversion)
+        if (_gatedMlp)
+        {
+            _projMlpWeight = weights[$"{prefix}.proj_mlp_up.weight"];
+            _projMlpBias = weights[$"{prefix}.proj_mlp_up.bias"];
+            _projMlpGateWeight = weights[$"{prefix}.proj_mlp_gate.weight"];
+            _projMlpGateBias = weights[$"{prefix}.proj_mlp_gate.bias"];
+        }
+        else
+        {
+            _projMlpWeight = weights[$"{prefix}.proj_mlp.weight"];
+            weights.TryGetValue($"{prefix}.proj_mlp.bias", out _projMlpBias);
+        }
 
         // Output projection: [hiddenSize + mlpDim, hiddenSize]
         _projOutWeight = weights[$"{prefix}.proj_out.weight"];
@@ -109,6 +125,8 @@ public sealed class FluxSingleStreamBlock
         if (_toVBias is not null) yield return _toVBias;
         if (_projMlpWeight is not null) yield return _projMlpWeight;
         if (_projMlpBias is not null) yield return _projMlpBias;
+        if (_projMlpGateWeight is not null) yield return _projMlpGateWeight;
+        if (_projMlpGateBias is not null) yield return _projMlpGateBias;
         if (_projOutWeight is not null) yield return _projOutWeight;
         if (_projOutBias is not null) yield return _projOutBias;
     }
@@ -156,7 +174,8 @@ public sealed class FluxSingleStreamBlock
         DType mlpAct = backend.Device.IsCpu || act == DType.F32 ? act : DType.F16;
         Tensor mlpInput = new Tensor(mlpShape, mlpAct);
         backend.Linear(mlpInput, modulated, _projMlpWeight!, _projMlpBias);
-        modulated.Dispose();
+        // `modulated` stays alive until the gate projection below when the MLP is gated.
+        if (!_gatedMlp) modulated.Dispose();
 
         // ── 4-8. QK-norm, RoPE, attention (QK RMS-norm bounds the scores) into [B, S, hidden] ──
         AttentionCallContext context = batch == 1
@@ -165,8 +184,23 @@ public sealed class FluxSingleStreamBlock
         Tensor attnFlat = _attention!.Attend(backend, q, k, v, shape, in context);
 
         // ── 9. GELU(tanh) on MLP input ── (F16 on GPU, matches mlpInput; CudaBackend.Gelu has an F16 path)
+        // Gated: silu(gate) * up, with the gate projected from the same modulated input.
         Tensor mlpActivated = new Tensor(mlpShape, mlpAct);
-        backend.Gelu(mlpActivated, mlpInput);
+        if (_gatedMlp)
+        {
+            Tensor gate = new Tensor(mlpShape, mlpAct);
+            backend.Linear(gate, modulated, _projMlpGateWeight!, _projMlpGateBias);
+            modulated.Dispose();
+            Tensor gateActivated = new Tensor(mlpShape, mlpAct);
+            backend.Silu(gateActivated, gate);
+            gate.Dispose();
+            backend.Mul(mlpActivated, gateActivated, mlpInput);
+            gateActivated.Dispose();
+        }
+        else
+        {
+            backend.Gelu(mlpActivated, mlpInput);
+        }
         mlpInput.Dispose();
 
         // ── 10. Concatenate [attn_out, gelu(mlp)] → proj_out ──

@@ -19,6 +19,7 @@ using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Video.Pipelines;
 using HartsyInference.Core.Backends.Attention;
+using HartsyInference.Core.Runtime;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.ModelAssets.Metadata;
 
@@ -89,8 +90,12 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     };
 
     /// <inheritdoc/>
-    public MemoryCapabilities MemorySupports => MemoryCapabilities.DitSharding | MemoryCapabilities.CfgParallel
-        | MemoryCapabilities.ContextParallel | MemoryCapabilities.ComponentPlacement
+    /// <remarks>CFG-parallel and context parallelism are not declared: H3 runs its unconditional branch serially on
+    /// the primary and never splits its sequence, so <see cref="MemorySupportReport"/> names either placement as
+    /// unwired when it is configured.
+    /// <para>TODO(shared-cfg): wire CfgBranchRunner into the H3 unconditional branch; until then CFG&gt;1 runs its
+    /// unconditional forward serially on the primary backend.</para></remarks>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.DitSharding | MemoryCapabilities.ComponentPlacement
         | MemoryCapabilities.PhaseUnload | MemoryCapabilities.Chunking;
 
     public IVideoRecipePipeline Construct(RecipeContext context)
@@ -123,7 +128,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 nameof(context));
         }
         context = context with { VideoPlan = executionPlan };
-        WarnIfPlacementIgnored(context);
+        PlacementSupport.WarnIfComponentsSplit("MiniMaxH3Recipe", context);
         MiniMaxH3Assets assets = MiniMaxH3Assets.Resolve(context.CheckpointPath, context.Components);
         List<IDisposable> loaders = new List<IDisposable>();
         MergedLoraStack? loraStack = null;
@@ -134,6 +139,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
         MiniMaxH3VideoVaeDecoder? constructedVideoVae = null;
         MiniMaxH3AudioVaeDecoder? constructedAudioVae = null;
         MiniMaxH3AudioVaeEncoder? constructedAudioVaeEncoder = null;
+        MiniMaxH3VideoVaeEncoder? constructedVideoVaeEncoder = null;
         MiniMaxH3TextEncoder? constructedTextEncoder = null;
         try
         {
@@ -141,7 +147,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             // this is a fixed structural fact of the build, not something live free VRAM changes. The 21 GB fp8
             // build CAN fit resident, but whether it actually should on THIS box right now is a separate, live
             // question — see fitsResidentSingleBackend below.
-            bool ditIsHugeBf16Build = new FileInfo(assets.Dit).Length >= 40L << 30;
+            bool ditIsHugeBf16Build = LinkedFileLength.Of(assets.Dit) >= 40L << 30;
             if (ditIsHugeBf16Build)
             {
                 // Caching its F16 casts grows without bound and OOMs the host; the fp8 build must keep the cache ON
@@ -153,7 +159,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 // A card without native fp8 GEMM dequants every fp8 weight per call, and the cache keeps those F16
                 // copies resident until only its own headroom floor (2 GB) is left — but H3's per-block transients
                 // need ~5 GB at long geometries, so the cache silently eats the activation budget and OOMs
-                // mid-forward with no pre-flight signal. Native-fp8 cards never cast at all, so they keep it on.
+                // mid-forward with no pre-flight signal. A native-fp8 card does not cast the DiT's weights, so it keeps the
+                // cache on; a weight marked SkipNativeFp8Gemm (an FP8 text encoder's) does cast there, behind that same floor.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "MiniMaxH3Recipe", onlyWithoutNativeFp8Gemm: true);
             }
             // F32, and F16 is not a bug to chase: this DiT's stream genuinely leaves F16 range on real weights —
@@ -193,6 +200,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             (MiniMaxH3VideoVaeDecoder videoVae, MiniMaxH3VideoVaeEncoder? videoVaeEncoder) =
                 LoadVideoVae(assets.VideoVae, loaders);
             constructedVideoVae = videoVae;
+            constructedVideoVaeEncoder = videoVaeEncoder;
             (MiniMaxH3AudioVaeDecoder? audioVae, MiniMaxH3AudioVaeEncoder? audioVaeEncoder) =
                 LoadAudioVae(assets.AudioVae, loaders);
             constructedAudioVae = audioVae;
@@ -201,14 +209,11 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             MiniMaxH3TextEncoder textEncoder = MiniMaxH3Components.LoadTextEncoder(assets.TextEncoder, loaders);
             constructedTextEncoder = textEncoder;
 
-            // A real check, not the file-size proxy: the fp8 build normally fits, but a box that's already tight on
-            // this card (another tenant, a prior leaked allocation) should stream rather than have PreloadWeights
-            // fail and fall back anyway — this just makes that outcome the first attempt instead of a caught
-            // exception. VramPlanner's cache-based Resident/Streamed decision doesn't fit here: it returns Resident
-            // whenever there's no IStreamingWeightCache, and H3 has none — its "streaming" is a per-call
-            // PreloadWeights/FreeWeights toggle, not a windowed cache — so this is a direct comparison of the same
-            // weight-bytes-vs-free-VRAM shape rather than a VramPlanner.PlanPhase call. Only gates the SINGLE-backend
-            // preload flag below; sharding eligibility is a different, build-size question (see ditIsHugeBf16Build).
+            // The load-time ceiling: whether this DiT may stay resident at all on this card right now. Each request
+            // then decides against its own activation floor through VramPlanner.PlanPhase (MiniMaxH3DitPlacement,
+            // in the recipe pipeline's pre-flight), streaming per call when only its activations fit. H3's streaming
+            // is that per-call upload, not an IStreamingBlock window. Only gates the SINGLE-backend preload flag
+            // below; sharding eligibility is a different, build-size question (see ditIsHugeBf16Build).
             long ditWeightBytes = 0;
             foreach (Tensor t in transformer.EnumerateWeights())
             {
@@ -223,7 +228,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
             // when it is usually a property of what else is on the card.
             Logs.Info($"[MiniMaxH3Recipe] DiT residency: weights {ditWeightBytes / 1e9:F2} GB + activation reserve "
                 + $"{activationReserveBytes / 1e9:F2} GB vs {primaryFreeBytes / 1e9:F2} GB free → "
-                + (fitsResidentSingleBackend ? "resident" : "streaming"));
+                + (fitsResidentSingleBackend ? "may stay resident (each request decides against its own activations)" : "streaming"));
 
             // DiT sharding: fp8 build only — the bf16 blocks alone (~64 GB) exceed any 2-consumer-card pool, so
             // sharding buys nothing there and the streaming path stands. 50 homogeneous blocks → the
@@ -294,6 +299,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 pddAdapter?.Dispose();
                 constructedTransformer?.Dispose();
             }
+            constructedVideoVaeEncoder?.Dispose();
             constructedAudioVaeEncoder?.Dispose();
             constructedTextEncoder?.Dispose();
             loraStack?.Dispose();
@@ -310,7 +316,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     /// <remarks>This one runs at construction and the recipe is cached, so the reserve reflects the policy in force
     /// when the pipeline was first built — the same binding the per-request levers have (see ImagesService's scope
     /// comment). Per-request feasibility is re-measured every generation.</remarks>
-    private static long MinimumActivationReserveBytes(MiniMaxH3Config config, IBackend? backend)
+    internal static long MinimumActivationReserveBytes(MiniMaxH3Config config, IBackend? backend)
     {
         int inner = config.NumAttentionHeads * config.AttentionHeadDim;
         int ffn = config.FfnHiddenSize;
@@ -323,8 +329,8 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     /// <summary>The devices that will actually execute H3's blocks: the primary, plus the DiT-shard peer when one is
     /// configured.</summary>
     /// <remarks><see cref="RecipeContext.TransformerBackends"/> is the wrong set here. It also yields the
-    /// context-parallel ranks and the CFG-parallel peer, and <see cref="WarnIfPlacementIgnored"/> exists precisely
-    /// because H3 runs on neither — so a peer that cannot hold Q2_K packed would widen the whole DiT on the host for
+    /// context-parallel ranks and the CFG-parallel peer, and H3 declares neither in <see cref="MemorySupports"/>
+    /// because it runs on neither — so a peer that cannot hold Q2_K packed would widen the whole DiT on the host for
     /// a device that never reads a block, turning a 6.7 GB build into roughly 40 GB. The shard peer is included
     /// unconditionally because whether it is used is not settled until the Fun ControlNet count is known, which is
     /// after the weights have to be prepared; including a device that turns out idle only costs precision, never
@@ -337,25 +343,6 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
         {
             yield return context.DitShardBackend;
         }
-    }
-
-    /// <summary>Warns when placement knobs are configured that H3 cannot use, so the operator learns why they saw no effect instead of silently paying for an unused second CUDA context (<see cref="RecipeContext.AllBackends"/> still constructs and gates on every configured backend regardless of whether a recipe consumes it).</summary>
-    private static void WarnIfPlacementIgnored(RecipeContext context)
-    {
-        if (context.CpBackends is { Count: > 0 })
-        {
-            Logs.Warning("[MiniMaxH3Recipe] Context parallelism is configured but not wired for MiniMax-H3, and is "
-                + "also hardware-blocked on an asymmetric pair here — the ~21 GB fp8 DiT replica does not fit a "
-                + "12 GB card. This generation runs single-GPU.");
-        }
-        if (context.CfgParallelBackend is not null)
-        {
-            // TODO(shared-cfg): wire CfgBranchRunner into the H3 unconditional branch; until then CFG>1 runs its
-            // unconditional forward serially on the primary backend.
-            Logs.Warning("[MiniMaxH3Recipe] CFG-parallel is configured but not wired for MiniMax-H3; guided runs "
-                + "execute the unconditional branch serially.");
-        }
-        PlacementSupport.WarnIfComponentsSplit("MiniMaxH3Recipe", context);
     }
 
     /// <summary>Merges the request's ordinary LoRA stack into the DiT weights. Every H3 target is a Linear
@@ -506,7 +493,7 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
     }
 
     /// <summary>The decoder, plus the encoder when the file carries its weights — the vendor VAE ships both halves, but a decode-only repack would leave keyframe and reference conditioning unavailable rather than failing to load.</summary>
-    private static (MiniMaxH3VideoVaeDecoder Decoder, MiniMaxH3VideoVaeEncoder? Encoder) LoadVideoVae(
+    internal static (MiniMaxH3VideoVaeDecoder Decoder, MiniMaxH3VideoVaeEncoder? Encoder) LoadVideoVae(
         string file, List<IDisposable> loaders)
     {
         string dir = Path.GetDirectoryName(file)!;
@@ -523,13 +510,14 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 File.Exists(source) ? File.ReadAllText(source) : null)
             : MiniMaxH3VideoVaeConfig.Detect(weights);
         MiniMaxH3VideoVaeDecoder decoder = new MiniMaxH3VideoVaeDecoder(config);
+        MiniMaxH3VideoVaeEncoder? encoder = null;
         try
         {
             decoder.LoadWeights(weights);
-            MiniMaxH3VideoVaeEncoder? encoder = null;
             if (MiniMaxH3VideoVaeConfig.MatchesEncoder(weights))
             {
-                // The encoder only borrows checkpoint tensors and owns no persistent allocations of its own.
+                // The encoder's convolutions hold their own weight copies, so its owner must dispose it
+                // (MiniMaxH3RecipePipeline does; Duo's codecs do not yet).
                 encoder = new MiniMaxH3VideoVaeEncoder(config);
                 encoder.LoadWeights(weights);
             }
@@ -540,14 +528,15 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
         }
         catch
         {
-            // Construction has not returned yet, so the outer ownership-transfer guard cannot see this decoder.
+            // Construction has not returned yet, so the outer ownership-transfer guard cannot see this decoder or encoder.
+            encoder?.Dispose();
             decoder.Dispose();
             throw;
         }
     }
 
     /// <summary>The decoder, plus the encoder when the file carries its half — reference audio needs the encoder, but a decode-only build must still generate soundtracks.</summary>
-    private static (MiniMaxH3AudioVaeDecoder? Decoder, MiniMaxH3AudioVaeEncoder? Encoder) LoadAudioVae(
+    internal static (MiniMaxH3AudioVaeDecoder? Decoder, MiniMaxH3AudioVaeEncoder? Encoder) LoadAudioVae(
         string? file, List<IDisposable> loaders)
     {
         if (file is null)

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Features;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
@@ -191,6 +192,9 @@ public sealed class InferenceEngine : IInferenceEngine
     public IVideoPlanningService VideoPlanning => _video.Value;
 
     /// <inheritdoc/>
+    public IDuoConversationService DuoConversations => new DuoConversationService(this);
+
+    /// <inheritdoc/>
     public IMemoryEstimationService MemoryEstimation => _memoryEstimation.Value;
 
     /// <inheritdoc/>
@@ -204,6 +208,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public ITranscribeService Transcribe => _transcribe.Value;
+
+    /// <summary>The concrete transcription service, for engine-internal steps that need more than <see cref="ITranscribeService"/>.</summary>
+    internal TranscribeService TranscribeInternal => _transcribe.Value;
 
     /// <inheritdoc/>
     public IVoiceConversionService VoiceConversion => _voiceConversion.Value;
@@ -370,7 +377,10 @@ public sealed class InferenceEngine : IInferenceEngine
         };
         // Reported BEFORE construction, so a request that then runs out of VRAM has already said which of the
         // operator's memory settings this family was never going to act on.
-        MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports);
+        if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
+        MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupportsFor(variant), recipe.RefusesUnhonouredPlacements);
+        // Before the construction turn, so a refused request evicts no cached pipeline and loads no weight.
+        CheckHostMemory(spec, backend, context.VramPolicy);
         // Victims leave the cache before the device gate is taken. A leased pipeline must never be disposed, and that
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
@@ -645,7 +655,9 @@ public sealed class InferenceEngine : IInferenceEngine
             VideoSwapPercent = request?.VideoSwapPercent,
             VramPolicy = VramPolicyRegistry.Resolve(backend, request?.Vram),
         };
-        MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports);
+        if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
+        MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
+        CheckHostMemory(spec, backend, context.VramPolicy);
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath: null, cancel,
             () => _videoRecipePipelines.ContainsKey(key), out EvictedPipelines victims);
         lock (_pipelineCacheLock)
@@ -764,13 +776,19 @@ public sealed class InferenceEngine : IInferenceEngine
             ModelArchitecture.StableDiffusion3 => "sd3",
             ModelArchitecture.Flux1 => "flux1",
             ModelArchitecture.Flux2 => "flux2",
+            // Explicit: the fallback would lowercase to "longcatimage", which no recipe matches.
+            ModelArchitecture.LongCatImage => "longcat-image",
             ModelArchitecture.Flux3 => "flux3",
             ModelArchitecture.MossImage => "moss-image",
+            // Explicit: the fallback would lowercase to "ovisimage", which no recipe matches.
+            ModelArchitecture.OvisImage => "ovis-image",
             ModelArchitecture.AuraFlow => "auraflow",
             ModelArchitecture.Chroma => "chroma",
             ModelArchitecture.MiniMaxH3 => "minimax-h3",
             // Explicit: the fallback would lowercase to "minimaxh3image", which no recipe matches.
             ModelArchitecture.MiniMaxH3Image => "minimax-h3-image",
+            // Explicit: the fallback would lowercase to "mingimage", which no recipe matches.
+            ModelArchitecture.MingImage => "ming-image",
             // Needs an explicit case: the fallback lowercases the enum name to "qwenimage21", which no recipe
             // matches, so a bare --model-path would report the family as unsupported instead of routing.
             ModelArchitecture.QwenImage21 => "qwen-image-2.1",
@@ -1083,7 +1101,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Whether the free device memory is too small to keep another variant of this checkpoint cached.</summary>
     private bool SameCheckpointBudgetTight(string checkpointPath, long measuredResidentBytes)
     {
-        long checkpointBytes = File.Exists(checkpointPath) ? new FileInfo(checkpointPath).Length : 0;
+        long checkpointBytes = LinkedFileLength.OrZero(checkpointPath);
         long estimatedBytes = PipelineEvictionPolicy.EstimateVariantBytes(measuredResidentBytes, checkpointBytes);
         long freeBytes = FreeAfterTrim(EnsureBackend());
         bool fits = PipelineEvictionPolicy.FitsBesideCached(freeBytes, estimatedBytes);
@@ -1091,6 +1109,34 @@ public sealed class InferenceEngine : IInferenceEngine
         Logs.Info($"[Engine] Pipeline cache: {ByteFormat.Mb(freeBytes)} free, a variant needs about {ByteFormat.Mb(estimatedBytes)} ({basis}) — "
             + (fits ? "keeping cached variants of it." : "evicting idle variants of it."));
         return !fits;
+    }
+
+    /// <summary>Reads the machine's host memory for the check before construction; a test replaces it to judge any machine.</summary>
+    internal Func<Planning.Memory.HostMemoryReading> HostMemoryProbe { get; set; } = Planning.Memory.HostMemoryReading.Read;
+
+    /// <summary>Describes the device for the check before construction; a test replaces it to place a run as streamed or resident.</summary>
+    internal Func<IBackend, VramPolicy, Planning.Memory.HostMemoryDevice> HostDeviceProbe { get; set; } = HostDevice;
+
+    /// <summary>Refuses a streamed generation whose host copies cannot fit this machine, and warns when it will page, before any of its
+    /// weights load (<see cref="Planning.Memory.HostMemoryPreflight"/>).</summary>
+    private void CheckHostMemory(ModelSpec spec, IBackend backend, VramPolicy policy) =>
+        Planning.Memory.HostMemoryPreflight.Check(spec, HostDeviceProbe(backend, policy), HostMemoryProbe(), EngineKnobs.HostRamRefuse.Value);
+
+    /// <summary><paramref name="backend"/>'s device with its usable memory; a device that does not report its memory reads as zero,
+    /// which the check takes as resident.</summary>
+    private static Planning.Memory.HostMemoryDevice HostDevice(IBackend backend, VramPolicy policy)
+    {
+        long device;
+        try
+        {
+            device = backend.GetVramInfo().TotalBytes;
+        }
+        catch (Exception unread) when (unread is not OperationCanceledException)
+        {
+            Logs.Debug($"[HostMemory] The device memory is not readable ({unread.Message}); the placement is taken as resident.");
+            device = 0;
+        }
+        return Planning.Memory.HostMemoryDevice.Of(backend, Math.Max(0, device - PlacementPlanner.PerDeviceReserveBytes), policy);
     }
 
     /// <summary>Free device memory after the pool hands back its cached blocks, so a reading shows what is actually held.</summary>
