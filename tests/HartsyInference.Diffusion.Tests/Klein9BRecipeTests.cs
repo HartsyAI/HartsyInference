@@ -119,6 +119,18 @@ public sealed class Klein9BRecipeTests
         Assert.Contains("FLUX.2 Klein 9B", refused.Message);
     }
 
+    [Fact]
+    public void ARegionTagIsRefusedRatherThanReadAsProse()
+    {
+        using Qwen3Tokenizer tokenizer = new(maxLength: 512);
+        ImageRequest request = new() { Prompt = "a street <region:0,0,0.5,1>a red car" };
+
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => Klein(tokenizer).Generate(request,
+            new ImageEffectiveSettings { Width = 16, Height = 16, Steps = 4, CfgScale = 1f }, null, CancellationToken.None));
+
+        Assert.Contains("regional", refused.Message);
+    }
+
     private static Flux2EditRecipePipeline Klein(Qwen3Tokenizer tokenizer) => new(null!, tokenizer, "klein-9b", null!, [])
     {
         Family = Flux2Variants.Klein9B.DisplayName,

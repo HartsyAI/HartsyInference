@@ -163,6 +163,9 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
                 $"{Family} has no strength-based image-to-image. Pass the photo as a reference ({nameof(Img2ImgMode)}.{nameof(Img2ImgMode.Reference)} "
                 + $"or {nameof(ImageRequest.ReferenceImages)}); it edits that photo by the prompt.");
         }
+        // A task prompt is verbatim text, but in an ordinary one the tag would reach the encoder as prose.
+        if (PromptTokenizer is not null && RegionalPromptResolver.HasRegionParts(request.Prompt))
+            throw new NotSupportedException($"{Family} has no regional prompting; remove the <region:>/<object:> parts from the prompt.");
         if (string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException($"{Family} needs a prompt.", nameof(request));
         if (negativeGiven && !guided)
