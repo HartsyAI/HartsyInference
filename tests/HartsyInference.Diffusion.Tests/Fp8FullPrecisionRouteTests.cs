@@ -41,7 +41,8 @@ public sealed class Fp8FullPrecisionRouteTests
             Dictionary<string, Tensor> file = new(StringComparer.Ordinal);
             AddFp8Layer(file, owned, "blocks.0.mlp.fc2", 6, """{"format":"float8_e4m3fn","full_precision_matrix_mult":true}""");
             AddFp8Layer(file, owned, "blocks.0.mlp.fc1", 7, """{"format":"float8_e4m3fn"}""");
-            Dictionary<string, Tensor> folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(file);
+            // As MiniMax-H3's converter folds it, honouring the declaration.
+            Dictionary<string, Tensor> folded = CheckpointConvertUtils.ApplyFp8ScaledDequant(file, honourFp8FullPrecision: true);
             Tensor flagged = folded["blocks.0.mlp.fc2.weight"];
             Tensor unflagged = folded["blocks.0.mlp.fc1.weight"];
 

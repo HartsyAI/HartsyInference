@@ -159,8 +159,9 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 // A card without native fp8 GEMM dequants every fp8 weight per call, and the cache keeps those F16
                 // copies resident until only its own headroom floor (2 GB) is left — but H3's per-block transients
                 // need ~5 GB at long geometries, so the cache silently eats the activation budget and OOMs
-                // mid-forward with no pre-flight signal. A native-fp8 card does not cast the DiT's weights, so it keeps the
-                // cache on; a weight marked SkipNativeFp8Gemm (an FP8 text encoder's) does cast there, behind that same floor.
+                // mid-forward with no pre-flight signal. A native-fp8 card casts only the DiT's full_precision_matrix_mult
+                // layers (mlp.fc2); once the DiT is loaded, those turn the cache off there too (below). A weight marked
+                // SkipNativeFp8Gemm in an FP8 text encoder also casts there.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "MiniMaxH3Recipe", onlyWithoutNativeFp8Gemm: true);
             }
             // F32, and F16 is not a bug to chase: this DiT's stream genuinely leaves F16 range on real weights —
@@ -176,6 +177,9 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
                 // A packed DiT is only worth keeping packed if its unpacked copies do not refill the card.
                 RecipeBackendFlags.DisableCacheWeightCasts(context, "MiniMaxH3Recipe");
             }
+            // The fp8 build's fc2 casts on a native-fp8 card: 50 BF16 copies of a [5376, 14336] weight are 7.7 GB, which the
+            // cache would keep until only its 3 GB floor is left on a 24 GB card, under the ~5 GB the transients need.
+            RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, ditWeights.Values, "MiniMaxH3Recipe");
             constructedTransformer = transformer;
             // Must precede LoadWeights: the merge swaps dictionary entries, and device caches are identity-keyed, so a
             // tensor already captured by a layer would keep serving its stale device copy.

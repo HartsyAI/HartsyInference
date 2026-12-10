@@ -146,10 +146,16 @@ public static partial class EngineKnobs
         Bool("numerics.movieRollStreamBlocks", false, KnobScope.Construction, KnobDomain.Numerics,
             "Loads MovieRoll DiT blocks from the checkpoint as the forward reaches them (one block of F16 host memory); off, the default, holds the whole F16 DiT on the host.");
 
-    /// <summary>Krea 2 honours each layer's <c>full_precision_matrix_mult</c> mark (dense GEMM for marked nvfp4 and fp8 layers). Off
-    /// by default: marked layers run the native block-scaled or fp8 GEMM; the block-scaled one is about 60% faster per step on Blackwell.</summary>
+    /// <summary>Krea 2 honours each layer's <c>full_precision_matrix_mult</c> mark (dense GEMM for marked nvfp4 layers). Off
+    /// by default: marked layers run the native block-scaled GEMM, which is about 60% faster per step on Blackwell.</summary>
     public static readonly Knob<bool> Krea2FullPrecision =
-        Bool("numerics.krea2FullPrecision", false, KnobScope.Construction, KnobDomain.Numerics, "Krea 2 honours each layer's full_precision_matrix_mult mark (dense GEMM for marked nvfp4 and fp8 layers). Off runs marked layers on the native GEMM; 1 honours the marks.");
+        Bool("numerics.krea2FullPrecision", false, KnobScope.Construction, KnobDomain.Numerics, "Krea 2 honours each layer's full_precision_matrix_mult mark (dense GEMM for marked nvfp4 layers). Off runs marked layers on the native GEMM; 1 honours the marks.");
+
+    /// <summary>Qwen-Image honours each fp8 layer's <c>full_precision_matrix_mult</c> mark (the 16-bit cast GEMM instead of the native
+    /// fp8 one, which quantizes the activation to e4m3). Off by default: marked layers keep the native fp8 GEMM on SM 8.9+ cards. The
+    /// Qwen-Image Layered fp8mixed file marks every one of its 839 fp8 layers, so on it this moves the whole DiT.</summary>
+    public static readonly Knob<bool> QwenImageFullPrecision =
+        Bool("numerics.qwenImageFullPrecision", false, KnobScope.Construction, KnobDomain.Numerics, "Qwen-Image honours each fp8 layer's full_precision_matrix_mult mark (16-bit cast GEMM instead of the native fp8 GEMM). Off runs marked layers on the native GEMM; 1 honours the marks.");
 
     /// <summary>Opt-in F16 residual stream for the FLUX.3 block loop, on backends with F16 activation kernels. It also needs
     /// <see cref="DitF16"/>, so <c>numerics.ditF16=0</c> still forces F32 everywhere. Off by default until real-weight numerics
