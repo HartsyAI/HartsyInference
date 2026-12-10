@@ -49,8 +49,12 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// <summary>Whether the model has routed experts to offload.</summary>
     public bool IsMoe => ExpertBytes > 0;
 
-    /// <summary>KV-cache bytes for the whole context.</summary>
-    public long KvBytes => KvBytesPerToken * ContextTokens;
+    /// <summary>KV-cache bytes for the whole context: the per-token rows and <see cref="KvFixedBytes"/>.</summary>
+    public long KvBytes => KvBytesPerToken * ContextTokens + KvFixedBytes;
+
+    /// <summary>Carried-state device bytes that stop growing past a bounded number of tokens (qwen4exp's hidden rows waiting for its
+    /// indexer), already sized for <see cref="ContextTokens"/>.</summary>
+    public long KvFixedBytes { get; init; }
 
     /// <summary>Prefill activation bytes at the full context. A prompt as long as the context runs in one prefill pass, and its
     /// activations are live on the device while the KV cache fills, so they count beside the cache rather than after it. A model

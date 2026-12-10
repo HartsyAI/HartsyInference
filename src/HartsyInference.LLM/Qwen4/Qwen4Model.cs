@@ -58,10 +58,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Device-byte estimate of every non-expert matrix, computed once; -1 until first needed.</summary>
     private long _nonExpertDeviceBytes = -1;
+    private int _reservedContextTokens;
 
     private bool _disposed;
 
-    /// <summary>The rotary tables of the running step, one pair per backend (<see cref="RopeTables"/>).</summary>
+    /// <summary>The rotary tables of the running step, one pair per backend (<see cref="RopeTables"/>). Per model, so one forward runs at a
+    /// time; the text service runs one sequence per loaded model under its slot lock.</summary>
     private readonly List<(IBackend Backend, Tensor Cos, Tensor Sin)> _stepRope = [];
 
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
@@ -98,6 +100,18 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     {
         ArgumentNullException.ThrowIfNull(backend);
         return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, Qwen4MappedWeights.Load);
+    }
+
+    /// <summary>Tokens each new state's attention caches are allocated for up front (the context placement reserved, see
+    /// <see cref="Qwen4Config.AttentionLayerReserveBytes"/>); 0 starts them small and grows by doubling.</summary>
+    public int ReservedContextTokens
+    {
+        get => _reservedContextTokens;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _reservedContextTokens = value;
+        }
     }
 
     /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
@@ -620,7 +634,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
             else
             {
-                ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."));
+                ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
+                    ReservedContextTokens);
             }
             if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
         }

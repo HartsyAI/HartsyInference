@@ -10,25 +10,31 @@ namespace HartsyInference.LLM.Qwen4;
 /// F32, appended in place and grown by doubling. While every query still sees every earlier key (the sparse selection keeps all complete
 /// groups up to its budget), the layer's hidden rows wait on the device, <c>[capacity, hidden]</c>; the first call that needs a selection
 /// hands them to the host indexer (<see cref="Qwen4IndexerCache"/>), which computes every row from them exactly as it always has, and from
-/// then on the indexer is fed each call's rows directly.
+/// then on the indexer is fed each call's rows directly. With a reserved context both buffers are allocated once at their planned size
+/// (the context, and at most <see cref="Qwen4Config.PendingRowsBound"/> hidden rows), so the device holds what placement charged and never
+/// an old and a new buffer at once; only a sequence past the reserve grows by doubling.
 /// </summary>
 internal sealed class Qwen4AttentionCache : IDisposable
 {
     private const int InitialRows = 64;
 
-    private readonly int _kvHeads, _headDim, _hidden, _compress, _budgetGroups;
+    private readonly int _kvHeads, _headDim, _hidden, _compress, _budgetGroups, _reserveRows, _pendingReserveRows;
     private Tensor? _k, _v, _pendingHidden;
     private readonly List<int> _pendingPositions = [];   // 3 axis positions per pending row when the rows carried M-RoPE positions
     private int _disposed;
     private bool _indexerLive;
 
-    internal Qwen4AttentionCache(Qwen4Config cfg, Qwen4IndexerCache indexer)
+    /// <param name="reserveRows">Rows the first allocation holds (the planned context); 0 starts small and doubles.</param>
+    internal Qwen4AttentionCache(Qwen4Config cfg, Qwen4IndexerCache indexer, int reserveRows = 0)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(reserveRows);
         _kvHeads = cfg.NumKvHeads;
         _headDim = cfg.HeadDim;
         _hidden = cfg.HiddenSize;
         _compress = cfg.IndexerCompressRatio;
         _budgetGroups = cfg.IndexerBudget / cfg.IndexerCompressRatio;
+        _reserveRows = reserveRows;
+        _pendingReserveRows = Math.Min(reserveRows, Qwen4Config.PendingRowsBound(cfg.IndexerBudget, cfg.IndexerCompressRatio));
         Indexer = indexer;
     }
 
@@ -44,6 +50,9 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>True when one more row fits the key, value and (while the indexer waits) hidden buffers without moving them.</summary>
     internal bool FitsOneMore => _k is not null && Count + 1 <= _k.Shape[2]
         && (_indexerLive || _pendingHidden is not null && Count + 1 <= _pendingHidden.Shape[2]);
+
+    /// <summary>Bytes the key, value and waiting hidden buffers hold now.</summary>
+    internal long AllocatedBytes => Bytes(_k) + Bytes(_v) + Bytes(_pendingHidden);
 
     /// <summary>True once a call needed the selection: the host indexer holds every row and takes each call's rows directly.</summary>
     internal bool IndexerLive => _indexerLive;
@@ -65,7 +74,7 @@ internal sealed class Qwen4AttentionCache : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         int needed = Count + rows;
-        if (_k is null || needed > _k.Shape[2]) Grow(be, Math.Max(needed, Math.Max(InitialRows, _k is null ? 0 : 2 * (int)_k.Shape[2])));
+        if (_k is null || needed > _k.Shape[2]) Grow(be, needed);
         // Token-major rows scattered head-major into the cache rows Count .. Count + rows - 1.
         StridedView dst = StridedView.Of(_k!.Shape).Slice(2, Count, rows);
         StridedView src = StridedView.Of(new TensorShape(1, rows, _kvHeads, _headDim)).Permute([0, 2, 1, 3]);
@@ -75,11 +84,15 @@ internal sealed class Qwen4AttentionCache : IDisposable
         {
             if (_indexerLive) throw new InvalidOperationException("The indexer is live: it takes the rows directly.");
             int pending = Count;
-            if (_pendingHidden is null || pending + rows > _pendingHidden.Shape[2]) GrowPending(be, Math.Max(pending + rows, 2 * pending));
+            if (_pendingHidden is null || pending + rows > _pendingHidden.Shape[2]) GrowPending(be, pending + rows);
             StridedView hDst = StridedView.Of(_pendingHidden!.Shape).Slice(2, pending, rows);
             be.CopyStrided(_pendingHidden, hidden, StridedCopySpec.Scatter(hDst));
             if (positions is not null)
+            {
+                // Earlier rows that came without positions sit at their text position, the one the indexer gives a row without any.
+                for (int r = _pendingPositions.Count / 3; r < pending; r++) _pendingPositions.AddRange([r, r, r]);
                 for (int t = 0; t < rows; t++) _pendingPositions.AddRange([positions[t], positions[rows + t], positions[2 * rows + t]]);
+            }
         }
         Count = needed;
     }
@@ -107,8 +120,8 @@ internal sealed class Qwen4AttentionCache : IDisposable
     /// <summary>Grows the buffers, before a step, so one more row fits without moving them during it.</summary>
     internal void EnsureRoomForOne(IBackend be)
     {
-        if (_k is null || Count + 1 > _k.Shape[2]) Grow(be, Math.Max(Count + 1, Math.Max(InitialRows, _k is null ? 0 : 2 * (int)_k.Shape[2])));
-        if (!_indexerLive && (_pendingHidden is null || Count + 1 > _pendingHidden.Shape[2])) GrowPending(be, Math.Max(Count + 1, 2 * Count));
+        if (_k is null || Count + 1 > _k.Shape[2]) Grow(be, Count + 1);
+        if (!_indexerLive && (_pendingHidden is null || Count + 1 > _pendingHidden.Shape[2])) GrowPending(be, Count + 1);
     }
 
     /// <summary>Records the row a replayed step appended on the device (its host bookkeeping did not run).</summary>
@@ -129,11 +142,11 @@ internal sealed class Qwen4AttentionCache : IDisposable
         _indexerLive = true;
         if (Count == 0) return;
         ReadOnlySpan<float> rows = _pendingHidden!.AsReadOnlySpan<float>();
-        bool withPositions = _pendingPositions.Count > 0;
-        // Only the keys: the selections of these rows were the causal ones and are not needed again.
+        // Only the keys: the selections of these rows were the causal ones and are not needed again. Rows past the recorded positions
+        // came without any and take the indexer's text position.
         for (int t = 0; t < Count; t++)
         {
-            ReadOnlySpan<int> pos = withPositions ? CollectionsMarshal.AsSpan(_pendingPositions).Slice(3 * t, 3) : default;
+            ReadOnlySpan<int> pos = 3 * t < _pendingPositions.Count ? CollectionsMarshal.AsSpan(_pendingPositions).Slice(3 * t, 3) : default;
             Indexer.AppendKeyOnly(rows.Slice(t * _hidden, _hidden), pos);
         }
         _pendingHidden.Dispose();
@@ -162,8 +175,10 @@ internal sealed class Qwen4AttentionCache : IDisposable
         _k = _v = _pendingHidden = null;
     }
 
-    private void Grow(IBackend be, int capacity)
+    /// <summary>Grows the key and value buffers to hold <paramref name="needed"/> rows: the reserve (64 rows without one) first, doubling after.</summary>
+    private void Grow(IBackend be, int needed)
     {
+        int capacity = Math.Max(needed, _k is null ? (_reserveRows > 0 ? _reserveRows : InitialRows) : 2 * (int)_k.Shape[2]);
         Tensor k = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
         Tensor v = new(new TensorShape(1, _kvHeads, capacity, _headDim), DType.F32);
         be.ResidentAllocateKv(k);
@@ -182,10 +197,14 @@ internal sealed class Qwen4AttentionCache : IDisposable
         Generation++;
     }
 
-    private void GrowPending(IBackend be, int rows)
+    private static long Bytes(Tensor? t) => t is null ? 0 : Tensor.ComputeByteSize(t.Shape, t.DType);
+
+    /// <summary>Grows the waiting hidden rows to hold <paramref name="needed"/>: the reserve (64 rows without one) first, doubling after. They never pass
+    /// <see cref="Qwen4Config.PendingRowsBound"/>: a call that would is the one that makes the indexer live.</summary>
+    private void GrowPending(IBackend be, int needed)
     {
-        // Pending rows never outgrow the budget by more than a group plus one call: past it the indexer is live and takes rows directly.
-        Tensor grown = new(new TensorShape(1, 1, Math.Max(rows, InitialRows), _hidden), DType.F32);
+        int rows = Math.Max(needed, _pendingHidden is null ? (_pendingReserveRows > 0 ? _pendingReserveRows : InitialRows) : 2 * (int)_pendingHidden.Shape[2]);
+        Tensor grown = new(new TensorShape(1, 1, rows, _hidden), DType.F32);
         be.ResidentAllocateKv(grown);
         int pending = Count;
         if (_pendingHidden is not null && pending > 0)

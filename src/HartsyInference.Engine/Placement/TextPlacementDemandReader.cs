@@ -27,6 +27,9 @@ public readonly record struct TextTensorInfo(string Name, DType DType, long Elem
 /// </remarks>
 public static class TextPlacementDemandReader
 {
+    /// <summary>The key <see cref="FromHeader"/> asks for the qwen4exp indexer group size, which the GGUF stores per layer.</summary>
+    public const string Qwen4CompressRatioKey = "attention.indexer.compress_ratio";
+
     /// <summary>Reads the header of the GGUF at <paramref name="path"/>.</summary>
     /// <param name="path">The checkpoint.</param>
     /// <param name="contextTokens">Tokens the KV cache is sized for.</param>
@@ -39,8 +42,10 @@ public static class TextPlacementDemandReader
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
         TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
-        TextPlacementDemand demand = FromHeader(tensors, key => ReadInteger(meta, $"{arch}.{key}"), contextTokens, includeRedundantSplits, kvF16,
-            architecture: arch);
+        bool qwen4 = arch == SsmLanguageModel.Qwen4GgufArchitecture;
+        TextPlacementDemand demand = FromHeader(tensors,
+            key => qwen4 && key == Qwen4CompressRatioKey ? Qwen4Config.GgufIndexerCompressRatio(meta) : ReadInteger(meta, $"{arch}.{key}"),
+            contextTokens, includeRedundantSplits, kvF16, architecture: arch);
         ActivationKind activation = GgufConfigFactory.MoeExpertActivation(arch);
         if (demand.ExpertBytes == 0 || !demand.ExpertsHostRunnable || MoeFeedForward.HostRunsExpertActivation(activation)) return demand;
         return demand with
@@ -90,11 +95,16 @@ public static class TextPlacementDemandReader
         long hidden = archValue("embedding_length") ?? 0;
         long keyLength = archValue("attention.key_length") ?? (heads > 0 ? hidden / heads : 0);
         long valueLength = archValue("attention.value_length") ?? keyLength;
-        // qwen4exp keeps K/V on the device for its full-attention layers only; the Gated DeltaNet state and the indexer stay on the host.
+        // qwen4exp preallocates each full-attention layer's K/V for the context and its pending indexer rows on the device
+        // (Qwen4Config.AttentionLayerReserveBytes); the Gated DeltaNet state and the indexer stay on the host.
         long hcCount = archValue("hyper_connection.count") ?? 1;
         long kvPerToken = qwen4
             ? attentionLayers * Qwen4Config.AttentionCacheBytesPerToken(kvHeads, keyLength)
             : layers * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+        long kvFixed = qwen4 && archValue("attention.indexer.top_k") is long budget
+            ? attentionLayers * Qwen4Config.PendingReserveBytes(contextTokens, (int)hidden, (int)budget,
+                (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio))
+            : 0;
         long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount,
             hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
@@ -102,6 +112,7 @@ public static class TextPlacementDemandReader
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
             SplitExpertOffload = qwen4 && experts > 0,
+            KvFixedBytes = kvFixed,
             PrefillBytesBound = qwen4 ? Qwen4PrefillBound(heads, prefillPerToken) : long.MaxValue,
         };
     }
