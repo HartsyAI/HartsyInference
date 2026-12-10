@@ -199,6 +199,15 @@ public sealed partial class Qwen4Model
         using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
         using Tensor alphaT = Project(be, xT, T, Hv, la + "in_proj_a.weight");
         using Tensor betaT = Project(be, xT, T, Hv, la + "in_proj_b.weight");
+        if (T == 1)
+        {
+            // A decode step: the conv, norms, gates, state update and gated norm as one op, the bits of the ops below.
+            using Tensor stepOut = new(new TensorShape(1, valueDim), DType.F32);
+            be.SsmGatedDeltaStep(stepOut, state, history, qkRaw, vRaw, zT, alphaT, betaT, _tensors[la + "conv1d.weight"], _tensors[la + "dt_bias"],
+                _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], K, Hk, dk, Hv, dv, 1e-6f, 1f / MathF.Sqrt(dk), _cfg.RmsNormEps,
+                sigmoidGate: !_cfg.OutputGateSilu);
+            return Project(be, stepOut, 1, d, la + "out_proj.weight");
+        }
         using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
         be.Concat(mixedT, [qkRaw, vRaw], 1);
 

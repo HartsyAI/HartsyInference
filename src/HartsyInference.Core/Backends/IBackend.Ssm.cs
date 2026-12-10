@@ -43,6 +43,37 @@ public partial interface IBackend
         Tensor betaRaw, Tensor dtBias, Tensor ssmA, Tensor normW, int hv, int sv, int sk, int repeat, float eps) =>
         throw NotSupportedPrimitive(nameof(SsmDeltaPrefillSigmoidGate));
 
+    /// <summary>The Gated DeltaNet step of one token: <see cref="SsmConvSplitPrefill"/> over the conv input row <c>[qk | v]</c> (the two
+    /// projections, read in place), then <see cref="SsmDeltaPrefill"/>, or <see cref="SsmDeltaPrefillSigmoidGate"/> with
+    /// <paramref name="sigmoidGate"/>; <paramref name="history"/> and <paramref name="state"/> advance in place. A backend that fuses it
+    /// gives the same values as those ops; the default runs them.</summary>
+    /// <param name="output">F32 <c>[1, hv·sv]</c>.</param>
+    /// <param name="qk">F32 <c>[1, 2·kHeads·sk]</c>, q then k, before the conv.</param>
+    /// <param name="v">F32 <c>[1, hv·sv]</c>, before the conv.</param>
+    void SsmGatedDeltaStep(Tensor output, Tensor state, Tensor history, Tensor qk, Tensor v, Tensor z, Tensor alphaRaw, Tensor betaRaw,
+        Tensor convW, Tensor dtBias, Tensor ssmA, Tensor normW, int kernel, int kHeads, int sk, int hv, int sv, float l2Eps, float qScale,
+        float normEps, bool sigmoidGate)
+        => ComposeSsmGatedDeltaStep(this, output, state, history, qk, v, z, alphaRaw, betaRaw, convW, dtBias, ssmA, normW, kernel, kHeads,
+            sk, hv, sv, l2Eps, qScale, normEps, sigmoidGate);
+
+    /// <summary><see cref="SsmGatedDeltaStep"/> as the ops it stands for: the row concatenation, the conv and split, the delta scan.</summary>
+    static void ComposeSsmGatedDeltaStep(IBackend b, Tensor output, Tensor state, Tensor history, Tensor qk, Tensor v, Tensor z,
+        Tensor alphaRaw, Tensor betaRaw, Tensor convW, Tensor dtBias, Tensor ssmA, Tensor normW, int kernel, int kHeads, int sk, int hv, int sv,
+        float l2Eps, float qScale, float normEps, bool sigmoidGate)
+    {
+        int keyDim = kHeads * sk, valueDim = hv * sv;
+        using Tensor mixed = new(new TensorShape(1, 2 * keyDim + valueDim), DType.F32);
+        b.Concat(mixed, [qk, v], 1);
+        using Tensor q = new(new TensorShape(1, keyDim), DType.F32);
+        using Tensor k = new(new TensorShape(1, keyDim), DType.F32);
+        using Tensor vc = new(new TensorShape(1, valueDim), DType.F32);
+        b.SsmConvSplitPrefill(q, k, vc, mixed, history, convW, kernel, kHeads, sk, hv, sv, l2Eps, qScale);
+        if (sigmoidGate)
+            b.SsmDeltaPrefillSigmoidGate(output, state, q, k, vc, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, hv / kHeads, normEps);
+        else
+            b.SsmDeltaPrefill(output, state, q, k, vc, z, alphaRaw, betaRaw, dtBias, ssmA, normW, hv, sv, sk, hv / kHeads, normEps);
+    }
+
     /// <summary>Delta-rule prefill with a per-key-channel decay (Kimi KDA), over <c>seq</c> tokens. Per token and value head:
     /// <c>S[:, c] ·= exp(logDecay[c])</c>, <c>S += k ⊗ ((v − S·k)·sigmoid(betaRaw))</c>, <c>o = S·q</c>. The output is the raw
     /// recurrence; the caller applies the gated norm. The gate formula stays with the model, so this op serves any family that
