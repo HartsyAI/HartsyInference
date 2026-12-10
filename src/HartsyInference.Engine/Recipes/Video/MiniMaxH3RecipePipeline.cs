@@ -1,9 +1,11 @@
 using System.Runtime.InteropServices;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Diagnostics;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Music;
@@ -87,6 +89,21 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             : new Dictionary<string, int>(funControlModelIndices, VideoArtifactPath.Comparer);
     }
 
+    /// <summary>Whether each generation and chain segment logs its stage times (<see cref="MiniMaxH3StageClock"/>). Null
+    /// (the default) follows <c>diagnostics.stageProfile</c>, which is off by default: the clock's laps sync every device,
+    /// so a default generation builds no clock and adds no sync. A test sets it either way.</summary>
+    internal bool? StageTiming { get; init; }
+
+    /// <summary>Whether this generation records stage times: <see cref="StageTiming"/>, else the stage-profile knob.</summary>
+    private bool StageTimingOn => StageTiming ?? HartsyInference.Core.Configuration.EngineKnobs.StageProfile.Value;
+
+    /// <summary>Receives every stage line as well as the log (a test seam).</summary>
+    internal Action<string>? StageSink { get; init; }
+
+    /// <summary>Test seam: preloads every text-encoder weight, the host-only embedding table and an unused vision tower
+    /// included, as before the device set existed, so a test can compare the two.</summary>
+    internal bool LegacyTextEncoderPreload { get; init; }
+
     /// <summary>Tier 3.8's <c>&lt;refcrop:&gt;</c> backend — a pipeline-owned cache (mirrors <c>ImagesService</c>'s own <c>ClipSegSegmenter</c> instance) so a prompt with no <c>&lt;refcrop:&gt;</c> tags never loads it.</summary>
     private readonly ClipSegSegmenter _clipSeg = new();
 
@@ -146,8 +163,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
 
     /// <summary>Keeps each conditioning encoder resident from its first actual use through the complete conditioning
     /// phase, then releases it before the DiT is made resident.</summary>
-    private sealed class ConditioningWeightResidency(MiniMaxH3RecipePipeline owner) : IDisposable
+    private sealed class ConditioningWeightResidency(MiniMaxH3RecipePipeline owner, MiniMaxH3StageClock? stages)
+        : IDisposable
     {
+        public MiniMaxH3StageClock? Stages => stages;
+
         private bool _videoLoaded;
         private bool _audioLoaded;
 
@@ -163,6 +183,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     "MiniMax-H3 visual conditioning requires a video VAE that carries its encoder half.");
             owner._vaeBackend.PreloadWeights(encoder.EnumerateWeights());
             _videoLoaded = true;
+            if (stages is not null)
+            {
+                stages.Lap("video encoder upload");
+                stages.Note($"video encoder {MiniMaxH3StageClock.Megabytes(encoder.EnumerateWeights())}");
+            }
         }
 
         /// <summary>Uploads the audio encoder at most once for this generation.</summary>
@@ -177,6 +202,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     "MiniMax-H3 audio conditioning requires an audio VAE that carries its encoder half.");
             owner._vaeBackend.PreloadWeights(encoder.EnumerateWeights());
             _audioLoaded = true;
+            if (stages is not null)
+            {
+                stages.Lap("audio encoder upload");
+                stages.Note($"audio encoder {MiniMaxH3StageClock.Megabytes(encoder.EnumerateWeights())}");
+            }
         }
 
         public void Dispose()
@@ -371,8 +401,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <param name="keepAfter">Whether a later segment follows, so the DiT may stay resident after this one.</param>
     private VideoGenerationResult GenerateOnce(VideoRequest request, VideoEffectiveSettings settings,
         IProgress<StepPreview>? progress, CancellationToken cancel, int stepOffset = 0, int? totalSteps = null,
-        MiniMaxH3ChainResidency? residency = null, bool keepAfter = false)
+        MiniMaxH3ChainResidency? residency = null, bool keepAfter = false, string stageLabel = "generation")
     {
+        MiniMaxH3StageClock? stages = StageTimingOn
+            ? new MiniMaxH3StageClock(stageLabel, [_backend, _pipeline.DitShardBackend, _vaeBackend, _textEncoderBackend],
+                StageSink)
+            : null;
         int requestedFrames = settings.Frames;
         // H3's grids are coarse and non-obvious: frames snap to 17k+5, latent frames are NOT frames/4, and each pixel
         // axis rounds to 32 (a multiple of 16 alone leaves an odd latent axis and the 2x2 patchifier drops its last
@@ -412,14 +446,33 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             // A DiT the previous segment kept must leave this segment's encodes the room they had before it was kept;
             // when the estimate is wrong anyway, the encode releases it and runs once more.
             bool legacyRefuses = false;
+            int conditioningAttempts = 0;
+            stages?.Lap("request setup");
             using PreparedDenoiseMasks denoiseMasks = ConditionBeside(residency,
                 EstimateConditioningReserveBytes(width, height),
                 () =>
                 {
+                    conditioningAttempts++;
+                    stages?.Lap("room check");
                     legacyRefuses = CheckEarlyVramFeasibility(request, settings, width, height, frames, residency);
-                    return PrepareConditioning(request, width, height, frames, cancel, controls, keyframes, references);
+                    stages?.Lap("early vram check");
+                    return PrepareConditioning(request, width, height, frames, cancel, controls, keyframes, references,
+                        stages);
                 },
                 () => DisposeConditioning(keyframes, references, controls));
+            if (stages is not null)
+            {
+                stages.Lap("encoder release");
+                if (conditioningAttempts > 1)
+                {
+                    stages.Note($"conditioning ran {conditioningAttempts} times (the kept DiT was released after an "
+                        + "out-of-memory encode)");
+                }
+                if (residency is not null)
+                {
+                    stages.Note(residency.Kept ? "dit kept beside conditioning" : "no dit kept beside conditioning");
+                }
+            }
             if (keyframes.Count > 0 && references.Count > 0 && !_supportsHybridConditioning)
             {
                 throw new ArgumentException(
@@ -437,6 +490,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             Tensor? condAudioRows = audioRowParts.Count == 0 ? null : ConcatRows(audioRowParts);
             try
             {
+                stages?.Lap("conditioning rows");
                 MiniMaxH3GenerationRequest inner = new MiniMaxH3GenerationRequest
                 {
                     Width = width,
@@ -491,25 +545,40 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     // labels them <Picture 1>/<Picture 2> ahead of the prompt — so the two conditioning paths agree.
                     // Guidance's unconditional branch: the negative prompt is plain text, no reference conditions.
                     (encoded, negative) = EncodePrompts(request.Prompt, conditions, visionInputs,
-                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel);
+                        inner.CfgScale != 1f ? NegativePromptText(request.NegativePrompt) : null, residency, cancel,
+                        stages);
+                    stages?.Lap("prompt cache");
 
                     int textLength = (int)encoded!.HiddenStates.Shape[0];
                     int? negativeTextLength = negative is null ? null : (int)negative.HiddenStates.Shape[0];
                     CheckExactVramFeasibility(inner, textLength, negativeTextLength, width, height, frames, legacyRefuses,
                         residency);
+                    stages?.Lap("exact vram check");
                     if (residency is not null)
                     {
                         residency.Needs = SegmentNeeds(inner, textLength, negativeTextLength, keepAfter, residency);
+                        stages?.Lap("segment needs");
                     }
+                    // A streamed DiT whose weights auto-promote to resident copies refills the card its activations
+                    // need, with nothing to demote them on an allocation failure; Duo streams the same DiT this way.
+                    using IDisposable? unpromoted = _pipeline.StreamTransformer
+                        ? (KnobProfileScope.Current ?? KnobProfile.Create("minimax-h3")).With(EngineKnobs.NoAutopromote, true).Push()
+                        : null;
                     result = _pipeline.Generate(encoded.HiddenStates, inner, encoded.TagRuns, bridge,
-                        negative?.HiddenStates, negative?.TagRuns, residency, cancel);
+                        negative?.HiddenStates, negative?.TagRuns, residency, cancel, stages);
                 }
                 finally
                 {
                     encoded?.HiddenStates.Dispose();
                     negative?.HiddenStates.Dispose();
                 }
-                return Finish(result, request);
+                VideoGenerationResult finished = Finish(result, request);
+                if (stages is not null)
+                {
+                    stages.Lap("result");
+                    stages.Flush("finish");
+                }
+                return finished;
             }
             finally
             {
@@ -525,6 +594,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         finally
         {
             DisposeConditioning(keyframes, references, controls);
+            _pipeline.StreamTransformer = false;
         }
     }
 
@@ -595,15 +665,19 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             Logs.Verbose($"[MiniMaxH3RecipePipeline] Early sequence bound unavailable ({ex.Message}); using the "
                 + $"{MiniMaxH3SequenceBound.LegacyNonTargetAllowance}-row allowance.");
         }
+        // One reading of free memory for the whole stage: the placement and every check below use it.
+        long? free = PlaceDit(width, height, frames, bound?.UpperRows ?? target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance,
+            residency).Free;
+        kept = residency?.KeptResident == true;
         MiniMaxH3SequenceBound.EarlyDecision decision = MiniMaxH3SequenceBound.DecideEarly(target, bound,
-            seq => WorstShortfall(width, height, frames, seq, kept) is null);
+            seq => WorstShortfall(width, height, frames, seq, kept, free) is null);
         if (decision.Refuse)
         {
-            CheckVramFeasibility(width, height, frames, decision.RefuseRows - target, kept);
+            CheckVramFeasibility(width, height, frames, decision.RefuseRows - target, kept, free);
         }
         int legacy = target + MiniMaxH3SequenceBound.LegacyNonTargetAllowance;
         if (!decision.LegacyRefuses && bound is not null && bound.UpperRows > legacy
-            && WorstShortfall(width, height, frames, bound.UpperRows, kept) is Shortfall shortfall)
+            && WorstShortfall(width, height, frames, bound.UpperRows, kept, free) is Shortfall shortfall)
         {
             Logs.Warning($"[MiniMaxH3RecipePipeline] The packed sequence may reach {bound.UpperRows} rows once the "
                 + "conditioning is encoded"
@@ -621,17 +695,18 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private void CheckExactVramFeasibility(MiniMaxH3GenerationRequest request, int textLength, int? negativeTextLength,
         int width, int height, int frames, bool legacyRefuses, MiniMaxH3ChainResidency? residency)
     {
-        bool kept = residency?.KeptResident == true;
         int seq = MiniMaxH3SequenceBound.Exact(request, textLength, negativeTextLength);
+        // The placement's own shortfall at this length, from the same reading of free memory that decided it.
+        (Shortfall? shortfall, long? free) = PlaceDit(width, height, frames, seq, residency);
+        bool kept = residency?.KeptResident == true;
         int target = MiniMaxH3SequenceBound.TargetRows(width, height, frames);
-        Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept);
         switch (MiniMaxH3SequenceBound.DecideExact(shortfall is null, legacyRefuses))
         {
             case MiniMaxH3SequenceBound.ExactAction.Proceed:
                 Logs.Info($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows.");
                 break;
             case MiniMaxH3SequenceBound.ExactAction.Refuse:
-                CheckVramFeasibility(width, height, frames, seq - target, kept);
+                CheckVramFeasibility(width, height, frames, seq - target, kept, free);
                 break;
             default:
                 Logs.Warning($"[MiniMaxH3RecipePipeline] Packed sequence: {seq} rows, "
@@ -649,10 +724,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <summary>Refuses when the geometry's activation floor cannot fit even with the DiT streamed per-op and nothing else resident — turning the mid-generation OOM a 481-frame/1280x704 request hit into an immediate, actionable error instead. Chunking (<see cref="MiniMaxH3ChunkPolicy"/>) cannot rescue a request past this floor, so it is checked ahead of any allocation rather than left to surface as an <see cref="OutOfVramException"/> mid-denoise; see <see cref="MiniMaxH3ActivationEstimate"/> for what the floor accounts for. When DiT sharding is active, the shard backend runs the exact same full-sequence forward for its own block range (only the WEIGHT range splits, not the sequence), so it needs the identical floor and is checked too — a split that leaves the smaller card's share too thin would otherwise only surface as a mid-denoise OOM on that backend.</summary>
     /// <param name="nonTargetRows">Text, keyframe and reference rows; held fixed when naming a shorter clip.</param>
     /// <param name="kept">A chain kept the DiT resident from the previous segment (see <see cref="WorstShortfall"/>).</param>
-    private void CheckVramFeasibility(int width, int height, int frames, int nonTargetRows, bool kept)
+    /// <param name="primaryFree">The primary backend's free memory as the placement read it; null reads it here.</param>
+    private void CheckVramFeasibility(int width, int height, int frames, int nonTargetRows, bool kept, long? primaryFree = null)
     {
         int seq = SequenceLengthFor(width, height, frames, nonTargetRows);
-        if (WorstShortfall(width, height, frames, seq, kept) is not Shortfall worst)
+        if (WorstShortfall(width, height, frames, seq, kept, primaryFree) is not Shortfall worst)
         {
             return;
         }
@@ -668,10 +744,52 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         throw new OutOfVramException(worst.Failure.Message + advice);
     }
 
+    /// <summary>Sets <see cref="MiniMaxH3Pipeline.StreamTransformer"/> for a packed sequence of <paramref name="seq"/> rows
+    /// (<see cref="MiniMaxH3DitPlacement"/>). Sharded and too-large-to-preload DiTs keep the placement their route already has.
+    /// When the VRAM policy forces streaming, a DiT a chain kept resident is released first, as
+    /// <see cref="VramPlanner.ShouldDisplaceResident"/> asks of its callers. A resident plan the pre-flight's own reading
+    /// then finds short streams instead (<see cref="MiniMaxH3DitPlacement.ShouldStreamAfterShortfall"/>).</summary>
+    /// <returns>The shortfall of the final placement at <paramref name="seq"/> rows and the primary backend's free memory as
+    /// read for it (after a pool trim, before a kept DiT is added back), for the caller's checks to reuse; a null free means
+    /// the route did not decide here and the checks read their own.</returns>
+    private (Shortfall? Shortfall, long? Free) PlaceDit(int width, int height, int frames, int seq,
+        MiniMaxH3ChainResidency? residency)
+    {
+        _pipeline.StreamTransformer = false;
+        if (_pipeline.DitShardBackend is not null || !_pipeline.CanPreloadTransformer)
+        {
+            return (WorstShortfall(width, height, frames, seq, residency?.KeptResident == true), null);
+        }
+        VramPlanner planner = new(_backend.StreamingCache, MiniMaxH3DitPlacement.ModelName, _backend);
+        bool kept = residency?.KeptResident == true;
+        if (planner.ShouldDisplaceResident(kept))
+        {
+            residency!.Release();
+            kept = false;
+        }
+        _backend.TrimMemoryPool();
+        (long measured, _) = _backend.GetVramInfo();
+        // The free count the floor is sized against, as the pre-flight sizes it: with a kept DiT's resident bytes added back.
+        long free = measured > 0 && kept ? measured + _pipeline.ResidentTransformerBytes(shard: false) : measured;
+        (bool stream, _) = MiniMaxH3DitPlacement.Decide(planner, seq, _config, free, _pipeline.UsesSparseAttention,
+            _pipeline.TransformerWeightBytes, kept, _backend);
+        _pipeline.StreamTransformer = stream;
+        Shortfall? shortfall = WorstShortfall(width, height, frames, seq, kept, measured);
+        if (MiniMaxH3DitPlacement.ShouldStreamAfterShortfall(planner, stream, shortfall is not null, kept))
+        {
+            Logs.Info($"[MiniMaxH3RecipePipeline] {seq} rows: the resident plan is short at the pre-flight's reading of "
+                + "free memory; streaming the DiT instead.");
+            _pipeline.StreamTransformer = true;
+            shortfall = WorstShortfall(width, height, frames, seq, kept, measured);
+        }
+        return (shortfall, measured);
+    }
+
     /// <param name="kept">A chain kept the preloaded DiT, so free VRAM already excludes the weights that are on the device:
     /// exactly those are added back before the same subtraction, which charges them once and reads the free count the
     /// forward's chunk policy saw before a preload. Weights a preload left on the host are not credited.</param>
-    private Shortfall? WorstShortfall(int width, int height, int frames, int seq, bool kept)
+    /// <param name="primaryFree">The primary backend's free memory as already read for this decision; null reads it.</param>
+    private Shortfall? WorstShortfall(int width, int height, int frames, int seq, bool kept, long? primaryFree = null)
     {
         // Every backend running block ranges needs the same per-block floor, so when sharding is on, BOTH have to
         // clear it. Report whichever is furthest short rather than whichever is checked first: the tightest one is
@@ -688,7 +806,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             if (CheckOneBackend(backend, label, _config, _pipeline.UsesSparseAttention, weights,
                     kept ? Math.Min(weights, _pipeline.ResidentTransformerBytes(shard: label == "shard")) : 0,
-                    frames, width, height, seq,
+                    frames, width, height, seq, label == "primary" ? primaryFree : null,
                     out long deficit, out long budget, out long free) is OutOfVramException failure
                 && deficit > worstDeficit)
             {
@@ -704,15 +822,23 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// <see cref="MiniMaxH3Transformer.ForwardSharded"/> already makes.</remarks>
     private static OutOfVramException? CheckOneBackend(IBackend backend, string label, MiniMaxH3Config config,
         bool sparseAttention, long residentWeightBytes, long alreadyResidentBytes, int frames, int width, int height, int seq,
-        out long deficit, out long budget, out long freeForPolicy)
+        long? measuredFree, out long deficit, out long budget, out long freeForPolicy)
     {
         deficit = 0;
         budget = 0;
         freeForPolicy = 0;
-        // Pooled cuMemFreeAsync reservations don't return to cuMemGetInfo's free count until trimmed — the same
-        // staleness VramPlanner.TrimBeforeQuery exists to counteract for other families' checks.
-        backend.TrimMemoryPool();
-        (long freeBytes, _) = backend.GetVramInfo();
+        long freeBytes;
+        if (measuredFree is long measured)
+        {
+            freeBytes = measured;
+        }
+        else
+        {
+            // Pooled cuMemFreeAsync reservations don't return to cuMemGetInfo's free count until trimmed — the same
+            // staleness VramPlanner.TrimBeforeQuery exists to counteract for other families' checks.
+            backend.TrimMemoryPool();
+            (freeBytes, _) = backend.GetVramInfo();
+        }
         if (freeBytes <= 0)
         {
             // GetVramInfo() defaults to (0, 0) on backends that don't report live VRAM (e.g. CPU) — nothing to check.
@@ -720,9 +846,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         }
         freeBytes += alreadyResidentBytes;
         freeForPolicy = freeBytes;
-        long floorBytes = MiniMaxH3ActivationEstimate.EstimateFloorBytes(
-            seq, config, DType.F32, MiniMaxH3ChunkPolicy.ScratchRows(seq, config, DType.F32, freeBytes, backend),
-            sparseAttention);
+        long floorBytes = MiniMaxH3DitPlacement.FloorBytes(seq, config, freeBytes, sparseAttention, backend);
         long availableForActivations = freeBytes - residentWeightBytes;
         budget = availableForActivations;
         if (floorBytes <= availableForActivations)
@@ -769,16 +893,26 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// only once. The returned mask rows outlive this residency scope; model weights do not.</summary>
     private PreparedDenoiseMasks PrepareConditioning(VideoRequest request, int width, int height, int frames,
         CancellationToken cancel, List<MiniMaxH3FunControlCondition> controls, List<Keyframe> keyframes,
-        List<Reference> references)
+        List<Reference> references, MiniMaxH3StageClock? stages = null)
     {
         PreparedDenoiseMasks? masks = null;
-        using ConditioningWeightResidency weights = new ConditioningWeightResidency(this);
+        using ConditioningWeightResidency weights = new ConditioningWeightResidency(this, stages);
         try
         {
             masks = PrepareDenoiseMasks(request, width, height, frames, cancel, weights);
-            EncodeControls(request, width, height, frames, cancel, controls, weights);
+            if (request.Controls is { Count: > 0 })
+            {
+                EncodeControls(request, width, height, frames, cancel, controls, weights);
+                stages?.Lap("controls");
+            }
             EncodeGuides(request, width, height, frames, cancel, keyframes, weights);
-            EncodeReferences(request, width, height, frames, cancel, references, weights);
+            stages?.Lap("guides");
+            if (request.ReferenceImages is { Count: > 0 } || request.ReferenceVideos is { Count: > 0 }
+                || request.ReferenceAudios is { Count: > 0 })
+            {
+                EncodeReferences(request, width, height, frames, cancel, references, weights);
+                stages?.Lap("references");
+            }
             return masks;
         }
         catch
@@ -802,7 +936,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// the encoder is made resident only around the misses, and not at all on a full hit.</summary>
     private (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) EncodePrompts(string prompt,
         IReadOnlyList<MiniMaxH3TextEncoding.Condition> conditions, IReadOnlyList<Tensor> visionInputs, string? negativeText,
-        MiniMaxH3ChainResidency? residency, CancellationToken cancel)
+        MiniMaxH3ChainResidency? residency, CancellationToken cancel, MiniMaxH3StageClock? stages = null)
     {
         // A cache miss makes the encoder resident; a DiT a chain kept on that device goes first, as it would have been
         // freed after the previous denoise without the chain residency. A full hit keeps it.
@@ -812,24 +946,78 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             MiniMaxH3PromptEncodes.Present(_tokenizer.EncodeRawByteLevel, prompt, conditions, visionInputs, negativeText,
                 HartsyInference.Core.Configuration.KnobProfileScope.Current,
                 HartsyInference.Core.Configuration.KnobStore.Generation);
-        return MiniMaxH3PromptEncodes.Resolve(_promptCache,
+        bool positiveMissed = false, negativeMissed = false, encoded = false;
+        bool vision = PreloadsVision(positive, negative);
+        (MiniMaxH3TextEncoder.Result Positive, MiniMaxH3TextEncoder.Result? Negative) resolved =
+            MiniMaxH3PromptEncodes.Resolve(_promptCache,
             new MiniMaxH3PromptEncodes.Encode(positive.Key,
-                () => _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision, cancel)),
+                () =>
+                {
+                    positiveMissed = true;
+                    return _textEncoder.Encode(_textEncoderBackend, positive.Presentation, positive.Vision, cancel);
+                }),
             negative is null ? null : new MiniMaxH3PromptEncodes.Encode(negative.Key,
-                () => _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision, cancel)),
+                () =>
+                {
+                    negativeMissed = true;
+                    return _textEncoder.Encode(_textEncoderBackend, negative.Presentation, negative.Vision, cancel);
+                }),
             preload: () =>
             {
                 if (sharesDitDevice)
                 {
+                    bool kept = residency?.Kept == true;
                     residency?.Release();
+                    if (kept && stages is not null)
+                    {
+                        stages.Lap("dit release for text encoder");
+                        stages.Note("kept dit released for the text encoder");
+                    }
                 }
-                _textEncoderBackend.PreloadWeights(_textEncoder.EnumerateWeights());
+                stages?.Lap("prompt lookup");
+                IEnumerable<Tensor> preloadSet = TextEncoderPreloadSet(vision);
+                _textEncoderBackend.PreloadWeights(preloadSet);
+                if (stages is not null)
+                {
+                    stages.Lap("text encoder upload");
+                    stages.Note($"text encoder upload {MiniMaxH3StageClock.Megabytes(preloadSet)}");
+                }
             },
             // Load-bearing when the encoder sits on another device: the DiT's first read of these hidden states faults
             // them back from here, and a fault does not await this device's stream.
-            sync: () => _textEncoderBackend.Sync(),
-            release: () => ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights()));
+            sync: () =>
+            {
+                _textEncoderBackend.Sync();
+                encoded = true;
+                stages?.Lap("text encode");
+            },
+            release: () =>
+            {
+                ReleaseComponentWeights(_textEncoderBackend, _textEncoder.EnumerateWeights());
+                // The release runs in Resolve's finally: after a failed encode a lap's sync could replace that error.
+                if (encoded)
+                {
+                    stages?.Lap("text encoder release");
+                }
+            });
+        stages?.Note("prompt cache: positive " + (positiveMissed ? "miss" : "hit")
+            + (negative is null ? "" : ", negative " + (negativeMissed ? "miss" : "hit")));
+        return resolved;
     }
+
+    /// <summary>Whether a miss uploads the vision tower: when either presentation carries vision inputs (an FL2VA or
+    /// keyframe image, a reference image or video). The negative never does today; it is checked anyway. The embedding
+    /// table is never uploaded (<see cref="TextEncoderPreloadSet"/>).</summary>
+    internal static bool PreloadsVision(MiniMaxH3PromptEncodes.Presented positive,
+        MiniMaxH3PromptEncodes.Presented? negative) =>
+        positive.Vision is not null || negative?.Vision is not null;
+
+    /// <summary>The text-encoder weights a cache miss makes resident: the device set (the language blocks, plus the
+    /// vision tower when <paramref name="vision"/>), or every weight under <see cref="LegacyTextEncoderPreload"/>. The
+    /// embedding table is read on the host, so uploading it moved its whole size for nothing; the release still frees
+    /// the full set, so whatever an encode cached lazily goes too.</summary>
+    internal IEnumerable<Tensor> TextEncoderPreloadSet(bool vision) =>
+        LegacyTextEncoderPreload ? _textEncoder.EnumerateWeights() : _textEncoder.EnumerateDeviceWeights(vision);
 
     /// <summary>Encodes ref2va references in the order the presentation and the packed layout both expect: images, then videos, then standalone audio. Each becomes one <see cref="MiniMaxH3RefBlock"/> plus its presentation label(s). The work is phased so each VAE is made resident exactly once even though a soundtracked video needs both of them.</summary>
     private void EncodeReferences(VideoRequest request, int width, int height, int frameCount,
@@ -1187,14 +1375,22 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             : _audioVaeEncoder?.Config.SampleRate ?? throw new InvalidOperationException(
                 "MiniMax-H3 driving audio requires an audio VAE that carries its encoder half.");
         bool phaseUnload = VramPolicyRegistry.Resolve(_backend).PhaseUnload == LeverState.On;
+        Action<string>? stageLine = StageTimingOn
+            ? line =>
+            {
+                Logs.Info(line);
+                StageSink?.Invoke(line);
+            }
+            : null;
         return RunChainWithResidency(request, plan, baseSeed, drivingSampleRate, _pipeline.BeginChainResidency,
             phaseUnload,
             (segmentRequest, segment, residency, keepAfter) => GenerateOnce(segmentRequest,
                 settings with { Frames = segment.FrameCount }, progress, cancel,
                 stepOffset: segment.Index * steps, totalSteps: plan.Count * steps,
-                residency: residency, keepAfter: keepAfter),
+                residency: residency, keepAfter: keepAfter,
+                stageLabel: $"segment {segment.Index + 1}/{plan.Count}"),
             residency => ReleaseBetweenSegments(residency),
-            cancel);
+            cancel, stageLine);
     }
 
     /// <summary>The chain's residency wiring around <see cref="RunChain"/>: opens one residency and disposes it on every
@@ -1206,7 +1402,8 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed, int drivingSampleRate,
         Func<MiniMaxH3ChainResidency> openResidency, bool phaseUnload,
         Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, MiniMaxH3ChainResidency, bool, VideoGenerationResult> generateSegment,
-        Action<MiniMaxH3ChainResidency> releaseBetweenSegments, CancellationToken cancel)
+        Action<MiniMaxH3ChainResidency> releaseBetweenSegments, CancellationToken cancel,
+        Action<string>? stageLine = null)
     {
         using MiniMaxH3ChainResidency residency = openResidency();
         // Under a phase-unloading tier the DiT is released before the next conditioning anyway; holding it through the
@@ -1221,7 +1418,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                 }
                 return generateSegment(segmentRequest, segment, residency, reuse && segment.Index < plan.Count - 1);
             },
-            cancel);
+            cancel, stageLine);
     }
 
     /// <summary>Whether a chain may hold the DiT past a segment. Only the carried tail (and a driving slice) is encoded
@@ -1304,10 +1501,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     /// last segment's final frame is the delivered final frame.</summary>
     /// <param name="drivingSampleRate">Rate the driving track is sliced at: the audio VAE encoder's own, so the slice
     /// is resampled once. Unused without driving audio.</param>
+    /// <param name="stageLine">Receives each later segment's carry timing line when stage timing is on; null logs none.</param>
     internal static VideoGenerationResult RunChain(VideoRequest request,
         IReadOnlyList<MiniMaxH3ChainPlanner.Segment> plan, int baseSeed, int drivingSampleRate,
         Func<VideoRequest, MiniMaxH3ChainPlanner.Segment, VideoGenerationResult> generateSegment,
-        CancellationToken cancel)
+        CancellationToken cancel, Action<string>? stageLine = null)
     {
         RejectDrivingAudioConflicts(request);
         List<byte[]> assembled = [];
@@ -1318,8 +1516,16 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         {
             cancel.ThrowIfCancellationRequested();
             bool isFinal = segment.Index == plan.Count - 1;
+            long carryStart = System.Diagnostics.Stopwatch.GetTimestamp();
             VideoRequest segmentRequest = BuildSegmentRequest(request, segment, isFinal, baseSeed, drivingSampleRate,
                 assembled, width, height, sampleRate, assembledAudio);
+            if (segment.Index > 0 && stageLine is not null)
+            {
+                // Between the previous segment's "finish" line and this one's "prep" line.
+                stageLine($"[MiniMaxH3] stages segment {segment.Index + 1}/{plan.Count} carry: "
+                    + $"{segment.ContextFrames} frame(s) and their audio taken from the assembly in "
+                    + $"{System.Diagnostics.Stopwatch.GetElapsedTime(carryStart).TotalMilliseconds:F0} ms");
+            }
             VideoGenerationResult result = generateSegment(segmentRequest, segment);
             if (result.Frames.Count == 0)
             {
@@ -1602,6 +1808,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             videoMaskRows = PrepareVideoMaskRows(request.VideoDenoiseMask, latentT, latentH, latentW,
                 cancel, out videoFeatureMaskValues);
         }
+        MiniMaxH3StageClock? stages = weights.Stages;
         float[]? audioMaskRows = null;
         float[]? audioFeatureMaskRows = null;
         if (request.AudioDenoiseMask is not null)
@@ -1628,12 +1835,15 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     throw new InvalidOperationException(
                         "MiniMax-H3 video denoise masks require a video VAE that carries its encoder half.");
                 }
+                stages?.Lap("mask rows");
                 IReadOnlyList<byte[]> sourceFrames = PrepareVideoMaskSource(mask, width, height, frames, cancel);
+                stages?.Lap("video source frames");
                 weights.EnsureVideo();
                 using Tensor latent = _videoVaeEncoder.EncodeRgbClip(
-                    _vaeBackend, sourceFrames, width, height, cancel);
+                    _vaeBackend, sourceFrames, width, height, cancel, stages);
                 videoSourceRows = MiniMaxH3Latents.PackVideo(latent, _config);
                 _vaeBackend.Sync();
+                stages?.Lap("video source rows");
                 if (videoSourceRows.Shape[0] != videoMaskRows.Length)
                 {
                     // The encoder is a causal CNN, so a short source's rows are bit-identical to the same frames
@@ -1656,9 +1866,11 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
                     throw new InvalidOperationException(
                         "MiniMax-H3 audio denoise masks require an audio VAE that carries its encoder half.");
                 }
+                stages?.Lap("audio mask prep");
                 weights.EnsureAudio();
-                audioSourceRows = EncodeAudioMaskSource(mask.Source, audioT, cancel);
+                audioSourceRows = EncodeAudioMaskSource(mask.Source, audioT, cancel, stages);
                 _vaeBackend.Sync();
+                stages?.Lap("audio source rows");
                 if (audioSourceRows.Shape[0] != audioMaskRows.Length)
                 {
                     throw new InvalidOperationException(
@@ -1850,10 +2062,12 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
         return sourceFrames;
     }
 
-    private unsafe Tensor EncodeAudioMaskSource(AudioClip source, int targetAudioT, CancellationToken cancel)
+    private unsafe Tensor EncodeAudioMaskSource(AudioClip source, int targetAudioT, CancellationToken cancel,
+        MiniMaxH3StageClock? stages = null)
     {
         cancel.ThrowIfCancellationRequested();
         (float[] left, float[] right) = AudioClipCodec.DecodeStereo(source, _audioVaeEncoder!.Config.SampleRate);
+        stages?.Lap("audio source decode");
         int samples = checked(targetAudioT * _audioVaeEncoder.SamplesPerLatentFrame);
         using Tensor waveform = new Tensor(new TensorShape(1, 2, samples), DType.F32);
         float* destination = (float*)waveform.DataPointer;
@@ -1864,6 +2078,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
             destination[samples + i] = right[i];
         }
         using Tensor latent = _audioVaeEncoder.Encode(_vaeBackend, waveform);
+        stages?.Lap("audio encode");
         int encodedT = checked((int)latent.Shape[3]);
         Tensor rows = MiniMaxH3Latents.PackAudio(latent, _config);
         if (encodedT == targetAudioT)

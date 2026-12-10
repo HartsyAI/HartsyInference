@@ -55,6 +55,51 @@ public sealed class MiniMaxH3ChainResidencyTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ARequestStreamedOnAPreloadablePipelineUploadsNothingAndGivesTheSameFrames()
+    {
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend);
+        List<byte[]> resident = tiny.Chain(2, residency: null);
+        Assert.True(tiny.Pipeline.CanPreloadTransformer);
+        Assert.Equal(tiny.Pipeline.TransformerWeightBytes, tiny.Pipeline.EstimateResidentWeightBytes());
+
+        tiny.Pipeline.StreamTransformer = true;
+        try
+        {
+            // Streamed, the pre-flight charges only the weight in flight: the largest upload plus its uncached cast.
+            Assert.Equal(tiny.Pipeline.StreamedUploadBytes, tiny.Pipeline.EstimateResidentWeightBytes());
+            Assert.InRange(tiny.Pipeline.StreamedUploadBytes, 1, tiny.Pipeline.TransformerWeightBytes * 5);
+            using MiniMaxH3ChainResidency residency = tiny.Pipeline.BeginChainResidency(_ => long.MaxValue);
+            Assert.Equal(resident, tiny.Chain(2, residency));
+            Assert.Equal(0, residency.TransformerUploads);
+        }
+        finally
+        {
+            tiny.Pipeline.StreamTransformer = false;
+        }
+    }
+
+    [Fact]
+    public void TheAlwaysStreamedBuildIsChargedNothingAsBefore()
+    {
+        // The bf16 build never preloads; its pre-flight charged no resident weight before per-request placement and still
+        // charges none, so a request that passed then passes now, with or without the per-request flag.
+        using CpuBackend backend = new();
+        using MiniMaxH3TinyPipeline tiny = new(backend, preloadTransformer: false);
+        Assert.False(tiny.Pipeline.CanPreloadTransformer);
+        Assert.Equal(0, tiny.Pipeline.EstimateResidentWeightBytes());
+        tiny.Pipeline.StreamTransformer = true;
+        try
+        {
+            Assert.Equal(0, tiny.Pipeline.EstimateResidentWeightBytes());
+        }
+        finally
+        {
+            tiny.Pipeline.StreamTransformer = false;
+        }
+    }
+
+    [Fact]
     public void AStreamedDitsCachedCopiesAreReleasedWhenTheReserveDoesNotFitAndHeldWhenItDoes()
     {
         using CpuBackend backend = new();

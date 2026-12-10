@@ -282,6 +282,20 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
                 yield return w;
     }
 
+    /// <summary>The weights an encode reads on the device, for a preload: the language blocks, and the vision tower when
+    /// <paramref name="vision"/> is set. The embedding table is left out: <see cref="LookupEmbeddings"/> gathers its rows on
+    /// the host and no device op reads it, so making it resident only moved the whole table (3.1 GB at F32) across the bus
+    /// and held that much device memory through the encode. A text-only encode never runs the vision tower.</summary>
+    public IEnumerable<Tensor> EnumerateDeviceWeights(bool vision)
+    {
+        foreach (LanguageBlock block in _blocks)
+            foreach (Tensor w in block.EnumerateWeights())
+                yield return w;
+        if (vision && _vision is not null)
+            foreach (Tensor w in _vision.EnumerateWeights())
+                yield return w;
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
