@@ -8,6 +8,7 @@ planner's dependencies. torch and diffusers are the host's; meta.json records th
     python -I tests/python-reference/dump_bernini.py real --source <clone> --weights <wan2.1_bernini_1.3B_fp16.safetensors> --out <folder>
     python -I tests/python-reference/dump_bernini.py bench --source <clone> --weights <wan2.1_bernini_1.3B_fp16.safetensors> --device cuda
 
+`trajectory` (BerniniTrajectoryTests) runs a whole video edit on the released weights from the engine's own inputs.
 `tiny` writes random two-layer experts (BF16, as the engine rounds DiT weights) and, per guidance mode, the noise, the conditions
 and the latent after a few steps. `real` writes one forward of the released 1.3B weights with the hidden state after every block.
 """
@@ -186,6 +187,38 @@ def bench(args) -> None:
               f"peak {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB allocated", flush=True)
 
 
+def trajectory(args) -> None:
+    """The whole sampler on the released weights, from the inputs BerniniTrajectoryTests.WriteTheInputs wrote. Also encodes the source
+    clip and decodes the result with diffusers' Wan VAE, and saves the frames as PNGs."""
+    from diffusers import AutoencoderKLWan
+    from PIL import Image
+
+    transformer, diffusion, _, _ = upstream(args.source)
+    args.out.mkdir(parents=True, exist_ok=True)
+    inputs = load_file(str(args.inputs))
+    vae = AutoencoderKLWan.from_pretrained(str(args.vae), torch_dtype=torch.float32).to(args.device).eval()
+    mean, std = (torch.tensor(getattr(vae.config, k), device=args.device).view(1, -1, 1, 1, 1) for k in ("latents_mean", "latents_std"))
+    source = ((vae.encode(inputs["clip"].to(args.device)).latent_dist.mode() - mean) / std).cpu()
+    vae.to("cpu")
+    diffusion.randn_tensor = lambda shape, **_: inputs["noise"].to(args.device)  # the engine's noise, not torch's
+    model = sampler(diffusion, load_small(args, transformer, torch.float32), None)
+    frames, height, width = inputs["clip"].shape[2:]
+    latent = model.sample(
+        prompt_embeds=inputs["prompt"][None].to(args.device), uncond_prompt_embeds=inputs["negative"][None].to(args.device), num_frames=frames,
+        width=width, height=height, multi_video_vae_latents=[source.to(args.device)], num_inference_steps=args.steps, guidance_mode="v2v_apg",
+        omega_txt=4.0, omega_scale=0.8, seed=SEED, device=args.device, eta=0.5, norm_threshold=(50.0, 50.0), momentum=0.0)
+    model.transformer.to("cpu")
+    torch.cuda.empty_cache()
+    vae.to(args.device)
+    pixels = vae.decode(latent * std + mean, return_dict=False)[0].clamp(-1, 1).cpu()
+    save_file({**{k: v.contiguous().clone() for k, v in inputs.items()}, "source": source.contiguous(), "latent": latent.cpu().contiguous(),
+               "pixels": pixels.contiguous()}, str(args.out / "reference.safetensors"))
+    folder = args.out / "frames"
+    folder.mkdir(exist_ok=True)
+    for i, frame in enumerate(((pixels[0].permute(1, 2, 3, 0) + 1) * 127.5).round().byte().numpy()):
+        Image.fromarray(frame).save(folder / f"frame_{i + 1:04d}.png")
+
+
 def dump_real(args) -> None:
     transformer, diffusion, _, _ = upstream(args.source)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -210,16 +243,19 @@ def dump_real(args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("tiny", "real", "bench"))
+    parser.add_argument("mode", choices=("tiny", "real", "bench", "trajectory"))
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--out", type=Path, help="tiny, real: the folder to write")
     parser.add_argument("--weights", type=Path)
+    parser.add_argument("--inputs", type=Path, help="trajectory: the file WriteTheInputs wrote")
+    parser.add_argument("--vae", type=Path, help="trajectory: the vae folder of ByteDance/Bernini-R-1.3B-Diffusers")
+    parser.add_argument("--steps", type=int, default=20, help="trajectory: denoising steps")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--weight-dtype", type=lambda name: getattr(torch, name), default=torch.float32,
                         help="real: round the weights to this dtype first (the engine keeps an fp16 file as stored)")
     args = parser.parse_args()
     torch.set_grad_enabled(False)
-    {"tiny": dump_tiny, "real": dump_real, "bench": bench}[args.mode](args)
+    {"tiny": dump_tiny, "real": dump_real, "bench": bench, "trajectory": trajectory}[args.mode](args)
 
 
 if __name__ == "__main__":

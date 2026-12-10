@@ -77,7 +77,7 @@ public sealed partial class WanVideoRecipePipeline
     }
 
     /// <summary>Samples a source video at <paramref name="fps"/> and resizes the frames it keeps, as a clip in [-1, 1].</summary>
-    private static Tensor DecodeSource(VideoClip video, int fps, int maxLongEdge, int maxFrames, CancellationToken cancel)
+    internal static Tensor DecodeSource(VideoClip video, int fps, int maxLongEdge, int maxFrames, CancellationToken cancel)
     {
         (List<byte[]> frames, int sourceWidth, int sourceHeight) = FfmpegProcessDecoder
             .DecodeSelectedAsync(video.Data, video.Format, (count, sourceFps) => BerniniRequestRules.SampleFrames(count, sourceFps, fps, maxFrames), cancel)
