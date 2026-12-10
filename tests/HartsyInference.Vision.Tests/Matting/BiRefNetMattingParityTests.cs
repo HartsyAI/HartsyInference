@@ -31,12 +31,12 @@ public sealed class BiRefNetMattingParityTests(ITestOutputHelper output)
         foreach (BiRefNetStageParity.StageError stage in report.Stages)
             output.WriteLine($"{name} {stage.Stage,-18} relRMS {stage.RelativeRms:E2} maxAbs {stage.MaxAbs:E2}");
         output.WriteLine($"{name} preprocess maxAbs {report.PreprocessMaxAbs:E2}; matte max {report.MatteMaxLevels} levels, "
-            + $"{report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one");
+            + $"{report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one; {report.MatteSeconds[0]:0.0} s");
 
         Assert.Equal(14, report.Stages.Count);   // 8 encoder maps, squeeze, 4 decoder blocks, logits
         Assert.All(report.Stages, stage => Assert.True(stage.RelativeRms < StageTolerance, $"{stage.Stage}: relRMS {stage.RelativeRms:E2}"));
         Assert.True(report.Stages[^1].MaxAbs < 0.05, $"logits maxAbs {report.Stages[^1].MaxAbs:E2}");
-        Assert.True(report.PreprocessMaxAbs < 0.1, $"preprocess maxAbs {report.PreprocessMaxAbs:E2}");
+        Assert.True(report.PreprocessMaxAbs < 1e-5, $"preprocess maxAbs {report.PreprocessMaxAbs:E2}");
         Assert.True(report.MatteMaxLevels <= 2 && report.PixelsOffByMoreThanOneLevel <= report.Pixels / 1000,
             $"matte max {report.MatteMaxLevels} levels, {report.PixelsOffByMoreThanOneLevel} pixels off by more than one");
     }

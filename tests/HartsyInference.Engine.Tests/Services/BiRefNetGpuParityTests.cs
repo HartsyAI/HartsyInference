@@ -42,12 +42,13 @@ public sealed class BiRefNetGpuParityTests(ITestOutputHelper output)
     {
         using IBackend device = Open(fp32);
         BiRefNetStageParity.Report report = BiRefNetStageParity.Run(device,
-            Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!);
+            Environment.GetEnvironmentVariable($"BIREFNET_{name}_PATH")!, Environment.GetEnvironmentVariable($"BIREFNET_{name}_REF")!, matteRuns: 4);
 
         string lane = fp32 ? "CudaFp32" : "CudaDefault";
         foreach (BiRefNetStageParity.StageError stage in report.Stages)
             output.WriteLine($"{lane} {name} {stage.Stage,-18} relRMS {stage.RelativeRms:E2} maxAbs {stage.MaxAbs:E2}");
-        output.WriteLine($"{lane} {name} matte max {report.MatteMaxLevels} levels, {report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one");
+        output.WriteLine($"{lane} {name} matte max {report.MatteMaxLevels} levels, {report.PixelsOffByMoreThanOneLevel}/{report.Pixels} pixels off by more than one; "
+            + $"whole-image seconds {string.Join(", ", report.MatteSeconds.Select(s => s.ToString("0.00")))}");
 
         double tolerance = fp32 ? Fp32Tolerance : Tf32Tolerance;
         Assert.Equal(14, report.Stages.Count);

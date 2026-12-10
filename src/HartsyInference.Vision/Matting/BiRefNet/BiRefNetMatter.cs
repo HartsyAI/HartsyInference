@@ -75,9 +75,8 @@ public sealed class BiRefNetMatter : IDisposable
     /// <summary>Resize to 1024², quantize to 8 bits, scale to [0,1] and normalize per channel: <c>[1,3,1024,1024]</c>.</summary>
     internal static unsafe Tensor Preprocess(ReadOnlySpan<byte> rgb, int width, int height)
     {
-        using Tensor resized = new(new TensorShape(InputSize * InputSize * 3), DType.F32);
-        Span<float> hwc = resized.AsSpan<float>();
-        Resample.BilinearHwc8(rgb[..(width * height * 3)], width, height, 3, hwc, InputSize, InputSize, antialias: true, quantizeU8: true);
+        byte[] hwc = new byte[InputSize * InputSize * 3];
+        Resample.BilinearPil8(rgb[..(width * height * 3)], width, height, 3, hwc, InputSize, InputSize);
 
         Tensor pixels = new(new TensorShape(1, 3, InputSize, InputSize), DType.F32);
         float* op = (float*)pixels.DataPointer;
@@ -101,11 +100,11 @@ public sealed class BiRefNetMatter : IDisposable
             quantized[i] = (byte)MathF.Floor(prob * 255f);
         }
 
-        // Shared PIL-style resize: quantizeU8 rounds and clamps each separable pass, as PIL's 8-bit intermediate does.
-        float[] matte = new float[(long)width * height];
-        Resample.BicubicHwc8(quantized, InputSize, InputSize, 1, matte, width, height, a: -0.5f, antialias: true, quantizeU8: true);
+        byte[] resized = new byte[(long)width * height];
+        Resample.BicubicPil8(quantized, InputSize, InputSize, 1, resized, width, height);
+        float[] matte = new float[resized.Length];
         for (int i = 0; i < matte.Length; i++)
-            matte[i] = Math.Clamp(MathF.Round(matte[i]), 0f, 255f) / 255f;
+            matte[i] = resized[i] / 255f;
         return matte;
     }
 
