@@ -12,9 +12,9 @@ using Xunit.Abstractions;
 namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>BiRefNet seconds per image and device memory on CUDA, on the reference's own pixels (the network alone, as the PyTorch timing in
-/// <c>tests/python-reference/dump_birefnet_matting.py --device cuda</c> takes it) and on its RGB (the whole image path). With
-/// <c>BIREFNET_PROFILE_OUT</c> set to a file prefix, one more forward runs with the synced per-op and per-stage timers and writes both tables.
-/// Needs <c>BIREFNET_GENERAL_PATH</c>, <c>BIREFNET_GENERAL_REF</c> and a CUDA device.</summary>
+/// <c>tests/python-reference/dump_birefnet_matting.py --device cuda</c> takes it) and on its RGB (the whole image path), with the default
+/// knobs (TF32) and in exact F32. With <c>BIREFNET_PROFILE_OUT</c> set to a file prefix, one more forward runs with the synced per-op and per-stage timers
+/// and writes both tables. Needs <c>BIREFNET_GENERAL_PATH</c>, <c>BIREFNET_GENERAL_REF</c> and a CUDA device.</summary>
 [Trait("Category", "GpuBenchmark")]
 [Collection(Da3GpuKnobsCollection.Name)]
 public sealed class BiRefNetSpeedBenchmarks(ITestOutputHelper output)
@@ -22,7 +22,12 @@ public sealed class BiRefNetSpeedBenchmarks(ITestOutputHelper output)
     private const int Runs = 4;
 
     [RealWeightsFact("BIREFNET_GENERAL_PATH", "BIREFNET_GENERAL_REF")]
-    public void SecondsPerImage()
+    public void SecondsPerImage_DefaultKnobs() => SecondsPerImage(fp32: false);
+
+    [RealWeightsFact("BIREFNET_GENERAL_PATH", "BIREFNET_GENERAL_REF")]
+    public void SecondsPerImage_ExactF32() => SecondsPerImage(fp32: true);
+
+    private void SecondsPerImage(bool fp32)
     {
         string? profile = Environment.GetEnvironmentVariable("BIREFNET_PROFILE_OUT");
         using SafeTensorsLoader checkpoint = new(), reference = new();
@@ -34,7 +39,7 @@ public sealed class BiRefNetSpeedBenchmarks(ITestOutputHelper output)
         int height = (int)input.Shape[0], width = (int)input.Shape[1];
         byte[] rgb = [.. input.AsReadOnlySpan<float>().ToArray().Select(v => (byte)v)];
 
-        using CudaBackend backend = new(0, Ernie5ModelGpuParityTests.PtxDirectory());
+        using CudaBackend backend = BiRefNetGpuParityTests.Open(fp32);
         for (int run = 0; run < Runs; run++)
             output.WriteLine($"network {run}: {Forward(backend, matter, pixels):0.000} s");
         for (int run = 0; run < Runs; run++)

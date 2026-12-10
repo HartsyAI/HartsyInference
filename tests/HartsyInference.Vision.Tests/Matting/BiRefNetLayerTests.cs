@@ -43,6 +43,30 @@ public sealed unsafe class BiRefNetLayerTests
         AssertClose(expected, actual, 1e-4f);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void DeformConv_InSeveralPassesMatchesOnePass(int tapsPerPass)
+    {
+        using IBackend backend = new CpuBackend();
+        Dictionary<string, Tensor> w = DeformWeights(offsetBias: 0f, regularSeed: 3);
+        // Shifts and masks that differ per tap and position, and a bias: the passes must take each tap's own, and add the bias once.
+        w["layer.atrous_conv.offset_conv.weight"] = Pseudo(new TensorShape(2 * Kernel * Kernel, Channels, Kernel, Kernel), 4);
+        w["layer.atrous_conv.modulator_conv.weight"] = Pseudo(new TensorShape(Kernel * Kernel, Channels, Kernel, Kernel), 5);
+        w["layer.bn.bias"] = Filled(new TensorShape(OutChannels), 0.75f);
+        using BiRefNetWeights weights = new();
+        BiRefNetDeformConv whole = new(Kernel, Pad), split = new(Kernel, Pad, maxPassElements: tapsPerPass * Channels * Size * Size);
+        whole.LoadWeights(w, "layer", weights);
+        split.LoadWeights(w, "layer", weights);
+        Tensor x = Ramp(new TensorShape(1, Channels, Size, Size));
+
+        using Tensor expected = whole.Forward(backend, x);
+        using Tensor actual = split.Forward(backend, x);
+
+        AssertClose(expected, actual, 1e-6f);
+    }
+
     [Fact]
     public void Patchify_TilesImageIntoChannelsInUpstreamOrder()
     {
