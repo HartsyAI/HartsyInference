@@ -176,6 +176,8 @@ public sealed unsafe class Ideogram4Pipeline : DiffusionPipelineBase
         int seqLen = numText + numReference + numImageTokens;
         int latentDim = _config.InChannels;
         int steps = preset.NumSteps;
+        if (preset.UsesGuidance && preset.GuidanceSchedule.Length != steps)
+            throw new ArgumentException($"Preset {preset.Name} has {preset.GuidanceSchedule.Length} guidance weights for {steps} steps.", nameof(preset));
 
         Img2ImgSetup.Plan plan = Img2ImgSetup.Prepare(request, height, width, steps);
         if (plan.PassThrough)

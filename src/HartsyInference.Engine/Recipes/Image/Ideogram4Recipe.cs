@@ -251,7 +251,7 @@ public sealed class Ideogram4Recipe : IArchitectureRecipe
         }
         // Ideogram 4.6's int8 file names ComfyUI's int8 attention on most blocks. It is ComfyUI's approximation, not part of the model.
         if (hints > 0)
-            Logs.Info($"[Ideogram4Recipe] {hints} blocks carry a ComfyUI attention hint; the engine runs its own attention.");
+            Logs.Info($"[Ideogram4Recipe] Dropped {hints} ComfyUI attention hints; the engine runs its own attention.");
         loaders.AddRange(CheckpointConvertUtils.FuseSplitAttention(weights, outputName: "o", queryNormName: "norm_q", keyNormName: "norm_k"));
         return weights;
     }

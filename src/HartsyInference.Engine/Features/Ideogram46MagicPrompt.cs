@@ -83,6 +83,7 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         ILlmTokenizer tokenizer;
         using (FileStream stream = File.OpenRead(Path.Combine(adapterFolder, "tokenizer.json"))) tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
         configJson ??= Qwen3Vl8BConfig;
+        // The chat model reads no processor_config.json; its defaults (mean and std 0.5, 65,536 to 16,777,216 pixels) are the values in the adapter folder's.
         // The chat model takes the factors over, also when it fails to open.
         Ideogram46MagicPromptLora lora = Ideogram46MagicPromptLora.Open(adapterFolder);
         Qwen3VlChatModel chat = Qwen3VlChatModel.Open(adapterFolder, backend, new Qwen3VlChatModelOptions
@@ -179,9 +180,7 @@ public sealed class Ideogram46MagicPrompt : IDisposable
         Tensor batch = FeatureImaging.RgbToTensorZeroOne(rgb, width, height);
         using (batch)
         {
-            Tensor pixels = new(new TensorShape(3, height, width), DType.F32);
-            batch.AsReadOnlySpan<float>().CopyTo(pixels.AsSpan<float>());
-            return pixels;
+            return batch.Reshape(new TensorShape(3, height, width)).To(batch.Device);
         }
     }
 }

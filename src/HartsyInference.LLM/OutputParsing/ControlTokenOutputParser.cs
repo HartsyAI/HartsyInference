@@ -16,6 +16,7 @@ public sealed class ControlTokenOutputParser : IOutputParser
     private readonly IncrementalDetokenizer _detok;
     private readonly int _reasoningOpen, _reasoningClose, _toolOpen, _toolClose;
     private readonly HashSet<int> _stops;
+    private readonly ToolCallBodyReader _readToolCall;
     private readonly StringBuilder _reasoning = new();
     private readonly StringBuilder _content = new();
     private readonly StringBuilder _toolBody = new();
@@ -25,11 +26,13 @@ public sealed class ControlTokenOutputParser : IOutputParser
     private bool _completed;
 
     /// <summary>Creates a parser that starts in <paramref name="state"/> (reasoning when the prompt ended with the reasoning marker, content otherwise).</summary>
+    /// <param name="readToolCall">Reads a tool-call body in a format other than the default JSON object (Qwen4's <c>&lt;function=…&gt;</c> markup); null reads JSON.</param>
     /// <exception cref="InvalidOperationException">The tokenizer lacks one of the markers as a control token.</exception>
-    public ControlTokenOutputParser(ILlmTokenizer tokenizer, ControlTokenMarkers markers, OutputParserState state)
+    public ControlTokenOutputParser(ILlmTokenizer tokenizer, ControlTokenMarkers markers, OutputParserState state, ToolCallBodyReader? readToolCall = null)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(markers);
+        _readToolCall = readToolCall ?? ReadJsonBody;
         _detok = new IncrementalDetokenizer(tokenizer, includeSpecial: false);
         _reasoningOpen = Id(tokenizer, markers.ReasoningOpen);
         _reasoningClose = Id(tokenizer, markers.ReasoningClose);
@@ -114,31 +117,16 @@ public sealed class ControlTokenOutputParser : IOutputParser
         }
     }
 
-    /// <summary>Closes the open tool call: the body must be a JSON object with a string <c>name</c>; its <c>arguments</c> are an object (kept as its compact JSON) or a string (kept as it is).</summary>
+    /// <summary>Closes the open tool call: its body is read by the format's reader; a body it refuses is reported as malformed and dropped.</summary>
     private void EndCall(Action<ParsedEvent> sink)
     {
         Emit(_detok.Flush(), sink);
         string body = _toolBody.ToString();
         _toolBody.Clear();
         _section = OutputParserSection.Content;
-        string name, arguments;
-        try
+        if (!_readToolCall(body, out string name, out string arguments, out string error))
         {
-            using JsonDocument document = JsonDocument.Parse(body);
-            JsonElement root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("name", out JsonElement nameElement) || nameElement.ValueKind != JsonValueKind.String
-                || nameElement.GetString() is not { Length: > 0 } toolName)
-            {
-                Malformed("a tool call whose body is not an object with a name", sink);
-                return;
-            }
-            name = toolName;
-            arguments = !root.TryGetProperty("arguments", out JsonElement args) || args.ValueKind == JsonValueKind.Null ? "{}"
-                : args.ValueKind == JsonValueKind.String ? args.GetString()! : JsonSerializer.Serialize(args, CompactJson);
-        }
-        catch (JsonException)
-        {
-            Malformed("a tool call whose body is not valid JSON", sink);
+            Malformed(error, sink);
             return;
         }
         int index = _calls.Count;
@@ -146,6 +134,32 @@ public sealed class ControlTokenOutputParser : IOutputParser
         sink(new ParsedEvent(ParsedEventKind.ToolCallArgsDelta, arguments, index));
         sink(new ParsedEvent(ParsedEventKind.ToolCallEnd, null, index));
         _calls.Add(new ChatToolCall($"call_{index}", name, arguments));
+    }
+
+    /// <summary>The default body: a JSON object with a string <c>name</c>; its <c>arguments</c> are an object (kept as its compact JSON) or a string (kept as it is).</summary>
+    private static bool ReadJsonBody(string body, out string name, out string arguments, out string error)
+    {
+        name = arguments = error = "";
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("name", out JsonElement nameElement) || nameElement.ValueKind != JsonValueKind.String
+                || nameElement.GetString() is not { Length: > 0 } toolName)
+            {
+                error = "a tool call whose body is not an object with a name";
+                return false;
+            }
+            name = toolName;
+            arguments = !root.TryGetProperty("arguments", out JsonElement args) || args.ValueKind == JsonValueKind.Null ? "{}"
+                : args.ValueKind == JsonValueKind.String ? args.GetString()! : JsonSerializer.Serialize(args, CompactJson);
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "a tool call whose body is not valid JSON";
+            return false;
+        }
     }
 
     private void Malformed(string reason, Action<ParsedEvent> sink)

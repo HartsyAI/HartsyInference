@@ -144,6 +144,32 @@ public sealed class Ideogram46ParityTests : IDisposable
     }
 
     [Fact]
+    public void RolesThatDoNotMarkTheReferenceRowsAreRefused()
+    {
+        using Ideogram4Transformer transformer = Load();
+        using Inputs inputs = InputsFor("one");
+        int text = Cases["one"].Text;
+        int[] shifted = [.. inputs.Roles];
+        (shifted[text - 1], shifted[text]) = (shifted[text], shifted[text - 1]);
+        int[] extra = [.. inputs.Roles];
+        extra[^1] = Ideogram4SequenceLayout.ReferenceImage;
+        foreach (int[] roles in new[] { shifted, extra })
+        {
+            Assert.Throws<ArgumentException>(() => transformer.Forward(_backend, inputs.Features, inputs.Noise, Timestep, inputs.Positions, roles,
+                attentionMask: null, referenceTokens: inputs.References));
+        }
+    }
+
+    [Fact]
+    public void AGridThatDoesNotFitTheTensorIsRefused()
+    {
+        using Tensor latent = _reference.GetTensor("one.reference_latent.0");
+        using Tensor tokens = Ideogram4LatentOps.PatchifyToTokens(latent, 16, 16, 2);
+        Assert.Throws<ArgumentException>(() => Ideogram4LatentOps.PatchifyToTokens(latent, 16, 15, 2));
+        Assert.Throws<ArgumentException>(() => Ideogram4LatentOps.Unpatchify(tokens, 17, 16, 2));
+    }
+
+    [Fact]
     public void ChangingOnlyTheReferencesRebuildsTheCachedConditioning()
     {
         using Ideogram4Transformer transformer = Load();

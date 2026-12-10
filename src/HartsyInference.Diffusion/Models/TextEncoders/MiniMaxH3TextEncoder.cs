@@ -205,14 +205,24 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         int[] tokenIds = presentation.TokenIds;
         int seqLen = tokenIds.Length;
         Tensor hidden = LookupEmbeddings(tokenIds);
-        VisionResult[] visionOut = RunVisionTower(backend, presentation, referenceImages);
-        // One buffer for every quantized linear in the tower, instead of a host allocation per projection per layer.
-        Tensor? dequantScratch = _dequantScratchElements > 0 ? Nvfp4Linear.CreateDequantScratch(_dequantScratchElements)
-            : null;
+        VisionResult[] visionOut;
+        try
+        {
+            visionOut = RunVisionTower(backend, presentation, referenceImages);
+        }
+        catch
+        {
+            hidden.Dispose();
+            throw;
+        }
+        Tensor? dequantScratch = null;
         Tensor? ropeCos = null;
         Tensor? ropeSin = null;
         try
         {
+            // One buffer for every quantized linear in the tower, instead of a host allocation per projection per layer.
+            dequantScratch = _dequantScratchElements > 0 ? Nvfp4Linear.CreateDequantScratch(_dequantScratchElements)
+                : null;
             bool[] visualMask = new bool[seqLen];
             for (int s = 0; s < seqLen; s++) visualMask[s] = tokenIds[s] == _imageTokenId;
             if (visionOut.Length > 0) SpliceVisionTokens(hidden, visionOut, visualMask, seqLen);
@@ -381,21 +391,47 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
         Qwen3VlImageProcessor processor = new Qwen3VlImageProcessor(_visionConfig!, MinPixels, MaxPixels,
             imageMean: NormalizationMean, imageStd: NormalizationStd);
         VisionResult[] outputs = new VisionResult[imageCount];
-        for (int i = 0; i < imageCount; i++)
+        int done = 0;
+        try
         {
-            Tensor input = referenceImages![i];
-            (Tensor pix, int gt, int gh, int gw) = input.Shape.Rank == 4 ? processor.Preprocess(FrameViews(input))
-                : processor.Preprocess(input);
-            // ImageGrids gives every block a temporal extent of 1; the processor's frame-count check guarantees it.
-            System.Diagnostics.Debug.Assert(gt == 1, $"Vision block {i} preprocessed to {gt} temporal patches; M-RoPE assumes 1.");
-            outputs[i] = new VisionResult(_vision.Forward(backend, pix, gt, gh, gw), gh, gw);
-            pix.Dispose();
-            if (outputs[i].Output.NumMergedTokens != presentation.VisionBlockTokenCounts[i])
-                throw new InvalidOperationException(
-                    $"Vision block {i} expands to {outputs[i].Output.NumMergedTokens} tokens but the presentation " +
-                    $"reserved {presentation.VisionBlockTokenCounts[i]}.");
+            for (int i = 0; i < imageCount; i++)
+            {
+                Tensor input = referenceImages![i];
+                (Tensor pix, int gt, int gh, int gw) = input.Shape.Rank == 4 ? processor.Preprocess(FrameViews(input))
+                    : processor.Preprocess(input);
+                // ImageGrids gives every block a temporal extent of 1; the processor's frame-count check guarantees it.
+                System.Diagnostics.Debug.Assert(gt == 1, $"Vision block {i} preprocessed to {gt} temporal patches; M-RoPE assumes 1.");
+                try
+                {
+                    outputs[i] = new VisionResult(_vision.Forward(backend, pix, gt, gh, gw), gh, gw);
+                    done = i + 1;
+                }
+                finally
+                {
+                    pix.Dispose();
+                }
+                if (outputs[i].Output.NumMergedTokens != presentation.VisionBlockTokenCounts[i])
+                    throw new InvalidOperationException(
+                        $"Vision block {i} expands to {outputs[i].Output.NumMergedTokens} tokens but the presentation " +
+                        $"reserved {presentation.VisionBlockTokenCounts[i]}.");
+            }
+            return outputs;
         }
-        return outputs;
+        catch
+        {
+            // A fault or cancel in a later block leaves the earlier blocks' outputs to release here.
+            for (int i = 0; i < done; i++)
+            {
+                DisposeVision(outputs[i]);
+            }
+            throw;
+        }
+    }
+
+    private static void DisposeVision(VisionResult result)
+    {
+        result.Output.MergedTokens.Dispose();
+        foreach (Tensor d in result.Output.DeepstackFeatures) d?.Dispose();
     }
 
     /// <summary>Borrowed per-frame <c>[3, H, W]</c> views into a <c>[T, 3, H, W]</c> stack. The views own no memory and
@@ -422,28 +458,37 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
     {
         int seqLen = tokenIds.Length;
         Tensor output = new Tensor(new TensorShape(1, seqLen, _hiddenSize), DType.F32);
-        float* dst = (float*)output.DataPointer;
-        int hidden = _hiddenSize;
-
-        for (int s = 0; s < seqLen; s++)
+        try
         {
-            int id = tokenIds[s];
-            if ((uint)id >= (uint)_vocabSize)
-                throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token id {id} out of vocab ({_vocabSize}).");
-            float* row = dst + (long)s * hidden;
-            if (_embedWeight!.DType == DType.I8)
+            float* dst = (float*)output.DataPointer;
+            int hidden = _hiddenSize;
+
+            for (int s = 0; s < seqLen; s++)
             {
-                sbyte* src = (sbyte*)_embedWeight.DataPointer + (long)id * hidden;
-                float scale = ((float*)_embedScale!.DataPointer)[id];
-                for (int h = 0; h < hidden; h++) row[h] = src[h] * scale;
+                int id = tokenIds[s];
+                if ((uint)id >= (uint)_vocabSize)
+                    throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token id {id} out of vocab ({_vocabSize}).");
+                float* row = dst + (long)s * hidden;
+                if (_embedWeight!.DType == DType.I8)
+                {
+                    sbyte* src = (sbyte*)_embedWeight.DataPointer + (long)id * hidden;
+                    float scale = ((float*)_embedScale!.DataPointer)[id];
+                    for (int h = 0; h < hidden; h++) row[h] = src[h] * scale;
+                }
+                else
+                {
+                    float* src = (float*)_embedWeight.DataPointer + (long)id * hidden;
+                    Buffer.MemoryCopy(src, row, hidden * sizeof(float), hidden * sizeof(float));
+                }
             }
-            else
-            {
-                float* src = (float*)_embedWeight.DataPointer + (long)id * hidden;
-                Buffer.MemoryCopy(src, row, hidden * sizeof(float), hidden * sizeof(float));
-            }
+            return output;
         }
-        return output;
+        catch
+        {
+            // A fault while the output materializes or fills, or an id out of vocab, must not leave it behind.
+            output.Dispose();
+            throw;
+        }
     }
 
     private static void SpliceVisionTokens(Tensor embeds, VisionResult[] visionOut, bool[] visualMask, int seqLen)

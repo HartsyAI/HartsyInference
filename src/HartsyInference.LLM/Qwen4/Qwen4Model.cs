@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
@@ -14,19 +15,23 @@ namespace HartsyInference.LLM.Qwen4;
 /// Qwen4-35B-A3B text trunk on the engine's <see cref="IBackend"/>. Every projection and expert multiply runs through
 /// <see cref="IBackend.Linear"/> on the weight as the checkpoint holds it: F32, a plain-float safetensors view in its stored dtype
 /// (BF16, F16 or F32, on the mapped route), or a quantized GGUF block format kept packed (CUDA only).
-/// The gated residual read is host code over the host floats; its write, attention, the Gated DeltaNet conv and delta scan, and the norms
-/// and activations go through the backend. The router's softmax and top-k are host code. Each layer's MoE is a
+/// The residual stream and every hand-off between pieces are tensors on the layer's backend; the gated residual read and write,
+/// attention, the Gated DeltaNet conv and delta scan, and the norms and activations go through the backend. The router's softmax and
+/// top-k are host code. Each layer's MoE is a
 /// <see cref="MoeFeedForward"/>, so a stage's routed experts can be governed by a <see cref="MoeExpertOffload"/> that keeps what fits
 /// on the device and runs the rest on the host.
 /// </summary>
 public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 {
     private const string Prefix = "model.language_model.";
+    private const string HcFoldedNormKey = "hc_norm.folded";
+    // The CUDA backend promotes a tensor to resident after two uploads only from 1 MiB up.
+    private const long SmallParameterBytes = 1L << 20;
 
     /// <summary>The backend each decoder layer runs on: its stage's backend, one entry per layer.</summary>
     private readonly IBackend[] _layerBackends;
 
-    /// <summary>The backend lm_head runs on: the last stage's. The final gated read is host code.</summary>
+    /// <summary>The backend lm_head runs on: the last stage's, which also runs the final gated read.</summary>
     private readonly IBackend _outBackend;
 
     /// <summary>Device copies of resident stage weights, with the backend that holds each, so <see cref="Dispose"/> frees them by name.</summary>
@@ -43,9 +48,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The backend matrices, by trunk key (F32, or packed quantized on CUDA).</summary>
     private readonly Dictionary<string, Tensor> _m;
 
-    /// <summary>For a GGUF checkpoint: grouped value head <c>g</c> is tiled index <c>_valueOrder[g]</c>. Null when the value heads are grouped.</summary>
-    private readonly int[]? _valueOrder;
-
     private readonly Dictionary<int, Qwen4PleLayer> _ple;
     private readonly List<IDisposable> _owned;
     private readonly Dictionary<string, Tensor> _tensors = new(StringComparer.Ordinal);
@@ -56,7 +58,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Device-byte estimate of every non-expert matrix, computed once; -1 until first needed.</summary>
     private long _nonExpertDeviceBytes = -1;
+
     private bool _disposed;
+
+    /// <summary>The rotary tables of the running step, one pair per backend (<see cref="RopeTables"/>). Per model, so one forward runs at a
+    /// time; the text service runs one sequence per loaded model under its slot lock.</summary>
+    private readonly List<(IBackend Backend, Tensor Cos, Tensor Sin)> _stepRope = [];
 
     private Qwen4Model(LlmPlacement placement, Qwen4Weights loaded, Qwen4LoadOptions options)
     {
@@ -65,7 +72,6 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _outBackend = placement.LastBackend;
         _w = loaded.Weights;
         _m = loaded.Matrices;
-        _valueOrder = loaded.ValueHeadOrder;
         _ple = loaded.Ple;
         _owned = loaded.Owned;
         _d = _cfg.HiddenSize;
@@ -74,6 +80,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         _r = _cfg.HcLowRank;
         _V = _cfg.VocabSize;
         _moe = new MoeFeedForward?[loaded.Config.NumLayers];
+        ReservedContextTokens = options.ReservedContextTokens;
     }
 
     /// <summary>Loads a Qwen4 checkpoint directory onto <paramref name="backend"/>.</summary>
@@ -95,11 +102,18 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return LoadOn(dir, layers => LlmPlacement.Single(backend, layers), new Qwen4LoadOptions(), adjust, Qwen4MappedWeights.Load);
     }
 
+    /// <summary>Tokens each new state's attention caches are allocated for up front (the context placement reserved, see
+    /// <see cref="Qwen4Config.AttentionLayerReserveBytes"/>), from <see cref="Qwen4LoadOptions.ReservedContextTokens"/>; 0 starts them
+    /// small and grows by doubling.</summary>
+    public int ReservedContextTokens { get; }
+
     /// <summary>The device bytes a <see cref="MoeExpertOffload"/> attached to this model's first stage may hold, resolved from the
     /// device's live free memory: free VRAM less a reserve for activations, state and fragmentation, less the packed device bytes the
-    /// non-expert weights still have to upload. The engine sizes the cache with it; zero on the CPU, where the experts are already host
-    /// tensors and nothing uploads. Single-device loads only: it reads the first stage's backend and sums every layer's non-expert
-    /// bytes, so a layer split must size each stage's cache from that stage's own accounting instead.</summary>
+    /// non-expert weights still have to upload, less the attention caches the stage's layers preallocate for
+    /// <see cref="ReservedContextTokens"/> (allocated at a sequence's first step, so not yet out of the free figure). The engine sizes
+    /// the cache with it; zero on the CPU, where the experts are already host tensors and nothing uploads. Single-device loads only:
+    /// it reads the first stage's backend and sums every layer's non-expert bytes, so a layer split must size each stage's cache from
+    /// that stage's own accounting instead.</summary>
     public long ExpertOffloadBudgetBytes()
     {
         IBackend be = _layerBackends[0];
@@ -112,7 +126,22 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         long weightBytes = usage.WeightBytes >= 0 ? usage.WeightBytes : nonExpert;
         long remainingDense = Math.Max(0, nonExpert - Math.Max(0, weightBytes));
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
-        return Math.Max(0, usage.FreeBytes - reserve - remainingDense);
+        int stageEnd = 0;
+        while (stageEnd < _layerBackends.Length && ReferenceEquals(_layerBackends[stageEnd], be)) stageEnd++;
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd));
+    }
+
+    /// <summary>Device bytes the full-attention layers of [<paramref name="start"/>, <paramref name="end"/>) preallocate for
+    /// <see cref="ReservedContextTokens"/>: one <see cref="Qwen4Config.AttentionLayerReserveBytes"/> each, as <see cref="NewState"/>
+    /// builds them.</summary>
+    internal long AttentionReserveBytes(int start, int end)
+    {
+        if (ReservedContextTokens == 0) return 0;
+        int layers = 0;
+        for (int i = start; i < end; i++)
+            if (!_cfg.IsLinear(i)) layers++;
+        return layers * Qwen4Config.AttentionLayerReserveBytes(ReservedContextTokens, _cfg.NumKvHeads, _cfg.HeadDim, _cfg.HiddenSize,
+            _cfg.IndexerBudget, _cfg.IndexerCompressRatio);
     }
 
     /// <summary>Packed device bytes of every matrix outside the routed experts (embeddings, lm_head, dense projections, the
@@ -126,9 +155,15 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long bytes = 0;
             foreach (KeyValuePair<string, Tensor> kv in _m)
             {
-                // The token embedding is read by row on the host and the per-layer table never enters _m; neither takes device bytes.
-                if (kv.Key == Prefix + "embed_tokens.weight") continue;
+                // The token embedding takes device bytes only when the first stage gathers from it; the per-layer table never enters _m.
+                if (kv.Key == Prefix + "embed_tokens.weight" && _embedBackend is null) continue;
                 if (kv.Key.IndexOf(".experts.", StringComparison.Ordinal) < 0)
+                    bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            }
+            // The gated-residual projections are F32 tensors that upload on first use.
+            foreach (KeyValuePair<string, Tensor> kv in _tensors)
+            {
+                if (kv.Key.Contains("hyper_connection", StringComparison.Ordinal))
                     bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             }
             _nonExpertDeviceBytes = bytes;
@@ -223,6 +258,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The backend decoder layer <paramref name="layer"/> runs on.</summary>
     internal IBackend LayerBackend(int layer) => _layerBackends[layer];
 
+    /// <summary>Decoder layer <paramref name="layer"/>'s MoE block, or null when the layer has none.</summary>
+    internal MoeFeedForward? MoeBlock(int layer) => _moe[layer];
+
+    /// <summary>Decoder layers, each with a slot in <see cref="MoeBlock"/>.</summary>
+    internal int LayerCount => _moe.Length;
+
     /// <summary>Builds one <see cref="MoeFeedForward"/> per decoder layer from the checkpoint's <c>mlp.*</c> matrices: softmax router with
     /// top-k and renormalized weights, gated SwiGLU experts, and the sigmoid-gated shared expert — the same math the trunk's MoE always
     /// ran, now on the shared block the expert-offload path drives.</summary>
@@ -239,6 +280,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             GatedRoutedExperts = true,
             GatedSharedExpert = true,
             Activation = ActivationKind.Silu,
+            FusedDecode = true,
         };
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
@@ -331,6 +373,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             model.BuildBackendParameters();
             model.BuildMoeLayers();
             if (options.ResidentWeights) model.PlaceResidentStages(placement, options);
+            else Logs.Info("Qwen4 load: token embedding on the host: the load keeps no resident weights.");
             return model;
         }
         catch
@@ -340,7 +383,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         }
     }
 
-    /// <summary>Keeps each device stage's weights resident. Every stage's bytes must fit its device budget; all stages are checked before any
+    /// <summary>Keeps each device stage's weights resident. Every stage's bytes, with the attention caches its layers preallocate
+    /// (<see cref="AttentionReserveBytes"/>), must fit its device budget; all stages are checked before any
     /// upload, so a refusal names the stage and uploads nothing. The stage's matrices are recorded for <see cref="Dispose"/> before any upload,
     /// so a partial preload is still freed. A stage flagged in <see cref="Qwen4LoadOptions.OffloadedStages"/> keeps only its non-expert weights
     /// resident — its routed experts are governed by the <see cref="MoeExpertOffload"/> attached after the load. With
@@ -348,6 +392,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private void PlaceResidentStages(LlmPlacement placement, Qwen4LoadOptions options)
     {
         List<(IBackend Backend, List<KeyValuePair<string, Tensor>> Matrices)> plans = [];
+        List<(IBackend Backend, List<Tensor> Weights)> small = [];
         for (int s = 0; s < placement.Stages.Count; s++)
         {
             LlmStage stage = placement.Stages[s];
@@ -357,6 +402,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             List<KeyValuePair<string, Tensor>> matrices = StageMatrices(stage.StartLayer, stage.EndLayer, last, includeExperts: !expertsOffloaded);
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
+            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)
@@ -365,13 +412,69 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                     + $"{need >> 20} MB on {stage.Backend.Device}, but its budget is {Math.Max(budget, 0) >> 20} MB "
                     + $"({usage.FreeBytes >> 20} MB free less headroom). Spread the layers over more devices, or load without ResidentWeights.");
             }
+            // The token embedding joins the first stage when its device can gather a row of the table's type, the stage keeps no expert
+            // offload (cached experts are worth more of its memory than the row read) and the budget still holds it; otherwise the host
+            // decodes the row as before.
+            if (s == 0)
+            {
+                Tensor embed = _m[Prefix + "embed_tokens.weight"];
+                long embedBytes = Tensor.ComputeByteSize(embed.Shape, embed.DType);
+                string? hostReason = HostEmbedReason(stage.Backend, embed.DType, _d, expertsOffloaded, need, embedBytes, budget);
+                ulong token = hostReason is null ? stage.Backend.AllocDeviceTokenId() : 0;
+                if (hostReason is null && token == 0) hostReason = $"{stage.Backend.Device} has no device token buffer";
+                if (hostReason is null)
+                {
+                    _embedToken = token;
+                    _embedBackend = stage.Backend;
+                    matrices.Add(new KeyValuePair<string, Tensor>(Prefix + "embed_tokens.weight", embed));
+                    Logs.Info($"Qwen4 load: token embedding {embed.DType}, {embedBytes >> 20} MB, on {stage.Backend.Device}.");
+                }
+                else
+                {
+                    Logs.Info($"Qwen4 load: token embedding {embed.DType}, {embedBytes >> 20} MB, on the host: {hostReason}.");
+                }
+            }
             plans.Add((stage.Backend, matrices));
             _deviceWeights.Add((stage.Backend, matrices.Select(kv => kv.Value).ToList()));
+            small.Add((stage.Backend, StageSmallParameters(stage.StartLayer, stage.EndLayer, last)));
+            _deviceWeights.Add(small[^1]);
         }
         foreach ((IBackend backend, List<KeyValuePair<string, Tensor>> matrices) in plans)
         {
             if (options.PreloadExperts) backend.PreloadWeightGroups(PreloadGroups(matrices));
         }
+        if (_embedBackend is not null && !options.PreloadExperts) _embedBackend.PreloadWeights([_m[Prefix + "embed_tokens.weight"]]);
+        foreach ((IBackend backend, List<Tensor> parameters) in small) backend.PreloadWeights(parameters);
+    }
+
+    /// <summary>The parameter tensors (<see cref="_tensors"/>) of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus the final
+    /// mixer's when <paramref name="last"/>, below the size a device backend promotes to resident on its own: without a preload the gated
+    /// residual's norm and inject weights would upload on every read. Their bytes are in <see cref="StageParameterBytes"/>.</summary>
+    private List<Tensor> StageSmallParameters(int start, int end, bool last)
+    {
+        List<Tensor> parameters = [];
+        foreach (KeyValuePair<string, Tensor> kv in _tensors)
+        {
+            int layer = LayerOf(kv.Key);
+            bool mine = layer < 0 ? last : layer >= start && layer < end;
+            if (mine && Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType) < SmallParameterBytes) parameters.Add(kv.Value);
+        }
+        return parameters;
+    }
+
+
+    /// <summary>Device bytes of the F32 parameter tensors (<see cref="_tensors"/>) decoder layers [<paramref name="start"/>, <paramref name="end"/>) read, plus the
+    /// final mixer's when <paramref name="last"/>: the gated-residual projections, about 1.4 GB on the 35B, which upload on first use and are not in the matrices.</summary>
+    private long StageParameterBytes(int start, int end, bool last)
+    {
+        long bytes = 0;
+        foreach (KeyValuePair<string, Tensor> kv in _tensors)
+        {
+            int layer = LayerOf(kv.Key);
+            bool mine = layer < 0 ? last : layer >= start && layer < end;
+            if (mine) bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+        }
+        return bytes;
     }
 
     /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.
@@ -432,6 +535,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         // The host tensors and owned files are released even when a backend is already gone.
         try
         {
+            ReleaseStepGraphs();
+            ReleaseDecodeResources();
             foreach ((IBackend backend, List<Tensor> weights) in _deviceWeights) backend.FreeWeights(weights);
             _deviceWeights.Clear();
             foreach (IBackend backend in _layerBackends.Append(_outBackend).Distinct()) backend.FreeWeights(_tensors.Values);
@@ -453,6 +558,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
             string p = Prefix + $"layers.{i}.";
+            AddGatedResidualTensors(p + "attn_hyper_connection.", true);
+            AddGatedResidualTensors(p + "mlp_hyper_connection.", true);
             if (_cfg.IsLinear(i))
             {
                 string la = p + "linear_attn.";
@@ -471,6 +578,23 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 _tensors[sa + "k_norm.weight"] = Folded(_w[sa + "k_norm.weight"], _cfg.HeadDim);
             }
         }
+        AddGatedResidualTensors(Prefix + "hyper_connection_mixer.", false);
+        // The PLE projections are the two big matrix products of a decode step (about 84 MB read per token on the host); a device stage runs them there.
+        foreach (int layer in _ple.Keys)
+        {
+            if (_layerBackends[layer].Device.IsCpu) continue;
+            string pp = Prefix + $"layers.{layer}.ple.";
+            _tensors[pp + "key_proj.weight"] = HostMath.Tensor(_w[pp + "key_proj.weight"], _D, _cfg.PleEmbedDim);
+            _tensors[pp + "value_proj.weight"] = HostMath.Tensor(_w[pp + "value_proj.weight"], _d, _cfg.PleEmbedDim);
+        }
+    }
+
+    /// <summary>Layer <paramref name="layer"/>'s PLE projections on <paramref name="backend"/>, or null on a host stage.</summary>
+    private Qwen4PleDevice? PleDeviceFor(int layer, IBackend backend)
+    {
+        string pp = Prefix + $"layers.{layer}.ple.";
+        return backend.Device.IsCpu || !_tensors.TryGetValue(pp + "key_proj.weight", out Tensor? key)
+            ? null : new Qwen4PleDevice(backend, key, _tensors[pp + "value_proj.weight"]);
     }
 
     private int ConvDim() => 2 * _cfg.LinearNumKeyHeads * _cfg.LinearKeyHeadDim + _cfg.LinearNumValueHeads * _cfg.LinearValueHeadDim;
@@ -485,7 +609,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     private float[] Run(int[] ids, List<float[]>? streams) => Project(Hidden(ids, streams), ids.Length);
 
     /// <summary>The final hidden rows after the output mixer, <c>[seq, hidden]</c> row-major, before <c>lm_head</c>. Full recompute over
-    /// <paramref name="ids"/>: a fresh state, so every row is computed from the whole sequence.</summary>
+    /// <paramref name="ids"/>: a fresh state, so every row is computed from the whole sequence. Its attention caches grow with the ids
+    /// rather than reserve <see cref="ReservedContextTokens"/>.</summary>
     public float[] Hidden(int[] ids) => Hidden(ids, null);
 
     /// <summary>Bytes the carried state of a <paramref name="tokens"/>-long sequence holds: per token, the attention keys and values, the
@@ -507,7 +632,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     }
 
     /// <summary>A sequence's carried state, empty: nothing processed, every layer's history at its initial value.</summary>
-    internal Qwen4DecodeState NewState()
+    /// <param name="reserve">Allocate the attention caches for <see cref="ReservedContextTokens"/>; a one-off recompute passes false,
+    /// so it never holds a second reserve beside the sequence's own.</param>
+    internal Qwen4DecodeState NewState(bool reserve = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         Qwen4DecodeState st = new(_cfg.NumLayers);
@@ -522,10 +649,8 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             }
             else
             {
-                int kvWidth = _cfg.NumKvHeads * _cfg.HeadDim;
-                ls.Keys = new Qwen4Rows(kvWidth);
-                ls.Values = new Qwen4Rows(kvWidth);
-                ls.Indexer = new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer.");
+                ls.Attention = new Qwen4AttentionCache(_cfg, new Qwen4IndexerCache(_cfg, _w, Prefix + $"layers.{i}.self_attn.indexer."),
+                    reserve ? ReservedContextTokens : 0);
             }
             if (_ple.ContainsKey(i)) ls.PleGated = new Qwen4Rows(_D);
         }
@@ -608,7 +733,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     internal int ContextLimit { get; set; } = int.MaxValue;
 
     /// <summary>Mask elements (new rows times visible rows) one attention call may build: 64 MiB of F32.</summary>
-    internal const long PassMaskElements = 16L << 20;
+    public const long PassMaskElements = 16L << 20;
 
     /// <summary>Rows one pass may run when <paramref name="count"/> new rows follow <paramref name="start"/> carried ones: at most
     /// <paramref name="maxRows"/>, and few enough that the attention mask of the last pass (its rows times every row before it) stays within
@@ -620,49 +745,101 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return (int)Math.Max(1, Math.Min(maxRows, PassMaskElements / Math.Max(1, total)));
     }
 
-    /// <summary>One pass of <see cref="Advance"/>: every row of <paramref name="ids"/> through every layer, on top of the state.</summary>
+    /// <summary>One pass of <see cref="Advance"/>: every row of <paramref name="ids"/> through every layer, on top of the state. The residual
+    /// stream and every hand-off between the pieces are tensors on the layer's backend; the host sees the stream only at the PLE layer, at a
+    /// stage boundary (a fresh tensor for the next backend), for the <paramref name="streams"/> diagnostic and for the final rows.</summary>
     private float[] AdvancePass(Qwen4DecodeState st, int[] ids, List<float[]>? streams, int imageTokenId = -1, float[]? imageRows = null,
         int[]? positions = null)
     {
         int T = ids.Length, start = st.Length;
+        if (T == 1 && streams is null && imageRows is null && positions is null)
+        {
+            PrepareDecodeStep(st);
+            if (StepGraphEligible(st)) return AdvanceGraphed(st, ids[0]);
+            StepGraphStats.EagerSteps++;
+        }
+        Tensor? x = null;
         try
         {
             st.Ids.AddRange(ids);
             int[] all = st.Ids.ToArray();
-            float[] x = Embed(ids, T, imageTokenId, imageRows);
-            for (int i = 0; i < _cfg.NumLayers; i++)
-            {
-                IBackend be = _layerBackends[i];
-                if (_ple.TryGetValue(i, out Qwen4PleLayer? ple))
-                {
-                    float[] delta = ple.Forward(x, all, start, st.Layers[i].PleGated!);
-                    for (int e = 0; e < x.Length; e++) x[e] += delta[e];
-                }
-                string p = Prefix + $"layers.{i}.";
+            using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
+                x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
+            Tensor embedded = x;
+            x = null;
+            x = RunLayers(st, embedded, T, all, start, streams, positions);
 
-                // Attention (or Gated DeltaNet) behind the attention gated residual.
-                float[] attnIn = new float[T * _d], attnInject = new float[T * _n];
-                ReadGatedResidual(x, T, p + "attn_hyper_connection.", attnIn, attnInject);
-                float[] sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
-                x = Mix(be, x, attnInject, sub, T);
-
-                // MoE behind the MLP gated residual.
-                float[] mlpIn = new float[T * _d], mlpInject = new float[T * _n];
-                ReadGatedResidual(x, T, p + "mlp_hyper_connection.", mlpIn, mlpInject);
-                float[] ffn = MoeLayer(mlpIn, T, i);
-                x = Mix(be, x, mlpInject, ffn, T);
-
-                streams?.Add((float[])x.Clone());
-            }
-
-            float[] final = new float[T * _d];
-            ReadGatedResidual(x, T, Prefix + "hyper_connection_mixer.", final, null);
-            return final;
+            if (!ReferenceEquals(_layerBackends[^1], _outBackend)) x = MoveStream(x, T);
+            Tensor finalRows;
+            using (StageProfiler.Begin(_outBackend, StageName, "gated_read"))
+                (finalRows, _) = ReadGatedResidual(_outBackend, x, T, Prefix + "hyper_connection_mixer.");
+            using (finalRows) return finalRows.AsReadOnlySpan<float>().ToArray();
         }
         catch
         {
             // The ids advanced but only some layers' carried state did; the sequence cannot be continued.
             st.Faulted = true;
+            throw;
+        }
+        finally
+        {
+            x?.Dispose();
+            ReleaseRopeTables();
+        }
+    }
+
+    /// <summary>The decoder layers <paramref name="from"/>..<paramref name="to"/>-1 over the stream <paramref name="x"/> (<c>[T, n, d]</c>,
+    /// consumed); returns the stream after the last of them. With <paramref name="pleDone"/> the first layer's PLE delta is already in
+    /// <paramref name="x"/> (a captured segment starts after it).</summary>
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions, int from = 0,
+        int to = -1, bool pleDone = false)
+    {
+        if (to < 0) to = _cfg.NumLayers;
+        try
+        {
+            for (int i = from; i < to; i++)
+            {
+                IBackend be = _layerBackends[i];
+                bool boundary = i > from && !ReferenceEquals(be, _layerBackends[i - 1]);
+                if (!(pleDone && i == from) && _ple.TryGetValue(i, out Qwen4PleLayer? ple))
+                {
+                    using StageProfiler.Scope pleStage = StageProfiler.Begin(be, StageName, "ple");
+                    float[] host = x.AsReadOnlySpan<float>().ToArray();
+                    float[] delta = ple.Forward(host, all, start, st.Layers[i].PleGated!, be, PleDeviceFor(i, be));
+                    for (int e = 0; e < host.Length; e++) host[e] += delta[e];
+                    x.Dispose();
+                    x = HostMath.Tensor(host, T, _n, _d);
+                }
+                else if (boundary)
+                {
+                    x = MoveStream(x, T);
+                }
+                string p = Prefix + $"layers.{i}.";
+
+                // Attention (or Gated DeltaNet) behind the attention gated residual.
+                Tensor attnIn, sub;
+                Tensor? attnInject;
+                using (StageProfiler.Begin(be, StageName, "gated_read"))
+                    (attnIn, attnInject) = ReadGatedResidual(be, x, T, p + "attn_hyper_connection.");
+                using (StageProfiler.Begin(be, StageName, _cfg.IsLinear(i) ? "delta_net" : "attention"))
+                    sub = _cfg.IsLinear(i) ? DeltaNetLayer(attnIn, T, i, st) : AttentionLayer(attnIn, T, i, st, positions);
+                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, attnInject!, sub, T);
+
+                // MoE behind the MLP gated residual.
+                Tensor mlpIn, ffn;
+                Tensor? mlpInject;
+                using (StageProfiler.Begin(be, StageName, "gated_read"))
+                    (mlpIn, mlpInject) = ReadGatedResidual(be, x, T, p + "mlp_hyper_connection.");
+                using (StageProfiler.Begin(be, StageName, "moe")) ffn = MoeLayer(mlpIn, T, i);
+                using (StageProfiler.Begin(be, StageName, "gated_write")) x = Mix(be, x, mlpInject!, ffn, T);
+
+                streams?.Add(x.AsReadOnlySpan<float>().ToArray());
+            }
+            return x;
+        }
+        catch
+        {
+            x.Dispose();
             throw;
         }
     }
@@ -671,8 +848,12 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     public float[] Project(float[] hidden, int rows)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        using StageProfiler.Scope stage = StageProfiler.Begin(_outBackend, StageName, "lm_head");
         return Lin(_outBackend, hidden, rows, _d, _V, "lm_head.weight");
     }
+
+    /// <summary>The <see cref="StageProfiler"/> prefix of this trunk's stages (<c>diagnostics.stageProfile</c>).</summary>
+    private const string StageName = "qwen4";
 
     /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="backend"/>: <paramref name="x"/> is <c>[rows, inDim]</c> host F32, the result
     /// <c>[rows, outDim]</c>. The weight is the matrix <paramref name="key"/> of the checkpoint, as held (packed or F32).</summary>
@@ -690,7 +871,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(ids);
         if (ids.Length == 0) throw new ArgumentException("The sequence is empty.", nameof(ids));
-        using Qwen4DecodeState fresh = NewState();
+        using Qwen4DecodeState fresh = NewState(reserve: false);
         return Advance(fresh, ids, streams);
     }
 
@@ -753,31 +934,35 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         fixed (float* p = dst) GgufCodecRegistry.Get(table.DType).DequantizeToF32((byte*)table.DataPointer + id * rowBytes, p, dst.Length);
     }
 
-    /// <summary>The gated residual read side for every row: the sublayer input and, with <paramref name="inject"/>, the write weights.</summary>
-    private void ReadGatedResidual(float[] x, int T, string hc, float[] mixed, float[]? inject)
+    /// <summary>The gated residual read side for every row, on the backend (<see cref="IBackend.HcGatedRead"/>): the sublayer input <c>[T, d]</c>
+    /// and, except for the final mixer, the write weights <c>[T, n]</c>. <paramref name="x"/> is read, not consumed.</summary>
+    private (Tensor Mixed, Tensor? Inject) ReadGatedResidual(IBackend backend, Tensor x, int T, string hc)
     {
-        float[] hcNorm = _w[hc + "hc_norm.weight"], down = _w[hc + "input_mix_weight_down.weight"], up = _w[hc + "input_mix_weight_up.weight"];
-        float[] injectWeight = inject is null ? [] : _w[hc + "block_inject_weight.weight"];
-        float[] scratch = new float[GatedResidualHost.ScratchLength(_n, _d, _r)];
-        for (int t = 0; t < T; t++)
-        {
-            GatedResidualHost.Read(x.AsSpan(t * _D, _D), _n, _d, _r, _cfg.RmsNormEps, hcNorm, down, up, injectWeight,
-                mixed.AsSpan(t * _d, _d), inject is null ? Span<float>.Empty : inject.AsSpan(t * _n, _n), scratch);
-        }
+        Tensor? injectWeight = _tensors.GetValueOrDefault(hc + "block_inject_weight.weight");
+        return Qwen4GatedRead.Read(backend, x, T, _n, _d, _cfg.RmsNormEps, _tensors[hc + HcFoldedNormKey],
+            _tensors[hc + "input_mix_weight_down.weight"], _tensors[hc + "input_mix_weight_up.weight"], injectWeight);
     }
 
-    /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's HcPostMix with an identity comb.</summary>
-    private float[] Mix(IBackend backend, float[] residual, float[] inject, float[] sub, int T)
+    /// <summary>The F32 backend tensors of one gated residual's projections; the final mixer has no inject weight.</summary>
+    private void AddGatedResidualTensors(string hc, bool withInject)
     {
-        float[] identity = new float[T * _n * _n];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < _n; g++) identity[(t * _n + g) * _n + g] = 1f;
-        using Tensor resT = HostMath.Tensor(residual, T, _n, _d);
-        using Tensor subT = HostMath.Tensor(sub, T, _d);
-        using Tensor postT = HostMath.Tensor(inject, T, _n);
-        using Tensor combT = HostMath.Tensor(identity, T, _n, _n);
-        using Tensor outT = new(new TensorShape(T, _n, _d), DType.F32);
-        backend.HcPostMix(outT, subT, resT, postT, combT);
-        return outT.AsReadOnlySpan<float>().ToArray();
+        _tensors[hc + "input_mix_weight_down.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_down.weight"], _r, _D);
+        _tensors[hc + "input_mix_weight_up.weight"] = HostMath.Tensor(_w[hc + "input_mix_weight_up.weight"], _D, _r);
+        if (withInject) _tensors[hc + "block_inject_weight.weight"] = HostMath.Tensor(_w[hc + "block_inject_weight.weight"], _n, _D);
+        _tensors[hc + HcFoldedNormKey] = Folded(_w[hc + "hc_norm.weight"], _D);
+    }
+
+    /// <summary>The gated residual's write side, <c>out[g] = x[g] + inject[g] * sub</c>, as the backend's <see cref="IBackend.HcGatedWrite"/>.
+    /// Consumes <paramref name="residual"/>, <paramref name="inject"/> and <paramref name="sub"/>; the result is a new <c>[T, n, d]</c> stream,
+    /// never aliasing the residual.</summary>
+    private Tensor Mix(IBackend backend, Tensor residual, Tensor inject, Tensor sub, int T)
+        => Qwen4GatedRead.Write(backend, residual, inject, sub, T, _n, _d);
+
+    /// <summary>A stream on another backend's stage: one host readback and a fresh tensor, since tensors are not handed between backends.
+    /// Consumes <paramref name="x"/>.</summary>
+    private Tensor MoveStream(Tensor x, int T)
+    {
+        using Tensor spent = x;
+        return HostMath.Tensor(spent.AsReadOnlySpan<float>(), T, _n, _d);
     }
 }

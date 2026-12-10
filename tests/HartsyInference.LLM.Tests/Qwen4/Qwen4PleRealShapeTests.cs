@@ -50,7 +50,7 @@ public sealed class Qwen4PleRealShapeTests
     }
 
     /// <summary>The GGUF metadata the fixture holds, read through the same accessors the loader uses.</summary>
-    private static GgufMetadata LoadMetadata()
+    internal static GgufMetadata LoadMetadata()
     {
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(FixtureDir, "real_35b_a3b_ple_metadata.json")));
         GgufMetadata meta = new();

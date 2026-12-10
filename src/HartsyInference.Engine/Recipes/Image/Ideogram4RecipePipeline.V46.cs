@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
@@ -6,6 +7,7 @@ using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Prompting.Dialects;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Schedulers;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -42,11 +44,11 @@ public sealed partial class Ideogram4RecipePipeline
         (int width, int height) = Ideogram46Request.OutputSize(settings.Width, settings.Height, edited);
         if (width != settings.Width || height != settings.Height)
             Logs.Info($"[Ideogram4] Generating at {width}x{height} for the requested {settings.Width}x{settings.Height}.");
-        if (request.CfgScale is float cfg && Math.Abs(cfg - 1f) > 1e-6f)
-            Logs.Warning($"[Ideogram4] CFG {cfg} is ignored: Ideogram 4.6 dev runs without guidance.");
-        if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
-            Logs.Warning("[Ideogram4] Negative prompt is ignored: Ideogram 4.6 dev has no negative branch.");
-        (string Text, int TokensIn, int TokensOut)? caption = ExpandPrompt(request, width, height, images, cancel);
+        foreach (string note in Ideogram46Request.Ignored(request)) Logs.Warning($"[Ideogram4] {note}");
+        Ideogram46Request.RequireNoRegionsWithReferences(request.Prompt, images.Count);
+        // One seed for the magic prompt and the image, so the seed an image reports makes both again.
+        int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? SeedGenerator.RandomSeed();
+        (string Text, int TokensIn, int TokensOut)? caption = ExpandPrompt(request, width, height, images, seed, cancel);
         if (caption is not null) request = request with { Prompt = caption.Value.Text };
         if (Ideogram46Captions.IsJson(request.Prompt))
         {
@@ -73,7 +75,7 @@ public sealed partial class Ideogram4RecipePipeline
                 Height = height,
                 Steps = preset.NumSteps,
                 CfgScale = 1.0f,
-                Seed = RecipeRequestMapper.MapSeed(request.Seed),
+                Seed = seed,
                 Scheduler = SamplingParamResolver.ResolveSchedulerName(request),
             };
             (rgb, width, height, usedSeed) = _pipeline.GenerateFromTokens(prompt.Tokens, inner, preset,
@@ -97,7 +99,13 @@ public sealed partial class Ideogram4RecipePipeline
                 };
             }
             snapback = RequestExtras.Bool(request.Extra, RequestExtras.EditSnapback, true);
-            if (snapback) output = EditSnapback.Apply(output, edited);
+            // As the reference: the first reference image is the one restored, also when the request calls it a reference and not an init image.
+            if (snapback)
+            {
+                Stopwatch watch = Stopwatch.StartNew();
+                output = EditSnapback.Apply(output, edited);
+                Logs.Info($"[Ideogram4] Snapback in {watch.ElapsedMilliseconds}ms");
+            }
         }
         (double Text, double Upload, double Denoise, double Decode) time = _pipeline.LastTimings;
         Dictionary<string, string> meta = new(StringComparer.OrdinalIgnoreCase)
@@ -131,7 +139,7 @@ public sealed partial class Ideogram4RecipePipeline
 
     /// <summary>The caption the magic prompt writes for the request, or null when the request names no adapter or is a caption already. The
     /// language model and the transformer do not share the device, so the transformer is taken off first.</summary>
-    private (string Text, int TokensIn, int TokensOut)? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, CancellationToken cancel)
+    private (string Text, int TokensIn, int TokensOut)? ExpandPrompt(ImageRequest request, int width, int height, IReadOnlyList<ImageData> references, int seed, CancellationToken cancel)
     {
         string? folder = RequestExtras.String(request.Extra, RequestExtras.MagicPromptAdapter);
         if (string.IsNullOrWhiteSpace(folder) || Ideogram46Captions.IsJson(request.Prompt)) return null;
@@ -140,8 +148,7 @@ public sealed partial class Ideogram4RecipePipeline
         if (OpenMagicPrompt is null) throw new InvalidOperationException("This pipeline was built without a magic prompt.");
         _pipeline.EvictResidentWeights();
         using Ideogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
-        ulong seed = (ulong)(RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next());
-        string caption = magicPrompt.Expand(request.Prompt, width, height, references, seed, cancel);
+        string caption = magicPrompt.Expand(request.Prompt, width, height, references, (ulong)seed, cancel);
         Logs.Info($"[Ideogram4] Magic prompt caption: {caption}");
         return (caption, magicPrompt.TokensIn, magicPrompt.TokensOut);
     }

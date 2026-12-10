@@ -1098,10 +1098,12 @@ public static unsafe class CheckpointConvertUtils
                 // silently DROP the scale → the raw fp8 weight (±448) ran ~5× hot → the block activations exploded
                 // and every token collapsed to the dominant direction (the Wan-Animate checkerboard). Read the scalar
                 // as F32 for any real-valued scalar companion (F32 pass-through, else cast).
-                // One F32 scale per row (Ideogram 4.6's fp8 release): no backend has an fp8 GEMM with row scales, so it widens here.
+                // One F32 scale per row (Ideogram 4.6's fp8 release): no backend has an fp8 GEMM with row scales, so it widens here. The shape has to
+                // say so, [rows] or [rows, 1]: a grid of block scales can hold as many values as the weight has rows.
                 if (weightScales.TryGetValue(baseKey, out Tensor? rowScaleT) && rowScaleT.DType == DType.F32
                     && kvp.Value.DType == DType.F8E4M3 && kvp.Value.Shape.Rank == 2
-                    && rowScaleT.ElementCount == kvp.Value.Shape[0] && rowScaleT.ElementCount > 1)
+                    && rowScaleT.ElementCount > 1 && rowScaleT.Shape[0] == kvp.Value.Shape[0]
+                    && (rowScaleT.Shape.Rank == 1 || (rowScaleT.Shape.Rank == 2 && rowScaleT.Shape[1] == 1)))
                 {
                     result[key] = DequantFp8RowScaledToBf16(kvp.Value, rowScaleT);
                     fp8RowScaled++;

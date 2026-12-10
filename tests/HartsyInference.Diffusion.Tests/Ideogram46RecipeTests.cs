@@ -42,6 +42,26 @@ public sealed class Ideogram46RecipeTests
         }
     }
 
+    /// <summary>CFG and a negative prompt are ignored with a line each in the log; neither is refused.</summary>
+    [Fact]
+    public void GuidanceSettingsAreIgnoredAndNamed()
+    {
+        ImageRequest plain = new() { Prompt = "a fox" };
+        Assert.Empty(Ideogram46Request.Ignored(plain));
+        Assert.Empty(Ideogram46Request.Ignored(plain with { CfgScale = 1f, NegativePrompt = " " }));
+        IReadOnlyList<string> notes = Ideogram46Request.Ignored(plain with { CfgScale = 4.5f, NegativePrompt = "blurry" });
+        Assert.Collection(notes, cfg => Assert.StartsWith("CFG 4.5 is ignored", cfg), negative => Assert.StartsWith("Negative prompt is ignored", negative));
+    }
+
+    [Fact]
+    public void RegionsWithReferencesAreRefusedBeforeAnythingIsEncoded()
+    {
+        const string regional = "a street <region:0,0,0.5,1> a red car";
+        Ideogram46Request.RequireNoRegionsWithReferences(regional, references: 0);
+        Ideogram46Request.RequireNoRegionsWithReferences("a street", references: 2);
+        Assert.Throws<NotSupportedException>(() => Ideogram46Request.RequireNoRegionsWithReferences(regional, references: 1));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("model.diffusion_model.")]

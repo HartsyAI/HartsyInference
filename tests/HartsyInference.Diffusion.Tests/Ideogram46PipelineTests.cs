@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -99,6 +100,20 @@ public sealed class Ideogram46PipelineTests : IDisposable
         Assert.Contains("128 tokens", Assert.Throws<ArgumentException>(
             () => pipeline.GenerateFromTokens(Prompt, Request(), references: [reference, reference])).Message);
         Assert.Contains("272x256", Assert.Throws<ArgumentException>(() => pipeline.GenerateFromTokens(Prompt, Request(), references: [offGrid])).Message);
+    }
+
+    [Fact]
+    public void ABlockScaleGridWithAsManyValuesAsRowsIsNotReadAsRowScales()
+    {
+        // 256 x 16384 in 128 x 128 blocks: a 2 x 128 grid, 256 values for 256 rows.
+        using Tensor weight = new(new TensorShape(256, 16384), DType.F8E4M3), grid = new(new TensorShape(2, 128), DType.F32), rows = new(new TensorShape(256, 1), DType.F32);
+        weight.AsSpan<byte>().Clear();
+        grid.AsSpan<float>().Fill(1f);
+        rows.AsSpan<float>().Fill(1f);
+        Dictionary<string, Tensor> With(Tensor scale) => new() { ["layers.0.w.weight"] = weight, ["layers.0.w.weight_scale"] = scale };
+        Assert.Contains("non-scalar scale", Assert.Throws<HartsyInferenceException>(() => CheckpointConvertUtils.ApplyFp8ScaledDequant(With(grid))).Message);
+        using Tensor widened = CheckpointConvertUtils.ApplyFp8ScaledDequant(With(rows))["layers.0.w.weight"];
+        Assert.Equal(DType.BF16, widened.DType);
     }
 
     [Fact]

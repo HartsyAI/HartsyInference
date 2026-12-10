@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
 namespace HartsyInference.Diffusion.Utilities;
 
@@ -14,49 +15,21 @@ public static unsafe class Ideogram4LatentOps
     public static Tensor PatchifyToTokens(Tensor vaeLatent, int gridH, int gridW, int patch)
     {
         ArgumentNullException.ThrowIfNull(vaeLatent);
-        int channels = (int)vaeLatent.Shape[1];
-        int height = (int)vaeLatent.Shape[2];
-        int width = (int)vaeLatent.Shape[3];
-        if (height != gridH * patch || width != gridW * patch)
+        if (vaeLatent.DType != DType.F32 || vaeLatent.Shape.Rank != 4 || vaeLatent.Shape[2] != gridH * patch || vaeLatent.Shape[3] != gridW * patch)
         {
             throw new ArgumentException(
-                $"VAE latent {height}x{width} does not match token grid {gridH}x{gridW} at patch {patch}.", nameof(vaeLatent));
+                $"VAE latent {vaeLatent.DType} {vaeLatent.Shape} does not match an F32 token grid {gridH}x{gridW} at patch {patch}.", nameof(vaeLatent));
         }
-        Tensor tokens = new(new TensorShape(1, (long)gridH * gridW, channels * patch * patch), DType.F32);
-        float* latent = (float*)vaeLatent.DataPointer;
-        float* packed = (float*)tokens.DataPointer;
-        for (int row = 0; row < height; row++)
-        {
-            for (int col = 0; col < width; col++)
-            {
-                float* slot = packed + SlotOffset(row, col, gridW, channels, patch);
-                for (int c = 0; c < channels; c++)
-                    slot[c] = latent[((long)c * height + row) * width + col];
-            }
-        }
-        return tokens;
+        return DiTUtils.PatchifyNCHW(vaeLatent, patch);
     }
 
     /// <summary>Unfolds tokens <c>[1, gridH·gridW, patch²·C]</c> into the VAE latent <c>[1, C, gridH·patch, gridW·patch]</c>.</summary>
     public static Tensor Unpatchify(Tensor tokens, int gridH, int gridW, int patch)
     {
         ArgumentNullException.ThrowIfNull(tokens);
-        int channels = (int)tokens.Shape[2] / (patch * patch);
-        int height = gridH * patch;
-        int width = gridW * patch;
-        Tensor vaeLatent = new(new TensorShape(1, channels, height, width), DType.F32);
-        float* packed = (float*)tokens.DataPointer;
-        float* latent = (float*)vaeLatent.DataPointer;
-        for (int row = 0; row < height; row++)
-        {
-            for (int col = 0; col < width; col++)
-            {
-                float* slot = packed + SlotOffset(row, col, gridW, channels, patch);
-                for (int c = 0; c < channels; c++)
-                    latent[((long)c * height + row) * width + col] = slot[c];
-            }
-        }
-        return vaeLatent;
+        if (tokens.DType != DType.F32 || tokens.Shape.Rank != 3 || tokens.Shape[1] != (long)gridH * gridW || tokens.Shape[2] % (patch * patch) != 0)
+            throw new ArgumentException($"Tokens {tokens.DType} {tokens.Shape} are not an F32 {gridH}x{gridW} grid of {patch}x{patch} patches.", nameof(tokens));
+        return DiTUtils.UnpatchifyToNCHW(tokens, (int)tokens.Shape[2] / (patch * patch), gridH, gridW, patch);
     }
 
     /// <summary>Model space to VAE space, in place: <c>z · scale + shift</c> on output tokens (2 x 2 patches).</summary>
@@ -108,11 +81,5 @@ public static unsafe class Ideogram4LatentOps
         if ((int)tokens.Shape[2] != expected)
             throw new ArgumentException($"Token features {tokens.Shape[2]} != {expected} for a {patch} x {patch} patch.", nameof(tokens));
         return expected;
-    }
-
-    private static long SlotOffset(int row, int col, int gridW, int channels, int patch)
-    {
-        long token = (long)(row / patch) * gridW + col / patch;
-        return (token * patch * patch + row % patch * patch + col % patch) * channels;
     }
 }

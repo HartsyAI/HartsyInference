@@ -120,7 +120,7 @@ public sealed class Ideogram46MagicPromptLoraTests : IDisposable
         foreach ((string module, (Tensor down, Tensor up)) in factors)
         {
             string stem = "text_encoders.transformer." + (module.StartsWith("visual.", StringComparison.Ordinal) ? module : "model." + module);
-            (tensors[stem + ".lora_A.weight"], tensors[stem + ".lora_B.weight"], tensors[stem + ".alpha"]) = (down, up, alpha);
+            (tensors[stem + ".lora_A.weight"], tensors[stem + ".lora_B.weight"], tensors[stem + ".alpha"]) = (down.CastTo(DType.BF16), up.CastTo(DType.BF16), alpha);
         }
         SafeTensorsWriter.Save(Path.Combine(folder, "qwen3vl_magic_prompt_lora_bf16.safetensors"), tensors);
     }
@@ -159,7 +159,8 @@ public sealed class Ideogram46MagicPromptLoraTests : IDisposable
     {
         Tensor values = new(new TensorShape(rows, columns), DType.F32);
         Random random = new(seed);
-        foreach (ref float value in values.AsSpan<float>()) value = (random.NextSingle() - 0.5f) * 0.4f;
+        // Multiples of 1/256, which BF16 holds exactly, so the BF16 file and the F32 one carry the same factors.
+        foreach (ref float value in values.AsSpan<float>()) value = random.Next(-50, 51) / 256f;
         return values;
     }
 

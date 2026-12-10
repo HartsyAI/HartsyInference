@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using HartsyInference.Core.Backends;
+
 namespace HartsyInference.LLM.Qwen4;
 
 /// <summary>
@@ -8,6 +11,9 @@ namespace HartsyInference.LLM.Qwen4;
 /// </summary>
 internal sealed class Qwen4PleLayer
 {
+    private static readonly ParallelOptions ReadOptions = new() { MaxDegreeOfParallelism = 16 };
+    private static readonly long SlowPassTicks = Stopwatch.Frequency / 1000;
+
     private readonly int _d, _n, _D, _E, _K, _dil, _ngram, _headsPerNgram, _eos, _heads, _width;
     private readonly float _eps;
     private readonly long[] _mult, _headSize, _headOffset;
@@ -16,6 +22,8 @@ internal sealed class Qwen4PleLayer
     private readonly string[] _shardKey;
     private readonly long[] _shardStart;
     private readonly int[] _shardRows;
+    private readonly bool _concurrentReads;
+    private bool _slowReads;
 
     private Qwen4PleLayer(Qwen4Config cfg, Dictionary<string, float[]> w, long[] mult, long[] headSize, long[] headOffset,
         IRowTable[] shardFile, string[] shardKey, long[] shardStart, int[] shardRows, int width, string prefix)
@@ -45,6 +53,7 @@ internal sealed class Qwen4PleLayer
         _shardKey = shardKey;
         _shardStart = shardStart;
         _shardRows = shardRows;
+        _concurrentReads = shardFile.All(static f => f.ConcurrentReads);
     }
 
     /// <summary>Reads one PLE block's buffers, norms, projections and table layout. The table rows stay in their shard files.</summary>
@@ -102,7 +111,9 @@ internal sealed class Qwen4PleLayer
     /// <summary>The PLE output for the <paramref name="x"/> rows <c>[n, D]</c> of the new positions <paramref name="start"/>..<c>start + n - 1</c>:
     /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
     /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
-    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated)
+    /// <param name="device">When given, the key and value projections run on this device instead of the host.</param>
+    /// <param name="profile">When given, the layer's parts are timed under <c>diagnostics.stageProfile</c>: <c>qwen4.ple_rows</c> (index hash, hint and decode, with <c>ple_hint</c> and <c>ple_decode</c> inside), <c>ple_history</c> (the shifted id history), <c>ple_proj</c>, <c>ple_gate</c> and <c>ple_conv</c>.</param>
+    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null, Qwen4PleDevice? device = null)
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
@@ -115,67 +126,90 @@ internal sealed class Qwen4PleLayer
         // Per new position, the n-gram embedding [n, E]: the head blocks of every n-gram order, looked up in the flat table.
         float[] emb = new float[T * _E];
         long[][] shifted = new long[_ngram][];
-        for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
-        for (int order = 2; order <= _ngram; order++)
+        using (StageProfiler.Scope historyStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_history"))
         {
-            int headStart = (order - 2) * _headsPerNgram;
-            for (int t = 0; t < T; t++)
+            for (int s = 0; s < _ngram; s++) shifted[s] = Shift(history, s);
+        }
+        using (StageProfiler.Scope rowsStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_rows"))
+        {
+            long[] flat = new long[T * _heads];
+            Array.Fill(flat, -1L);
+            for (int order = 2; order <= _ngram; order++)
             {
-                int p = ctx + start + t;
-                long mixed = shifted[0][p] * _mult[0];
-                for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
-                for (int h = 0; h < _headsPerNgram; h++)
+                int headStart = (order - 2) * _headsPerNgram;
+                for (int t = 0; t < T; t++)
                 {
-                    int j = headStart + h;
-                    // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
-                    long flat = mixed % _headSize[j] + _headOffset[j];
-                    ReadRow(flat, emb.AsSpan(t * _E + j * _width, _width));
+                    int p = ctx + start + t;
+                    long mixed = shifted[0][p] * _mult[0];
+                    for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
+                    for (int h = 0; h < _headsPerNgram; h++)
+                    {
+                        int j = headStart + h;
+                        // ngram_ids = remainder(mixed, head_size) + head_offset; mixed is a XOR of non-negative products.
+                        flat[t * _heads + j] = mixed % _headSize[j] + _headOffset[j];
+                    }
                 }
             }
+            ReadRows(flat, emb, profile);
         }
 
         // Key and value from the embedding; query from the stream; gate per stream.
-        float[] keyN = new float[T * _D], value = new float[T * _d], gv = new float[T * _D];
-        for (int t = 0; t < T; t++)
+        float[] keyN = new float[T * _D], gv = new float[T * _D];
+        float[] value;
+        using (StageProfiler.Scope projStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_proj"))
         {
-            float[] key = MatVec(_keyProj, _D, _E, emb.AsSpan(t * _E, _E));
-            RmsGroup(key, keyN.AsSpan(t * _D, _D), _normKey);
-            MatVec(_valueProj, _d, _E, emb.AsSpan(t * _E, _E)).CopyTo(value.AsSpan(t * _d, _d));
-        }
-        for (int t = 0; t < T; t++)
-        {
-            float[] query = new float[_D];
-            RmsGroup(x.AsSpan(t * _D, _D), query, _normQuery);
-            for (int g = 0; g < _n; g++)
+            float[] key;
+            if (device is null)
             {
-                float dot = 0;
-                for (int c = 0; c < _d; c++) dot += keyN[t * _D + g * _d + c] * query[g * _d + c];
-                float gate = dot / MathF.Sqrt(_d);
-                float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
-                gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;   // sign(gate) * sqrt(max(|gate|, 1e-6)); a zero gate stays zero
-                float sig = 1f / (1f + MathF.Exp(-gate));
-                for (int c = 0; c < _d; c++) gv[t * _D + g * _d + c] = sig * value[t * _d + c];
+                key = Transformer.HostMath.Linear(emb, _keyProj, T, _E, _D);
+                value = Transformer.HostMath.Linear(emb, _valueProj, T, _E, _d);
+            }
+            else
+            {
+                (key, value) = device.Project(emb, T, _E, _D, _d);
+            }
+            for (int t = 0; t < T; t++) RmsGroup(key.AsSpan(t * _D, _D), keyN.AsSpan(t * _D, _D), _normKey);
+        }
+        using (StageProfiler.Scope gateStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_gate"))
+        {
+            for (int t = 0; t < T; t++)
+            {
+                float[] query = new float[_D];
+                RmsGroup(x.AsSpan(t * _D, _D), query, _normQuery);
+                for (int g = 0; g < _n; g++)
+                {
+                    float dot = 0;
+                    for (int c = 0; c < _d; c++) dot += keyN[t * _D + g * _d + c] * query[g * _d + c];
+                    float gate = dot / MathF.Sqrt(_d);
+                    float mag = MathF.Sqrt(MathF.Max(MathF.Abs(gate), 1e-6f));
+                    gate = gate > 0 ? mag : gate < 0 ? -mag : 0f;   // sign(gate) * sqrt(max(|gate|, 1e-6)); a zero gate stays zero
+                    float sig = 1f / (1f + MathF.Exp(-gate));
+                    for (int c = 0; c < _d; c++) gv[t * _D + g * _d + c] = sig * value[t * _d + c];
+                }
             }
         }
 
-        // The normalized gated values join the history; the dilated causal conv reads back over it, SiLU, added to the gated values.
-        float[] gvn = new float[T * _D];
-        for (int t = 0; t < T; t++) RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv);
-        gated.AddRows(gvn);
         float[] output = new float[T * _D];
-        for (int t = 0; t < T; t++)
+        using (StageProfiler.Scope convStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_conv"))
         {
-            int position = start + t;
-            for (int c = 0; c < _D; c++)
+            // The normalized gated values join the history; the dilated causal conv reads back over it, SiLU, added to the gated values.
+            float[] gvn = new float[T * _D];
+            for (int t = 0; t < T; t++) RmsGroup(gv.AsSpan(t * _D, _D), gvn.AsSpan(t * _D, _D), _normConv);
+            gated.AddRows(gvn);
+            for (int t = 0; t < T; t++)
             {
-                float s = 0;
-                for (int j = 0; j < _K; j++)
+                int position = start + t;
+                for (int c = 0; c < _D; c++)
                 {
-                    int src = position - (_K - 1 - j) * _dil;
-                    if (src >= 0) s += _conv[c * _K + j] * gated.Row(src)[c];
+                    float s = 0;
+                    for (int j = 0; j < _K; j++)
+                    {
+                        int src = position - (_K - 1 - j) * _dil;
+                        if (src >= 0) s += _conv[c * _K + j] * gated.Row(src)[c];
+                    }
+                    float silu = s / (1f + MathF.Exp(-s));
+                    output[t * _D + c] = gv[t * _D + c] + silu;
                 }
-                float silu = s / (1f + MathF.Exp(-s));
-                output[t * _D + c] = gv[t * _D + c] + silu;
             }
         }
         return output;
@@ -203,6 +237,31 @@ internal sealed class Qwen4PleLayer
         return result;
     }
 
+    /// <summary>Fills <paramref name="emb"/> slot <c>i</c> (<c>width</c> values) from table row <c>flat[i]</c>; a negative index leaves the slot zero.
+    /// Rows are independent, so the reads overlap when the table allows it and the result does not depend on their order.</summary>
+    private void ReadRows(long[] flat, float[] emb, IBackend? profile)
+    {
+        int count = flat.Length;
+        bool hinted;
+        using (StageProfiler.Scope hintStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_hint"))
+        {
+            // A taken hint queues every page read at once, and the decode after it is a few microseconds; a table that knows it is resident takes it for free.
+            hinted = _shardKey.Length == 1 && _shardFile[0].PrefetchRows(_shardKey[0], flat);
+        }
+        using StageProfiler.Scope decodeStage = profile is null ? default : StageProfiler.Begin(profile, "qwen4", "ple_decode");
+        // Without a hint the decodes overlap, but only once serial passes have proved slow: a pass over resident rows costs less than the hand-off to the pool.
+        bool overlap = !hinted && count > 1 && _concurrentReads && Volatile.Read(ref _slowReads);
+        long begin = Stopwatch.GetTimestamp();
+        if (overlap) Parallel.For(0, count, ReadOptions, i => ReadSlot(flat, emb, i));
+        else for (int i = 0; i < count; i++) ReadSlot(flat, emb, i);
+        Volatile.Write(ref _slowReads, Stopwatch.GetTimestamp() - begin > SlowPassTicks);
+    }
+
+    private void ReadSlot(long[] flat, float[] emb, int i)
+    {
+        if (flat[i] >= 0) ReadRow(flat[i], emb.AsSpan(i * _width, _width));
+    }
+
     /// <summary>Copies the flat table row <paramref name="flat"/> into <paramref name="dst"/>, reading it from its shard.</summary>
     private void ReadRow(long flat, Span<float> dst)
     {
@@ -210,23 +269,10 @@ internal sealed class Qwen4PleLayer
         {
             long local = flat - _shardStart[k];
             if (local < 0 || local >= _shardRows[k]) continue;
-            float[] row = _shardFile[k].ReadRowsF32(_shardKey[k], local, 1, out _);
-            row.AsSpan(0, _width).CopyTo(dst);
+            _shardFile[k].ReadRowF32(_shardKey[k], local, dst);
             return;
         }
         throw new ArgumentOutOfRangeException(nameof(flat), $"Table row {flat} is outside the n-gram table.");
-    }
-
-    private float[] MatVec(float[] w, int rows, int cols, ReadOnlySpan<float> x)
-    {
-        float[] y = new float[rows];
-        for (int r = 0; r < rows; r++)
-        {
-            float s = 0;
-            for (int c = 0; c < cols; c++) s += w[r * cols + c] * x[c];
-            y[r] = s;
-        }
-        return y;
     }
 
     /// <summary>RMSNorm over each <c>d</c>-group of <paramref name="x"/>, then <c>(1 + w)</c> over the full <c>D</c> vector.</summary>

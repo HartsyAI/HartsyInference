@@ -23,7 +23,7 @@ namespace HartsyInference.Diffusion.Tests;
 [Trait("Category", "GpuIntegration")]
 public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
 {
-    /// <summary>The two checkpoints, two raw 512 x 512 RGB images in one file, and an existing folder for the results.</summary>
+    /// <summary>The two checkpoints, two raw 512 x 512 RGB images in one file, and the folder for the results (a temporary one when unset).</summary>
     private const string Int8 = "HARTSY_IDEOGRAM46_INT8", Bf16 = "HARTSY_IDEOGRAM46_BF16", ReferenceRgb = "HARTSY_IDEOGRAM46_RGB",
         Folder = "HARTSY_IDEOGRAM46_OUT";
 
@@ -33,13 +33,16 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
     [RealWeightsFact(Int8, ReferenceRgb)]
     public void SaveInt8() => Save(Int8, "int8", saveInputs: true);
 
-    /// <summary>Reads the inputs <see cref="SaveInt8"/> wrote.</summary>
+    /// <summary>Reads the inputs <see cref="SaveInt8"/> wrote, or writes them when it has not run.</summary>
     [RealWeightsFact(Bf16, ReferenceRgb)]
     public void SaveBf16() => Save(Bf16, "bf16", saveInputs: false);
 
     private void Save(string checkpoint, string weights, bool saveInputs)
     {
-        string folder = Environment.GetEnvironmentVariable(Folder)!, inputs = Path.Combine(folder, "inputs.safetensors");
+        string folder = Environment.GetEnvironmentVariable(Folder) ?? Path.Combine(Path.GetTempPath(), "ideogram46-real-weights");
+        Directory.CreateDirectory(folder);
+        string inputs = Path.Combine(folder, "inputs.safetensors");
+        output.WriteLine($"Results in {folder}");
         foreach (bool f16 in new[] { false, true })
         {
             using IDisposable knobs = KnobProfile.Create("ideogram46-real").With(EngineKnobs.DitF16, f16)
@@ -49,7 +52,7 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
             {
                 CheckpointPath = Environment.GetEnvironmentVariable(checkpoint)!, Backend = backend,
             });
-            if (saveInputs && !f16) WriteInputs(recipe, inputs);
+            if ((saveInputs && !f16) || !File.Exists(inputs)) WriteInputs(recipe, inputs);
             using SafeTensorsLoader saved = new();
             saved.Load(inputs);
             Ideogram4Transformer transformer = (Ideogram4Transformer)Field(recipe, "_conditional");

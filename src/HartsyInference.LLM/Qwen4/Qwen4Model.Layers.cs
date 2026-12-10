@@ -1,4 +1,7 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Attention;
+using HartsyInference.Core.Backends.Rotary;
+using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using static HartsyInference.LLM.Qwen4.Qwen4Host;
@@ -7,91 +10,170 @@ namespace HartsyInference.LLM.Qwen4;
 
 public sealed partial class Qwen4Model
 {
+    /// <summary>Most query rows a step attends through the decode-with-lengths call; a longer call (a prefill) attends a compact copy of
+    /// the cache with the causal or selection mask.</summary>
+    private const int DecodeAttentionRows = 8;
+
     /// <summary>Dense causal attention with the query gate and partial rotary, where the sparse indexer's selection is an additive mask of
     /// <c>-∞</c> on every key a query does not see (docs/ATTENTION_CONTRACT.md §4). The <paramref name="T"/> rows are the new positions;
-    /// the keys and values of the earlier positions come from the layer's cache, and the new ones are appended to it.
-    /// <paramref name="positions"/> is the new rows' axis-major M-RoPE positions (<c>[3 · T]</c>), or null for text positions.</summary>
-    private float[] AttentionLayer(float[] h, int T, int layer, Qwen4DecodeState st, int[]? positions = null)
+    /// the keys and values of the earlier positions are the layer's device cache (<see cref="Qwen4AttentionCache"/>), and the new ones are
+    /// appended to it in place. While the selection keeps every complete group (up to the indexer budget) the visibility is the causal one,
+    /// so a decode step attends the cache directly and nothing is read on the host; past the budget the host indexer builds the mask from
+    /// the hidden rows, as before. <paramref name="positions"/> is the new rows' axis-major M-RoPE positions (<c>[3 · T]</c>), or null for
+    /// text positions. Takes ownership of <paramref name="h"/> (<c>[T, d]</c>) and returns the output <c>[T, d]</c>.</summary>
+    private Tensor AttentionLayer(Tensor h, int T, int layer, Qwen4DecodeState st, int[]? positions = null)
     {
         IBackend be = _layerBackends[layer];
         string sa = Prefix + $"layers.{layer}.self_attn.";
         int Hq = _cfg.NumHeads, Hkv = _cfg.NumKvHeads, hd = _cfg.HeadDim, R = _cfg.RotaryDim, d = _d;
-        Qwen4LayerState ls = st.Layers[layer];
-        Qwen4Rows keys = ls.Keys!, values = ls.Values!;
-        Qwen4IndexerCache indexer = ls.Indexer!;
-        int P = keys.Count, total = P + T;
+        Qwen4AttentionCache cache = st.Layers[layer].Attention!;
+        int P = cache.Count, total = P + T;
+        bool allVisible = cache.AllVisible(total - 1);
 
-        float[] qFull = Lin(be, h, T, d, Hq * 2 * hd, sa + "q_proj.weight");   // per head: query block, then gate block
-        float[] kFlat = Lin(be, h, T, d, Hkv * hd, sa + "k_proj.weight");
-        float[] vFlat = Lin(be, h, T, d, Hkv * hd, sa + "v_proj.weight");
+        using Tensor xT = h;
+        using Tensor qgRows = Project(be, xT, T, Hq * 2 * hd, sa + "q_proj.weight").IntoShape(new TensorShape(T * Hq, 2 * hd));   // per head: query, then gate
+        using Tensor qRows = new(new TensorShape(T * Hq, hd), DType.F32);
+        using Tensor gateRows = new(new TensorShape(T * Hq, hd), DType.F32);
+        be.SliceLastDim(qRows, qgRows, 0);
+        be.SliceLastDim(gateRows, qgRows, hd);
+        using Tensor kRows = Project(be, xT, T, Hkv * hd, sa + "k_proj.weight").IntoShape(new TensorShape(1, T, Hkv, hd));
+        using Tensor vT = Project(be, xT, T, Hkv * hd, sa + "v_proj.weight");
 
-        float[] q = new float[T * Hq * hd], gate = new float[T * Hq * hd];
-        for (int t = 0; t < T; t++)
-            for (int hh = 0; hh < Hq; hh++)
+        using Tensor qNorm = new(new TensorShape(T * Hq, hd), DType.F32);
+        using Tensor kNorm = new(new TensorShape(1, T, Hkv, hd), DType.F32);
+        be.RmsNorm(qNorm, qRows, _tensors[sa + "q_norm.weight"], _cfg.RmsNormEps);
+        be.RmsNorm(kNorm, kRows, _tensors[sa + "k_norm.weight"], _cfg.RmsNormEps);
+
+        // A one-token text step while every key is visible reads its position from the device: the rotation, the append and the attention
+        // are then the same device work at every position (a captured step replays it).
+        ulong devicePos = T == 1 && positions is null && allVisible ? DevicePosFor(be) : 0;
+        if (devicePos != 0 && cache.FitsOneMore && _ropeFull.TryGetValue(be, out (Tensor Cos, Tensor Sin) table) && table.Cos.Shape[0] > P)
+        {
+            using Tensor qRot1 = qNorm.IntoShape(new TensorShape(1, 1, Hq, hd));
+            be.Rotary(RotaryCall.DecodeStep(qRot1, table.Cos, table.Sin, R, interleaved: false, devicePos));
+            be.Rotary(RotaryCall.DecodeStep(kNorm, table.Cos, table.Sin, R, interleaved: false, devicePos));
+            cache.AppendAtDevicePosition(be, kNorm, vT, xT, devicePos);
+            using Tensor q1 = qRot1.IntoShape(new TensorShape(1, Hq, 1, hd));
+            using Tensor ctx1 = new(new TensorShape(1, Hq, 1, hd), DType.F32);
+            be.Attention(AttentionCall.FromFlashAttentionDev(ctx1, q1, cache.Keys, cache.Values, total, causal: true, qOffset: P,
+                1f / MathF.Sqrt(hd), devicePos, softcap: 0f, slidingWindow: 0));
+            // One head-major query row is the token-major context row.
+            return GateAndProject(be, ctx1.IntoShape(new TensorShape(1, Hq * hd)), gateRows, 1, Hq * hd, sa);
+        }
+
+        // Rotary at the absolute positions P..P+T-1 (or the M-RoPE phases); the tables are shared by the layers of this step on one backend.
+        (Tensor cosT, Tensor sinT) = RopeTables(be, P, T, positions);
+        using Tensor qRot = qNorm.IntoShape(new TensorShape(1, T, Hq, hd));
+        be.Rotary(RotaryCall.TokenMajor(qRot, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, R));
+        be.Rotary(RotaryCall.TokenMajor(kNorm, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, R));
+
+        // The selection needs the host indexer from the first call past the budget on; it takes every earlier row then, once.
+        if (!allVisible) cache.MakeIndexerLive();
+        cache.Append(be, kNorm, vT, T, allVisible ? xT : null, positions);
+
+        using Tensor qT = new(new TensorShape(1, Hq, T, hd), DType.F32);
+        be.Permute0213(qT, qRot, T, Hq, hd);
+        float scale = 1f / MathF.Sqrt(hd);
+        if (allVisible && T <= DecodeAttentionRows)
+        {
+            // Every key at or before each query is visible: the causal decode over the cache, which writes the token-major context. A
+            // backend with no kernel for it (a head dim below its rows' range) takes the compact path below; the CPU runs it by reference.
+            using Tensor ctx = new(new TensorShape(1, T, Hq * hd), DType.F32);
+            AttentionCall decode = AttentionCall.FromDecodeWithLengths(ctx, qT, cache.Keys, cache.Values, [total], causal: true, scale);
+            if (be.Device.IsCpu || be.PlanAttention(in decode).Row is not null)
             {
-                int src = t * Hq * 2 * hd + hh * 2 * hd;
-                Array.Copy(qFull, src, q, (t * Hq + hh) * hd, hd);
-                Array.Copy(qFull, src + hd, gate, (t * Hq + hh) * hd, hd);
+                be.Attention(in decode);
+                return GateAndProject(be, ctx.IntoShape(new TensorShape(T, Hq * hd)), gateRows, T, Hq * hd, sa);
             }
-        float[] k = kFlat;
-        q = RmsNormRows(be, q, T * Hq, hd, sa + "q_norm.weight");
-        k = RmsNormRows(be, k, T * Hkv, hd, sa + "k_norm.weight");
+        }
 
-        // Rotary at the absolute positions P..P+T-1.
-        int half = R / 2;
+        // The additive mask: query t (absolute P + t) sees the keys the selection keeps among 0..P+t, and no later key.
+        float[] bias = new float[T * total];
+        if (allVisible)
+        {
+            for (int t = 0; t < T; t++)
+                for (int j = P + t + 1; j < total; j++) bias[t * total + j] = float.NegativeInfinity;
+        }
+        else
+        {
+            // The last use of h: reading it gives up its device copy.
+            ReadOnlySpan<float> hHost = xT.AsReadOnlySpan<float>();
+            bool[] visible = new bool[total];
+            for (int t = 0; t < T; t++)
+            {
+                int[]? pos = positions is null ? null : [positions[t], positions[T + t], positions[2 * T + t]];
+                cache.Indexer.Append(hHost.Slice(t * d, d), visible.AsSpan(0, P + t + 1), pos);
+                for (int j = 0; j < total; j++) bias[t * total + j] = j <= P + t && visible[j] ? 0f : float.NegativeInfinity;
+            }
+        }
+        Tensor ctxTok = new(new TensorShape(T, Hq * hd), DType.F32);
+        (Tensor kHead, Tensor vHead) = cache.Compact(be, total);
+        using (kHead)
+        using (vHead)
+        using (Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total))
+        using (Tensor ctxHead = new(new TensorShape(1, Hq, T, hd), DType.F32))
+        {
+            be.ScaledDotProductAttention(ctxHead, qT, kHead, vHead, maskT, scale);
+            be.Permute0213(ctxTok, ctxHead, Hq, T, hd);
+        }
+        return GateAndProject(be, ctxTok, gateRows, T, Hq * hd, sa);
+    }
+
+    /// <summary>The context times <c>sigmoid(gate)</c>, then the output projection. Disposes <paramref name="context"/>.</summary>
+    private Tensor GateAndProject(IBackend be, Tensor context, Tensor gateRows, int T, int width, string sa)
+    {
+        using Tensor ctx = context;
+        using Tensor gateSig = new(new TensorShape(T, width), DType.F32);
+        using Tensor gateFlat = gateRows.IntoShape(new TensorShape(T, width));
+        be.Sigmoid(gateSig, gateFlat);
+        using Tensor gated = new(new TensorShape(T, width), DType.F32);
+        be.Mul(gated, ctx, gateSig);
+        return Project(be, gated, T, _d, sa + "o_proj.weight");
+    }
+
+    /// <summary>The <c>[1, T, head dim]</c> cos and sin tables of the rows <paramref name="P"/>..<paramref name="P"/>+<paramref name="T"/>-1 on
+    /// <paramref name="be"/>: built on the host once per step and backend, then shared by that step's attention layers there. Freed by
+    /// <see cref="ReleaseRopeTables"/> at the end of the step.</summary>
+    private (Tensor Cos, Tensor Sin) RopeTables(IBackend be, int P, int T, int[]? positions)
+    {
+        foreach ((IBackend backend, Tensor cos, Tensor sin) in _stepRope)
+            if (ReferenceEquals(backend, be)) return (cos, sin);
+        int hd = _cfg.HeadDim, R = _cfg.RotaryDim, half = R / 2;
         float[] invFreq = new float[half];
         for (int j = 0; j < half; j++) invFreq[j] = (float)(1.0 / Math.Pow(_cfg.RopeTheta, 2.0 * j / R));
         byte[] axes = Qwen4Rope.Axes(_cfg.MropeSection, half);
+        float[] cosTable = new float[T * hd], sinTable = new float[T * hd];
         for (int t = 0; t < T; t++)
             for (int j = 0; j < half; j++)
             {
                 float ang = (positions is null ? P + t : Qwen4Rope.Phase(positions, T, axes, t, j)) * invFreq[j];
-                float cs = MathF.Cos(ang), sn = MathF.Sin(ang);
-                for (int hh = 0; hh < Hq; hh++) RotatePair(q, (t * Hq + hh) * hd, j, half, cs, sn);
-                for (int hh = 0; hh < Hkv; hh++) RotatePair(k, (t * Hkv + hh) * hd, j, half, cs, sn);
+                cosTable[t * hd + j] = cosTable[t * hd + j + half] = MathF.Cos(ang);
+                sinTable[t * hd + j] = sinTable[t * hd + j + half] = MathF.Sin(ang);
             }
-        keys.AddRows(k);
-        values.AddRows(vFlat);
+        // One upload each; the copies on the backend are what every layer of the step reads.
+        Tensor cosT = new(new TensorShape(1, T, hd), DType.F32), sinT = new(new TensorShape(1, T, hd), DType.F32);
+        using (Tensor cosHost = HostMath.Tensor(cosTable, 1, T, hd)) be.Scale(cosT, cosHost, 1f);
+        using (Tensor sinHost = HostMath.Tensor(sinTable, 1, T, hd)) be.Scale(sinT, sinHost, 1f);
+        _stepRope.Add((be, cosT, sinT));
+        return (cosT, sinT);
+    }
 
-        // The additive mask: query t (absolute P + t) sees the keys the indexer selects among 0..P+t, and no later key.
-        float[] bias = new float[T * total];
-        bool[] visible = new bool[total];
-        for (int t = 0; t < T; t++)
+    /// <summary>Frees the step's rotary tables.</summary>
+    private void ReleaseRopeTables()
+    {
+        foreach ((IBackend _, Tensor cos, Tensor sin) in _stepRope)
         {
-            int[]? pos = positions is null ? null : [positions[t], positions[T + t], positions[2 * T + t]];
-            indexer.Append(h.AsSpan(t * d, d), visible.AsSpan(0, P + t + 1), pos);
-            for (int j = 0; j < total; j++) bias[t * total + j] = j <= P + t && visible[j] ? 0f : float.NegativeInfinity;
+            cos.Dispose();
+            sin.Dispose();
         }
-
-        float[] qHead = ToHeadMajor(q, T, Hq, hd), kHead = ToHeadMajor(keys.Data(total), total, Hkv, hd), vHead = ToHeadMajor(values.Data(total), total, Hkv, hd);
-        using Tensor qT = HostMath.Tensor(qHead, 1, Hq, T, hd);
-        using Tensor kT = HostMath.Tensor(kHead, 1, Hkv, total, hd);
-        using Tensor vT = HostMath.Tensor(vHead, 1, Hkv, total, hd);
-        using Tensor maskT = HostMath.Tensor(bias, 1, 1, T, total);
-        using Tensor ctxT = new(new TensorShape(1, Hq, T, hd), DType.F32);
-        be.ScaledDotProductAttention(ctxT, qT, kT, vT, maskT, 1f / MathF.Sqrt(hd));
-        float[] ctxHead = ctxT.AsReadOnlySpan<float>().ToArray();
-
-        // Token-major context, times sigmoid(gate), then the output projection.
-        using Tensor gateT = HostMath.Tensor(gate, T * Hq * hd);
-        using Tensor gateS = new(new TensorShape(T * Hq * hd), DType.F32);
-        be.Sigmoid(gateS, gateT);
-        float[] gateSig = gateS.AsReadOnlySpan<float>().ToArray();
-        float[] ctx = new float[T * Hq * hd];
-        for (int t = 0; t < T; t++)
-            for (int hh = 0; hh < Hq; hh++)
-                for (int c = 0; c < hd; c++)
-                {
-                    int dst = (t * Hq + hh) * hd + c;
-                    ctx[dst] = ctxHead[(hh * T + t) * hd + c] * gateSig[dst];
-                }
-        return Lin(be, ctx, T, Hq * hd, d, sa + "o_proj.weight");
+        _stepRope.Clear();
     }
 
     /// <summary>Gated DeltaNet over the <paramref name="T"/> new rows: projections, the causal conv and SiLU and the L2 norms (backend conv op),
     /// the delta-rule scan with the sigmoid output gate (backend op), then the output projection. The conv history and the recurrent state
-    /// are the layer's carried tensors, advanced in place, so a call continues the sequence.</summary>
-    private float[] DeltaNetLayer(float[] h, int T, int layer, Qwen4DecodeState st)
+    /// are the layer's carried tensors, advanced in place, so a call continues the sequence. Takes ownership of <paramref name="h"/>
+    /// (<c>[T, d]</c>) and returns the output <c>[T, d]</c>; nothing is read on the host.</summary>
+    private Tensor DeltaNetLayer(Tensor h, int T, int layer, Qwen4DecodeState st)
     {
         IBackend be = _layerBackends[layer];
         string la = Prefix + $"layers.{layer}.linear_attn.";
@@ -99,37 +181,21 @@ public sealed partial class Qwen4Model
         int keyDim = Hk * dk, valueDim = Hv * dv, convDim = ConvDim(), K = _cfg.LinearConvKernel, d = _d;
         Tensor history = st.Layers[layer].ConvHistory!, state = st.Layers[layer].Recurrent!;
 
-        // The query/key rows are grouped as stored; the value rows (and the z, beta and alpha rows) are in the converter's tiled head
-        // order for a GGUF checkpoint, so they are permuted to grouped order here, before the conv and the delta scan read them.
-        float[] qk = Lin(be, h, T, d, 2 * keyDim, la + "in_proj_qk.weight");
-        float[] v = Lin(be, h, T, d, valueDim, la + "in_proj_v.weight");
-        float[] z = Lin(be, h, T, d, valueDim, la + "in_proj_z.weight");
-        float[] alphaRaw = Lin(be, h, T, d, Hv, la + "in_proj_a.weight");
-        float[] betaRaw = Lin(be, h, T, d, Hv, la + "in_proj_b.weight");
-        if (_valueOrder is not null)
-        {
-            v = GroupValues(v, T, Hv, dv);
-            z = GroupValues(z, T, Hv, dv);
-            alphaRaw = GroupValues(alphaRaw, T, Hv, 1);
-            betaRaw = GroupValues(betaRaw, T, Hv, 1);
-        }
-        float[] qkvMixed = new float[T * convDim];
-        for (int t = 0; t < T; t++)
-        {
-            Array.Copy(qk, t * 2 * keyDim, qkvMixed, t * convDim, 2 * keyDim);
-            Array.Copy(v, t * valueDim, qkvMixed, t * convDim + 2 * keyDim, valueDim);
-        }
+        using Tensor xT = h;
+        using Tensor qkRaw = Project(be, xT, T, 2 * keyDim, la + "in_proj_qk.weight");
+        using Tensor vRaw = Project(be, xT, T, valueDim, la + "in_proj_v.weight");
+        using Tensor zT = Project(be, xT, T, valueDim, la + "in_proj_z.weight");
+        using Tensor alphaT = Project(be, xT, T, Hv, la + "in_proj_a.weight");
+        using Tensor betaT = Project(be, xT, T, Hv, la + "in_proj_b.weight");
+        using Tensor mixedT = new(new TensorShape(T, convDim), DType.F32);
+        be.Concat(mixedT, [qkRaw, vRaw], 1);
 
-        using Tensor mixedT = HostMath.Tensor(qkvMixed, T, convDim);
         using Tensor qT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor kT = new(new TensorShape(T, keyDim), DType.F32);
         using Tensor vT = new(new TensorShape(T, valueDim), DType.F32);
         be.SsmConvSplitPrefill(qT, kT, vT, mixedT, history, _tensors[la + "conv1d.weight"], K, Hk, dk, Hv, dv, 1e-6f,
             1f / MathF.Sqrt(dk));
 
-        using Tensor zT = HostMath.Tensor(z, T, valueDim);
-        using Tensor alphaT = HostMath.Tensor(alphaRaw, T, Hv);
-        using Tensor betaT = HostMath.Tensor(betaRaw, T, Hv);
         using Tensor outT = new(new TensorShape(T, valueDim), DType.F32);
         if (_cfg.OutputGateSilu)
         {
@@ -141,59 +207,24 @@ public sealed partial class Qwen4Model
             be.SsmDeltaPrefillSigmoidGate(outT, state, qT, kT, vT, zT, alphaT, betaT, _tensors[la + "dt_bias"],
                 _tensors[la + "neg_exp_A"], _tensors[la + "norm.weight"], Hv, dv, dk, Hv / Hk, _cfg.RmsNormEps);
         }
-        // ssm_out's input columns are in the tiled order: the grouped scan output is tiled back to match the stored columns.
-        float[] scan = outT.AsReadOnlySpan<float>().ToArray();
-        if (_valueOrder is not null) scan = TileValues(scan, T, Hv, dv);
-        return Lin(be, scan, T, valueDim, d, la + "out_proj.weight");
+        return Project(be, outT, T, d, la + "out_proj.weight");
     }
 
-    /// <summary>Tiled value rows to grouped: output head <c>g</c> reads tiled head <c>_valueOrder[g]</c>. <paramref name="hd"/> values per head.</summary>
-    private float[] GroupValues(float[] x, int T, int Hv, int hd)
+    /// <summary>A projection <c>y = x Wᵀ</c> on <paramref name="be"/> from a tensor to a new tensor <c>[rows, outDim]</c>; no host copy.</summary>
+    private Tensor Project(IBackend be, Tensor x, int rows, int outDim, string key)
     {
-        float[] o = new float[x.Length];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < Hv; g++)
-                Array.Copy(x, t * Hv * hd + _valueOrder![g] * hd, o, t * Hv * hd + g * hd, hd);
-        return o;
-    }
-
-    /// <summary>Grouped value heads back to the tiled order the stored <c>ssm_out</c> columns expect (the inverse of <see cref="GroupValues"/>).</summary>
-    private float[] TileValues(float[] x, int T, int Hv, int hd)
-    {
-        float[] o = new float[x.Length];
-        for (int t = 0; t < T; t++)
-            for (int g = 0; g < Hv; g++)
-                Array.Copy(x, t * Hv * hd + g * hd, o, t * Hv * hd + _valueOrder![g] * hd, hd);
-        return o;
+        Tensor y = new(new TensorShape(rows, outDim), DType.F32);
+        be.Linear(y, x, _m[key], null);
+        return y;
     }
 
     /// <summary>Sparse MoE through the layer's <see cref="MoeFeedForward"/>: softmax router with top-k and renormalized weights, gated
     /// SwiGLU experts, and the shared expert scaled by its sigmoid gate. When a <see cref="MoeExpertOffload"/> is attached to the layer
-    /// the routed experts it does not hold run on the host or stream to the device; otherwise they run resident.</summary>
-    private float[] MoeLayer(float[] h, int T, int layer)
+    /// the routed experts it does not hold run on the host or stream to the device; otherwise they run resident. Takes ownership of
+    /// <paramref name="h"/> (<c>[T, d]</c>) and returns the output <c>[T, d]</c>.</summary>
+    private Tensor MoeLayer(Tensor h, int T, int layer)
     {
-        using Tensor x = HostMath.Tensor(h, 1, T, _d);
-        using Tensor y = _moe[layer]!.Forward(_layerBackends[layer], x, T);
-        return y.AsReadOnlySpan<float>().ToArray();
+        using Tensor x = h.IntoShape(new TensorShape(1, T, _d));
+        return _moe[layer]!.Forward(_layerBackends[layer], x, T).IntoShape(new TensorShape(T, _d));
     }
-
-    /// <summary>Per-head RMSNorm through <see cref="HartsyInference.Core.Backends.IBackend.RmsNorm"/> with the folded <c>1 + w</c> weight.</summary>
-    private float[] RmsNormRows(IBackend be, float[] x, int rows, int hd, string weightKey)
-    {
-        using Tensor input = HostMath.Tensor(x, rows, hd);
-        using Tensor output = new(new TensorShape(rows, hd), DType.F32);
-        be.RmsNorm(output, input, _tensors[weightKey], _cfg.RmsNormEps);
-        return output.AsReadOnlySpan<float>().ToArray();
-    }
-
-    /// <summary>Token-major <c>[T, H, hd]</c> to head-major <c>[H, T, hd]</c>.</summary>
-    private static float[] ToHeadMajor(ReadOnlySpan<float> x, int T, int H, int hd)
-    {
-        float[] y = new float[x.Length];
-        for (int t = 0; t < T; t++)
-            for (int hh = 0; hh < H; hh++)
-                x.Slice((t * H + hh) * hd, hd).CopyTo(y.AsSpan((hh * T + t) * hd, hd));
-        return y;
-    }
-
 }
