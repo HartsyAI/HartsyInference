@@ -5,6 +5,7 @@ using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Prompting;
+using HartsyInference.Diffusion.Requests;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -18,7 +19,8 @@ namespace HartsyInference.Diffusion.Tests;
 /// <summary>Saves the engine's Ideogram 4.6 velocities on the released weights for <c>tests/python-reference/ideogram46_real_weights.py</c>, which
 /// runs the reference transformer on the same inputs and prints the differences. Three cases at 512 x 512: text-to-image, and edits with one and
 /// with two 512 x 512 references. The text features and the reference tokens come from the engine's own encoders. Four lanes: the INT8 file and the
-/// BF16 one, each with F32 and F16 blocks. Asserts only that the velocities are finite; the comparison is the script's.</summary>
+/// BF16 one, each with F32 and F16 blocks. The F16 lanes also make whole edits from the saved noise, without snapback. Asserts only that the
+/// velocities are finite; the comparison is the script's.</summary>
 [Trait("Category", "Integration")]
 [Trait("Category", "GpuIntegration")]
 public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
@@ -71,8 +73,29 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
                     $"{weights}, {(f16 ? "F16" : "F32")}, {name}: RMS {Math.Sqrt(values.Average(v => (double)v * v)):F4}, {bad} non-finite"));
                 Assert.Equal(0, bad);
             }
+            if (f16)
+            {
+                backend.FreeWeights(transformer.EnumerateWeights());
+                SaveEdit("edit", [0]);
+                if (weights == "int8") SaveEdit("two", [0, 1]);
+            }
             SafeTensorsWriter.Save(Path.Combine(folder, $"engine_{weights}_{(f16 ? "f16" : "f32")}.safetensors"), velocities);
             foreach (Tensor velocity in velocities.Values) velocity.Dispose();
+
+            void SaveEdit(string name, int[] images)
+            {
+                using Tensor tokens = saved.GetTensor($"{name}.tokens"), noise = saved.GetTensor($"{name}.noise");
+                Tensor start = new(noise.Shape, DType.F32);   // The pipeline steps it in place and disposes it.
+                noise.AsReadOnlySpan<float>().CopyTo(start.AsSpan<float>());
+                Tensor[] references = [.. images.Select(ReadReference)];
+                TextToImageRequest request = new() { Prompt = "", Width = Side, Height = Side, Steps = 12, CfgScale = 1f, Seed = 0, InitialNoise = start };
+                (byte[] rgb, _, _, _) = ((Ideogram4Pipeline)Field(recipe, "_pipeline")).GenerateFromTokens(tokens.AsReadOnlySpan<int>().ToArray(), request, references: references);
+                foreach (Tensor reference in references) reference.Dispose();
+                Tensor image = new(new TensorShape(Side, Side, 3), DType.F32);
+                Span<float> values = image.AsSpan<float>();
+                for (int i = 0; i < rgb.Length; i++) values[i] = rgb[i];
+                velocities[$"{name}.image"] = image;
+            }
         }
     }
 
@@ -83,8 +106,8 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
         Add("t2i", "A red fox standing in fresh snow at dawn, photograph.", [], tokens: null, timestep: 0.02f);
         using (Tensor first = ReadReference(0)) using (Tensor second = ReadReference(1))
         {
-            AddEdit("edit", "Change the fox to a white wolf. Keep everything else the same.", [first], timestep: 0.55f);
-            AddEdit("two", "Put the fox from image 1 under the sign from image 2.", [first, second], timestep: 0.3f);
+            AddEdit("edit", "Change the horse from brown to white. Keep everything else the same.", [first], timestep: 0.55f);
+            AddEdit("two", "The astronaut on the horse from image 1 riding along the shore of the lake from image 2, as a photograph.", [first, second], timestep: 0.3f);
         }
         // Encoding a reference frees every device buffer, so features that were not read back by then would be zeros.
         foreach ((string name, Tensor tensor) in inputs.Where(input => input.Key.EndsWith(".features", StringComparison.Ordinal)))
@@ -102,9 +125,11 @@ public sealed class Ideogram46RealWeightsTests(ITestOutputHelper output)
 
         void Add(string name, string prompt, (int Rows, int Columns)[] layout, Tensor? tokens, float timestep)
         {
-            // The trailing assistant turn is left in for the edit too: both sides get the same features, and only those are compared.
-            WeightedTokenSequence sequence = (WeightedTokenSequence)recipe.GetType().GetMethod("EncodeWeighted", Private)!.Invoke(recipe, [prompt])!;
-            Tensor features = pipeline.EncodeRegionText(sequence.Tokens);
+            int[] ids = ((WeightedTokenSequence)recipe.GetType().GetMethod("EncodeWeighted", Private)!.Invoke(recipe, [prompt])!).Tokens;
+            if (tokens is not null) ids = ids[..^3];   // An edit has no assistant turn.
+            Tensor features = pipeline.EncodeRegionText(ids), saved = new(new TensorShape(ids.Length), DType.I32);
+            ids.CopyTo(saved.AsSpan<int>());
+            inputs[$"{name}.tokens"] = saved;
             int text = (int)features.Shape[1], referenceTokens = tokens is null ? 0 : (int)tokens.Shape[1];
             int[] roles = Ideogram4SequenceLayout.BuildIndicator(text, referenceTokens, Grid * Grid);
             Tensor indicator = new(new TensorShape(roles.Length), DType.I32), time = new(new TensorShape(1), DType.F32);

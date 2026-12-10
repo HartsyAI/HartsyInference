@@ -4,18 +4,21 @@
 from the format's definition and not from the engine. `forward` runs the reference on the BF16 file in float32 on the CPU with one block's weights
 in memory at a time; the model class and its forward are the reference's own. `encoders` checks the inputs that comparison takes from the engine:
 the reference tokens against the reference's autoencoder, and the text features against a plain float32 Qwen3 decoder written here from the model's
-definition, on the same INT8 text encoder file dequantized (the reference's own text path needs a newer transformers). Needs torch and safetensors;
-`encoders` also needs transformers' Qwen2 tokenizer.
+definition, on the same INT8 text encoder file dequantized (the reference's own text path needs a newer transformers). `sample` makes a whole edit
+with the reference's schedule, transformer and autoencoder from the noise the engine used, and compares the pictures. Needs torch and safetensors;
+`encoders` also needs transformers' Qwen2 tokenizer, `sample` Pillow.
 
     python -I ideogram46_real_weights.py weights --int8 ideogram_4.6_int8_convrot.safetensors --bf16 ideogram_4.6_bf16.safetensors
     python -I ideogram46_real_weights.py forward --source <clone of ideogram4.6> --bf16 ideogram_4.6_bf16.safetensors --dir <folder of Ideogram46RealWeightsTests>
     python -I ideogram46_real_weights.py encoders --source <clone> --vae flux2-vae.safetensors --rgb <the test's RGB file> --text qwen3vl_8b_int8_convrot.safetensors --tokenizer <folder> --dir <folder>
+    python -I ideogram46_real_weights.py sample --source <clone> --bf16 ideogram_4.6_bf16.safetensors --vae flux2-vae.safetensors --rgb <the test's RGB file> --dir <folder> --case edit
 """
 from __future__ import annotations
 
 import argparse
 import importlib
 import json
+import math
 import sys
 import time
 import types
@@ -80,24 +83,29 @@ class OneAtATime(torch.nn.Module):
         return block(*args, **kwargs)
 
 
-def forward(args: argparse.Namespace) -> None:
-    reference_package(args.source)
+def load_transformer(source: str, file) -> torch.nn.Module:
+    reference_package(source)
     modeling = importlib.import_module("ideogram4.modeling_ideogram4_6")
-    sys.path.insert(0, str(Path(__file__).parent))
-    exact_rope = importlib.import_module("dump_ideogram46_tiny").exact_rope
     config = modeling.Ideogram4_6Config()
     with torch.device("meta"):
         model = modeling.Ideogram4_6Transformer(config)
     layers = len(model.layers)
     block = model.layers[0].to_empty(device="cpu")
+    model.layers = torch.nn.ModuleList([OneAtATime([block], file, i) for i in range(layers)])
+    rest = {k: file.get_tensor(k).float() for k in file.keys() if not k.startswith("layers.")}
+    missing, unexpected = model.load_state_dict(rest, strict=False, assign=True)
+    assert not unexpected and all(k.startswith("layers.") for k in missing), (missing, unexpected)
+    model.rotary_emb = type(model.rotary_emb)(
+        head_dim=config.emb_dim // config.num_heads, base=config.rope_theta, mrope_section=config.mrope_section)
+    return model
+
+
+def forward(args: argparse.Namespace) -> None:
+    sys.path.insert(0, str(Path(__file__).parent))
+    exact_rope = importlib.import_module("dump_ideogram46_tiny").exact_rope
     folder = Path(args.dir)
     with safe_open(args.bf16, "pt") as file, safe_open(str(folder / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
-        model.layers = torch.nn.ModuleList([OneAtATime([block], file, i) for i in range(layers)])
-        rest = {k: file.get_tensor(k).float() for k in file.keys() if not k.startswith("layers.")}
-        missing, unexpected = model.load_state_dict(rest, strict=False, assign=True)
-        assert not unexpected and all(k.startswith("layers.") for k in missing), (missing, unexpected)
-        model.rotary_emb = type(model.rotary_emb)(
-            head_dim=config.emb_dim // config.num_heads, base=config.rope_theta, mrope_section=config.mrope_section)
+        model = load_transformer(args.source, file)
         released = type(model.rotary_emb).forward
         for case in sorted({k.split(".")[0] for k in inputs.keys()}):
             get = lambda name, case=case: inputs.get_tensor(f"{case}.{name}")
@@ -127,8 +135,8 @@ def forward(args: argparse.Namespace) -> None:
 SIDE, AE_CHANNELS = 512, 32
 PROMPTS = {
     "t2i": "A red fox standing in fresh snow at dawn, photograph.",
-    "edit": "Change the fox to a white wolf. Keep everything else the same.",
-    "two": "Put the fox from image 1 under the sign from image 2.",
+    "edit": "Change the horse from brown to white. Keep everything else the same.",
+    "two": "The astronaut on the horse from image 1 riding along the shore of the lake from image 2, as a photograph.",
 }
 TAPS = (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35)
 
@@ -181,21 +189,65 @@ def text_features(file, tokens: list[int]) -> torch.Tensor:
     return torch.stack(taps, dim=-1).reshape(1, count, -1)
 
 
+def load_autoencoder(args: argparse.Namespace):
+    reference_package(args.source)
+    autoencoder = importlib.import_module("ideogram4.autoencoder")
+    ae = autoencoder.AutoEncoder(autoencoder.AutoEncoderParams())
+    with safe_open(args.vae, "pt") as file:
+        state = {k: file.get_tensor(k) for k in file.keys()}
+    if any(k.startswith("encoder.down_blocks.") for k in state):
+        state = autoencoder.convert_diffusers_state_dict(state)
+    missing, _ = ae.load_state_dict(state, strict=False)
+    assert not [k for k in missing if k.startswith(("encoder.", "decoder."))], missing
+    return (ae.float().eval(), *importlib.import_module("ideogram4.latent_norm").get_latent_norm())
+
+
+def sample(args: argparse.Namespace) -> None:
+    from PIL import Image
+
+    folder, case = Path(args.dir), args.case
+    ae, shift, scale = load_autoencoder(args)
+    scheduler = importlib.import_module("ideogram4.scheduler")
+    with safe_open(args.bf16, "pt") as file, safe_open(str(folder / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
+        model = load_transformer(args.source, file)
+        get = lambda name: inputs.get_tensor(f"{case}.{name}")
+        features, z, indicator = get("features"), get("noise"), get("indicator").long()[None]
+        total, text, image = indicator.shape[1], features.shape[1], z.shape[1]
+        llm, refs = torch.zeros(1, total, features.shape[2]), torch.zeros(1, total, 512)
+        llm[:, :text] = features
+        if f"{case}.references" in inputs.keys():
+            refs[:, text : total - image] = get("references")
+        # The loop and the decode of the reference's `__call__` and `_decode`, with its own schedule and its default sampler.
+        schedule = scheduler.get_schedule_for_resolution((SIDE, SIDE), known_mean=1.25, std=2.25, alpha=0.25)
+        steps = scheduler.make_step_intervals(12)
+        for i in range(11, -1, -1):
+            start, t, s = time.time(), float(schedule(steps[i + 1].unsqueeze(0))), float(schedule(steps[i].unsqueeze(0)))
+            x = torch.cat((torch.zeros(1, total - image, 128), z), dim=1)
+            z = z + (s - t) * model(
+                llm_features=llm, x=x, ref_latents=refs, t=torch.tensor([t]), position_ids=get("positions"),
+                segment_ids=torch.ones(1, total, dtype=torch.long), indicator=indicator)[:, -image:]
+            print(f"{case}: step {12 - i}, t {t:.4f} to {s:.4f}, {time.time() - start:.0f} s", flush=True)
+        grid = SIDE // 16
+        latent = (z * scale + shift).view(1, grid, grid, 2, 2, AE_CHANNELS).permute(0, 5, 1, 3, 2, 4).reshape(1, AE_CHANNELS, grid * 2, grid * 2)
+        expected = ((ae.decoder(latent).clamp(-1.0, 1.0) + 1.0) * 127.5).round()[0].permute(1, 2, 0)
+    source = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)[0].float()
+    pictures = {"reference": expected}
+    for path in sorted(folder.glob("engine_*.safetensors")):
+        with safe_open(str(path), "pt") as engine:
+            if f"{case}.image" in engine.keys():
+                pictures[path.stem] = engine.get_tensor(f"{case}.image")
+    for name, picture in pictures.items():
+        Image.fromarray(picture.to(torch.uint8).numpy()).save(folder / f"{case}_{name}.png")
+        error = float((picture - expected).pow(2).mean())
+        against = "" if name == "reference" else f", PSNR against the reference {10 * math.log10(255**2 / error):.1f} dB"
+        print(f"{case}: {name}, mean change from the source {float((picture - source).abs().mean()):.2f} levels{against}", flush=True)
+
+
 def encoders(args: argparse.Namespace) -> None:
     from transformers import Qwen2Tokenizer
 
-    reference_package(args.source)
-    autoencoder = importlib.import_module("ideogram4.autoencoder")
-    shift, scale = importlib.import_module("ideogram4.latent_norm").get_latent_norm()
+    ae, shift, scale = load_autoencoder(args)
     with safe_open(str(Path(args.dir) / "inputs.safetensors"), "pt") as inputs, torch.no_grad():
-        ae = autoencoder.AutoEncoder(autoencoder.AutoEncoderParams())
-        with safe_open(args.vae, "pt") as file:
-            state = {k: file.get_tensor(k) for k in file.keys()}
-        if any(k.startswith("encoder.down_blocks.") for k in state):
-            state = autoencoder.convert_diffusers_state_dict(state)
-        missing, _ = ae.load_state_dict(state, strict=False)
-        assert not [k for k in missing if k.startswith("encoder.")], missing
-        ae.float().eval()
         rgb = torch.frombuffer(bytearray(Path(args.rgb).read_bytes()), dtype=torch.uint8).view(2, SIDE, SIDE, 3)
         images = []
         for image in rgb:
@@ -210,7 +262,9 @@ def encoders(args: argparse.Namespace) -> None:
         tokenizer = Qwen2Tokenizer.from_pretrained(args.tokenizer)
         with safe_open(args.text, "pt") as file:
             for case, prompt in PROMPTS.items():
-                tokens = tokenizer(f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")["input_ids"]
+                turn = "<|im_start|>assistant\n" if case == "t2i" else ""
+                tokens = tokenizer(f"<|im_start|>user\n{prompt}<|im_end|>\n{turn}")["input_ids"]
+                assert tokens == inputs.get_tensor(case + ".tokens").tolist(), f"{case}: other prompt tokens"
                 expected, ours = text_features(file, tokens), inputs.get_tensor(case + ".features")
                 assert ours.shape == expected.shape, (ours.shape, expected.shape)
                 layers = [relative(ours[..., i :: len(TAPS)], expected[..., i :: len(TAPS)]) for i in range(len(TAPS))]
@@ -221,11 +275,11 @@ def encoders(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("weights", "forward", "encoders"))
-    for name in ("int8", "bf16", "source", "dir", "vae", "rgb", "text", "tokenizer"):
+    parser.add_argument("mode", choices=("weights", "forward", "encoders", "sample"))
+    for name in ("int8", "bf16", "source", "dir", "vae", "rgb", "text", "tokenizer", "case"):
         parser.add_argument("--" + name)
     args = parser.parse_args()
-    {"weights": weights, "forward": forward, "encoders": encoders}[args.mode](args)
+    {"weights": weights, "forward": forward, "encoders": encoders, "sample": sample}[args.mode](args)
 
 
 if __name__ == "__main__":
