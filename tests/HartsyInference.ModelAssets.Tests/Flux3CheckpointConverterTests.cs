@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
@@ -133,6 +134,25 @@ public sealed class Flux3CheckpointConverterTests
         {
             DisposeAll(source);
             if (folded is not null) DisposeAll(folded);
+        }
+    }
+
+    /// <summary>A block grid is not a row scale, even when it holds as many scales as the weight has rows.</summary>
+    [Fact]
+    public void Fp8BlockScale_IsStillRefused()
+    {
+        Dictionary<string, Tensor> source = new Dictionary<string, Tensor>
+        {
+            ["single_blocks.0.mlp_in.weight"] = new Tensor(new TensorShape(4, 8), DType.F8E4M3),
+            ["single_blocks.0.mlp_in.weight_scale"] = new Tensor(new TensorShape(2, 2), DType.F32),
+        };
+        try
+        {
+            Assert.Throws<HartsyInferenceException>(() => CheckpointConvertUtils.ApplyFp8ScaledDequant(source));
+        }
+        finally
+        {
+            DisposeAll(source);
         }
     }
 

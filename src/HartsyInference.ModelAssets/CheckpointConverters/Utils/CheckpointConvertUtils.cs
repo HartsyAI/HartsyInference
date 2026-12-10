@@ -1095,7 +1095,7 @@ public static unsafe class CheckpointConvertUtils
                 {
                     // One scale per output row (BFL's fp8r). No backend GEMM takes fp8 row scales, so the weight is widened.
                     if (blockScaleT.DType == DType.F32 && kvp.Value.DType == DType.F8E4M3 && kvp.Value.Shape.Rank == 2
-                        && blockScaleT.Shape.ElementCount == kvp.Value.Shape[0])
+                        && blockScaleT.Shape[0] == kvp.Value.Shape[0] && blockScaleT.Shape.ElementCount == kvp.Value.Shape[0])
                     {
                         result[key] = DequantFp8RowsToBf16(kvp.Value, blockScaleT);
                         fp8RowScaled++;
