@@ -3,10 +3,6 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.473
-
-- Bernini-R (ByteDance, Apache-2.0) generates and edits video and pictures on Wan weights, from source videos (`--ref-video`), reference pictures (`--ref-image`) or one picture (`--init-image --frames 1`): `hartsy video -m bernini-r-1.3b`, or `bernini-r-a14b` for the Wan 2.2 expert pair, whose blocks stream when they do not fit (the pair has only made one small clip so far).
-
 ## alpha.471
 
 - `hartsy video --preset h3-splat-orbit` runs ring 1 of H3-Image-to-Splat: the subject matted onto grey, a 124-frame MiniMax-H3 FL2VA orbit that starts and ends on it, and a BiRefNet matte per frame (no splat yet); the H3 DiT now stays resident or streams per request from that request's own memory need and honours `--vram-mode`, so the full orbit runs on a 24 GB RTX 4090 (992x992, 20 steps, about 2 hours with the DiT streamed).
