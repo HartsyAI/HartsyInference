@@ -1468,10 +1468,16 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         Tensor? normed = null, video = null;
         try
         {
-            // The heads are the checkpoint's F32 island, so the stream leaves the body dtype here — one cast for the tail.
-            normed = Norm(backend, h, "final_layer.norm.weight", _config.FinalNormEps, DType.F32);
+            // On an F32 stream each head folds the final norm into its modulate launch over its own rows (see HeadModulate).
+            // Otherwise the heads are the checkpoint's F32 island, so the stream leaves the body dtype here — one cast for the tail.
+            Tensor? normWeight = h.DType == DType.F32 && EngineKnobs.H3HeadNormModulate.Value ? Require("final_layer.norm.weight") : null;
+            if (normWeight is null)
+            {
+                normed = Norm(backend, h, "final_layer.norm.weight", _config.FinalNormEps, DType.F32);
+            }
+            Tensor source = normed ?? h;
             MiniMaxH3Segment videoSeg = layout.Segments.Last(s => s.Kind == MiniMaxH3SegmentKind.Video);
-            video = Head(backend, normed, mod[0], mod[1], videoSeg,
+            video = Head(backend, source, normWeight, mod[0], mod[1], videoSeg,
                 timestepRowOf[MiniMaxH3SegmentKind.Video], "final_layer.video_out",
                 pddHeads?.VideoWeight, pddHeads?.VideoBias, videoTimestepRows);
             if (!_config.HasAudio)
@@ -1480,7 +1486,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             }
 
             MiniMaxH3Segment audioSeg = layout.Segments.Last(s => s.Kind == MiniMaxH3SegmentKind.Audio);
-            Tensor audio = Head(backend, normed, mod[0], mod[1], audioSeg,
+            Tensor audio = Head(backend, source, normWeight, mod[0], mod[1], audioSeg,
                 timestepRowOf[MiniMaxH3SegmentKind.Audio], "final_layer.audio_out",
                 pddHeads?.AudioWeight, pddHeads?.AudioBias, audioTimestepRows);
             return (video, audio);
@@ -1497,7 +1503,10 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
     }
 
-    private Tensor Head(IBackend backend, Tensor normed, Tensor shift, Tensor scale, MiniMaxH3Segment seg, int row,
+    /// <summary>One output head: its rows of <paramref name="source"/> modulated (<see cref="HeadModulate"/>), then the head Linear.
+    /// <paramref name="source"/> is the stream when <paramref name="normWeight"/> is given (the norm runs inside the modulate), else
+    /// the already-normed stream.</summary>
+    private Tensor Head(IBackend backend, Tensor source, Tensor? normWeight, Tensor shift, Tensor scale, MiniMaxH3Segment seg, int row,
         string prefix, Tensor? weightOverride = null, Tensor? biasOverride = null,
         int[]? targetTimestepRows = null)
     {
@@ -1506,24 +1515,9 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         Tensor? outT = null;
         try
         {
-            using (Tensor slice = new Tensor(new TensorShape(n, hidden), DType.F32))
+            using (Tensor? indices = targetTimestepRows is null ? null : TimestepIndexTensor(targetTimestepRows))
             {
-                backend.SliceRows(slice, normed, seg.Start);
-                if (targetTimestepRows is null)
-                {
-                    using Tensor onePlus = new Tensor(new TensorShape(1, hidden), DType.F32);
-                    using Tensor s = new Tensor(new TensorShape(1, hidden), DType.F32);
-                    using Tensor b = new Tensor(new TensorShape(1, hidden), DType.F32);
-                    backend.SliceRows(s, scale, row);
-                    backend.SliceRows(b, shift, row);
-                    backend.AddScalar(onePlus, s, 1f);
-                    backend.AffineBroadcastLastDim(modulated, slice, onePlus, b);
-                }
-                else
-                {
-                    using Tensor indices = TimestepIndexTensor(targetTimestepRows);
-                    backend.NormModulate(NormModulateCall.Rows(modulated, slice, NormKind.None, 0f).WithModulation(ModulationSpec.RowIndexed(slice, scale, shift, indices, ScaleMode.OnePlus)));
-                }
+                HeadModulate(backend, modulated, source, seg.Start, normWeight, _config.FinalNormEps, shift, scale, row, indices);
             }
             Tensor weight = weightOverride ?? Require($"{prefix}.weight");
             outT = new Tensor(new TensorShape(n, weight.Shape[0]), DType.F32);
@@ -1537,6 +1531,41 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         }
         modulated.Dispose();
         return outT;
+    }
+
+    /// <summary>Writes an output head's modulated rows <c>[n, hidden]</c> into <paramref name="modulated"/>, from rows
+    /// <paramref name="start"/>.. of <paramref name="source"/>: <c>x·(1+scale) + shift</c> with modulation row <paramref name="row"/>
+    /// for every token, or per token through <paramref name="indices"/>. With <paramref name="normWeight"/>, <c>x</c> is
+    /// <c>rmsnorm(source)·w</c> inside the same <see cref="IBackend.NormModulate"/> launch (the source is F32); without it the source
+    /// is already normed and the single-row form runs as the slice, add and broadcast affine it always did.</summary>
+    internal static void HeadModulate(IBackend backend, Tensor modulated, Tensor source, int start, Tensor? normWeight, float eps,
+        Tensor shift, Tensor scale, int row, Tensor? indices)
+    {
+        int n = (int)modulated.Shape[0], hidden = (int)modulated.Shape[1];
+        using Tensor slice = new Tensor(new TensorShape(n, hidden), source.DType);
+        backend.SliceRows(slice, source, start);
+        if (normWeight is not null)
+        {
+            // RowsPerMod 0 with both offsets at the timestep's row reads that one row for every token.
+            ModulationSpec spec = indices is null
+                ? new ModulationSpec(scale, shift, ScaleMode.OnePlus, 0, hidden, (long)row * hidden, (long)row * hidden, null)
+                : ModulationSpec.RowIndexed(slice, scale, shift, indices, ScaleMode.OnePlus);
+            backend.NormModulate(NormModulateCall.Rows(modulated, slice, NormKind.RmsNorm, eps).WithAffine(normWeight, null).WithModulation(spec));
+        }
+        else if (indices is null)
+        {
+            using Tensor onePlus = new Tensor(new TensorShape(1, hidden), DType.F32);
+            using Tensor s = new Tensor(new TensorShape(1, hidden), DType.F32);
+            using Tensor b = new Tensor(new TensorShape(1, hidden), DType.F32);
+            backend.SliceRows(s, scale, row);
+            backend.SliceRows(b, shift, row);
+            backend.AddScalar(onePlus, s, 1f);
+            backend.AffineBroadcastLastDim(modulated, slice, onePlus, b);
+        }
+        else
+        {
+            backend.NormModulate(NormModulateCall.Rows(modulated, slice, NormKind.None, 0f).WithModulation(ModulationSpec.RowIndexed(slice, scale, shift, indices, ScaleMode.OnePlus)));
+        }
     }
 
     /// <summary>One modulation row per token — <c>timestepRow*3 + modalityTag</c> — as the I32 gather index the
