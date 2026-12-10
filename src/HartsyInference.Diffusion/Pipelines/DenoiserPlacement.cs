@@ -125,6 +125,17 @@ public sealed class DenoiserPlacement
         }
     }
 
+    /// <summary>Frees a denoiser kept from an earlier run when <paramref name="bytes"/> more do not fit beside it. Call it before uploading
+    /// anything ahead of <see cref="Open"/>, which places the denoiser again.</summary>
+    public void MakeRoom(long bytes)
+    {
+        if (!_pin.Resident)
+            return;
+        PlanningBackend.TrimMemoryPool();
+        if (PlanningBackend.FreeMemoryBytes() < bytes)
+            Free();
+    }
+
     /// <summary>Frees every denoiser weight on the device and forgets the placement that put them there.</summary>
     public void Free()
     {

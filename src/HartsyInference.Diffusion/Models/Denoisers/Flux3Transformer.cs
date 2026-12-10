@@ -112,7 +112,7 @@ public sealed class Flux3Transformer : IDisposable, IStreamableDenoiser
         if (BeforeBlockForward is not null)
             throw new InvalidOperationException("The blocks are placed; end that placement before planning another pass.");
         Flux3Block[] pass = PassBlocks(withReferences);
-        if (pass.Length == _pass.Length)
+        if (pass.SequenceEqual(_pass))
             return false;
         _pass = pass;
         return true;
@@ -439,7 +439,10 @@ public sealed class Flux3Transformer : IDisposable, IStreamableDenoiser
                 throw;
             }
             using Flux3Modulation modulation = Flux3Modulation.Uniform(rows[0], rows[1], rows[2]);
-            int firstBlock = Array.IndexOf(_pass, blocks[0]);
+            // The guided build's conditioning blocks are not in the pass: they run before the loop, which places only the rest.
+            int firstBlock = blocks.Length == 0 ? -1 : Array.IndexOf(_pass, blocks[0]);
+            if (firstBlock < 0 && blocks.Length > 0 && _config.FlowMap && BeforeBlockForward is not null)
+                throw new InvalidOperationException("This forward has references, but its blocks were placed for a pass without them.");
             for (int i = 0; i < blocks.Length; i++)
             {
                 if (firstBlock >= 0) BeforeBlockForward?.Invoke(firstBlock + i);
