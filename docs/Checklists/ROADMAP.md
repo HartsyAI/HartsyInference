@@ -140,12 +140,12 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
   ([plan and result](../Research/H3_SPLAT_HALF_PLAN.md)).
 - [ ] Pixel-space tiled VAE encode: reproduce the documented BF16 CUDA crash at 1536² SDXL img2img.
   VaeTiledEncoder exists but production wiring was reverted; a source-only dtype fix is not a working feature.
-
-TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
-Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).
 - [ ] One VRAM reserve for a streamed model on Windows: `BlockStreamingScope` plans with the model's own activation reserve, and the CUDA preload
   separately keeps `vram.preloadHeadroomMb` (2 GB) free. Where the first is smaller, weights the plan calls resident stay on the host and
   upload per operation (FLUX.3 Klein BF16 on a 12 GB RTX 3060, 2026-12-10: 8 to 15 s a step for an edit; BFL's Python takes 7.3 s).
+
+TensorRT support requires a separate architecture decision: it is not an approved pure-C# inference implementation.
+Model-specific SDXL refiner/segment gaps belong in [image status](MODEL_STATUS_IMAGE.md).
 
 ## 7. Robotics models
 
