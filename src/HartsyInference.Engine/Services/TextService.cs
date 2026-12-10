@@ -1195,9 +1195,8 @@ public sealed partial class TextService : ITextService, IDisposable
         (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
         if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
-        // Completion tokens are everything generated, reasoning included (counted from the text the model produced, not the answer).
-        int completion = (slot.SsmModel is not null ? slot.SsmModel.Tokenizer : slot.Looped is not null ? slot.Looped.Tokenizer : slot.Model!.Tokenizer).EncodeOrdinary(gen.Text).Length;
-        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), 0, completion);
+        // Completion tokens are everything generated, reasoning included.
+        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), 0, gen.Tokens);
     }
 
     /// <summary>Maps a vision generator's stop flag to the turn's stop reason: a stop token is a natural stop, a spent token budget is a length stop.</summary>

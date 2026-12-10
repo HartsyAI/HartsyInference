@@ -604,18 +604,22 @@ public sealed class Qwen4TextPathTests : IDisposable
         ModelSpec spec = new() { Requested = path, Modality = Modality.Text, LocalPath = path };
         ConcurrentQueue<string> log = new();
         Logs.SetLogger((_, message) => log.Enqueue(message));
+        TextResult result;
         try
         {
-            await engine.Text.GenerateAsync(spec, ImageRequest("cpu"));
+            result = await engine.Text.GenerateAsync(spec, ImageRequest("cpu"));
         }
         finally
         {
             Logs.SetLogger((_, message) => Console.Error.WriteLine(message));
         }
 
-        // The random tiny trunk's reply ids may decode to no text, so the check is that the image went through the tower and the prefill:
-        // an 8x8 picture resizes to the 256x256 lower bound, a merged 8x8 grid of 64 placeholders.
+        // The random tiny trunk's reply ids decode to no text (filler vocabulary), so the checks are that the image went through the tower and
+        // the prefill (an 8x8 picture resizes to the 256x256 lower bound, a merged 8x8 grid of 64 placeholders) and that the generated ids are
+        // counted as ids, not re-read from the empty text.
         Assert.True(TextService.InputCapabilities(path).Images);
+        Assert.True(result.CompletionTokens >= 1, $"the image route reported {result.CompletionTokens} completion tokens (stop {result.Stop})");
+        if (result.Stop == StopReason.Length) Assert.Equal(ImageRequest("cpu").MaxTokens, result.CompletionTokens);
         Assert.Contains(log, m => m.Contains("vision 'mmproj-tiny-qwen4exp-f32.gguf'", StringComparison.Ordinal));
         Assert.Contains(log, m => m.Contains("[Qwen4VlGenerator] image grid 8x8 (64 tokens)", StringComparison.Ordinal));
     }

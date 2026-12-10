@@ -96,7 +96,7 @@ public sealed class Qwen4VlGenerator
             logits = _model.ForwardLastLogits(_backend, [token]);
             token = sampler.Next(logits, history);
         }
-        return new VisionGeneration(text.ToString(), StoppedOnToken: stops.Contains(token));
+        return new VisionGeneration(text.ToString(), StoppedOnToken: stops.Contains(token)) { Tokens = history.Count };
     }
 
     /// <summary>The tokenizer's stop ids plus the turn end and end of text the Qwen4 chat protocol stops on.</summary>

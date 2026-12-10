@@ -112,7 +112,7 @@ public sealed class MllamaGenerator
         if (decoded > 1)
             HartsyInference.Core.Logging.Logs.Info(
                 $"[mllama] decode: {decoded} tokens in {decodeSw.Elapsed.TotalSeconds:F2}s = {decoded / decodeSw.Elapsed.TotalSeconds:F1} tok/s");
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token));
+        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token)) { Tokens = history.Count };
     }
 
     /// <summary>The hidden-state forward for one step (prefill or one decode token): staged across the placement (cross-attention states peer-copied per stage) when sharded, else the plain single-backend cross-attention path.</summary>
