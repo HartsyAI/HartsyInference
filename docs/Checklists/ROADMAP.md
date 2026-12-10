@@ -233,7 +233,7 @@ with its first consumer and is removed here once it ships.
 - [x] `IBackend.GridSample2D` (bilinear; zeros/border padding; align_corners or pixel positions), with host and CUDA paths. First
   consumer: BiRefNet's deformable convolution. Planned consumers: RIFE, FILM, RAFT/void-model and the Hunyuan3D-2.1 paint stage.
 - [x] BiRefNet on CUDA close to PyTorch's speed: the Swin window moves, the deformable sampling and every bilinear resize are device ops (#1759;
-  it took 18 to 20 s an image before). Still open: `GridSample2D` and the bilinear resize on the device in Vulkan, which runs both on the host (12 to 15 s for v1, 7 to 9 s for v2), and a 16-bit MLP path for BiRefNet-v2's backbone, which upstream's bf16 autocast has.
+  it took 18 to 20 s an image before). Still open: `GridSample2D` and the bilinear resize on the device in Vulkan, which runs both on the host (12 to 22 s for v1, 7 to 12 s for v2, depending on the host's load), and a 16-bit MLP path for BiRefNet-v2's backbone, which upstream's bf16 autocast has.
 - [ ] ViT 2D RoPE, QK-norm and view-grouped alternating attention, consumed by Depth-Anything-3 and DINOv3.
   - DINOv3 ViT-L/16 patch RoPE is in `Vision/Dinov3` (a 448 px encoder with real-weight parity). Still open: QK-norm,
     view-grouped attention and Depth-Anything-3.

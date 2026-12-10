@@ -162,7 +162,7 @@ Parity figures are in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). `--mode 
 | Engine before PR #1759, default knobs | 19.2 to 20.0 | |
 | Device memory reserved | 2.9 GB | 4.6 GB (3.4 GB peak allocated) |
 
-The whole image path, resizes included, takes 0.57 to 0.58 s with the default knobs and 0.73 to 0.83 s in exact F32. The first image also uploads the weights (about 2 s). On Vulkan an image takes 12 to 15 s: the resizes and the deformable sampling run on the host there.
+The whole image path, resizes included, takes 0.57 to 0.58 s with the default knobs and 0.73 to 0.83 s in exact F32. The first image also uploads the weights (about 2 s). On Vulkan an image takes 12 to 22 s, depending on the host's load: the resizes and the deformable sampling run on the host there.
 
 Before PR #1759 most of the time was host code: the deformable convolution's sampling loops, cutting and masking the attention windows, every bilinear resize (`InterpolateBilinear2D` had no CUDA kernel) and the copies around them. Those are device ops now.
 
@@ -190,7 +190,7 @@ The weights are under the DINOv3 License (Meta) beside the MIT of their upstream
 | Engine, exact F32 | 1.24 | 0 (1 level) | 0.32 to 0.33 | 0 (1 level) |
 | PyTorch 2.6, exact F32 | 1.12 to 1.14 | the reference, on the CPU | 0.34 | the reference, on the CPU |
 
-The engine reserves at most 3.1 GB on the device for either checkpoint, PyTorch 5.2 GB (dis5k) and 4.2 GB (lite). On Vulkan an image takes 7 to 9 s (dis5k) and 3.4 to 4.3 s (lite), because the resizes run on the host there.
+The engine reserves at most 3.1 GB on the device for either checkpoint, PyTorch 5.2 GB (dis5k) and 4.2 GB (lite). On Vulkan an image takes 7 to 12 s (dis5k) and 3.4 to 4.3 s (lite), depending on the host's load, because the resizes run on the host there.
 
 ### RMBG-1.4
 
