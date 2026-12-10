@@ -80,7 +80,7 @@ public sealed class Da3CliTests : IDisposable
 
         JsonElement root = Result(dir, "");
         Assert.Equal("relative", root.GetProperty("depthKind").GetString(), ignoreCase: true);
-        Assert.Equal(JsonValueKind.Null, root.GetProperty("camera").ValueKind);
+        Assert.True(!root.TryGetProperty("camera", out JsonElement camera) || camera.ValueKind == JsonValueKind.Null);
         Assert.Equal(Width * Height, Depth(dir, "").Length);
         Assert.True(File.Exists(Path.Combine(dir, "depth-valid.npy")));
     }

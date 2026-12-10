@@ -79,6 +79,15 @@ public sealed class Da3VisionRouteTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DepthModeOnTheMetricModelIsA501_ItGivesMetresViaMetricDepth()
+    {
+        HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision",
+            new { model = "da3-metric-l", request = new { image = Image(), mode = "Depth" } });
+
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+    }
+
+    [Fact]
     public async Task ViewsOnASingleViewModelAreA501()
     {
         HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/vision/sequence",

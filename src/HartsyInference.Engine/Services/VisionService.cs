@@ -303,7 +303,13 @@ public sealed class VisionService : IVisionService, IDisposable
     private VisionResult Depth(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         if (IsDepthAnything3(spec)) return RunDepthAnything3(spec, [request.Image], cancel)[0];
-        if (IsDepthAnything3SingleView(spec)) return RunDepthAnything3SingleView(spec, request.Image, focalLengthPx: null, cancel);
+        if (IsDepthAnything3SingleView(spec))
+        {
+            // The metric row's depth is canonical until a focal length makes it metres, and a focal length only travels with MetricDepth: Depth is the mono model's mode.
+            if (spec.Catalog?.Id == Da3Catalog.MetricLargeId)
+                throw new NotSupportedException("Depth Anything 3 metric large (da3-metric-l) gives metres: ask for MetricDepth with the image's focal length (FocalLengthPx), or use da3-mono-l for relative depth.");
+            return RunDepthAnything3SingleView(spec, request.Image, focalLengthPx: null, cancel);
+        }
         string path = RequirePath(spec, "depth-anything");
         DepthAnythingV2Model model = GetOrLoad(_depthCache, path, () =>
         {
@@ -401,7 +407,7 @@ public sealed class VisionService : IVisionService, IDisposable
         return DepthAnything3SingleViewResult(prediction, image.Width, image.Height, focalLengthPx);
     }
 
-    /// <summary>MetricDepth with Depth Anything 3 metric large: canonical depth needs the focal length to become metres, and the model predicts none, so the caller must give it.</summary>
+    /// <summary>MetricDepth with Depth Anything 3 metric large: canonical depth needs the focal length to become metres, and the model predicts none, so the caller must give it (a missing, zero or non-finite one is refused).</summary>
     private VisionResult DepthAnything3Metric(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         if (spec.Catalog?.Id != Da3Catalog.MetricLargeId)
@@ -410,8 +416,8 @@ public sealed class VisionService : IVisionService, IDisposable
         }
         if (request.FocalLengthPx is not { } focal || !(focal > 0) || !double.IsFinite(focal))
         {
-            throw new ArgumentException("Depth Anything 3 metric large predicts no camera, so metric depth needs the image's focal length in pixels (FocalLengthPx, for the image as given); "
-                + "without it the depth is canonical and Depth mode returns it as relative.");
+            throw new ArgumentException("Depth Anything 3 metric large predicts no camera, so its depth needs the image's focal length in pixels (FocalLengthPx, for the image as given) to become metres; "
+                + "use da3-mono-l for depth without one.");
         }
         return RunDepthAnything3SingleView(spec, request.Image, focal, cancel);
     }

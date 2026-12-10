@@ -117,16 +117,28 @@ public sealed class Da3SingleViewServiceTests
         Assert.Contains("one image at a time", ex.Message);
     }
 
-    [Theory]
-    [InlineData("da3-mono-l")]
-    [InlineData("da3-metric-l")]
-    public async Task DepthNeedsTheCheckpointAfterTheRequestIsAccepted(string id)
+    [Fact]
+    public async Task MonoDepthNeedsTheCheckpointAfterTheRequestIsAccepted()
     {
         using InferenceEngine engine = new InferenceEngine("cpu");
 
         FileNotFoundException missing = await Assert.ThrowsAsync<FileNotFoundException>(
-            () => engine.Vision.RunAsync(Spec(id), new VisionRequest { Image = Scene(), Mode = VisionMode.Depth }));
-        Assert.Contains(id, missing.Message);
+            () => engine.Vision.RunAsync(Spec("da3-mono-l"), new VisionRequest { Image = Scene(), Mode = VisionMode.Depth }));
+        Assert.Contains("da3-mono-l", missing.Message);
+    }
+
+    [Fact]
+    public async Task MetricNeedsTheCheckpointOnlyOnceTheFocalLengthIsGiven_AndDepthModeIsTheMonoModels()
+    {
+        using InferenceEngine engine = new InferenceEngine("cpu");
+        ModelSpec metric = Spec("da3-metric-l");
+
+        FileNotFoundException missing = await Assert.ThrowsAsync<FileNotFoundException>(
+            () => engine.Vision.RunAsync(metric, new VisionRequest { Image = Scene(), Mode = VisionMode.MetricDepth, FocalLengthPx = 500 }));
+        Assert.Contains("da3-metric-l", missing.Message);
+        NotSupportedException depthMode = await Assert.ThrowsAsync<NotSupportedException>(
+            () => engine.Vision.RunAsync(metric, new VisionRequest { Image = Scene(), Mode = VisionMode.Depth }));
+        Assert.Contains("MetricDepth", depthMode.Message);
     }
 
     [RealWeightsFact(MonoVariable)]
@@ -147,21 +159,20 @@ public sealed class Da3SingleViewServiceTests
     }
 
     [RealWeightsFact(MetricVariable)]
-    public async Task MetricOnARealImage_GivesMetresWithTheCallersFocalLength_AndCanonicalDepthWithoutOne()
+    public async Task MetricOnARealImage_GivesMetresScaledByTheCallersFocalLength()
     {
         using InferenceEngine engine = new InferenceEngine("cpu");
         ImageData image = Scene();
         ModelSpec spec = Spec("da3-metric-l", Environment.GetEnvironmentVariable(MetricVariable));
 
-        VisionResult metric = await engine.Vision.RunAsync(spec, new VisionRequest { Image = image, Mode = VisionMode.MetricDepth, FocalLengthPx = 120 });
-        VisionResult canonical = await engine.Vision.RunAsync(spec, new VisionRequest { Image = image, Mode = VisionMode.Depth });
+        VisionResult near = await engine.Vision.RunAsync(spec, new VisionRequest { Image = image, Mode = VisionMode.MetricDepth, FocalLengthPx = 120 });
+        VisionResult far = await engine.Vision.RunAsync(spec, new VisionRequest { Image = image, Mode = VisionMode.MetricDepth, FocalLengthPx = 240 });
 
-        Assert.Equal(VisionDepthKind.MetricMeters, metric.DepthMap!.Kind);
-        Assert.Equal(VisionDepthKind.Relative, canonical.DepthMap!.Kind);
-        Assert.Equal(120.0, metric.Camera!.Fx);
-        // The same network output, scaled: metres = canonical * processed focal / 300. The image runs at 504 px on its long side (about 5.0 times its size, each axis rounded to a
-        // multiple of 14), so 120 px becomes about 600 and the ratio is about 2.0.
-        for (int i = 0; i < canonical.DepthMap.Values.Data.Length; i += 97)
-            Assert.InRange(metric.DepthMap.Values.Data[i] / canonical.DepthMap.Values.Data[i], 1.95f, 2.05f);
+        Assert.Equal(VisionDepthKind.MetricMeters, near.DepthMap!.Kind);
+        Assert.Equal(120.0, near.Camera!.Fx);
+        Assert.All(near.DepthMap.Values.Data, d => Assert.True(d > 0 && float.IsFinite(d)));
+        // Metres are linear in the focal length (focal * depth / 300 at the processed size): doubling it doubles every pixel.
+        for (int i = 0; i < near.DepthMap.Values.Data.Length; i += 97)
+            Assert.Equal(near.DepthMap.Values.Data[i] * 2f, far.DepthMap!.Values.Data[i], 3);
     }
 }
