@@ -8,7 +8,6 @@ using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Utilities;
-using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -116,12 +115,15 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
         {
             Wan21VaeDecoder decoder = new(computeDtype: DType.BF16);
             decoder.LoadWeights(vae);
-            return decoder.Decode(backend, expected);
+            Tensor decoded = decoder.Decode(backend, expected);
+            backend.Sync();
+            backend.FreeWeights(decoder.EnumerateWeights());
+            return decoded;
         });
         double psnr = Psnr(expectedPixels, pixels);
         output.WriteLine($"the reference's latent, BF16 engine decode against diffusers' F32: {psnr:F1} dB");
         Assert.True(encode <= 2e-2, $"source latent {encode:E2}");
-        Assert.True(denoise <= 0.1, $"final latent {denoise:E2}");
+        Assert.True(denoise <= 3e-2, $"final latent {denoise:E2}");   // 1.1e-2 on an RTX 3060
         Assert.True(psnr >= 40, $"decode {psnr:F1} dB");
     }
 
@@ -142,12 +144,16 @@ public sealed class BerniniTrajectoryTests(ITestOutputHelper output)
     private static Tensor WithVae(Func<Dictionary<string, Tensor>, Tensor> run)
     {
         (Dictionary<string, Tensor> weights, CheckpointSource source) = LanceCheckpointConverter.LoadVae(Env("HARTSY_WAN21_VAE"));
-        using (source)
+        List<IDisposable> owned = [source];
+        try
         {
-            // The engine's own load: the mid-block attention reads its weights as they come, and the file is BF16.
-            Tensor result = run(VaePrecisionHelper.CastVaeWeights(weights, DType.F32));
-            _ = result.AsReadOnlySpan<float>().Length;   // read back before the weights' file is closed
+            Tensor result = run(TensorCasts.EnsureF32(weights, owned));   // as the engine's recipes load it
+            _ = result.AsReadOnlySpan<float>().Length;                    // read back before the weights go
             return result;
+        }
+        finally
+        {
+            for (int i = owned.Count - 1; i >= 0; i--) owned[i].Dispose();
         }
     }
 

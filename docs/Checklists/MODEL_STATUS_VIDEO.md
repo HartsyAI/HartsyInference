@@ -34,7 +34,7 @@ against a Python reference is pending for every one.
 | Model | Notes |
 |---|---|
 | **AnimeGen-T2V (aidealab)** | Drop-in checkpoint for the ✅ Wan2.2 T2V-A14B MoE path — a full bf16 finetune of Wan-AI/Wan2.2-T2V-A14B (Apache-2.0), shipped as the standard dual-expert pair (`high_noise.safetensors` + `low_noise.safetensors`, 28.6 GB each, original Wan key naming, diffusers `WanTransformer3DModel.from_single_file`-compatible). ([details](#animegen-t2v-aidealab)) |
-| **Bernini-R A14B pair** (ByteDance, on Wan 2.2 high/low experts) | Built: each expert streams the blocks that do not fit. One 480x272, 17-frame, 4-step clip on an RTX 3060 is clean across the switch of experts. The full size has not run. ([details](#bernini-r)) |
+| **Bernini-R A14B pair** (ByteDance, on Wan 2.2 high/low experts) | Built: each expert streams the blocks that do not fit. **It has only run one tiny clip so far** (480x272, 17 frames, 4 steps, RTX 3060), clean across the switch of experts. No full-size clip, no edit and no comparison with ByteDance's code on the released pair. ([details](#bernini-r)) |
 | **Wan family — remaining items** | The family itself is ✅ above; still open: per-variant numeric parity beyond the T2V-14B layer-diff; full-res TI2V flash path is slow on CUDA (~94 s/step, monolithic kernel is a perf target). ([details](#wan-family--remaining-items)) |
 | **Native fp8 GEMM — VALIDATED on Ada (2026-07-02, first exercise)** | `numerics.fp8Native=true` on the 4090: **~3× faster steps on T2V-14B fp8 (1.65 s/step vs ~5.0 s at 320×192/20 steps)** via `Fp8GemmExecutor` (cublasLtMatmul, fp8 weights consumed directly + dynamic absmax e4m3 input quant). ([details](#native-fp8-gemm--validated-on-ada-2026-07-02-first-exercise)) |
 | **LTX-Video 0.9.5 / 0.9.7 (13B)** | Shares the now-✅ 0.9 DiT/pipeline; adds the **timestep-conditioned VAE decoder** (V097 config, `VaeTimestepConditioned=true`) — that decode path is built but not yet exercised on real weights (needs the 0.9.5/13B checkpoint download). |
@@ -466,7 +466,7 @@ ByteDance's sampler with diffusers' VAE gives the same ones from the same inputs
 in BF16: 5.2 GB, 3.8 s against 16.0 s for 9 frames, 61 dB against the F32 picture (`Wan21VaeDecodeDtypeTests`). `numerics.vaeF32=true`
 brings F32 back. Plain Wan 2.1 still decodes in F32.
 
-**Not done:** the pair at 848x480 (it needs the RTX 4090 box), putting one video into another on real weights, Vulkan, the reference's separate sentence for motion edits, its prompt
+**Not done:** the pair beyond one tiny clip (848x480 and its edits need the RTX 4090 box, job pending), putting one video into another on real weights, Vulkan, the reference's separate sentence for motion edits, its prompt
 enhancer, and a SwarmUI class.
 
 ### Wan 2.1 VACE-1.3B

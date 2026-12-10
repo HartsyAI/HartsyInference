@@ -91,7 +91,8 @@ features remain subject to their individual
 ## Bernini-R: video and picture editing
 
 Bernini-R (ByteDance, Apache-2.0) generates and edits clips on Wan weights, conditioned by source videos and reference pictures.
-`-m bernini-r-1.3b` is the small build; `-m bernini-r-a14b` is the Wan 2.2 expert pair. What you pass picks the task:
+`-m bernini-r-1.3b` is the small build; `-m bernini-r-a14b` is the Wan 2.2 expert pair, which
+has only run one tiny clip so far (480x272, 17 frames, 4 steps). What you pass picks the task:
 
 ```
 hartsy video "add a snowman beside the dog" -m bernini-r-1.3b --ref-video dog.mp4

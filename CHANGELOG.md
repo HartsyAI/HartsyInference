@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.477
+
+- Bernini-R 1.3B (ByteDance, Apache-2.0) generates and edits video and pictures on Wan 2.1 weights through `hartsy video -m bernini-r-1.3b` and `/v1/native/video/stream`: text to video, video edits (`--ref-video`), picture edits (`--init-image --frames 1`) and reference pictures (`--ref-image`). It matches ByteDance's transformer on real weights, and an 848x480, 81-frame clip takes about 21 minutes on an RTX 3060. The Wan 2.2 expert pair (`-m bernini-r-a14b`) is included but has only run one tiny clip so far.
+
 ## alpha.476
 
 - BiRefNet foreground mattes now cover 20 checkpoints through `hartsy vision -m birefnet` (and `birefnet-lucida`, `birefnet-lite`, `birefnet-hr`, `birefnet-dynamic`, `birefnet-v2-dis5k` and more), the API and `VisionService`: 16 of v1 (Swin, MIT) and 4 of v2 (DINOv3 backbone, DINOv3 License). Ten of them match the upstream PyTorch code on real weights on CPU and CUDA; the other ten are checked by file header only. On an RTX 3060 a v1 image takes about 0.6 s instead of 19 s, and Depth Anything, MoGe and Grounding DINO gain from the same device resizes and window moves with byte-identical output.
