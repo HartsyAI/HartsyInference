@@ -110,14 +110,6 @@ internal sealed class Qwen4Rows
         return _data.AsSpan(0, checked(rows * Width));
     }
 
-    /// <summary>An independent copy: the same rows held, the same retention.</summary>
-    internal Qwen4Rows Clone()
-    {
-        Qwen4Rows copy = new(Width, 1, _keep) { _first = _first, Count = Count };
-        copy._data = (float[])_data.Clone();
-        return copy;
-    }
-
     /// <summary>Appends one row of <see cref="Width"/> values.</summary>
     internal void Add(ReadOnlySpan<float> row)
     {

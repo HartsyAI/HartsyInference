@@ -79,11 +79,7 @@ public sealed class SsmGenerationPipeline
 
         // Reset carried state, then prefill (whole prompt) and decode (exactly one new token per step) — the
         // model advances its own recurrent state, so each step after the prefill is O(1), not O(context length).
-        // A model that keeps its last conversation (Qwen4) prefills only what follows the prefix it still holds, its caches sized for the
-        // prompt and max_tokens; every other model starts over.
-        ISsmPrefixReuse? reuse = _model as ISsmPrefixReuse;
-        int reused = reuse?.ReusePrefix(promptIds, request.MaxTokens, _backend) ?? 0;
-        if (reuse is null) _model.ResetState();
+        _model.ResetState();
         bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
@@ -96,10 +92,11 @@ public sealed class SsmGenerationPipeline
         useGraph &= !_graphTablesRefused;
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
-        if (reuse is null) _model.ReserveContext(promptIds.Length, 0, _backend);
+        // Qwen4 sizes its attention caches for the prompt and max_tokens; Qwen3.5 reads a nonzero reply as a reason for an F16 cache, so it keeps 0.
+        _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? request.MaxTokens : 0, _backend);
         // Prefill ends when the first token is sampled.
         Stopwatch clock = Stopwatch.StartNew();
-        int next = sampler.Next(_model.ForwardLastLogits(_backend, reused == 0 ? promptIds : promptIds[reused..]), generated);
+        int next = sampler.Next(_model.ForwardLastLogits(_backend, promptIds), generated);
         double prefillMs = clock.Elapsed.TotalMilliseconds;
         bool stopped = false;
 
@@ -174,7 +171,6 @@ public sealed class SsmGenerationPipeline
             TokenIds = generated,
             Text = _tokenizer.Decode(generated),
             PromptTokens = promptIds.Length,
-            ReusedPromptTokens = reused,
             StoppedOnStopToken = stopped,
             PrefillMilliseconds = prefillMs,
             DecodeMilliseconds = decodeMs,
