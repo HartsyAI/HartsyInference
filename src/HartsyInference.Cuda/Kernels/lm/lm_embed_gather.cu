@@ -26,3 +26,19 @@ extern "C" __global__ void lm_embed_gather_decode_bf16(
     if (i >= hidden) return;
     output[i] = __bfloat162float(embedTable[(size_t)tokenId[0] * hidden + i]);
 }
+
+// A Q8_0-packed table (blocks of 32: an f16 scale, then 32 int8), read as stored: element i of the row is scale * q, the host
+// codec's dequantization, so the row equals the host decode bit for bit.
+extern "C" __global__ void lm_embed_gather_decode_q8_0(
+    float* __restrict__ output,
+    const unsigned char* __restrict__ embedTable,
+    const int* __restrict__ tokenId,
+    unsigned int hidden)
+{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const size_t rowBytes = (size_t)(hidden / 32) * 34;
+    const unsigned char* block = embedTable + (size_t)tokenId[0] * rowBytes + (size_t)(i / 32) * 34;
+    const float scale = __half2float(*reinterpret_cast<const __half*>(block));
+    output[i] = scale * (float)reinterpret_cast<const signed char*>(block + 2)[i % 32];
+}

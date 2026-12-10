@@ -59,7 +59,7 @@ internal static class Qwen4MappedWeights
                 owned.Add(file);
                 foreach (KeyValuePair<string, string> kv in byFile) fileOf[kv.Key] = file;
             }
-            return Qwen4ReferenceModel.Assemble(cfg, w, matrices, fileOf, owned, null);
+            return Qwen4ReferenceModel.Assemble(cfg, w, matrices, fileOf, owned);
         }
         catch
         {

@@ -171,7 +171,7 @@ public static class GenerationDispatch
     {
         if (parameters.GetBool("realtime", false))
             return await RealtimeDispatch.RunAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false);
-        float temperature = parameters.GetFloat("temperature", 0.7f);
+        double? temperature = parameters.GetDoubleOrNull("temperature");
         List<ImageData> images = [];
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
         {
@@ -205,12 +205,12 @@ public static class GenerationDispatch
             ForcedTokenIds = forced,
             ReturnTokenScores = scoresOut is not null,
             Temperature = temperature,
-            TopP = parameters.GetFloat("top-p", 0.95f),
+            TopP = parameters.GetDoubleOrNull("top-p"),
             TopK = parameters.GetIntOrNull("top-k"),
             MinP = parameters.GetDoubleOrNull("min-p"),
             RepetitionPenalty = parameters.GetDoubleOrNull("repetition-penalty"),
             Seed = parameters.GetInt("seed", -1),
-            Greedy = temperature <= 0f,
+            Greedy = temperature is <= 0,
             GraphDecode = parameters.GetBool("graph-decode", false) ? true : null,
             EnableThinking = parameters.GetStringOrNull("thinking") is { Length: > 0 } thinking ? bool.Parse(thinking) : null,
             ReasoningEffort = ParseReasoningEffort(parameters.GetStringOrNull("reasoning-effort")),

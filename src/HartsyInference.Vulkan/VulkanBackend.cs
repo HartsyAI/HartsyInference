@@ -3785,6 +3785,10 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
 
     // ── Embed gather + argmax ───────────────────────────────────────────────────────────────────────────
 
+    /// <inheritdoc/>
+    public bool CanGatherEmbedRow(DType tableType, int width) =>
+        tableType == DType.F32 || (tableType == DType.F16 || tableType == DType.BF16) && width % 2 == 0;
+
     /// <summary>Gathers one row of an F32, F16 or BF16 embed table, selected by the device token id, widened to F32.</summary>
     /// <remarks>The table is uploaded in its stored dtype (no conversion), and the F16/BF16 shaders widen it exactly. A narrow
     /// table must have an even element count: the shader reads it as 32-bit words, so an odd count would overrun the buffer.</remarks>

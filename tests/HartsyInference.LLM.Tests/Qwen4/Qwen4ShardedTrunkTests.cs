@@ -50,8 +50,10 @@ public sealed class Qwen4ShardedTrunkTests
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(TinyModel, null);
         using IBackend cpu0 = new CpuBackend();
         using IBackend cpu1 = new CpuBackend();
-        IBackend first = StageGuard.Create(cpu0, StageWeights(loaded, 0, split, last: false));
-        IBackend second = StageGuard.Create(cpu1, StageWeights(loaded, split, layers, last: true));
+        IBackend first = StageGuard.Create(cpu0, StageWeights(loaded, 0, split, last: false), null, null, out StageGuard firstGuard);
+        IBackend second = StageGuard.Create(cpu1, StageWeights(loaded, split, layers, last: true), null, null, out StageGuard secondGuard);
+        firstGuard.RefuseOnly(StageWeights(loaded, split, layers, last: true));
+        secondGuard.RefuseOnly(StageWeights(loaded, 0, split, last: false));
         using Qwen4Model sharded = Qwen4Model.FromWeights(Split(first, second, split, layers), loaded, Resident);
         float[] logits = sharded.Logits(Qwen4EngineParityTests.ReadIds(Tiny));
         Qwen4EngineParityTests.AssertClose("guarded sharded logits", Qwen4EngineParityTests.ReadExpected(Tiny, "logits"), logits);
@@ -70,8 +72,9 @@ public sealed class Qwen4ShardedTrunkTests
         Qwen4Weights loaded = Qwen4ReferenceModel.LoadWeights(TinyModel, null);
         using IBackend cpu0 = new CpuBackend();
         using IBackend cpu1 = new CpuBackend();
-        IBackend wrongFirst = StageGuard.Create(cpu0, StageWeights(loaded, split, layers, last: false));
+        IBackend wrongFirst = StageGuard.Create(cpu0, StageWeights(loaded, split, layers, last: false), null, null, out StageGuard wrongGuard);
         IBackend second = StageGuard.Create(cpu1, StageWeights(loaded, split, layers, last: true));
+        wrongGuard.RefuseOnly(StageWeights(loaded, 0, split, last: false));
         using Qwen4Model model = Qwen4Model.FromWeights(Split(wrongFirst, second, split, layers), loaded, Resident);
         Assert.Throws<InvalidOperationException>(() => model.Logits(Qwen4EngineParityTests.ReadIds(Tiny)));
     }
@@ -314,6 +317,7 @@ public sealed class Qwen4ShardedTrunkTests
     public class StageGuard : DispatchProxy
     {
         private HashSet<Tensor> _allowed = null!;
+        private HashSet<Tensor>? _refused;
         private DeviceKind? _device;
         private DeviceMemoryUsage? _memory;
 
@@ -340,9 +344,14 @@ public sealed class Qwen4ShardedTrunkTests
             return ForwardingBackend.Create(target, guard.CheckLinear, proxy, intercepted);
         }
 
+        /// <summary>Refuse only these weights (another stage's), so tensors the model builds itself, such as the gated-residual
+        /// projections, pass; without it every weight outside the allowed set is refused.</summary>
+        public void RefuseOnly(IEnumerable<KeyValuePair<string, Tensor>> refused) =>
+            _refused = new HashSet<Tensor>(refused.Select(kv => kv.Value), ReferenceEqualityComparer.Instance);
+
         private bool CheckLinear(Tensor output, Tensor input, Tensor weight, Tensor? bias)
         {
-            if (!_allowed.Contains(weight))
+            if (_refused is not null ? _refused.Contains(weight) : !_allowed.Contains(weight))
                 throw new InvalidOperationException("A layer's weight ran on a stage that does not hold it.");
             return false;
         }
