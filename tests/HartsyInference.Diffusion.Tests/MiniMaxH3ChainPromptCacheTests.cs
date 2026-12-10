@@ -151,12 +151,11 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
     /// events; a fault anywhere before them must leave the window's puts undone. Each run raises the injected fault on the event the
     /// counting run recorded there, leaves no tensor, and caches nothing from the window, so the next chain encodes all three again.
     /// </summary>
-    /// <remarks>Excluded, by event identity: within each encode ahead, the language model's events, from the first rope table (the
-    /// first <c>[1, tokens, headDim]</c> tensor of that encode) to the materialization of its returned <c>[tokens, width]</c> hidden
-    /// states. Faults there leak on main too, in the H3 text encoder's own path for every encode, not only the ones run ahead:
-    /// <c>MRopeTable.BuildTensors</c> (Core) fills its tables with no disposal on a fault, <c>LanguageBlock.Forward</c> leaves each
-    /// layer's temporaries, and <c>Encode</c>'s <c>states</c> copy is not disposed on a fault. They are the follow-up "text-encoder
-    /// fault-path leaks, separate PR". The test asserts every excluded event is a per-token text tensor of that encode.</remarks>
+    /// <remarks>Every event of the window is faulted, the language model's included. Three events per encode ahead may leave exactly
+    /// one rope table, because that leak sits outside the text encoder: the host sin table's creation (<c>MRopeTable.BuildTensors</c>
+    /// creates <c>sin</c> outside its try and leaves cos; open PR #1760 fixes it) and the creations of the resident cos and sin
+    /// tables (<c>TextEncoderTensorHelpers.MakeResidentCopy</c> creates its output before the try that releases the host table it was
+    /// handed). Any other leak there fails.</remarks>
     [Fact]
     public void AFaultAtEveryEventThisPrAddsLeaksNothingAndCachesNothing()
     {
@@ -171,15 +170,10 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
         (int plainTokens, int endFrameTokens) = PromptTokens(Prompt);
         Assert.Equal((plainTokens, endFrameTokens), PromptTokens(measured));
         List<RecordedEvent> events = RecordEvents(recipe, request with { Prompt = measured });
-        (List<int> owned, List<int> excluded) = ClassifyEvents(events, plainTokens, endFrameTokens);
-        output.WriteLine($"{events.Count} events in the request; {owned.Count} owned by this PR, each faulted; {excluded.Count} "
-            + "excluded (the two encodes' language-model events).");
-        foreach (int index in excluded)
-        {
-            RecordedEvent e = events[index];
-            int tokens = e.Encode == 2 ? plainTokens : endFrameTokens;
-            Assert.True(e.IsPerTokenText(tokens), $"event {index + 1} ({e}) is excluded but is not a per-token text tensor.");
-        }
+        (List<int> owned, HashSet<int> ropeTables) = ClassifyEvents(events, plainTokens, endFrameTokens);
+        output.WriteLine($"{events.Count} events in the request; {owned.Count} owned by this PR, each faulted; {ropeTables.Count} "
+            + "of them may leave one rope table (owned outside the text encoder).");
+        Assert.Equal(6, ropeTables.Count);
         Assert.True(owned.Count > 500, $"only {owned.Count} owned events.");
 
         List<string> failures = [];
@@ -203,7 +197,13 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
             {
                 failures.Add($"{at}: {(error is null ? "no exception" : error.GetType().Name + ": " + error.Message)}");
             }
-            failures.AddRange(probe.Leaks().Select(leak => $"{at}: {leak}"));
+            List<string> leaks = probe.Leaks();
+            bool ropeTableOutsideTheEncoder = ropeTables.Contains(index) && leaks.Count == 1
+                && leaks[0].Contains($"{events[index].Shape} F32 never disposed", StringComparison.Ordinal);
+            if (!ropeTableOutsideTheEncoder)
+            {
+                failures.AddRange(leaks.Select(leak => $"{at}: {leak}"));
+            }
             if (recipe.TextEncodes > atStart + 3)
             {
                 failures.Add($"{at}: {recipe.TextEncodes - atStart} encodes; segment 0 has three.");
@@ -221,16 +221,6 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
     /// encodes was running (0 before the first, 1 for segment 0's own, 2 and 3 for the encodes ahead).</summary>
     private sealed record RecordedEvent(bool Creation, TensorShape Shape, int Encode, Tensor Tensor)
     {
-        /// <summary>A tensor with one row per token of the encode's presentation: the embeddings, rope tables, a layer's temporaries
-        /// (head-major ones carry the tokens one axis later) or the returned states.</summary>
-        public bool IsPerTokenText(int tokens) => Shape.Rank switch
-        {
-            2 => Shape[0] == tokens,
-            3 => Shape[0] == 1 && Shape[1] == tokens,
-            4 => Shape[0] == 1 && Shape[2] == tokens,
-            _ => false,
-        };
-
         public override string ToString() => $"{(Creation ? "create" : "allocate")} {Shape} in encode {Encode}";
     }
 
@@ -253,23 +243,25 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
         return events;
     }
 
-    /// <summary>Splits the events into those this PR adds to segment 0 and the excluded language-model ranges, by identity:
+    /// <summary>The events this PR adds to segment 0, by identity, and the rope-table events among them:
     /// <list type="bullet">
     /// <item>the end frame's vision input: the second <c>[3, H, W]</c> image created before any encode (the first is segment 0's
     /// start image), and its allocation;</item>
-    /// <item>the window: every event while encode 2 or 3 runs, up to the allocation of encode 3's returned states;</item>
-    /// <item>excluded from the window: in each of encodes 2 and 3, the first <c>[1, tokens, headDim]</c> creation (the rope table)
-    /// through the allocation of that encode's <c>[tokens, width]</c> result.</item>
+    /// <item>the window: every event while encode 2 or 3 runs, up to the allocation of encode 3's returned
+    /// <c>[tokens, width]</c> states;</item>
+    /// <item>rope tables, in each of encodes 2 and 3: the second, third and fourth <c>[1, tokens, headDim]</c> creations (host sin,
+    /// resident cos, resident sin; the first is host cos, and the layers' own tensors of that shape come after them).</item>
     /// </list></summary>
-    private static (List<int> Owned, List<int> Excluded) ClassifyEvents(List<RecordedEvent> events, int plainTokens,
+    private static (List<int> Owned, HashSet<int> RopeTables) ClassifyEvents(List<RecordedEvent> events, int plainTokens,
         int endFrameTokens)
     {
-        List<int> owned = [], excluded = [];
+        List<int> owned = [];
+        HashSet<int> ropeTables = [];
         int images = 0;
         Tensor? laterImage = null;
         Tensor? result = null;
-        bool inLanguage = false, done = false;
-        int languageEncode = 0;
+        bool done = false;
+        int ropeEncode = 0, ropeCreations = 0;
         for (int i = 0; i < events.Count && !done; i++)
         {
             RecordedEvent e = events[i];
@@ -289,33 +281,31 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
             {
                 continue;
             }
+            owned.Add(i);
             int tokens = e.Encode == 2 ? plainTokens : endFrameTokens;
-            if (!inLanguage && e.Creation && languageEncode != e.Encode && e.Shape.Rank == 3 && e.Shape[0] == 1
-                && e.Shape[1] == tokens && e.Shape[2] == MiniMaxH3TinyRecipe.TextHeadDim)
+            if (ropeEncode != e.Encode)
             {
-                inLanguage = true;
-                languageEncode = e.Encode;
+                ropeEncode = e.Encode;
+                ropeCreations = 0;
             }
-            if (!inLanguage)
+            if (e.Creation && e.Shape.Rank == 3 && e.Shape[0] == 1 && e.Shape[1] == tokens
+                && e.Shape[2] == MiniMaxH3TinyRecipe.TextHeadDim && ++ropeCreations is >= 2 and <= 4)
             {
-                owned.Add(i);
-                continue;
+                ropeTables.Add(i);
             }
-            excluded.Add(i);
-            if (e.Creation && e.Shape.Rank == 2 && e.Shape[0] == tokens && e.Shape[1] == Duo.MiniMaxH3DuoForwardTests.TextDim)
+            if (e.Encode == 3 && e.Creation && e.Shape.Rank == 2 && e.Shape[0] == tokens
+                && e.Shape[1] == Duo.MiniMaxH3DuoForwardTests.TextDim)
             {
                 result = e.Tensor;
             }
             else if (!e.Creation && result is not null && ReferenceEquals(e.Tensor, result))
             {
-                inLanguage = false;
-                result = null;
-                done = e.Encode == 3;
+                done = true;
             }
         }
         Assert.NotNull(laterImage);
         Assert.True(done, "the end-frame encode's result was never allocated.");
-        return (owned, excluded);
+        return (owned, ropeTables);
     }
 
     /// <summary>Tokens of the two presentations segment 0 encodes ahead: the plain prompt, and the prompt behind one end-frame block.</summary>
