@@ -1192,11 +1192,18 @@ public sealed partial class TextService : ITextService, IDisposable
                 : VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd);
             gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
         }
+        return VisionOutcome(gen, reasoningOpen, sink);
+    }
+
+    /// <summary>The turn's outcome for a finished vision generation: the reply split into reasoning and content (<see cref="SplitVisionReasoning"/>),
+    /// the reasoning in <see cref="GenOutcome.Reasoning"/> for a non-streamed caller and as a reasoning chunk, then the content chunk, for a streamed one.
+    /// Completion tokens are everything generated, reasoning included.</summary>
+    internal static GenOutcome VisionOutcome(VisionGeneration gen, bool reasoningOpen, Action<TextChunk>? sink)
+    {
         (string reasoning, string answer) = SplitVisionReasoning(gen.Text, reasoningOpen, gen.StoppedOnToken);
         if (reasoning.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
         sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = answer });
-        // Completion tokens are everything generated, reasoning included.
-        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens);
+        return new GenOutcome(answer, VisionStopReason(gen.StoppedOnToken), gen.PromptTokens, gen.Tokens, Reasoning: reasoning);
     }
 
     /// <summary>Maps a vision generator's stop flag to the turn's stop reason: a stop token is a natural stop, a spent token budget is a length stop.</summary>
@@ -3310,7 +3317,7 @@ public sealed partial class TextService : ITextService, IDisposable
         scores?.Select(s => new TokenLogProb(s.TokenId, s.LogProb, s.TopTokenId, s.TopLogProb)).ToList();
 
     /// <summary>The outcome of one generation: full text, stop reason, token counts, and the tool call a stream filter completed (null without one).</summary>
-    private readonly record struct GenOutcome(string Text, StopReason Stop, int PromptTokens, int CompletionTokens, IReadOnlyList<NativeToolCall>? ToolCalls = null,
+    internal readonly record struct GenOutcome(string Text, StopReason Stop, int PromptTokens, int CompletionTokens, IReadOnlyList<NativeToolCall>? ToolCalls = null,
         double PrefillMilliseconds = 0, double DecodeMilliseconds = 0, string Reasoning = "", IReadOnlyList<TokenLogProb>? TokenScores = null)
     {
         /// <summary>The last tool call the generation completed, or null.</summary>
