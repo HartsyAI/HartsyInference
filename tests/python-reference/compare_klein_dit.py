@@ -8,16 +8,18 @@ The whole model never has to fit: the module tree is built on the meta device, a
 the checkpoint by offset when the block runs and dropped after it, so a 12 GB card and a small host are enough. A BFL
 single file goes through diffusers' own key converter; a diffusers shard folder is read as it is.
 
---dtype fp32 upcasts the bf16 weights, which is exact, so it is the floor. Running both dtypes shows how far diffusers'
-own bf16 sits from that floor, which is the yardstick for the engine's distance.
+It runs the model twice side by side, in bf16 and in fp32. The fp32 run upcasts the bf16 weights, which is exact, so it
+is the floor, and diffusers' own bf16 distance from it is the yardstick for the engine's. The two runs share every read,
+so a pass costs one read of the checkpoint. --device cpu (the default) is limited by the disk, not the arithmetic.
 
-    python compare_klein_dit.py --dit flux-2-klein-9b.safetensors --run <KLEIN_PARITY_OUT> --dtype fp32 --device cuda
+    python compare_klein_dit.py --dit flux-2-klein-9b.safetensors --run <KLEIN_PARITY_OUT> --vae flux2-vae.safetensors
 """
 from __future__ import annotations
 
 import argparse
 import json
 import struct
+import threading
 from pathlib import Path
 
 import torch
@@ -74,18 +76,47 @@ class Checkpoint:
         return self.read([name for name in self.where if not name.startswith(blocks)], device, dtype)
 
 
-def build(checkpoint: Checkpoint, device: str, dtype: torch.dtype, tap) -> Flux2Transformer2DModel:
+class SharedBlocks:
+    """One read per block for two models walking the blocks in the same order: the first to ask reads it, the other takes
+    the copy, and neither gets more than one block ahead."""
+
+    def __init__(self, checkpoint: Checkpoint, device: str) -> None:
+        self.checkpoint, self.device = checkpoint, device
+        self.ready: dict[str, dict[str, torch.Tensor]] = {}
+        self.turn = threading.Condition()
+        self.failed = False
+
+    def module(self, prefix: str, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+        with self.turn:
+            while prefix not in self.ready and self.ready and not self.failed:
+                self.turn.wait()
+            if self.failed:
+                raise RuntimeError("the other run failed")
+            if prefix in self.ready:
+                weights = self.ready.pop(prefix)
+            else:
+                weights = self.ready[prefix] = self.checkpoint.module(prefix, self.device, torch.bfloat16)
+            self.turn.notify_all()
+        return {name: value.to(dtype) for name, value in weights.items()}
+
+    def fail(self) -> None:
+        with self.turn:
+            self.failed = True
+            self.turn.notify_all()
+
+
+def build(checkpoint: Checkpoint, blocks: SharedBlocks, device: str, dtype: torch.dtype, tap) -> Flux2Transformer2DModel:
     with torch.device("meta"):
         model = Flux2Transformer2DModel(**CONFIG).eval()
     missing, unexpected = model.load_state_dict(checkpoint.shared(device, dtype), strict=False, assign=True)
-    blocks = ("transformer_blocks.", "single_transformer_blocks.")
-    assert not unexpected and all(name.startswith(blocks) for name in missing), (unexpected, missing[:5])
+    streamed = ("transformer_blocks.", "single_transformer_blocks.")
+    assert not unexpected and all(name.startswith(streamed) for name in missing), (unexpected, missing[:5])
     # Both hold plain attributes, not weights, that the meta construction may have left behind.
     model.pos_embed = type(model.pos_embed)(theta=CONFIG["rope_theta"], axes_dim=list(CONFIG["axes_dims_rope"]))
 
     def stream(block: torch.nn.Module, prefix: str, name: str) -> None:
         def load(module, *_):
-            module.load_state_dict(checkpoint.module(prefix, device, dtype), strict=True, assign=True)
+            module.load_state_dict(blocks.module(prefix, dtype), strict=True, assign=True)
 
         def drop(module, _args, output):
             if isinstance(output, tuple):  # a double block returns (text, image)
@@ -112,47 +143,25 @@ def rel_rms(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return float((actual - expected).norm() / expected.norm())
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dit", required=True, help="the checkpoint the engine ran: a single file or a diffusers shard folder")
-    parser.add_argument("--run", required=True, help="the folder Klein9BRealWeightParityTests wrote")
-    parser.add_argument("--dtype", choices=["bf16", "fp32"], default="fp32")
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--vae", help="the VAE file the engine used, for its BatchNorm statistics (per-step latents)", required=True)
-    args = parser.parse_args()
-    run, dtype = Path(args.run), {"bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
-    settings = json.loads((run / "engine.json").read_text(encoding="utf-8"))
-    inputs = {name: value.to(args.device) for name, value in load_file(str(run / "inputs.safetensors")).items()}
-    engine = load_file(str(run / "engine.safetensors"))
-
+def run_diffusers(checkpoint: Checkpoint, blocks: SharedBlocks, settings: dict, inputs: dict[str, torch.Tensor], unpack,
+                  device: str, dtype: torch.dtype, name: str) -> dict[str, torch.Tensor]:
     stages: dict[str, torch.Tensor] = {}
 
-    def tap(name: str, value: torch.Tensor) -> None:
-        if name not in stages:
-            stages[name] = value.detach().float().cpu()
+    def tap(stage: str, value: torch.Tensor) -> None:
+        if stage not in stages:
+            stages[stage] = value.detach().float().cpu()
 
-    model = build(Checkpoint(Path(args.dit)), args.device, dtype, tap)
-    noise = inputs["noise"]
-    height, width = noise.shape[2], noise.shape[3]
-    latents = noise.flatten(2).transpose(1, 2)
-    image_ids = torch.tensor([[[0, h, w, 0] for h in range(height) for w in range(width)]], dtype=torch.float32, device=args.device)
-    text_ids = torch.tensor([[[0, 0, 0, i] for i in range(inputs["cond"].shape[1])]], dtype=torch.float32, device=args.device)
-    scheduler, mu = timesteps_and_sigmas(height * width, settings["steps"])
-    print(f"mu {mu:.6f}, sigmas", [round(float(s), 6) for s in scheduler.sigmas])
-
-    bn = {name: Checkpoint(Path(args.vae)).raw(name).float() for name in ("bn.running_mean", "bn.running_var")}
-    mean, std = bn["bn.running_mean"].view(1, -1, 1, 1), torch.sqrt(bn["bn.running_var"] + 1e-4).view(1, -1, 1, 1)
-
-    def as_engine_keeps_it(packed: torch.Tensor) -> torch.Tensor:
-        """BatchNorm undone and the 2x2 patches unfolded, as the pipeline does before the VAE: [1, 32, 2h, 2w]."""
-        patched = packed.float().cpu().transpose(1, 2).reshape(1, 128, height, width) * std + mean
-        return patched.reshape(1, 32, 2, 2, height, width).permute(0, 1, 4, 2, 5, 3).reshape(1, 32, 2 * height, 2 * width)
-
+    model = build(checkpoint, blocks, device, dtype, tap)
+    height, width = inputs["noise"].shape[2:]
+    latents = inputs["noise"].flatten(2).transpose(1, 2)
+    image_ids = torch.tensor([[[0, h, w, 0] for h in range(height) for w in range(width)]], dtype=torch.float32, device=device)
+    text_ids = torch.tensor([[[0, 0, 0, i] for i in range(inputs["cond"].shape[1])]], dtype=torch.float32, device=device)
+    scheduler, _ = timesteps_and_sigmas(height * width, settings["steps"])
     with torch.no_grad():
         for i, t in enumerate(scheduler.timesteps):
             def velocity(text: torch.Tensor) -> torch.Tensor:
                 return model(hidden_states=latents.to(dtype), encoder_hidden_states=text.to(dtype),
-                             timestep=(t.expand(1) / 1000).to(args.device, dtype), img_ids=image_ids, txt_ids=text_ids,
+                             timestep=(t.expand(1) / 1000).to(device, dtype), img_ids=image_ids, txt_ids=text_ids,
                              guidance=None, return_dict=False)[0].float()
 
             prediction = velocity(inputs["cond"])
@@ -160,21 +169,64 @@ def main() -> None:
                 negative = velocity(inputs["uncond"])
                 prediction = negative + settings["cfg"] * (prediction - negative)
             latents = scheduler.step(prediction, t, latents, return_dict=False)[0]
-            stages[f"latent.{i}"] = as_engine_keeps_it(latents)
+            stages[f"latent.{i}"] = unpack(latents)
+            print(f"{name} step {i + 1}/{settings['steps']}", flush=True)
+    return stages
 
-    other_path = run / f"diffusers_{'bf16' if args.dtype == 'fp32' else 'fp32'}.safetensors"
-    other = load_file(str(other_path)) if other_path.is_file() else {}
-    save_file({name: value.contiguous() for name, value in stages.items()}, str(run / f"diffusers_{args.dtype}.safetensors"))
-    scores = {}
-    assert set(stages) == set(engine), sorted(set(stages) ^ set(engine))
-    print(f"{'stage':<16} {'engine vs ' + args.dtype:>16} {'bf16 vs fp32' if other else '':>14}")
-    for name, value in stages.items():
-        scores[name] = {f"engine_vs_{args.dtype}": rel_rms(engine[name], value)}
-        if other:
-            bf16, fp32 = (other[name], value) if args.dtype == "fp32" else (value, other[name])
-            scores[name]["bf16_vs_fp32"] = rel_rms(bf16, fp32)
-        print(f"{name:<16} {scores[name][f'engine_vs_{args.dtype}']:>16.3e} {scores[name].get('bf16_vs_fp32', float('nan')):>14.3e}")
-    (run / f"scores_{args.dtype}.json").write_text(json.dumps(scores, indent=1), encoding="utf-8")
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dit", required=True, help="the checkpoint the engine ran: a single file or a diffusers shard folder")
+    parser.add_argument("--run", required=True, help="the folder Klein9BRealWeightParityTests wrote")
+    parser.add_argument("--vae", required=True, help="the VAE file the engine used, for its BatchNorm statistics (per-step latents)")
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args()
+    run = Path(args.run)
+    settings = json.loads((run / "engine.json").read_text(encoding="utf-8"))
+    inputs = {name: value.to(args.device) for name, value in load_file(str(run / "inputs.safetensors")).items()}
+    engine = load_file(str(run / "engine.safetensors"))
+    height, width = inputs["noise"].shape[2:]
+    scheduler, mu = timesteps_and_sigmas(height * width, settings["steps"])
+    print(f"mu {mu:.6f}, sigmas", [round(float(s), 6) for s in scheduler.sigmas], flush=True)
+
+    vae = Checkpoint(Path(args.vae))
+    mean = vae.raw("bn.running_mean").float().view(1, -1, 1, 1)
+    std = torch.sqrt(vae.raw("bn.running_var").float() + 1e-4).view(1, -1, 1, 1)
+
+    def unpack(packed: torch.Tensor) -> torch.Tensor:
+        """BatchNorm undone and the 2x2 patches unfolded, as the engine keeps its per-step latent: [1, 32, 2h, 2w]."""
+        patched = packed.float().cpu().transpose(1, 2).reshape(1, 128, height, width) * std + mean
+        return patched.reshape(1, 32, 2, 2, height, width).permute(0, 1, 4, 2, 5, 3).reshape(1, 32, 2 * height, 2 * width)
+
+    checkpoint = Checkpoint(Path(args.dit))
+    blocks = SharedBlocks(checkpoint, args.device)
+    results: dict[str, dict[str, torch.Tensor]] = {}
+
+    def work(name: str, dtype: torch.dtype) -> None:
+        try:
+            results[name] = run_diffusers(checkpoint, blocks, settings, inputs, unpack, args.device, dtype, name)
+        except BaseException:
+            blocks.fail()
+            raise
+
+    threads = [threading.Thread(target=work, args=item) for item in (("bf16", torch.bfloat16), ("fp32", torch.float32))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if len(results) != 2:
+        raise SystemExit("a diffusers run failed; see the traceback above")
+
+    bf16, fp32 = results["bf16"], results["fp32"]
+    assert set(fp32) == set(engine), sorted(set(fp32) ^ set(engine))
+    for name, stages in results.items():
+        save_file({stage: value.contiguous() for stage, value in stages.items()}, str(run / f"diffusers_{name}.safetensors"))
+    scores = {stage: {"engine_vs_fp32": rel_rms(engine[stage], fp32[stage]), "bf16_vs_fp32": rel_rms(bf16[stage], fp32[stage]),
+                      "engine_vs_bf16": rel_rms(engine[stage], bf16[stage])} for stage in fp32}
+    print(f"{'stage':<16} {'engine vs fp32':>15} {'bf16 vs fp32':>15} {'engine vs bf16':>15}")
+    for stage, score in scores.items():
+        print(f"{stage:<16} {score['engine_vs_fp32']:>15.3e} {score['bf16_vs_fp32']:>15.3e} {score['engine_vs_bf16']:>15.3e}")
+    (run / "scores.json").write_text(json.dumps(scores, indent=1), encoding="utf-8")
 
 
 if __name__ == "__main__":
