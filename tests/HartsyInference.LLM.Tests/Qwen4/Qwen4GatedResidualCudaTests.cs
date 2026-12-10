@@ -79,7 +79,10 @@ public sealed class Qwen4GatedResidualCudaTests
         float[] x = Fill(rng, rows * width, 1f), norm = Fill(rng, width, 0.1f), down = Fill(rng, rank * width, 0.02f);
         float[] up = Fill(rng, width * rank, 0.05f), injectWeight = withInject ? Fill(rng, N * width, 0.02f) : [];
         float[] wantMixed = new float[rows * dim], wantInject = new float[withInject ? rows * N : 0];
-        GatedResidualHost.ReadRows(x, rows, N, dim, rank, 1e-6f, norm, down, up, injectWeight, wantMixed, wantInject);
+        float[] scratch = new float[GatedResidualHost.ScratchLength(N, dim, rank)];
+        for (int t = 0; t < rows; t++)
+            GatedResidualHost.Read(x.AsSpan(t * width, width), N, dim, rank, 1e-6f, norm, down, up, injectWeight, wantMixed.AsSpan(t * dim, dim),
+                withInject ? wantInject.AsSpan(t * N, N) : default, scratch);
 
         CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
         IBackend backend = cuda;

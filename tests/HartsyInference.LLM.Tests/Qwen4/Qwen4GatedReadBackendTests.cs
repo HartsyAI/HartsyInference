@@ -23,7 +23,10 @@ public sealed class Qwen4GatedReadBackendTests
         float[] injectWeight = withInject ? Fill(rng, N * D) : [];
 
         float[] wantMixed = new float[rows * Dim], wantInject = new float[withInject ? rows * N : 0];
-        GatedResidualHost.ReadRows(x, rows, N, Dim, Rank, 1e-6f, norm, down, up, injectWeight, wantMixed, wantInject);
+        float[] scratch = new float[GatedResidualHost.ScratchLength(N, Dim, Rank)];
+        for (int t = 0; t < rows; t++)
+            GatedResidualHost.Read(x.AsSpan(t * D, D), N, Dim, Rank, 1e-6f, norm, down, up, injectWeight, wantMixed.AsSpan(t * Dim, Dim),
+                withInject ? wantInject.AsSpan(t * N, N) : default, scratch);
 
         using CpuBackend backend = new();
         using Tensor downT = HostMath.Tensor(down, Rank, D);
