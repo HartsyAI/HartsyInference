@@ -564,6 +564,13 @@ public sealed class InferenceEngine : IInferenceEngine
         return recipe.InputLimitsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec));
     }
 
+    /// <summary>Why the recipe for <paramref name="spec"/> cannot run <paramref name="prompt"/>, or null when it can.</summary>
+    internal string? PromptRefusalFor(ModelSpec spec, string prompt)
+    {
+        IArchitectureRecipe recipe = ResolveRecipe(spec);
+        return recipe.PromptRefusalFor(RecipeResolution.ResolveVariant(recipe.Variants, spec), prompt);
+    }
+
     /// <summary>The weighting mechanism the recipe for <paramref name="spec"/> applies, resolved through the same
     /// registry lookup the construction path uses.</summary>
     internal Diffusion.Prompting.PromptWeightingMode PromptWeightingFor(ModelSpec spec)

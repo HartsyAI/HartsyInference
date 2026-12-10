@@ -75,6 +75,19 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         Flux2Variants.IsOpenVisionBanana(variant) ? Diffusion.Prompting.PromptWeightingMode.None : PromptWeighting;
 
     /// <inheritdoc/>
+    /// <remarks>The edit pipeline has no masked denoise, which a <c>&lt;segment:&gt;</c> pass is made of. Regions are refused for Klein 9B only:
+    /// an Open Vision Banana task prompt is verbatim text.</remarks>
+    public string? PromptRefusalFor(ResolvedModelVariant? variant, string prompt)
+    {
+        if (variant is null || !Flux2Variants.RunsEditPipeline(variant))
+            return null;
+        string family = variant.Variant.DisplayName;
+        if (SegmentRefinement.HasSegmentParts(prompt))
+            return $"{family} has no inpaint, which <segment:> refinement needs; remove the <segment:> parts from the prompt.";
+        return Flux2Variants.IsKlein9B(variant) ? Flux2EditRecipePipeline.RegionRefusal(family, prompt) : null;
+    }
+
+    /// <inheritdoc/>
     /// <remarks>Matches the Klein catalog ids as well: the registry resolves a catalog entry by its id. The variant still comes from the
     /// transformer's hidden size, except the 9B base build, which its id names (<see cref="Flux2Variants.KleinBase9B"/>).</remarks>
     public bool Matches(string familyId) =>

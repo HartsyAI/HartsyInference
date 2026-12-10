@@ -128,6 +128,9 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] FLUX.2 Klein 9B runs the reference-edit pipeline (`Flux2EditPipeline`), which streams its blocks but has no strength-based
   image-to-image or inpaint, so both are refused. Add them there (a noised start and the packed-mask blend, both already in
   `Flux2Pipeline`), then regions, prompt scheduling, seamless tiling, variation seed and the refiner.
+- [ ] Trace the one-pixel light frame on one FLUX.2 Klein Base 9B picture (cat-sign prompt, seed 1, 50 steps, CFG 4, 1024²): the outermost row
+  and column on all four sides are 20 to 60 grey levels lighter than the next. The base portrait (28 steps) and the distilled pictures have none.
+  Decode the same final latent through diffusers' VAE: a frame there too means the model drew it, otherwise the fault is in our decode.
 - [ ] A/B FLUX.2 Klein 4B on diffusers' schedule, prompt-padding mask and BatchNorm eps. It still runs the plain `Flux2Pipeline`, which
   differs in all three ([parity row](PARITY_VERIFICATION.md#image-diffusion--see-model_status_imagemd-for-build-detail)); FLUX.2 Dev shares the first and third.
 - [ ] Real-weight check of Qwen-Image-Edit v1 through its own template, and of the Auto-mode edit path.

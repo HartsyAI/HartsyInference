@@ -202,12 +202,17 @@ public sealed class ImagesService : IImagesService
             ? request with { Img2Img = img2img with { Mode = Img2ImgMode.Reference } }
             : request;
 
-    /// <summary>Throws for features the family cannot apply, then for input images past its declared limits.</summary>
+    /// <summary>Throws for a prompt tag the model refuses, then for features the family cannot apply, then for input images past its declared
+    /// limits.</summary>
     private void RejectUnsupported(ModelSpec spec, ImageRequest request, ImageFeatures supported)
     {
         if ((supported & ImageFeatures.LayeredOutput) != 0 && LayeredImage.Violation(request) is { } layered)
         {
             throw new NotSupportedException($"Model family '{InferenceEngine.FamilyIdFor(spec)}' returns layers. {layered}");
+        }
+        if (_engine.PromptRefusalFor(spec, request.Prompt) is { } refusal)
+        {
+            throw new NotSupportedException(refusal);
         }
         ImageFeatures requested = RequestedFeatures(request, supported);
         if (requested == ImageFeatures.None)

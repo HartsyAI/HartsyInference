@@ -39,6 +39,37 @@ public sealed class Klein9BRefusalTests
         Assert.Equal(ImageFeatures.None, engine.SupportedFeatures(Spec(variant)) & feature);
     }
 
+    /// <summary>Thrown by the call itself, before the generation task starts, so nothing has loaded and no picture has been made.</summary>
+    [Theory]
+    [InlineData("klein-9b", "a man in a coat <segment:face>a smiling face", "<segment:>")]
+    [InlineData("klein-base-9b", "a man in a coat <segment:face>a smiling face", "<segment:>")]
+    [InlineData("klein-9b", "a street <region:0,0,0.5,1>a red car", "regional")]
+    [InlineData("klein-base-9b", "a street <object:0,0,0.5,1>a red car", "regional")]
+    [InlineData("open-vision-banana-9b", "Estimate depth. <segment:face>a face", "<segment:>")]
+    public void ARefusedPromptTagFailsBeforeAnythingLoads(string variant, string prompt, string named)
+    {
+        using InferenceEngine engine = new("cpu");
+
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(
+            () => { _ = engine.Images.GenerateAsync(Spec(variant), new ImageRequest { Prompt = prompt }); });
+
+        Assert.Contains(named, refused.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The builds that can run a tag, and prompts without one, are not refused.</summary>
+    [Theory]
+    [InlineData("flux2:klein-4b", "a man in a coat <segment:face>a smiling face")]
+    [InlineData("flux2:klein-4b", "a street <region:0,0,0.5,1>a red car")]
+    [InlineData("flux2:open-vision-banana-4b", "a street <region:0,0,0.5,1>a red car")]
+    [InlineData("flux2:klein-9b", "a (red:1.2) car at 5 < 6 <alternate:day,night>")]
+    [InlineData("sdxl", "a man in a coat <segment:face>a smiling face")]
+    public void APromptTheModelCanRunIsNotRefused(string model, string prompt)
+    {
+        using InferenceEngine engine = new("cpu");
+
+        Assert.Null(engine.PromptRefusalFor(new ModelSpec { Requested = model, Modality = Modality.Image }, prompt));
+    }
+
     /// <summary>The whole difference, so a feature added to or dropped from either build has to be decided here and in the docs.</summary>
     [Fact]
     public void TheDifferenceFromKleinFourBIsExactlyTheDocumentedList()
