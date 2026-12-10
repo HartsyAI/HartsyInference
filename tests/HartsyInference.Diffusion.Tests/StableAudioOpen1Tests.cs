@@ -21,6 +21,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// <summary>Stable Audio Open 1.0 against the official stable-audio-tools code (<c>tests/python-reference/dump_stable_audio_open1.py</c>):
 /// a tiny random model in the released structure as a unit test, and the released checkpoint stage by stage. The SDE noise is
 /// replayed, so the trajectory compares the sampler's arithmetic and not two random number generators.</summary>
+[Collection(DeviceMemoryCollection.Name)]
 public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
 {
     private const string Checkpoint = "HARTSY_STABLE_AUDIO_OPEN1", T5 = "HARTSY_STABLE_AUDIO_T5", Reference = "HARTSY_STABLE_AUDIO_OPEN1_REFERENCE";
@@ -83,22 +84,26 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         CheckStages(backend);
     }
 
+    /// <summary>The reduced-precision routes the shipped CUDA settings take here, switched off: TF32 GEMMs, TF32 attention, cuDNN's fused
+    /// attention (long sequences only) and cuDNN's TF32 audio convolutions.</summary>
     [CudaRealWeightsFact(Checkpoint, T5, Reference)]
     [Trait("Category", "GpuIntegration")]
-    public void CudaExactF32_EveryStageMatchesStableAudioTools()
-    {
-        using IBackend backend = OpenCuda(exactF32: true);
-        CheckStages(backend);
-    }
+    public void CudaExactF32_EveryStageMatchesStableAudioTools() => WithKnobs(
+        [(EngineKnobs.NoTf32, true), (EngineKnobs.SdpaNoTf32, true), (EngineKnobs.SdpaCudnn, false), (EngineKnobs.AudioConvCudnn, false)],
+        () =>
+        {
+            using IBackend backend = GpuDevices.OpenCuda();
+            CheckStages(backend);
+        });
 
-    /// <summary>The shipped settings: F32 GEMM and attention run as TF32, whose operands keep 10 mantissa bits (5e-4 each). The bounds
-    /// were set from that before the run: four roundings on one DiT forward, and ten times that after 8 guided steps.</summary>
+    /// <summary>The shipped settings. TF32 operands keep 10 mantissa bits (5e-4 each): the bounds allow four such roundings on one DiT
+    /// forward or one decode, and ten times that after 8 guided steps.</summary>
     [CudaRealWeightsFact(Checkpoint, T5, Reference)]
     [Trait("Category", "GpuIntegration")]
     public void CudaDefault_EveryStageStaysWithinTf32Rounding()
     {
-        using IBackend backend = OpenCuda(exactF32: false);
-        CheckStages(backend, ditTolerance: 2e-3, latentTolerance: 2e-2);
+        using IBackend backend = GpuDevices.OpenCuda();
+        CheckStages(backend, ditTolerance: 2e-3, latentTolerance: 2e-2, decodeTolerance: 2e-3);
     }
 
     [VulkanRealWeightsFact(Checkpoint, T5, Reference)]
@@ -109,29 +114,27 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
         CheckStages(backend);
     }
 
-    /// <summary>Both knobs are read when the backend is built, so they are restored straight after.</summary>
-    private static IBackend OpenCuda(bool exactF32)
+    private static void WithKnobs((Knob<bool> Knob, bool Value)[] settings, Action run)
     {
-        Knob<bool>[] knobs = [EngineKnobs.NoTf32, EngineKnobs.SdpaNoTf32];
-        bool?[] previous = [.. knobs.Select(k => KnobStore.HasOverride(k) ? k.Value : (bool?)null)];
-        foreach (Knob<bool> knob in knobs)
-            KnobStore.Set(knob, exactF32);
+        bool?[] previous = [.. settings.Select(s => KnobStore.HasOverride(s.Knob) ? s.Knob.Value : (bool?)null)];
+        foreach ((Knob<bool> knob, bool value) in settings)
+            KnobStore.Set(knob, value);
         try
         {
-            return GpuDevices.OpenCuda();
+            run();
         }
         finally
         {
-            for (int i = 0; i < knobs.Length; i++)
+            for (int i = 0; i < settings.Length; i++)
             {
-                if (previous[i] is { } value) KnobStore.Set(knobs[i], value);
-                else KnobStore.Clear(knobs[i]);
+                if (previous[i] is { } value) KnobStore.Set(settings[i].Knob, value);
+                else KnobStore.Clear(settings[i].Knob);
             }
         }
     }
 
     /// <summary>Measures every stage before failing, so one run on a shared card shows where an error starts.</summary>
-    private void CheckStages(IBackend backend, double ditTolerance = 1e-4, double latentTolerance = 1e-3)
+    private void CheckStages(IBackend backend, double ditTolerance = 1e-4, double latentTolerance = 1e-3, double decodeTolerance = 1e-4)
     {
         List<string> failures = [];
         void Check(string stage, Tensor actual, Tensor expected, double tolerance)
@@ -178,7 +181,7 @@ public sealed class StableAudioOpen1Tests(ITestOutputHelper output)
             pipeline.DenoiseVPrediction(z, text, 0, 30, StableAudioEdm.Sigmas(8), 7f, seed: 0, Replay(want));
             Check("latent after 8 guided steps", z, want["latent"], latentTolerance);
             using Tensor pcm = vae.Decode(backend, want["latent"]);
-            Check("decoded audio", pcm, want["pcm"], 1e-4);
+            Check("decoded audio", pcm, want["pcm"], decodeTolerance);
         }
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
