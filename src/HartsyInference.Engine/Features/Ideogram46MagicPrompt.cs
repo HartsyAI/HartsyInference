@@ -19,7 +19,7 @@ namespace HartsyInference.Engine.Features;
 /// (<see cref="Ideogram46MagicPromptLora"/>). It also holds the system prompts the LoRA was trained
 /// with and its sampling settings, so neither is copied here. The base weights come from the encoder file, which has to include the vision tower
 /// and <c>lm_head</c>; the ComfyUI INT8 build does.</remarks>
-public sealed class Ideogram46MagicPrompt : IDisposable
+public sealed class Ideogram46MagicPrompt : IIdeogram46MagicPrompt
 {
     /// <summary>The reference's cap on one answer.</summary>
     public const int MaxNewTokens = 4096;

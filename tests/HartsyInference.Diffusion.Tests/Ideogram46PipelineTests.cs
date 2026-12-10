@@ -11,8 +11,13 @@ using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.Tests;
 using HartsyInference.Tests.Shared;
 using Xunit;
@@ -23,7 +28,6 @@ namespace HartsyInference.Diffusion.Tests;
 /// <summary><see cref="Ideogram4Pipeline"/> on the CPU over the Ideogram 4.6 tiny transformer (<see cref="Ideogram46ParityTests"/>), a random
 /// 36-layer text encoder and a random 32-channel VAE: the pipeline's image must equal the same stages run one by one, for 4.6 with and
 /// without references and for Ideogram 4's guided pair. Also the checkpoint layouts 4.6 ships in. Synthetic weights only.</summary>
-[Trait("Category", "SyntheticSmoke")]
 public sealed class Ideogram46PipelineTests : IDisposable
 {
     private const int Size = 256, EncoderHidden = 16, LlmDim = 13 * EncoderHidden, Seed = 5;
@@ -33,6 +37,11 @@ public sealed class Ideogram46PipelineTests : IDisposable
     private static readonly Ideogram4Config Tiny = Ideogram4Config.V46 with
     {
         EmbDim = 64, NumLayers = 2, NumHeads = 2, IntermediateSize = 96, AdalnDim = 16, LlmFeaturesDim = LlmDim, MropeSection = (6, 5, 5),
+    };
+
+    private static readonly LlamaStyleEncoderConfig EncoderConfig = LlamaStyleEncoderConfig.Qwen3_VL_8B with
+    {
+        HiddenSize = EncoderHidden, NumLayers = 36, NumQueryHeads = 2, NumKvHeads = 1, HeadDim = 8, IntermediateSize = 32, VocabSize = 64,
     };
 
     private readonly IDisposable _f32 = KnobProfile.Create("ideogram46-pipeline").With(EngineKnobs.DitF16, false).Push();
@@ -47,12 +56,8 @@ public sealed class Ideogram46PipelineTests : IDisposable
     {
         this.output = output;
         _weights.Load(Path.Combine(Dir, "weights.safetensors"));
-        LlamaStyleEncoderConfig encoder = LlamaStyleEncoderConfig.Qwen3_VL_8B with
-        {
-            HiddenSize = EncoderHidden, NumLayers = 36, NumQueryHeads = 2, NumKvHeads = 1, HeadDim = 8, IntermediateSize = 32, VocabSize = 64,
-        };
-        _encoder = new LlamaStyleEncoder(encoder);
-        _encoder.LoadWeights(EncoderWeights());
+        _encoder = new LlamaStyleEncoder(EncoderConfig);
+        _encoder.LoadWeights(EncoderWeights(EncoderConfig.VocabSize));
         VaeConfig vae = IrisZTestData.Vae with { LatentChannels = 32 };
         IrisZTestData.VaeWeights vaeWeights = new(latentChannels: 32);
         _decoder = new VaeDecoder(vae);
@@ -62,6 +67,7 @@ public sealed class Ideogram46PipelineTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "SyntheticSmoke")]
     public void AnEditRunsTheReferencesThroughTheTransformer()
     {
         using Ideogram4Transformer transformer = Load(Tiny);
@@ -128,7 +134,97 @@ public sealed class Ideogram46PipelineTests : IDisposable
         Assert.Throws<ArgumentException>(() => pipeline.GenerateFromTokens(Prompt, Request(), Ideogram4SamplerPreset.V46Turbo12));
     }
 
+    /// <summary>A request with an adapter runs the caption the magic prompt writes, with the seed both used, and reports it.</summary>
+    [Theory]
+    [Trait("Category", "SyntheticSmoke")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheMagicPromptsCaptionIsWhatRuns(bool edit)
+    {
+        const string caption = "{\"high_level_description\":\"a red fox\"}";
+        StubMagicPrompt stub = new(caption);
+        using Ideogram4RecipePipeline recipe = Recipe(Tiny, folder => { Assert.Equal("adapter", folder); return stub; });
+        ImageData source = new() { Rgb = [.. Enumerable.Range(0, Size * Size * 3).Select(i => (byte)(i * 7))], Width = Size, Height = Size };
+        ImageRequest plain = new() { Prompt = "a fox", ReferenceImages = edit ? [source] : null };
+        ImageRequest request = plain with { Extra = new Dictionary<string, object> { [RequestExtras.MagicPromptAdapter] = "adapter" } };
+
+        ImageResult expanded = Generate(recipe, request);
+
+        Assert.Equal(("a fox", Size, Size, edit ? 1 : 0, (ulong)expanded.Seed), Assert.Single(stub.Calls));
+        Assert.True(stub.Disposed);
+        Assert.Equal((caption, "7 in, 3 out"), (expanded.Meta["magic_prompt"], expanded.Meta["magic_prompt_tokens"]));
+        Assert.Equal(Generate(recipe, plain with { Prompt = caption, Seed = expanded.Seed }).Rgb, expanded.Rgb);
+
+        ImageResult written = Generate(recipe, plain with { Seed = expanded.Seed });
+        Assert.NotEqual(written.Rgb, expanded.Rgb);
+        Assert.False(written.Meta.ContainsKey("magic_prompt"));
+    }
+
     [Fact]
+    [Trait("Category", "SyntheticSmoke")]
+    public void TheMagicPromptLeavesACaptionAloneAndRefusesRegions()
+    {
+        using Ideogram4RecipePipeline recipe = Recipe(Tiny, _ => throw new InvalidOperationException("opened"));
+        ImageRequest request = new() { Prompt = "{\"high_level_description\":\"a fox\"}", Seed = Seed, Extra = new Dictionary<string, object> { [RequestExtras.MagicPromptAdapter] = "adapter" } };
+        Assert.False(Generate(recipe, request).Meta.ContainsKey("magic_prompt"));
+        Assert.Throws<NotSupportedException>(() => Generate(recipe, request with { Prompt = "a street <region:0,0,0.5,1> a red car" }));
+        Assert.Equal("opened", Assert.Throws<InvalidOperationException>(() => Generate(recipe, request with { Prompt = "a fox" })).Message);
+    }
+
+    /// <summary>Ideogram 4 through its recipe: the preset its steps pick, and a magic prompt adapter ignored with a warning.</summary>
+    [Fact]
+    public void IdeogramFourRunsThePromptAsWritten()
+    {
+        Ideogram4Config four = Tiny with { RefInChannels = 0 };
+        using Ideogram4RecipePipeline recipe = Recipe(four, _ => throw new InvalidOperationException("opened"));
+        ImageRequest plain = new() { Prompt = "a fox", Seed = Seed };
+        ImageRequest request = plain with { Extra = new Dictionary<string, object> { [RequestExtras.MagicPromptAdapter] = "adapter" } };
+
+        ImageResult image = Generate(recipe, request, steps: 12);
+
+        Assert.Equal(("ideogram4", "V4_TURBO_12", Seed), (image.Meta["arch"], image.Meta["preset"], image.Seed));
+        Assert.Equal(Generate(recipe, plain, steps: 12).Rgb, image.Rgb);
+        Assert.NotEqual(Generate(recipe, plain with { Prompt = "a street at night" }, steps: 12).Rgb, image.Rgb);
+        Assert.Contains("Ideogram 4.6", Ideogram4RecipePipeline.IgnoredMagicPrompt(request));
+        Assert.Null(Ideogram4RecipePipeline.IgnoredMagicPrompt(plain));
+    }
+
+    private static ImageResult Generate(Ideogram4RecipePipeline recipe, ImageRequest request, int steps = 3) =>
+        recipe.Generate(request, new ImageEffectiveSettings { Width = Size, Height = Size, Steps = steps, CfgScale = 1f }, null, CancellationToken.None);
+
+    /// <summary>The recipe's pipeline over the tiny model, with an encoder that has the real vocabulary.</summary>
+    private Ideogram4RecipePipeline Recipe(Ideogram4Config config, Func<string, IIdeogram46MagicPrompt> open)
+    {
+        const int vocabulary = 151_936;
+        LlamaStyleEncoder encoder = new(EncoderConfig with { VocabSize = vocabulary });
+        encoder.LoadWeights(EncoderWeights(vocabulary));
+        Ideogram4Transformer conditional = Load(config);
+        Ideogram4Transformer? unconditional = config.SupportsReferences ? null : Load(config, scale: 0.5f);
+        Ideogram4Pipeline pipeline = new(_backend, encoder, conditional, unconditional, _decoder, _vaeEncoder, config);
+        return new Ideogram4RecipePipeline(pipeline, new Qwen3Tokenizer(config.MaxTextTokens), encoder, conditional, unconditional, []) { OpenMagicPrompt = open };
+    }
+
+    private sealed class StubMagicPrompt(string caption) : IIdeogram46MagicPrompt
+    {
+        public List<(string Prompt, int Width, int Height, int References, ulong Seed)> Calls { get; } = [];
+
+        public bool Disposed { get; private set; }
+
+        public int TokensIn => 7;
+
+        public int TokensOut => 3;
+
+        public string Expand(string prompt, int width, int height, IReadOnlyList<ImageData> references, ulong seed, CancellationToken cancel = default)
+        {
+            Calls.Add((prompt, width, height, references.Count, seed));
+            return caption;
+        }
+
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    [Trait("Category", "SyntheticSmoke")]
     public void TooManyReferenceTokensOrAnOffGridReferenceAreRefused()
     {
         using Ideogram4Transformer transformer = Load(Tiny);
@@ -268,12 +364,12 @@ public sealed class Ideogram46PipelineTests : IDisposable
         return transformer;
     }
 
-    private static Dictionary<string, Tensor> EncoderWeights()
+    private static Dictionary<string, Tensor> EncoderWeights(int vocabulary)
     {
         Random rng = new(31);
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal)
         {
-            ["model.embed_tokens.weight"] = IrisZTestData.Random(rng, 64, EncoderHidden),
+            ["model.embed_tokens.weight"] = IrisZTestData.Random(rng, vocabulary, EncoderHidden),
             ["model.norm.weight"] = IrisZTestData.Filled(1f, EncoderHidden),
         };
         for (int i = 0; i < 36; i++)

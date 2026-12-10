@@ -22,7 +22,7 @@ public sealed partial class Ideogram4RecipePipeline
     private const int AssistantTurnTokens = 3;
 
     /// <summary>Opens the magic prompt of an adapter folder over this pipeline's text encoder file; null on Ideogram 4.</summary>
-    internal Func<string, Ideogram46MagicPrompt>? OpenMagicPrompt { get; init; }
+    internal Func<string, IIdeogram46MagicPrompt>? OpenMagicPrompt { get; init; }
 
     /// <summary>The transformer's file name, reported with every image: a model has several builds, and which one ran decides speed and memory.</summary>
     internal string CheckpointName { get; init; } = "";
@@ -147,7 +147,7 @@ public sealed partial class Ideogram4RecipePipeline
             throw new NotSupportedException("The magic prompt rewrites the whole prompt, so it cannot be combined with region tags.");
         if (OpenMagicPrompt is null) throw new InvalidOperationException("This pipeline was built without a magic prompt.");
         _pipeline.EvictResidentWeights();
-        using Ideogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
+        using IIdeogram46MagicPrompt magicPrompt = OpenMagicPrompt(folder);
         string caption = magicPrompt.Expand(request.Prompt, width, height, references, (ulong)seed, cancel);
         Logs.Info($"[Ideogram4] Magic prompt caption: {caption}");
         return (caption, magicPrompt.TokensIn, magicPrompt.TokensOut);

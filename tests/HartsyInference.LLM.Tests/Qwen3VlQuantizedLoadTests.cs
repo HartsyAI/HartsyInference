@@ -59,17 +59,7 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         expected.Load(Path.Combine(FixtureDir, "expected.safetensors"));
         Qwen3VlConfig config = Qwen3VlConfig.FromFile(Path.Combine(FixtureDir, "config.json"));
         Dictionary<string, Tensor> int8 = stored.GetAllTensors();
-        int packed = 0;
-        foreach (string key in int8.Keys.Where(k => k == "lm_head.weight" || k.EndsWith("_proj.weight", StringComparison.Ordinal) || k.EndsWith("embed_tokens.weight", StringComparison.Ordinal)).ToArray())
-        {
-            using Tensor values = int8[key].CastTo(DType.F32);
-            int group = values.Shape[1] % 64 == 0 ? 64 : 0;
-            (Tensor weight, Tensor scale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
-            weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
-            _owned.AddRange([weight, scale]);
-            int8[key] = weight;
-            packed++;
-        }
+        int packed = PackInt8(int8, groupSize: 64);
         using Qwen3VlTextDecoder reference = Qwen3VlTextDecoder.FromWeights(stored.GetAllTensors(), config, _backend);
         using Qwen3VlTextDecoder quantized = Qwen3VlTextDecoder.FromWeights(int8, config, _backend);
         int[] ids = Ints(expected, "input_ids");
@@ -78,6 +68,41 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Assert.True(packed > 7 * config.Text.NumLayers, $"only {packed} weights were quantized");
         Measure("fixture int8_tensorwise prefill logits", wantLogits, logits, 5e-2);
         Measure("fixture int8_tensorwise decode logits", wantDecode, decode, 5e-2);
+    }
+
+    /// <summary>The magic prompt's real setup, a LoRA over ComfyUI's INT8 encoder: against the widened INT8 weights with each delta merged by hand,
+    /// on the CPU.</summary>
+    [Fact]
+    public void AdapterOnAnInt8Base_MatchesAHandMergeIntoTheWidenedBase()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
+        using ShardSet source = LoadAll(dir);
+        Dictionary<string, Tensor> int8 = source.Names.ToDictionary(name => name, source.GetTensor, StringComparer.Ordinal);
+        PackInt8(int8, groupSize: 256);
+        Qwen3VlTextAdapter adapter = ProjectionAdapter(config, 47), factors = ProjectionAdapter(config, 47);
+        Dictionary<string, Tensor> merged = new(StringComparer.Ordinal);
+        foreach ((string name, Tensor tensor) in int8)
+        {
+            float[] w = Track(ProjectionOps.EnsureF32(tensor)).AsReadOnlySpan<float>().ToArray();
+            if (factors.Deltas!.FirstOrDefault(d => FullKey(d.Key) == name).Value is { } delta)
+            {
+                ReadOnlySpan<float> a = delta.Down.AsReadOnlySpan<float>(), b = delta.Up.AsReadOnlySpan<float>();
+                (int outF, int inF, int rank) = ((int)tensor.Shape[0], (int)tensor.Shape[1], (int)delta.Down.Shape[0]);
+                for (int o = 0; o < outF; o++)
+                    for (int i = 0; i < inF; i++)
+                        for (int k = 0; k < rank; k++) w[o * inF + i] += delta.Scale * b[o * rank + k] * a[k * inF + i];
+            }
+            merged[name] = tensor.Shape.Rank == 2 ? Owned(w, (int)tensor.Shape[0], (int)tensor.Shape[1]) : Track(tensor.CastTo(DType.F32));
+        }
+        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41];
+        using Qwen3VlTextDecoder withAdapter = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: adapter);
+        using Qwen3VlTextDecoder reference = Qwen3VlTextDecoder.FromWeights(merged, config, _backend);
+        using Qwen3VlTextDecoder plain = Qwen3VlTextDecoder.FromWeights(int8, config, _backend);
+        (float[] wantLogits, _, float[] wantDecode) = Run(reference, prompt, []);
+        (float[] logits, _, float[] decode) = Run(withAdapter, prompt, []);
+        Measure("INT8 + adapter vs hand merge, prefill logits", wantLogits, logits, 1e-5);
+        Measure("INT8 + adapter vs hand merge, decode logits", wantDecode, decode, 1e-5);
+        Assert.True(RelRms(Run(plain, prompt, []).Logits, logits) > 1e-2, "the adapter changed nothing");
     }
 
     public static TheoryData<string, double> Quants => new()
@@ -426,6 +451,57 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
             Measure($"CUDA {type.Name} casts {(cacheCasts ? "cached" : "transient")}+adapter two stages vs one, decode logits", single.Decode, decode, 1e-5, requireDifference: false);
         }
     }
+
+    /// <summary>ComfyUI's INT8 encoder on CUDA, with and without a LoRA: the projections stay packed on the device, and the logits track the CPU's, which
+    /// widens them to F32. The adapter has the magic prompt's shape: deltas on the projections, none on the head.</summary>
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void Cuda_Int8BaseWithAndWithoutAdapter_TracksTheCpuLoad()
+    {
+        (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43);
+        using ShardSet source = LoadAll(dir);
+        Dictionary<string, Tensor> int8 = source.Names.ToDictionary(name => name, source.GetTensor, StringComparer.Ordinal);
+        PackInt8(int8, groupSize: 256);
+        int[] prompt = [3, 7, 99, 450, 12, 300, 7, 41, 5, 17, 260, 480];
+        using IBackend cuda = GpuDevices.OpenCuda();
+        foreach (bool adapted in new[] { false, true })
+        {
+            using Qwen3VlTextDecoder cpu = Qwen3VlTextDecoder.FromWeights(int8, config, _backend, adapter: adapted ? ProjectionAdapter(config, 47) : null);
+            using Qwen3VlTextDecoder device = Qwen3VlTextDecoder.FromWeights(int8, config, cuda, adapter: adapted ? ProjectionAdapter(config, 47) : null);
+            Assert.True(device.Model.EnumerateWeights(includeRedundantSplits: true).Count(t => t.DType == DType.I8) >= 7 * config.Text.NumLayers, "the projections did not stay packed");
+            device.PreloadWeights(cuda);
+            (float[] wantLogits, float[] wantRows, float[] wantDecode) = Run(cpu, prompt, []);
+            (float[] logits, float[] rows, float[] decode) = Run(device, prompt, [], cuda);
+            string what = $"CUDA int8_tensorwise{(adapted ? "+adapter" : "")}";
+            Measure($"{what} prefill logits vs CPU", wantLogits, logits, 1e-2, requireDifference: false);
+            Measure($"{what} layer-2 rows vs CPU", wantRows, rows, 1e-2, requireDifference: false);
+            Measure($"{what} decode logits vs CPU", wantDecode, decode, 1e-2, requireDifference: false);
+        }
+    }
+
+    /// <summary>Packs the embedding, the projections and the head as ComfyUI's INT8 layout does, with ConvRot where the width divides by
+    /// <paramref name="groupSize"/>; returns how many.</summary>
+    private int PackInt8(Dictionary<string, Tensor> weights, int groupSize)
+    {
+        int packed = 0;
+        foreach (string key in weights.Keys.Where(k => k == "lm_head.weight" || k.EndsWith("_proj.weight", StringComparison.Ordinal) || k.EndsWith("embed_tokens.weight", StringComparison.Ordinal)).ToArray())
+        {
+            using Tensor values = weights[key].CastTo(DType.F32);
+            int group = values.Shape[1] % groupSize == 0 ? groupSize : 0;
+            (Tensor weight, Tensor scale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
+            weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
+            _owned.AddRange([weight, scale]);
+            weights[key] = weight;
+            packed++;
+        }
+        return packed;
+    }
+
+    /// <summary><see cref="RandomAdapter"/>'s deltas on the projections alone: the whole vocabulary, no replaced rows and no head.</summary>
+    private Qwen3VlTextAdapter ProjectionAdapter(Qwen3VlConfig config, int seed) => new()
+    {
+        Deltas = RandomAdapter(config, seed).Deltas.Where(d => d.Key != Qwen3VlTextAdapter.LmHeadKey).ToDictionary(StringComparer.Ordinal),
+    };
 
     /// <summary>A rank-3 LoRA on q, k, v, o of every layer and on the head, a cut to 500 tokens and two replaced rows, from <paramref name="seed"/>.</summary>
     private Qwen3VlTextAdapter RandomAdapter(Qwen3VlConfig config, int seed)
