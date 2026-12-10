@@ -4,6 +4,7 @@ using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Features;
@@ -14,9 +15,9 @@ using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>A constructed Open Vision Banana pipeline driven against the native <see cref="ImageRequest"/>. The prompt names the
-/// task and reaches the text encoder <b>verbatim</b> (no emphasis, prompt-tag or region parsing: the task prompts carry
-/// parentheses, brackets and braces that grammar would rewrite). One photo, the init image in <see cref="Img2ImgMode.Reference"/>
+/// <summary>A constructed FLUX.2 Klein 9B or Open Vision Banana pipeline driven against the native <see cref="ImageRequest"/>. Without a
+/// <see cref="PromptTokenizer"/> (Open Vision Banana) the prompt names the task and reaches the text encoder <b>verbatim</b> (no emphasis,
+/// prompt-tag or region parsing: the task prompts carry parentheses, brackets and braces that grammar would rewrite). One photo, the init image in <see cref="Img2ImgMode.Reference"/>
 /// or the first of <see cref="ImageRequest.ReferenceImages"/>, is the reference the answer is painted for; without one it is
 /// plain text-to-image. Guidance is true CFG against the empty prompt, as diffusers' Klein pipeline runs it. Owns every
 /// disposable it is handed.</summary>
@@ -26,6 +27,13 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
     /// <summary>The text encoder build this pipeline was loaded with and why (<see cref="SideModelSelection.Describe"/>), written to
     /// each result's <c>text_encoder_build</c> metadata; null for a variant whose encoder has one build.</summary>
     public string? TextEncoderBuild { get; init; }
+
+    /// <summary>The build's name in messages and refusals.</summary>
+    public string Family { get; init; } = "Open Vision Banana";
+
+    /// <summary>The weighted tokenizer an ordinary prompt goes through (Klein 9B); null sends the prompt to the encoder verbatim. Set, it
+    /// also means a negative prompt is ordinary CFG rather than something the model was never trained with. Borrowed.</summary>
+    public Flux2PromptTokenizer? PromptTokenizer { get; init; }
 
     /// <summary>One reference photo. Only the count is a policy here: the size and crop follow diffusers' Klein pipeline in
     /// <see cref="ReferenceSize"/> and <see cref="ToReferenceTensor"/>, not <see cref="ReferenceImageResolver"/>'s rounding.</summary>
@@ -80,7 +88,7 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         ArgumentNullException.ThrowIfNull(photo);
         (int width, int height) = ReferenceSize(photo.Width, photo.Height);
         if (width < 16 || height < 16)
-            throw new ArgumentException($"{Family} needs a photo of at least 16 pixels a side; got {photo.Width}x{photo.Height}.", nameof(photo));
+            throw new ArgumentException($"A FLUX.2 reference edit needs a photo of at least 16 pixels a side; got {photo.Width}x{photo.Height}.", nameof(photo));
         ImageData image = photo;
         (int cappedWidth, int cappedHeight) = CappedSize(photo.Width, photo.Height);
         if (cappedWidth != photo.Width || cappedHeight != photo.Height)
@@ -108,8 +116,6 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         return FeatureImaging.RgbToTensorMinusOneOne(image.Rgb, width, height);
     }
 
-    private const string Family = "Open Vision Banana";
-
     private readonly Flux2EditPipeline _pipeline = pipeline;
     private readonly Qwen3Tokenizer _tokenizer = tokenizer;
     private readonly string _variantId = variantId;
@@ -129,12 +135,24 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         return new IrisZPrompt(ids, realLength < ids.Length ? realLength : 0);
     }
 
+    /// <summary>The prompt through <see cref="PromptTokenizer"/>: the same template and padding as <see cref="Tokenize"/>, with the per-token
+    /// weights when any differ from 1.</summary>
+    internal IrisZPrompt TokenizeWeighted(string prompt)
+    {
+        if (PromptTokenizer is null)
+            return Tokenize(prompt);
+        (WeightedTokenSequence tokens, int realLength) = PromptTokenizer.TokenizeWithLength(prompt);
+        return new IrisZPrompt(tokens.Tokens, realLength < tokens.Tokens.Length ? realLength : 0, tokens.IsUniformlyUnweighted ? null : tokens);
+    }
+
     /// <inheritdoc/>
     public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
         CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        if (!string.IsNullOrWhiteSpace(request.NegativePrompt))
+        bool guided = CfgHelper.IsGuidanceActive(settings.CfgScale);
+        bool negativeGiven = !string.IsNullOrWhiteSpace(request.NegativePrompt);
+        if (negativeGiven && PromptTokenizer is null)
         {
             throw new NotSupportedException(
                 $"{Family} guides against the empty prompt, as it was trained and as diffusers runs it; a negative prompt is not part of the model.");
@@ -143,10 +161,12 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
         {
             throw new NotSupportedException(
                 $"{Family} has no strength-based image-to-image. Pass the photo as a reference ({nameof(Img2ImgMode)}.{nameof(Img2ImgMode.Reference)} "
-                + $"or {nameof(ImageRequest.ReferenceImages)}); it paints the answer for that photo.");
+                + $"or {nameof(ImageRequest.ReferenceImages)}); it edits that photo by the prompt.");
         }
         if (string.IsNullOrWhiteSpace(request.Prompt))
-            throw new ArgumentException($"{Family} needs a task prompt.", nameof(request));
+            throw new ArgumentException($"{Family} needs a prompt.", nameof(request));
+        if (negativeGiven && !guided)
+            Logs.Info($"[{Family}] the negative prompt is not used at CFG {settings.CfgScale}: there is no guidance pass to read it.");
 
         IReadOnlyList<ImageData> ordered = ReferenceImageResolver.Collect(
             request.Img2Img is { Mode: Img2ImgMode.Reference } ? request.Img2Img.InitImage : null,
@@ -160,8 +180,9 @@ public sealed class Flux2EditRecipePipeline(Flux2EditPipeline pipeline, Qwen3Tok
             (int width, int height) = references.Count == 0
                 ? (settings.Width / 16 * 16, settings.Height / 16 * 16)
                 : ((int)references[0].Shape[3], (int)references[0].Shape[2]);
-            IrisZPrompt prompt = Tokenize(request.Prompt);
-            IrisZPrompt? negative = CfgHelper.IsGuidanceActive(settings.CfgScale) ? Tokenize("") : null;
+            IrisZPrompt prompt = TokenizeWeighted(request.Prompt);
+            // diffusers guides against the empty prompt; a Klein request may name another.
+            IrisZPrompt? negative = guided ? TokenizeWeighted(negativeGiven ? request.NegativePrompt! : "") : null;
             TextToImageRequest inner = new()
             {
                 Prompt = request.Prompt,
