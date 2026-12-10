@@ -3,15 +3,18 @@ using HartsyInference.Vision.Matting.BiRefNet;
 namespace HartsyInference.Engine.Registry;
 
 /// <summary>
-/// The BiRefNet v1 rows. One network runs them all: a row is a checkpoint and the size it was trained to see images at, and the backbone size (Swin-L, or
-/// Swin-T for the lite rows) is read from the checkpoint. The upstream model code of every repo differs only in comments and in which backbone its
-/// configuration names. The sha256 pins verify the bytes, since an asset cannot name a revision.
+/// The BiRefNet rows. A row is a checkpoint and the size it was trained to see images at; the matter reads the version and the backbone size from the
+/// checkpoint. Every v1 row runs one network (Swin-L, or Swin-T for the lite rows): the upstream model code of each repo differs only in comments and in which
+/// backbone its configuration names. The v2 rows run another (DINOv3 ViT-L/16, or ViT-S+/16 for the lite row, and a new decoder). The sha256 pins verify the
+/// bytes, since an asset cannot name a revision.
 /// <para><c>birefnet</c> is the general model, <c>Comfy-Org/BiRefNet</c>'s F16 file (at 884af709), the same bytes as <c>ZhengPeng7/BiRefNet</c>'s.
 /// <c>birefnet-lucida</c> is the same repo's F32 file, the same bytes as the first release of <c>egeorcun/lucida</c> (at 0c1a2831, 2026-07-13); upstream has
-/// since published newer weights (v7), which are not this file. Every other row is a <c>ZhengPeng7</c> repo's <c>model.safetensors</c>.
+/// since published newer weights (v7), which are not this file. The v2 rows are the BF16 files of <c>Comfy-Org/BiRefNet-v2</c> (at cdde562a), repacked from
+/// <c>ZhengPeng7/BiRefNet-V2-*</c>. Every other row is a <c>ZhengPeng7</c> repo's <c>model.safetensors</c>.
 /// <c>ZhengPeng7/BiRefNet-DIS5K-TR_TEs</c> is not a row: it states no licence.</para>
-/// <para>Licence: every card says MIT; no repo ships a LICENSE file. Lucida's card adds that some of its training sets are distributed for research purposes.
-/// Recorded, not enforced.</para>
+/// <para>Licences: every v1 card says MIT; no v1 repo ships a LICENSE file. Lucida's card adds that some of its training sets are distributed for research
+/// purposes. The v2 weights are under the DINOv3 License (Meta, custom) beside the MIT of their cards: the upstream repos ship both texts, and Comfy-Org's card
+/// names the DINOv3 License. Recorded, not enforced.</para>
 /// </summary>
 internal static class BiRefNetCatalog
 {
@@ -24,7 +27,7 @@ internal static class BiRefNetCatalog
     /// <summary>Catalog id of the Lucida fine-tune.</summary>
     internal const string LucidaId = "birefnet-lucida";
 
-    private const string SwinLarge = "Swin-L", SwinTiny = "Swin-T";
+    private const string SwinLarge = "Swin-L", SwinTiny = "Swin-T", VitLarge = "DINOv3 ViT-L/16", VitSmallPlus = "DINOv3 ViT-S+/16";
 
     private static readonly BiRefNetInputSize Default = BiRefNetInputSize.Default;
 
@@ -60,6 +63,13 @@ internal static class BiRefNetCatalog
             "ce8bcfc045e336322c0424a5863dcfb7e9ce8fed0a5fd4d1b2b20adf12d97243", Default, backbone: SwinTiny),
         Upstream("birefnet-lite-2k", "BiRefNet_lite-2K", "BiRefNet lite 2K (general, small, 2560 x 1440)",
             "aa2e4a5af5eb3904694feb40f2b39ec5dd7cd9110906590cfeb982f09a46021d", BiRefNetInputSize.Fixed(2560, 1440), backbone: SwinTiny),
+        V2("birefnet-v2-dis5k", "dis5k", "BiRefNet-v2 DIS5K (general, hair and thin structures)", "173c6334faa6e6622a08fbc7ecc69187ccf797323006be9cd51aae31d85a18e1",
+            ModelStatus.Verified),
+        V2("birefnet-v2-lite-dis5k", "lite_dis5k", "BiRefNet-v2 lite DIS5K (general, small)", "a48ac78f2032585406560961102e9a217d424c80649ebc737a42d5c09dbc212a",
+            ModelStatus.Verified, VitSmallPlus),
+        V2("birefnet-v2-cod", "cod", "BiRefNet-v2 COD (camouflaged objects)", "ed154cac39f6b67e54da65934902d79d15c414bdd056cb57e03cae8bbc256842"),
+        V2("birefnet-v2-hrsod", "hrsod", "BiRefNet-v2 HRSOD (main subject of high-resolution photos)",
+            "4381665909516655f8c9c12b0182e044f0f24824a6a2ef0ec70ce34c8c6e0ee0"),
     ];
 
     /// <summary>Every row's id.</summary>
@@ -69,7 +79,8 @@ internal static class BiRefNetCatalog
     internal static IEnumerable<CatalogEntry> Rows() => Checkpoints.Select(checkpoint => new CatalogEntry
     {
         Id = checkpoint.Id, Modality = Modality.Vision, DisplayName = $"{checkpoint.Name}, {checkpoint.Backbone}",
-        Architecture = $"{checkpoint.Backbone} encoder + BiRefNet dual-scale decoder (deformable ASPP, gradient gates)",
+        Architecture = checkpoint.Backbone is VitLarge or VitSmallPlus ? $"{checkpoint.Backbone} encoder + BiRefNet-v2 decoder (windowed image references, edge gates)"
+            : $"{checkpoint.Backbone} encoder + BiRefNet dual-scale decoder (deformable ASPP, gradient gates)",
         Status = checkpoint.Status, CliDrivable = true,
         Assets = [new() { Repo = checkpoint.Repo, RepoPath = checkpoint.File, TargetSubdir = checkpoint.Folder, Role = "transformer", Sha256 = checkpoint.Sha256 }],
     });
@@ -80,6 +91,9 @@ internal static class BiRefNetCatalog
     private static Checkpoint Upstream(string id, string repo, string name, string sha256, BiRefNetInputSize inputSize,
         ModelStatus status = ModelStatus.ValidationPending, string backbone = SwinLarge) =>
         new(id, "ZhengPeng7/" + repo, "model.safetensors", "Vision/" + repo, name, sha256, inputSize, backbone, status);
+
+    private static Checkpoint V2(string id, string file, string name, string sha256, ModelStatus status = ModelStatus.ValidationPending, string backbone = VitLarge) =>
+        new(id, "Comfy-Org/BiRefNet-v2", $"background_removal/birefnet_v2_{file}_bf16.safetensors", "Vision/BiRefNet-v2", name, sha256, Default, backbone, status);
 
     private sealed record Checkpoint(string Id, string Repo, string File, string Folder, string Name, string Sha256, BiRefNetInputSize InputSize, string Backbone,
         ModelStatus Status);

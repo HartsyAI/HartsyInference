@@ -66,6 +66,58 @@ public sealed unsafe class BiRefNetLayerTests
                         }
     }
 
+    [Theory]
+    [InlineData(2, 5, 7)]
+    [InlineData(3, 6, 4)]
+    public void V2DilatedConvolution_MatchesSamplingEveryNthPixel(int dilation, int height, int width)
+    {
+        using IBackend backend = new CpuBackend();
+        Tensor x = Pseudo(new TensorShape(1, Channels, height, width), 3), weight = Pseudo(new TensorShape(OutChannels, Channels, Kernel, Kernel), 4);
+        Dictionary<string, Tensor> w = new() { ["conv.weight"] = weight, ["conv.bias"] = Pseudo(new TensorShape(OutChannels), 5) };
+        using BiRefNetWeights weights = new();
+
+        using Tensor actual = new BiRefNetV2Conv(dilation: dilation).Load(w, "conv", null, weights).Forward(backend, x);
+
+        Assert.Equal(new long[] { 1, OutChannels, height, width }, Dims(actual));
+        for (int oc = 0; oc < OutChannels; oc++)
+            for (int y = 0; y < height; y++)
+                for (int column = 0; column < width; column++)
+                {
+                    float sum = w["conv.bias"].AsReadOnlySpan<float>()[oc];
+                    for (int tap = 0; tap < Channels * Kernel * Kernel; tap++)
+                    {
+                        int c = tap / (Kernel * Kernel), sy = y + (tap / Kernel % Kernel - 1) * dilation, sx = column + (tap % Kernel - 1) * dilation;
+                        if (sy < 0 || sy >= height || sx < 0 || sx >= width) continue;
+                        sum += weight.AsReadOnlySpan<float>()[oc * Channels * Kernel * Kernel + tap] * x.AsReadOnlySpan<float>()[(c * height + sy) * width + sx];
+                    }
+                    Assert.Equal(sum, actual.AsReadOnlySpan<float>()[(oc * height + y) * width + column], 1e-5f);
+                }
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(4, 0)]
+    [InlineData(8, 1)]
+    public void V2Patches_OverlapByAFifthAndReflectAtTheBorder(int cell, int margin)
+    {
+        const int grid = 2;
+        int size = grid * cell, side = cell + 2 * margin;
+        Tensor image = Pseudo(new TensorShape(1, 3, size, size), 6);
+
+        using IBackend backend = new CpuBackend();
+        using Tensor patches = BiRefNetV2InwardReference.Patches(backend, image, cell);
+
+        Assert.Equal(new long[] { 1, 3 * side * side, grid, grid }, Dims(patches));
+        for (int i = 0; i < patches.ElementCount; i++)
+        {
+            int cx = i % grid, cy = i / grid % grid, channel = i / (grid * grid);
+            int y = Reflect(cy * cell - margin + channel / side % side, size), x = Reflect(cx * cell - margin + channel % side, size);
+            Assert.Equal(image.AsReadOnlySpan<float>()[(channel / (side * side) * size + y) * size + x], patches.AsReadOnlySpan<float>()[i]);
+        }
+
+        static int Reflect(int position, int length) => position < 0 ? -position : position >= length ? 2 * length - 2 - position : position;
+    }
+
     [Fact]
     public void MulBroadcastGate_ScalesEveryChannelByTheSameMap()
     {

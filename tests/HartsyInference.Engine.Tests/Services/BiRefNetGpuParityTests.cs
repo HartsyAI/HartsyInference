@@ -6,7 +6,7 @@ using Xunit.Abstractions;
 
 namespace HartsyInference.Engine.Tests.Services;
 
-/// <summary>Every BiRefNet v1 checkpoint on CUDA against the upstream PyTorch CPU F32 reference, stage by stage: once with both TF32 knobs
+/// <summary>The BiRefNet checkpoints on CUDA against the upstream PyTorch CPU F32 reference, stage by stage: once with both TF32 knobs
 /// pinned off (F32) and once with the engine's default knobs. Needs <c>BIREFNET_&lt;NAME&gt;_PATH</c> and <c>BIREFNET_&lt;NAME&gt;_REF</c>
 /// (see <c>BiRefNetMattingParityTests</c>) and a CUDA device; otherwise each test is reported as skipped.</summary>
 [Trait("Category", "GpuIntegration")]

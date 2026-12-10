@@ -11,6 +11,7 @@ public sealed class BiRefNetCatalogTests
     [InlineData("birefnet-matting", "ZhengPeng7/BiRefNet-matting", "model.safetensors", "Vision/BiRefNet-matting", "a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb")]
     [InlineData("birefnet", "Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors", "Vision/BiRefNet", "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154")]
     [InlineData("birefnet-lucida", "Comfy-Org/BiRefNet", "background_removal/lucida.safetensors", "Vision/BiRefNet-lucida", "a43e3dd84cbe84db76bd2015ef8f7034c9503c50d9b56fa2155803b69bd2f408")]
+    [InlineData("birefnet-v2-dis5k", "Comfy-Org/BiRefNet-v2", "background_removal/birefnet_v2_dis5k_bf16.safetensors", "Vision/BiRefNet-v2", "173c6334faa6e6622a08fbc7ecc69187ccf797323006be9cd51aae31d85a18e1")]
     public void EachRowListsItsOwnCheckpointOnlyWithItsPin(string id, string repo, string file, string folder, string sha256)
     {
         CatalogEntry entry = ModelCatalog.Find(id)!;
@@ -30,6 +31,7 @@ public sealed class BiRefNetCatalogTests
     [InlineData("birefnet-lite", 1024, 1024)]
     [InlineData("birefnet-lite-2k", 2560, 1440)]
     [InlineData("birefnet-dynamic", 640, 416)]
+    [InlineData("birefnet-v2-dis5k", 1024, 1024)]
     [InlineData("birefnet-dynamic-matting", 640, 416)]
     public void EachRowRunsAtTheSizeItsCardNames(string id, int width, int height)
     {
@@ -37,19 +39,20 @@ public sealed class BiRefNetCatalogTests
     }
 
     [Fact]
-    public void EveryRowIsInTheCatalogWithItsOwnFolderAndPin()
+    public void EveryRowIsInTheCatalogWithItsOwnFileAndPin()
     {
         CatalogEntry[] rows = [.. BiRefNetCatalog.Ids.Select(id => ModelCatalog.Find(id)!)];
 
-        Assert.Equal(16, rows.Length);
+        Assert.Equal(20, rows.Length);
         Assert.All(rows, row => Assert.Equal(64, Assert.Single(row.Assets).Sha256!.Length));
-        Assert.Equal(16, rows.Select(row => row.Assets[0].TargetSubdir).Distinct().Count());
-        Assert.Equal(16, rows.Select(row => row.Assets[0].Sha256).Distinct().Count());
+        Assert.Equal(20, rows.Select(row => (row.Assets[0].TargetSubdir, row.Assets[0].FileName)).Distinct().Count());
+        Assert.Equal(20, rows.Select(row => row.Assets[0].Sha256).Distinct().Count());
     }
 
     [Theory]
     [InlineData("birefnet", VisionMode.Matting)]
     [InlineData("birefnet-lucida", VisionMode.Matting)]
+    [InlineData("birefnet-v2-dis5k", VisionMode.Matting)]
     [InlineData("birefnet", VisionMode.BackgroundRemoval)]
     [InlineData("birefnet-matting", VisionMode.BackgroundRemoval)]
     public async Task AMissingCheckpointIsNamedByItsOwnRow(string id, VisionMode mode)
