@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
@@ -208,7 +209,7 @@ public sealed partial class Qwen4Model
         try
         {
             st.Ids.Add(id);
-            int[] all = st.Ids.ToArray();
+            ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
             if (!ReferenceEquals(_segmentState, st)) ReleaseStepGraphs();
             _segmentState = st;
             // The first stage gathers the row on the device when it holds the table and no n-gram layer needs the stream first.

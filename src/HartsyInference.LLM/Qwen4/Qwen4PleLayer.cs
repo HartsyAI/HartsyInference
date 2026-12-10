@@ -115,20 +115,35 @@ internal sealed class Qwen4PleLayer
     /// <summary>The PLE output for a whole sequence: <c>x</c> is <c>[ids.Length, D]</c> and nothing is carried in.</summary>
     public float[] Forward(float[] x, int[] ids) => Forward(x, ids, 0, new Qwen4Rows(_D));
 
+    /// <summary>The EOS-prefixed token history over the window the new rows read, <c>[ngram - 1 + T]</c>: history positions
+    /// <paramref name="start"/>..<paramref name="start"/> + <c>ngram - 1 + T</c> - 1 of the whole <c>[ngram - 1 + ids.Length]</c> history. Row
+    /// <c>t</c> reads its own id and the <c>ngram - 1</c> before it, and <see cref="Shift"/> at a position depends only on those (an EOS among
+    /// the ids its shift skips over), so the window gives the values the whole history gives, at a cost that does not grow with the sequence.</summary>
+    private long[] HistoryWindow(ReadOnlySpan<int> ids, int start, int T)
+    {
+        int ctx = _ngram - 1;
+        long[] window = new long[ctx + T];
+        for (int i = 0; i < window.Length; i++)
+        {
+            int at = start + i;   // position in the whole history: ctx EOS, then the ids
+            window[i] = at < ctx ? _eos : ids[at - ctx];
+        }
+        return window;
+    }
+
     /// <summary>The PLE output for the <paramref name="x"/> rows <c>[n, D]</c> of the new positions <paramref name="start"/>..<c>start + n - 1</c>:
     /// a delta added to every stream. <paramref name="ids"/> is every id so far, the new ones last; <paramref name="gated"/> holds the
     /// normalized gated values of the earlier positions (<c>start</c> rows) and receives the new ones.</summary>
     /// <param name="device">When given, the key and value projections run on this device instead of the host.</param>
     /// <param name="profile">When given, the layer's parts are timed under <c>diagnostics.stageProfile</c>: <c>qwen4.ple_rows</c> (index hash, hint and decode, with <c>ple_hint</c> and <c>ple_decode</c> inside), <c>ple_history</c> (the shifted id history), <c>ple_proj</c>, <c>ple_gate</c> and <c>ple_conv</c>.</param>
-    public float[] Forward(float[] x, int[] ids, int start, Qwen4Rows gated, IBackend? profile = null, Qwen4PleDevice? device = null)
+    public float[] Forward(float[] x, ReadOnlySpan<int> ids, int start, Qwen4Rows gated, IBackend? profile = null, Qwen4PleDevice? device = null)
     {
         int T = x.Length / _D;
         if (gated.Count != start) throw new ArgumentException($"The PLE history holds {gated.Count} positions, not {start}.", nameof(gated));
         if (ids.Length != start + T) throw new ArgumentException($"Expected {start + T} ids (the history plus the {T} new rows), got {ids.Length}.", nameof(ids));
         int ctx = _ngram - 1;
-        long[] history = new long[ctx + ids.Length];
-        for (int i = 0; i < ctx; i++) history[i] = _eos;
-        for (int t = 0; t < ids.Length; t++) history[ctx + t] = ids[t];
+        // Window position ctx + t is new row t (whole-history position ctx + start + t).
+        long[] history = HistoryWindow(ids, start, T);
 
         // Per new position, the n-gram embedding [n, E]: the head blocks of every n-gram order, looked up in the flat table.
         float[] emb = new float[T * _E];
@@ -146,7 +161,7 @@ internal sealed class Qwen4PleLayer
                 int headStart = (order - 2) * _headsPerNgram;
                 for (int t = 0; t < T; t++)
                 {
-                    int p = ctx + start + t;
+                    int p = ctx + t;
                     long mixed = shifted[0][p] * _mult[0];
                     for (int pos = 1; pos < order; pos++) mixed ^= shifted[pos][p] * _mult[pos];
                     for (int h = 0; h < _headsPerNgram; h++)

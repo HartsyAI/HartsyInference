@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Moe;
@@ -826,7 +827,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         try
         {
             st.Ids.AddRange(ids);
-            int[] all = st.Ids.ToArray();
+            ReadOnlySpan<int> all = CollectionsMarshal.AsSpan(st.Ids);
             using (StageProfiler.Begin(_layerBackends[0], StageName, "embed"))
                 x = T == 1 && imageRows is null && DeviceEmbedFor(_layerBackends[0]) ? EmbedOnDevice(ids[0]) : HostMath.Tensor(Embed(ids, T, imageTokenId, imageRows), T, _n, _d);
             Tensor embedded = x;
@@ -856,7 +857,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <summary>The decoder layers <paramref name="from"/>..<paramref name="to"/>-1 over the stream <paramref name="x"/> (<c>[T, n, d]</c>,
     /// consumed); returns the stream after the last of them. With <paramref name="pleDone"/> the first layer's PLE delta is already in
     /// <paramref name="x"/> (a captured segment starts after it).</summary>
-    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, int[] all, int start, List<float[]>? streams, int[]? positions, int from = 0,
+    private Tensor RunLayers(Qwen4DecodeState st, Tensor x, int T, ReadOnlySpan<int> all, int start, List<float[]>? streams, int[]? positions, int from = 0,
         int to = -1, bool pleDone = false)
     {
         if (to < 0) to = _cfg.NumLayers;
