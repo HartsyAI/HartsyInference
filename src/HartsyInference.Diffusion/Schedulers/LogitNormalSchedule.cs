@@ -23,19 +23,10 @@ public sealed class LogitNormalSchedule
         _tMax = 1.0 / (1.0 + Math.Exp(0.5 * logsnrMin));
     }
 
-    /// <summary>Resolution-aware schedule (upstream <c>get_schedule_for_resolution</c>): <c>mean = knownMean + 0.5·ln(H·W / (512·512))</c>.</summary>
-    public static LogitNormalSchedule ForResolution(int height, int width, double knownMean, double std,
-        int knownHeight = 512, int knownWidth = 512)
-    {
-        return new LogitNormalSchedule(MeanAt(height, width, knownMean, 0.5, knownHeight, knownWidth), std);
-    }
-
-    /// <summary>The same schedule with the resolution strength given: <c>mean = knownMean + alpha·ln(H·W / 512²)</c>. Ideogram 4.6 dev uses 0.25.</summary>
-    public static LogitNormalSchedule ForResolution(int height, int width, double knownMean, double std, double alpha) =>
-        new(MeanAt(height, width, knownMean, alpha, 512, 512), std);
-
-    private static double MeanAt(int height, int width, double knownMean, double alpha, int knownHeight, int knownWidth) =>
-        knownMean + alpha * Math.Log((double)height * width / ((double)knownHeight * knownWidth));
+    /// <summary>Resolution-aware schedule (upstream <c>get_schedule_for_resolution</c>): <c>mean = knownMean + alpha·ln(H·W / 512²)</c>. Ideogram 4 uses an
+    /// <paramref name="alpha"/> of 0.5, Ideogram 4.6 dev 0.25.</summary>
+    public static LogitNormalSchedule ForResolution(int height, int width, double knownMean, double std, double alpha = 0.5) =>
+        new(knownMean + alpha * Math.Log((double)height * width / (512.0 * 512.0)), std);
 
     /// <summary>Linear step grid <c>linspace(0, 1, numSteps + 1)</c> (upstream <c>make_step_intervals</c>).</summary>
     public static float[] MakeStepIntervals(int numSteps)
