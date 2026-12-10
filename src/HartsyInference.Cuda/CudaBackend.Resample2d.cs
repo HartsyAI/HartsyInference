@@ -17,6 +17,8 @@ public sealed partial class CudaBackend
         if (input.Shape.Rank != 4 || output.Shape.Rank != 4 || input.Shape[0] != output.Shape[0] || input.Shape[1] != output.Shape[1])
             throw new ArgumentException($"InterpolateBilinear2D takes [N,C,H,W] tensors with the same N and C; got input {input.Shape}, output {output.Shape}.");
         if (output.ElementCount == 0) return;
+        if (input.ElementCount == 0)
+            throw new ArgumentException($"InterpolateBilinear2D has no pixels to read; got input {input.Shape}, output {output.Shape}.", nameof(input));
         using OpScope _op = EnterOp();
         EnsureKernels();
         ulong pIn = 0, pOut = 0;
