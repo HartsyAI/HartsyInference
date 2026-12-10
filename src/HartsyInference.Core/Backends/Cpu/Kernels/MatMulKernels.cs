@@ -171,10 +171,10 @@ public static class MatMulKernels
                 float* bPtr = (float*)b.DataPointer;
                 for (int m = 0; m < M; m++)
                 {
-                    int rowOffset = m * N;
+                    float* row = pOut + (long)m * N;
                     for (int n = 0; n < N; n++)
                     {
-                        pOut[rowOffset + n] += bPtr[n];
+                        row[n] += bPtr[n];
                     }
                 }
             }
@@ -320,9 +320,9 @@ public static class MatMulKernels
         bool bIs2D = b.Shape.Rank == 2;
         long N = bIs2D ? b.Shape[1] : b.Shape[2];
 
-        long aSliceSize = M * K;
-        long bSliceSize = bIs2D ? 0 : K * N; // 0 = reuse same pointer for all batches
-        long outSliceSize = M * N;
+        long aSliceSize = (long)M * K;
+        long bSliceSize = bIs2D ? 0 : (long)K * N; // 0 = reuse same pointer for all batches
+        long outSliceSize = (long)M * N;
 
         float* pA = (float*)a.DataPointer;
         float* pB = (float*)b.DataPointer;

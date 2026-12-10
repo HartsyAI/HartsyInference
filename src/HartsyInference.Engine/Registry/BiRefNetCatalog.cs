@@ -12,6 +12,8 @@ namespace HartsyInference.Engine.Registry;
 /// <c>ZhengPeng7/BiRefNet-DIS5K-TR_TEs</c> is not a row: it states no licence.</para>
 /// <para>Licence: every card says MIT; no repo ships a LICENSE file. Lucida's card adds that some of its training sets are distributed for research purposes.
 /// Recorded, not enforced.</para>
+/// <para>A row is Verified when its own file matched the upstream code on real weights. The others were read by header only, hold the same names and shapes as a
+/// Verified one, and stay ValidationPending.</para>
 /// </summary>
 internal static class BiRefNetCatalog
 {
@@ -45,21 +47,22 @@ internal static class BiRefNetCatalog
         Upstream("birefnet-legacy", "BiRefNet-legacy", "BiRefNet legacy (general, trained without portraits)",
             "40e4ef76d28bc11380c7833fb2a834c327a90fae698797fca3c2afbf9d9a42cc", Default),
         Upstream("birefnet-512", "BiRefNet_512x512", "BiRefNet 512 (general, faster, lower resolution)",
-            "d94ae0eefb2d2020192001e984ecd6b367478118257a3132e6a484bbf18b0f41", BiRefNetInputSize.Fixed(512, 512)),
+            "d94ae0eefb2d2020192001e984ecd6b367478118257a3132e6a484bbf18b0f41", BiRefNetInputSize.Fixed(512, 512), ModelStatus.Verified),
         Upstream("birefnet-hr", "BiRefNet_HR", "BiRefNet HR (general, 2048 px)", "9d678bafec0b0019fbb073b7fd02f05ede25dc4b15254f23b2fb0be333200c0d",
-            BiRefNetInputSize.Fixed(2048, 2048)),
+            BiRefNetInputSize.Fixed(2048, 2048), ModelStatus.Verified),
         Upstream("birefnet-hr-matting", "BiRefNet_HR-matting", "BiRefNet HR matting (2048 px)", "a5a4de698739ea5e0e8bbab28e1b293dde95092b87a442d566cbc585c53cef55",
             BiRefNetInputSize.Fixed(2048, 2048)),
         Upstream("birefnet-dynamic", "BiRefNet_dynamic", "BiRefNet dynamic (general, at the image's own size)",
-            "e3d2e4884e51ff30f0cd630edc6b1e41b06b7f23a0a2a5169f7b7cb33a711c2d", BiRefNetInputSize.Native),
+            "e3d2e4884e51ff30f0cd630edc6b1e41b06b7f23a0a2a5169f7b7cb33a711c2d", BiRefNetInputSize.Native, ModelStatus.Verified),
         Upstream("birefnet-dynamic-matting", "BiRefNet_dynamic-matting", "BiRefNet dynamic matting (at the image's own size)",
             "ae177d331c79dcb849ef5b8aea39cea6effd6ca0df36b5a41431658f990e9ee7", BiRefNetInputSize.Native),
         Upstream("birefnet-lite", "BiRefNet_lite", "BiRefNet lite (general, small)", "4417d89795250e698c3cb0ae8df15743810065f646f48a694fdfa7ca052d0815", Default,
-            backbone: SwinTiny),
+            ModelStatus.Verified, SwinTiny),
         Upstream("birefnet-lite-matting", "BiRefNet_lite-matting", "BiRefNet lite matting (small)",
             "ce8bcfc045e336322c0424a5863dcfb7e9ce8fed0a5fd4d1b2b20adf12d97243", Default, backbone: SwinTiny),
         Upstream("birefnet-lite-2k", "BiRefNet_lite-2K", "BiRefNet lite 2K (general, small, 2560 x 1440)",
-            "aa2e4a5af5eb3904694feb40f2b39ec5dd7cd9110906590cfeb982f09a46021d", BiRefNetInputSize.Fixed(2560, 1440), backbone: SwinTiny),
+            "aa2e4a5af5eb3904694feb40f2b39ec5dd7cd9110906590cfeb982f09a46021d", BiRefNetInputSize.Fixed(2560, 1440),
+            ModelStatus.Verified, SwinTiny),
     ];
 
     /// <summary>Every row's id.</summary>
