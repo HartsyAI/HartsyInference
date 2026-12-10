@@ -4,9 +4,11 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Qwen3Vl;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests.Shared;
@@ -45,6 +47,37 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Measure("fixture Q8_0 prefill logits", wantLogits, logits, 3e-2);
         Measure("fixture Q8_0 layer-4 rows", wantRows, rows, 3e-2);
         Measure("fixture Q8_0 decode logits", wantDecode, decode, 3e-2);
+    }
+
+    /// <summary>ComfyUI's INT8 layout (per-row scales, ConvRot where the width allows it) on the embedding, the projections and the head: the CPU
+    /// widens it, so what is left against the load as stored is the quantization itself.</summary>
+    [Fact]
+    public void Int8Tensorwise_OnTheFixture_StaysCloseToTheLoadAsStored()
+    {
+        using SafeTensorsLoader stored = new(), expected = new();
+        stored.Load(Path.Combine(FixtureDir, "model.safetensors"));
+        expected.Load(Path.Combine(FixtureDir, "expected.safetensors"));
+        Qwen3VlConfig config = Qwen3VlConfig.FromFile(Path.Combine(FixtureDir, "config.json"));
+        Dictionary<string, Tensor> int8 = stored.GetAllTensors();
+        int packed = 0;
+        foreach (string key in int8.Keys.Where(k => k == "lm_head.weight" || k.EndsWith("_proj.weight", StringComparison.Ordinal) || k.EndsWith("embed_tokens.weight", StringComparison.Ordinal)).ToArray())
+        {
+            using Tensor values = int8[key].CastTo(DType.F32);
+            int group = values.Shape[1] % 64 == 0 ? 64 : 0;
+            (Tensor weight, Tensor scale) = Int8ConvRotCodec.QuantizeFromF32(values, group);
+            weight.QuantInfo = new QuantWeightInfo { Format = "int8_tensorwise", RowScale = scale, ConvRotGroupSize = group };
+            _owned.AddRange([weight, scale]);
+            int8[key] = weight;
+            packed++;
+        }
+        using Qwen3VlTextDecoder reference = Qwen3VlTextDecoder.FromWeights(stored.GetAllTensors(), config, _backend);
+        using Qwen3VlTextDecoder quantized = Qwen3VlTextDecoder.FromWeights(int8, config, _backend);
+        int[] ids = Ints(expected, "input_ids");
+        (float[] wantLogits, _, float[] wantDecode) = Run(reference, ids, FixtureVisuals(expected, config));
+        (float[] logits, _, float[] decode) = Run(quantized, ids, FixtureVisuals(expected, config));
+        Assert.True(packed > 7 * config.Text.NumLayers, $"only {packed} weights were quantized");
+        Measure("fixture int8_tensorwise prefill logits", wantLogits, logits, 5e-2);
+        Measure("fixture int8_tensorwise decode logits", wantDecode, decode, 5e-2);
     }
 
     public static TheoryData<string, double> Quants => new()
@@ -425,9 +458,9 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
     }
 
     /// <summary>A checkpoint already quantized (an FP8 projection with a per-row scale) is refused by the conversion, which would otherwise widen
-    /// it and re-encode it without its scale, and by the as-stored load, which would cast it without its scale.</summary>
+    /// it and re-encode it without its scale. The as-stored load widens it with its scale.</summary>
     [Fact]
-    public void PreQuantizedCheckpoint_IsRefused()
+    public void PreQuantizedCheckpoint_IsRefusedByTheConversionAndWidenedByTheLoad()
     {
         (string dir, Qwen3VlConfig config) = WriteWideBf16(seed: 43, fp8Projection: $"{Text}.layers.1.mlp.up_proj.weight");
         NotSupportedException converted = Assert.Throws<NotSupportedException>(() => Qwen3VlTextDecoder.Open(dir, config, _backend,
@@ -435,9 +468,12 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         Assert.Contains("layers.1.mlp.up_proj.weight", converted.Message);
         Assert.Contains("Fp8Channel", converted.Message);
         Assert.False(File.Exists(Path.Combine(_root, "fp8.gguf")));
-        // The as-stored load refuses it too (the checkpoint reader will not drop a per-row scale; an FP8 tensor without one stops in Store).
-        Exception stored = Assert.ThrowsAny<Exception>(() => Qwen3VlTextDecoder.Open(dir, config, _backend));
-        Assert.Contains("layers.1.mlp.up_proj.weight", stored.Message);
+        using CheckpointSource source = CheckpointSource.OpenShards(Directory.GetFiles(dir, "*.safetensors"));
+        Tensor widened = source.Weights[$"{Text}.layers.1.mlp.up_proj.weight"];
+        Assert.Equal(DType.BF16, widened.DType);
+        // e4m3 code 0x40 is 2, so every weight is 2 times its row's scale of 0.01, rounded to BF16 on each step.
+        Assert.All(widened.AsReadOnlySpan<ushort>().ToArray(), bits => Assert.Equal(0.02f, BFloat16Bits.ToFloat(bits), 3));
+        using Qwen3VlTextDecoder stored = Qwen3VlTextDecoder.Open(dir, config, _backend);
     }
 
     /// <summary>A second open with the same cache path maps the file it finds (not rewritten, same logits); another block type on that path
@@ -550,11 +586,11 @@ public sealed unsafe class Qwen3VlQuantizedLoadTests(ITestOutputHelper output) :
         }
         if (fp8Projection is not null)
         {
-            // A compressed-tensors FP8 weight with a per-row scale, in a shard of its own (its values do not matter: the load must refuse it).
+            // A compressed-tensors FP8 weight with a per-row scale, in a shard of its own.
             Tensor plain = w[fp8Projection];
             w.Remove(fp8Projection);
             Tensor fp8 = Track(new Tensor(plain.Shape, DType.F8E4M3));
-            fp8.AsSpan<byte>().Clear();
+            fp8.AsSpan<byte>().Fill(0x40);
             Tensor scale = Track(new Tensor(new TensorShape(plain.Shape[0], 1), DType.F32));
             scale.AsSpan<float>().Fill(0.01f);
             SafeTensorsWriter.Save(Path.Combine(dir, "model-fp8.safetensors"),

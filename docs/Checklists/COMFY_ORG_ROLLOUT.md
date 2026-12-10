@@ -75,11 +75,11 @@ Gates for ✅:
 | MOSS-Image @530a4c94f9 | base and sft × bf16/int8; edit and colour/depth LoRAs; qwen3.5-9b bf16/int8/w4a8-gptq; flux2-vae (+small) | shared ref-KV refactor | P1, P3 | ✅ Swarm | 🔧 CUDA real-weight run 2026-10-20; catalog side models differ from recipe ([image](MODEL_STATUS_IMAGE.md#moss-image)) |
 | MiniMax-H3 @912b6e38b2 | 39 files, checklist below | P4 model patches; P11 AWQ, w6a8 | P3, P4, P11 | ✅ Swarm | 🟡 dense FL2VA verified; the rest gated ([video](MODEL_STATUS_VIDEO.md#minimax-h3)) |
 | Real-ESRGAN @5fd49b7b27 | RealESRGAN_x4plus | — | P1 | ✅ Swarm upscale | ⚠️ structural tests and CPU smoke only ([vision](MODEL_STATUS_VISION.md#real-esrgan)) |
-| Flux-2-Klein-9B @1138ce884c | qwen3-8b bf16/fp8mixed/fp4mixed; flux2-vae; DiT from BFL | — | P1 | ✅ Swarm | 🔧 `Flux2Variants.Klein9B` wired, never run ([image](MODEL_STATUS_IMAGE.md)) |
+| Flux-2-Klein-9B @1138ce884c | qwen3-8b bf16/fp8mixed/fp4mixed; flux2-vae; DiT from BFL | — | P1 | ✅ Swarm | ✅ CUDA, distilled and base, CLI catalog ids and HTTP API; no Swarm run ([image](MODEL_STATUS_IMAGE.md#flux2-klein-9b)) |
 | OneReward @77a4042ca2 | Fill transformer bf16/fp16/fp8; object-removal LoRA | P0 Fill entry | P1 | ✅ Swarm | — (Flux Fill path exists) |
 | Qwen-Image-InstantX-ControlNets @90cf72c3b0 | Union, Inpainting | — | P1 | ✅ Swarm | 🔧 `QwenImageControlNetResolver`, unverified |
 | Bernini-R @f7fd9812e5 | wan2.1 1.3B; wan2.2 high/low × fp16/fp8/int8/mxfp8 | P0 A14B role | P1 (P8 if not plain Wan) | ✅ Swarm | — |
-| stable-audio-open-1.0 @3eb100708b | single checkpoint | Stable Audio CFG/EDM | P3 | ✅ Swarm music | 🔬 CLI and HTTP run on real weights with stage parity; listening check open ([audio](MODEL_STATUS_AUDIO.md#stable-audio-open-10)); no SwarmUI provider yet |
+| stable-audio-open-1.0 @3eb100708b | single checkpoint | Stable Audio CFG/EDM | P3 | ✅ Swarm music | ✅ CLI and HTTP, stage parity and a listening check on real weights ([audio](MODEL_STATUS_AUDIO.md#stable-audio-open-10)); no SwarmUI provider yet |
 | Qwen-Image-DiffSynth-ControlNets @5ad28a1b22 | canny, depth, inpaint patches; union LoRA | control base | P4 | ✅ Swarm | — |
 | stable-diffusion-3.5-controlnets @714fda3718 | large blur, canny, depth | control base | P4 | ✅ Swarm | — (SD3.5 verified, no ControlNet) |
 | USO-1.0 @5665f42499 | DiT LoRA; projector patch | control base, Redux | P4 | ✅ Swarm | — |
@@ -99,8 +99,8 @@ Gates for ✅:
 | Depth-Anything-3 @8265be0701 | small, base, mono-large, metric-large | ViT RoPE, vision contracts | P7 | ✅ CLI/API | — (Depth-Anything-V2 verified) |
 | Frame-Interpolation @aa7009be4d | rife 4.25/4.26 (lite, heavy), film_net | GridSample2D, vision contracts | P7 | ✅ CLI/API | — |
 | MoGe @1484985258 | moge-1 vitl, moge-2 vitl-normal, moge-3 vitl/vitg | vision contracts | P7 | ✅ CLI/API | — |
-| BiRefNet @884af709e9 | birefnet; lucida | vision contracts | P7 | ✅ CLI/API | [vision](MODEL_STATUS_VISION.md#birefnet) (CPU and CUDA parity on both files; slow on CUDA) |
-| BiRefNet-v2 @cdde562a53 | dis5k, cod, hrsod, lite-dis5k (bf16) | DINOv3 backbone (`Vision/Dinov3`), new decoder | P7 | CLI/API | Not started: a new network, not a BiRefNet v1 variant |
+| BiRefNet @884af709e9 | birefnet; lucida | vision contracts | P7 | ✅ CLI/API | [vision](MODEL_STATUS_VISION.md#birefnet) (CPU and CUDA parity on both files, `birefnet` on Vulkan too) |
+| BiRefNet-v2 @cdde562a53 | dis5k, cod, hrsod, lite-dis5k (bf16) | DINOv3 backbone (`Vision/Dinov3`), new decoder | P7 | 🟡 CLI/API | [vision](MODEL_STATUS_VISION.md#birefnet-v2) (dis5k and lite-dis5k on real weights; cod and hrsod by header only) |
 | mediapipe @f787efc1ad | face detector fp32 | vision contracts | P7 | ✅ CLI/API | — |
 | marigold-v2-0 @c304e4370a | Qwen-Image-Edit-2509 int8; albedo, depth, normals × (LoRA + embedding + VAE) | vision contracts | P7 | ✅ CLI/API | — (Edit-2511 int8 verified) |
 | SDPose @acb43fbe81 | wholebody; rt_detr_v4-x-hgnet fp16/fp32 | SD2 path, HGNetv2 backbone, vision contracts | P7 | ✅ CLI/API | — |

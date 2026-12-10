@@ -22,25 +22,44 @@ public sealed class Flux2CheckpointConverter(int hiddenSize, int mlpInner)
     private readonly int _mlpInner = mlpInner;
 
     /// <summary>Converts a transformer-only single-file Flux.2 checkpoint (BFL format) into the canonical key layout consumed by <see cref="Flux2Transformer"/>.</summary>
-    public Dictionary<string, Tensor> ConvertTransformer(IReadOnlyDictionary<string, Tensor> allWeights)
+    /// <param name="allWeights">The checkpoint's tensors; they stay the caller's.</param>
+    /// <param name="prepare">Applied to each tensor just before it is converted (a dtype cast); it returns its argument or a fresh tensor.
+    /// A fresh one that only fed a split is freed at once, so the load peaks at the converted weights alone: 7.2 GiB for Klein 4B, where
+    /// leaving the fused copies to the garbage collector peaked at 12.0.</param>
+    public Dictionary<string, Tensor> ConvertTransformer(IReadOnlyDictionary<string, Tensor> allWeights, Func<Tensor, Tensor>? prepare = null)
     {
         CheckpointConvertUtils.RequireFoldedCompanions(allWeights, nameof(Flux2CheckpointConverter));
         if (IsDiffusersLayout(allWeights.Keys))
-            return ConvertDiffusersTransformer(allWeights);
-        Dictionary<string, Tensor> output = new(allWeights.Count + 100);
-
-        foreach (KeyValuePair<string, Tensor> kvp in allWeights)
+            return ConvertEach(allWeights, prepare, ConvertDiffusersKey);
+        return ConvertEach(allWeights, prepare, (key, tensor, output) =>
         {
-            string key = kvp.Key;
-            Tensor tensor = kvp.Value;
-
             // Strip optional BFL prefix
             if (key.StartsWith("model.diffusion_model.", StringComparison.Ordinal))
                 key = key["model.diffusion_model.".Length..];
-
             ConvertKey(key, tensor, output);
-        }
+        });
+    }
 
+    private static Dictionary<string, Tensor> ConvertEach(IReadOnlyDictionary<string, Tensor> allWeights, Func<Tensor, Tensor>? prepare,
+        Action<string, Tensor, Dictionary<string, Tensor>> convert)
+    {
+        Dictionary<string, Tensor> output = new(allWeights.Count + 100);
+        foreach ((string key, Tensor stored) in allWeights)
+        {
+            Tensor tensor = prepare is null ? stored : prepare(stored);
+            try
+            {
+                convert(key, tensor, output);
+            }
+            catch
+            {
+                if (!ReferenceEquals(tensor, stored))
+                    tensor.Dispose();
+                throw;
+            }
+            if (!ReferenceEquals(tensor, stored) && !output.Values.Any(kept => ReferenceEquals(kept, tensor)))
+                tensor.Dispose();
+        }
         return output;
     }
 
@@ -60,36 +79,29 @@ public sealed class Flux2CheckpointConverter(int hiddenSize, int mlpInner)
     /// projections split: a single block's <c>attn.to_qkv_mlp_proj</c> (BFL's <c>linear1</c>, same row order) and a
     /// double block's <c>ff.linear_in</c> / <c>ff_context.linear_in</c> (the fused SwiGLU input). The final layer is
     /// already in diffusers' [scale, shift] order, so unlike BFL's it is not swapped.</summary>
-    private Dictionary<string, Tensor> ConvertDiffusersTransformer(IReadOnlyDictionary<string, Tensor> allWeights)
+    private void ConvertDiffusersKey(string key, Tensor tensor, Dictionary<string, Tensor> output)
     {
-        Dictionary<string, Tensor> output = new(allWeights.Count + 100);
-        foreach (KeyValuePair<string, Tensor> kvp in allWeights)
+        int fusedSingle = key.IndexOf(".attn.to_qkv_mlp_proj.", StringComparison.Ordinal);
+        if (key.StartsWith("single_transformer_blocks.", StringComparison.Ordinal) && fusedSingle > 0)
         {
-            string key = kvp.Key;
-            Tensor tensor = kvp.Value;
-            int fusedSingle = key.IndexOf(".attn.to_qkv_mlp_proj.", StringComparison.Ordinal);
-            if (key.StartsWith("single_transformer_blocks.", StringComparison.Ordinal) && fusedSingle > 0)
-            {
-                string prefix = key[..fusedSingle];
-                if (key.EndsWith(".weight", StringComparison.Ordinal))
-                    SplitSingleLinear1Weight(tensor, prefix, output);
-                else if (key.EndsWith(".bias", StringComparison.Ordinal))
-                    SplitSingleLinear1Bias(tensor, prefix, output);
-                continue;
-            }
-            if (key.StartsWith("transformer_blocks.", StringComparison.Ordinal)
-                && (key.Contains(".ff.linear_in.", StringComparison.Ordinal) || key.Contains(".ff_context.linear_in.", StringComparison.Ordinal)))
-            {
-                int ffAt = key.IndexOf(".ff", StringComparison.Ordinal);
-                int nameEnd = key.IndexOf(".linear_in.", ffAt, StringComparison.Ordinal);
-                string prefix = key[..ffAt];
-                string ffName = key[(ffAt + 1)..nameEnd];
-                SplitSwiGluLinearIn(tensor, prefix, ffName, output, hasBias: key.EndsWith(".bias", StringComparison.Ordinal));
-                continue;
-            }
-            output[key] = tensor;
+            string prefix = key[..fusedSingle];
+            if (key.EndsWith(".weight", StringComparison.Ordinal))
+                SplitSingleLinear1Weight(tensor, prefix, output);
+            else if (key.EndsWith(".bias", StringComparison.Ordinal))
+                SplitSingleLinear1Bias(tensor, prefix, output);
+            return;
         }
-        return output;
+        if (key.StartsWith("transformer_blocks.", StringComparison.Ordinal)
+            && (key.Contains(".ff.linear_in.", StringComparison.Ordinal) || key.Contains(".ff_context.linear_in.", StringComparison.Ordinal)))
+        {
+            int ffAt = key.IndexOf(".ff", StringComparison.Ordinal);
+            int nameEnd = key.IndexOf(".linear_in.", ffAt, StringComparison.Ordinal);
+            string prefix = key[..ffAt];
+            string ffName = key[(ffAt + 1)..nameEnd];
+            SplitSwiGluLinearIn(tensor, prefix, ffName, output, hasBias: key.EndsWith(".bias", StringComparison.Ordinal));
+            return;
+        }
+        output[key] = tensor;
     }
 
     private void ConvertKey(string bflKey, Tensor tensor, Dictionary<string, Tensor> output)

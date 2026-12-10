@@ -64,7 +64,30 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 "Not a MiniMax-H3 video VAE encoder: 'encoder.conv_in.weight', 'encoder.conv_out.weight' and "
                 + "'quant_conv.weight' are all required.");
         }
-        _convIn = Conv(weights, "encoder.conv_in", padT: 1, padH: 1, padW: 1);
+        // Each convolution holds its own weight copies. When one fails to build, the ones built before it are not yet all
+        // reachable from the fields Dispose walks (a block or stage is stored only once complete), so they are released here.
+        List<CausalConv3d> built = [];
+        try
+        {
+            LoadConvolutions(weights, built);
+        }
+        catch
+        {
+            foreach (CausalConv3d conv in built)
+            {
+                conv.Dispose();
+            }
+            _convIn = null;
+            _stages = [];
+            _convOut = null;
+            _quantConv = null;
+            throw;
+        }
+    }
+
+    private void LoadConvolutions(IReadOnlyDictionary<string, Tensor> weights, List<CausalConv3d> built)
+    {
+        _convIn = Conv(built, weights, "encoder.conv_in", padT: 1, padH: 1, padW: 1);
 
         int stageCount = _config.EncoderChannelMult.Length;
         _stages = new Stage[stageCount];
@@ -80,10 +103,10 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                     Norm1Bias = Require(weights, $"{p}.norm1.bias"),
                     Norm2Weight = Require(weights, $"{p}.norm2.weight"),
                     Norm2Bias = Require(weights, $"{p}.norm2.bias"),
-                    Conv1 = Conv(weights, $"{p}.conv1", padT: 1, padH: 1, padW: 1),
-                    Conv2 = Conv(weights, $"{p}.conv2", padT: 1, padH: 1, padW: 1),
+                    Conv1 = Conv(built, weights, $"{p}.conv1", padT: 1, padH: 1, padW: 1),
+                    Conv2 = Conv(built, weights, $"{p}.conv2", padT: 1, padH: 1, padW: 1),
                     NinShortcut = weights.ContainsKey($"{p}.nin_shortcut.weight")
-                        ? Conv(weights, $"{p}.nin_shortcut", padT: 0, padH: 0, padW: 0) : null,
+                        ? Conv(built, weights, $"{p}.nin_shortcut", padT: 0, padH: 0, padW: 0) : null,
                 };
             }
             int spaceStride = _config.EncoderSpaceDown[i], timeStride = _config.EncoderTimeDown[i];
@@ -94,7 +117,7 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
                 // The stage downsamples only when a stride actually reduces something; the reference gates on the
                 // product, so a 1x1 stage carries no downsample weights at all.
                 Downsample = spaceStride * timeStride > 1
-                    ? Conv(weights, $"encoder.down.{i}.downsample.conv", padT: 1, padH: 0, padW: 0,
+                    ? Conv(built, weights, $"encoder.down.{i}.downsample.conv", padT: 1, padH: 0, padW: 0,
                         strideT: timeStride, strideH: spaceStride, strideW: spaceStride)
                     : null,
             };
@@ -102,8 +125,8 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
 
         _normOutWeight = Require(weights, "encoder.norm_out.weight");
         _normOutBias = Require(weights, "encoder.norm_out.bias");
-        _convOut = Conv(weights, "encoder.conv_out", padT: 1, padH: 1, padW: 1);
-        _quantConv = Conv(weights, "quant_conv", padT: 0, padH: 0, padW: 0);
+        _convOut = Conv(built, weights, "encoder.conv_out", padT: 1, padH: 1, padW: 1);
+        _quantConv = Conv(built, weights, "quant_conv", padT: 0, padH: 0, padW: 0);
     }
 
     /// <summary>Every encoder tensor, for GPU preloading.</summary>
@@ -800,11 +823,16 @@ public sealed unsafe class MiniMaxH3VideoVaeEncoder : IDisposable
         return outT;
     }
 
-    private static CausalConv3d Conv(IReadOnlyDictionary<string, Tensor> weights, string prefix,
-        int padT, int padH, int padW, int strideT = 1, int strideH = 1, int strideW = 1) =>
-        new CausalConv3d(Require(weights, $"{prefix}.weight"),
+    /// <summary>One convolution of the checkpoint, recorded in <paramref name="built"/> so a failed load can release it.</summary>
+    private static CausalConv3d Conv(List<CausalConv3d> built, IReadOnlyDictionary<string, Tensor> weights, string prefix,
+        int padT, int padH, int padW, int strideT = 1, int strideH = 1, int strideW = 1)
+    {
+        CausalConv3d conv = new CausalConv3d(Require(weights, $"{prefix}.weight"),
             weights.TryGetValue($"{prefix}.bias", out Tensor? bias) ? bias : null, strideT, strideH, strideW, padT,
             padH, padW, replicateFirstPad: false, causal: true, spatialReflectPad: padH > 0 || padW > 0);
+        built.Add(conv);
+        return conv;
+    }
 
     private static Tensor Require(IReadOnlyDictionary<string, Tensor> weights, string key) =>
         weights.TryGetValue(key, out Tensor? t) ? t

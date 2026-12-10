@@ -13,6 +13,7 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Vision.Codec;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -220,6 +221,41 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
         report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
         output.WriteLine(report.ToString());
         if (outPath is not null) File.WriteAllText(outPath, report.ToString());
+
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    /// <summary>An image question through <see cref="ITextService"/>, the route the CLI's <c>-i</c> and the API's image parts take: the mmproj
+    /// beside the GGUF must have loaded and the reply must not be empty; with <c>QWEN4_IMAGE_EXPECT</c> it must also contain that text.
+    /// <c>QWEN4_IMAGE</c> is a PNG; <c>QWEN4_IMAGE_OUT</c> receives the report.</summary>
+    [Qwen4RealWeightsFact(needsProbePrompt: false, requiredVariable: "QWEN4_IMAGE")]
+    public async Task ImageChat_ThroughTextService_AnswersAboutTheImage()
+    {
+        LoadInfo load = await loaded.EnsureLoadedAsync();
+        int maxTokens = ReadPositive("QWEN4_CHAT_TOKENS", DefaultChatTokens);
+        string imagePath = Environment.GetEnvironmentVariable("QWEN4_IMAGE") ?? throw new InvalidOperationException("QWEN4_IMAGE is unset.");
+        DecodedPng png = PngDecoder.DecodeWithAlpha(File.ReadAllBytes(imagePath));
+        ImageData image = new() { Rgb = png.Rgb, Width = png.Width, Height = png.Height };
+        string? vision = loaded.Slot().VisionPath;
+        StringBuilder report = new();
+        report.AppendLine($"Qwen4 image chat through TextService on {load.Device} with tower '{(vision is null ? "none" : Path.GetFileName(vision))}'; "
+            + $"image {Path.GetFileName(imagePath)} {png.Width}x{png.Height}");
+        List<string> failures = [];
+        if (vision is null) failures.Add("no mmproj sidecar loaded beside the GGUF");
+        else
+        {
+            TextMessage question = new() { Role = TextRole.User, Content = "What is in this image? Answer in one sentence.", Images = [image] };
+            TextResult answer = await Ask(load, maxTokens, report, failures, "image, thinking off", [question], thinking: false);
+            if (Environment.GetEnvironmentVariable("QWEN4_IMAGE_EXPECT") is { Length: > 0 } expect
+                && !answer.Text.Contains(expect, StringComparison.OrdinalIgnoreCase))
+            {
+                failures.Add($"the reply does not mention '{expect}'");
+            }
+        }
+        report.AppendLine(GpuMemory.Query());
+        report.AppendLine(failures.Count == 0 ? "checks: all passed" : "checks failed: " + string.Join("; ", failures));
+        output.WriteLine(report.ToString());
+        if (ResolveOutput("QWEN4_IMAGE_OUT") is { } outPath) File.WriteAllText(outPath, report.ToString());
 
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
@@ -574,13 +610,20 @@ public sealed class Qwen4RealWeightsGpuTests(Qwen4RealWeightsGpuTests.LoadedMode
 }
 
 /// <summary>Skipped (never passed) unless QWEN4_GGUF_PATH names an existing file and, for the probe, a prompt is set, and for a fact that names
-/// one, its input variable. With <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> a missing input fails the fact instead. It does not check for a CUDA
-/// device: on the default device, <c>cuda:0</c>, the load fails without one.</summary>
+/// one, its input variable names an existing file. With <c>HARTSY_REQUIRE_REAL_WEIGHTS=1</c> missing weights or a missing probe prompt fail the
+/// fact instead; a fact's own input file still skips it, since a run that sets no image or reference did not ask for that fact. It does not check
+/// for a CUDA device: on the default device, <c>cuda:0</c>, the load fails without one.</summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
 internal sealed class Qwen4RealWeightsFactAttribute : FactAttribute
 {
     public Qwen4RealWeightsFactAttribute(bool needsProbePrompt, string? requiredVariable = null)
     {
+        string? input = requiredVariable is null ? null : Environment.GetEnvironmentVariable(requiredVariable);
+        if (requiredVariable is not null && (string.IsNullOrWhiteSpace(input) || !File.Exists(input)))
+        {
+            Skip = $"SKIPPED: {requiredVariable} is unset or not an existing file; this fact did not run.";
+            return;
+        }
         if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") == "1") return;
         string? path = Environment.GetEnvironmentVariable("QWEN4_GGUF_PATH");
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
@@ -588,7 +631,5 @@ internal sealed class Qwen4RealWeightsFactAttribute : FactAttribute
         else if (needsProbePrompt && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_FORCE_FROM"))
             && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_IDS")) && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("QWEN4_IDS_FILE")))
             Skip = "SKIPPED: set QWEN4_IDS, QWEN4_IDS_FILE or QWEN4_FORCE_FROM to run the probe; the real-weight probe did not run.";
-        else if (requiredVariable is not null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(requiredVariable)))
-            Skip = $"SKIPPED: set {requiredVariable} to run this fact; it did not run.";
     }
 }
