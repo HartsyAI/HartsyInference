@@ -145,6 +145,7 @@ public static class NormKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void AdaInstanceNorm1d(Tensor output, Tensor input, Tensor gamma, Tensor beta, float eps)
     {
+        CpuF32Operands.Require(nameof(AdaInstanceNorm1d), output, input, gamma, beta);
         if (input.Shape.Rank != 3) throw new ArgumentException($"AdaInstanceNorm1d expects rank-3 input [B,C,T], got {input.Shape}.");
         int batch = (int)input.Shape[0];
         int channels = (int)input.Shape[1];

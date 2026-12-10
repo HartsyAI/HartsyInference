@@ -341,6 +341,7 @@ public sealed partial class CpuBackend : IBackend
     public void Fill(Tensor tensor, float value)
     {
         ThrowIfDisposed();
+        CpuF32Operands.Require(nameof(Fill), tensor, tensor);
         Span<float> span = tensor.AsSpan<float>();
         span.Fill(value);
     }

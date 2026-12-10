@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Contracts;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Backends.Decode;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Tensors;
@@ -43,7 +44,7 @@ public static unsafe class QkvDecodeReference
         float[] values = new float[heads * d];
         new ReadOnlySpan<float>((float*)section.Tensor.DataPointer + section.Offset, values.Length).CopyTo(values);
         if (norm == QkvNormKind.None) return values;
-        float* w = (float*)weight!.DataPointer;
+        float* w = (float*)CpuF32Weights.Of(weight!).DataPointer;
         int rowWidth = norm == QkvNormKind.PerHead ? d : values.Length;
         for (int row = 0; row < values.Length / rowWidth; row++)
         {

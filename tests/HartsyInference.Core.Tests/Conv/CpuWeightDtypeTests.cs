@@ -108,6 +108,68 @@ public sealed class CpuWeightDtypeTests
         }
     }
 
+    /// <summary>The remaining host kernels: each reads or writes one of these operands as floats.</summary>
+    [Theory]
+    [InlineData("BatchedMatMul")]
+    [InlineData("Attention")]
+    [InlineData("AdaInstanceNorm1d")]
+    [InlineData("Stft")]
+    [InlineData("Prelu")]
+    [InlineData("Fill")]
+    [InlineData("CastToF16")]
+    [InlineData("CastToF32")]
+    [InlineData("ChwF32ToHwcU8")]
+    [InlineData("QkvSplitNorm")]
+    [InlineData("QkvSplitNormHeadMajor")]
+    public void TheOtherHostKernelsRefuse16BitOperands(string op)
+    {
+        using CpuBackend cpu = new();
+        IBackend backend = cpu;
+        using Tensor x = Random(1, 1, 4, 4, 4), y = Random(2, 1, 4, 4, 4), narrow = x.CastTo(DType.BF16), weight = Random(3, 4);
+        using Tensor seq = Random(1, 1, 4, 16), seqOut = new(seq.Shape, DType.F32), narrowSeq = seq.CastTo(DType.BF16);
+        using Tensor packed = Random(1, 1, 4, 24), gamma = Random(2, 1, 4);
+        using Tensor q = new(new TensorShape([1L, 4, 8]), DType.F32), k = new(q.Shape, DType.F32), v = new(q.Shape, DType.BF16);
+        using Tensor heads = new(new TensorShape([1L, 2, 4, 4]), DType.F32), narrowHeads = new(heads.Shape, DType.BF16);
+
+        Exception? refusal = Record.Exception(() =>
+        {
+            switch (op)
+            {
+                case "BatchedMatMul": backend.BatchedMatMul(seqOut, narrowSeq, seq); break;
+                case "Attention": backend.ScaledDotProductAttention(x, y, narrow, y, null, 1); break;
+                case "AdaInstanceNorm1d": backend.AdaInstanceNorm1d(seqOut, narrowSeq, gamma, gamma, 1e-5f); break;
+                case "Stft": backend.Stft(x, narrowSeq, 4, 4, weight); break;
+                case "Prelu": backend.Prelu(seqOut, narrowSeq, weight); break;
+                case "Fill": backend.Fill(narrow, 1); break;
+                case "CastToF16": backend.CastToF16(x, narrow); break;
+                case "CastToF32": backend.CastToF32(narrow, x); break;
+                case "ChwF32ToHwcU8": backend.ChwF32ToHwcU8(new Tensor(new TensorShape([1L, 4, 4, 3]), DType.U8), narrow); break;
+                case "QkvSplitNorm": backend.QkvSplitNorm(q, k, v, packed, weight, weight, 1e-6f); break;
+                case "QkvSplitNormHeadMajor": backend.QkvSplitNormHeadMajor(heads, heads, narrowHeads, packed, weight, weight, 1e-6f); break;
+            }
+        });
+
+        Assert.True(refusal is ArgumentException or NotSupportedException, $"{op}: {refusal?.ToString() ?? "no error"}");
+        Assert.Contains("F32", refusal!.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>The fused QKV split norms its rows with stored weights, which may be 16-bit.</summary>
+    [Fact]
+    public void TheFusedQkvSplitTakes16BitNormWeights()
+    {
+        using CpuBackend backend = new();
+        using Tensor packed = Random(1, 1, 4, 24), stored = Random(2, 4).CastTo(DType.BF16), widened = stored.CastTo(DType.F32);
+        float[] expected = Split(widened), actual = Split(stored);
+        Assert.Equal(expected, actual);
+
+        float[] Split(Tensor weight)
+        {
+            using Tensor q = new(new TensorShape([1L, 4, 8]), DType.F32), k = new(q.Shape, DType.F32), v = new(q.Shape, DType.F32);
+            ((IBackend)backend).QkvSplitNorm(q, k, v, packed, weight, weight, 1e-6f);
+            return [.. q.AsReadOnlySpan<float>(), .. k.AsReadOnlySpan<float>(), .. v.AsReadOnlySpan<float>()];
+        }
+    }
+
     [Fact]
     public void AWeightIsConvertedOnceAndItsCopyDiesWithIt()
     {

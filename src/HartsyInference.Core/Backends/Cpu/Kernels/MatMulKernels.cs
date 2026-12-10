@@ -299,6 +299,7 @@ public static class MatMulKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe void BatchedMatMul(Tensor output, Tensor a, Tensor b)
     {
+        CpuF32Operands.Require(nameof(BatchedMatMul), output, a, b);
         long batchSize = a.Shape[0];
         long M = a.Shape[1];
         long K = a.Shape[2];
