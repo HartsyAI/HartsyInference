@@ -1,4 +1,4 @@
-"""Offline reference dump for the C# BiRefNet-matting port (never imported by engine code).
+"""Offline reference dump for the C# BiRefNet port: matting, general and Lucida (never imported by engine code).
 
 Runs the upstream PyTorch model at the pinned revision and writes one safetensors file holding the input pixels,
 the normalized network input, the logits, the 8-bit matte the upstream usage snippet produces, and a few stage taps.
@@ -10,12 +10,22 @@ Run with isolated mode so nothing in the working directory or the user site shad
 
 <code-dir>/birefnet_pkg/ must hold the pinned ``birefnet.py`` and ``BiRefNet_config.py`` (plus an empty __init__.py),
 fetched from huggingface.co/ZhengPeng7/BiRefNet-matting at revision eccde0a8cbdce7ac5fecfeb06340fe7b949e85d9.
+The same file runs every v1 Swin-L checkpoint (ZhengPeng7/BiRefNet and egeorcun/lucida differ from it in comments only):
+
+    birefnet          9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154
+    birefnet-lucida   a43e3dd84cbe84db76bd2015ef8f7034c9503c50d9b56fa2155803b69bd2f408
+
+``--image`` uses a photo instead of the synthetic scene. F16 checkpoints are widened to F32 first. ``--device cuda`` also prints
+forward times and peak memory. Where timm or kornia is not installed, stand-ins cover the names the module imports: stochastic
+depth (the identity in eval mode), weight initialisation (overwritten by the checkpoint) and the training-only Laplacian.
 """
 
 import argparse
 import hashlib
 import os
 import sys
+import time
+import types
 
 import numpy as np
 import torch
@@ -47,6 +57,42 @@ def synthetic_scene(width: int, height: int) -> np.ndarray:
     return np.clip(np.round(scene), 0, 255).astype(np.uint8)
 
 
+def stand_in_missing_imports() -> None:
+    """Registers inference-neutral stand-ins for timm.layers and kornia.filters when they are not installed."""
+    from transformers import PreTrainedModel  # noqa: F401  # looks timm up when imported, so it goes before the stand-ins
+
+    try:
+        import timm.layers  # noqa: F401
+    except ImportError:
+        class DropPath(torch.nn.Module):
+            def __init__(self, drop_prob=0.0):
+                super().__init__()
+
+            def forward(self, x):
+                if self.training:
+                    raise RuntimeError("the DropPath stand-in only covers eval mode")
+                return x
+
+        layers = types.ModuleType("timm.layers")
+        layers.DropPath = DropPath
+        layers.to_2tuple = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)
+        layers.trunc_normal_ = torch.nn.init.trunc_normal_
+        sys.modules["timm"] = types.ModuleType("timm")
+        sys.modules["timm.layers"] = layers
+        print("timm is not installed: using the eval-mode stand-ins")
+    try:
+        import kornia.filters  # noqa: F401
+    except ImportError:
+        def laplacian(*_args, **_kwargs):
+            raise RuntimeError("laplacian is training-only")
+
+        filters = types.ModuleType("kornia.filters")
+        filters.laplacian = laplacian
+        sys.modules["kornia"] = types.ModuleType("kornia")
+        sys.modules["kornia.filters"] = filters
+        print("kornia is not installed: using the training-only stand-in")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--code-dir", required=True)
@@ -55,12 +101,15 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
+    parser.add_argument("--image", help="a photo to use instead of the synthetic scene")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     args = parser.parse_args()
 
     actual = sha256_of(args.weights)
     if actual != args.sha256:
         sys.exit(f"weights sha256 {actual} does not match the pinned {args.sha256}")
 
+    stand_in_missing_imports()
     sys.path.insert(0, args.code_dir)
     from birefnet_pkg.birefnet import BiRefNet  # the pinned upstream module
 
@@ -70,19 +119,21 @@ def main() -> None:
     missing, unexpected = model.load_state_dict(state, strict=False)
     if missing or unexpected:
         sys.exit(f"state dict mismatch: missing={missing[:8]} unexpected={unexpected[:8]}")
-    model = model.float().eval()
+    model = model.float().eval().to(args.device)
 
-    rgb = synthetic_scene(args.width, args.height)
+    if args.image:
+        rgb = np.asarray(Image.open(args.image).convert("RGB"), dtype=np.uint8)
+    else:
+        rgb = synthetic_scene(args.width, args.height)
     image = Image.fromarray(rgb)
 
     taps = {}
     bb_outputs = []
     model.bb.register_forward_hook(lambda m, i, o: bb_outputs.append([t.detach().clone() for t in o]))
     model.squeeze_module.register_forward_hook(lambda m, i, o: taps.__setitem__("squeeze_out", o.detach().clone()))
-    model.decoder.decoder_block4.register_forward_hook(
-        lambda m, i, o: taps.__setitem__("decoder_block4_out", o.detach().clone()))
-    model.decoder.decoder_block1.register_forward_hook(
-        lambda m, i, o: taps.__setitem__("decoder_block1_out", o.detach().clone()))
+    for level in (4, 3, 2, 1):
+        getattr(model.decoder, f"decoder_block{level}").register_forward_hook(
+            lambda m, i, o, name=f"decoder_block{level}_out": taps.__setitem__(name, o.detach().clone()))
 
     transform_image = transforms.Compose([
         transforms.Resize((1024, 1024)),
@@ -90,8 +141,20 @@ def main() -> None:
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])
     pixels = transform_image(image).unsqueeze(0)
-    outputs = model(pixels)
-    logits = outputs[-1] if isinstance(outputs, list) else outputs
+    if args.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    device_pixels = pixels.to(args.device)
+    for run in range(4 if args.device == "cuda" else 1):
+        bb_outputs.clear()
+        started = time.perf_counter()
+        outputs = model(device_pixels)
+        if args.device == "cuda":
+            torch.cuda.synchronize()
+        print(f"forward {run}: {time.perf_counter() - started:.3f} s")
+    if args.device == "cuda":
+        print(f"peak allocated {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB, "
+              f"reserved {torch.cuda.max_memory_reserved() / 2**20:.0f} MiB")
+    logits = (outputs[-1] if isinstance(outputs, list) else outputs).cpu()
     preds = logits.sigmoid()
     mask = transforms.ToPILImage()(preds[0].squeeze())
     mask = mask.resize(image.size)
@@ -106,9 +169,9 @@ def main() -> None:
     # The bb hook fires once for the full-resolution pass and then once for the half-resolution pass.
     for pass_name, outputs in zip(["full", "half"], bb_outputs[:2]):
         for stage, feature in enumerate(outputs):
-            tensors[f"bb_{pass_name}_{stage}"] = feature.contiguous()
+            tensors[f"bb_{pass_name}_{stage}"] = feature.cpu().contiguous()
     for name, value in taps.items():
-        tensors[name] = value.contiguous()
+        tensors[name] = value.cpu().contiguous()
 
     os.makedirs(args.out, exist_ok=True)
     out_path = os.path.join(args.out, "reference.safetensors")
