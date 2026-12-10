@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.RegularExpressions;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
@@ -187,7 +186,7 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
         {
             Assert.Throws<OperationCanceledException>(() =>
                 recipe.Generate(request, Settings(), progress: null, source.Token));
-            List<string> leaks = Leaks(probe);
+            List<string> leaks = probe.Leaks();
             Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
         }
         Assert.Equal(warm + 3, recipe.TextEncodes);
@@ -210,15 +209,15 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
 
         using (TensorFaultProbe probe = new()
         {
-            // The first tensor the encoder makes once the encode ahead has started (the second encode of this request).
-            FailWhen = (creation, _) => creation && recipe.TextEncodes == start + 2
-                && new StackTrace(false).ToString().Contains("MiniMaxH3TextEncoder", StringComparison.Ordinal),
+            // The first tensor made once the encode ahead has started (the counter moves just before each encode runs, and
+            // this is the request's second), which is the encoder's own. No call-stack match: inlining differs by platform.
+            FailWhen = (creation, _) => creation && recipe.TextEncodes == start + 2,
         })
         {
             Assert.Throws<InjectedTensorFault>(() =>
                 recipe.Generate(request, Settings(), progress: null, CancellationToken.None));
             Assert.NotNull(probe.FaultSite);
-            List<string> leaks = Leaks(probe);
+            List<string> leaks = probe.Leaks();
             Assert.True(leaks.Count == 0, string.Join(Environment.NewLine, leaks));
         }
 
@@ -278,11 +277,6 @@ public sealed class MiniMaxH3ChainPromptCacheTests(ITestOutputHelper output)
     }
 
     internal sealed record Run(byte[] Frames, List<string> Lines, int Encodes, int EncoderResidencies);
-
-    /// <summary>The probe's leaks less one that predates this change and occurs on every vision encode, chained or not:
-    /// <c>Qwen3VlVisionEncoder.Reshape2dTo3d</c> copies the patches into a new tensor that <c>Forward</c> never disposes.</summary>
-    private static List<string> Leaks(TensorFaultProbe probe) =>
-        [.. probe.Leaks().Where(static leak => !leak.Contains("Qwen3VlVisionEncoder.Reshape2dTo3d", StringComparison.Ordinal))];
 
     private static byte[] Frames(VideoGenerationResult result) => [.. result.Frames.SelectMany(static frame => frame.Rgb)];
 
