@@ -22,13 +22,14 @@ public readonly record struct TextTensorInfo(string Name, DType DType, long Elem
 /// (<c>*_exps</c>) are counted apart from the dense weights; and when the load keeps its fused projection copies (q|k|v and the dense
 /// FFN's gate|up) beside the originals, those tensors are counted twice. It is an estimate for a planning decision, so it rounds
 /// toward needing more. Known overestimates: the KV cache is sized for full attention on every layer (qwen4exp counts only its
-/// full-attention layers), so a sliding-window or other hybrid model needs less than it reads; and a per-layer array of KV head counts falls back to the query head count. Either can
-/// refuse a forced <c>gpu</c> placement that would have fit.
+/// full-attention layers), so a sliding-window or other hybrid model needs less than it reads; and a per-layer array of KV head counts
+/// falls back to the query head count. Either can refuse a forced <c>gpu</c> placement that would have fit.
 /// </remarks>
 public static class TextPlacementDemandReader
 {
-    /// <summary>The key <see cref="FromHeader"/> asks for the qwen4exp indexer group size, which the GGUF stores per layer.</summary>
-    public const string Qwen4CompressRatioKey = "attention.indexer.compress_ratio";
+    /// <summary>The key <see cref="FromHeader"/> asks for the qwen4exp indexer group size, which the GGUF stores per layer: not a GGUF key,
+    /// only the signal <see cref="FromGguf"/>'s lookup answers from <see cref="Qwen4Config.GgufIndexerCompressRatio"/>.</summary>
+    internal const string Qwen4CompressRatioKey = "attention.indexer.compress_ratio";
 
     /// <summary>Reads the header of the GGUF at <paramref name="path"/>.</summary>
     /// <param name="path">The checkpoint.</param>
