@@ -18,6 +18,7 @@ using HartsyInference.Vision.Codec;
 using HartsyInference.WorldViewer;
 using HartsyInference.WorldViewer.Avalonia;
 using HartsyInference.Core.Memory.Vram;
+using Spectre.Console;
 
 namespace HartsyInference.Cli.Dispatch;
 
@@ -165,7 +166,16 @@ public static class GenerationDispatch
         File.WriteAllText(path, sb.ToString());
     }
 
-    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path.</summary>
+    /// <summary>Turns a stream's failed end into the exception the one-shot path would have thrown, so the CLI reports it and exits non-zero:
+    /// an error (a refusal included) as <see cref="InvalidOperationException"/> with the engine's message, a cancellation as <see cref="OperationCanceledException"/>.</summary>
+    internal static void ThrowIfFailed(StopReason stop, string? message)
+    {
+        if (stop == StopReason.Error) throw new InvalidOperationException(string.IsNullOrEmpty(message) ? "Text generation failed." : message);
+        if (stop == StopReason.Cancelled) throw new OperationCanceledException();
+    }
+
+    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path. A streamed reply prints the
+    /// model's reasoning dimmed under a <c>thinking</c> rule, then the answer under an <c>answer</c> rule; <c>--hide-thinking</c> prints the answer only.</summary>
     private static async Task<GeneratedArtifact> TextAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
     {
@@ -239,11 +249,28 @@ public static class GenerationDispatch
         }
         else
         {
+            // Piped output carries the answer only, so the reasoning never mixes into it.
+            bool showThinking = !parameters.GetBool("hide-thinking", false) && !Console.IsOutputRedirected;
+            bool inThinking = false;
             await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, request, cancel).ConfigureAwait(false))
             {
                 switch (chunk.Kind)
                 {
+                    case TextChunkKind.Reasoning when chunk.Text is { Length: > 0 } thought:
+                        if (pieces++ == 0) decodeClock.Start();
+                        if (!showThinking) break;
+                        if (!inThinking) AnsiConsole.Write(new Rule("[grey]thinking[/]").LeftJustified().RuleStyle("grey"));
+                        inThinking = true;
+                        // Model text goes through Spectre escaped: a bracket in it is not markup.
+                        AnsiConsole.Markup($"[dim]{Markup.Escape(thought)}[/]");
+                        break;
                     case TextChunkKind.Chunk when chunk.Text is { Length: > 0 } piece:
+                        if (inThinking)
+                        {
+                            Console.WriteLine();
+                            AnsiConsole.Write(new Rule("[grey]answer[/]").LeftJustified().RuleStyle("grey"));
+                            inThinking = false;
+                        }
                         text.Append(piece);
                         Console.Write(piece);
                         if (pieces++ == 0) decodeClock.Start();
@@ -253,12 +280,15 @@ public static class GenerationDispatch
                         text.Append(chunk.Text);
                         break;
                     case TextChunkKind.StopReason when chunk.Stop is { } reason:
+                        ThrowIfFailed(reason, chunk.Text);
                         stop = reason;
                         break;
                     default:
                         break;
                 }
             }
+            // A stream that ends inside the reasoning leaves the line open.
+            if (inThinking) Console.WriteLine();
         }
 
         GeneratedArtifact artifact = new GeneratedArtifact
@@ -1606,6 +1636,10 @@ public static class GenerationDispatch
             {
                 extra[key] = value;
             }
+        }
+        if (parameters.GetStringOrNull("snapback") is { Length: > 0 } snapback)
+        {
+            extra[HartsyInference.Engine.Features.RequestExtras.EditSnapback] = snapback;
         }
         if (parameters.GetStringOrNull("reference-kv-cache") is { Length: > 0 } kvCache)
         {

@@ -1,5 +1,4 @@
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Vision.Annotators;
 
@@ -62,20 +61,10 @@ internal sealed class BiRefNetAspp
     /// constant.</summary>
     private Tensor GlobalPoolBranch(IBackend backend, Tensor x, int h, int w)
     {
-        int channels = (int)x.Shape[1], positions = h * w;
-        using Tensor average = new(new TensorShape(1, positions), DType.F32);
-        average.AsSpan<float>().Fill(1f / positions);
-        using Tensor planes = new(new TensorShape(channels, positions), DType.F32);
-        backend.CopyStrided(planes, x, StridedCopySpec.Gather(StridedView.Of(planes.Shape)));
-        Tensor mean = new(new TensorShape(channels, 1), DType.F32);
-        backend.Linear(mean, planes, average, null);
-        mean = mean.IntoShape(new TensorShape(1, channels));
+        using Tensor mean = BiRefNetOps.GlobalMean(backend, x);
         using Tensor projected = new(new TensorShape(1, BranchChannels), DType.F32);
         backend.Linear(projected, mean, _poolW!, _poolB);
-        mean.Dispose();
         using Tensor activated = BiRefNetOps.Relu(backend, projected);
-        Tensor pooled = new(new TensorShape(1, BranchChannels, h, w), DType.F32);
-        backend.CopyStrided(pooled, activated, StridedCopySpec.Gather(StridedView.VectorAlong([BranchChannels, h, w], 0)));
-        return pooled;
+        return BiRefNetOps.Spread(backend, activated, h, w);
     }
 }
