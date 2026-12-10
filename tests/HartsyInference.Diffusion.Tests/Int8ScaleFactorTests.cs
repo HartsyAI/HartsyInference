@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Tests.Shared;
 using Xunit;
 
@@ -81,6 +82,21 @@ public sealed class Int8ScaleFactorTests
                 Assert.InRange(LongCatTestData.RelRms(actual, expected), 0, 2e-2);
                 backend.FreeWeights([plain, damped, bias]);
             }
+        }
+    }
+
+    /// <summary>A weight split by hand keeps both parts of its scale: the quantization's and the damp.</summary>
+    [Fact]
+    public void ASplitWeightKeepsItsDamp()
+    {
+        using Tensor fused = new(new TensorShape(12, 4), DType.BF16);
+        fused.AsSpan<byte>().Clear();
+        fused.Fp8ScaleFactor = 0.5f;
+        fused.DampOutput(Factor);
+        (Tensor q, Tensor k, Tensor v) = ZImageBlock.SplitQkv(fused, 4);
+        foreach (Tensor part in new[] { q, k, v })
+        {
+            using (part) Assert.Equal((0.5f * Factor, Factor), (part.Fp8ScaleFactor, part.OutputDamp));
         }
     }
 

@@ -458,6 +458,14 @@ public sealed unsafe class Tensor : IDisposable
         OutputDamp *= factor;
     }
 
+    /// <summary>Takes over <paramref name="source"/>'s scale, its damp included, for a tensor that holds part of the same weight's bytes.</summary>
+    public void CopyScaleFrom(Tensor source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        Fp8ScaleFactor = source.Fp8ScaleFactor;
+        OutputDamp = source.OutputDamp;
+    }
+
     /// <summary>Static activation dequant scale shipped alongside an fp8 weight (<c>.input_scale</c>); 0 = absent.</summary>
     /// <remarks>When present the backend quantizes this Linear's activation with a constant instead of computing a
     /// per-call absmax, which removes a full activation read and a grid-wide reduction barrier before every GEMM.
