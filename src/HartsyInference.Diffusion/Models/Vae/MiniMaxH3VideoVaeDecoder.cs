@@ -60,12 +60,14 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         _normOutB = MiniMaxH3VideoVaeWeights.F32(w, "decoder.norm_out.bias", _owned);
         _registerTokens = Reshape2d(MiniMaxH3VideoVaeWeights.Raw(w, "decoder.register_tokens"), _config.NumRegisterTokens, dim);
 
+        // Each tensor joins _owned as soon as it exists, before the write that allocates its buffer, so Dispose releases it
+        // when that write or a later load step fails.
         _clsToken = new Tensor(new TensorShape(1, dim), DType.F32);
-        _clsToken.AsSpan<float>().Clear();
         _owned.Add(_clsToken);
+        _clsToken.AsSpan<float>().Clear();
         _qkNormOnes = new Tensor(new TensorShape(_config.DimHead), DType.F32);
-        _qkNormOnes.AsSpan<float>().Fill(1f);
         _owned.Add(_qkNormOnes);
+        _qkNormOnes.AsSpan<float>().Fill(1f);
         _latentsMean = FromArray(_config.LatentsMean);
         _latentsStd = FromArray(_config.LatentsStd);
 
@@ -840,8 +842,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
             int rows = (int)source.Shape[0], cols = (int)source.Shape[1];
             int perChannel = _config.TemporalPatch * _config.VaeRatio * _config.VaeRatio;
             Tensor folded = new Tensor(new TensorShape(rows, cols), DType.F32);
-            Tensor bias = new Tensor(new TensorShape(rows), DType.F32);
             _owned.Add(folded);
+            Tensor bias = new Tensor(new TensorShape(rows), DType.F32);
             _owned.Add(bias);
 
             Tensor? sourceBias = MiniMaxH3VideoVaeWeights.OptionalF32(w, "decoder.proj_out.bias", _owned);
@@ -877,8 +879,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
         try
         {
             Tensor outT = new Tensor(new TensorShape(rows, cols), DType.F32);
-            new ReadOnlySpan<float>((float*)source.DataPointer, rows * cols).CopyTo(outT.AsSpan<float>());
             _owned.Add(outT);
+            new ReadOnlySpan<float>((float*)source.DataPointer, rows * cols).CopyTo(outT.AsSpan<float>());
             return outT;
         }
         finally
@@ -890,8 +892,8 @@ public sealed unsafe class MiniMaxH3VideoVaeDecoder : IDisposable
     private Tensor FromArray(float[] values)
     {
         Tensor t = new Tensor(new TensorShape(1, values.Length), DType.F32);
-        values.CopyTo(t.AsSpan<float>());
         _owned.Add(t);
+        values.CopyTo(t.AsSpan<float>());
         return t;
     }
 
