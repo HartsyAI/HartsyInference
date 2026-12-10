@@ -40,6 +40,7 @@ git preserves removed history.
 | What a 3D host needs from the engine: today's mesh contract, the additive API proposal | [Research/HARTSY3D_ENGINE_PREREQS.md](Research/HARTSY3D_ENGINE_PREREQS.md) |
 | MiniMax-H3-Image architecture: header facts, ComfyUI reference constants, plan corrections, open items | [Research/MINIMAX_H3_IMAGE_ARCHITECTURE.md](Research/MINIMAX_H3_IMAGE_ARCHITECTURE.md) |
 | H3-Image-to-Splat (ComfyUI workflow pack): what it is, the ring 1 orbit preset, differences from upstream, evidence | [Research/H3_IMAGE_TO_SPLAT.md](Research/H3_IMAGE_TO_SPLAT.md) |
+| H3-Image-to-Splat, the splat half (on hold): phases, reusable owners, the failed DA3 camera-pose check, recommendation | [Research/H3_SPLAT_HALF_PLAN.md](Research/H3_SPLAT_HALF_PLAN.md) |
 | Bria RMBG 3.0 (background removal as a Fibo 2.0 edit): pins, weights layout, fixed instruction, dynamic shift, licence, why VRMBG-3.0 is out | [Research/RMBG3_ARCHITECTURE.md](Research/RMBG3_ARCHITECTURE.md) |
 | RMBG 3.0 evaluation: the parity protocol, image set, matte metrics and what has been measured against diffusers | [Research/RMBG3_EVALUATION.md](Research/RMBG3_EVALUATION.md) |
 | Idol, Idol-turbo and Budget3D (image to Gaussian splats, token budget): pins, files and hashes, pipeline constants, licences, settled reference questions | [Research/IDOL_BUDGET3D_ARCHITECTURE.md](Research/IDOL_BUDGET3D_ARCHITECTURE.md) |
