@@ -127,6 +127,11 @@ References: [Vulkan scoreboard](../../benchmarks/scoreboards/VULKAN.md),
 - [ ] Declare variant catalogs (`ENGINE_PATTERNS.md#model-variants`) for the families still ignoring theirs: SD3.5
   Large-Turbo gets its own defaults. Flux.1 Kontext/Fill/Depth/Canny and HiDream-Edit get an explicit refusal until
   those paths exist. LTX-Video 0.9.5/13B still mixes its key probe with a filename check.
+- [ ] FLUX.2 Klein 9B runs the reference-edit pipeline (`Flux2EditPipeline`), which streams its blocks but has no strength-based
+  image-to-image or inpaint, so both are refused. Add them there (a noised start and the packed-mask blend, both already in
+  `Flux2Pipeline`), then regions, prompt scheduling, seamless tiling, variation seed and the refiner.
+- [ ] A/B FLUX.2 Klein 4B on diffusers' schedule, prompt-padding mask and BatchNorm eps. It still runs the plain `Flux2Pipeline`, which
+  differs in all three ([parity row](PARITY_VERIFICATION.md#image-diffusion--see-model_status_imagemd-for-build-detail)); FLUX.2 Dev shares the first and third.
 - [ ] Real-weight check of Qwen-Image-Edit v1 through its own template, and of the Auto-mode edit path.
 - [ ] Wan 2.2 TI2V-5B to ComfyUI parity (warm 6.6 s vs 4.5 s at 512×320, 25 f, 20 steps on a 4090). The gap is the
   denoise: GEMMs already run near the card's F16 rate, and ~1.5 s per generation is per-op glue across ~330 ops per
@@ -192,6 +197,7 @@ Dedicated CPU/GPU CI was removed by project decision; do not recreate it as rout
 
 - [ ] Plain `qwen35` / `qwen35moe` GGUFs whose value heads may be stored tiled (converter-version dependent, 9B-class and Clef): decide the detection signal, then un-tile at load or refuse. Until then the output is suspected wrong for those files (TROUBLESHOOTING).
 - [ ] Qwen3.5-VL image input squashes every image to the tower's fixed 768x768 (`VlmImagePreprocessor`) where transformers uses `smart_resize`; the M-RoPE grid is already read from the encoded pixels, so only the preprocessor needs an aspect-ratio path. A non-Qwen3-VL mmproj on the SSM backbone is refused at load (text-only).
+- [ ] `Qwen3VlEncoder` widens every mmproj tensor to F32 on load (`LoadDequantized`), so the 614 MB Q8_0 Qwen4 tower takes about 1.7 GB of weights on the device it encodes on. No existing owner runs this encoder on packed or BF16 weights; reading them packed (the CUDA quantized GEMM the trunk uses) would cut that, and needs a parity check against the F32 tower.
 - [ ] Re-run analyzer diagnostics before acting on the historical snapshot; judge config/API mirrors individually.
 - [ ] LtGemmExecutor consolidation only after Fp4 block-scale attributes are supported.
 - [ ] Vulkan spec/push-constant builders only if parameterization improves the actual differing contracts.

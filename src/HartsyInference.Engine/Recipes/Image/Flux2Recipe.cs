@@ -75,41 +75,47 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         Flux2Variants.IsOpenVisionBanana(variant) ? Diffusion.Prompting.PromptWeightingMode.None : PromptWeighting;
 
     /// <inheritdoc/>
-    /// <remarks>Matches the catalog id <c>flux2-klein-4b</c> as well: the registry resolves a catalog entry by its id, and the
-    /// variant still comes from the transformer's hidden size.</remarks>
+    /// <remarks>Matches the Klein catalog ids as well: the registry resolves a catalog entry by its id. The variant still comes from the
+    /// transformer's hidden size, except the 9B base build, which its id names (<see cref="Flux2Variants.KleinBase9B"/>).</remarks>
     public bool Matches(string familyId) =>
         string.Equals(familyId, "flux2", StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "flux2-klein-4b", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, "flux2-klein-9b", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(familyId, "flux2-klein-base-9b", StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, Flux2Variants.OpenVisionBanana4B.Id, StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, Flux2Variants.OpenVisionBanana9B.Id, StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "iris-z-small", StringComparison.OrdinalIgnoreCase)
         || string.Equals(familyId, "iris-z-big", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc/>
-    /// <remarks>Only the Open Vision Banana builds place their DiT through the streaming scope (<see cref="Flux2EditPipeline"/>). The plain
+    /// <remarks>Only the Klein 9B and Open Vision Banana builds place their DiT through the streaming scope
+    /// (<see cref="Flux2EditPipeline"/>). The plain
     /// FLUX.2 and Iris-Z pipelines preload the whole DiT, so they declare nothing and the family-level answer stays none.</remarks>
     public MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant) =>
-        Flux2Variants.IsOpenVisionBanana(variant) ? MemoryCapabilities.BlockStreaming : MemoryCapabilities.None;
+        Flux2Variants.RunsEditPipeline(variant) ? MemoryCapabilities.BlockStreaming : MemoryCapabilities.None;
 
     /// <inheritdoc/>
-    /// <remarks>Open Vision Banana only: the activation term is <see cref="Flux2EditPipeline.ActivationReserveBytes"/>, the formula the
+    /// <remarks>The edit-pipeline builds only: the activation term is <see cref="Flux2EditPipeline.ActivationReserveBytes"/>, the formula the
     /// pipeline hands its block placement, for the prompt and two grids (the target and the photo) at the size the pipeline runs
     /// (<see cref="Flux2EditRecipePipeline.ReferenceSize"/>). The release is FP32 and is held at F16, so the weights are sized at F16.</remarks>
     public Planning.Memory.RecipeMemoryModel? DescribeMemoryFor(ResolvedModelVariant? variant, CheckpointHeader header)
     {
-        if (!Flux2Variants.IsOpenVisionBanana(variant))
+        if (!Flux2Variants.RunsEditPipeline(variant))
         {
             return null;
         }
+        // A reference answer is the photo's size, capped at one megapixel; Klein's text-to-image runs one grid at the size asked for.
+        bool textToImage = Flux2Variants.IsKlein9B(variant);
         Flux2Config config = Flux2Variants.ConfigFor(variant!);
         return new Planning.Memory.RecipeMemoryModel
         {
             DenoiserActivationBytes = request =>
             {
                 (int width, int height) = Flux2EditRecipePipeline.ReferenceSize(request.Width, request.Height);
-                long gridTokens = (long)Math.Max(1, width / config.VaeDownscaleFactor) * Math.Max(1, height / config.VaeDownscaleFactor);
+                long gridTokens = GridTokens(width, height);
+                long imageTokens = textToImage ? Math.Max(2 * gridTokens, GridTokens(request.Width, request.Height)) : 2 * gridTokens;
                 // No transformer is loaded when a plan is made; the load reads this same knob to pick the block loop's dtype.
-                return Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, 2 * gridTokens, config,
+                return Flux2EditPipeline.ActivationReserveBytes(Flux2EditRecipePipeline.PromptTokens, imageTokens, config,
                     EngineKnobs.DitF16.Value);
             },
             DenoiserLoadedDType = stored => LoadedDType(variant!, stored),
@@ -117,6 +123,9 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             TextEncoder = TextEncoderFor(config, variant!).Files,
             Vae = SideModels.Flux2Vae,
         };
+
+        long GridTokens(int width, int height) =>
+            (long)Math.Max(1, width / config.VaeDownscaleFactor) * Math.Max(1, height / config.VaeDownscaleFactor);
     }
 
     /// <inheritdoc/>
@@ -147,12 +156,12 @@ public sealed class Flux2Recipe : IArchitectureRecipe
 
     /// <inheritdoc/>
     public ImageFeatures SupportsFor(ResolvedModelVariant? variant) =>
-        Flux2Variants.IsIrisZ(variant) ? IrisZSupports : Flux2Variants.IsOpenVisionBanana(variant) ? OpenVisionBananaSupports : Supports;
+        Flux2Variants.IsIrisZ(variant) ? IrisZSupports : Flux2Variants.RunsEditPipeline(variant) ? EditPipelineSupports : Supports;
 
-    /// <summary>What Open Vision Banana applies: the photo is a reference the DiT reads at full strength (never a noised start),
-    /// and LoRAs merge as for Klein. Image-to-image, inpaint, regions, prompt scheduling and the refiner are not part of it,
-    /// and its prompts reach the encoder verbatim, so no prompt tag is honoured.</summary>
-    public const ImageFeatures OpenVisionBananaSupports = ImageFeatures.RefEdit | ImageFeatures.Lora;
+    /// <summary>What the builds on <see cref="Flux2EditPipeline"/> (Klein 9B, Open Vision Banana) apply: the photo is a reference the DiT
+    /// reads at full strength (never a noised start), and LoRAs merge as for Klein 4B. Strength-based image-to-image, inpaint, regions,
+    /// prompt scheduling and the refiner are not part of that pipeline.</summary>
+    public const ImageFeatures EditPipelineSupports = ImageFeatures.RefEdit | ImageFeatures.Lora;
 
     /// <summary>Open Vision Banana's published sampling: 28 steps, CFG 3.5, seed 0, input size capped at 1 MP (README quickstart,
     /// FunAILab/Open-Vision-Banana). Perception outputs carry no creative variation, so these are the values every task uses.</summary>
@@ -167,6 +176,10 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     /// <summary>Flux.2 Klein's sampling settings: 8 steps, guidance-free (CFG 1.0), SwarmUI's settings for the distilled
     /// Klein checkpoints (<c>Model Support.md</c>, Flux.2 Klein), which carry no guidance embedding. <see cref="Flux2RecipePipeline"/> does not read CfgScale yet.</summary>
     public static ImageDefaults KleinDefaults { get; } = new ImageDefaults { Revision = 2, Steps = 8, CfgScale = 1.0f, Width = 1024, Height = 1024 };
+
+    /// <summary>FLUX.2 Klein Base 9B's model-card sampling: 50 steps, true CFG 4.0. SwarmUI documents "high step counts" and CFG "eg 7"
+    /// for the base builds without a step number, so the card's values are used.</summary>
+    public static ImageDefaults KleinBaseDefaults { get; } = new ImageDefaults { Steps = 50, CfgScale = 4.0f, Width = 1024, Height = 1024 };
 
     /// <inheritdoc/>
     public ModelVariantCatalog? Variants => Flux2Variants.Catalog;
@@ -187,6 +200,10 @@ public sealed class Flux2Recipe : IArchitectureRecipe
         if (Flux2Variants.IsOpenVisionBanana(variant))
         {
             return OpenVisionBananaDefaults;
+        }
+        if (variant.Is(Flux2Variants.KleinBase9B))
+        {
+            return KleinBaseDefaults;
         }
         return Flux2Variants.ConfigFor(variant).GuidanceEmbed ? FamilyDefaults : KleinDefaults;
     }
@@ -221,18 +238,14 @@ public sealed class Flux2Recipe : IArchitectureRecipe
             // for quantized dtypes (needs GgufDequantizer instead).
             // Resolved before the cast: Open Vision Banana ships fp32 shards, which would sit at twice the bf16 footprint.
             ResolvedModelVariant variant = context.ResolveVariant(Flux2Variants.Catalog);
-            Dictionary<string, Tensor> castWeights = new Dictionary<string, Tensor>(source.Weights.Count);
-            foreach (KeyValuePair<string, Tensor> kvp in source.Weights)
-            {
-                castWeights[kvp.Key] = NarrowOnLoad(variant, kvp.Value);
-            }
-
             Flux2Config config = Flux2Variants.ConfigFor(variant);
             Logs.Info($"[Flux2Recipe] Architecture: hidden={config.HiddenSize}, depth={config.Depth} double + {config.DepthSingleBlocks} single → {DescribeConfig(config)}.");
 
             int mlpInner = (int)(config.HiddenSize * config.MlpRatio);
             Flux2CheckpointConverter converter = new Flux2CheckpointConverter(config.HiddenSize, mlpInner);
-            Dictionary<string, Tensor> converted = converter.ConvertTransformer(castWeights);
+            Dictionary<string, Tensor> converted = converter.ConvertTransformer(source.Weights, tensor => NarrowOnLoad(variant, tensor));
+            // Taken before the quant pass, which may swap in widened copies: what still reads the file is decided by the weights it read.
+            Tensor[] loaded = [.. converted.Values];
             // context.TransformerBackends is the primary alone: UnhonouredBackends.Refuse above rejected every other transformer placement.
             // Any quant this backend has no packed-weight kernel for widens here rather than failing inside the
             // first GEMM, minutes into a generation.
@@ -240,16 +253,15 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                 QuantizedWeightPolicy.PrepareForBackends(converted, context.TransformerBackends);
             // Tracked before the source can be released, so a failure there or further down frees the widened copies.
             checkpoint = new CompositeDisposable(source, prepared);
-            checkpoint = ReleaseUnborrowedSource(source, castWeights, prepared);
-            castWeights.Clear();
+            checkpoint = ReleaseUnborrowedSource(source, loaded, prepared);
 
             // The release's empty-prompt tensor loads first: it can need a download, and nothing heavier exists yet to strand.
             Tensor? irisEmptyPrompt = Flux2Variants.IsIrisZ(variant) ? LoadIrisZEmptyPrompt(context, variant, loaders) : null;
 
             transformer = new Flux2Transformer(config);
-            if (irisEmptyPrompt is not null || Flux2Variants.IsOpenVisionBanana(variant))
+            if (irisEmptyPrompt is not null || Flux2Variants.RunsEditPipeline(variant))
             {
-                // An Iris-Z or Open Vision Banana transformer is released with the loaders: neither captures a step graph, so
+                // An Iris-Z, Klein 9B or Open Vision Banana transformer is released with the loaders: neither captures a step graph, so
                 // nothing outlives the pipeline. The plain FLUX.2 pipelines keep theirs alive as before: its fixed buffers back
                 // a captured step graph.
                 loaders.Add(transformer);
@@ -320,19 +332,24 @@ public sealed class Flux2Recipe : IArchitectureRecipe
                     variant.Id, qwenTokenizer, mistralTokenizer, encoder, loaders, checkpoint, loraStack);
             }
 
-            if (Flux2Variants.IsOpenVisionBanana(variant))
+            if (Flux2Variants.RunsEditPipeline(variant))
             {
                 if (vae.Encoder is null)
                 {
-                    throw new NotSupportedException("Open Vision Banana reads the photo through the FLUX.2 VAE encoder; the VAE file found is decode-only.");
+                    throw new NotSupportedException(
+                        $"{variant.Variant.DisplayName} reads a reference photo through the FLUX.2 VAE encoder; the VAE file found is decode-only.");
                 }
                 // bnEps is the VAE's batch_norm_eps (1e-4 in the FLUX.2 VAE config), which diffusers' pipeline reads.
                 Flux2EditPipeline editPipeline = new Flux2EditPipeline(
                     context.Backend, encoder, transformer, vae.Decoder, vae.Encoder, vae.BnMean, vae.BnVar, config,
                     TextEncoderLayers(config), bnEps: 1e-4f);
-                Logs.Info($"[Flux2Recipe] Open Vision Banana ready ({DescribeConfig(config)}, {variant.Id}).");
+                Logs.Info($"[Flux2Recipe] {variant.Variant.DisplayName} ready ({DescribeConfig(config)}, {variant.Id}).");
                 return new Flux2EditRecipePipeline(editPipeline, qwenTokenizer!, variant.Id, encoder, loaders, checkpoint, loraStack)
                 {
+                    Family = variant.Variant.DisplayName,
+                    // Klein takes ordinary prompts, emphasis included; a task prompt reaches the encoder verbatim.
+                    PromptTokenizer = Flux2Variants.IsKlein9B(variant)
+                        ? new Flux2PromptTokenizer(config, qwenTokenizer, mistralTokenizer, MistralDevSystemPrompt) : null,
                     TextEncoderBuild = encoderBuild?.Describe(),
                 };
             }
@@ -364,20 +381,18 @@ public sealed class Flux2Recipe : IArchitectureRecipe
     internal static DType LoadedDType(ResolvedModelVariant? variant, DType stored) =>
         stored == DType.BF16 || (stored == DType.F32 && Flux2Variants.IsOpenVisionBanana(variant)) ? DType.F16 : stored;
 
-    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no cast weight borrows from the source.</summary>
-    /// <remarks>Call with every weight of <paramref name="source"/> cast, before the dictionary is cleared. A weight borrows when it
-    /// is the source's own tensor (which catches the source-owned decodes) or any view of a file mapping.</remarks>
-    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyDictionary<string, Tensor> castWeights,
-        IDisposable prepared)
+    /// <summary>What holds the loaded DiT's memory: <paramref name="prepared"/> alone once no loaded weight borrows from the source.</summary>
+    /// <remarks>Call with every weight the transformer loads: a partial list would close a file that a missing weight still reads. A weight
+    /// borrows when it is one of the source's own tensors (which catches the source-owned decodes), any view of a file mapping, or a
+    /// quantized weight: a split copies the packed rows, but the scales in its <see cref="Tensor.QuantInfo"/> stay the source's.</remarks>
+    internal static IDisposable ReleaseUnborrowedSource(CheckpointSource source, IReadOnlyCollection<Tensor> loaded, IDisposable prepared)
     {
-        if (castWeights.Count != source.Weights.Count)
+        if (loaded.Count == 0)
+            throw new InvalidOperationException("No loaded weights were given: the borrow check needs every one.");
+        HashSet<Tensor> stored = new(source.Weights.Values, ReferenceEqualityComparer.Instance);
+        foreach (Tensor weight in loaded)
         {
-            throw new InvalidOperationException(
-                $"{castWeights.Count} cast weights for a checkpoint of {source.Weights.Count}: the borrow check needs every weight.");
-        }
-        foreach (KeyValuePair<string, Tensor> kvp in castWeights)
-        {
-            if (ReferenceEquals(kvp.Value, source.Weights[kvp.Key]) || MappedTensorReads.IsMappedView(kvp.Value))
+            if (stored.Contains(weight) || weight.QuantInfo is not null || MappedTensorReads.IsMappedView(weight))
             {
                 return new CompositeDisposable(source, prepared);
             }
